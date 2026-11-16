@@ -1,0 +1,44 @@
+[package]
+name = "brew-cli"
+description = "The command line shell."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+
+[lib]
+name = "brew_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "brew"
+path = "src/main.rs"
+
+# One dependency for the shell itself, which is the whole point of the crate. The shell is a program
+# over the embedding API and nothing else, so anything it needs and cannot get from `brew` is
+# something a program somebody else writes could not get either.
+#
+# The allocator is the exception and it is not part of that argument. A global allocator is a
+# property of the program rather than of the library, and this is the only program in the workspace
+# that ships, so this is the only manifest that can name one. See `main.rs` for what it is worth and
+# `docs/specs/18-package-layout.md` section 18.5 for why it is allowed to be here and nowhere else.
+[dependencies]
+libmimalloc-sys = { workspace = true, optional = true }
+brew.workspace = true
+
+[features]
+default = ["mimalloc"]
+# On by default since it measured ahead of the system allocator on both JOB and ClickBench, see
+# `main.rs`. Off gives the glibc build, which holds less memory.
+mimalloc = ["dep:libmimalloc-sys"]
+# The query compiler's second tier, see `brew-qc`.
+qc-clif = ["brew/qc-clif"]
+
+[lints]
+workspace = true

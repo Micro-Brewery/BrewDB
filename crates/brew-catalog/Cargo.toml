@@ -1,0 +1,28 @@
+[package]
+name = "brew-catalog"
+description = "Schemas, tables, views, constraints, dependency tracking, dictionaries and symbol tables."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+
+[dependencies]
+brew-common.workspace = true
+brew-vector.workspace = true
+brew-encoding.workspace = true
+brew-index.workspace = true
+brew-storage.workspace = true
+brew-txn.workspace = true
+brew-functions.workspace = true
+brew-native.workspace = true
+brew-parser.workspace = true
+brew-pgtypes.workspace = true
+
+[lints]
+workspace = true

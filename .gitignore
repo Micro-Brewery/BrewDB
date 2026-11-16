@@ -1,0 +1,32 @@
+/target
+# The lab under experiments is its own workspace, so it has its own build directory.
+/experiments/*/target
+**/*.rs.bk
+*.pdb
+
+# Benchmark, corpus and dataset output. Large, machine specific, and regenerable.
+/bench-results
+/corpus-out
+/data
+*.duckdb
+*.duckdb.wal
+*.brew
+*.brew-wal
+# Not a database file. The vendored grammar carries DuckDB's license next to it under the name
+# LICENSE.duckdb, and the glob above swallowed it, so the 0.0.2 tag shipped a tree that failed its
+# own `cargo xtask grammar` check on a fresh clone while passing on every machine that had run
+# `cargo xtask vendor-grammar` and had the file sitting there untracked.
+!LICENSE.duckdb
+perf.data
+perf.data.old
+*.profraw
+*.profdata
+flamegraph.svg
+
+# Editor and OS noise
+__pycache__/
+*.pyc
+.DS_Store
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Question about the design
+    url: https://code.fineres.com/users/wenlong/repos/brewdb/browse/docs/specs/00-README.md
+    about: The specification under docs/specs/ is the design. If something in it does not hold up, a discussion is the right place to say so.
+  - name: Security report
+    url: https://code.fineres.com/users/wenlong/repos/brewdb/browse/SECURITY.md
+    about: Memory unsafety, a crash on a malformed database file, or anything that reads memory a query should not reach. Please do not open a public issue.

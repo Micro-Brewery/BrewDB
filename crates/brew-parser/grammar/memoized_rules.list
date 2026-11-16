@@ -1,0 +1,9 @@
+# packrat_memoized_rules, extracted from scripts/parser/grammar_types.yml.
+# One rule name per line. See docs/specs/20-the-grammar.md section 4.
+Expression
+TableRef
+Identifier
+ColId
+CatalogQualification
+SchemaQualification
+ReservedSchemaQualification

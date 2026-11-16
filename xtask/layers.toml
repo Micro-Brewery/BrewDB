@@ -1,0 +1,132 @@
+# The layer rule, per docs/specs/18-package-layout.md section 18.2.
+#
+# Every crate has a rank. A crate may depend only on crates of strictly lower rank. `cargo xtask
+# layers` checks it on every commit, which is what makes "the encoding layer cannot see the
+# execution engine" a fact about the build rather than a claim in a document.
+#
+# Adding a crate means picking a rank, and picking a rank is a design decision that should show up
+# in review as one. That is the whole reason this file is a file rather than an inference from the
+# dependency graph.
+
+[ranks]
+# Foundation.
+brew-common = 0
+brew-io = 1
+brew-vector = 1
+brew-parser = 1
+# Rank 1 and not 2. A codec turns bytes into bytes. It knows nothing about a vector, a page or a
+# column, which is exactly why it can sit next to `brew-io` rather than above `brew-encoding`: the
+# thing above it that wants a decompressed page is at rank 5, and everything between the two is
+# free to not know this crate exists.
+brew-compress = 1
+# Rank 1 for the same reason. A regular expression engine turns text into positions. It knows
+# nothing about a vector or a type, and the kernel that calls it is at rank 3.
+brew-regex = 1
+# The metrics document. Rank 1 because everything that has a number to report is above it, starting
+# with the instrumentation shim in `brew-pipeline` at rank 4, and a crate that collects from the
+# whole engine has to sit under all of it rather than beside the part that reports first.
+brew-metrics = 1
+# The PostgreSQL wire codec, per notes/Spec/2140/compat/postgres/16-crate-layout.md section 16.2.
+# Rank 1 because it needs only the error type. It takes bytes and returns messages and knows
+# nothing about a socket, so brew-postgres can drive it without a server. SCRAM is generic over a
+# small hash trait, and brew-server gives it the crypto provider.
+brew-pgwire = 1
+
+# Data representation. The encoding layer sits above vectors and below everything that consumes
+# them, so a new encoding from a paper is a module here and nothing above changes.
+brew-encoding = 2
+# The query compiler's IR, per docs/specs/compiler/06-qir.md. Rank 2 because it knows nothing but its own
+# types: a backend at rank 3 reads it, and the generator far above writes it.
+brew-qc-ir = 2
+# The seam machinery. Rank 2 so that it can see a vector when F1 gives `Context` the forms field,
+# and no higher, because everything from the kernels upward has a seam in it and a registry that
+# sits above its own users is a registry nobody below can reach.
+brew-seam = 2
+# The PostgreSQL types and the PostgreSQL grammar, per the same section. Rank 2 because the types
+# read vectors and write PostgreSQL bytes, and the grammar builds the AST of brew-parser. Neither
+# reads the catalog. The deparser prints bound trees, so it is in brew-pgcatalog and not here.
+brew-pgtypes = 2
+brew-pgparser = 2
+brew-kernels = 3
+brew-qc-interp = 3
+# The query compiler's second tier, which lowers QIR through Cranelift. Rank 3, beside the
+# interpreter, because it reads the IR and writes bytes and relocations and nothing else: the code
+# arena that loads them and the runtime entries they call are in brew-qc-rt above, and the driver
+# joins the two.
+brew-qc-clif = 3
+# The query compiler's single pass x86-64 backend. Rank 3 beside `clif` for the same reason: it reads
+# the IR and writes bytes and relocations, and the arena that loads them is in brew-qc-rt above.
+brew-qc-direct = 3
+# The push operator interface and the serial driver. Rank 4 because it is plumbing over chunks and
+# knows nothing about a schema, a plan or a binding, which is what lets an operator be tested with a
+# source made of two literal chunks and no planner anywhere in the picture.
+brew-pipeline = 4
+# The query compiler's runtime: the pipeline ABI, strings, the hash table and every function compiled
+# code calls. Rank 4 because it needs the interpreter's `Runtime` trait and the regex engine and
+# nothing that knows about a plan, so the generator and the driver above can both reach it.
+brew-qc-rt = 4
+
+# Storage and the format readers. None of these depends on the execution engine, which is what
+# keeps each of them usable and testable on its own.
+brew-storage = 5
+# The graph layer's structures, per docs/specs/graph/02-the-data-model.md. Rank 5 because a row id, a key
+# map and a relationship are facts about a table's own columns and nothing else: this crate knows
+# what a `rid` is and how to turn a key into one, and it deliberately does not know what a file, a
+# page or a plan is. `brew-native` at rank 6 is what puts a key map on disk, which is the right way
+# round. A key map that could see the format would be a key map that could only be tested through
+# one.
+brew-graph = 5
+# The statistics layer's payloads, per docs/specs/stats/03-the-file-format.md. Rank 5 for the same reason
+# `brew-graph` is: a column summary and a sketch are facts about a table's own columns, this crate
+# knows what they say and how two of them fold together, and it deliberately does not know what a
+# file or a plan is. `brew-native` at rank 6 is what puts one on disk and `brew-optimizer` at rank 11 is
+# what reads one to choose a plan.
+brew-stats = 5
+# The key index of notes/Spec/2140/engine-v4/11-indexes-and-keys.md: normalized keys, the in-memory
+# level and the sorted runs under it. Rank 5 beside `brew-graph`, because an index entry is a key and
+# a row id and nothing about a file or a plan. `brew-native` above is what puts its runs in a file,
+# and the catalog above that is what keeps one per key.
+brew-index = 5
+brew-native = 6
+brew-arrow = 5
+brew-csv = 5
+brew-json = 5
+brew-parquet = 5
+brew-duckdb-format = 5
+brew-txn = 6
+brew-iceberg = 6
+brew-delta = 6
+
+# Catalog, planning and execution.
+brew-functions = 7
+brew-catalog = 8
+brew-plan = 9
+brew-bind = 10
+brew-optimizer = 11
+# The pg_catalog and information_schema tables, the catalog functions and the deparser. Rank 11
+# because it reads brew-catalog, brew-plan and brew-bind. The binder does not depend on it. brew at
+# rank 16 registers its tables when a database opens, the same way as the DuckDB system views.
+# brew-pgcatalog = 11, which goes in with the crate.
+brew-exec = 12
+
+# The compiled engine above the planner, per docs/specs/compiler/19-crate-layout.md. The physical plan
+# reads the optimized plan and must never be called by the optimizer, the pipelines read the
+# physical plan, and so on up to the engine entry that `brew` routes to.
+brew-qc-plan = 12
+brew-qc-pipe = 13
+brew-qc-gen = 14
+brew-qc = 15
+
+# The surfaces people actually touch. `brew` is 16 and not 13 so that the compiled engine fits
+# under it, per docs/specs/compiler/19-crate-layout.md.
+brew = 16
+brew-extension = 17
+brew-c-api = 18
+brew-cli = 18
+# The PostgreSQL server: listeners, sessions, TLS, authentication and cancel. Rank 18 beside the
+# shell, because it depends on brew and may load extensions, and neither of the two depends on the
+# other. It is the only crate that knows a socket exists.
+brew-server = 18
+# A command line tool over the native format that builds a file's optional sorted projections. It is
+# a surface like the shell, so it sits with them rather than beside the format it writes.
+brew-projection = 18

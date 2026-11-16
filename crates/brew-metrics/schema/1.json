@@ -1,0 +1,285 @@
+{
+  "schema": 1,
+  "query": {
+    "sql": "select ClientIP, count(*) from hits group by 1",
+    "hash": "d7f3297a264014b2",
+    "suite": "clickbench",
+    "id": "q32"
+  },
+  "engine": {
+    "version": "0.3.0",
+    "commit": "ab1510c",
+    "build": "release"
+  },
+  "machine": {
+    "name": "server3",
+    "cores": 8,
+    "memory": 24696061952,
+    "os": "linux"
+  },
+  "settings": {
+    "memory_limit": 1073741824,
+    "threads": 8
+  },
+  "outcome": {
+    "state": "succeeded",
+    "message": null
+  },
+  "timing": {
+    "parse_ns": 41000,
+    "bind_ns": 88000,
+    "optimize_ns": 310000,
+    "rewrite_ns": 120000,
+    "physical_ns": 44000,
+    "codegen_ns": 0,
+    "lower_ns": 0,
+    "qir_ns": 0,
+    "backend_ns": 0,
+    "execute_ns": 1323000000,
+    "result_ns": 2000000,
+    "total_ns": 1323483000
+  },
+  "split": {
+    "scan_ns": 620000000,
+    "filter_ns": 0,
+    "build_ns": 0,
+    "probe_ns": 210000000,
+    "aggregate_ns": 360000000,
+    "strings_ns": 0,
+    "materialize_ns": 2000000,
+    "other_ns": 343000000
+  },
+  "codegen": {
+    "tier": null,
+    "functions": 0,
+    "native": 0,
+    "qir_insts": 0,
+    "code_bytes": 0
+  },
+  "resource": {
+    "cpu_ns": 9880000000,
+    "build_cpu_ns": 44000,
+    "peak_bytes": 894000000,
+    "bytes_read": 1420000000,
+    "bytes_decoded": 210000000,
+    "bytes_spilled": 0,
+    "bytes_read_back": 0,
+    "io_requests": 1180
+  },
+  "estimates": {
+    "exact": 1,
+    "certified": 1,
+    "estimated": 2,
+    "unknown": 0
+  },
+  "strategies": [
+    {
+      "seam": "hash.table",
+      "chosen": "unchained",
+      "by": "default",
+      "provenance": "Birler et al., DaMoN 2024"
+    },
+    {
+      "seam": "topk",
+      "chosen": "heavy-hitter-two-pass",
+      "by": "pinned",
+      "provenance": null
+    }
+  ],
+  "pipelines": [
+    {
+      "id": 0,
+      "instances": 8,
+      "depends_on": [],
+      "wall_ns": 980000000,
+      "cpu_ns": 7600000000,
+      "slowest_ns": 940000000,
+      "slowest_cpu_ns": 912000000,
+      "finalize_ns": 31000000,
+      "stagger_ns": 7000000,
+      "blocked_ns": {
+        "io": 120000000,
+        "memory": 0,
+        "dependency": 0,
+        "downstream": 3000000
+      }
+    },
+    {
+      "id": 1,
+      "instances": 1,
+      "depends_on": [
+        0
+      ],
+      "wall_ns": 343000000,
+      "cpu_ns": 2280000000,
+      "slowest_ns": 343000000,
+      "slowest_cpu_ns": 180000000,
+      "finalize_ns": 0,
+      "stagger_ns": 0,
+      "blocked_ns": {
+        "io": 0,
+        "memory": 0,
+        "dependency": 0,
+        "downstream": 0
+      }
+    }
+  ],
+  "operators": [
+    {
+      "id": 3,
+      "pipeline": 0,
+      "parent": 5,
+      "kind": "Scan",
+      "detail": "hits",
+      "rows_in": 0,
+      "rows_out": 99997497,
+      "estimated_rows": 99997497,
+      "estimate_class": "exact",
+      "estimate_provenance": "row count",
+      "wall_ns": 620000000,
+      "cpu_ns": 4800000000,
+      "bytes_read": 1420000000,
+      "bytes_decoded": 210000000,
+      "bytes_spilled": 0,
+      "fallbacks": {
+        "total": 0
+      },
+      "stages": {
+        "read": {
+          "wall_ns": 120000000,
+          "bytes": 1420000000
+        },
+        "decompress": {
+          "wall_ns": 210000000,
+          "bytes": 210000000
+        },
+        "decode": {
+          "wall_ns": 240000000,
+          "bytes": 210000000
+        },
+        "dictionary": {
+          "wall_ns": 9000000,
+          "bytes": 1400000
+        },
+        "assemble": {
+          "wall_ns": 22000000,
+          "bytes": 0
+        }
+      },
+      "memory": {
+        "reserved": 0,
+        "high_water": 0
+      },
+      "reference_impl": false
+    },
+    {
+      "id": 5,
+      "pipeline": 0,
+      "parent": 6,
+      "kind": "HashAggregate",
+      "detail": "ClientIP",
+      "rows_in": 99997497,
+      "rows_out": 41983110,
+      "estimated_rows": 2400000,
+      "estimate_class": "estimated",
+      "estimate_provenance": "default",
+      "wall_ns": 360000000,
+      "cpu_ns": 2800000000,
+      "bytes_read": 0,
+      "bytes_decoded": 0,
+      "bytes_spilled": 0,
+      "fallbacks": {
+        "total": 97654,
+        "flatten": 48827,
+        "aggregate": 48827
+      },
+      "memory": {
+        "reserved": 0,
+        "high_water": 894000000
+      },
+      "implementations": [
+        {
+          "seam": "hash.table",
+          "name": "unchained",
+          "is_reference": false
+        }
+      ],
+      "reference_impl": false
+    },
+    {
+      "id": 6,
+      "pipeline": 0,
+      "parent": 7,
+      "kind": "Probe",
+      "detail": "hits.ClientIP = banned.ClientIP",
+      "rows_in": 41983110,
+      "rows_out": 41983110,
+      "estimated_rows": 41983110,
+      "estimate_class": "estimated",
+      "estimate_provenance": "default",
+      "wall_ns": 210000000,
+      "cpu_ns": 1400000000,
+      "bytes_read": 0,
+      "bytes_decoded": 0,
+      "bytes_spilled": 0,
+      "fallbacks": {
+        "total": 0
+      },
+      "memory": {
+        "reserved": 0,
+        "high_water": 0
+      },
+      "reference_impl": false,
+      "join": {
+        "algorithm": "hash",
+        "build_rows": 4096,
+        "build_bytes": 262144,
+        "declined": [
+          {
+            "algorithm": "nested loop",
+            "reason": "the condition holds an equality, so a driving row's matches are one lookup"
+          }
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "pipeline": 1,
+      "parent": null,
+      "kind": "Sort",
+      "detail": null,
+      "rows_in": 41983110,
+      "rows_out": 10,
+      "estimated_rows": 10,
+      "estimate_class": "certified at most 100.00%",
+      "estimate_provenance": "default",
+      "wall_ns": 343000000,
+      "cpu_ns": 2280000000,
+      "bytes_read": 0,
+      "bytes_decoded": 0,
+      "bytes_spilled": 12000000,
+      "fallbacks": {
+        "total": 12,
+        "compare": 12
+      },
+      "memory": {
+        "reserved": 0,
+        "high_water": 0
+      },
+      "implementations": [
+        {
+          "seam": "sort",
+          "name": "merge",
+          "is_reference": true
+        }
+      ],
+      "reference_impl": true
+    }
+  ],
+  "warnings": [
+    "operator 7 (Sort) spilled 11.4 MiB",
+    "1 of the 4 operators ran a reference implementation, which is the slow path kept for differential testing, and 2 of them chose from a seam that had an alternative",
+    "97,666 calls took the row at a time path, 48,827 of them flatten in operator 5 (HashAggregate)",
+    "operator 5 (HashAggregate) was estimated at 2,400,000 rows and produced 41,983,110 (q-error 17.5)"
+  ]
+}
