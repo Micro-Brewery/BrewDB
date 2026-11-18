@@ -4,7 +4,7 @@ Document 03 put the boundary between the two engines at A4, the rewritten logica
 
 The physical plan is where most of JOB's time is won or lost, and none of that happens in the code generator. RPT reports a worst/best join-order spread of 179x on JOB 2a that collapses to 1.2x once the input relations are reduced first (arXiv 2502.15181, https://arxiv.org/abs/2502.15181). No amount of better machine code closes a 179x gap. A 10x target over DuckDB on JOB is a target for this document first and for the backends second.
 
-Crate: `brew-qc-plan`. Input: A4 plus the fact interface of `../planner-v2/04-facts-not-estimates.md`. Output: a `PhysPlan` value, printable with `EXPLAIN (CODEGEN, PHYSICAL)`. Budget: physical planning plus the pipeline split must fit in 0.1 ms median and 0.5 ms max (document 02, gate G1).
+Crate: `brew-qc-plan`. Input: A4 plus the fact interface of `../planner/06-cardinality-and-cost.md`. Output: a `PhysPlan` value, printable with `EXPLAIN (CODEGEN, PHYSICAL)`. Budget: physical planning plus the pipeline split must fit in 0.1 ms median and 0.5 ms max (document 02, gate G1).
 
 ## 4.1 What the physical plan is for
 
@@ -57,7 +57,7 @@ The split between `HashLookup` and `Expand` comes from Diamond hardened joins (h
 
 ## 4.3 Algorithm choice from facts
 
-**Every choice in this section is a *Decide* use of a fact** in the sense of `../planner-v2/04-facts-not-estimates.md` section 4.3. Any class is allowed, and `Unknown` means the documented default is used and printed as `default`. None of these choices can produce a wrong answer, only a slow one. The rewrites that *can* produce a wrong answer (4.7) have stricter rules.
+**Every choice in this section is a *Decide* use of a fact** in the sense of `../planner/06-cardinality-and-cost.md` section 06.7. Any class is allowed, and `Unknown` means the documented default is used and printed as `default`. None of these choices can produce a wrong answer, only a slow one. The rewrites that *can* produce a wrong answer (4.7) have stricter rules.
 
 ### 4.3.1 Scans
 
@@ -190,7 +190,7 @@ The representation is printed on every edge in `EXPLAIN`. Row-id columns show as
 | Build unique on key (no `Expand`) | Exact distinctness | duplicate detected at build insert | `Expand` variant |
 | Dictionary-coded input | encoding per row group (Exact) | per-morsel encoding tag check | value variant |
 
-The Enable rule of `../planner-v2` still holds. Rewrites that change the result if the fact is wrong (join elimination, sort elimination, DISTINCT elimination) require Exact and never take a guard. A guard protects speed, never correctness. All guarded checks except "build unique" run before the first side effect of a morsel, so the morsel can be re-run (document 05, `Status::Deopt`). "Build unique" is checked at build time, before any probe exists, so it switches variants for the probe pipeline as a whole.
+The Enable rule of `../planner` still holds. Rewrites that change the result if the fact is wrong (join elimination, sort elimination, DISTINCT elimination) require Exact and never take a guard. A guard protects speed, never correctness. All guarded checks except "build unique" run before the first side effect of a morsel, so the morsel can be re-run (document 05, `Status::Deopt`). "Build unique" is checked at build time, before any probe exists, so it switches variants for the probe pipeline as a whole.
 
 ## 4.8 Memory reservations
 

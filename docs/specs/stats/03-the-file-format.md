@@ -6,7 +6,7 @@
 
 This is `../graph/03-the-file-format.md` section 3.1 applied to a second kind of payload, and it is the property that makes the whole thing testable: the differential run of document 09 section 9.3 turns the sections off and compares answers, and a disagreement is a bug found by a machine rather than by a user.
 
-It has teeth precisely because these sections *do* answer queries. The frequency synopsis path already returns a top-k result out of metadata without touching the column. The invariant is what forces every such path to carry a proof obligation and a fallback, which is the discipline `../storage-v3/11-certified-frequency-synopses.md` established and this document generalises.
+It has teeth precisely because these sections *do* answer queries. The frequency synopsis path already returns a top-k result out of metadata without touching the column. The invariant is what forces every such path to carry a proof obligation and a fallback, which is the discipline `../storage/05-statistics-and-certificates.md` established and this document generalises.
 
 ## 3.2 They are sections, not a new mechanism
 
@@ -25,7 +25,7 @@ Six kinds:
 | `BREWDP1` | one per column pair | the dependence sketch of section 3.7 |
 | `BREWFB1` | one per table | the observation log of document 06 |
 
-The existing `BREWFQ2` frequency synopsis keeps its directory extension and gains a section entry pointing at the same payload, so that version 11 has one enumeration of what a file knows about itself. Readers keep accepting `BREWFQ1` and `BREWFQ2` in the old position, because files exist that have them there and `../storage-v3/11`'s reader rules already handle both.
+This historical layout proposal reused a frequency-synopsis payload through a section reference. Current native frequency tags and their accepted layouts are defined by the [native reader](../../../crates/brew-native/src/lib.rs), not by that proposed version number. The [current certificate contract](../storage/05-statistics-and-certificates.md) specifies when a consumer may use the result and when it must fall back.
 
 ## 3.3 `BREWCS1`, the column summary
 

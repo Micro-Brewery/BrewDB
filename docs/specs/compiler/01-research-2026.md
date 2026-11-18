@@ -464,7 +464,7 @@ Table 1 is a 2x2 of storage (flat or bespoke) against code (basic or optimized),
 | Flat | 1.26x → 5.18x | 0.57x → 8.09x |
 | Bespoke | 2.34x → 12.35x | 2.10x → 51.40x |
 
-`../planner-v2/10-specialization.md` and `../08-codegen.md` read the flat-basic cell (1.26x, and 0.57x on CEB) as the value of code specialization, and ranked compilation third. The table supports a different reading.
+The September planner and codegen proposals read the flat-basic cell (1.26x, and 0.57x on CEB) as the value of code specialization, and ranked compilation third. The table supports a different reading. The consolidated [planner specialization](../planner/17-specialization.md) no longer treats that inference as a current design rule.
 
 - **Holding storage fixed, going from basic to optimized code** multiplies by 4.1x (flat TPC-H), 14.2x (flat CEB), 5.3x (bespoke TPC-H) and 24.5x (bespoke CEB) `[derived]`.
 - **Holding code fixed at basic, going from flat to bespoke storage** multiplies by 1.9x (TPC-H) and 3.7x (CEB) `[derived]`.

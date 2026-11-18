@@ -39,7 +39,7 @@ The most useful baseline in the whole directory, and the one no other engine can
 **The configuration ladder.** One machine, one corpus, one afternoon, four brewdb columns:
 
 1. Parquet, no graph sections, what the engine does with nothing.
-2. Native, no graph sections, what the format is worth, which is `../../storage-v3/03-benchmark-contract.md`'s question.
+2. Native, no graph sections, what the format is worth, which is `../../storage/11-measurement-and-testing.md`'s question.
 3. Native with links, reduction off, what the link join alone is worth.
 4. Native with links and reduction on, the full design.
 

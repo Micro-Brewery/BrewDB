@@ -12,7 +12,7 @@ Under-reserving memory spills; over-reserving starves. Under-sizing a hash table
 
 ## 5.1.1 The three uses, and the class each is entitled to
 
-The rules below say which statistic changes which decision. They do not, on their own, say which class of statistic each decision is allowed to read, and without that a reader can reasonably conclude that a certified frequency synopsis licenses a sort elimination, which it does not. The missing column is the *use*, and there are three of them. `../planner-v2/04-facts-not-estimates.md` section 4.3 is the consuming side.
+The rules below say which statistic changes which decision. They do not, on their own, say which class of statistic each decision is allowed to read, and without that a reader can reasonably conclude that a certified frequency synopsis licenses a sort elimination, which it does not. The missing column is the *use*, and there are three of them. `../planner/06-cardinality-and-cost.md` section 06.7 is the consuming side.
 
 **Answer.** The statistic is the result. `COUNT(*)`, `COUNT(c)`, `COUNT(DISTINCT c)` on a dictionary column, `MIN` and `MAX` out of merged zone maps, a top-k group by out of a frequency synopsis. Entitled to `Exact` always, and to `Certified` only where the consumer can discharge the proof obligation and has a fallback for when it cannot. Never `Estimated`, never `Unknown`, in no mode and behind no setting.
 
@@ -38,7 +38,7 @@ The largest consumer, because it is the largest cost.
 - `COUNT(c)` from the row count minus the null count, which is exact per stripe and is why this is already free.
 - `MIN(c)` and `MAX(c)` from the merged zone maps, when the bounds are exact values rather than widened bounds, which the summary's flag says.
 - `COUNT(DISTINCT c)` from the dictionary when the class is exact, and **only** then. An estimated distinct count may never answer this query, and the class flag of document 03 section 3.3 exists so that the two cannot be confused by a caller.
-- The certified top-k group-by that `../storage-v3/11-certified-frequency-synopses.md` already specifies, with its proof obligation intact.
+- The certified top-k group-by that `../storage/05-statistics-and-certificates.md` already specifies, with its proof obligation intact.
 
 Every one of these keeps its fallback. That is the invariant of document 03 section 3.1 seen from the consuming end.
 

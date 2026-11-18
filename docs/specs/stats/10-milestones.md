@@ -54,7 +54,7 @@ Document 06. Observation everywhere, `EXPLAIN ANALYZE` with estimate, actual and
 
 ## What is not scheduled here
 
-**Tier 2, the bandit.** It belongs to `../engine-v2/`'s F10 and arrives with the seam registry's adaptive policy, not with this directory. Document 06 section 6.7 specifies what it would have to obey; it does not schedule it.
+**Tier 2, the bandit.** It depends on the seam registry's adaptive policy, which remains unimplemented. [Current policy status](../engine/12-adaptivity.md#123-policies-and-controls) Document 06 section 6.7 specifies what it would have to obey; it does not schedule it.
 
 **Learned models of any kind.** `../planner/06-cardinality-and-cost.md` section 06.6.
 

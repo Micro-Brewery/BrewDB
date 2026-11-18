@@ -84,7 +84,7 @@ The observation is that these queries build a hash table with tens of millions o
 
 **Build-side bloom or blocked-bloom filters are pushed to the probe side's scan** as a dynamic filter. Velox does this and reports a large win on selective joins. Combined with zone maps, a bloom filter pushed to a scan can prune whole row groups.
 
-**Robust Predicate Transfer from M4.** RPT is the 2024 line of work extending Yannakakis-style semi-join reduction to general acyclic and near-acyclic queries with a bounded number of transfer passes. The mechanism is a forward and backward pass of bloom filters along a spanning tree of the join graph, which reduces every relation to approximately its contribution to the final result before any join executes. On JOB and CEB the published wins are large and the reason is that it makes the plan much less sensitive to cardinality estimation error, which is the actual disease. This does very little for ClickBench, which has no joins, and it is most of what makes TPC-H, TPC-DS and JOB good rather than merely acceptable.
+**Predicate transfer and reduction.** The design uses key membership propagated along join relationships to reduce expensive intermediate results. PT is CIDR 2024 and RPT is SIGMOD 2025; RPT adds a valid transfer-tree construction and safe join-order checks. Current runtime filters, graph reduction and the specialized exact MIN/MAX reducer have different coverage from a general RPT scheduler. [Planner reduction contract](planner/08-predicate-transfer.md)
 
 **Join order is cost-based with a DP enumerator up to a size limit and a greedy heuristic past it.** Document 09.4.
 

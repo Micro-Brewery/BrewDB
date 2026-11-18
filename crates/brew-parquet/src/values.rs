@@ -141,14 +141,14 @@ impl Page {
                 // `Arc::ptr_eq` guard in `brew-exec`'s group operator exists to stop an aggregate
                 // treating them as one. Marking these stable would give wrong answers.
                 //
-                // What it costs is measured in `docs/specs/storage-v3/23`. Every fast path in that
+                // What it costs is measured in `docs/specs/perf/storage/23-the-parquet-quadrant-has-a-different-ceiling.md`. Every fast path in that
                 // operator gates on the flag, so grouping a string column read from Parquet hashes
                 // one string per row where the native reader hashes one per dictionary entry and
                 // then counts into a dense array. On `Referer` at ClickBench scale that is 81.0 M
                 // hashes against 19.7 M, and the grouping measures 33.9 times the CPU of the same
                 // grouping over the same rows out of the native file.
                 //
-                // The fix is not the flag either, and `docs/specs/storage-v3/24` measures why. Every
+                // The fix is not the flag either, and `docs/specs/perf/storage/24-where-the-repeats-are.md` measures why. Every
                 // `Referer` column chunk in that file is written `PLAIN_DICTIONARY, PLAIN, RLE,
                 // PLAIN`: the writer filled its megabyte dictionary page after about ten thousand
                 // of the row group's sixty thousand values and wrote the rest as plain bytes. So

@@ -5,24 +5,23 @@
 //! a database reads, and one directory per table under it holding that table's stripes, pages and
 //! statistics. One slot write publishes all of them, so a commit is atomic across tables.
 //!
-//! This version handles scalar columns; the file header has two generation slots so an unfinished
-//! replacement directory cannot hide the last complete one. See
-//! `docs/specs/storage-v3/12-many-tables-in-one-file.md`.
+//! Scalar and nested columns have persistent encodings; nested values currently use row byte
+//! strings. The header has two generation slots so an unfinished replacement directory cannot
+//! hide the last complete one. See
+//! `docs/specs/storage/01-file-layout.md`.
 //!
 //! # Parts and stripes
 //!
-//! A part is one appended chunk, which is a thousand rows, and it is the unit a scan decodes and
-//! hands to the pipeline. A stripe is sixty four parts, and it is the unit the directory describes
-//! and the unit the file is laid out in: one page per column per stripe, holding that column's
-//! sixty four part payloads end to end.
+//! A part is one appended chunk whose row count is recorded. Current execution vectors hold up to
+//! 8,192 rows. A stripe groups up to sixty four parts and is the unit the directory describes:
+//! one page per column per stripe, holding that column's part payloads end to end.
 //!
 //! The two are separate because they are sized by different pressures. A part wants to be small
 //! because it is a vector and vectors live in cache. A stripe wants to be large because everything
 //! the directory holds is per stripe and the directory is one buffer that has to be read and
-//! decoded before a single row can be answered. A hundred million rows of the hundred and five
-//! column ClickBench table is ninety seven thousand parts, and a directory with a page entry and a
-//! pair of bounds per part per column is several hundred megabytes, which is what made that load
-//! fail before this split existed. Sixty four parts to a stripe divides that by sixty four.
+//! decoded before a row of that table can be answered. A wide table with many small appended parts
+//! would repeat a page entry and bounds for every part and column. Grouping parts into stripes
+//! reduces that directory overhead while keeping part-level access in the separate index.
 //!
 //! Where the parts of a page start is not in the directory either, for the same reason. Each
 //! stripe writes one index page holding a length and a checksum per part per column, and a reader

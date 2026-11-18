@@ -14,7 +14,7 @@ What follows is the smallest thing that captures the value of feedback while kee
 
 **The test.** A read-only workload, run twice against the same file, produces byte-identical plans with byte-identical statistics provenance, in the same order, forever. If a design fails that test, it is not in this directory.
 
-**One clarification, because it looks like a violation and is not.** Document 04 says no query ever waits on a statistic: a statistic that is written but not yet resident returns `Unknown` for this statement and schedules its own load. So the first execution against a cold database can get a different plan from the second, once the load has landed. That is a fact arriving late, not a preference learned from a timing. The second plan is the one the data always justified and the first was made with part of the data unread, so the plan is still a function of the data and not of history. The consequence for the test above is procedural rather than substantive: a plan stability corpus warms the statistics service before it records, and `EXPLAIN` prints `Unknown` facts rather than hiding them, so that a diff caused by a cold load is attributable on sight. `../planner-v2/04-facts-not-estimates.md` section 4.4 is the planner side statement of the same rule.
+**One clarification, because it looks like a violation and is not.** Document 04 says no query ever waits on a statistic: a statistic that is written but not yet resident returns `Unknown` for this statement and schedules its own load. So the first execution against a cold database can get a different plan from the second, once the load has landed. That is a fact arriving late, not a preference learned from a timing. The second plan is the one the data always justified and the first was made with part of the data unread, so the plan is still a function of the data and not of history. The consequence for the test above is procedural rather than substantive: a plan stability corpus warms the statistics service before it records, and `EXPLAIN` prints `Unknown` facts rather than hiding them, so that a diff caused by a cold load is attributable on sight. `../planner/06-cardinality-and-cost.md` section 06.8 is the planner side statement of the same rule.
 
 ## 6.2 Three tiers, and only the first is on
 
@@ -26,7 +26,7 @@ They may be kept. They may **not** be committed as a side effect of the query th
 
 That restriction is what preserves the test in section 6.1. A read-only workload never crosses a commit boundary, so its plans never change. A workload that writes gets better statistics at the moment it writes, which is the moment its data changed anyway.
 
-**Tier 2, timing-derived preference. Off by default.** A contextual bandit over the registered alternatives at a seam, which is `../engine-v2/`'s `Policy::Adaptive` at F10, following Piece of CAKE. Choices are made from observed *timings*, which is the thing section 6.1 forbids by default and permits under a setting. Its rules are in section 6.7 and the first one is that it carries the replay guarantee `../engine-v2/16-milestones.md` already specifies: an adaptive run records its choices and re-running with them pinned reproduces it exactly.
+**Tier 2, timing-derived preference. Off by default.** This proposal follows Piece of CAKE and uses a contextual bandit over registered alternatives at a seam. The adaptive registry policy remains unimplemented. [Current policy behavior](../engine/12-adaptivity.md#123-policies-and-controls) Choices are made from observed *timings*, which is the thing section 6.1 forbids by default and permits under a setting. Section 6.7 describes the proposed replay requirement. The current engine's [runtime decisions](../engine/12-adaptivity.md#125-planning-and-execution-boundaries) have narrower implemented controls.
 
 ## 6.3 What is observed
 
@@ -79,7 +79,7 @@ Directly from memory grant feedback, which is the member of this family with the
 1. Only over alternatives that are all correct, at a registered seam. `crates/brew-seam` is where that registry lives.
 2. Never across the never-slower floor: an arm that has lost badly is not re-explored during a query whose plan has a known-good alternative.
 3. Every choice recorded, every run replayable by pinning, per F10's guarantee.
-4. `EXPLAIN` shows the choice and its provenance, default rule, pin, or policy, which `../engine-v2/04-modularity.md` already requires.
+4. `EXPLAIN` shows the choice and its provenance, default rule, pin, or policy, as described in [strategy registration](../engine/12-adaptivity.md#122-registry).
 5. **No published benchmark number is produced with tier 2 on unless the report says so in its header and also reports the pinned run.** `../bench/tpc-h/05-the-measurement.md` and `../15-brewdb-bench.md` are the governing rules; this clause exists because tier 2 is exactly the mechanism that makes a benchmark's second run flatter the engine.
 
 ## 6.8 What `EXPLAIN` has to show

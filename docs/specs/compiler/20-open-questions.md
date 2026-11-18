@@ -67,7 +67,7 @@ This folder settles the shape of the compiled engine, and these are the question
 
 ## Q8. How should the compiled engine consume encodings the storage layer has not built yet?
 
-**Why it matters.** Specializing to data facts is claim 3 of document 00. The facts it names include clustering by parent, sort order and value range, and those have to exist as certified facts. `../stats/` and `../storage-v3/` decide which facts get recorded and what they cost to maintain under updates.
+**Why it matters.** Specializing to data facts is claim 3 of document 00. The facts it names include clustering by parent, sort order and value range, and those have to exist as certified facts. `../stats/` and `../storage/` decide which facts get recorded and what they cost to maintain under updates.
 
 **What we believe.** Document 04's rule holds: a missing fact means the generic variant with no guard, correct and slower. The risk is organizational, not technical. The compiler's request list has to reach the storage work early enough to be scheduled.
 

@@ -13,7 +13,7 @@
 //! down.
 //!
 //! It is a declaration and not a measurement. It says what the table is supposed to look like, not
-//! what it currently does look like. `docs/specs/storage-v3/13-order-as-a-committed-fact.md` is the other
+//! what it currently does look like. `docs/specs/storage/05-statistics-and-certificates.md` is the other
 //! one, and the two want the same column list for different reasons.
 
 use std::fmt;

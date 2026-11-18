@@ -1,4 +1,4 @@
-//! Measures the bounded top count of `docs/specs/storage-v3/26` against the table it would replace.
+//! Measures the bounded top count of `docs/specs/perf/storage/26-counting-buckets-before-keys.md` against the table it would replace.
 //!
 //! Document 26 proposes answering `GROUP BY k ORDER BY COUNT(*) DESC LIMIT n` from hash bucket
 //! counts rather than from a table of every key, and projects what it would cost from document 25's

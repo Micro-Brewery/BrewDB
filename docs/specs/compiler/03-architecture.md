@@ -131,7 +131,7 @@ A list, because what is not on it is a call into the runtime.
 
 ## 3.8 Determinism
 
-The plan is a function of the query and the data facts, never of timing or history. That is the rule `../planner-v2/` settled and it holds here.
+The plan is a function of the query and the data facts, never of timing or history. That is the rule `../planner/` settled and it holds here.
 
 The compiled engine adds one kind of nondeterminism that is allowed, and says so. **Which backend compiled a pipeline depends on timing.** It must never change the result. Every backend must produce bit-identical results for the same QIR function. The guarantee is per function and per thread count. Parallel floating-point aggregation merges thread-local partials in an order that depends on which worker took which morsel, so at more than one thread `SUM(DOUBLE)` can differ in the last bits between runs, exactly as in DuckDB. Document 15 compares multi-threaded results as sets with that tolerance, and bit for bit at one thread. That includes floating point, where no backend may reassociate, contract into fused multiply-add, or use a different rounding than the interpreter. Document 15 is how that is checked on every commit. A query whose answer changes when it gets faster is the worst bug this engine can ship, and the architecture is built so that finding one is a matter of forcing a tier and diffing.
 

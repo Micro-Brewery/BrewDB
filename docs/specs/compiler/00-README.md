@@ -8,7 +8,7 @@ The research behind it is in `research-notes/`: five source files, 3,658 lines, 
 
 ## Why a second engine, and why now
 
-`../08-codegen.md` and `../planner-v2/10-specialization.md` treat compilation as a tier inside the vectorized engine. The argument cited the Bespoke OLAP ablation: basic generated code over a flat layout bought 1.26x on TPC-H and 0.57x on CEB, while the fully specialized engines bought 12.35x and 51.40x. On that reading compilation came third, behind encoded execution and fusion.
+The September codegen and planner proposals treated compilation as a tier inside the vectorized engine and prioritized encoded execution before compilation, using the Bespoke OLAP ablation. The consolidated [planner specialization](../planner/17-specialization.md) now records the implemented engines and backends and no longer infers a universal ordering from that ablation.
 
 That reading compared the table's corners. The table is a 2x2 of storage (flat or bespoke) against code (basic or optimized), and its sides say the opposite (document 01 section 1.10). Holding storage fixed, going from basic to optimized code multiplies by 4.1x to 24.5x. Holding code at basic, going from flat to bespoke storage multiplies by 1.9x to 3.7x `[derived]`. Three findings from the research this folder rests on turn that into a design.
 
@@ -95,17 +95,17 @@ Document 02 is where the 10x is either justified or not, benchmark by benchmark,
 
 ## What this folder does not change
 
-The storage format, the compression layer and `../graph/` link structures are inputs to this engine, not parts of it. The compiler reads facts from them and emits code against their decoders. Where a specialization needs a storage fact that does not exist yet, document 04 names it and it becomes a request to `../storage-v3/` or `../stats/`, not something the compiler works around.
+The storage format, the compression layer and `../graph/` link structures are inputs to this engine, not parts of it. The compiler reads facts from them and emits code against their decoders. Where a specialization needs a storage fact that does not exist yet, document 04 names it and it becomes a request to `../storage/` or `../stats/`, not something the compiler works around.
 
 The DuckDB compatibility surface is unchanged. SQL dialect, types, function semantics and error messages are what DuckDB does. Document 12 is the list of places where a compiler is especially likely to get that wrong.
 
 ## Relationship to the earlier codegen documents
 
-`../08-codegen.md` specified four tiers inside one engine: interpreted vectorized, fused kernels, Cranelift, and a speculative single-pass emitter. `../planner-v2/10-specialization.md` kept that and moved compilation to third in the order of work.
+`../08-codegen.md` and the former September planner proposal specified four tiers inside one engine: interpreted vectorized, fused kernels, Cranelift, and a speculative single-pass emitter. The consolidated [planner](../planner/17-specialization.md) replaces that historical inventory with the current compiled and vectorized paths.
 
-This folder replaces both for the compiled engine and leaves them in force for the first engine. The three disagreements, stated here so nobody has to find them:
+This folder owns the compiled engine's detailed design. The three differences from the historical proposal are:
 
-1. **The single-pass emitter is not speculative. It is the default backend.** The condition in `../planner-v2/10-specialization.md` section 10.7 was to build it only if a workload we care about spends a stated fraction of its time waiting for tier 2. The JOB measurement in document 02 meets that condition before a line of tier 2 exists: at Umbra's LLVM compile cost, compilation is 89% of the end-to-end time on the benchmark we are focused on.
+1. **The single-pass emitter is not speculative. It is the default backend where available.** The September proposal deferred it behind a compile-latency condition. Document 02 motivates the different priority; current platform and feature admission is recorded in [planner specialization](../planner/17-specialization.md#174-compiled-tiers).
 2. **Cranelift is not the tier-2 answer for latency.** It stays as the optimizing tier and as the bring-up backend. The CGO 2024 measurement puts it in the "cheap LLVM" band, not the single-pass band.
 3. **Fused kernels are not a tier.** In a compiled engine every pipeline is fused by construction. The precompiled vectorized kernels survive as the scan and decode layer below generated code and as the runtime library it calls. They are not a way to run a pipeline.
 

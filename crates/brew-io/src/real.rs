@@ -4,11 +4,9 @@
 //! in the buffer manager, or below it, in the kernel. What is here is the mapping from the
 //! interface in the crate root onto positional reads and writes, and nothing else.
 //!
-//! Direct I/O and io_uring are not here. `docs/specs/05-storage.md` says the layer ends up with two
-//! backends chosen by measurement at startup, because io_uring is a win at queue depth and a loss
-//! at low depth, and the Conviva result is the published case of somebody migrating to it and
-//! getting slower. Choosing between them needs a buffer manager to generate the depth and a
-//! workload to measure, and both arrive at M2.
+//! Direct I/O and io_uring are not here. `docs/specs/storage/10-memory-and-io.md` records the current
+//! positional access and worker-pool boundary. An additional backend needs a measured bottleneck
+//! and explicit lifetime, cancellation and error contracts.
 
 use std::fs::{File as StdFile, OpenOptions};
 use std::path::{Path, PathBuf};

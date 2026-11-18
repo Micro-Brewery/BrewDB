@@ -19,7 +19,7 @@
 //! per entry is 3.19 times less matching. Most of the leverage is in what comes back, though. An
 //! answer that carries codes instead of strings hands the operator above an integer key, and
 //! `GROUP BY` on that column costs 0.28 seconds against 4.5 for the same grouping done on the
-//! strings, measured in `docs/specs/storage-v3/18`, where query 29 is 35% of the suite.
+//! strings, measured in `docs/specs/perf/storage/18-the-dictionary-ends-at-the-first-function.md`, where query 29 is 35% of the suite.
 
 use std::borrow::Cow;
 use std::collections::HashMap;

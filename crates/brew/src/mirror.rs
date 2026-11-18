@@ -1,6 +1,6 @@
 //! Native mirrors of Parquet files: where they live, what they are called, and how one is made.
 //!
-//! Document 33 in `docs/specs/storage-v3` is the design. The binder reads a file through a mirror the
+//! `docs/specs/storage/09-external-files-and-mirrors.md` is the design. The binder uses a mirror the
 //! catalog holds and asks for one it does not, and this is what answers the ask: it finds the
 //! mirror on disk by its key or builds it, opens it, and hands the catalog its table.
 //!
