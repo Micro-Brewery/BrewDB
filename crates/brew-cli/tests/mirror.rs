@@ -1,4 +1,4 @@
-//! The Parquet mirror of document 33 in `docs/specs/storage-v3`, through the shell a person runs.
+//! The Parquet mirror of `docs/specs/storage/09-external-files-and-mirrors.md`, through the shell.
 //!
 //! A mirror is found by the environment the process starts with, so every test here runs the
 //! binary in a child with its own mirror directory rather than changing this process's environment

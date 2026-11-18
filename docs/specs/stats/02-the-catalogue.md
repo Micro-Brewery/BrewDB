@@ -6,34 +6,32 @@ Every statistic and every piece of metadata brewdb keeps, what class of truth it
 
 **Exact.** The number is the number. A count, a null count, a dictionary size, a minimum, a link's unmatched count. An operator may *answer* from it.
 
-**Certified.** The number is exact over part of the domain and carries a proven bound over the rest. The frequency synopsis of `../storage-v3/11-certified-frequency-synopses.md` is the model: 512 exact leading counts plus `omitted_max`. An operator may answer from it **only when it can discharge the proof obligation**, and must fall back otherwise.
+**Certified.** The number is exact over part of the domain and carries a proven bound over the rest. The frequency synopsis of `../storage/05-statistics-and-certificates.md` is the model: 512 exact leading counts plus `omitted_max`. An operator may answer from it **only when it can discharge the proof obligation**, and must fall back otherwise.
 
 **Estimated.** A number with no proof. Usable for a plan decision that has a cheap fallback; never usable to produce an answer.
 
 Every consumer interface returns the class along with the value, and `EXPLAIN` prints it. A planner that cannot tell an exact row count from a default guess produces bad plans that nobody can attribute, and the attribution is worth more than the accuracy.
 
-## 2.1.1 The shape of the return, and the fourth class
+## 2.1.1 The shared return type and unknown facts
 
-The three classes above are about what is written. A consumer also has to deal with what is not, so the interface carries one more class and two more fields, and all of it is defined here rather than in the planner so that `brew-optimizer`, `brew-phys` and `brew-exec` cannot each invent their own. `../planner-v2/04-facts-not-estimates.md` section 4.2 is the consuming side of this.
+The shared implementation is `brew_common::stat::Stat<T>`. A known value carries class and provenance; Unknown is a separate return variant, not another Class variant. Producers and consumers use this common type instead of defining a planner-specific Fact of floating-point values. [Implementation](../../../crates/brew-common/src/stat.rs), [planner consumption](../planner/06-cardinality-and-cost.md#062-fact-interface)
 
 ```
-Fact {
-    value:      f64,
-    class:      Class,
-    provenance: Provenance,
+Stat<T> {
+    Known { value: T, class: Class, provenance: Provenance },
+    Unknown,
 }
 
 Class {
     Exact,
-    Certified { bound: f64, direction: Bound },
+    Certified { bound: f64, direction: Direction },
     Estimated,
-    Unknown,
 }
 ```
 
 **Unknown** means nobody computed anything. Not written, not resident, or not applicable. It is not the same as `Estimated`, which means somebody computed a number and has no proof of it, and a consumer that conflates the two treats a missing statistic as a guess and produces a plan it cannot attribute. Document 04 says no query ever waits on a statistic, so `Unknown` is the normal answer for a fact whose load has just been scheduled, and it is the honest one.
 
-**`Bound`** says which side a certificate bounds. `AtMost` for a frequency synopsis `omitted_max`, `AtLeast` for a lower bound on a distinct count out of a sketch, `Within` with an epsilon for a quantile boundary.
+**`Direction`** says which side a certificate bounds. `AtMost` for a frequency synopsis `omitted_max`, `AtLeast` for a lower bound on a distinct count out of a sketch, `Within` with an epsilon for a quantile boundary.
 
 **`Provenance`** names the source rather than the value, and it is what `EXPLAIN` prints next to the class: `RowCount`, `ZoneMap`, `NullCount`, `Sketch`, `FrequencySynopsis`, `Quantiles`, `Dictionary`, `Sortedness`, `Distinctness`, `LinkHeader`, `DegreeDistribution`, `Sample`, `Default`, `Observed`, `Propagation`. Three of those are worth calling out. `Default` is how a hardcoded constant admits to being one, which is the only way a reader ever finds out that a plan was chosen on Selinger's fifth. `Observed` is a tier 1 correction out of document 06, and keeping it distinguishable from a measured statistic is what lets a reader tell a fact about the file from a fact about a previous execution. `Propagation` is what a number derived from two facts of different provenance says about itself, because naming either side would be picking one arbitrarily and a reader chasing a bad plan needs to know the arithmetic is where to look rather than the input.
 
@@ -122,6 +120,6 @@ That is the order the rest of the suppliers should arrive in. A statistic that i
 
 **Per-part anything new.** Section 2.2's arithmetic.
 
-**Full histograms of high-cardinality columns.** `../storage-v3/11` measured it: at one million ClickBench rows `UserID` has 898,913 distinct values, and the complete histogram is larger than the column. The certified leaders plus a bound is the answer and it is already the answer.
+**Full histograms of high-cardinality columns.** The [early frequency-synopsis evidence](../perf/storage/early-format-evidence.md#11-certified-frequency-synopses) recorded 898,913 distinct UserID values at one million ClickBench rows and found that a complete histogram could exceed the column. The current [certificate contract](../storage/05-statistics-and-certificates.md) retains bounded exact leaders and a proven omitted bound instead of assuming an unbounded histogram.
 
 **A statistic for a decision nobody makes.** Restated from the README because it is the rule that keeps this list from growing every time somebody has an idea: the catalogue's last column is mandatory, and an entry whose consumer is removed is removed with it.

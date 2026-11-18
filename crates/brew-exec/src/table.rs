@@ -958,7 +958,7 @@ const COMBOS: usize = 4096;
 /// could hand over. Put two columns together and the map is their product, most of which no row will
 /// ever land in, which is what [`COMBOS`] is small for.
 ///
-/// What it buys is measured in `docs/specs/storage-v3/24`. A Parquet reader hands `Referer` over as a
+/// What it buys is measured in `docs/specs/perf/storage/24-where-the-repeats-are.md`. A Parquet reader hands `Referer` over as a
 /// dictionary of about a hundred and twenty eight thousand entries covering a row group of four
 /// hundred and forty two thousand rows, and the rows a thread sees under one of those repeat a value
 /// three times over. Under [`COMBOS`] that key was hashed, probed and compared once a row; a map

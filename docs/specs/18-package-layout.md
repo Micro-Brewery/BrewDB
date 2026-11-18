@@ -120,7 +120,7 @@ The claim in document 00 is that the crate structure lets modern work be adopted
 
 The rule that the rest of this document keeps referring to, written down here because it was being cited before it was stated.
 
-**The engine does not depend on outside crates for anything it could write.** That is why `brew-compress` contains a Snappy and a zstd rather than a line in a manifest, why the hash in document `engine/06-hash.md` is a few hundred lines of xxh3 in the workspace, and why `engine/05-scan.md` rules out `io_uring` partly on these grounds. The rule is expensive and document `engine/05-scan.md` says so in as many words. What it buys is a build with a small attack surface, a compile time nobody else controls, and no day where a dependency's major version decides what the engine does next.
+**The engine does not depend on outside crates for anything it could write.** That is why `brew-compress` contains a Snappy and a zstd rather than a line in a manifest, why [executor hashing](engine/06-hash.md#65-hash-function) uses workspace primitives and [batched I/O](engine/05-scan.md#53-batched-io) uses the existing file and worker-pool interfaces. What it buys is a build with a small attack surface, a compile time nobody else controls, and no day where a dependency's major version decides what the engine does next.
 
 The rule is about the engine. It is not about the shell.
 

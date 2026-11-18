@@ -203,7 +203,7 @@ finalize:            n = Σ local counts (exact)          → publish size fact
 
 1. **The structure.** The hash table, sized exactly from the counted tuples.
 2. **The filters.** Min/max, then the Bloom or small filter (or none, if dropped), then any exact bitmap. Min/max goes to the dispatcher as well, which applies it to row-group zone maps before creating morsels (document 04, 4.4.2 step 1).
-3. **The size fact.** Tuple count, distinct count if cheap, directory bytes. This is an `Observed` fact in the `../planner-v2` vocabulary. It is used at runtime decision points only and never written back to the catalogue.
+3. **The size fact.** Tuple count, distinct count if cheap, directory bytes. A runtime measurement has its own provenance and scope under [the shared fact contract](../planner/06-cardinality-and-cost.md). It is used at runtime decision points only and never written back to the catalogue.
 
 The probe pipeline's runtime decision points read the size fact:
 

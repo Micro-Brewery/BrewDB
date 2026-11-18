@@ -18,7 +18,7 @@ The failure mode LEO's line documented is oscillation, a correction that makes t
 
 ## 1.2 The synopses
 
-**Misra-Gries**, *Finding Repeated Elements*. Already in the tree's design via `../storage-v3/11-certified-frequency-synopses.md`, and the reason that document matters more than its size suggests is the certificate: a value absent from the final candidate table occurs no more often than the number of decrement rounds, which converts a heavy-hitter sketch into something that can **prove** a top-k boundary and therefore answer a query instead of estimating one.
+**Misra-Gries**, *Finding Repeated Elements*. Already in the tree's design via `../storage/05-statistics-and-certificates.md`, and the reason that document matters more than its size suggests is the certificate: a value absent from the final candidate table occurs no more often than the number of decrement rounds, which converts a heavy-hitter sketch into something that can **prove** a top-k boundary and therefore answer a query instead of estimating one.
 
 **KMV**. Beyer, Haas, Reinwald, Sismanis and Gemulla, *On Synopses for Distinct-Value Estimation Under Multiset Operations*, SIGMOD 2007. The family `crates/brew-encoding/src/sketch.rs` implements. Its advantage over HyperLogLog for this project is the one its own module doc gives: the multi-column encoding chooser needed to know **which values two columns share**, not only how many distinct values each has, and KMV supports intersection and Jaccard while HLL supports cardinality and union. A join estimator wants the intersection.
 
@@ -44,13 +44,13 @@ The second transfer is the **validity certificate**. A foreign key that has been
 
 ## 1.5 The bandit line, and where it already lives
 
-**Piece of CAKE: Adaptive Execution Engines via Microsecond-Scale Learning**, 2026, already appears in `../engine/01-survey.md`, and `../engine-v2/` schedules it at F10 as `Policy::Adaptive`, a contextual bandit over the registered implementations at each seam, with a replay guarantee: an adaptive run records its choices and re-running with them pinned reproduces it.
+**Piece of CAKE: Adaptive Execution Engines via Microsecond-Scale Learning**, 2026, informed the earlier proposal for a contextual bandit over seam implementations. `Policy::Adaptive` remains unimplemented, and selecting it returns an error. [Current policy behavior](../engine/12-adaptivity.md#123-policies-and-controls)
 
 That is important for this directory because it means **the project has already decided how a learned choice may behave**: at a seam, over alternatives that are all correct, with its choices recorded and replayable. Document 06 does not invent a policy mechanism; it supplies the reward signal to the one that is already specified, and it obeys the replay rule that mechanism already carries.
 
 ## 1.6 What brewdb takes, and what it declines
 
-**Takes: the certificate pattern.** From `../storage-v3/11`. Every statistic in document 02 is classified exact, certified or estimated, and a certified one names the proof obligation that lets an operator use it as an answer.
+**Takes: the certificate pattern.** From `../storage/05-statistics-and-certificates.md`. Every statistic in document 02 is classified exact, certified or estimated, and a certified one names the proof obligation that lets an operator use it as an answer.
 
 **Takes: correction attached to a data property, not to a query.** From LEO. Document 06 writes back observed selectivities and observed join cardinalities keyed by column and predicate class, not by query text, and a query-text cache is explicitly excluded.
 

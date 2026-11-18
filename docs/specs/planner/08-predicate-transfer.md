@@ -1,89 +1,74 @@
-# Predicate transfer
+# Predicate transfer and exact reduction
 
-The strongest idea in the last few years of query processing research, the one that changes what a bad cardinality estimate costs, and the one that most directly serves `docs/specs/02-the-goal.md`'s second axis. It is stage 14, it runs after join ordering, and it is the reason document 06 is allowed to stay small.
+## 08.1 Problem and mechanism
 
-## 08.1 The idea
+A poor cardinality estimate can select joins that create a large intermediate result and discard most of it later. Predicate transfer uses qualifying join-key sets to filter related inputs before those expensive joins. Filters can travel across several relations even when the original predicate appears on only one.
 
-A join order is a bet on cardinalities. Document 06 says those cardinalities are wrong by orders of magnitude in every system that has been measured, and document 07 says the search is not the weak part. The natural conclusion is that the profitable move is not a better bet, it is **a plan whose cost is much less sensitive to the bet being wrong**.
+For example, a predicate on customer first yields qualifying customer keys. Those keys restrict orders; surviving order keys then restrict lineitem. A backward pass can also remove customers or orders that have no partner further along the query. This is a query-wide scheduling problem, distinct from a filter emitted by one hash join.
 
-Predicate transfer does that by making every relation smaller before any join runs. Before the join phase, push approximate semi-join filters around the join graph so each base table is reduced to roughly the rows that can actually contribute to the final answer. Then join. The intermediate results are small no matter what order they are joined in, and a join order chosen on a bad estimate costs a fraction rather than a catastrophe.
+The classic basis is Yannakakis: on an alpha-acyclic join query, exact semijoins from leaves to root and then root to leaves on a valid join tree remove dangling tuples. Normal joins then run on the reduced inputs. Predicate Transfer uses Bloom filters to make those membership checks cheaper, retaining false positives that the real joins subsequently reject. [Yannakakis and PT background](https://arxiv.org/html/2502.15181v1#S2), [Predicate Transfer](https://arxiv.org/abs/2307.15255)
 
-The classical root is **Yannakakis, 1981**: for an acyclic join query, a bottom-up pass of semi-joins followed by a top-down pass removes every dangling tuple, and the resulting join runs in time linear in input plus output. The reason it was never adopted in practice is that the semi-join passes themselves are expensive, you pay real joins to avoid real joins.
+## 08.2 RPT scheduling
 
-**Predicate Transfer**. Yang, Mo, Chandramouli, Pavlo et al., CIDR 2024, arXiv:2307.15255, is the modern form: run Yannakakis's two passes with **approximate** filters, specifically Bloom filters, instead of exact semi-joins. False positives are harmless because the real join afterwards removes them. The passes become cheap enough to be worth it, and the reported speedups on join-heavy workloads are large.
+Robust Predicate Transfer adds LargestRoot and SafeSubjoin. They address different sources of intermediate blowup. [RPT algorithms](https://arxiv.org/html/2502.15181v1#S3)
 
-## 08.2 Robust Predicate Transfer
+LargestRoot builds a maximum spanning tree of the weighted join graph. An edge's weight is the number of shared join attributes after equality normalization, not an estimated join cost. It starts at the largest relation; ties favor larger incoming relations. For an alpha-acyclic query, the resulting tree has the running-intersection property: relations containing each attribute form a connected subtree.
 
-**RPT**. arXiv:2502.15181, 2025, is the version to actually implement, and it fixes the two things that make the CIDR version hard to ship.
+The forward schedule processes children before parents, so selective inputs can narrow a large relation before it builds its outgoing filters. The backward schedule propagates the root's surviving restrictions toward the leaves. Merely orienting every edge from a smaller relation to a larger one can fail to pass a predicate from one branch to another.
 
-**It handles cyclic queries.** The CIDR formulation is stated for acyclic ones. RPT extends the guarantee to a broader class via **γ-acyclicity**, which is what makes it applicable to real schemas rather than only to the ones that happen to be trees.
+Exactness and scheduling are independent obligations. Even an exact bitmap on each edge does not establish full reduction if the tree is invalid, a direction is missing or a necessary step was skipped.
 
-**It gives a transfer order that is deterministic and defensible.** Two named pieces:
+## 08.3 SafeSubjoin and the guarantee
 
-- **LargestRoot**, which picks the relation to root the transfer at. The choice matters because the transfer is directional and rooting it badly wastes a pass.
-- **SafeSubjoin**, which decides which reductions are *safe* to apply, that is, which ones cannot remove a row that the final answer needs. This is the correctness core of the whole document and it is where an implementation will get it wrong if it treats every join edge as transferable. A `Single` join's right side is not transferable: reducing it does not reduce the output, because the output is one row per left row regardless. An outer join's null-producing side is not transferable for the same reason document 04's table forbids pushing a filter into it. SafeSubjoin is the general statement of the rule those two cases are instances of.
+SafeSubjoin checks whether a proposed subjoin can be connected in some valid join tree. It first builds the subjoin's maximum spanning tree, extends that tree across the full query and checks whether the extension is still a maximum spanning tree. Its role is to avoid an intermediate join that expands beyond what the final result needs.
 
-The reported result is about **1.5x geomean** improvement, and the number that matters more for this project, **RPT retains only 0.29% dangling tuples**, meaning the approximate passes get within a third of a percent of what exact semi-joins would have achieved. That is the empirical justification for using Bloom filters instead of exact semi-joins: the approximation is nearly free of cost in reduction power.
+It is not the rule for deciding whether pushing a predicate across an outer or single join preserves SQL results. Those semantic admission checks are separate and remain mandatory.
 
-## 08.3 Parachute, and what the numbers actually are
+Gamma-acyclic queries are a subset of alpha-acyclic queries. After full exact reduction, their connected binary join orders are safe. An alpha-acyclic query outside that subset can still have unsafe orders; general cyclic queries can benefit from RPT but do not inherit the same robustness guarantee. Bloom approximation retains residual work, so exact full-reduction bounds must not be asserted literally for arbitrary Bloom-filtered data. [Definitions and SafeSubjoin](https://arxiv.org/html/2502.15181v1#S3.S2)
 
-**Parachute**. arXiv:2506.13670, 2025, is the most useful paper in this area to read closely, because it publishes the baseline as well as its own result and the baseline is the thing brewdb builds first.
+## 08.4 Physical filtering
 
-Its reported figures on JOB: **1.54x** and **1.24x** on two configurations, at about **15% extra space** for precomputed structures. Its Bloom-filter predicate-transfer baseline is **1.26x**. So the honest reading, and the one that decides what to schedule:
+For a reduction `R semijoin S`, build membership from S's qualifying join keys, probe it with R, retain possible matches and derive any next-hop filters from R's surviving rows. Composite keys require a membership representation that preserves the relevant key tuple.
 
-**The plain blocked-Bloom predicate transfer is most of the win.** 1.26x of a 1.54x, for no extra storage, no precomputation, and no new on-disk structure. The remaining 0.28x costs 15% of the data size and a build step.
+The paper's DuckDB prototype inserts CreateBF and ProbeBF operators around scheduled inputs. CreateBF buffers chunks and constructs filters; ProbeBF performs vectorized membership tests and updates the selection. This is a research implementation, not evidence that every upstream DuckDB release runs the complete algorithm. [Prototype integration](https://arxiv.org/html/2502.15181v1#S4), [source](https://github.com/embryo-labs/Robust-Predicate-Transfer)
 
-So: build the Bloom version. Read the Parachute version and do not build it until there is a workload asking for it.
+Blocked Bloom filters reduce random memory accesses. The filter's sizing, hash scheme and false-positive rate are implementation and workload choices, not universal constants. Reuse compatible key hashing only when its equality and null rules match the join.
 
-Parachute also publishes the filter-sizing detail worth copying rather than re-deriving: an **8 KiB filter fits in L1**, and at **m = 2^16 bits with k = 2 hash functions** it holds roughly **5000 keys at about a 2% false positive rate**. Those are the constants to start from. `docs/specs/09-optimizer.md` and document 09 both want blocked Bloom filters, and blocked means one cache line per probe, which is what makes the filter cost a cache hit rather than k random accesses.
+## 08.5 What brewdb implements
 
-## 08.4 The 2026 position
+| Path | Planner and runtime | Scope |
+| --- | --- | --- |
+| Build-side runtime restrictions | `Sideways` wired by construction | Eligible joins and reachable scans after build completion |
+| Key-reach and semi rewrites | `reach`, `keys`, `semi` | Push restrictions into otherwise unreachable scans or grouped inputs |
+| Stored graph reduction | Graph links, key maps and row sets | Eligible verified relationships and preserved row identity |
+| Exact two-sweep reducer | `ConsistentExtremes`, `Reducer`, executor `consistent` | Eligible ungrouped MIN/MAX queries over acyclic integer equijoins |
 
-Three more results, because this area moved fast and the framing has shifted from "a trick" to "the default".
+The last path can avoid materializing the join entirely because MIN/MAX do not depend on how many partners duplicate a surviving value. It does not apply that reasoning to SUM or COUNT. The optimizer constructs a join forest using its GYO-based implementation, and the executor uses exact integer sets, with dense bitmaps and a hash set for keys outside the dense range. It is not an implementation of a general LargestRoot/SafeSubjoin Bloom scheduler. [Admission and tree](../../../crates/brew-optimizer/src/consistent.rs), [plan contract](../../../crates/brew-plan/src/reducer.rs), [execution](../../../crates/brew-exec/src/consistent.rs)
 
-**I Can't Believe It's Not Yannakakis!**. CIDR 2026. The title is the argument: the community has spent forty years explaining why Yannakakis is impractical and the modern re-derivations keep arriving at it.
+Rows are normally scanned children first. The upward sweep filters while scanning and publishes key sets to parents. The downward sweep revisits retained rows along paths needed by the requested extremes. The implementation also supports specific trailing-leaf schedules and late fetch of extreme values; those have explicit contracts and must not be replaced by an assumption that every input is reread twice.
 
-**Yannakakis+**. PACMMOD 3(3), 2025. A practical rewriting-based framework, reported as competitive with or better than DuckDB and Spark on graph and relational workloads.
+Graph membership can be exact without a Bloom false-positive rate. That proves membership on the eligible edge; complete query reduction still requires the valid schedule and applicable semantics. General joins without stored links can also use exact key sets, as the consistent reducer demonstrates. [Graph reduction tests](../../../crates/brew/tests/reduction.rs), [consistent tests](../../../crates/brew/tests/consistent.rs)
 
-**Bekkers, Neumann and Kemper**. PVLDB 18(8), 2025, on making semi-join reductions practical inside a real system, which is the engineering side of the same question.
+## 08.6 Work remaining
 
-The reason this cluster matters for brewdb beyond the speedups: it is the concrete mechanism behind what the *Still Asking* retrospective (PVLDB 18(12), 2025) names as the open problem. Robustness is not obtained by estimating better. It is obtained by making the plan care less.
+A general transfer planner would extract eligible regions, normalize equality classes and composite keys, construct a valid schedule, check join-order safety where required and express dependencies in plan data. Admission must account for outer joins, anti and single joins, null-safe equality, volatile expressions, limits and aggregation barriers.
 
-## 08.5 What it costs, and when not to do it
+It should choose per-edge membership from exact key sets, verified graph row sets and Bloom filters according to domain, coverage and cost. Stored links are an option, not a prerequisite for exact reduction. The existing specialized reducer and runtime filters are starting points, not proof that this general planner already exists.
 
-Predicate transfer is not free. It is extra passes over the base tables, filter construction, and filter probing, all before the first join emits a row. On a query where the joins were never going to be expensive, that is pure overhead, and the second axis of the parent spec says pure overhead on any query is a failure regardless of what it buys elsewhere.
+The baseline ordinary plan must remain available. Per-query evidence must include reduction work, intermediate rows and output size; no fixed speedup is promised by a bitmap or a paper result.
 
-So there is an escape hatch and it is the first thing to build, not the last:
+## 08.7 Gating and safe abandonment
 
-- **Below two equality join edges, do not transfer at all.** A single join does not have a graph to transfer around.
-- **Below a size threshold on the base tables, do not transfer.** Building a filter over ten thousand rows to save probing ten thousand rows is a loss.
-- **When the estimated reduction is small, do not transfer.** This is the one place in the folder where a bad estimate causes overhead rather than a bad plan, and the mitigation is document 09's: measure the first filter's actual selectivity at runtime and abandon the transfer if it is not reducing anything.
+A scheduled pass costs scans, filter construction and possible materialization. A single-table query has no transfer work. Small or weakly selective regions may be better served by ordinary joins and their existing runtime filters.
 
-**ClickBench gets nothing from this document.** ClickBench is 43 single-table queries over `hits`; there is no join graph. Predicate transfer is worth zero there and must therefore cost zero there, which the two-edge minimum guarantees by construction. Say this out loud because axis 1 of the project is a ClickBench number and this document does not move it, its workloads are TPC-H, TPC-DS and JOB, all of which are in `querybrew`.
+A relation with no local predicate can still be selective because an earlier reduction removed keys, or because unmatched rows exist. Therefore absence of a local predicate is not a sufficient rule for skipping every outgoing edge.
 
-## 08.6 How it is expressed, given the layer rule
+A membership filter built from only a prefix of its producer is unsafe: it can reject keys that occur later. A safe abort discards that incomplete filter and falls back to no restriction, or stops applying an already complete filter to remaining probe rows. A partial bitmap must not be mistaken for the full qualifying set.
 
-`cargo xtask layers` puts `brew-optimizer` at rank 11 and `brew-exec` at rank 12, so the optimizer cannot name an executor type. Predicate transfer is a runtime mechanism decided at plan time, which makes this the document where that constraint bites hardest.
+Abandonment may weaken a prefilter before a real join because false positives are allowed there. It may not weaken the exact `Consistent` reducer while still using its survivors as the final MIN/MAX answer. That would remove the proof that made eliminating the join valid.
 
-The answer is the same one document 09 uses: **the plan carries an annotation and the executor interprets it.** The optimizer emits, into the plan, a transfer schedule, which relation builds a filter on which key, which relations probe it, and in what order, as plan data. `brew-exec` reads it and does the work. The optimizer never names a filter implementation, a hash function or a bit width; it names a column, a direction and a position in the schedule.
+## 08.8 Diagnostics and measurement
 
-This has a pleasant side effect that is worth the constraint: the transfer schedule is part of the plan's textual form, so it round-trips through the printer and parser like everything else, and a transfer schedule is testable as text in and text out with no executor involved.
+For each edge, record eligibility, key representation, direction, filter size, rows tested and retained, skipped parts and any fallback. Distinguish a predicate merely wired from one that was actually consumed.
 
-Two further implementation notes:
-
-- **Reuse the hashes.** The join already hashes its keys to 64 bits. A Bloom filter built from a different hash of the same column is a second hash computation for no benefit. Take slices of the existing 64-bit hash for the k probes, which is what document 09 also assumes.
-- **Build it with document 04's equality classes.** The transfer graph is the join graph with equality-class edges, which is the same structure section 04.4's transitive predicates already builds. Transitive predicates are the exact, free, plan-time case of exactly this idea; predicate transfer is the approximate, runtime, whole-graph case. They should share the code that computes the classes and they should be built in that order, exact first, approximate second.
-
-## What we should take from this document
-
-Predicate transfer reduces every base table before any join runs, which makes the cost of a plan much less sensitive to a wrong cardinality estimate. That is the robustness answer, and it is why document 06's estimator is allowed to be small.
-
-Implement RPT rather than the CIDR formulation: LargestRoot for the transfer root, SafeSubjoin for which reductions are safe, γ-acyclicity for cyclic queries. SafeSubjoin is the correctness core and `Single` joins and outer-join null-producing sides are its obvious instances.
-
-Blocked Bloom filters are most of the win, 1.26x of Parachute's 1.54x, at zero extra storage, so build that and stop. Start from m = 2^16, k = 2, 8 KiB to stay in L1, about 5000 keys at 2% false positive.
-
-Two equality join edges minimum, a base-table size floor, and a runtime bail-out when the first filter does not reduce. ClickBench must pay exactly nothing for this document.
-
-The schedule is a plan annotation because `brew-optimizer` cannot see `brew-exec`, which also makes it testable as text.
-
-Build it with document 04's equality classes: the exact plan-time case first, the approximate runtime case second, sharing one graph.
+Correctness checks compare ordinary execution with each admitted reduction path, including nulls, duplicate keys, missing partners, stale links, empty results and cyclic rejection. Performance checks include cases where almost every row matches, so overhead is visible. Use separate counters for bytes read and rows removed; filtering after decoding is different from skipping a page. [Testing](12-explain-and-testing.md), [measurement workflow](14-checklist.md)

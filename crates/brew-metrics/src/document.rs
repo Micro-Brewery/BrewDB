@@ -562,7 +562,7 @@ pub struct Resource {
     /// what an operator registers, which in practice is hash aggregate group tables and sort
     /// buffers, and what is not counted is string materialisation, decode buffers and the reader's
     /// page cache. So this is a lower bound on the process and on some query shapes it is a very
-    /// loose one: `docs/specs/storage-v3/21` measures ClickBench q23 at 712 MiB resident while this field
+    /// loose one: `docs/specs/perf/storage/21-what-the-memory-counter-cannot-see.md` measures ClickBench q23 at 712 MiB resident while this field
     /// reports 0.4 MiB for the same statement, and the suite's peak resident set exceeds the
     /// maximum of this field across the run by 774 MiB.
     ///

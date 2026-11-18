@@ -51,7 +51,7 @@ impl Default for Config {
             threads,
             query_timeout: None,
             read_only: false,
-            // On unless the process was told otherwise. See `docs/specs/storage-v3` document 33.
+            // On unless disabled. See `docs/specs/storage/09-external-files-and-mirrors.md`.
             parquet_mirror: std::env::var_os("BREW_PARQUET_MIRROR")
                 .is_none_or(|value| value != "0"),
             mirror_rows: std::env::var("BREW_MIRROR_ROWS")
@@ -143,7 +143,7 @@ impl Config {
     }
 
     /// Whether a Parquet file read directly is decoded once into a native mirror and read from that
-    /// afterwards, which is document 33 in `docs/specs/storage-v3`.
+    /// afterwards, as described in `docs/specs/storage/09-external-files-and-mirrors.md`.
     ///
     /// On by default and off in a process started with `BREW_PARQUET_MIRROR=0`.
     #[must_use]

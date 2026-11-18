@@ -6,8 +6,9 @@
 //! the invariant that makes it sound, and the lint in the workspace manifest is what turns that
 //! into a build failure rather than a habit.
 
-//! What is here today is [`MemoryTable`], which is the M0 answer to where rows live. The format
-//! itself is M2 work and it replaces the inside of that type rather than the shape of it.
+//! [`MemoryTable`] and the hot/frozen stripe, delete-vector and undo structures define row storage
+//! and visibility primitives. `brew-native` owns persistent pages and directories. Their current
+//! contracts are consolidated in `docs/specs/storage/00-README.md`.
 
 pub mod arena;
 pub mod count;

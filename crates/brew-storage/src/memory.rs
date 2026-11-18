@@ -88,10 +88,9 @@ type Listed = Option<Arc<[(Value, u64)]>>;
 
 /// How many rows one row group holds.
 ///
-/// DuckDB's number, and what `docs/specs/storage-v2/` is designed around, so a table in memory and a table
-/// in a file are cut the same way and a checkpoint is not also a re-layout. It is exactly 120
-/// [`VECTOR_SIZE`] chunks, which is not required by anything here and does mean a group filled by a
-/// loader that hands over full chunks holds a whole number of them.
+/// This memory-table row group holds fifteen current [`VECTOR_SIZE`] chunks. Native stripes and
+/// the mutable/frozen stripe directory have separate granularity contracts, described in
+/// `docs/specs/storage/01-file-layout.md`; this constant does not define their on-disk layout.
 pub const ROWS_PER_GROUP: usize = 122_880;
 
 /// One group's columns, each the full height of the group.

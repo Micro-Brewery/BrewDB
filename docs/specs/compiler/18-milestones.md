@@ -17,8 +17,8 @@ Four things this folder does not own gate some of its milestones. Each is named 
 | Needed by | What | Owner | If it is late |
 |---|---|---|---|
 | C6 | exact row-id bitmaps through stored links (G3, G4 of `../graph/10-milestones.md`) | `../graph/` | C6 uses Bloom filters only for reduction. The JOB reduction factor in document 02 section 2.9 is then measured with Bloom filters and the exact-bitmap gain becomes a later delta |
-| C6, C7 | per-column facts: dictionary size, value range, null count, sort and cluster flags, exposed with an exactness class | `../stats/`, `../storage-v3/` | the physical planner of document 04 treats the fact as `estimated`. The generated code is the generic variant with no guard. Correct, slower |
-| C7 | dictionary-coded strings visible to the scan kernel as codes plus a dictionary pointer | `../storage-v3/` | compiled LIKE runs on decoded strings. The C7 gate probably fails, and document 20 question Q3 becomes urgent |
+| C6, C7 | per-column facts: dictionary size, value range, null count, sort and cluster flags, exposed with an exactness class | `../stats/`, `../storage/` | the physical planner of document 04 treats the fact as `estimated`. The generated code is the generic variant with no guard. Correct, slower |
+| C7 | dictionary-coded strings visible to the scan kernel as codes plus a dictionary pointer | `../storage/` | compiled LIKE runs on decoded strings. The C7 gate probably fails, and document 20 question Q3 becomes urgent |
 | C11 | in-place updates, an OLTP index, a group-commit log | `../engine-v4/` | C11 measures statement overhead only (instructions from cache lookup to first index probe). The throughput target waits |
 
 ## 18.2 C0: measure before building

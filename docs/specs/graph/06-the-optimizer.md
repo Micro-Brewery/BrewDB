@@ -1,6 +1,6 @@
 # 6. The optimizer
 
-`crates/brew-optimizer/src/lib.rs` is 461 lines and there is no cost model, no table statistics and no join reordering in it. That is the constraint this document is written under, and it is a more important constraint than any preference about how the decision *should* be made. A design that needs a good cost model to be fast is a design that is not fast yet.
+This is the graph-layer design from September. The current optimizer has catalog facts, bounded DPccp join ordering, runtime filters and specialized exact reduction. The consolidated [planner](../planner/00-README.md) identifies implemented coverage; the passes and gates below are design contracts where not yet implemented generally.
 
 ## 6.1 The decision, in the order it is made
 
@@ -24,7 +24,7 @@ Exactly four numbers per relationship, all of them recorded at build time in the
 
 All four cross the interface as `Fact` values with class `Exact` and provenance `LinkHeader`, per `../stats/02-the-catalogue.md` section 2.1.1, and so does the output cardinality derived from them. That is worth being fussy about at the boundary. An exact join cardinality is the single most valuable number in the whole catalogue, because join cardinality is where every cost model in the literature goes wrong by orders of magnitude, and handing it to the planner as a bare number would let it be mistaken for an estimate two layers later. It has to arrive carrying its class, and the physical planner's cost comparison has to be able to see that one side of the comparison is not a guess.
 
-What is still estimated is the selectivity of a predicate on the parent table, which decides whether a reduction pays. Three sources, in order of quality. The frequency synopses of `../storage-v3/11-certified-frequency-synopses.md`, which are exact for leading values and carry a certified bound for the rest. The zone maps, which bound a range predicate per part and so bound a selectivity by counting the parts that survive. And a default, which is a guess, and which is recorded as a guess in `EXPLAIN` so a bad plan is attributable.
+What is still estimated is the selectivity of a predicate on the parent table, which decides whether a reduction pays. Three sources, in order of quality. The frequency synopses of `../storage/05-statistics-and-certificates.md`, which are exact for leading values and carry a certified bound for the rest. The zone maps, which bound a range predicate per part and so bound a selectivity by counting the parts that survive. And a default, which is a guess, and which is recorded as a guess in `EXPLAIN` so a bad plan is attributable.
 
 ## 6.3 The floor
 
@@ -46,7 +46,7 @@ A semi or anti join over a verified relationship is always the link join, becaus
 
 Given the join graph after pass two, decide which edges to reduce and in what order.
 
-The full algorithm is the Yannakakis shape: build a join tree, pass semi-joins bottom up, pass them top down, then join. Robust Predicate Transfer's contribution is that the tree must be chosen to guarantee full reduction, which its LargestRoot does with a maximum spanning tree over the weighted join graph, and that a join order has to be checked for safety when the query is not γ-acyclic. brewdb takes LargestRoot's tree construction directly, and it gets the full reduction guarantee more easily than RPT did because the reduction is exact rather than Bloom-approximate, per document 05 section 5.4.
+The full algorithm is the Yannakakis shape: build a valid join tree, pass semijoins bottom up and top down, then join. RPT's LargestRoot constructs a maximum spanning tree whose weights count shared join attributes; SafeSubjoin checks intermediate-size safety of candidate join orders. Exact membership does not remove the need for a valid tree and complete schedule. Current brewdb's Consistent MIN/MAX reducer uses its own GYO-based tree construction and exact key sets; there is no general LargestRoot/SafeSubjoin scheduler across all joins. [Reduction coverage and guarantees](../planner/08-predicate-transfer.md)
 
 What brewdb adds is a gate, because a full reduction on a query where everything joins is pure overhead. Three tiers:
 
@@ -60,9 +60,9 @@ The learned gating in the selective-Yannakakis work reports 4.4x end-to-end on D
 
 ## 6.6 Join order
 
-Reduction makes join order matter less, which is the argument of both *Debunking the Myth of Join Ordering* and *One Join Order Does Not Fit All*: after every table has been reduced to its contributing rows, the intermediate sizes are bounded by the output and the orderings differ by much less. That is convenient, because brewdb has no join reordering at all.
+Complete reduction can make safe join orders less sensitive to estimates. Exact edge filters alone do not give that result, and general cyclic queries do not inherit the acyclic guarantee. brewdb already uses bounded DPccp with greedy fallback; it must not weaken that policy on the assumption that every input was fully reduced.
 
-The position this directory takes is therefore: build the reduction first and the reordering second, and measure the reordering's remaining value on the reduced plans rather than on the unreduced ones. It is entirely possible that the measured value of a cost-based join enumerator, after full reduction, is small enough on TPC-H to move it behind other work. It will not be small on JOB. `../planner/07-join-ordering.md` remains the specification for when it is built; this document only claims the order to build things in.
+Evaluate additional reduction and search work against the existing implementations, recording exact-path coverage, intermediate sizes and per-query time. The current policy and remaining search work are specified in [join ordering](../planner/07-join-ordering.md).
 
 ## 6.7 What `EXPLAIN` has to show
 

@@ -39,7 +39,7 @@ Two facts about the tree as it stands at `97a146a2` shape everything below.
 
 Both are nine-line scaffolds at `97a146a2`. `brew-ir` (rank 2) is described as "the typed SSA expression IR that all four execution tiers share", and `brew-jit` (rank 4) as "fused kernels, Cranelift lowering and the compiled code cache". Both come from `../08-codegen.md`'s four-tier design, which document 00 replaces for the compiled engine.
 
-**Both scaffolds are deleted when `brew-qc-ir` lands at C1.** Keeping them would leave two crates whose descriptions promise an architecture the tree no longer has. Fused kernels in the first engine, if `../planner-v2/10-specialization.md` still wants them, belong in `brew-kernels` or `brew-exec`, not in a crate named for a JIT. The workspace manifest loses two lines and gains eleven.
+**Both scaffolds are deleted when `brew-qc-ir` lands at C1.** Keeping them would leave two crates whose descriptions promise an architecture the tree no longer has. Vectorized fused kernels belong in `brew-kernels` or `brew-exec`; the consolidated [specialization design](../planner/17-specialization.md) distinguishes them from compiled tiers. The workspace manifest loses two lines and gains eleven.
 
 The name `brew-qc-ir` and not `brew-ir` is deliberate. The first engine may yet grow an expression IR of its own, for fusing kernels, and the two should not be confused. QIR is a pipeline IR with loops, memory and calls. It is not an expression IR.
 

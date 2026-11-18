@@ -1,109 +1,68 @@
-# Measurement
+# Measurement and verification
 
-This document is not a layer. It is the machinery every layer's gate depends on, and it is written separately because the gates in documents 03 through 12 all assume numbers that nothing currently produces.
+## 13.1 Query metrics
 
-The rule from document 00 is that a layer is done when it is measured on real data against DuckDB and ClickHouse and the number is better. That rule is only enforceable if the measuring is real, so this is what has to be true of `querybrew` and `brewdb-testing` for the rest of the directory to mean anything.
+`brew-metrics::Document` is the versioned query report. Schema 1 records SQL identity, engine and machine metadata, settings, outcome, phase timing, resource totals, estimates, strategy choices, pipelines and operators. Operators and pipelines are flat records with ids and dependencies. Warnings are derived from the recorded data. [Document schema](../../../crates/brew-metrics/src/document.rs), [report assembly](../../../crates/brew-metrics/src/report.rs), [warnings](../../../crates/brew-metrics/src/warn.rs)
 
-## 13.1 What exists in `querybrew`
+`Watched` wraps sources, streams and sinks. It records row counts, elapsed spans, optional CPU charges and slow-path counter deltas. `Driver` records the work of driving a pipeline and its parallel execution. Counter coverage depends on the producer, so a zero byte or CPU field needs its instrumentation context. [Operator wrapper](../../../crates/brew-pipeline/src/watch.rs), [counters](../../../crates/brew-metrics/src/counters.rs), [driver accounting](../../../crates/brew-metrics/src/driver.rs)
 
-2196 lines across nine files and the shape is good.
+## 13.2 Shell and SQL interfaces
 
-`Engine` is a trait with `name`, `version`, `can_run`, `load` and `run`. `can_run` is there because brewdb cannot run a query and a harness that discovered that by timing a failure would report a very good number for a query that did nothing. `DuckDB` is implemented as a subprocess driven through its binary. `Brew` is a unit struct that declares it cannot run.
+Run the shell from the repository root to record JSONL alongside results.
 
-`Suite` describes `smoke`, `clickbench` and `tpch`, each with what it needs, whether it is comparable to a public board, and a note saying what it is and is not for. The notes are the good part: `smoke` says any figure from it is labelled smoke and goes nowhere near a README, and `clickbench` says it is run to the official rules so the number is comparable and is reported as both the official combined metric and the raw sum because the sum is diagnostic and the combined is comparable.
+```sh
+mkdir -p target/engine-observation
+cargo run --release -p brew-cli --bin brew -- \
+  -batch --metrics target/engine-observation/query.jsonl :memory: \
+  "EXPLAIN ANALYZE SELECT sum(i) FROM range(100000) AS t(i)"
+```
 
-`Distribution` holds a full sample rather than a single number, with a ClickBench convention constructor and a median constructor, and it exposes the quartiles, the interquartile range, the relative interquartile range and a `publishable` predicate that refuses a number too noisy to publish. `Runs::collect` drives the cold and hot runs.
+The shell appends one metrics document per measured execution. `EXPLAIN` prints the plan and `EXPLAIN ANALYZE` executes it with runtime information. `QueryResult::metrics()` exposes the execution document through the Rust API. `brew_statement_metrics()` and `brew_write_metrics()` expose the statement ring and bulk-write measurements through SQL. [Shell metrics](../../../crates/brew-cli/src/shell.rs), [result metrics](../../../crates/brew/src/result.rs), [SQL metrics tables](../../../crates/brew-exec/src/writemetrics.rs)
 
-`memory.rs` samples peak resident set. `fleet.rs` has `Role::{Reporting, Regression, Correctness}` with `may_publish` returning false for every machine the project owns.
+## 13.3 End-to-end timing
 
-That is a harness that has been thought about. What follows is what it does not have.
+Querybrew is the sibling Python repository used by `cargo xtask bench clickbench` and `cargo xtask bench tpch`. The wrapper builds the release shell and resolves its configured binary into a fresh run directory under `target/querybrew`. The defaults select all 43 ClickBench queries and all 22 TPC-H SF10 queries. [Runner wrapper](../../../xtask/src/benchmark.rs), [current runner contract](../15-brewdb-bench.md#current-runner)
 
-## 13.2 The brewdb engine
+The adapters report client elapsed time and any supported engine timers. Querybrew does not automatically consume the per-operator metrics document, enforce historical cross-checks or generate the proposed attribution ledger. Preserve `--metrics` captures separately when investigating operators. [Integration limits](../15-brewdb-bench.md#current-runner)
 
-`Brew` has to become a real engine and the decision that matters is in-process or subprocess.
+## 13.4 Resources
 
-It is a subprocess, driven through the `brew` CLI binary exactly as DuckDB is driven through its binary. The reason is fairness: `engine.rs` already runs a fresh process per query and already documents the consequence, which is that hot means page cache warm rather than buffer pool warm. Running brewdb in-process while running DuckDB as a subprocess would give brewdb a free process start, a warm allocator and a warm buffer pool on every hot run, and it would produce a flattering number that is not comparable with anything. A harness whose own engine is a special case is a harness that gets edited on the day it produces a bad number, which section 2.1 of document 02 already said.
+Operator reservation totals measure accounted retained state. Process RSS also includes native caches, mappings, allocation overhead and retained pages. Peak reservation and peak resident memory must be reported independently. Driver wall time, summed operator wall time, worker CPU and process CPU also have different scopes. [Reservation accounting](../../../crates/brew-common/src/memory.rs), [resource fields](../../../crates/brew-metrics/src/document.rs), [parallel timing](../../../crates/brew-pipeline/src/parallel.rs)
 
-The consequence is that `brew-cli` has to be good enough to be benchmarked through: it has to read a query from an argument, execute it, and exit without printing a hundred million rows to a pipe. DuckDB's ClickBench scripts handle this by sending output to null, and brewdb does the same, with the important caveat that an engine which optimizes away work because the output is discarded is cheating. Results are fully materialized and then dropped, and there is a test asserting that the row count is what it should be, run separately from the timing.
+## 13.5 Bytes
 
-`can_run` stops being a constant and becomes per suite, because after 2b brewdb can run `smoke` and cannot run `clickbench`, and after 2d it can run both. That is the honest representation of the staged state document 05 section 5.2 describes, and it means the report says unable to run rather than showing a blank or a zero.
+Capture requested reads, bytes decoded and spill writes where the relevant path supplies those counters. OS page-cache reads and mapped faults can require external observation. A zero operator byte field is insufficient evidence that no memory or file data was accessed. Batched I/O cost also depends on whether a measurement counts queue submission or completion. [I/O counters](../../../crates/brew-io/src/pool.rs), [Parquet reads](../../../crates/brew-parquet/src/reader.rs), [scan](05-scan.md#53-batched-io)
 
-## 13.3 The other three engines
+## 13.6 Local checks
 
-**ClickHouse** as two rows, per document 02 section 2.2: `clickhouse local` for the load-and-go category and a real server with the official ClickBench `create.sql` and its sorting key for the tuned category. Both are subprocess-driven. The server one needs a start and stop discipline and a check that the server is warm before the cold run, which is a contradiction that has to be resolved explicitly: the cold run means the page cache is dropped, and dropping the page cache under a running ClickHouse server means the server's own caches are also cold, which is the right comparison as long as it is stated.
+Operator and representation tests are colocated with their implementations. The workspace provides checks for dependency ranks, row loops, flattening, row ids, seam boundaries, formatting and prose.
 
-**DataFusion** through its CLI binary, which is the fairest available control for whether a difference is Rust or is brewdb.
+```sh
+cargo xtask style
+cargo xtask layers
+cargo xtask rowloop
+cargo xtask flatten
+cargo xtask rids
+cargo xtask seams
+cargo fmt --all --check
+```
 
-**Polars** through a small Python driver in `sink` mode, only on suites where a dataframe expression is a faithful translation of the SQL, and mainly for the out-of-core comparison in document 10 section 10.11.
+Target tests at the changed crates and affected normal entry points. The exact full regression environment, MSRV and corpus requirements for PR delivery are maintained in [AGENTS.md](../../../AGENTS.md). [xtask commands](../../../xtask/src/main.rs)
 
-All four are pinned by exact version, and the version string appears next to every number, which the `Engine` trait already requires.
+## 13.7 Performance investigations
 
-## 13.4 CPU seconds
+Use querybrew's `benchmark.py` for the workload and `perf.py doctor`, `perf.py record` and `perf.py report` to establish available events and inspect supported query profiles. Retain resolved settings, actual SQL variants, binary hashes, revisions and per-query samples under `target/querybrew`. Profiling repeats warm queries and can change the execution conditions from the original symptom. [Investigation requirements](../../../AGENTS.md), [benchmark integration](../15-brewdb-bench.md)
 
-Document 02 section 2.5 says CPU seconds is the axis that decides whether this project is real, because wall clock ratios can be bought with threads and a ten times wall clock win at eight times the CPU is a scheduling result rather than an engine result. Nothing currently measures it.
+A report includes the whole affected suite, per-query medians and IQRs, failures, slower queries and measured limitations. Existing dated evidence remains under [perf](../perf/README.md). Targets in an old milestone or a paper do not establish a current result.
 
-For a subprocess it is user plus system time across every thread of the child, which the operating system reports at wait time. On Linux and macOS that is `getrusage` with `RUSAGE_CHILDREN`, or equivalently the fields `wait4` fills in, declared as an `extern "C"` binding in `querybrew` since it is a small and stable interface. On Windows it is `GetProcessTimes` against the child handle.
+## 13.8 PR regression
 
-The cross-check is `/usr/bin/time`, which reports the same numbers from a different source, run once per suite rather than per query. Two independent sources agreeing is what makes a number trustworthy, and a mismatch is a bug in the harness rather than in the engine.
+For a requested PR, run `cargo xtask ci --full` with the workflow environment and the sibling compatibility harness. The gate must reach corpus and MSRV. Run both required querybrew benchmark suites on the merge base and final candidate sequentially under the same data and settings. Follow the actual hosting provider's CI for the pushed candidate. The configured remote determines the service. [PR delivery rules](../../../AGENTS.md), [CI environment](../../../.github/workflows/ci.yml)
 
-Peak resident set is already sampled by `memory.rs`, and `getrusage` also reports a maximum resident set for the child, so the same cross-check applies there and the existing sampler becomes the higher-resolution source rather than the only one.
+`cargo xtask bench` without a suite runs the front-end microbenchmark. Its use as a smoke check verifies that the apparatus executes, while end-to-end performance comes from the explicit suite commands. [Command dispatch](../../../xtask/src/main.rs)
 
-## 13.5 Bytes read
+## 13.9 Compatibility
 
-Also required by document 02 section 2.5 and also unimplemented, and it is the measurement that catches a pruning bug that would otherwise be invisible, per document 05 section 5.10.
+`brewdb-testing` is a sibling checkout and supplies differential compatibility tests against the pinned official DuckDB. The full local gate must link this checkout's `brew` and run this checkout's shell through `BREW_COMPAT_BREW`. Engine settings and disabled rewrites used by a test are part of the input. [Harness integration](../14-brewdb-compat.md), [gate requirements](../../../AGENTS.md)
 
-For brewdb the number comes from inside, counted in `brew-io` where every read passes through one trait, which is the interception shim section 16.5 of the parent spec describes. That is exact and it costs nothing.
-
-For the other engines there is no shim, so it comes from the operating system: on Linux, the `read_bytes` field of `/proc/<pid>/io` for the child, sampled just before the child exits. That counts bytes actually fetched from block devices rather than bytes requested, which is the right quantity for a cold run and is not the right quantity for a hot one, where the page cache serves everything and the number is near zero. So bytes read is reported for cold runs only and the report says so.
-
-Comparing brewdb's internal count against its own `/proc` count on a cold run is another two-source cross-check and it validates the shim.
-
-## 13.6 The microbenchmarks
-
-Every layer document specifies a microbenchmark group: `kernels` in document 03, `expressions` in document 04, page decode and pruning in document 05, hash build and probe in document 06, grouped aggregation in document 07, join probe in document 08, sort and top-N and window in document 09, scaling curves in document 10, planning time and q-error in document 11, and the worst-case table in document 12.
-
-Current microbenchmarks live in xtask, while whole-query measurements run through the sibling querybrew project. The ledger in document 02 section 2.8 is a design requirement for explaining each layer's contribution; current querybrew does not supply the historical Rust suite/ledger implementation.
-
-That means `querybrew` gains a dependency on `brew` as a library, alongside driving it as a subprocess for whole-query work. Those are two different uses and they coexist: whole-query numbers are subprocess numbers for fairness, and microbenchmark numbers are in-process because a microbenchmark of a comparison kernel has no meaningful process to start.
-
-The microbenchmark driver has to handle the things a microbenchmark harness handles, and since there is no `criterion` under the dependency rules, they are written: a warmup, a run count chosen so the measured interval is long enough to be above timer noise, the full distribution rather than a mean, and outlier reporting. `measure.rs` already has most of this and it generalizes.
-
-## 13.7 The ledger
-
-Document 02 section 2.8 specifies it: one row per layer, with the commit range, and for each suite the before and after on total time, CPU seconds, peak resident and bytes read, on the same machine, with comparison engine versions held fixed or restated.
-
-It is generated from the stored runs rather than written by hand, the stored runs are committed, and the release notes are written from it. A release note that says the hash table made joins faster and cannot point at a row is a release note that is guessing.
-
-The generation is a command, the output is a markdown file in `querybrew`, and it is linked from all three READMEs.
-
-## 13.8 The regression gate
-
-`smoke` runs on every commit in CI, and it fails the build when a query regresses past a threshold rather than printing a number nobody reads. That is one of the three repeatability requirements in document 02 section 2.9.
-
-The threshold has to account for noise on a shared CI runner, which is considerable. `Distribution::publishable` and `relative_iqr` already exist and are the right mechanism: a run too noisy to be publishable cannot fail the build either, because a gate that fires randomly is a gate that gets disabled. So the rule is that a regression fails the build when the distributions do not overlap and the median moved past the threshold, and a noisy run is reported and not failed.
-
-The real regression detection happens on `server3`, on a schedule, where the machine is not shared and the numbers are comparable across weeks. CI catches a factor, the scheduled run catches a percentage.
-
-`cargo xtask bench` runs the whole thing from one command on a machine that has the data, which is the second repeatability requirement.
-
-## 13.9 What `brewdb-testing` owes
-
-The corpus pass rate is published on every run and it appears next to every performance number, because document 00's third consequence is that conformance does not stop while the layers are built: the rate is allowed to move slowly during a performance layer, it is not allowed to fall, and a wrong answer takes priority over every performance item in this directory.
-
-Two things have to be added for that to work with this plan.
-
-Per-layer regression detection, meaning that when a layer's rewrite lands, the corpus is run with the old and new code paths and the diff is examined rather than only the total being compared. A rewrite that fixes one hundred records and breaks one hundred others shows no movement in the rate and is a disaster.
-
-Timing in the corpus runner. The four files that timed out at ten seconds were the measurement that redirected this whole plan, and they were found by accident. Recording per-file execution time turns that accident into a signal, and a file whose time changes by a large factor is worth looking at whether it got slower or faster.
-
-## 13.10 The reporting machine
-
-Document 02 section 2.7 proposes renting a `c6a.4xlarge` quarterly and at every minor release, because none of the fleet is comparable to a published board row and `Role::may_publish` structurally prevents publishing from a regression machine.
-
-That stands, with one addition from document 10 section 10.4: the fleet has no NUMA machine, so the NUMA hook in the scheduler is untestable on owned hardware. A rented instance with more than one socket would make it measurable, and that is a second reason to rent beyond publishing.
-
-## 13.11 Where this work happens
-
-This document is not a sub-milestone. Its pieces are spread across the others, and each one lands with the layer that needs it, which is the only ordering that keeps the harness honest, because a harness feature built ahead of the number it will report is a harness feature built without knowing what it needs to say.
-
-The brewdb engine, ClickHouse, DataFusion, Polars, CPU seconds and the first ledger row land at 2a. The microbenchmark driver and the `kernels` group land at 2b. Bytes read and the shim validation land at 2d with the first file scan. `cargo xtask bench` and the CI regression gate land at 2a because they are repeatability rather than measurement. The corpus timing and per-layer diff land at 2b, because 2b is the first layer that rewrites code the corpus covers heavily.
+Encoded/general, serial/parallel and compiler-tier comparisons also have in-repository tests. A run validates the combinations it actually executes. Results from other revisions or skipped configurations retain their recorded status. [Pipeline tests](../../../crates/brew-pipeline/src/tests.rs), [compiler tests](../../../crates/brew-qc/src/tests.rs), [summary tests](../../../crates/brew/tests/summary.rs)

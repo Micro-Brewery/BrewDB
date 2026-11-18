@@ -1,5 +1,7 @@
 # Optimizer
 
+This is the parent design. The consolidated [planner](planner/00-README.md) describes the current pass pipeline, fact API, bounded DPccp search and execution routes; proposals below are not an inventory of completed features.
+
 An optimizer's job on this workload is not to find a clever plan, it is to avoid a catastrophic one. On ClickBench the plans are nearly forced and the optimizer contributes little. On TPC-DS, JOB and CEB the difference between a good plan and a bad one is three orders of magnitude, and the reason bad plans happen is almost always cardinality estimation error compounding through a join tree. So this document spends most of its length on being robust to bad estimates rather than on producing better ones.
 
 ## 9.1 Shape
@@ -54,15 +56,15 @@ The cost model counts rows produced and bytes moved, weighted by whether a side 
 
 ## 9.5 Robust Predicate Transfer
 
-This is the mechanism that makes the join workloads good rather than merely acceptable, and it is scheduled in M4.
+The design goal is to reduce join inputs before expensive intermediate results are built. Predicate Transfer uses approximate semijoins with Bloom filters; Robust Predicate Transfer adds LargestRoot scheduling and SafeSubjoin checks. PT is the CIDR 2024 work, and RPT is the SIGMOD 2025 work. [Consolidated algorithm and implementation coverage](planner/08-predicate-transfer.md)
 
-**The idea.** Yannakakis's algorithm runs semi-join reductions over an acyclic query so that every relation is reduced to exactly its contribution to the result before any join runs, giving a worst-case optimal result for acyclic queries. It was long considered impractical because real queries are not acyclic and because the semi-joins cost more than they save on easy queries. The 2024 Robust Predicate Transfer line of work makes it practical: build a spanning tree of the join graph, do a forward pass and a backward pass of bloom filters along it, and accept that the reduction is approximate because the bloom filters have false positives. The joins then run on reduced relations.
+LargestRoot constructs a maximum spanning tree weighted by shared join attributes and rooted at the largest relation. Forward and backward filtering over a valid join tree supports reduction for alpha-acyclic queries. SafeSubjoin checks whether a candidate subjoin can be connected in some valid join tree, constraining intermediate-result blowup. It does not decide whether predicate movement across outer joins or aggregates preserves SQL semantics; those require separate admission checks.
 
-**Why it matters more than a better estimator.** The reduction happens at runtime on real data, so it does not care what the optimizer estimated. A query whose optimizer thought a filter was selective and was wrong still gets its relations reduced correctly, because the reduction is measuring rather than guessing. The published results on JOB and CEB show large improvements and, more importantly, show a large reduction in the variance across queries, which is the thing that actually hurts users.
+Gamma-acyclicity is narrower than alpha-acyclicity. Connected binary orders are safe after full exact reduction in the gamma-acyclic case; other alpha-acyclic queries need safe-order reasoning. General cyclic queries can benefit empirically but do not inherit the same guarantee. Bloom false positives leave residual work, so exact full-reduction bounds must not be stated for arbitrary approximate filtering.
 
-**The two design choices that matter.** Which relation roots the spanning tree, where LargestRoot is the published heuristic and is what we implement. And which joins are safe to include in the transfer, where SafeSubjoin identifies the subset for which the reduction is guaranteed not to change semantics in the presence of outer joins and aggregates. Getting the second one wrong produces wrong answers, so it is conservative by default.
+Current brewdb has build-side runtime restrictions, graph reductions, key-reach rewrites and an exact two-sweep reducer for eligible ungrouped MIN/MAX queries. It does not have a general LargestRoot/SafeSubjoin transfer scheduler for all joins. Exact membership on one edge does not establish complete query reduction.
 
-**When it is skipped.** Single-table queries, two-table joins where the transfer cost exceeds the benefit, and any query whose estimated total work is below a threshold. ClickBench gets nothing from this and should not pay for it.
+Additional scheduled reduction needs a cost gate and a valid fallback. A relation without a local predicate can still become selective through an earlier reduction. An incomplete producer set must never be published as a complete filter. Abandoning a prefilter may leave more work for the real join; abandoning an exact answer-producing reducer cannot retain its answer shortcut.
 
 ## 9.6 Physical layout adaptation
 

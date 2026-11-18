@@ -59,7 +59,7 @@ Four, and a run names which one it used.
 
 **Parquet**, which is the neutral form every engine can read and the one a comparison is made on when the point is the engine rather than the format.
 
-**The engine's own loaded form**, meaning DuckDB's database file, ClickHouse's `MergeTree`, and brewdb's native file. This is what the official ClickBench protocol does and it is what a user would actually have, and `../../storage-v3/03-benchmark-contract.md` already requires the four-way comparison, DuckDB Parquet, brewdb Parquet, DuckDB native, brewdb native, for exactly this reason. TPC-H inherits it.
+**The engine's own loaded form**, meaning DuckDB's database file, ClickHouse's `MergeTree`, and brewdb's native file. This is what the official ClickBench protocol does and it is what a user would actually have, and `../../storage/11-measurement-and-testing.md` already requires the four-way comparison, DuckDB Parquet, brewdb Parquet, DuckDB native, brewdb native, for exactly this reason. TPC-H inherits it.
 
 **The brewdb native form with graph sections**, which is the configuration `../../graph/09-measurement.md` section 9.8 requires be named rather than described.
 
