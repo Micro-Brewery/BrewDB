@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="360" viewBox="0 0 880 360" role="img" aria-labelledby="title desc">
+  <title id="title">BrewDB vs DuckDB 2.0.0: total hot query time</title>
+  <desc id="desc">Sum of per-query hot medians, lower is better. ClickBench: BrewDB 2.934 seconds, DuckDB 15.621 seconds, 5.32 times faster. TPC-H SF10: BrewDB 0.762 seconds, DuckDB 2.328 seconds, 3.06 times faster. Measured November 16, 2026. See the report linked in the README for methodology and comparison limitations.</desc>
+  <rect width="880" height="360" rx="12" fill="#f8fafc"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" fill="#0f172a">
+    <text x="30" y="38" font-size="21" font-weight="700">Less time to run the full suite</text>
+    <text x="30" y="62" font-size="13" fill="#475569">Total hot query time · sum of per-query medians · lower is better</text>
+    <rect x="584" y="27" width="12" height="12" rx="3" fill="#0f766e"/>
+    <text x="603" y="38" font-size="13">BrewDB</text>
+    <rect x="690" y="27" width="12" height="12" rx="3" fill="#64748b"/>
+    <text x="709" y="38" font-size="13">DuckDB 2.0.0</text>
+    <g stroke="#e2e8f0" stroke-width="1">
+      <path d="M210 96V292 M350 96V292 M490 96V292 M630 96V292 M770 96V292"/>
+    </g>
+    <text x="30" y="132" font-size="16" font-weight="600">ClickBench</text>
+    <text x="30" y="154" font-size="13" fill="#475569">43 queries · 100M rows</text>
+    <text x="30" y="176" font-size="14" font-weight="700" fill="#0f766e">5.32× faster</text>
+    <rect x="210" y="110" width="102.675" height="26" rx="4" fill="#0f766e"/>
+    <text x="320.675" y="129" font-size="14" font-weight="600">2.934 s</text>
+    <rect x="210" y="148" width="546.724" height="26" rx="4" fill="#64748b"/>
+    <text x="764.724" y="167" font-size="14" font-weight="600">15.621 s</text>
+    <text x="30" y="240" font-size="16" font-weight="600">TPC-H SF10</text>
+    <text x="30" y="262" font-size="13" fill="#475569">22 queries</text>
+    <text x="30" y="284" font-size="14" font-weight="700" fill="#0f766e">3.06× faster</text>
+    <rect x="210" y="218" width="26.659" height="26" rx="4" fill="#0f766e"/>
+    <text x="244.659" y="237" font-size="14" font-weight="600">0.762 s</text>
+    <rect x="210" y="256" width="81.467" height="26" rx="4" fill="#64748b"/>
+    <text x="299.467" y="275" font-size="14" font-weight="600">2.328 s</text>
+    <g font-size="12" fill="#64748b" text-anchor="middle">
+      <text x="210" y="314">0</text>
+      <text x="350" y="314">4</text>
+      <text x="490" y="314">8</text>
+      <text x="630" y="314">12</text>
+      <text x="770" y="314">16 s</text>
+    </g>
+    <text x="30" y="344" font-size="12" fill="#475569">2026-11-16 comparison · native database files · full results and limitations linked in the README</text>
+  </g>
+</svg>
