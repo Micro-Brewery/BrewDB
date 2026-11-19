@@ -21,7 +21,7 @@ An embedded analytical database written in Rust, built around compressed columna
 | ClickBench, 100M rows | 2.934 s | 15.621 s | **5.32×** | 40 / 43 | 16.32 / 24.10 GiB |
 | TPC-H SF10 | 0.762 s | 2.328 s | **3.06×** | 22 / 22 | 4.40 / 11.06 GiB |
 
-Totals sum per-query hot medians from the 2026-11-16 comparison. See the [full report](docs/specs/perf/187-brewdb-vs-duckdb-clickbench-tpch-sf10.md) for per-query results, methodology, and comparison limitations, including ClickBench Q28's differing SQL semantics.
+Totals sum per-query hot medians from the 2026-11-16 comparison; ClickBench Q28 uses differing SQL length semantics.
 
 ## Inspiration
 

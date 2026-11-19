@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="360" viewBox="0 0 880 360" role="img" aria-labelledby="title desc">
   <title id="title">BrewDB vs DuckDB 2.0.0: total hot query time</title>
-  <desc id="desc">Sum of per-query hot medians, lower is better. ClickBench: BrewDB 2.934 seconds, DuckDB 15.621 seconds, 5.32 times faster. TPC-H SF10: BrewDB 0.762 seconds, DuckDB 2.328 seconds, 3.06 times faster. Measured November 16, 2026. See the report linked in the README for methodology and comparison limitations.</desc>
+  <desc id="desc">Sum of per-query hot medians, lower is better. ClickBench: BrewDB 2.934 seconds, DuckDB 15.621 seconds, 5.32 times faster. TPC-H SF10: BrewDB 0.762 seconds, DuckDB 2.328 seconds, 3.06 times faster. Measured November 16, 2026. ClickBench Q28 uses differing SQL length semantics.</desc>
   <rect width="880" height="360" rx="12" fill="#f8fafc"/>
   <g font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" fill="#0f172a">
     <text x="30" y="38" font-size="21" font-weight="700">Less time to run the full suite</text>
@@ -33,6 +33,6 @@
       <text x="630" y="314">12</text>
       <text x="770" y="314">16 s</text>
     </g>
-    <text x="30" y="344" font-size="12" fill="#475569">2026-11-16 comparison · native database files · full results and limitations linked in the README</text>
+    <text x="30" y="344" font-size="12" fill="#475569">2026-11-16 comparison · native database files · ClickBench Q28 uses differing SQL length semantics</text>
   </g>
 </svg>
