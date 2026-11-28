@@ -32,6 +32,28 @@ pub struct LoadTarget {
 }
 
 impl LoadTarget {
+    pub(crate) fn new(
+        name: QualifiedName,
+        fields: Vec<Field>,
+        defaults: Vec<Option<String>>,
+    ) -> Self {
+        Self { name, fields, defaults }
+    }
+
+    /// The resolved table identity used by the facade appender.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn qualified_name(&self) -> &QualifiedName {
+        &self.name
+    }
+
+    /// Defaults in column order, for the facade appender's row buffer.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn defaults(&self) -> &[Option<String>] {
+        &self.defaults
+    }
+
     /// The columns of the table, in their order.
     #[must_use]
     pub fn columns(&self) -> &[Field] {
@@ -160,7 +182,7 @@ impl Connection {
     /// failed at its first row, and there is `None` when the statement failed before it ran.
     #[must_use]
     pub fn rows_before_error(&self) -> Option<QueryResult> {
-        crate::database::rows_before_error()
+        crate::adapters::execution::rows_before_error()
     }
 
     /// Runs one query and returns every row it produced.

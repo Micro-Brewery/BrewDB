@@ -117,16 +117,17 @@ brew-qc-pipe = 13
 brew-qc-gen = 14
 brew-qc = 15
 
-# The surfaces people actually touch. `brew` is 16 and not 13 so that the compiled engine fits
-# under it, per docs/specs/compiler/19-crate-layout.md.
-brew = 16
-brew-extension = 17
-brew-c-api = 18
-brew-cli = 18
-# The PostgreSQL server: listeners, sessions, TLS, authentication and cancel. Rank 18 beside the
+# Instance and session ownership sits above the compiled engine. The embedding facade sits above
+# that owner, followed by extensions and client protocols.
+brew-engine = 16
+brew = 17
+brew-extension = 18
+brew-c-api = 19
+brew-cli = 19
+# The PostgreSQL server: listeners, sessions, TLS, authentication and cancel. Rank 19 beside the
 # shell, because it depends on brew and may load extensions, and neither of the two depends on the
 # other. It is the only crate that knows a socket exists.
-brew-server = 18
+brew-server = 19
 # A command line tool over the native format that builds a file's optional sorted projections. It is
 # a surface like the shell, so it sits with them rather than beside the format it writes.
 brew-projection = 18

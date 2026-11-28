@@ -1,0 +1,51 @@
+[package]
+name = "brew-engine"
+description = "Database instances, sessions and engine coordination."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+
+[dependencies]
+brew-common.workspace = true
+brew-graph.workspace = true
+brew-parser.workspace = true
+brew-pgparser.workspace = true
+brew-seam.workspace = true
+brew-bind.workspace = true
+brew-plan.workspace = true
+brew-optimizer.workspace = true
+brew-exec.workspace = true
+brew-qc.workspace = true
+brew-pipeline.workspace = true
+brew-catalog.workspace = true
+brew-functions.workspace = true
+brew-txn.workspace = true
+brew-storage.workspace = true
+brew-vector.workspace = true
+brew-kernels.workspace = true
+brew-metrics.workspace = true
+brew-pgtypes.workspace = true
+brew-native.workspace = true
+brew-arrow.workspace = true
+brew-io.workspace = true
+brew-parquet.workspace = true
+brew-compress.workspace = true
+iana-time-zone.workspace = true
+
+[features]
+default = []
+# The query compiler's second tier, see `brew-qc`.
+qc-clif = ["brew-qc/qc-clif"]
+
+[dev-dependencies]
+brew-csv.workspace = true
+
+[lints]
+workspace = true

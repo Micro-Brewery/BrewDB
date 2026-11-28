@@ -46,6 +46,7 @@ pub struct Description {
 /// to provide.
 ///
 /// ```
+/// # use brew_engine as brew;
 /// use brew::Database;
 /// use brew_common::Value;
 ///
@@ -1125,7 +1126,7 @@ impl Prepared {
     /// Parses `sql` and reads the parameters out of it.
     pub(crate) fn new(shared: Shared, sql: &str, cancel: Cancel) -> Result<Self> {
         let session = shared.session();
-        let ast = crate::database::parse_statement(&session, sql)?;
+        let ast = crate::adapters::query::parse_statement(&session, sql)?;
         let names: Vec<String> = ast.parameters().into_iter().map(str::to_string).collect();
         let short = Short::of(&ast, session.semantics().identifier_compare());
         let numbered = numbered_one_to_n(&names);

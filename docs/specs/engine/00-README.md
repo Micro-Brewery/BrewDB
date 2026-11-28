@@ -2,7 +2,7 @@
 
 These documents describe revision `fd14a363556c3864f4e493d50b132611ba461e3e`, checked on 18 November 2026. The workspace version is `0.10.16`. Each topic links to the types and call sites that implement it.
 
-The execution path starts in `brew::Database`, which parses and binds a statement, runs the optimizer, builds executable pipelines, and returns chunks. The default engine is `vectorized`. `SET engine = 'compiled'` selects the query compiler for supported plans, with a return to vectorized execution when compilation declines a plan. [Database execution](../../../crates/brew/src/database.rs), [engine settings](../../../crates/brew/src/settings.rs)
+The public execution path starts in `brew::Database`, whose methods forward to brew-engine. Its database module assembles and owns the instance resources; its session module owns connection-local state and cleanup. Existing query, command, transaction and native services retain their direct paths in transitional adapters with [explicit removal owners](../../../crates/brew-engine/src/adapters/README.md). The default engine is `vectorized`. `SET engine = 'compiled'` selects the query compiler for supported plans, with a return to vectorized execution when compilation declines a plan. [Instance ownership](../../../crates/brew-engine/src/database.rs), [session state](../../../crates/brew-engine/src/session.rs), [query execution](../../../crates/brew-engine/src/adapters/query.rs), [engine settings](../../../crates/brew-engine/src/settings.rs)
 
 | Topic | Design | Implementation entry |
 | --- | --- | --- |

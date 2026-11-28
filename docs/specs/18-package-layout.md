@@ -64,7 +64,9 @@ The failure mode being avoided is a crate tree that looks modular and is not: fo
 
 **Top level.**
 
-`brew`, the embedding API, connections, prepared statements, configuration, and the Rust-native interface.
+`brew-engine`, database instances, sessions and engine coordination at rank 16. `database::Inner` owns the existing Memory, Pool and PagePool; `session::Conn` owns connection state and cleanup. Transitional query, command, transaction and storage services have explicit replacement owners in [the adapter inventory](../../crates/brew-engine/src/adapters/README.md).
+
+`brew`, the embedding API at rank 17. Database methods forward to brew-engine, Appender retains its row buffer and flush API, and connections, prepared statements, configuration and results retain their public brew paths through reexports. The engine has no dependency on this facade.
 
 `brew-c-api`, the `libduckdb`-compatible C surface, plus a native C surface.
 
@@ -80,7 +82,7 @@ The failure mode being avoided is a crate tree that looks modular and is not: fo
 
 **Dependencies point downward only, and it is checked in CI by a graph tool, not by convention.** A cycle is a build failure.
 
-**No crate depends on `brew-exec` except `brew` and the tools.** In particular no format crate does, no encoding crate does, and no storage crate does. This is what keeps the format readers usable standalone and what keeps the encoding layer from acquiring an execution dependency by accident, which is the specific way this tree would rot.
+**Execution orchestration belongs above `brew-exec`, in `brew-engine` and the compiled engine.** In particular no format crate depends on an executor, no encoding crate does, and no storage crate does. This keeps format readers usable standalone and keeps the encoding layer from acquiring an execution dependency. The brew facade depends on brew-engine rather than directly on brew-exec.
 
 **`brew-vector` is depended on by almost everything and depends on almost nothing.** Its interface is specified before the operators are written and changed only by RFC, per document 7.1.
 

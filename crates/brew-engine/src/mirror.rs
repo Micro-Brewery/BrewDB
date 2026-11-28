@@ -153,11 +153,10 @@ fn build(
         ))?;
         database.execute("CHECKPOINT")?;
         drop(database);
-        crate::database::publish(&brew_io::RealFilesystem::new(), &temporary, mirror).map_err(
-            |error| {
+        crate::adapters::persistence::publish(&brew_io::RealFilesystem::new(), &temporary, mirror)
+            .map_err(|error| {
                 Error::io(format!("could not publish the mirror {}: {error}", mirror.display()))
-            },
-        )
+            })
     })();
     if loaded.is_err() {
         let _ = std::fs::remove_file(&temporary);
