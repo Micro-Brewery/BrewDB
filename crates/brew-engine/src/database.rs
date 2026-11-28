@@ -304,9 +304,10 @@ impl Database {
             return Ok(Self::with_config(config));
         }
         let path = PathBuf::from(path);
+        let catalog = Catalog::new();
         let pages = brew_native::PagePool::new(page_budget(config.memory_limit()));
         let writable = !config.read_only();
-        let (catalog, journal) = restore_database(&path, &pages, writable)?;
+        let (catalog, journal) = restore_database(catalog, &path, &pages, writable)?;
         let memory = Memory::new(config.memory_limit());
         let pool = runtime(&config);
         let settings = Settings::new(config);

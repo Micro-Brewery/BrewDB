@@ -3,11 +3,11 @@
 /// Native/catalog recovery adapter, replaced by R41-R44.
 /// The page pool is borrowed from the instance; recovery does not create another owner.
 pub(crate) fn restore_database(
+    mut catalog: Catalog,
     path: &Path,
     pages: &brew_native::PagePool,
     writable: bool,
 ) -> Result<(Catalog, Option<Journal>)> {
-    let mut catalog = Catalog::new();
     let mut anchor = None;
     if path.exists() {
         let native = brew_native::Catalog::open_in(path, pages)?;
