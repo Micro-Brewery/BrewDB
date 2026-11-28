@@ -1,13 +1,12 @@
 //! Transitional persistence implementation; see README.md for removal owners.
 
 /// Native/catalog recovery adapter, replaced by R41-R44.
-/// The page pool is borrowed from the instance; recovery does not create another owner.
-pub(crate) fn restore_database(
-    mut catalog: Catalog,
+/// The instance keeps its catalog, page pool and recovered anchor through handle assembly.
+pub(crate) fn restore_catalog(
+    catalog: &mut Catalog,
     path: &Path,
     pages: &brew_native::PagePool,
-    writable: bool,
-) -> Result<(Catalog, Option<Journal>)> {
+) -> Result<Option<LogAnchor>> {
     let mut anchor = None;
     if path.exists() {
         let native = brew_native::Catalog::open_in(path, pages)?;
@@ -19,15 +18,25 @@ pub(crate) fn restore_database(
         let views = native.views().cloned().collect::<Vec<_>>();
         let database = catalog.default_catalog().to_string();
         for view in &views {
-            create_native_entry(&mut catalog, &database, view)?;
+            create_native_entry(catalog, &database, view)?;
         }
         anchor = native.log_anchor().cloned();
     }
+    Ok(anchor)
+}
+
+/// Replay into the instance's catalog without changing its cleanup order on failure.
+pub(crate) fn recover_database(
+    catalog: &mut Catalog,
+    path: &Path,
+    anchor: Option<&LogAnchor>,
+    writable: bool,
+) -> Result<Option<Journal>> {
     // Retain replayed lanes until the next checkpoint. Opening must not checkpoint all replayed
     // rows, and a second crash must still replay commits before and after this open.
-    let (journal, changes) = Journal::recover(path, anchor.as_ref(), writable)?;
-    replay_changes(&mut catalog, changes)?;
-    Ok((catalog, writable.then_some(journal)))
+    let (journal, changes) = Journal::recover(path, anchor, writable)?;
+    replay_changes(catalog, changes)?;
+    Ok(writable.then_some(journal))
 }
 
 use std::collections::{BTreeMap, BTreeSet};
