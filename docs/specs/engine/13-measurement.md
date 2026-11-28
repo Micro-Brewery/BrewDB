@@ -17,7 +17,7 @@ cargo run --release -p brew-cli --bin brew -- \
   "EXPLAIN ANALYZE SELECT sum(i) FROM range(100000) AS t(i)"
 ```
 
-The shell appends one metrics document per measured execution. `EXPLAIN` prints the plan and `EXPLAIN ANALYZE` executes it with runtime information. `QueryResult::metrics()` exposes the execution document through the Rust API. `brew_statement_metrics()` and `brew_write_metrics()` expose the statement ring and bulk-write measurements through SQL. [Shell metrics](../../../crates/brew-cli/src/shell.rs), [result metrics](../../../crates/brew/src/result.rs), [SQL metrics tables](../../../crates/brew-exec/src/writemetrics.rs)
+The shell appends one metrics document per measured execution. `EXPLAIN` prints the plan and `EXPLAIN ANALYZE` executes it with runtime information. `QueryResult::metrics()` exposes the execution document through the Rust API. `brew_statement_metrics()` and `brew_write_metrics()` expose the statement ring and bulk-write measurements through SQL. [Shell metrics](../../../crates/brew-cli/src/shell.rs), [result metrics](../../../crates/brew-engine/src/result.rs), [SQL metrics tables](../../../crates/brew-exec/src/writemetrics.rs)
 
 ## 13.3 End-to-end timing
 

@@ -37,7 +37,7 @@ The optimizer orders eligible filter conjuncts using selectivity and evaluation 
 | `clif` | Cranelift backend when built with `qc-clif`, with interpreter fallback |
 | `auto` | Available backend and input-size policy, with eligible promotion to Cranelift |
 
-Compilation is deferred until a pipeline starts. Compiled and interpreted functions share runtime state, allowing test-directed switching at morsel boundaries through `qc_switch`. The vectorized engine is the default session choice. [Tier policy](../../../crates/brew-qc/src/tier.rs), [settings defaults](../../../crates/brew/src/settings.rs), [compiler contracts](../compiler/00-README.md)
+Compilation is deferred until a pipeline starts. Compiled and interpreted functions share runtime state, allowing test-directed switching at morsel boundaries through `qc_switch`. The vectorized engine is the default session choice. [Tier policy](../../../crates/brew-qc/src/tier.rs), [settings defaults](../../../crates/brew-engine/src/settings.rs), [compiler contracts](../compiler/00-README.md)
 
 ## 4.8 Verification
 

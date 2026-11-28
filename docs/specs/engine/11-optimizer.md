@@ -40,6 +40,6 @@ The plan representation supports validation, printing and parsing. Pass tests as
 
 ## 11.9 Controls and diagnosis
 
-`SET disabled_optimizers` names passes using accepted upstream or local spellings. A recognized upstream pass with no local implementation is accepted as having no work to disable. The separate rule controls turn off specific consumers such as direct addressing, graph reduction or closed groups. [Disabled passes](../../../crates/brew-optimizer/src/pass.rs), [session settings](../../../crates/brew/src/settings.rs), [rules](../../../crates/brew-common/src/rules.rs)
+`SET disabled_optimizers` names passes using accepted upstream or local spellings. A recognized upstream pass with no local implementation is accepted as having no work to disable. The separate rule controls turn off specific consumers such as direct addressing, graph reduction or closed groups. [Disabled passes](../../../crates/brew-optimizer/src/pass.rs), [session settings](../../../crates/brew-engine/src/settings.rs), [rules](../../../crates/brew-common/src/rules.rs)
 
 A diagnostic comparison records the SQL, settings, plans, revision and raw samples for each control. Use explicit querybrew system configurations for performance comparisons. Existing tests and the compatibility corpus provide correctness checks for the affected rewrites. [Measurement workflow](13-measurement.md)

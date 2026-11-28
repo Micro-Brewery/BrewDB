@@ -4,7 +4,7 @@
 
 The native snapshot protocol publishes pages and directories through a catalog slot. The database journal makes eligible transaction changes durable between checkpoints. Transaction visibility, log commit and native-generation publication are separate boundaries.
 
-The old statement that every commit merely waits for a later checkpoint is obsolete. The journal logs appends, updates, deletes and replayable DDL; other shapes can checkpoint at commit. [Journal integration](../../../crates/brew/src/journal.rs), [log implementation](../../../crates/brew-txn/src/log/mod.rs)
+The old statement that every commit merely waits for a later checkpoint is obsolete. The journal logs appends, updates, deletes and replayable DDL; other shapes can checkpoint at commit. [Journal integration](../../../crates/brew-engine/src/journal.rs), [log implementation](../../../crates/brew-txn/src/log/mod.rs)
 
 The durability promised by a return from COMMIT also depends on its configured synchronization policy. Do not test a relaxed mode and describe it as a synchronous power-loss guarantee.
 

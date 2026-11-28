@@ -32,7 +32,7 @@ The database owns the execution `Pool` and lends a `Lease` to a pipeline. Querie
 
 ## 10.7 Memory
 
-`brew_common::Memory` is an atomic budget shared by queries against one database. Buffering operators hold RAII `Reservation` objects and grow, shrink or release them with their retained state. A failed reservation returns an error, giving an operator with a spill path the opportunity to release state and continue. `SET memory_limit` changes the shared limit. [Memory](../../../crates/brew-common/src/memory.rs), [settings](../../../crates/brew/src/settings.rs)
+`brew_common::Memory` is an atomic budget shared by queries against one database. Buffering operators hold RAII `Reservation` objects and grow, shrink or release them with their retained state. A failed reservation returns an error, giving an operator with a spill path the opportunity to release state and continue. `SET memory_limit` changes the shared limit. [Memory](../../../crates/brew-common/src/memory.rs), [settings](../../../crates/brew-engine/src/settings.rs)
 
 The budget measures what consumers reserve. Allocator metadata, mapped data, decoded caches and process residency have additional costs. Native `PagePool` has its own cache retention and clock eviction above its per-column floor. These components do not constitute the single page-and-operator eviction manager proposed by the earlier designs. [Native page pool](../../../crates/brew-native/src/lib.rs), [accounting and metrics](13-measurement.md#134-resources)
 
