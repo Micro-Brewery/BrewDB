@@ -301,13 +301,8 @@ impl Database {
     ///
     /// If the name does not resolve to a table.
     pub fn appender(&self, name: &str) -> Result<crate::Appender> {
-        let target = self.engine.appender_target(name)?;
-        Ok(crate::Appender::new(
-            self.clone(),
-            target.qualified_name().clone(),
-            target.columns().to_vec(),
-            target.defaults().to_vec(),
-        ))
+        let (name, fields, defaults) = self.engine.appender_target(name)?.into_parts();
+        Ok(crate::Appender::new(self.clone(), name, fields, defaults))
     }
 
     /// How many rows a table holds.

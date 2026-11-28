@@ -40,18 +40,11 @@ impl LoadTarget {
         Self { name, fields, defaults }
     }
 
-    /// The resolved table identity used by the facade appender.
+    /// Transfers resolved metadata into the facade appender without copying the columns again.
     #[doc(hidden)]
     #[must_use]
-    pub fn qualified_name(&self) -> &QualifiedName {
-        &self.name
-    }
-
-    /// Defaults in column order, for the facade appender's row buffer.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn defaults(&self) -> &[Option<String>] {
-        &self.defaults
+    pub fn into_parts(self) -> (QualifiedName, Vec<Field>, Vec<Option<String>>) {
+        (self.name, self.fields, self.defaults)
     }
 
     /// The columns of the table, in their order.
