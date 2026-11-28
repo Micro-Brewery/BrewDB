@@ -97,7 +97,7 @@ impl Database {
 impl Database {
     /// Parses a statement so it can be run more than once, with values for its parameters.
     ///
-    /// The same call as [`Connection::prepare`].
+    /// The same call as [`crate::Connection::prepare`].
     ///
     /// # Errors
     ///
@@ -325,12 +325,12 @@ impl Database {
 impl Database {
     /// Runs one query and returns every row it produced.
     ///
-    /// The same call as [`Connection::query`], for a program that has one database and no reason to
+    /// The same call as [`crate::Connection::query`], for a program that has one database and no reason to
     /// name a connection.
     ///
     /// The query timeout in [`Database::config`] applies, and nothing can interrupt it, because an
     /// interrupt needs somebody holding the other end of a token and a bare database hands out no
-    /// token. [`Connection::interrupt`] is that other end.
+    /// token. [`crate::Connection::interrupt`] is that other end.
     ///
     /// # Errors
     ///
