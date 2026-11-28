@@ -24,12 +24,12 @@
 ```sh
 CARGO_INCREMENTAL=0 \
 CARGO_PROFILE_DEV_DEBUG=line-tables-only \
-RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" \
+RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3 -C llvm-args=--x86-branches-within-32B-boundaries" \
 RUSTDOCFLAGS="-D warnings" \
 cargo xtask ci --full
 ```
 
-- On other architectures, use the matching workflow flags. An explicit `RUSTFLAGS` replaces Cargo's configured flags, so retain the applicable target CPU setting.
+- On other architectures, use the matching workflow flags. An explicit `RUSTFLAGS` replaces Cargo's configured flags, so retain the applicable target CPU and branch alignment settings.
 - Require the full gate to reach and pass its `corpus` stage in `brewdb-testing`. A green exit that skipped the harness or MSRV is not a complete regression run. Confirm that the harness links this checkout's `brew` library and uses this checkout's built shell through `BREW_COMPAT_BREW`.
 - In `brewdb-testing`, retain `opt-level=2` and debug assertions for engine dependencies. Keep the generated parser's debug information limited with this package override; do not lower optimization or disable runtime checks to work around slow compilation:
 
