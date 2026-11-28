@@ -28,7 +28,7 @@ The optimizer orders eligible filter conjuncts using selectivity and evaluation 
 
 ## 4.7 Query compilation
 
-`SET engine = 'compiled'` invokes the query compiler for supported plans. Its stages are physical-plan selection, pipeline construction, QIR generation, lowering and execution through a runtime ABI. A refusal at the planning boundary returns execution to the vectorized engine. Exact native summary paths can answer before compilation is needed. [Engine selection](../../../crates/brew/src/database.rs), [compiler driver](../../../crates/brew-qc/src/lib.rs)
+`SET engine = 'compiled'` invokes the query compiler for supported plans. Its stages are physical-plan selection, pipeline construction, QIR generation, lowering and execution through a runtime ABI. A refusal at the planning boundary returns execution to the vectorized engine. Exact native summary paths can answer before compilation is needed. [Engine selection](../../../crates/brew-engine/src/adapters/query.rs), [compiler driver](../../../crates/brew-qc/src/lib.rs)
 
 | `qc_tier` | Current behavior |
 | --- | --- |

@@ -2,7 +2,7 @@
 
 ## 01.1 Statement path
 
-SQL passes through parsing, binding, mandatory correlation lowering, optimization and execution construction. `Database` also handles transaction state, settings, non-relational statements and result formatting. Syntax acceptance does not establish support for every bound or executable shape. [Database](../../../crates/brew/src/database.rs), [parser](../../../crates/brew-parser/src/lib.rs)
+SQL passes through parsing, binding, mandatory correlation lowering, optimization and execution construction. `Database` also handles transaction state, settings, non-relational statements and result formatting. Syntax acceptance does not establish support for every bound or executable shape. [Database](../../../crates/brew-engine/src/embedding.rs), [parser](../../../crates/brew-parser/src/lib.rs)
 
 The selected dialect affects parsing, names and functions. Reproductions include dialect and session settings. Use the repository's grammar pin and compatibility configuration instead of the September alpha reference formerly hardcoded here. [Compatibility](../12-duckdb-compat.md)
 

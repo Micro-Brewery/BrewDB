@@ -2,7 +2,7 @@
 
 ## 02.1 Integration
 
-Database persistence and the eligible native load sink connect SQL-produced chunks to `brew-native::Writer`. The writer can create, extend or replace tables while carrying forward unchanged tables by directory reference. One committed catalog covers the resulting database snapshot. [Database persistence and NativeSink](../../../crates/brew/src/database.rs), [writer](../../../crates/brew-native/src/lib.rs)
+Database persistence and the eligible native load sink connect SQL-produced chunks to `brew-native::Writer`. The writer can create, extend or replace tables while carrying forward unchanged tables by directory reference. One committed catalog covers the resulting database snapshot. [Database persistence](../../../crates/brew-engine/src/adapters/persistence.rs), [NativeSink](../../../crates/brew-engine/src/adapters/native_storage.rs), [writer](../../../crates/brew-native/src/lib.rs)
 
 The current writer is beyond the first single-instance implementation. The native sink separates preparation, dictionary merging, page encoding and placement. It does not assemble the complete input table merely to call the file writer.
 

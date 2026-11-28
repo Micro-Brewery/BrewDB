@@ -42,7 +42,7 @@ The hold mechanism does not track readers in another process. The implemented op
 
 ## 07.6 Compaction and VACUUM
 
-Space reuse, rewriting live rows, and truncating a file are different operations. Database VACUUM and checkpoint paths determine which is performed, which locks/readers are involved and which derived structures are rebuilt or invalidated. [Database integration](../../../crates/brew/src/database.rs), [vacuum tests](../../../crates/brew/tests/vacuum.rs)
+Space reuse, rewriting live rows, and truncating a file are different operations. Database VACUUM and checkpoint paths determine which is performed, which locks/readers are involved and which derived structures are rebuilt or invalidated. [Database integration](../../../crates/brew-engine/src/adapters/persistence.rs), [vacuum tests](../../../crates/brew/tests/vacuum.rs)
 
 A rewrite can alter ordinals or physical layout. Graph links, sorted projections and statistics must be valid for the resulting generation before reuse. An unused extent is not necessarily reclaimable while an old reader remains alive.
 

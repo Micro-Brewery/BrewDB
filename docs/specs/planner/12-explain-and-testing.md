@@ -22,7 +22,7 @@ There is no completed automatic sweep over every executor strategy merely becaus
 
 ## 12.3 EXPLAIN surfaces
 
-Ordinary EXPLAIN prints the optimized relational plan. EXPLAIN ANALYZE runs it and adds recorded execution information. Compiler-specific EXPLAIN CODEGEN exposes supported compiled stages and generated representation. Consult the parser and database handling before documenting an additional option. [Plan rendering](../../../crates/brew-optimizer/src/explain.rs), [database routing](../../../crates/brew/src/database.rs)
+Ordinary EXPLAIN prints the optimized relational plan. EXPLAIN ANALYZE runs it and adds recorded execution information. Compiler-specific EXPLAIN CODEGEN exposes supported compiled stages and generated representation. Consult the parser and database handling before documenting an additional option. [Plan rendering](../../../crates/brew-optimizer/src/explain.rs), [database routing](../../../crates/brew-engine/src/adapters/query.rs)
 
 The former five proposed forms, including a generic annotated-plan and shared PROGRAM printer, are not five implemented universal interfaces. Additional physical or lowering dumps need their own stable format and coverage tests.
 
