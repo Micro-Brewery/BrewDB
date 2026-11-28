@@ -1,5 +1,10 @@
 # Agent instructions
 
+## Design documentation
+
+- Keep development designs, refactor plans and task drafts under `docs/dev/`, which is ignored by Git.
+- Once the design is complete and validated, write a separate maintained specification under `docs/specs/`; do not publish an unfinished development draft there.
+
 ## PR delivery and CI
 
 - When the user requests a PR, complete the requested changes, local validation, commit, push, PR creation or update, and CI follow-up as one task. Do not stop after opening the PR or starting checks. Merge only when already authorized by the user.

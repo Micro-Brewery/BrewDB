@@ -519,7 +519,10 @@ fn a_function_on_direct_moves_up_to_clif_once_and_gives_the_interpreters_bits() 
 
 #[test]
 fn a_function_compiled_once_is_taken_from_the_cache_the_next_time_and_runs_the_same() {
-    let m = parse(FLOW).expect("the flow module parses");
+    // The other tier tests compile FLOW concurrently. A later cache publication can replace
+    // the Arc between this test's lookups, so use a body that those tests do not compile.
+    let source = FLOW.replacen("%acc, 77", "%acc, 177", 1);
+    let m = parse(&source).expect("the flow module parses");
     for tier in natives() {
         let first = tiers(&m, Options { tier, ..Options::default() });
         let again = tiers(&m, Options { tier, ..Options::default() });
@@ -535,7 +538,7 @@ fn a_function_compiled_once_is_taken_from_the_cache_the_next_time_and_runs_the_s
     }
     // Two functions that differ in one constant never share code.
     let other =
-        parse(&FLOW.replacen("%acc, 77", "%acc, 78", 1)).expect("the changed module parses");
+        parse(&source.replacen("%acc, 177", "%acc, 178", 1)).expect("the changed module parses");
     for tier in natives() {
         let a = cache::key(tier.name(), &m.funcs[0]);
         assert_ne!(a, cache::key(tier.name(), &other.funcs[0]), "{tier}");

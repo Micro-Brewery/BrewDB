@@ -424,11 +424,11 @@ fn ci(full: bool) -> Result<(), String> {
     doc.extend(["--all-features", "--no-deps"]);
     step("doc", || cargo(&doc))?;
 
-    step("msrv", || msrv_scoped(&scope))?;
+    step("msrv", || msrv_scoped(&scope, full))?;
     // Last because it is the slowest and because everything above it is about this repository
     // alone. A change that broke the corpus broke it in a way the tests here did not see, which is
     // the whole reason the corpus lives in the other repository.
-    step("corpus", || conform::check(&root))?;
+    step("corpus", || if full { conform::run(&root) } else { conform::check(&root) })?;
     println!("everything the gate runs is green in {} on {}", took(whole), machine());
     Ok(())
 }
@@ -528,7 +528,7 @@ fn took(since: Instant) -> String {
 /// The version is read out of `Cargo.toml` rather than written here twice, the same way the
 /// workflow reads it.
 fn msrv() -> Result<(), String> {
-    msrv_scoped(&["--workspace".to_string()])
+    msrv_scoped(&["--workspace".to_string()], true)
 }
 
 /// The floor check, over whichever packages the gate is looking at.
@@ -537,7 +537,7 @@ fn msrv() -> Result<(), String> {
 /// only appear in a file that changed, and a file that changed is in a crate the focus already
 /// picked, so checking that crate catches it. What narrowing loses is a dependency of it that was
 /// already broken, and that was already broken before this change.
-fn msrv_scoped(scope: &[String]) -> Result<(), String> {
+fn msrv_scoped(scope: &[String], required: bool) -> Result<(), String> {
     let root = root();
     let manifest = std::fs::read_to_string(root.join("Cargo.toml"))
         .map_err(|e| format!("could not read the workspace manifest: {e}"))?;
@@ -551,9 +551,14 @@ fn msrv_scoped(scope: &[String]) -> Result<(), String> {
     let installed = Command::new("rustup")
         .args(["toolchain", "list"])
         .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).contains(&version))
+        .map(|out| toolchain_installed(&String::from_utf8_lossy(&out.stdout), &version))
         .unwrap_or(false);
     if !installed {
+        if required {
+            return Err(format!(
+                "required Rust {version} is not installed; run `rustup toolchain install {version} --profile minimal`"
+            ));
+        }
         // Loud rather than silent. A skipped check that says nothing is the same as no check, and
         // the whole reason this task exists is that the local gate had a hole in it.
         println!(
@@ -588,6 +593,12 @@ fn msrv_scoped(scope: &[String]) -> Result<(), String> {
     } else {
         Err(format!("the workspace does not build on Rust {version}"))
     }
+}
+
+fn toolchain_installed(list: &str, version: &str) -> bool {
+    list.lines().filter_map(|line| line.split_whitespace().next()).any(|name| {
+        name == version || name.strip_prefix(version).is_some_and(|rest| rest.starts_with('-'))
+    })
 }
 
 /// Denies warnings as a Cargo config argument, which joins with the rustflags in
@@ -635,4 +646,15 @@ pub(crate) fn cargo(args: &[&str]) -> Result<(), String> {
         .status()
         .map_err(|e| format!("could not run cargo: {e}"))?;
     if status.success() { Ok(()) } else { Err(format!("cargo {} failed", args.join(" "))) }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    #[test]
+    fn msrv_requires_the_exact_installed_toolchain() {
+        let list = "1.88.01-x86_64-unknown-linux-gnu\n1.98.0-x86_64-unknown-linux-gnu (active)\n";
+        assert!(!super::toolchain_installed(list, "1.88.0"));
+        assert!(super::toolchain_installed(list, "1.98.0"));
+        assert!(super::toolchain_installed("1.88.0 (default)\n", "1.88.0"));
+    }
 }
