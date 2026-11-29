@@ -290,11 +290,13 @@ fn answer(text: &str, options: Options) -> Result<Answer> {
     let session = Session::new();
     let under = Under {
         catalog: &catalog,
-        cancel: &cancel,
-        memory: &memory,
+        execution: brew_pipeline::Execution {
+            id: 1,
+            cancel: &cancel,
+            budget: brew_pipeline::Budget { memory: &memory, pool: &pool },
+            session: &session,
+        },
         seams: &seams,
-        session: &session,
-        pool: &pool,
     };
     let answer = compiled.run(&plan, under)?;
     // A named tier compiles every function that ran, and `auto` leaves the small ones on
@@ -373,11 +375,13 @@ fn a_guard_that_fails_in_a_body_sends_the_morsel_back_and_is_given_up_after_thre
         (Pool::default(), Memory::unlimited(), brew_seam::Settings::new(), Session::new());
     let under = Under {
         catalog: &catalog,
-        cancel: &cancel,
-        memory: &memory,
+        execution: brew_pipeline::Execution {
+            id: 1,
+            cancel: &cancel,
+            budget: brew_pipeline::Budget { memory: &memory, pool: &pool },
+            session: &session,
+        },
         seams: &seams,
-        session: &session,
-        pool: &pool,
     };
     for tier in [Tier::Interp, Tier::Clif, Tier::Direct].into_iter().filter(|t| t.built()) {
         let options = Options { tier, fresh: true, ..Options::default() };
@@ -739,11 +743,13 @@ fn a_morsel_past_the_ranges_the_code_was_made_for_runs_the_version_that_checks()
             (Pool::default(), Memory::unlimited(), brew_seam::Settings::new(), Session::new());
         let under = Under {
             catalog: &catalog,
-            cancel: &cancel,
-            memory: &memory,
+            execution: brew_pipeline::Execution {
+                id: 1,
+                cancel: &cancel,
+                budget: brew_pipeline::Budget { memory: &memory, pool: &pool },
+                session: &session,
+            },
             seams: &seams,
-            session: &session,
-            pool: &pool,
         };
         let error = compiled.run(&plan, under).expect_err("the compiled engine fails");
         assert_eq!(error.code(), first.code(), "{tier}: {error:?} against {first:?}");
@@ -828,11 +834,13 @@ fn a_value_the_statistics_did_not_have_when_the_code_was_made_goes_through_the_h
             (Pool::default(), Memory::unlimited(), brew_seam::Settings::new(), Session::new());
         let under = Under {
             catalog: &catalog,
-            cancel: &cancel,
-            memory: &memory,
+            execution: brew_pipeline::Execution {
+                id: 1,
+                cancel: &cancel,
+                budget: brew_pipeline::Budget { memory: &memory, pool: &pool },
+                session: &session,
+            },
             seams: &seams,
-            session: &session,
-            pool: &pool,
         };
         let mut compiled =
             rows(&compiled.run(&plan, under).expect("the compiled engine runs").chunks);

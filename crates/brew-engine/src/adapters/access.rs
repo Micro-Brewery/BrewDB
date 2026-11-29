@@ -40,6 +40,7 @@ impl Shared {
         direct: &crate::prepared::Direct,
         given: crate::prepared::Given<'_>,
         sql: &str,
+        query: &crate::query::Query<'_>,
     ) -> Option<Result<QueryResult>> {
         if !self.inner.writable {
             return None;
@@ -73,7 +74,7 @@ impl Shared {
                     .collect::<Option<Vec<_>>>()?;
                 // The defaults go in once every row is sure to go this way, so a statement that
                 // goes to the plan after all has moved no sequence.
-                filled = self.fill_defaults(&mut typed, &targets.fills, table);
+                filled = self.fill_defaults(&mut typed, &targets.fills, table, query);
                 built = typed;
                 built.iter().map(Vec::as_slice).collect()
             }
@@ -82,7 +83,7 @@ impl Shared {
         let staged = (journals || transacting)
             .then(|| rows.iter().map(|row| row.to_vec()).collect::<Vec<_>>());
         let result = filled.and_then(|()| {
-            kept(sql, 0, |_| {
+            kept(sql, 0, query, |_| {
                 if transacting {
                     self.refuse_row_keys_since(&catalog, &name, &rows)?;
                 }
@@ -155,6 +156,7 @@ impl Shared {
         rows: &mut [Vec<Value>],
         fills: &[(usize, crate::prepared::Fill)],
         table: &brew_catalog::Table,
+        query: &crate::query::Query<'_>,
     ) -> Result<()> {
         use crate::prepared::Fill;
         let fields = table.columns();
@@ -174,7 +176,7 @@ impl Shared {
                         }
                     }
                     Fill::Now => {
-                        let utc = *utc.get_or_insert_with(|| self.transaction_start());
+                        let utc = *utc.get_or_insert_with(|| query.transaction_start());
                         if *ty == LogicalType::Timestamp {
                             Value::Timestamp(*local.get_or_insert_with(|| {
                                 self.reading("TimeZone", |settings| settings.local_micros(utc))
@@ -205,6 +207,7 @@ impl Shared {
         lookup: &crate::prepared::Lookup,
         given: crate::prepared::Given<'_>,
         sql: &str,
+        query: &crate::query::Query<'_>,
     ) -> Option<Result<QueryResult>> {
         let values =
             lookup.equal.iter().map(|(_, item)| given.value(item)).collect::<Option<Vec<_>>>()?;
@@ -222,7 +225,7 @@ impl Shared {
             return None;
         }
         let mut unanswered = false;
-        let result = kept(sql, 0, |_| {
+        let result = kept(sql, 0, query, |_| {
             let Some(point) = table.point(&target.key, &values, &target.columns)? else {
                 unanswered = true;
                 return Err(Error::internal("a point read the table cannot answer by its key"));
@@ -244,7 +247,7 @@ impl Shared {
             Ok(if target.zoned { result.in_session(self.session()) } else { result })
         });
         if !unanswered {
-            self.conn.reads.note_key(table, &target.key, &values);
+            query.reads().note_key(table, &target.key, &values);
         }
         (!unanswered).then_some(result)
     }
@@ -259,6 +262,7 @@ impl Shared {
         range: &crate::prepared::RangeRead,
         given: crate::prepared::Given<'_>,
         sql: &str,
+        query: &crate::query::Query<'_>,
     ) -> Option<Result<QueryResult>> {
         let [(_, bound)] = range.lookup.equal.as_slice() else { return None };
         let bound = given.value(bound)?;
@@ -284,7 +288,7 @@ impl Shared {
             return None;
         }
         let mut unanswered = false;
-        let result = kept(sql, 0, |_| {
+        let result = kept(sql, 0, query, |_| {
             let reach = (range.reach, &bound);
             let Some(chunks) = table.range(*key, reach, descending, limit, &target.columns)? else {
                 unanswered = true;
@@ -302,7 +306,7 @@ impl Shared {
         });
         // A serializable transaction takes a short range for a read of the whole table.
         if !unanswered {
-            self.conn.reads.note_table(table.oid());
+            query.reads().note_table(table.oid());
         }
         (!unanswered).then_some(result)
     }
@@ -317,6 +321,7 @@ impl Shared {
         front: &crate::prepared::FrontRead,
         given: crate::prepared::Given<'_>,
         sql: &str,
+        query: &crate::query::Query<'_>,
     ) -> Option<Result<QueryResult>> {
         use crate::prepared::RANGE_ROWS;
         let values = front
@@ -356,7 +361,7 @@ impl Shared {
         let bound = front.reach.and_then(|reach| Some((next?, reach, values.get(equal)?)));
         let order = descending.and_then(|descending| Some((next?, descending)));
         let mut unanswered = false;
-        let result = kept(sql, 0, |_| {
+        let result = kept(sql, 0, query, |_| {
             let fronted = (&target.key[..equal], &values[..equal]);
             let read = table.prefix(fronted, bound, order, (limit, most), &target.columns)?;
             let Some(chunks) =
@@ -378,7 +383,7 @@ impl Shared {
         // A serializable transaction takes a read over the front of a key for a read of the whole
         // table, as it does a short range.
         if !unanswered {
-            self.conn.reads.note_table(table.oid());
+            query.reads().note_table(table.oid());
         }
         (!unanswered).then_some(result)
     }
@@ -509,6 +514,7 @@ impl Shared {
         upsert: &crate::prepared::Upsert,
         given: crate::prepared::Given<'_>,
         sql: &str,
+        query: &crate::query::Query<'_>,
     ) -> Option<Result<QueryResult>> {
         use crate::prepared::{Action, Change, Source};
         if !self.inner.writable {
@@ -532,14 +538,14 @@ impl Shared {
         let values: Vec<Value> = key.iter().map(|&at| row[at].clone()).collect();
         let all: Vec<usize> = (0..fields.len()).collect();
         let spotted = table.spot(&key, &values, &all).ok()??;
-        self.conn.reads.note_key(table, &key, &values);
+        query.reads().note_key(table, &key, &values);
         let Some((spot, held)) = spotted else {
             // Nobody holds the key, so the row goes in.
             let staged = self.journals(&name).then(|| vec![row.clone()]);
             if transacting {
                 self.refuse_row_keys_since(&catalog, &name, &[row.as_slice()]).ok()?;
             }
-            let result = kept(sql, 0, |_| {
+            let result = kept(sql, 0, query, |_| {
                 let table = catalog.table_appending(&name)?;
                 table.append_row(&row)?;
                 if let Some(rows) = &staged {
@@ -579,7 +585,7 @@ impl Shared {
             Action::Nothing => {
                 drop(catalog);
                 drop(writing);
-                return Some(kept(sql, 0, |_| QueryResult::changed(0)));
+                return Some(kept(sql, 0, query, |_| QueryResult::changed(0)));
             }
             Action::Replace => {
                 for &at in &targets {
@@ -644,7 +650,7 @@ impl Shared {
             )
         });
         let mut unanswered = false;
-        let result = kept(sql, 0, |_| {
+        let result = kept(sql, 0, query, |_| {
             if !catalog.put_row(&name, spot, &sets, &written, &image)? {
                 unanswered = true;
                 return Err(Error::internal("an upsert the row cannot take where it is"));
@@ -694,6 +700,7 @@ impl Shared {
         write: &crate::prepared::PointWrite,
         given: crate::prepared::Given<'_>,
         sql: &str,
+        query: &crate::query::Query<'_>,
     ) -> Option<Result<QueryResult>> {
         use crate::prepared::Set;
         if !self.inner.writable {
@@ -727,12 +734,12 @@ impl Shared {
             return None;
         }
         let spotted = table.spot(&target.key, &keys, &target.columns).ok()??;
-        self.conn.reads.note_key(table, &target.key, &keys);
+        query.reads().note_key(table, &target.key, &keys);
         let Some((spot, row)) = spotted else {
             // No row holds the key, so nothing changes and there is nothing to commit.
             drop(catalog);
             drop(writing);
-            return Some(kept(sql, 0, |_| QueryResult::changed(0)));
+            return Some(kept(sql, 0, query, |_| QueryResult::changed(0)));
         };
         let watched = transacting || self.registry().watched();
         let claim = if watched {
@@ -792,7 +799,7 @@ impl Shared {
             )
         });
         let mut unanswered = false;
-        let result = kept(sql, 0, |_| {
+        let result = kept(sql, 0, query, |_| {
             if !catalog.put_row(name, spot, sets, &values, &row)? {
                 unanswered = true;
                 return Err(Error::internal("a write by key the row cannot take where it is"));
@@ -834,6 +841,7 @@ impl Shared {
         write: &crate::prepared::PointWrite,
         given: crate::prepared::Given<'_>,
         sql: &str,
+        query: &crate::query::Query<'_>,
     ) -> Option<Result<QueryResult>> {
         if !self.inner.writable {
             return None;
@@ -864,11 +872,11 @@ impl Shared {
         }
         let table = catalog.table(name).ok()?;
         let spotted = table.spot(&target.key, &keys, &target.key).ok()??;
-        self.conn.reads.note_key(table, &target.key, &keys);
+        query.reads().note_key(table, &target.key, &keys);
         let Some((spot, _)) = spotted else {
             drop(catalog);
             drop(writing);
-            return Some(kept(sql, 0, |_| QueryResult::changed(0)));
+            return Some(kept(sql, 0, query, |_| QueryResult::changed(0)));
         };
         let number = [spot.number];
         let len = table.rows().len();
@@ -882,7 +890,7 @@ impl Shared {
             journal.as_ref()?.encode_delete(&name.schema, &name.table, &number)
         });
         let workers = self.inner.pool.threads();
-        let result = kept(sql, 0, |_| {
+        let result = kept(sql, 0, query, |_| {
             catalog.table_appending(name)?.remove_rows(&number, workers)?;
             if let Some(marks) = claim {
                 self.claimed(oid, marks);

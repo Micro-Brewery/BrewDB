@@ -1079,19 +1079,23 @@ impl Short {
         shared: &Shared,
         given: Given<'_>,
         sql: &str,
+        query: &crate::query::Query<'_>,
     ) -> Option<Result<QueryResult>> {
+        if let Err(error) = query.check() {
+            return Some(Err(error));
+        }
         if let Some(lookup) = &self.lookup
-            && let Some(done) = shared.lookup(lookup, given, sql)
+            && let Some(done) = shared.lookup(lookup, given, sql, query)
         {
             return Some(done);
         }
         if let Some(range) = &self.range
-            && let Some(done) = shared.range_read(range, given, sql)
+            && let Some(done) = shared.range_read(range, given, sql, query)
         {
             return Some(done);
         }
         if let Some(front) = &self.front
-            && let Some(done) = shared.front_read(front, given, sql)
+            && let Some(done) = shared.front_read(front, given, sql, query)
         {
             return Some(done);
         }
@@ -1100,21 +1104,21 @@ impl Short {
             return None;
         }
         if let Some(direct) = &self.direct
-            && let Some(done) = shared.insert_direct(direct, given, sql)
+            && let Some(done) = shared.insert_direct(direct, given, sql, query)
         {
             return Some(done);
         }
         if let Some(write) = &self.write
             && let Some(done) = if write.delete {
-                shared.delete_point(write, given, sql)
+                shared.delete_point(write, given, sql, query)
             } else {
-                shared.write_point(write, given, sql)
+                shared.write_point(write, given, sql, query)
             }
         {
             return Some(done);
         }
         if let Some(upsert) = &self.upsert
-            && let Some(done) = shared.upsert_point(upsert, given, sql)
+            && let Some(done) = shared.upsert_point(upsert, given, sql, query)
         {
             return Some(done);
         }
@@ -1275,18 +1279,19 @@ impl Prepared {
     /// not use, or anything binding and running the statement reports.
     pub fn execute(&self, values: &[Value]) -> Result<QueryResult> {
         drop(brew_common::notice::take());
+        let token = self.shared.scope(&self.sql, self.shared.restart(&self.cancel));
         let result = self.shared.in_transaction(&self.sql, || {
             // The short ways, which have the values they want and nothing else, read them where
             // they are rather than copying them into parameters to look them up by name again.
             if self.numbered
                 && values.len() == self.names.len()
-                && let Some(done) = self.short(Given::Positional(values))
+                && let Some(done) = self.short(Given::Positional(values), &token)
             {
                 return done;
             }
             let mut parameters = self.typed(Parameters::positional(values.to_vec()));
             parameters.keep_in(self.kept.clone());
-            self.run(&parameters)
+            self.run(&parameters, &token)
         });
         result.map_err(|error| self.shared.process_error(error))
     }
@@ -1302,13 +1307,14 @@ impl Prepared {
     /// The same as [`Prepared::execute`].
     pub fn execute_named(&self, values: &[(&str, Value)]) -> Result<QueryResult> {
         drop(brew_common::notice::take());
+        let token = self.shared.scope(&self.sql, self.shared.restart(&self.cancel));
         let mut parameters = Parameters::new();
         for (name, value) in values {
             parameters.set(*name, value.clone());
         }
         let mut parameters = self.typed(parameters);
         parameters.keep_in(self.kept.clone());
-        let result = self.shared.in_transaction(&self.sql, || self.run(&parameters));
+        let result = self.shared.in_transaction(&self.sql, || self.run(&parameters, &token));
         result.map_err(|error| self.shared.process_error(error))
     }
 
@@ -1324,20 +1330,23 @@ impl Prepared {
 
     /// The statement run one of the ways that skip binding and planning, where one of them takes
     /// it: an insert of a row or a few, a read by key, a write by key, a short range or an upsert.
-    fn short(&self, given: Given<'_>) -> Option<Result<QueryResult>> {
-        self.short.run(&self.shared, given, &self.sql)
+    fn short(
+        &self,
+        given: Given<'_>,
+        token: &crate::query::Query<'_>,
+    ) -> Option<Result<QueryResult>> {
+        self.short.run(&self.shared, given, &self.sql, token)
     }
 
     /// Checks the values against the statement and runs it.
-    fn run(&self, parameters: &Parameters) -> Result<QueryResult> {
+    fn run(&self, parameters: &Parameters, token: &crate::query::Query<'_>) -> Result<QueryResult> {
         self.check(parameters)?;
-        if let Some(done) = self.short(Given::Named(parameters)) {
+        if let Some(done) = self.short(Given::Named(parameters), token) {
             return done;
         }
         // Zero for the parse, because this statement was parsed once at `PREPARE` and the whole
         // point of it is that this execution did not parse anything.
-        let token = self.shared.restart(&self.cancel);
-        self.shared.execute_ast(&self.ast, &self.sql, parameters, &token, 0)
+        self.shared.execute_ast(&self.ast, &self.sql, parameters, token, 0)
     }
 
     /// Both halves of the mismatch, in DuckDB's words.
@@ -1390,11 +1399,20 @@ mod tests {
         let prepared = db.prepare("INSERT INTO t VALUES (?, ?, ?, NULL)").expect("prepares");
         let direct = prepared.short.direct.as_ref().expect("the shape is recognised");
         let values = vec![Value::BigInt(1), Value::Varchar("a".into()), Value::Integer(2)];
-        let taken =
-            prepared.shared.insert_direct(direct, Given::Positional(&values), prepared.sql());
+        let taken = prepared.shared.insert_direct(
+            direct,
+            Given::Positional(&values),
+            prepared.sql(),
+            &prepared.shared.token(prepared.sql()),
+        );
         assert_eq!(taken.expect("taken").expect("runs").value_at(0, 0), Value::BigInt(1));
         let named = Parameters::positional(values);
-        let taken = prepared.shared.insert_direct(direct, Given::Named(&named), prepared.sql());
+        let taken = prepared.shared.insert_direct(
+            direct,
+            Given::Named(&named),
+            prepared.sql(),
+            &prepared.shared.token(prepared.sql()),
+        );
         assert_eq!(taken.expect("taken").expect("runs").value_at(0, 0), Value::BigInt(1));
         assert_eq!(db.table_len("t").expect("counts"), 2);
 
@@ -1423,16 +1441,31 @@ mod tests {
         let prepared = db.prepare("SELECT name FROM t WHERE id = ?").expect("prepares");
         let lookup = prepared.short.lookup.as_ref().expect("the shape is recognised");
         let values = vec![Value::BigInt(2)];
-        let taken = prepared.shared.lookup(lookup, Given::Positional(&values), prepared.sql());
+        let taken = prepared.shared.lookup(
+            lookup,
+            Given::Positional(&values),
+            prepared.sql(),
+            &prepared.shared.token(prepared.sql()),
+        );
         let result = taken.expect("taken").expect("runs");
         assert_eq!(result.value_at(0, 0), Value::Varchar("b".into()));
         let values = vec![Value::Varchar("2".into())];
-        let taken = prepared.shared.lookup(lookup, Given::Positional(&values), prepared.sql());
+        let taken = prepared.shared.lookup(
+            lookup,
+            Given::Positional(&values),
+            prepared.sql(),
+            &prepared.shared.token(prepared.sql()),
+        );
         assert!(taken.is_none(), "a value the plan would cast goes to the plan");
         let prepared = db.prepare("SELECT name FROM t WHERE name = ?").expect("prepares");
         let lookup = prepared.short.lookup.as_ref().expect("the shape is recognised");
         let values = vec![Value::Varchar("b".into())];
-        let taken = prepared.shared.lookup(lookup, Given::Positional(&values), prepared.sql());
+        let taken = prepared.shared.lookup(
+            lookup,
+            Given::Positional(&values),
+            prepared.sql(),
+            &prepared.shared.token(prepared.sql()),
+        );
         assert!(taken.is_none(), "name is no key");
 
         for sql in [
@@ -1457,13 +1490,23 @@ mod tests {
             db.prepare("SELECT name FROM t WHERE id >= ? ORDER BY id LIMIT ?").expect("prepares");
         let range = prepared.short.range.as_ref().expect("the shape is recognised");
         let values = vec![Value::BigInt(2), Value::BigInt(5)];
-        let taken = prepared.shared.range_read(range, Given::Positional(&values), prepared.sql());
+        let taken = prepared.shared.range_read(
+            range,
+            Given::Positional(&values),
+            prepared.sql(),
+            &prepared.shared.token(prepared.sql()),
+        );
         let result = taken.expect("taken").expect("runs");
         assert_eq!(result.len(), 2);
         assert_eq!(result.value_at(0, 0), Value::Varchar("b".into()));
         assert_eq!(result.value_at(1, 0), Value::Varchar("c".into()));
         let values = vec![Value::BigInt(2), Value::BigInt(5000)];
-        let taken = prepared.shared.range_read(range, Given::Positional(&values), prepared.sql());
+        let taken = prepared.shared.range_read(
+            range,
+            Given::Positional(&values),
+            prepared.sql(),
+            &prepared.shared.token(prepared.sql()),
+        );
         assert!(taken.is_none(), "a long range goes to the plan");
 
         for sql in [
@@ -1510,7 +1553,12 @@ mod tests {
             .expect("prepares");
         let front = prepared.short.front.as_ref().expect("the shape is recognised");
         let values = vec![Value::Integer(1), Value::Varchar("b1".into())];
-        let taken = prepared.shared.front_read(front, Given::Positional(&values), prepared.sql());
+        let taken = prepared.shared.front_read(
+            front,
+            Given::Positional(&values),
+            prepared.sql(),
+            &prepared.shared.token(prepared.sql()),
+        );
         let result = taken.expect("taken").expect("runs");
         assert_eq!(
             result.rows().collect::<Vec<_>>(),
@@ -1546,21 +1594,41 @@ mod tests {
             db.prepare("UPDATE t SET name = ?, n = n + ? WHERE id = ?").expect("prepares");
         let write = prepared.short.write.as_ref().expect("the shape is recognised");
         let values = vec![Value::Varchar("b".into()), Value::BigInt(5), Value::BigInt(2)];
-        let taken = prepared.shared.write_point(write, Given::Positional(&values), prepared.sql());
+        let taken = prepared.shared.write_point(
+            write,
+            Given::Positional(&values),
+            prepared.sql(),
+            &prepared.shared.token(prepared.sql()),
+        );
         assert_eq!(taken.expect("taken").expect("runs").value_at(0, 0), Value::BigInt(1));
         let values = vec![Value::Varchar("c".into()), Value::BigInt(5), Value::BigInt(-2)];
-        let taken = prepared.shared.write_point(write, Given::Positional(&values), prepared.sql());
+        let taken = prepared.shared.write_point(
+            write,
+            Given::Positional(&values),
+            prepared.sql(),
+            &prepared.shared.token(prepared.sql()),
+        );
         assert_eq!(taken.expect("taken").expect("runs").value_at(0, 0), Value::BigInt(0));
         let read = db.execute("SELECT name, n FROM t WHERE id = 2").expect("reads");
         assert_eq!(read.value_at(0, 0), Value::Varchar("b".into()));
         assert_eq!(read.value_at(0, 1), Value::BigInt(7));
         let values = vec![Value::Varchar("c".into()), Value::BigInt(i64::MAX), Value::BigInt(2)];
-        let taken = prepared.shared.write_point(write, Given::Positional(&values), prepared.sql());
+        let taken = prepared.shared.write_point(
+            write,
+            Given::Positional(&values),
+            prepared.sql(),
+            &prepared.shared.token(prepared.sql()),
+        );
         assert!(taken.is_none(), "a sum that overflows goes to the plan");
         let prepared = db.prepare("UPDATE t SET id = ? WHERE id = ?").expect("prepares");
         let write = prepared.short.write.as_ref().expect("the shape is recognised");
         let values = vec![Value::BigInt(-1), Value::BigInt(2)];
-        let taken = prepared.shared.write_point(write, Given::Positional(&values), prepared.sql());
+        let taken = prepared.shared.write_point(
+            write,
+            Given::Positional(&values),
+            prepared.sql(),
+            &prepared.shared.token(prepared.sql()),
+        );
         assert!(taken.is_none(), "a key written goes to the plan");
 
         for sql in [

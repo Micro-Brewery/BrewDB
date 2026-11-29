@@ -1,0 +1,203 @@
+//! A statement's explicit scope, shared by ordinary, prepared and nested execution.
+
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use brew_catalog::Catalog;
+use brew_common::{Cancel, Session};
+use brew_pipeline::{Budget, Execution};
+use brew_plan::Plan;
+
+use crate::database::Shared;
+use crate::serial::Reads;
+
+/// No resource ownership lives here. Reads remain the connection's; cancellation retains the
+/// caller's flag. A retry or nested statement borrows this scope rather than resetting either.
+pub(crate) struct Query<'a> {
+    pub(crate) id: u64,
+    external_output: bool,
+    output_bound: bool,
+    cancel: Cancel,
+    reads: &'a Reads,
+    statement: i64,
+    transaction: i64,
+}
+
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+impl Shared {
+    pub(crate) fn scope<'a>(&'a self, sql: &'a str, cancel: Cancel) -> Query<'a> {
+        let statement = self.conn.received.load(Ordering::Acquire);
+        let statement = if statement == 0 { brew_bind::micros_now() } else { statement };
+        let transaction = self.conn.begun.load(Ordering::Acquire);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        Query {
+            id,
+            external_output: true,
+            output_bound: crate::stream::bind(sql, id),
+            cancel,
+            reads: &self.conn.reads,
+            statement,
+            transaction: if transaction == 0 { statement } else { transaction },
+        }
+    }
+}
+
+impl Query<'_> {
+    pub(crate) fn internal(&self) -> Query<'_> {
+        Query {
+            id: self.id,
+            external_output: false,
+            output_bound: false,
+            cancel: self.cancel.clone(),
+            reads: self.reads,
+            statement: self.statement,
+            transaction: self.transaction,
+        }
+    }
+
+    pub(crate) fn document(&self, sql: &str) -> brew_metrics::Document {
+        let mut document = brew_metrics::Document::new(sql);
+        document.query.execution_id = Some(self.id);
+        document
+    }
+
+    pub(crate) fn waits(&self) -> bool {
+        self.external_output && crate::stream::waits(self.id)
+    }
+
+    pub(crate) fn output(&self) -> Option<Box<dyn crate::stream::RowSink>> {
+        self.external_output.then(|| crate::stream::take(self.id)).flatten()
+    }
+
+    pub(crate) fn session(&self, mut session: Session) -> Session {
+        session.set_statement_start(Some(self.statement));
+        session.set_begun(Some(self.transaction));
+        session
+    }
+
+    pub(crate) fn execution<'a>(
+        &'a self,
+        budget: Budget<'a>,
+        session: &'a Session,
+    ) -> Execution<'a> {
+        Execution { id: self.id, cancel: &self.cancel, budget, session }
+    }
+
+    pub(crate) fn statement_start(&self) -> i64 {
+        self.statement
+    }
+
+    pub(crate) fn transaction_start(&self) -> i64 {
+        self.transaction
+    }
+
+    pub(crate) fn reads(&self) -> &Reads {
+        self.reads
+    }
+
+    pub(crate) fn note(&self, plan: &Plan, catalog: &Catalog) {
+        self.reads.note(plan, catalog);
+    }
+}
+
+impl Deref for Query<'_> {
+    type Target = Cancel;
+
+    fn deref(&self) -> &Self::Target {
+        &self.cancel
+    }
+}
+
+impl Drop for Query<'_> {
+    fn drop(&mut self) {
+        if self.output_bound {
+            crate::stream::unbind(self.id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use brew_common::{Cancel, Value};
+
+    use crate::Database;
+
+    #[test]
+    fn received_and_transaction_time_survive_prepared_and_named_execution() {
+        let db = Database::new();
+        let on = db.connect();
+        on.set_statement_start(1_000_000);
+        on.execute("BEGIN").expect("begins");
+        on.execute("CREATE TABLE stamps (id BIGINT, stamp TIMESTAMPTZ DEFAULT now())")
+            .expect("table");
+        let insert = on.prepare("INSERT INTO stamps (id) VALUES (?)").expect("prepares");
+        assert_ne!(insert.explain(), "PIPELINE", "keep the borrowed fast path");
+        on.set_statement_start(2_000_000);
+        insert.execute(&[Value::BigInt(1)]).expect("fast insert");
+        let read = on.prepare("SELECT now(), $1::BIGINT").expect("prepares");
+        let answer = read.execute(&[Value::BigInt(2)]).expect("prepared query");
+        assert_eq!(answer.value_at(0, 0), Value::TimestampTz(1_000_000));
+        on.execute("PREPARE stamp AS SELECT now(), $1::BIGINT").expect("names");
+        let named = on.execute("EXECUTE stamp(3)").expect("named query");
+        assert_eq!(named.value_at(0, 0), Value::TimestampTz(1_000_000));
+        let stored = on.query("SELECT stamp FROM stamps").expect("stored default");
+        assert_eq!(stored.value_at(0, 0), Value::TimestampTz(1_000_000));
+        on.execute("COMMIT").expect("commits");
+        on.set_statement_start(3_000_000);
+        assert_eq!(
+            read.execute(&[Value::BigInt(4)]).expect("runs again").value_at(0, 0),
+            Value::TimestampTz(3_000_000)
+        );
+    }
+
+    #[test]
+    fn nested_scope_keeps_identity_deadline_and_session_cache_equivalence() {
+        let db = Database::new();
+        let scope = db.shared.scope("outer", Cancel::after(Duration::ZERO));
+        let nested = scope.internal();
+        assert_eq!(scope.id, nested.id);
+        assert!(nested.check().is_err(), "nested execution must not restart the timeout");
+        let first = scope.session(db.shared.session());
+        assert_eq!(first, db.shared.session(), "execution time is not a plan cache key");
+        assert_eq!(first.statement_start(), Some(scope.statement_start()));
+        assert_eq!(first.begun(), Some(scope.transaction_start()));
+    }
+
+    #[test]
+    fn cancelled_fast_write_changes_nothing_and_next_execution_can_run() {
+        let db = Database::new();
+        db.execute("CREATE TABLE cancelled (id BIGINT)").expect("table");
+        let prepared = db.prepare("INSERT INTO cancelled VALUES (?)").expect("prepares");
+        let scope = db.shared.scope(prepared.sql(), Cancel::after(Duration::ZERO));
+        let given = [Value::BigInt(1)];
+        let ast = brew_parser::parse_ast(prepared.sql()).expect("parses");
+        let short = crate::prepared::Short::of(&ast, Default::default());
+        let failed = short
+            .run(&db.shared, crate::prepared::Given::Positional(&given), prepared.sql(), &scope)
+            .expect("shortcut")
+            .expect_err("expired");
+        assert_eq!(failed.code(), brew_common::ErrorCode::Interrupt);
+        assert_eq!(db.table_len("cancelled").expect("length"), 0);
+        prepared.execute(&given).expect("fresh execution");
+        assert_eq!(db.table_len("cancelled").expect("length"), 1);
+    }
+
+    #[test]
+    fn diagnostics_share_identity_across_nested_execute_on_both_backends() {
+        for backend in ["vectorized", "compiled"] {
+            let db = Database::new();
+            db.execute(&format!("SET engine = '{backend}'")).expect("backend");
+            db.execute("PREPARE scoped AS SELECT $1::BIGINT + 100239").expect("names");
+            let result = db.execute("EXECUTE scoped(4)").expect("executes");
+            let id = result.metrics().expect("metrics").query.execution_id.expect("identity");
+            let rows = brew_metrics::recent_statements();
+            let nested: Vec<_> = rows.iter().filter(|row| row.execution_id == Some(id)).collect();
+            assert!(nested.len() >= 2, "parameter expression and prepared query share identity");
+            let next = db.query("SELECT 100239").expect("next");
+            assert_ne!(next.metrics().expect("metrics").query.execution_id, Some(id));
+        }
+    }
+}

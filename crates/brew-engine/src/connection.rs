@@ -112,8 +112,8 @@ impl Connection {
     }
 
     /// The token for one statement: this connection's flag, and the configured time limit.
-    fn token(&self) -> Cancel {
-        self.shared.restart(&self.cancel)
+    fn token<'a>(&'a self, sql: &'a str) -> crate::query::Query<'a> {
+        self.shared.scope(sql, self.shared.restart(&self.cancel))
     }
 
     /// Where the connection is in a transaction block. A PostgreSQL server sends this in each
@@ -186,7 +186,7 @@ impl Connection {
     /// mostly cast failures and arithmetic that leaves the range of its type.
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
         drop(brew_common::notice::take());
-        self.shared.query(sql, &self.token()).map_err(|error| self.shared.process_error(error))
+        self.shared.query(sql, &self.token(sql)).map_err(|error| self.shared.process_error(error))
     }
 
     /// Runs one statement, which may change the database.
@@ -200,7 +200,7 @@ impl Connection {
     /// A parse error, a binder error, a catalog error, or anything the operators raise.
     pub fn execute(&self, sql: &str) -> Result<QueryResult> {
         drop(brew_common::notice::take());
-        self.shared.execute(sql, &self.token()).map_err(|error| self.shared.process_error(error))
+        self.shared.execute(sql, &self.token(sql)).map_err(|error| self.shared.process_error(error))
     }
 
     /// The plan for a query, in the textual form `docs/specs/07-execution.md` describes, without running

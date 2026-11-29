@@ -734,16 +734,16 @@ impl<'a> Feed<'a> {
         let query = brew_exec::build_handed_into(
             scan,
             under.catalog,
-            under.cancel,
-            under.memory,
+            under.execution.cancel,
+            under.execution.budget.memory,
             under.seams,
-            under.session,
+            under.execution.session,
             sink,
             pruned,
             self.cutoff.as_ref(),
             handoffs,
         )?;
-        query.run(under.cancel, under.pool)
+        query.run(under.execution.cancel, under.execution.budget.pool)
     }
 
     /// Runs the body over one chunk, and says whether the pipeline wants more.

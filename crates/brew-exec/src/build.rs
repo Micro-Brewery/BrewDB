@@ -195,6 +195,28 @@ pub fn build_measured<'a>(
     )
 }
 
+/// Build using the statement inputs shared with the compiled backend.
+///
+/// # Errors
+/// The same errors as [`build_measured`].
+pub fn build_execution<'a>(
+    plan: &'a Plan,
+    catalog: &'a Catalog,
+    execution: brew_pipeline::Execution<'_>,
+    seams: &Settings,
+    report: &Report,
+) -> Result<Query<'a>> {
+    build_measured(
+        plan,
+        catalog,
+        execution.cancel,
+        execution.budget.memory,
+        seams,
+        execution.session,
+        report,
+    )
+}
+
 /// Builds the pipelines with their root connected to a caller supplied sink.
 ///
 /// This is the write path counterpart of [`build_measured`]. It lets an `INSERT ... SELECT`

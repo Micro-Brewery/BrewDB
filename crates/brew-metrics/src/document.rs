@@ -99,6 +99,9 @@ impl Document {
         out.object(|out| {
             out.words("sql", &self.query.sql);
             out.words("hash", &self.query.hash);
+            if let Some(id) = self.query.execution_id {
+                out.count("execution_id", id);
+            }
             out.maybe_words("suite", self.query.suite.as_deref());
             out.maybe_words("id", self.query.id.as_deref());
         });
@@ -340,6 +343,8 @@ impl Document {
 /// The statement that was run.
 #[derive(Debug, Clone)]
 pub struct Query {
+    /// Process-local identity of this execution, distinct from a benchmark query label.
+    pub execution_id: Option<u64>,
     /// The SQL as it was given, not as it was rewritten.
     pub sql: String,
     /// A hash of that text, so that two runs of the same statement group together.
@@ -355,7 +360,7 @@ impl Query {
     /// engine is handed a statement and has no idea what list it came from.
     #[must_use]
     pub fn new(sql: &str) -> Self {
-        Self { sql: sql.to_string(), hash: hash(sql), suite: None, id: None }
+        Self { sql: sql.to_string(), hash: hash(sql), suite: None, id: None, execution_id: None }
     }
 }
 

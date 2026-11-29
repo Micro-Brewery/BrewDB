@@ -6,52 +6,20 @@ use std::time::{Duration, Instant};
 
 use brew_bind::Bound;
 use brew_catalog::{Catalog, QualifiedName};
-use brew_common::{Cancel, DeclaredType, LogicalType, Memory, Origin, Result, Session, Value};
-use brew_metrics::{Document, Report, Span};
+use brew_common::{DeclaredType, LogicalType, Memory, Origin, Result, Session, Value};
+use brew_metrics::{Report, Span};
 use brew_parser::ast::{self, Ast};
-use brew_pipeline::Pool;
 use brew_plan::{Expr, Node, NodeRef, Plan};
 use brew_vector::{Chunk, Vector};
 
 use crate::result::QueryResult;
-use crate::serial::Reads;
 
 /// Nanoseconds since `since`, as the profile counts them.
 pub(crate) fn elapsed_ns(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Builds and drains one plan, stopping if the token says to or if it runs out of memory.
-///
-/// The result is materialized, so it is charged, and the charge is handed to the result and
-/// released when the result is dropped. That is what makes a program holding ten results at once
-/// count as holding ten results: the limit is on the database and a result outlives the query.
-///
-/// This is also the one place a metrics document is made. Everything in it below the top level
-/// comes out of the report the builder filled, and the two spans here are the two things only this
-/// function knows: how long the tree took to build and how long it took to drain. Parsing, binding
-/// and optimizing happened before this was called, so they are measured up there and arrive in
-/// [`Under::planning`], and a caller that does not know says zero rather than guessing.
-///
-/// A query that fails part way through has a document too, and it is thrown away here, because an
-/// error is a [`brew_common::Error`] and that type is two ranks below the one the document lives
-/// in. Carrying it out of a failure is worth doing and it is a change to how an error is reported
-/// rather than a change to this function.
-/// The two budgets a query draws on, which belong to the database rather than to the query.
-///
-/// They travel together because they are the same kind of thing. Memory is how much a query may
-/// hold and the pool is how many threads it may run on, both are shared with whatever else the
-/// database is doing at the same time, and neither is a property of the plan. Passing them as one
-/// also keeps the argument lists of the functions below from growing a slot every time a new
-/// resource turns up.
-#[derive(Clone, Copy)]
-pub(crate) struct Budget<'a> {
-    pub(crate) memory: &'a Memory,
-    pub(crate) pool: &'a Pool,
-    /// Where a serializable transaction notes what the query read, see [`crate::serial`]. Here
-    /// because every query that runs a plan is handed a budget, so none of them can forget to.
-    pub(crate) reads: Option<&'a Reads>,
-}
+pub(crate) use brew_pipeline::Budget;
 
 /// Who the rows a query produced are for, which is what decides whether they are flattened.
 ///
@@ -147,6 +115,7 @@ pub(crate) struct Under<'a> {
     pub(crate) session: &'a Session,
     pub(crate) going: Rows,
     pub(crate) planning: Planning,
+    pub(crate) track_reads: bool,
 }
 
 impl<'a> Under<'a> {
@@ -157,7 +126,20 @@ impl<'a> Under<'a> {
         session: &'a Session,
         going: Rows,
     ) -> Self {
-        Self { budget, facts, seams, session, going, planning: Planning::default() }
+        Self {
+            budget,
+            facts,
+            seams,
+            session,
+            going,
+            planning: Planning::default(),
+            track_reads: true,
+        }
+    }
+
+    pub(crate) fn without_reads(mut self) -> Self {
+        self.track_reads = false;
+        self
     }
 
     /// What the statement path spent getting to this plan.
@@ -351,7 +333,7 @@ pub(crate) fn run(
     sql: &str,
     plan: &Plan,
     catalog: &Catalog,
-    cancel: &Cancel,
+    cancel: &crate::query::Query<'_>,
     under: Under<'_>,
 ) -> Result<QueryResult> {
     let first = built(plan, catalog, cancel, under)?;
@@ -371,12 +353,12 @@ pub(crate) struct Built<'a> {
 pub(crate) fn built<'a>(
     plan: &'a Plan,
     catalog: &'a Catalog,
-    cancel: &Cancel,
+    cancel: &crate::query::Query<'_>,
     under: Under<'_>,
 ) -> Result<Built<'a>> {
-    let Under { budget: Budget { memory, reads, .. }, seams, session, .. } = under;
-    if let Some(reads) = reads {
-        reads.note(plan, catalog);
+    let Under { budget: Budget { memory, .. }, seams, session, .. } = under;
+    if under.track_reads {
+        cancel.note(plan, catalog);
     }
     // The budget is shared by the database and its high-water mark survives a query. Reset it to
     // what is live now before measuring this execution, otherwise a metrics document either says
@@ -386,7 +368,13 @@ pub(crate) fn built<'a>(
     memory.forget_peak();
     let report = Report::new();
     let building = Span::start();
-    let query = brew_exec::build_measured(plan, catalog, cancel, memory, seams, session, &report)?;
+    let query = brew_exec::build_execution(
+        plan,
+        catalog,
+        cancel.execution(under.budget, session),
+        seams,
+        &report,
+    )?;
     let (wall, cpu) = building.stop();
     Ok(Built { query, report, wall, cpu })
 }
@@ -495,12 +483,19 @@ pub(crate) fn keep_before_error(
 pub(crate) fn finish(
     sql: &str,
     plan: &Plan,
-    cancel: &Cancel,
+    cancel: &crate::query::Query<'_>,
     under: Under<'_>,
     built: Built<'_>,
 ) -> Result<QueryResult> {
-    let Under { budget: Budget { memory, pool, .. }, facts, seams: _, session, going, planning } =
-        under;
+    let Under {
+        budget: Budget { memory, pool, .. },
+        facts,
+        seams: _,
+        session,
+        going,
+        planning,
+        ..
+    } = under;
     let Built { query, report, wall: built_wall, cpu: built_cpu } = built;
     if going == Rows::ForACaller {
         query.for_a_caller();
@@ -514,8 +509,8 @@ pub(crate) fn finish(
     // is. The loop after it is the one that turns the queued chunks into a result set, and it is
     // inside the span because a caller waiting for rows is waiting for that too.
     let driving = Span::start();
-    let sink = match going == Rows::ForACaller && streams(sql, plan, facts, &query, session) {
-        true => crate::stream::take(sql),
+    let sink = match going == Rows::ForACaller && streams(plan, facts, &query, session, cancel) {
+        true => cancel.output(),
         false => None,
     };
     let streamed = sink.is_some();
@@ -560,7 +555,7 @@ pub(crate) fn finish(
         chunks.push(chunk);
     }
     let (ran_wall, ran_cpu) = driving.stop();
-    let mut metrics = Document::new(sql);
+    let mut metrics = cancel.document(sql);
     metrics.settings.memory_limit = memory.limit();
     metrics.settings.threads = u32::try_from(pool.threads()).unwrap_or(u32::MAX);
     metrics.timing.parse_ns = planning.parse_ns;
@@ -601,15 +596,15 @@ pub(crate) const STREAM_FROM: u64 = 50_000;
 /// Whether the rows of `query` go to a sink that a PostgreSQL server set for the statement `sql`
 /// while the query runs. See [`crate::stream`].
 pub(crate) fn streams(
-    sql: &str,
     plan: &Plan,
     facts: &brew_optimizer::estimate::Facts,
     query: &brew_exec::Query<'_>,
     session: &Session,
+    cancel: &crate::query::Query<'_>,
 ) -> bool {
     session.postgres().is_some()
         && query.reads_tables()
-        && crate::stream::waits(sql)
+        && cancel.waits()
         && brew_optimizer::estimate::rows(plan, plan.root(), facts)
             .is_none_or(|rows| rows >= STREAM_FROM)
 }
@@ -620,18 +615,18 @@ pub(crate) fn run_compiled(
     sql: &str,
     plan: &Plan,
     catalog: &Catalog,
-    cancel: &Cancel,
+    cancel: &crate::query::Query<'_>,
     compiled: Codegen<'_>,
     under: Under<'_>,
 ) -> Result<QueryResult> {
     let Codegen { compiled, codegen_ns, switches } = compiled;
-    let Under { budget: Budget { memory, pool, reads }, seams, session, planning, .. } = under;
-    if let Some(reads) = reads {
-        reads.note(plan, catalog);
+    let Under { budget: Budget { memory, pool }, seams, session, planning, .. } = under;
+    if under.track_reads {
+        cancel.note(plan, catalog);
     }
     memory.forget_peak();
     let driving = Span::start();
-    let qc = brew_qc::Under { catalog, cancel, memory, seams, session, pool };
+    let qc = brew_qc::Under { catalog, execution: cancel.execution(under.budget, session), seams };
     let answer = compiled.run(plan, qc)?;
     // Each pipeline compiled its function as it started, so that time is in the run's.
     let report = answer.report.clone();
@@ -652,7 +647,7 @@ pub(crate) fn run_compiled(
         held.grow(u64::try_from(chunk.footprint()).unwrap_or(u64::MAX))?;
         chunks.push(chunk);
     }
-    let mut metrics = Document::new(sql);
+    let mut metrics = cancel.document(sql);
     metrics.settings.memory_limit = memory.limit();
     metrics.settings.threads = u32::try_from(pool.threads()).unwrap_or(u32::MAX);
     metrics.timing.parse_ns = planning.parse_ns;
@@ -698,7 +693,7 @@ pub(crate) fn run_compiled(
 pub(crate) fn explaining(
     plan: &Plan,
     catalog: &Catalog,
-    cancel: &Cancel,
+    cancel: &crate::query::Query<'_>,
     budget: Budget<'_>,
     context: &brew_optimizer::pass::Context,
     seams: brew_optimizer::explain::Seams<'_>,
@@ -708,7 +703,8 @@ pub(crate) fn explaining(
     planning: Planning,
 ) -> Result<QueryResult> {
     if let Some(options) = asked.postgres {
-        let run = Run { catalog, cancel, budget, seams: seams.settings(), session, sql };
+        let internal = cancel.internal();
+        let run = Run { catalog, cancel: &internal, budget, seams: seams.settings(), session, sql };
         return explained_postgres(plan, context, &options, run, planning);
     }
     let facts = context.facts();
@@ -730,7 +726,7 @@ pub(crate) fn explaining(
     profiled.set("enable_profiling", "query_tree");
     let under =
         Under::new(budget, facts, seams.settings(), &profiled, Rows::ForACaller).after(planning);
-    let result = run(sql, plan, catalog, cancel, under)?;
+    let result = run(sql, plan, catalog, &cancel.internal(), under)?;
     let measured = result.metrics().expect("a query that ran reports what it did");
     let text = brew_optimizer::explain::analyzed(plan, context, seams, measured, statistics);
     explained("analyzed_plan", &text)
@@ -739,7 +735,7 @@ pub(crate) fn explaining(
 /// What running the query of an `EXPLAIN ANALYZE` needs.
 pub(crate) struct Run<'a> {
     pub(crate) catalog: &'a Catalog,
-    pub(crate) cancel: &'a Cancel,
+    pub(crate) cancel: &'a crate::query::Query<'a>,
     pub(crate) budget: Budget<'a>,
     pub(crate) seams: &'a brew_seam::Settings,
     pub(crate) session: &'a Session,
@@ -875,7 +871,7 @@ pub(crate) struct Codegen<'a> {
 pub(crate) fn explained_codegen(
     plan: &Plan,
     catalog: &Catalog,
-    cancel: &Cancel,
+    cancel: &crate::query::Query<'_>,
     options: brew_qc::Options,
 ) -> Result<QueryResult> {
     match brew_qc::compile_over(plan, Some(catalog), cancel, options) {

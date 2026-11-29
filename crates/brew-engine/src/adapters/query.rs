@@ -8,7 +8,7 @@ use std::time::Instant;
 use brew_bind::{Bound, Parameters};
 use brew_catalog::Catalog;
 use brew_common::stat::Provenance;
-use brew_common::{Cancel, Error, LogicalType, Result, Rule, Session};
+use brew_common::{Error, LogicalType, Result, Rule, Session};
 use brew_metrics::Span;
 use brew_parser::ast::Ast;
 use brew_plan::Plan;
@@ -75,7 +75,7 @@ impl Shared {
 impl Shared {
     /// The memory and the threads this database will lend a query.
     pub(crate) fn budget(&self) -> Budget<'_> {
-        Budget { memory: &self.inner.memory, pool: &self.inner.pool, reads: Some(&self.conn.reads) }
+        Budget { memory: &self.inner.memory, pool: &self.inner.pool }
     }
 }
 
@@ -86,7 +86,8 @@ impl Shared {
     /// rows and this is the path that reads rows back. It takes the read lock like any other query,
     /// since printing a plan changes nothing. A statement that writes is refused here rather than
     /// run under a read lock.
-    pub(crate) fn query(&self, sql: &str, cancel: &Cancel) -> Result<QueryResult> {
+    pub(crate) fn query(&self, sql: &str, cancel: &crate::query::Query<'_>) -> Result<QueryResult> {
+        cancel.check()?;
         if let Some(script) = several(sql) {
             return self.run_script(&script, cancel, Self::query);
         }
@@ -102,7 +103,7 @@ impl Shared {
             if let Some(answer) = self.cached_native_aggregate(sql, cancel)? {
                 return Ok(answer);
             }
-            kept(sql, 0, |noted| self.query_mirrored(sql, cancel, noted))
+            kept(sql, 0, cancel, |noted| self.query_mirrored(sql, cancel, noted))
         })
     }
 }
@@ -113,7 +114,7 @@ impl Shared {
     pub(crate) fn cached_native_aggregate(
         &self,
         sql: &str,
-        cancel: &Cancel,
+        cancel: &crate::query::Query<'_>,
     ) -> Result<Option<QueryResult>> {
         if self.has_local() {
             return Ok(None);
@@ -135,7 +136,7 @@ impl Shared {
         let Some(plan) = cached else { return Ok(None) };
         let seams = self.seams(sql)?;
         let context = self.optimizer(&catalog)?;
-        let session = self.session();
+        let session = cancel.session(self.session());
         let under = Under::new(self.budget(), context.facts(), &seams, &session, Rows::ForACaller);
         run(sql, &plan, &catalog, cancel, under).map(Some)
     }
@@ -152,7 +153,7 @@ impl Shared {
         sql: &str,
         plan: &Plan,
         catalog: &Catalog,
-        cancel: &Cancel,
+        cancel: &crate::query::Query<'_>,
         under: Under<'_>,
     ) -> Result<QueryResult> {
         let walked = brew_exec::sibling_reads(plan, catalog, under.session);
@@ -224,7 +225,11 @@ impl Shared {
     ///
     /// A hit does not parse, bind or optimize. It runs the plan the same way a miss does, so the
     /// rows, the metrics document and the errors at run time are the same.
-    pub(crate) fn cached_simple(&self, sql: &str, cancel: &Cancel) -> Result<Option<QueryResult>> {
+    pub(crate) fn cached_simple(
+        &self,
+        sql: &str,
+        cancel: &crate::query::Query<'_>,
+    ) -> Result<Option<QueryResult>> {
         let plan = {
             let simple = self.conn.simple.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(held) = simple.iter().rev().find(|held| held.sql == sql) else {
@@ -233,7 +238,7 @@ impl Shared {
             Arc::clone(held)
         };
         let catalog = self.read();
-        let session = self.session();
+        let session = cancel.session(self.session());
         if plan.catalog_generation != catalog.generation()
             || plan.settings_revision != self.inner.settings_revision.load(Ordering::Relaxed)
             || plan.session != session
@@ -285,10 +290,10 @@ impl Shared {
     pub(crate) fn query_mirrored(
         &self,
         sql: &str,
-        cancel: &Cancel,
+        cancel: &crate::query::Query<'_>,
         noted: &mut Noted,
     ) -> Result<QueryResult> {
-        let session = self.session();
+        let session = cancel.session(self.session());
         let (ast, parse_ns) = timed(|| parse_statement(&session, sql))?;
         noted.parse_ns = parse_ns;
         let parameters = plain_parameters(&session, &ast)?;
@@ -310,7 +315,7 @@ impl Shared {
         ast: &Ast,
         sql: &str,
         parameters: &Parameters,
-        cancel: &Cancel,
+        cancel: &crate::query::Query<'_>,
         parse_ns: u64,
         mirror: bool,
         noted: &mut Noted,
@@ -318,7 +323,7 @@ impl Shared {
         let catalog = self.read();
         let seams = self.seams(sql)?;
         let context = self.optimizer(&catalog)?;
-        let session = self.session();
+        let session = cancel.session(self.session());
         let outlined = mirror && self.inner.settings.config().parquet_mirror();
         // A prepared statement keeps its plan under the names it resolved and the settings it was
         // bound with, and sets the values of the next execution into it, as `execute_mirrored`
@@ -746,6 +751,7 @@ impl Shared {
 pub(crate) fn kept(
     sql: &str,
     parse_ns: u64,
+    query: &crate::query::Query<'_>,
     statement: impl FnOnce(&mut Noted) -> Result<QueryResult>,
 ) -> Result<QueryResult> {
     let before = brew_metrics::remembered_here();
@@ -755,7 +761,13 @@ pub(crate) fn kept(
     if brew_metrics::remembered_here() == before {
         let rest = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let total_ns = parse_ns.saturating_add(rest);
-        brew_metrics::remember_unplanned(sql, noted.parse_ns, noted.bind_ns, total_ns);
+        brew_metrics::remember_unplanned_execution(
+            sql,
+            noted.parse_ns,
+            noted.bind_ns,
+            total_ns,
+            Some(query.id),
+        );
     }
     Ok(answer)
 }
