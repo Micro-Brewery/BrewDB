@@ -57,12 +57,10 @@ name = "brew"
 version = "0.10.16"
 dependencies = [
  "brew-arrow",
- "brew-bind",
  "brew-catalog",
  "brew-common",
- "brew-compress",
  "brew-csv",
- "brew-exec",
+ "brew-engine",
  "brew-functions",
  "brew-graph",
  "brew-io",
@@ -70,18 +68,11 @@ dependencies = [
  "brew-metrics",
  "brew-native",
  "brew-optimizer",
- "brew-parquet",
  "brew-parser",
- "brew-pgparser",
- "brew-pgtypes",
- "brew-pipeline",
- "brew-plan",
  "brew-qc",
  "brew-seam",
- "brew-storage",
  "brew-txn",
  "brew-vector",
- "iana-time-zone",
 ]
 
 [[package]]
@@ -192,6 +183,38 @@ version = "0.10.16"
 dependencies = [
  "brew-common",
  "brew-vector",
+]
+
+[[package]]
+name = "brew-engine"
+version = "0.10.16"
+dependencies = [
+ "brew-arrow",
+ "brew-bind",
+ "brew-catalog",
+ "brew-common",
+ "brew-compress",
+ "brew-csv",
+ "brew-exec",
+ "brew-functions",
+ "brew-graph",
+ "brew-io",
+ "brew-kernels",
+ "brew-metrics",
+ "brew-native",
+ "brew-optimizer",
+ "brew-parquet",
+ "brew-parser",
+ "brew-pgparser",
+ "brew-pgtypes",
+ "brew-pipeline",
+ "brew-plan",
+ "brew-qc",
+ "brew-seam",
+ "brew-storage",
+ "brew-txn",
+ "brew-vector",
+ "iana-time-zone",
 ]
 
 [[package]]

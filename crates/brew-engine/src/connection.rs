@@ -32,6 +32,21 @@ pub struct LoadTarget {
 }
 
 impl LoadTarget {
+    pub(crate) fn new(
+        name: QualifiedName,
+        fields: Vec<Field>,
+        defaults: Vec<Option<String>>,
+    ) -> Self {
+        Self { name, fields, defaults }
+    }
+
+    /// Transfers resolved metadata into the facade appender without copying the columns again.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn into_parts(self) -> (QualifiedName, Vec<Field>, Vec<Option<String>>) {
+        (self.name, self.fields, self.defaults)
+    }
+
     /// The columns of the table, in their order.
     #[must_use]
     pub fn columns(&self) -> &[Field] {
@@ -160,7 +175,7 @@ impl Connection {
     /// failed at its first row, and there is `None` when the statement failed before it ran.
     #[must_use]
     pub fn rows_before_error(&self) -> Option<QueryResult> {
-        crate::database::rows_before_error()
+        crate::adapters::execution::rows_before_error()
     }
 
     /// Runs one query and returns every row it produced.

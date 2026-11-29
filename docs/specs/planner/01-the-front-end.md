@@ -2,7 +2,7 @@
 
 ## 01.1 Statement path
 
-SQL passes through parsing, binding, mandatory correlation lowering, optimization and execution construction. `Database` also handles transaction state, settings, non-relational statements and result formatting. Syntax acceptance does not establish support for every bound or executable shape. [Database](../../../crates/brew/src/database.rs), [parser](../../../crates/brew-parser/src/lib.rs)
+SQL passes through parsing, binding, mandatory correlation lowering, optimization and execution construction. `Database` also handles transaction state, settings, non-relational statements and result formatting. Syntax acceptance does not establish support for every bound or executable shape. [Database](../../../crates/brew-engine/src/embedding.rs), [parser](../../../crates/brew-parser/src/lib.rs)
 
 The selected dialect affects parsing, names and functions. Reproductions include dialect and session settings. Use the repository's grammar pin and compatibility configuration instead of the September alpha reference formerly hardcoded here. [Compatibility](../12-duckdb-compat.md)
 
@@ -18,7 +18,7 @@ A correlated subquery can introduce `DependentJoin`. Mandatory lowering must eli
 
 The default `engine` setting is `vectorized`. This path builds `brew-pipeline` sources, streams, sinks and dependencies through `brew-exec`.
 
-`SET engine = 'compiled'` selects the compiler for supported plans. Physical lowering and generation may decline unsupported nodes, types or expressions, and the router then uses vectorized execution. A successful result with this setting alone does not prove compiled coverage. [Settings](../../../crates/brew/src/settings.rs), [compiler admission](../../../crates/brew-qc-plan/src/lib.rs), [driver](../../../crates/brew-qc/src/lib.rs)
+`SET engine = 'compiled'` selects the compiler for supported plans. Physical lowering and generation may decline unsupported nodes, types or expressions, and the router then uses vectorized execution. A successful result with this setting alone does not prove compiled coverage. [Settings](../../../crates/brew-engine/src/settings.rs), [compiler admission](../../../crates/brew-qc-plan/src/lib.rs), [driver](../../../crates/brew-qc/src/lib.rs)
 
 ## 01.4 Failure attribution
 

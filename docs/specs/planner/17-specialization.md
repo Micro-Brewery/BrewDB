@@ -24,7 +24,7 @@ Generalize a specialization by its semantic shape and supported types, not by a 
 
 ## 17.4 Compiled tiers
 
-The engine setting selects `vectorized` or `compiled`. The compiled route has `qc_tier` choices `auto`, `interp`, `clif` and `direct`. Direct requires x86-64; Cranelift requires its build feature. Auto chooses among available backends. Unsupported plan lowering returns to vectorized execution; backend-specific fallback also has its own coverage. [Settings](../../../crates/brew/src/settings.rs), [tier admission](../../../crates/brew-qc/src/tier.rs)
+The engine setting selects `vectorized` or `compiled`. The compiled route has `qc_tier` choices `auto`, `interp`, `clif` and `direct`. Direct requires x86-64; Cranelift requires its build feature. Auto chooses among available backends. Unsupported plan lowering returns to vectorized execution; backend-specific fallback also has its own coverage. [Settings](../../../crates/brew-engine/src/settings.rs), [tier admission](../../../crates/brew-qc/src/tier.rs)
 
 This replaces the September proposal that treated the single-pass backend as speculative and Cranelift as the only planned compiler. The compiled QIR interpreter, vectorized execution and fused vector kernels are separate paths, not interchangeable tier names.
 

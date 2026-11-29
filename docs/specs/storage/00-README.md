@@ -2,7 +2,7 @@
 
 This is the consolidated storage design for brewdb `fd14a363556c3864f4e493d50b132611ba461e3e`, workspace version `0.10.16`, checked on 18 November 2026. It replaces the earlier versioned storage proposals with a source-based description of current interfaces and separately identified remaining work.
 
-The native format is brewdb's own single-file columnar snapshot format. `brew-native` owns its persistent pages, catalog and table directories. `brew-storage` supplies mutable and frozen row structures; database integration and the WAL establish transactional durability. Native storage is not DuckDB's file layout: `brew-duckdb-format` is still a scaffold in this checkout. [Native format](../../../crates/brew-native/src/lib.rs), [storage structures](../../../crates/brew-storage/src/lib.rs), [database](../../../crates/brew/src/database.rs), [compatibility scaffold](../../../crates/brew-duckdb-format/src/lib.rs)
+The native format is brewdb's own single-file columnar snapshot format. `brew-native` owns its persistent pages, catalog and table directories. `brew-storage` supplies mutable and frozen row structures; database integration and the WAL establish transactional durability. Native storage is not DuckDB's file layout: `brew-duckdb-format` is still a scaffold in this checkout. [Native format](../../../crates/brew-native/src/lib.rs), [storage structures](../../../crates/brew-storage/src/lib.rs), [database](../../../crates/brew-engine/src/database.rs), [compatibility scaffold](../../../crates/brew-duckdb-format/src/lib.rs)
 
 ## Reading map
 

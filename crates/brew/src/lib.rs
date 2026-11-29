@@ -1,6 +1,7 @@
 //! The embedding API: connections, prepared statements, configuration and results.
 //!
-//! Rank 13 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
+//! Rank 17 in the layer rule, above brew-engine. See `xtask/layers.toml` and
+//! `docs/specs/18-package-layout.md`.
 //!
 //! This is the crate somebody who wants a database depends on. Everything below it is an
 //! implementation detail that happens to be published, and everything above it is a different way
@@ -107,40 +108,20 @@
 #![forbid(unsafe_code)]
 
 mod appender;
-mod config;
-mod connection;
 mod database;
-mod export;
-mod foreign;
-mod journal;
-mod mirror;
-mod ordered;
-mod prepared;
-mod recluster;
-mod result;
-mod serial;
-mod settings;
-mod statements;
-mod stream;
-mod syntax;
-mod txn;
-mod upsert;
-
 #[cfg(test)]
 mod tests;
 
 pub use appender::Appender;
-pub use config::{Config, parse_size};
-pub use connection::{Connection, LoadTarget, Transaction};
-pub use database::{Database, NativeExtremaValues};
-pub use prepared::{Description, Prepared};
-pub use result::{Notice, QueryResult};
-pub use statements::{Statement, is_complete, statements};
-pub use stream::{RowSink, streaming};
-pub use syntax::{
+pub use brew_engine::syntax::{
     RowOrder, accepts, line_and_column, parses, row_order, split, statement_kind, statement_kinds,
     where_it_happened,
 };
+pub use brew_engine::{
+    Config, Connection, Description, LoadTarget, Notice, Prepared, QueryResult, RowSink, Statement,
+    Transaction, is_complete, parse_size, statements, streaming,
+};
+pub use database::{Database, NativeExtremaValues};
 
 // The types the API deals in, so a program that embeds brew depends on this crate and nothing else.
 // `brewdb-testing` links this crate; querybrew runs the shell built on it. An embedding caller

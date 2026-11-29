@@ -4,7 +4,7 @@
 
 The native snapshot protocol publishes pages and directories through a catalog slot. The database journal makes eligible transaction changes durable between checkpoints. Transaction visibility, log commit and native-generation publication are separate boundaries.
 
-The old statement that every commit merely waits for a later checkpoint is obsolete. The journal logs appends, updates, deletes and replayable DDL; other shapes can checkpoint at commit. [Journal integration](../../../crates/brew/src/journal.rs), [log implementation](../../../crates/brew-txn/src/log/mod.rs)
+The old statement that every commit merely waits for a later checkpoint is obsolete. The journal logs appends, updates, deletes and replayable DDL; other shapes can checkpoint at commit. [Journal integration](../../../crates/brew-engine/src/journal.rs), [log implementation](../../../crates/brew-txn/src/log/mod.rs)
 
 The durability promised by a return from COMMIT also depends on its configured synchronization policy. Do not test a relaxed mode and describe it as a synchronous power-loss guarantee.
 
@@ -42,7 +42,7 @@ The hold mechanism does not track readers in another process. The implemented op
 
 ## 07.6 Compaction and VACUUM
 
-Space reuse, rewriting live rows, and truncating a file are different operations. Database VACUUM and checkpoint paths determine which is performed, which locks/readers are involved and which derived structures are rebuilt or invalidated. [Database integration](../../../crates/brew/src/database.rs), [vacuum tests](../../../crates/brew/tests/vacuum.rs)
+Space reuse, rewriting live rows, and truncating a file are different operations. Database VACUUM and checkpoint paths determine which is performed, which locks/readers are involved and which derived structures are rebuilt or invalidated. [Database integration](../../../crates/brew-engine/src/adapters/persistence.rs), [vacuum tests](../../../crates/brew/tests/vacuum.rs)
 
 A rewrite can alter ordinals or physical layout. Graph links, sorted projections and statistics must be valid for the resulting generation before reuse. An unused extent is not necessarily reclaimable while an old reader remains alive.
 

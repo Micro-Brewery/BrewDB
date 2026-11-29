@@ -19,9 +19,9 @@ Runtime decisions occur at several levels. Vector kernels dispatch on types, val
 | Per-seam pin | Select the requested registered implementation, validating applicability |
 | `adaptive-bandit` | Return an error because the adaptive registry policy is unimplemented |
 
-Settings accept canonical seam names and supported underscore spellings. SQL hints are parsed and applied over a statement-local copy of the session seam settings. They can only select implementations that are actually registered. [Policy](../../../crates/brew-seam/src/policy.rs), [setting names and hints](../../../crates/brew-seam/src/settings.rs), [statement hint integration](../../../crates/brew/src/database.rs)
+Settings accept canonical seam names and supported underscore spellings. SQL hints are parsed and applied over a statement-local copy of the session seam settings. They can only select implementations that are actually registered. [Policy](../../../crates/brew-seam/src/policy.rs), [setting names and hints](../../../crates/brew-seam/src/settings.rs), [statement hint integration](../../../crates/brew-engine/src/adapters/query.rs)
 
-The reference mode covers registered seams. Specialized executor paths controlled by optimizer rules, graph settings or the selected engine have their own controls. For a comparison, identify which concrete path each setting changes. [Rule controls](../../../crates/brew-common/src/rules.rs), [engine settings](../../../crates/brew/src/settings.rs)
+The reference mode covers registered seams. Specialized executor paths controlled by optimizer rules, graph settings or the selected engine have their own controls. For a comparison, identify which concrete path each setting changes. [Rule controls](../../../crates/brew-common/src/rules.rs), [engine settings](../../../crates/brew-engine/src/settings.rs)
 
 ## 12.4 Kernel and scan selection
 

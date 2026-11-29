@@ -8,7 +8,7 @@ CSV, JSON and Parquet readers retain their own type, option and projection behav
 
 ## 09.2 Mirror lifecycle
 
-An admitted mirror is a native table representing what a particular Parquet file returns under the supported options. The database can build or reopen it, and the catalog holds it outside user-visible schemas. User CHECKPOINT and SHOW TABLES do not treat it as a user-created table. [Builder](../../../crates/brew/src/mirror.rs), [catalog](../../../crates/brew-catalog/src/mirror.rs)
+An admitted mirror is a native table representing what a particular Parquet file returns under the supported options. The database can build or reopen it, and the catalog holds it outside user-visible schemas. User CHECKPOINT and SHOW TABLES do not treat it as a user-created table. [Builder](../../../crates/brew-engine/src/mirror.rs), [catalog](../../../crates/brew-catalog/src/mirror.rs)
 
 A missing mirror can require a conversion load before the query, so first-use latency and warmed mirror-query time are different measurements. The original external file remains the source of truth.
 
@@ -22,7 +22,7 @@ A source that changes or cannot provide the required local-file identity must no
 
 ## 09.4 Controls and location
 
-Mirroring is enabled by default unless `BREW_PARQUET_MIRROR=0`. The default row threshold is `1 << 20`, configurable through `BREW_MIRROR_ROWS` or the config API. Admission still depends on the bound read shape and source. [Config](../../../crates/brew/src/config.rs)
+Mirroring is enabled by default unless `BREW_PARQUET_MIRROR=0`. The default row threshold is `1 << 20`, configurable through `BREW_MIRROR_ROWS` or the config API. Admission still depends on the bound read shape and source. [Config](../../../crates/brew-engine/src/config.rs)
 
 `BREW_MIRROR_DIR` selects a directory. Otherwise the implementation uses the platform cache convention available to it, including XDG cache or the user's cache directory. A mirror is derived cache state, not part of the user's database schema.
 

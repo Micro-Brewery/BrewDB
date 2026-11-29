@@ -28,7 +28,7 @@ The optimizer orders eligible filter conjuncts using selectivity and evaluation 
 
 ## 4.7 Query compilation
 
-`SET engine = 'compiled'` invokes the query compiler for supported plans. Its stages are physical-plan selection, pipeline construction, QIR generation, lowering and execution through a runtime ABI. A refusal at the planning boundary returns execution to the vectorized engine. Exact native summary paths can answer before compilation is needed. [Engine selection](../../../crates/brew/src/database.rs), [compiler driver](../../../crates/brew-qc/src/lib.rs)
+`SET engine = 'compiled'` invokes the query compiler for supported plans. Its stages are physical-plan selection, pipeline construction, QIR generation, lowering and execution through a runtime ABI. A refusal at the planning boundary returns execution to the vectorized engine. Exact native summary paths can answer before compilation is needed. [Engine selection](../../../crates/brew-engine/src/adapters/query.rs), [compiler driver](../../../crates/brew-qc/src/lib.rs)
 
 | `qc_tier` | Current behavior |
 | --- | --- |
@@ -37,7 +37,7 @@ The optimizer orders eligible filter conjuncts using selectivity and evaluation 
 | `clif` | Cranelift backend when built with `qc-clif`, with interpreter fallback |
 | `auto` | Available backend and input-size policy, with eligible promotion to Cranelift |
 
-Compilation is deferred until a pipeline starts. Compiled and interpreted functions share runtime state, allowing test-directed switching at morsel boundaries through `qc_switch`. The vectorized engine is the default session choice. [Tier policy](../../../crates/brew-qc/src/tier.rs), [settings defaults](../../../crates/brew/src/settings.rs), [compiler contracts](../compiler/00-README.md)
+Compilation is deferred until a pipeline starts. Compiled and interpreted functions share runtime state, allowing test-directed switching at morsel boundaries through `qc_switch`. The vectorized engine is the default session choice. [Tier policy](../../../crates/brew-qc/src/tier.rs), [settings defaults](../../../crates/brew-engine/src/settings.rs), [compiler contracts](../compiler/00-README.md)
 
 ## 4.8 Verification
 
