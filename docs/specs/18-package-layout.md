@@ -66,9 +66,9 @@ The failure mode being avoided is a crate tree that looks modular and is not: fo
 
 **Top level.**
 
-`brew-engine`, database instances, sessions and engine coordination at rank 17. `database::Inner` owns the existing Memory, Pool and PagePool; `session::Conn` owns connection state and cleanup. Transitional query, command, transaction and storage services have explicit replacement owners in [the adapter inventory](../../crates/brew-engine/src/adapters/README.md).
+`brew-engine`, database instances, sessions and engine coordination at rank 16. `database::Inner` owns the existing Memory, Pool and PagePool; `session::Conn` owns connection state and cleanup. Transitional query, command, transaction and storage services have explicit replacement owners in [the adapter inventory](../../crates/brew-engine/src/adapters/README.md).
 
-`brew`, the embedding API at rank 18. Database methods forward to brew-engine, Appender retains its row buffer and flush API, and connections, prepared statements, configuration and results retain their public brew paths through reexports. The engine has no dependency on this facade.
+`brew`, the embedding API at rank 17. Database methods forward to brew-engine, Appender retains its row buffer and flush API, and connections, prepared statements, configuration and results retain their public brew paths through reexports. The engine has no dependency on this facade.
 
 `brew-c-api`, the `libduckdb`-compatible C surface, plus a native C surface.
 
