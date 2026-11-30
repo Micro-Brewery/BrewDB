@@ -1,12 +1,13 @@
 //! The functions that build a string out of pieces or rewrite one a character at a time:
 //! `concat_ws`, `repeat`, `lpad`, `rpad`, `ascii`, `unicode`, `translate`, `url_encode`,
-//! `url_decode`, `bar`, `to_base` and `regexp_escape`.
+//! `url_decode`, `bar` and `regexp_escape`.
 //!
 //! Each one takes the steps the pin's takes, so a character is a code point and not a grapheme, a
 //! URL is encoded byte by byte, and a bar is cut into eighths of a block. The signature has already
 //! cast every argument to the type the pin declares for it.
 
 use brew_common::{Error, LogicalType, Result, Value};
+use brew_functions_scalar::codec::DIGITS;
 
 /// The largest string the pin can hold, in bytes.
 const MOST_BYTES: u64 = u32::MAX as u64;
@@ -20,9 +21,6 @@ const MOST_ELEMENTS: u64 = u32::MAX as u64;
 const FULL_BLOCK: &str = "\u{2588}";
 const PARTIAL_BLOCKS: [&str; 8] =
     [" ", "\u{258f}", "\u{258e}", "\u{258d}", "\u{258c}", "\u{258b}", "\u{258a}", "\u{2589}"];
-
-/// The digits `to_base` writes, which are upper case past nine.
-const DIGITS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 /// `concat_ws(separator, ...)` on one row, which is above the null rule.
 ///
@@ -290,35 +288,6 @@ pub(crate) fn bar(x: f64, min: f64, max: f64, most: f64) -> Result<Value> {
     Ok(Value::Varchar(out))
 }
 
-/// `to_base(number, radix, min_length)` on one row, with a `min_length` of 0 when none is given.
-pub(crate) fn to_base(number: i64, radix: i32, min_length: i32) -> Result<Value> {
-    if number < 0 {
-        return Err(Error::invalid_input("'to_base' number must be greater than or equal to 0"));
-    }
-    if !(2..=36).contains(&radix) {
-        return Err(Error::invalid_input("'to_base' radix must be between 2 and 36"));
-    }
-    if !(0..=64).contains(&min_length) {
-        return Err(Error::invalid_input("'to_base' min_length must be between 0 and 64"));
-    }
-    let radix = radix.unsigned_abs() as u64;
-    let mut number = number.unsigned_abs();
-    let mut digits = Vec::with_capacity(64);
-    loop {
-        digits.push(DIGITS[(number % radix) as usize]);
-        number /= radix;
-        if number == 0 {
-            break;
-        }
-    }
-    let min_length = min_length.unsigned_abs() as usize;
-    while digits.len() < min_length {
-        digits.push(b'0');
-    }
-    digits.reverse();
-    Ok(Value::Varchar(digits.into_iter().map(char::from).collect()))
-}
-
 /// `regexp_escape`, which is RE2's `QuoteMeta`.
 ///
 /// A backslash goes before every ASCII byte that is not a letter, a digit or an underscore, and a
@@ -376,13 +345,5 @@ mod tests {
         assert_eq!(text(url_decode("abc%2").unwrap()), "abc%2");
         assert_eq!(text(url_decode("%%41").unwrap()), "%A");
         assert!(url_decode("%FF").is_err());
-    }
-
-    #[test]
-    fn a_number_is_written_in_any_base_up_to_36() {
-        assert_eq!(text(to_base(255, 2, 12).unwrap()), "000011111111");
-        assert_eq!(text(to_base(i64::MAX, 36, 0).unwrap()), "1Y2P0IJ32E8E7");
-        assert_eq!(text(to_base(0, 10, 0).unwrap()), "0");
-        assert!(to_base(-1, 10, 0).is_err());
     }
 }

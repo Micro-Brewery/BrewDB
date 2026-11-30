@@ -369,6 +369,7 @@ fn migrated_numeric_calls_keep_both_execution_paths_and_nulls() {
             db.value("SELECT DATE '2020-01-03' - DATE '2020-01-01'").unwrap(),
             Value::BigInt(2)
         );
+        assert_eq!(db.value("SELECT to_base(255,16,4)").unwrap(), Value::Varchar("00FF".into()));
         assert_eq!(
             db.value("SELECT hex(from_base64('YWI='))").unwrap(),
             Value::Varchar("6162".into())

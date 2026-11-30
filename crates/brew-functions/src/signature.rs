@@ -768,7 +768,6 @@ const TABLE: &[Entry] = &[
     variant("variant_contains", Arity::exactly(2), Fixed::Boolean),
     variant("variant_normalize", Arity::exactly(1), Fixed::Variant),
     text("bar", Arity::between(3, 4), Fixed::Varchar),
-    text("to_base", Arity::between(2, 3), Fixed::Varchar),
     // The digests and the functions that write bytes or numbers as text and read them back. Each
     // has overloads over types other than strings, so these are read off by [`rewritten`] too, and
     // every spelling has a row of its own so a refusal names the one that was written.
@@ -3865,11 +3864,6 @@ fn rewritten(
         }),
         "url_encode" | "url_decode" => declared(vec![Varchar], Varchar),
         "bar" => declared(vec![Double; arguments.len()], Varchar),
-        "to_base" => {
-            let mut wanted = vec![BigInt, Integer];
-            wanted.extend(arguments.iter().skip(2).map(|_| Integer));
-            declared(wanted, Varchar)
-        }
         "repeat" => {
             let held = match arguments.first() {
                 Some(Varchar) => Varchar,
@@ -4585,13 +4579,6 @@ const CANDIDATES: &[(&str, &[&str])] = &[
         &[
             "bar(col0 DOUBLE, col1 DOUBLE, col2 DOUBLE, col3 DOUBLE) -> VARCHAR",
             "bar(col0 DOUBLE, col1 DOUBLE, col2 DOUBLE) -> VARCHAR",
-        ],
-    ),
-    (
-        "to_base",
-        &[
-            "to_base(col0 BIGINT, col1 INTEGER) -> VARCHAR",
-            "to_base(col0 BIGINT, col1 INTEGER, col2 INTEGER) -> VARCHAR",
         ],
     ),
     ("printf", &["printf(col0 VARCHAR, [ANY...]) -> VARCHAR"]),

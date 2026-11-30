@@ -15,11 +15,6 @@ use brew_pgtypes::keywords::quote_identifier;
 pub(crate) const SOURCES: &[&str] = &[
     "btrim",
     "btrim1",
-    "byteaGetBit",
-    "byteaGetByte",
-    "byteaSetBit",
-    "byteaSetByte",
-    "bytea_bit_count",
     "bytea_reverse",
     "bytealtrim",
     "byteartrim",
@@ -65,7 +60,7 @@ const MAX_ALLOC: usize = 0x3fff_ffff;
 
 /// The value of the C function `src` over `args`, or `None` for another function.
 pub(crate) fn call(src: &str, args: &[Value]) -> Result<Option<Value>> {
-    use Value::{BigInt, Blob, Boolean, Integer, Null, Varchar};
+    use Value::{Blob, Boolean, Integer, Null, Varchar};
     let value = match (src, args) {
         ("btrim", [Varchar(text), Varchar(set)]) => Varchar(trim_text(text, set, true, true)),
         ("ltrim", [Varchar(text), Varchar(set)]) => Varchar(trim_text(text, set, true, false)),
@@ -73,31 +68,6 @@ pub(crate) fn call(src: &str, args: &[Value]) -> Result<Option<Value>> {
         ("btrim1", [Varchar(text)]) => Varchar(text.trim_matches(' ').to_owned()),
         ("ltrim1", [Varchar(text)]) => Varchar(text.trim_start_matches(' ').to_owned()),
         ("rtrim1", [Varchar(text)]) => Varchar(text.trim_end_matches(' ').to_owned()),
-        ("byteaGetBit", [Blob(bytes), BigInt(n)]) => {
-            let (byte, bit) = bit_index(bytes, *n)?;
-            Integer(i32::from(bytes[byte] >> bit & 1))
-        }
-        ("byteaGetByte", [Blob(bytes), Integer(n)]) => {
-            Integer(i32::from(bytes[byte_index(bytes, *n)?]))
-        }
-        ("byteaSetBit", [Blob(bytes), BigInt(n), Integer(new)]) => {
-            let (byte, bit) = bit_index(bytes, *n)?;
-            if !matches!(new, 0 | 1) {
-                return Err(invalid("new bit must be 0 or 1"));
-            }
-            let mut bytes = bytes.clone();
-            bytes[byte] = bytes[byte] & !(1 << bit) | new.to_le_bytes()[0] << bit;
-            Blob(bytes)
-        }
-        ("byteaSetByte", [Blob(bytes), Integer(n), Integer(new)]) => {
-            let at = byte_index(bytes, *n)?;
-            let mut bytes = bytes.clone();
-            bytes[at] = new.to_le_bytes()[0];
-            Blob(bytes)
-        }
-        ("bytea_bit_count", [Blob(bytes)]) => {
-            BigInt(bytes.iter().map(|byte| i64::from(byte.count_ones())).sum())
-        }
         ("bytea_reverse", [Blob(bytes)]) => Blob(bytes.iter().rev().copied().collect()),
         ("bytealtrim", [Blob(bytes), Blob(set)]) => Blob(trim_bytes(bytes, set, true, false)),
         ("byteartrim", [Blob(bytes), Blob(set)]) => Blob(trim_bytes(bytes, set, false, true)),
@@ -568,30 +538,6 @@ fn enlarge(result: &mut String, more: usize) -> Result<()> {
         result.len()
     ))
     .unplaced())
-}
-
-/// `bytea_get_bit` and the others: the byte and the bit of the bit `n`, the bit 0 being the
-/// lowest bit of the first byte.
-fn bit_index(bytes: &[u8], n: i64) -> Result<(usize, u32)> {
-    let bits = i64::try_from(bytes.len()).map_or(i64::MAX, |len| len.saturating_mul(8));
-    match usize::try_from(n) {
-        Ok(at) if n < bits => Ok((at / 8, u32::try_from(at % 8).unwrap_or_default())),
-        _ => Err(index_error(n, bits - 1)),
-    }
-}
-
-fn byte_index(bytes: &[u8], n: i32) -> Result<usize> {
-    let len = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-    match usize::try_from(n) {
-        Ok(at) if at < bytes.len() => Ok(at),
-        _ => Err(index_error(i64::from(n), len - 1)),
-    }
-}
-
-fn index_error(n: i64, last: i64) -> Error {
-    Error::invalid_input(format!("index {n} out of valid range, 0..{last}"))
-        .state(SqlState::ARRAY_SUBSCRIPT_ERROR)
-        .unplaced()
 }
 
 /// `dotrim`: `text` without the characters of `set` at the start, at the end or at both.

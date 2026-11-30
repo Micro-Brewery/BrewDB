@@ -377,6 +377,7 @@ const DEFINITIONS: &[Definition] = &[
     Definition { name: "bitstring", min: 2, max: 2, numeric_only: false, rule: Rule::Bits },
     Definition { name: "bit_length", min: 1, max: 1, numeric_only: false, rule: Rule::Bits },
     Definition { name: "octet_length", min: 1, max: 1, numeric_only: false, rule: Rule::Bits },
+    Definition { name: "to_base", min: 2, max: 3, numeric_only: false, rule: Rule::Encoding },
 ];
 const CANDIDATES: &[(&str, &[&str])] = &[
     ("sqrt", &["sqrt(col0 DOUBLE) -> DOUBLE"]),
@@ -710,6 +711,13 @@ const CANDIDATES: &[(&str, &[&str])] = &[
     ("decode", &["decode(col0 BLOB) -> VARCHAR", "decode(col0 BLOB, col1 VARCHAR) -> VARCHAR"]),
     ("base64", &["base64(col0 BLOB) -> VARCHAR"]),
     ("to_base64", &["to_base64(col0 BLOB) -> VARCHAR"]),
+    (
+        "to_base",
+        &[
+            "to_base(col0 BIGINT, col1 INTEGER) -> VARCHAR",
+            "to_base(col0 BIGINT, col1 INTEGER, col2 INTEGER) -> VARCHAR",
+        ],
+    ),
 ];
 impl Definition {
     /// Preserve the old shape's eligibility for implicit VARIANT argument selection.
@@ -924,6 +932,11 @@ fn encoding(name: &str, arguments: &[LogicalType]) -> Result<(Vec<LogicalType>, 
         }
     };
     let answer = match name {
+        "to_base" => {
+            let mut wanted = vec![BigInt, Integer];
+            wanted.extend(arguments.iter().skip(2).map(|_| Integer));
+            declared(wanted, Varchar)
+        }
         "md5" | "md5_number" | "sha1" | "sha256" => {
             let returns = if name == "md5_number" { UHugeInt } else { Varchar };
             let takes = if arguments == [Blob] { Blob } else { Varchar };

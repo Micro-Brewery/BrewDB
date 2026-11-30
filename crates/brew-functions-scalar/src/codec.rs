@@ -374,9 +374,47 @@ fn removed(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The digits `to_base` writes, which are upper case past nine.
+pub const DIGITS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+/// `to_base(number, radix, min_length)` on one row, with a `min_length` of 0 when none is given.
+pub fn to_base(number: i64, radix: i32, min_length: i32) -> Result<Value> {
+    if number < 0 {
+        return Err(Error::invalid_input("'to_base' number must be greater than or equal to 0"));
+    }
+    if !(2..=36).contains(&radix) {
+        return Err(Error::invalid_input("'to_base' radix must be between 2 and 36"));
+    }
+    if !(0..=64).contains(&min_length) {
+        return Err(Error::invalid_input("'to_base' min_length must be between 0 and 64"));
+    }
+    let radix = radix.unsigned_abs() as u64;
+    let mut number = number.unsigned_abs();
+    let mut digits = Vec::with_capacity(64);
+    loop {
+        digits.push(DIGITS[(number % radix) as usize]);
+        number /= radix;
+        if number == 0 {
+            break;
+        }
+    }
+    let min_length = min_length.unsigned_abs() as usize;
+    while digits.len() < min_length {
+        digits.push(b'0');
+    }
+    digits.reverse();
+    Ok(Value::Varchar(digits.into_iter().map(char::from).collect()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn text(value: Value) -> String {
+        match value {
+            Value::Varchar(text) => text,
+            other => panic!("not a string: {other:?}"),
+        }
+    }
 
     #[test]
     fn a_float_is_held_the_way_the_pins_bignum_holds_it() {
@@ -408,5 +446,12 @@ mod tests {
         }
         assert_eq!(base64(b"a"), "YQ==");
         assert_eq!(from_base64("YW=j").unwrap(), b"a");
+    }
+    #[test]
+    fn a_number_is_written_in_any_base_up_to_36() {
+        assert_eq!(text(to_base(255, 2, 12).unwrap()), "000011111111");
+        assert_eq!(text(to_base(i64::MAX, 36, 0).unwrap()), "1Y2P0IJ32E8E7");
+        assert_eq!(text(to_base(0, 10, 0).unwrap()), "0");
+        assert!(to_base(-1, 10, 0).is_err());
     }
 }

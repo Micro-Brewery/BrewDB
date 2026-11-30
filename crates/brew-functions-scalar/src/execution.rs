@@ -24,6 +24,7 @@ fn arithmetic_op(name: &str) -> Option<(Op, Checks)> {
         PG_FLOAT_SUBTRACT => (Op::Subtract, Checks::FloatRange),
         PG_FLOAT_MULTIPLY => (Op::Multiply, Checks::FloatRange),
         PG_FLOAT_DIVIDE => (Op::Divide, Checks::FloatRange),
+
         _ => return None,
     })
 }
@@ -1480,15 +1481,15 @@ pub fn value(
     }
     Some(match (name, args) {
         ("+", [only]) => Ok(only.clone()),
-        ("-", [only]) if only.logical_type().is_numeric() => negate(only, returns),
+        ("-", [only]) if is_number(&only.logical_type()) => negate(only, returns),
         ("abs", [only]) => absolute(only, returns),
-        ("+", [left, right]) if args.iter().all(|a| a.logical_type().is_numeric()) => {
+        ("+", [left, right]) if args.iter().all(|a| is_number(&a.logical_type())) => {
             arithmetic(Op::Add, left, right, returns, written)
         }
-        ("-", [left, right]) if args.iter().all(|a| a.logical_type().is_numeric()) => {
+        ("-", [left, right]) if args.iter().all(|a| is_number(&a.logical_type())) => {
             arithmetic(Op::Subtract, left, right, returns, written)
         }
-        ("*", [left, right]) if args.iter().all(|a| a.logical_type().is_numeric()) => {
+        ("*", [left, right]) if args.iter().all(|a| is_number(&a.logical_type())) => {
             arithmetic(Op::Multiply, left, right, returns, written)
         }
         ("%" | "__brew_mod", [left, right]) => {
@@ -1512,7 +1513,7 @@ pub fn value(
                 arithmetic(Op::Modulo, left, right, returns, written)
             }
         }
-        ("/", [left, right]) if args.iter().all(|a| a.logical_type().is_numeric()) => {
+        ("/", [left, right]) if args.iter().all(|a| is_number(&a.logical_type())) => {
             divide(left, right, returns)
         }
         // The signature cast every argument of these to a type the pin declares for it. A FLOAT
@@ -1540,6 +1541,13 @@ pub fn value(
             Ok(Value::Varchar(crate::codec::base64(blob)))
         }
         ("from_base64", [Value::Varchar(text)]) => crate::codec::from_base64(text).map(Value::Blob),
+        ("to_base", [Value::BigInt(number), Value::Integer(radix), min_length @ ..]) => {
+            let min_length = match min_length {
+                [Value::Integer(min_length)] => *min_length,
+                _ => 0,
+            };
+            crate::codec::to_base(*number, *radix, min_length)
+        }
         _ => return None,
     })
 }
@@ -1587,4 +1595,9 @@ fn widened_of(
     let (left, right) = (cast(left, returns, false)?, cast(right, returns, false)?);
     let name = if subtract { "-" } else { "+" };
     specialized(name, &[left, right], returns, rows, written)
+}
+
+/// SQL exact numbers include the arbitrary-width BIGNUM and PostgreSQL numeric families.
+pub(crate) fn is_number(ty: &LogicalType) -> bool {
+    ty.is_numeric() || matches!(ty, LogicalType::BigNum | LogicalType::Numeric)
 }

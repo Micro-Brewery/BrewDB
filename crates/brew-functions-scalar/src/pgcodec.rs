@@ -4,6 +4,11 @@ use brew_common::{Error, Result, SqlState, Value};
 pub const SOURCES: &[&str] = &[
     "binary_decode",
     "binary_encode",
+    "byteaGetBit",
+    "byteaGetByte",
+    "byteaSetBit",
+    "byteaSetByte",
+    "bytea_bit_count",
     "crc32_bytea",
     "crc32c_bytea",
     "sha224_bytea",
@@ -12,10 +17,35 @@ pub const SOURCES: &[&str] = &[
     "sha512_bytea",
 ];
 pub fn call(src: &str, args: &[Value]) -> Result<Option<Value>> {
-    use Value::{BigInt, Blob, Varchar};
+    use Value::{BigInt, Blob, Integer, Varchar};
     Ok(Some(match (src, args) {
         ("binary_decode", [Varchar(data), Varchar(format)]) => Blob(decode(data, format)?),
         ("binary_encode", [Blob(data), Varchar(format)]) => Varchar(encode(data, format)?),
+        ("byteaGetBit", [Blob(bytes), BigInt(n)]) => {
+            let (byte, bit) = bit_index(bytes, *n)?;
+            Integer(i32::from(bytes[byte] >> bit & 1))
+        }
+        ("byteaGetByte", [Blob(bytes), Integer(n)]) => {
+            Integer(i32::from(bytes[byte_index(bytes, *n)?]))
+        }
+        ("byteaSetBit", [Blob(bytes), BigInt(n), Integer(new)]) => {
+            let (byte, bit) = bit_index(bytes, *n)?;
+            if !matches!(new, 0 | 1) {
+                return Err(invalid("new bit must be 0 or 1"));
+            }
+            let mut bytes = bytes.clone();
+            bytes[byte] = bytes[byte] & !(1 << bit) | new.to_le_bytes()[0] << bit;
+            Blob(bytes)
+        }
+        ("byteaSetByte", [Blob(bytes), Integer(n), Integer(new)]) => {
+            let at = byte_index(bytes, *n)?;
+            let mut bytes = bytes.clone();
+            bytes[at] = new.to_le_bytes()[0];
+            Blob(bytes)
+        }
+        ("bytea_bit_count", [Blob(bytes)]) => {
+            BigInt(bytes.iter().map(|byte| i64::from(byte.count_ones())).sum())
+        }
         ("crc32_bytea", [Blob(bytes)]) => BigInt(i64::from(hashing::crc32(bytes, CRC32))),
         ("crc32c_bytea", [Blob(bytes)]) => BigInt(i64::from(hashing::crc32(bytes, CRC32C))),
         ("sha224_bytea", [Blob(bytes)]) => Blob(hashing::sha224(bytes).to_vec()),
@@ -31,6 +61,30 @@ fn invalid(message: impl Into<String>) -> Error {
 /// The reflected polynomials of CRC-32 and of CRC-32C.
 const CRC32: u32 = 0xedb8_8320;
 const CRC32C: u32 = 0x82f6_3b78;
+
+/// `bytea_get_bit` and the others: the byte and the bit of the bit `n`, the bit 0 being the
+/// lowest bit of the first byte.
+fn bit_index(bytes: &[u8], n: i64) -> Result<(usize, u32)> {
+    let bits = i64::try_from(bytes.len()).map_or(i64::MAX, |len| len.saturating_mul(8));
+    match usize::try_from(n) {
+        Ok(at) if n < bits => Ok((at / 8, u32::try_from(at % 8).unwrap_or_default())),
+        _ => Err(index_error(n, bits - 1)),
+    }
+}
+
+fn byte_index(bytes: &[u8], n: i32) -> Result<usize> {
+    let len = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+    match usize::try_from(n) {
+        Ok(at) if at < bytes.len() => Ok(at),
+        _ => Err(index_error(i64::from(n), len - 1)),
+    }
+}
+
+fn index_error(n: i64, last: i64) -> Error {
+    Error::invalid_input(format!("index {n} out of valid range, 0..{last}"))
+        .state(SqlState::ARRAY_SUBSCRIPT_ERROR)
+        .unplaced()
+}
 
 /// The text forms of `encode` and `decode`.
 #[derive(Clone, Copy)]

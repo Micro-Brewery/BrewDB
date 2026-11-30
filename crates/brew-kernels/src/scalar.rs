@@ -3791,13 +3791,6 @@ pub fn call_values(
             };
             crate::strings::bar(*x, *min, *max, most)
         }
-        ("to_base", [Value::BigInt(number), Value::Integer(radix), min_length @ ..]) => {
-            let min_length = match min_length {
-                [Value::Integer(min_length)] => *min_length,
-                _ => 0,
-            };
-            crate::strings::to_base(*number, *radix, min_length)
-        }
 
         ("length_grapheme", [Value::Varchar(text)]) => {
             Ok(Value::BigInt(crate::graphemes::count(text)))
