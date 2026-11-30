@@ -77,19 +77,16 @@ pub fn checked_signed_unary(
             _ => Err(brew_common::Error::internal("signed batch helper used with a non-integer")),
         });
     }
-    if let Some(data) = input.data() {
-        if let Some(answer) = native(input, data, |row| row, op32, op64, overflow)? {
-            return Ok(answer);
-        }
+    if let Some(data) = input.data()
+        && let Some(answer) = native(input, data, |row| row, op32, op64, overflow)?
+    {
+        return Ok(answer);
     }
-    if let Some((codes, values)) = input.positions() {
-        if let Some(data) = values.data() {
-            if let Some(answer) =
-                native(input, data, |row| codes[row] as usize, op32, op64, overflow)?
-            {
-                return Ok(answer);
-            }
-        }
+    if let Some((codes, values)) = input.positions()
+        && let Some(data) = values.data()
+        && let Some(answer) = native(input, data, |row| codes[row] as usize, op32, op64, overflow)?
+    {
+        return Ok(answer);
     }
     checked_unary(input, |value| match value {
         Value::Integer(n) => op32(n).map(Value::Integer).ok_or_else(|| overflow(Value::Integer(n))),
