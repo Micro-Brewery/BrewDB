@@ -1039,111 +1039,6 @@ fn push_path_key(key: &str, path: &mut String) {
     path.push('"');
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use brew_functions_common::json::real_text;
-
-    fn refused(text: &str) -> String {
-        read(text).unwrap_err().describe(text)
-    }
-
-    fn round(text: &str) -> String {
-        read(text).unwrap().minified()
-    }
-
-    #[test]
-    fn a_document_is_written_back_minified() {
-        assert_eq!(
-            round(" { \"a\" : [1, 2.5, \"x\\u001fy\", null, true,], \"b\": {} } "),
-            "{\"a\":[1,2.5,\"x\\u001Fy\",null,true],\"b\":{}}"
-        );
-        assert_eq!(
-            round(
-                "[1e-7, 1E+2, 0.5, 10.0, -0, 1.0e400, 18446744073709551616, -9223372036854775809]"
-            ),
-            "[1e-7,100.0,0.5,10.0,0,1.0e400,18446744073709551616,-9223372036854775809]"
-        );
-        assert_eq!(round("[nan, -Infinity, inf]"), "[nan,-Infinity,inf]");
-        assert_eq!(round("\"\\u00e9\\/\\ud83d\\ude00\""), "\"é/😀\"");
-    }
-
-    #[test]
-    fn a_malformed_document_is_refused_where_the_pin_refuses_it() {
-        assert_eq!(
-            refused("{\"a\":"),
-            "Malformed JSON at byte 5 of input: unexpected end of data.  Input: \"{\"a\":\""
-        );
-        assert_eq!(
-            refused("x\"y"),
-            "Malformed JSON at byte 0 of input: unexpected character.  Input: \"x\"y\""
-        );
-        assert_eq!(read("").unwrap_err().message, "input length is 0");
-        assert_eq!(read("   ").unwrap_err().message, "input data is empty");
-        assert_eq!(
-            read("tru").unwrap_err(),
-            Malformed { at: 3, message: "unexpected end of data" }
-        );
-        assert_eq!(read("trux").unwrap_err(), Malformed { at: 0, message: "invalid literal" });
-        assert_eq!(read("01").unwrap_err().message, "number with leading zero is not allowed");
-        assert_eq!(
-            read("1 2").unwrap_err(),
-            Malformed { at: 2, message: "unexpected content after document" }
-        );
-        assert_eq!(read("infin").unwrap_err().message, "unexpected end of data");
-        assert_eq!(
-            read("\"\\x\"").unwrap_err(),
-            Malformed { at: 2, message: "invalid escaped character in string" }
-        );
-    }
-
-    #[test]
-    fn deep_nesting_does_not_recurse() {
-        let deep = format!("{}{}", "[".repeat(200_000), "]".repeat(200_000));
-        assert_eq!(round(&deep), deep);
-    }
-
-    #[test]
-    fn doubles_are_written_as_yyjson_writes_them() {
-        let text = |number: f64| {
-            let mut out = String::new();
-            real_text(number, &mut out);
-            out
-        };
-        assert_eq!(text(1e-7), "1e-7");
-        assert_eq!(text(1e21), "1e21");
-        assert_eq!(text(1e20), "100000000000000000000.0");
-        assert_eq!(text(0.000_001), "0.000001");
-        assert_eq!(text(1.5e-10), "1.5e-10");
-        assert_eq!(text(-0.0), "-0.0");
-        assert_eq!(text(f64::from(0.1_f32)), "0.10000000149011612");
-    }
-
-    #[test]
-    fn paths_pick_what_the_pin_picks() {
-        let document = read("{\"a\":{\"b\":[1,2,3]},\"c\":{\"a\":3},\"a b\":4,\"m~n\":5}").unwrap();
-        let find = |path: &str| {
-            document.find(&written_path(path, true).unwrap()).map(|at| document.written(at))
-        };
-        assert_eq!(find("$.a.b[0]"), Some("1".into()));
-        assert_eq!(find("$.a.b[-1]"), Some("3".into()));
-        assert_eq!(find("$.a.b[#-1]"), Some("3".into()));
-        assert_eq!(find("$.a.b[#]"), None);
-        assert_eq!(find("a b"), Some("4".into()));
-        assert_eq!(find("/m~0n"), Some("5".into()));
-        assert_eq!(find(""), Some(document.minified()));
-        let every = |path: &str| {
-            document.every(path).into_iter().map(|at| document.written(at)).collect::<Vec<_>>()
-        };
-        assert_eq!(every("$..a"), ["{\"b\":[1,2,3]}", "3"]);
-        assert_eq!(every("$.a.b[*]"), ["1", "2", "3"]);
-        let error = |path: &str| parse_path(path, true).unwrap_err().to_string();
-        assert_eq!(error("$."), "Binder Error: JSON path error near '.'");
-        assert_eq!(error("$a"), "Binder Error: JSON path error near 'a'");
-        assert_eq!(error("$.a[1"), "Binder Error: JSON path error near '[1'");
-    }
-}
-
 trait JsonFunctions {
     fn child(&self, at: usize, step: &Step) -> Option<usize>;
     fn pointer(&self, pointer: &str) -> Option<usize>;
@@ -1915,5 +1810,110 @@ impl JsonFunctions for Document {
             Node::Str(name) => named(name),
             _ => Err(Error::binder("invalid JSON structure")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brew_functions_common::json::real_text;
+
+    fn refused(text: &str) -> String {
+        read(text).unwrap_err().describe(text)
+    }
+
+    fn round(text: &str) -> String {
+        read(text).unwrap().minified()
+    }
+
+    #[test]
+    fn a_document_is_written_back_minified() {
+        assert_eq!(
+            round(" { \"a\" : [1, 2.5, \"x\\u001fy\", null, true,], \"b\": {} } "),
+            "{\"a\":[1,2.5,\"x\\u001Fy\",null,true],\"b\":{}}"
+        );
+        assert_eq!(
+            round(
+                "[1e-7, 1E+2, 0.5, 10.0, -0, 1.0e400, 18446744073709551616, -9223372036854775809]"
+            ),
+            "[1e-7,100.0,0.5,10.0,0,1.0e400,18446744073709551616,-9223372036854775809]"
+        );
+        assert_eq!(round("[nan, -Infinity, inf]"), "[nan,-Infinity,inf]");
+        assert_eq!(round("\"\\u00e9\\/\\ud83d\\ude00\""), "\"é/😀\"");
+    }
+
+    #[test]
+    fn a_malformed_document_is_refused_where_the_pin_refuses_it() {
+        assert_eq!(
+            refused("{\"a\":"),
+            "Malformed JSON at byte 5 of input: unexpected end of data.  Input: \"{\"a\":\""
+        );
+        assert_eq!(
+            refused("x\"y"),
+            "Malformed JSON at byte 0 of input: unexpected character.  Input: \"x\"y\""
+        );
+        assert_eq!(read("").unwrap_err().message, "input length is 0");
+        assert_eq!(read("   ").unwrap_err().message, "input data is empty");
+        assert_eq!(
+            read("tru").unwrap_err(),
+            Malformed { at: 3, message: "unexpected end of data" }
+        );
+        assert_eq!(read("trux").unwrap_err(), Malformed { at: 0, message: "invalid literal" });
+        assert_eq!(read("01").unwrap_err().message, "number with leading zero is not allowed");
+        assert_eq!(
+            read("1 2").unwrap_err(),
+            Malformed { at: 2, message: "unexpected content after document" }
+        );
+        assert_eq!(read("infin").unwrap_err().message, "unexpected end of data");
+        assert_eq!(
+            read("\"\\x\"").unwrap_err(),
+            Malformed { at: 2, message: "invalid escaped character in string" }
+        );
+    }
+
+    #[test]
+    fn deep_nesting_does_not_recurse() {
+        let deep = format!("{}{}", "[".repeat(200_000), "]".repeat(200_000));
+        assert_eq!(round(&deep), deep);
+    }
+
+    #[test]
+    fn doubles_are_written_as_yyjson_writes_them() {
+        let text = |number: f64| {
+            let mut out = String::new();
+            real_text(number, &mut out);
+            out
+        };
+        assert_eq!(text(1e-7), "1e-7");
+        assert_eq!(text(1e21), "1e21");
+        assert_eq!(text(1e20), "100000000000000000000.0");
+        assert_eq!(text(0.000_001), "0.000001");
+        assert_eq!(text(1.5e-10), "1.5e-10");
+        assert_eq!(text(-0.0), "-0.0");
+        assert_eq!(text(f64::from(0.1_f32)), "0.10000000149011612");
+    }
+
+    #[test]
+    fn paths_pick_what_the_pin_picks() {
+        let document = read("{\"a\":{\"b\":[1,2,3]},\"c\":{\"a\":3},\"a b\":4,\"m~n\":5}").unwrap();
+        let find = |path: &str| {
+            document.find(&written_path(path, true).unwrap()).map(|at| document.written(at))
+        };
+        assert_eq!(find("$.a.b[0]"), Some("1".into()));
+        assert_eq!(find("$.a.b[-1]"), Some("3".into()));
+        assert_eq!(find("$.a.b[#-1]"), Some("3".into()));
+        assert_eq!(find("$.a.b[#]"), None);
+        assert_eq!(find("a b"), Some("4".into()));
+        assert_eq!(find("/m~0n"), Some("5".into()));
+        assert_eq!(find(""), Some(document.minified()));
+        let every = |path: &str| {
+            document.every(path).into_iter().map(|at| document.written(at)).collect::<Vec<_>>()
+        };
+        assert_eq!(every("$..a"), ["{\"b\":[1,2,3]}", "3"]);
+        assert_eq!(every("$.a.b[*]"), ["1", "2", "3"]);
+        let error = |path: &str| parse_path(path, true).unwrap_err().to_string();
+        assert_eq!(error("$."), "Binder Error: JSON path error near '.'");
+        assert_eq!(error("$a"), "Binder Error: JSON path error near 'a'");
+        assert_eq!(error("$.a[1"), "Binder Error: JSON path error near '[1'");
     }
 }

@@ -706,18 +706,6 @@ fn iso_year_start(year: i32) -> i32 {
     fourth - (iso_weekday(fourth) - 1)
 }
 
-/// How many days that month of that year has.
-///
-/// A date that names the thirty first of April is out of range upstream and was the first of May
-/// here, which is a wrong answer and not only a wrong message.
-
-/// The oldest and the newest timestamp, which is not the whole of an `i64` of microseconds.
-///
-/// The top of the `i64` is `infinity` upstream, so the newest timestamp is the one below it, which
-/// is `294247-01-10 04:00:54.775806`. The oldest is the first midnight that fits, which is
-/// `290309-12-22 (BC) 00:00:00`, because the day before it does not fit at all and a timestamp is
-/// a whole day plus a time inside it.
-
 /// The oldest and the newest date, which is the `i32` with the two infinities and one more taken
 /// off it. `5877642-06-25 (BC)` and `5881580-07-10`.
 const OLDEST_DATE: i32 = i32::MIN + 2;
