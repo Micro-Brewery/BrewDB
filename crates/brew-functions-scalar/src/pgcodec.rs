@@ -366,3 +366,68 @@ fn escape_decode(text: &[u8]) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn text(src: &str, args: &[Value]) -> Result<String> {
+        match call(src, args)? {
+            Some(Value::Varchar(text)) => Ok(text),
+            other => panic!("{src} gave {other:?}"),
+        }
+    }
+    fn bytes(src: &str, args: &[Value]) -> Result<Vec<u8>> {
+        match call(src, args)? {
+            Some(Value::Blob(bytes)) => Ok(bytes),
+            other => panic!("{src} gave {other:?}"),
+        }
+    }
+    fn varchar(text: &str) -> Value {
+        Value::Varchar(text.to_owned())
+    }
+    fn state<T: std::fmt::Debug>(result: Result<T>) -> String {
+        let error = result.unwrap_err();
+        format!("{} {}", error.reported_state(), error.message())
+    }
+    #[test]
+    fn the_codecs_of_encode_and_decode_are_the_codecs_of_postgresql() {
+        let blob = |data: &[u8]| Value::Blob(data.to_vec());
+        let encode = |data: &[u8], name: &str| text("binary_encode", &[blob(data), varchar(name)]);
+        let decode =
+            |data: &str, name: &str| bytes("binary_decode", &[varchar(data), varchar(name)]);
+        assert_eq!(encode(b"abc", "HEX").unwrap(), "616263");
+        assert_eq!(encode(b"\x01\x02", "base64").unwrap(), "AQI=");
+        assert_eq!(encode(b"\x01\x02", "base64url").unwrap(), "AQI");
+        assert_eq!(encode(&[0xab; 57], "base64").unwrap().matches('\n').count(), 1);
+        assert_eq!(encode(b"\0\xff\\a", "escape").unwrap(), "\\000\\377\\\\a");
+        assert_eq!(encode(b"f", "base32hex").unwrap(), "CO======");
+        assert_eq!(encode(b"foobar", "base32hex").unwrap(), "CPNMUOJ1E8======");
+        assert_eq!(decode("61 62\n", "hex").unwrap(), b"ab");
+        assert_eq!(decode("YW Jj", "base64").unwrap(), b"abc");
+        assert_eq!(decode("YW=j", "base64").unwrap(), b"a");
+        assert_eq!(decode("YWI", "base64url").unwrap(), b"ab");
+        assert_eq!(decode("\\\\\\101b", "escape").unwrap(), b"\\Ab");
+        assert_eq!(decode("cpnmuoj1e8======", "base32hex").unwrap(), b"foobar");
+        for (data, name, expected) in [
+            ("6", "hex", "22023 invalid hexadecimal data: odd number of digits"),
+            ("6g", "hex", "22023 invalid hexadecimal digit: \"g\""),
+            ("Y", "base64", "22023 invalid base64 end sequence"),
+            ("Y===", "base64", "22023 unexpected \"=\" while decoding base64 sequence"),
+            (
+                "Y!",
+                "base64url",
+                "22023 invalid symbol \"!\" found while decoding base64url sequence",
+            ),
+            ("C=", "base32hex", "22023 unexpected \"=\" while decoding base32hex sequence"),
+            (
+                "CO==C",
+                "base32hex",
+                "22023 invalid symbol \"C\" found while decoding base32hex sequence",
+            ),
+            ("a\\9", "escape", "22P02 invalid input syntax for type bytea"),
+            ("x", "nope", "22023 unrecognized encoding: \"nope\""),
+        ] {
+            assert_eq!(state(decode(data, name)), expected, "{data} {name}");
+        }
+    }
+}
