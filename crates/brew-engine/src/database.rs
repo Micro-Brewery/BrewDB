@@ -245,8 +245,9 @@ impl Database {
         descriptor: brew_expr::FunctionDescriptor,
         function: Arc<dyn brew_expr::ScalarFunction>,
     ) -> Result<brew_expr::FunctionId> {
-        if brew_functions::kind_of(&descriptor.name).is_some()
-            || descriptor.aliases.iter().any(|a| brew_functions::kind_of(a).is_some())
+        let catalog = self.shared.read();
+        if brew_bind::registration_name_conflict(&descriptor.name, &catalog)
+            || descriptor.aliases.iter().any(|a| brew_bind::registration_name_conflict(a, &catalog))
         {
             return Err(brew_common::Error::binder(
                 "user registration conflicts with a builtin function name",

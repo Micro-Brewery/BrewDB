@@ -45,6 +45,7 @@ mod partition;
 mod pgcalls;
 mod pivot;
 mod query_text;
+mod registry;
 mod scope;
 mod searchcycle;
 mod state;
@@ -64,6 +65,7 @@ pub use kept::Kept;
 pub use macros::kept_macro;
 pub use parameters::{Capture, Caught, Described, Parameters, Placeholders, Written};
 pub use partition::{Existing, NamePiece, Partitioned, Returns};
+pub use registry::registration_name_conflict;
 pub use statement::{
     Attach, Bound, Call, Checks, Conflict, ConflictAction, CopyTo, CreateTable, CreateView,
     DropTable, Insert, MacroChange, SchemaChange, SequenceChange, TriggerChange, TypeChange, Write,
