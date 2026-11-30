@@ -21,7 +21,8 @@
 //! disagree.
 
 use brew_common::{Error, Result, SessionTimeZone, Value};
-use brew_kernels::{cast_in_time_zone, combine, compare, is_true};
+use brew_functions_common::{cast_in_time_zone, combine, compare, is_true};
+
 use brew_plan::{Expr, ExprRef, Plan};
 use brew_vector::{Chunk, Vector};
 

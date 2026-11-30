@@ -90,7 +90,8 @@ use brew_common::{
     Cancel, Error, LogicalType, Memory, Reservation, Result, Session, SessionTimeZone, SqlState,
     Value,
 };
-use brew_kernels::{Connective, combine, is_true};
+use brew_functions_common::{Connective, combine, is_true};
+
 use brew_metrics::{Algorithm, Counters, Declined, Joined};
 use brew_pipeline::{Lease, Progress, Sink, Stream};
 use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Plan, Slice};

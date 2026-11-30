@@ -30,8 +30,9 @@ use brew_common::{
     Error, Field, LogicalType, Memory, PhysicalType, Reservation, Result, Session, Stage, Value,
     stage,
 };
+use brew_functions_common::is_true;
 use brew_kernels::{
-    Accumulator, NOWHERE, PlaceSums, coded_run, finish_run, group_tally, holds_codes, is_true,
+    Accumulator, NOWHERE, PlaceSums, coded_run, finish_run, group_tally, holds_codes,
     settle_extremes, update_general, update_runs, update_shared_runs, update_shared_slots,
     update_tallied, whole_answers,
 };

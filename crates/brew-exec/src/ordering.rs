@@ -27,7 +27,7 @@
 //! rank function below is the one place that would change if a benchmark ever says otherwise, and
 //! timing would go behind it rather than beside it.
 
-use brew_kernels::Connective;
+use brew_functions_common::Connective;
 
 /// How many chunks of history an operand keeps.
 ///
@@ -179,7 +179,7 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::{Ordering, WINDOW, Window};
-    use brew_kernels::Connective;
+    use brew_functions_common::Connective;
 
     /// An ordering over `costs`, with no history yet.
     fn ordering(op: Connective, costs: &[f64]) -> Ordering {

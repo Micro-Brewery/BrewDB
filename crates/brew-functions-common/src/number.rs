@@ -14,7 +14,7 @@ use brew_common::{LogicalType, Value};
 /// A `UHUGEINT` above the `HUGEINT` range gives `None`, which the callers turn into a range error.
 /// The alternative is a second signed and unsigned path through every kernel for a type nothing in
 /// any benchmark uses.
-pub(crate) fn integral(value: &Value) -> Option<i128> {
+pub fn integral(value: &Value) -> Option<i128> {
     match *value {
         Value::Boolean(v) => Some(i128::from(v)),
         Value::TinyInt(v) => Some(i128::from(v)),
@@ -39,7 +39,7 @@ pub(crate) fn integral(value: &Value) -> Option<i128> {
     clippy::cast_precision_loss,
     reason = "the exact paths are tried first and this is the fallback across representations"
 )]
-pub(crate) fn approximate(value: &Value) -> Option<f64> {
+pub fn approximate(value: &Value) -> Option<f64> {
     match *value {
         Value::Float(v) => Some(f64::from(v)),
         Value::Double(v) => Some(v),
@@ -50,7 +50,7 @@ pub(crate) fn approximate(value: &Value) -> Option<f64> {
 }
 
 /// The largest whole number every smaller one of which a double holds exactly.
-pub(crate) const EXACT_IN_DOUBLE: f64 = 9_007_199_254_740_992.0;
+pub const EXACT_IN_DOUBLE: f64 = 9_007_199_254_740_992.0;
 
 /// A decimal as the double nearest to it, which is the pin's cast.
 ///
@@ -62,7 +62,7 @@ pub(crate) const EXACT_IN_DOUBLE: f64 = 9_007_199_254_740_992.0;
     clippy::cast_precision_loss,
     reason = "the conversion is exact on the fast path, which is the only one that uses it"
 )]
-pub(crate) fn decimal_double(unscaled: i128, scale: u8) -> f64 {
+pub fn decimal_double(unscaled: i128, scale: u8) -> f64 {
     let whole = unscaled as f64;
     if scale == 0 || (whole.abs() <= EXACT_IN_DOUBLE && scale <= 22) {
         return whole / pow10(scale) as f64;
@@ -73,7 +73,7 @@ pub(crate) fn decimal_double(unscaled: i128, scale: u8) -> f64 {
 /// Ten to the power of a decimal scale.
 ///
 /// The scale is capped at 38 by [`LogicalType::decimal`], so this cannot overflow an `i128`.
-pub(crate) fn pow10(scale: u8) -> i128 {
+pub fn pow10(scale: u8) -> i128 {
     let mut result: i128 = 1;
     for _ in 0..scale {
         result *= 10;
@@ -82,7 +82,7 @@ pub(crate) fn pow10(scale: u8) -> i128 {
 }
 
 /// How many decimal digits a number is written with, which is what a decimal's width has to hold.
-pub(crate) fn digits(unscaled: i128) -> u8 {
+pub fn digits(unscaled: i128) -> u8 {
     let mut count: u8 = 1;
     let mut left = unscaled.unsigned_abs() / 10;
     while left > 0 {
@@ -99,12 +99,12 @@ pub(crate) fn digits(unscaled: i128) -> u8 {
 /// width and many values computes this once and compares, rather than dividing a number down to
 /// nothing once per row. Both are capped at 38 by [`LogicalType::decimal`], and ten to the
 /// thirty eighth is inside an `i128`, so this is the same answer the counting gives.
-pub(crate) fn beyond(width: u8) -> u128 {
+pub fn beyond(width: u8) -> u128 {
     pow10(width).unsigned_abs()
 }
 
 /// The same number written at a different scale, rounding half away from zero on the way down.
-pub(crate) fn rescale(unscaled: i128, from: u8, to: u8) -> Option<i128> {
+pub fn rescale(unscaled: i128, from: u8, to: u8) -> Option<i128> {
     if to >= from {
         unscaled.checked_mul(pow10(to - from))
     } else {
@@ -116,7 +116,7 @@ pub(crate) fn rescale(unscaled: i128, from: u8, to: u8) -> Option<i128> {
 }
 
 /// A wide result as a value of `target`, or `None` if it does not fit.
-pub(crate) fn fit(whole: i128, target: &LogicalType) -> Option<Value> {
+pub fn fit(whole: i128, target: &LogicalType) -> Option<Value> {
     match target {
         LogicalType::TinyInt => i8::try_from(whole).ok().map(Value::TinyInt),
         LogicalType::SmallInt => i16::try_from(whole).ok().map(Value::SmallInt),

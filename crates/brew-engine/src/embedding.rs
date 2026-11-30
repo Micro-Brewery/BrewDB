@@ -231,7 +231,7 @@ impl Database {
             let row = row
                 .iter()
                 .zip(&types)
-                .map(|(value, ty)| brew_kernels::cast::cast_value(value, ty, false))
+                .map(|(value, ty)| brew_functions_common::cast::cast_value(value, ty, false))
                 .collect::<Result<Vec<Value>>>()?;
             converted.push(row);
         }

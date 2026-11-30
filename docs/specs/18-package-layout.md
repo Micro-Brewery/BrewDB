@@ -24,7 +24,7 @@ The failure mode being avoided is a crate tree that looks modular and is not: fo
 
 `brew-encoding`, every encoding from document 06: the kernels, the cascade machinery, the cost model, the multi-column detection. **This is the most important boundary in the tree.** A new encoding from a paper is a new module here plus a row in the candidate table, and nothing above this crate changes. If adding ALP's successor requires editing the execution engine, this boundary was drawn wrong.
 
-`brew-kernels`, the generated cross product of operator, physical form and type from document 7.3, plus the SIMD dispatch. Generated at build time from a table. Depends on `brew-vector` and `brew-encoding`.
+`brew-kernels` contains builtin function families and their preparation and aggregate state at rank 4. Shared conversions, comparisons, logic, selection, membership and sort bytes live in `brew-functions-common`; consumers use common directly. Remaining families use shared helpers through transitional aliases while their implementations move.
 
 **Storage.**
 
@@ -42,7 +42,7 @@ The failure mode being avoided is a crate tree that looks modular and is not: fo
 
 `brew-expr` owns function identities, descriptors, signatures, scalar/aggregate/window contracts and immutable registration views at rank 2. It depends only on `brew-common` and `brew-vector`; concrete function implementations and planning consumers depend on it.
 
-`brew-functions-common` contains shared native batch computation at rank 2, without SQL name registration. `brew-functions-scalar` installs the registered INTEGER and BIGINT abs overloads at rank 3. Engine owns and assembles the instance registry. Other function families use their existing catalogs and kernels. [Function contracts and registration](22-function-registry.md) specifies the implemented boundary.
+`brew-functions-common` contains shared native batch computation at rank 3, below function implementations and above vector encoding and PostgreSQL type conversion. It has no SQL name registration or function-family dependency. `brew-functions-scalar` installs the registered INTEGER and BIGINT abs overloads at rank 4. Engine owns and assembles the instance registry. Other function families use their existing catalogs and kernels. [Function contracts and registration](22-function-registry.md) and [shared computation](23-common-computation.md) specify the implemented boundaries.
 
 **Optimization and planning.**
 

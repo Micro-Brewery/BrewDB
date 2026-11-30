@@ -43,14 +43,14 @@ use brew_common::{
 };
 use brew_vector::{Data, Form, Vector};
 
-use crate::datetime::{
-    MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SECOND, NEWEST_TIMESTAMP,
-    OLDEST_TIMESTAMP, days_in_month,
-};
 use crate::fallback::{self, Kernel};
 use crate::number::{EXACT_IN_DOUBLE, approximate, digits, fit, integral, pow10, rescale};
 use crate::shape::{identity, nulls_of};
-use crate::{maps, nested_text};
+use crate::temporal::{
+    MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SECOND, NEWEST_TIMESTAMP,
+    OLDEST_TIMESTAMP, days_in_month,
+};
+use crate::{map as maps, nested_text};
 
 /// Casts every value of a vector.
 ///
@@ -2055,7 +2055,7 @@ fn numeric_cast(value: &Value, target: &LogicalType) -> Result<Value> {
 /// that a `real` cannot hold is an overflow or an underflow. A `numeric` goes to a float through its
 /// text and the input function of the float, so its error quotes the text. Each error is `22003`
 /// with no position, as PostgreSQL raises it as the query runs.
-pub(crate) fn postgres_number(value: &Value, target: &LogicalType) -> Result<Value> {
+pub fn postgres_number(value: &Value, target: &LogicalType) -> Result<Value> {
     use LogicalType as L;
     let float = match value {
         Value::Null => return Ok(Value::Null),
@@ -2122,7 +2122,7 @@ pub(crate) fn postgres_number(value: &Value, target: &LogicalType) -> Result<Val
 /// output function of the type writes the text, so `'NaN'::float8::text` is `NaN`,
 /// `'\x01ff'::bytea::text` is `\x01ff` and `array[1, 2]::text` is `{1,2}`. The binder writes it
 /// only for a type whose output reads no other setting.
-pub(crate) fn postgres_output(value: &Vector, settings: &[Value]) -> Result<Vector> {
+pub fn postgres_output(value: &Vector, settings: &[Value]) -> Result<Vector> {
     use brew_pgtypes::{ByteaOutput, DateFormat, FixedZone, IntervalStyle, OutputSettings};
     let [oid, digits, escape] = settings else {
         return Err(Error::internal("__brew_pg_output takes the value and three settings"));
@@ -2149,7 +2149,7 @@ pub(crate) fn postgres_output(value: &Vector, settings: &[Value]) -> Result<Vect
 }
 
 /// [`postgres_output`] on one value, which the folding of a constant and a call row by row reach.
-pub(crate) fn postgres_output_value(value: &Value, settings: &[Value]) -> Result<Value> {
+pub fn postgres_output_value(value: &Value, settings: &[Value]) -> Result<Value> {
     let oid = settings.first().map_or(Ok(0), output_oid)?;
     // The value has its own type, which a record, with no one brew type, and a `numeric` of a
     // precision and a scale, a `DECIMAL` and not the `numeric` of the OID, need. Only a null takes
@@ -3079,7 +3079,7 @@ fn written_zone(text: &str) -> Suffix<'_> {
 
 /// A string read as a `DATE` with nothing after the day, which is the pin's strict date parse and
 /// what `read_json` asks of a string before it calls a column of them dates.
-pub(crate) fn strict_date(text: &str) -> Option<i32> {
+pub fn strict_date(text: &str) -> Option<i32> {
     if let Some(days) = special_day(text) {
         return Some(days);
     }
@@ -3091,7 +3091,7 @@ pub(crate) fn strict_date(text: &str) -> Option<i32> {
 
 /// A string read as a `TIME` with nothing but a clock in it, which is the pin's strict time parse:
 /// no date in front and nothing after but space.
-pub(crate) fn strict_time(text: &str) -> Option<i64> {
+pub fn strict_time(text: &str) -> Option<i64> {
     let clock = text.trim();
     if clock.is_empty()
         || !clock.bytes().all(|byte| byte.is_ascii_digit() || byte == b':' || byte == b'.')
@@ -3103,7 +3103,7 @@ pub(crate) fn strict_time(text: &str) -> Option<i64> {
 
 /// Whether a string reads as a timestamp with an offset, without one, or not as a timestamp, which
 /// is what `read_json` asks of the strings it may detect as `TIMESTAMP WITH TIME ZONE`.
-pub(crate) fn timestamp_offset(text: &str) -> Option<bool> {
+pub fn timestamp_offset(text: &str) -> Option<bool> {
     if special_day(text).is_some() {
         return None;
     }
@@ -3164,7 +3164,7 @@ fn special_day(text: &str) -> Option<i32> {
 }
 
 /// Midnight at the start of a day, with the two infinite days kept infinite.
-pub(crate) fn stamp_of_day(days: i32) -> i64 {
+pub fn stamp_of_day(days: i32) -> i64 {
     match days {
         i32::MAX => i64::MAX,
         days if days == -i32::MAX => -i64::MAX,
@@ -3661,7 +3661,7 @@ impl Counts {
 /// the error code is not. Everywhere else it is a conversion failure and here it is an invalid
 /// input, which is upstream throwing a different exception from the same message, and it is why
 /// `recoverable` covers invalid input at all.
-pub(crate) fn narrow(count: i64) -> Result<i32> {
+pub fn narrow(count: i64) -> Result<i32> {
     i32::try_from(count).map_err(|_| {
         Error::invalid_input(format!(
             "Type INT64 with value {count} can't be cast because the value is out of range for the destination type INT32"

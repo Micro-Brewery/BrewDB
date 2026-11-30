@@ -22,8 +22,11 @@ use brew_common::{Error, Field, LogicalType, Result, Value};
 
 use crate::hash::bytes;
 use crate::quantile::{Column, Whole};
+use brew_functions_common::sortkey::{double_bits, signed, sort_key};
 
 /// How many values are watched for each one the call asks for.
+const VALID: u8 = 1;
+
 const WATCHED: usize = 3;
 
 /// How many filter counters there are for each watched value, before rounding up to a power of 2.
@@ -31,12 +34,6 @@ const FILTER_RATIO: usize = 8;
 
 /// The largest `k` the pin takes is one below this.
 const MOST_K: i64 = 1_000_000;
-
-/// The byte in front of a value that is not null, in an ascending sort key with nulls last.
-const VALID: u8 = 1;
-
-/// The byte a null is in the same key.
-const NULL: u8 = 2;
 
 /// A group of `approx_top_k`.
 #[derive(Debug, Clone, Default)]
@@ -478,110 +475,6 @@ fn watch_key(value: &Value, out: &mut Vec<u8>) {
     }
 }
 
-/// The pin's ascending sort key of a value with nulls last, as `create_sort_key` builds it.
-pub(crate) fn sort_key(value: &Value, out: &mut Vec<u8>) {
-    if value.is_null() {
-        out.push(NULL);
-        return;
-    }
-    out.push(VALID);
-    match value {
-        Value::List { values, .. } => {
-            for value in values {
-                sort_key(value, out);
-            }
-            out.push(0);
-        }
-        Value::Map { entries, .. } => {
-            for (key, value) in entries {
-                out.push(VALID);
-                sort_key(key, out);
-                sort_key(value, out);
-            }
-            out.push(0);
-        }
-        Value::Struct(fields) => {
-            for (_, value) in fields {
-                sort_key(value, out);
-            }
-        }
-        _ => payload(value, out),
-    }
-}
-
-/// The bytes the pin's `create_sort_key` writes for a value that is not nested, after its validity
-/// byte and before any are flipped for a descending key.
-pub(crate) fn payload(value: &Value, out: &mut Vec<u8>) {
-    match value {
-        Value::Boolean(v) => out.push(u8::from(*v)),
-        Value::TinyInt(v) => signed(i64::from(*v), 1, out),
-        Value::SmallInt(v) => signed(i64::from(*v), 2, out),
-        Value::Integer(v) | Value::Date(v) => signed(i64::from(*v), 4, out),
-        Value::BigInt(v)
-        | Value::Time(v)
-        | Value::Timestamp(v)
-        | Value::TimestampTz(v)
-        | Value::TimestampS(v)
-        | Value::TimestampMs(v)
-        | Value::TimestampNs(v)
-        | Value::TimeNs(v)
-        | Value::TimestampTzNs(v) => signed(*v, 8, out),
-        #[expect(clippy::cast_sign_loss, reason = "the pin keeps a zoned time in 64 bits")]
-        Value::TimeTz(v) => out.extend_from_slice(&(*v as u64).to_be_bytes()),
-        Value::UTinyInt(v) => out.push(*v),
-        Value::USmallInt(v) => out.extend_from_slice(&v.to_be_bytes()),
-        Value::UInteger(v) => out.extend_from_slice(&v.to_be_bytes()),
-        Value::UBigInt(v) => out.extend_from_slice(&v.to_be_bytes()),
-        Value::HugeInt(v) | Value::Uuid(v) => huge(*v, out),
-        Value::UHugeInt(v) => out.extend_from_slice(&v.to_be_bytes()),
-        Value::Float(v) => out.extend_from_slice(&float_bits(*v).to_be_bytes()),
-        Value::Double(v) => out.extend_from_slice(&double_bits(*v).to_be_bytes()),
-        #[expect(clippy::cast_possible_truncation, reason = "the width says it fits")]
-        Value::Decimal { unscaled, width, .. } => match width {
-            0..=4 => signed(*unscaled as i64, 2, out),
-            5..=9 => signed(*unscaled as i64, 4, out),
-            10..=18 => signed(*unscaled as i64, 8, out),
-            _ => huge(*unscaled, out),
-        },
-        Value::Interval { months, days, micros } => {
-            signed(i64::from(*months), 4, out);
-            signed(i64::from(*days), 4, out);
-            signed(*micros, 8, out);
-        }
-        Value::Varchar(text) => {
-            out.extend(text.bytes().map(|byte| byte.wrapping_add(1)));
-            out.push(0);
-        }
-        // A variant sorts by the pin's comparator key, escaped the way a blob is.
-        Value::Variant(held) => {
-            for byte in brew_common::variant::sort_key_of(held) {
-                if byte <= 1 {
-                    out.push(1);
-                }
-                out.push(byte);
-            }
-            out.push(0);
-        }
-        Value::Blob(data) | Value::Bit(data) | Value::BigNum(data) | Value::Numeric(data) => {
-            let data = match value {
-                Value::Numeric(data) => brew_common::numeric::key(data),
-                _ => data,
-            };
-            for &byte in data {
-                if byte <= 1 {
-                    out.push(1);
-                }
-                out.push(byte);
-            }
-            out.push(0);
-        }
-        other => {
-            out.extend_from_slice(other.to_string().as_bytes());
-            out.push(0);
-        }
-    }
-}
-
 /// A whole number of a column, in the width its type is stored in.
 fn whole_key(whole: Whole, n: i64, out: &mut Vec<u8>) {
     #[expect(clippy::cast_possible_truncation, reason = "the type says it fits")]
@@ -600,57 +493,6 @@ fn whole_key(whole: Whole, n: i64, out: &mut Vec<u8>) {
             _ => signed(n, 8, out),
         },
     }
-}
-
-/// The low `width` bytes of a signed number, big end first, with the sign bit flipped.
-#[expect(clippy::cast_sign_loss, reason = "only the bits are written")]
-pub(crate) fn signed(n: i64, width: usize, out: &mut Vec<u8>) {
-    let bits = (n as u64).to_be_bytes();
-    let bytes = &bits[8 - width..];
-    out.push(bytes[0] ^ 0x80);
-    out.extend_from_slice(&bytes[1..]);
-}
-
-#[expect(clippy::cast_possible_truncation, reason = "the two halves are taken apart on purpose")]
-pub(crate) fn huge(n: i128, out: &mut Vec<u8>) {
-    signed((n >> 64) as i64, 8, out);
-    out.extend_from_slice(&(n as u64).to_be_bytes());
-}
-
-/// The pin's `Radix::EncodeDouble`.
-pub(crate) fn double_bits(x: f64) -> u64 {
-    if x == 0.0 {
-        return 1 << 63;
-    }
-    if x.is_nan() {
-        return u64::MAX;
-    }
-    if x > f64::MAX {
-        return u64::MAX - 1;
-    }
-    if x < -f64::MAX {
-        return 0;
-    }
-    let bits = x.to_bits();
-    if bits < 1 << 63 { bits + (1 << 63) } else { !bits }
-}
-
-/// The pin's `Radix::EncodeFloat`.
-pub(crate) fn float_bits(x: f32) -> u32 {
-    if x == 0.0 {
-        return 1 << 31;
-    }
-    if x.is_nan() {
-        return u32::MAX;
-    }
-    if x > f32::MAX {
-        return u32::MAX - 1;
-    }
-    if x < -f32::MAX {
-        return 0;
-    }
-    let bits = x.to_bits();
-    if bits & (1 << 31) == 0 { bits | (1 << 31) } else { !bits }
 }
 
 #[cfg(test)]

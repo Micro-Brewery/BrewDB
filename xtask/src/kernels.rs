@@ -54,7 +54,8 @@ use std::path::Path;
 
 use brew_common::{Field, LogicalType, Value};
 use brew_exec::{Prepared, Schema, evaluate_all};
-use brew_kernels::{Comparison, call, compare, fallback, selection};
+use brew_functions_common::{Comparison, compare, fallback, selection};
+use brew_kernels::call;
 use brew_plan::{Node, Plan};
 use brew_vector::{Chunk, Data, Selection, StringColumn, VECTOR_SIZE, Validity, Vector};
 

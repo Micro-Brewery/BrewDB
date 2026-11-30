@@ -112,9 +112,10 @@ use std::sync::{Arc, Mutex};
 
 use brew_common::bounds::Bound;
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Session, Value};
-use brew_kernels::{
+use brew_functions_common::{
     Comparison, compare as compare_vectors, rank_at, rank_within, select_against_rank, selection,
 };
+
 use brew_pipeline::{Lease, Progress, Sink};
 use brew_plan::{Plan, Slice, SortKey};
 use brew_vector::{Chunk, Selection, Vector};
@@ -951,7 +952,7 @@ fn worth_looking_at(
 /// which is about nineteen probes and a decoded block or two for each probe the stored head cannot
 /// settle. The value did not come from the query though. It came out of the same dictionary, carried
 /// by a row that arrived with its code, so its rank was free at the moment it was kept and searching
-/// for it again is work that was already done. See `brew_kernels::select_against_rank` for what is
+/// for it again is work that was already done. See `brew_functions_common::select_against_rank` for what is
 /// left once the search is gone, which is two loads and an integer compare per row.
 ///
 /// The two guards `worth_looking_at` starts with are here too, minus the one about a null bound,

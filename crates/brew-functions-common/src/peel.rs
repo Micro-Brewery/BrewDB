@@ -58,7 +58,7 @@ use brew_vector::Vector;
 
 /// A memo of one predicate's answers over the values of one dictionary.
 #[derive(Debug, Default)]
-pub(crate) struct Peel {
+pub struct Peel {
     answers: OnceLock<Answers>,
 }
 
@@ -85,7 +85,7 @@ impl Peel {
     /// `None` means there is nothing to peel and the caller should do what it did before: either
     /// the column is not a dictionary that shares its values, or this memo was built for a
     /// different dictionary, which happens when one query node sees two columns.
-    pub(crate) fn answer<M, D>(
+    pub fn answer<M, D>(
         &self,
         column: &Vector,
         len: usize,
@@ -165,7 +165,7 @@ impl Lookup {
 /// What one probe costs is entirely up to whoever wrote the file, and a format that keeps the start
 /// of each value beside its rank answers almost every probe without reading a value at all. Asking
 /// the source to compare rather than asking it for a position is what leaves room for that.
-pub(crate) fn search(dictionary: &Vector, ranks: usize, wanted: &[u8]) -> Result<Found> {
+pub fn search(dictionary: &Vector, ranks: usize, wanted: &[u8]) -> Result<Found> {
     let mut low = 0;
     let mut high = ranks;
     while low < high {
@@ -186,13 +186,13 @@ pub(crate) fn search(dictionary: &Vector, ranks: usize, wanted: &[u8]) -> Result
 /// [`search`] answers where a literal is and this answers where it would go, which is what an
 /// inequality needs and an equality does not. The search itself belongs to the source rather than to
 /// this crate, because a source that is asked the same question twice is allowed to answer the
-/// second one out of the first, and a loop here could not let it. See [`crate::TextSource::below`].
+/// second one out of the first, and a loop here could not let it. See [`brew_vector::TextSource::below`].
 ///
 /// What the count is for: with `below` values under the literal and `equal` saying whether the
 /// literal itself is in there, a value of rank `r` is under the literal exactly when `r < below` and
 /// under or equal to it exactly when `r < below + equal`. Those two boundaries answer all four
 /// inequalities between them, and neither of them reads a value.
-pub(crate) fn below(dictionary: &Vector, ranks: usize, wanted: &[u8]) -> Result<(usize, bool)> {
+pub fn below(dictionary: &Vector, ranks: usize, wanted: &[u8]) -> Result<(usize, bool)> {
     dictionary.below(ranks, wanted)
 }
 

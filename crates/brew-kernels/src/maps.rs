@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use brew_common::{Error, LogicalType, Result, Value};
 
 use crate::compare;
+use brew_functions_common::map::build;
 
 /// The calls that answer something other than null for a null argument: a lookup with a null key
 /// finds nothing, and a null map joined to others is a map with nothing in it.
@@ -122,43 +123,6 @@ fn found(entries: &[(Value, Value)], needle: &Value) -> Result<Option<usize>> {
         }
     }
     Ok(None)
-}
-
-/// A map of these pairs, refused if a key is null or appears twice.
-pub(crate) fn build(entries: Vec<(Value, Value)>, returns: &LogicalType) -> Result<Value> {
-    let LogicalType::Map(key, value) = returns else {
-        return Err(Error::internal(format!("a map call returning {returns}")));
-    };
-    if entries.iter().any(|(key, _)| key.is_null()) {
-        return Err(Error::invalid_input("Map keys can not be NULL."));
-    }
-    if entries.len() <= 32 {
-        for (at, (key, _)) in entries.iter().enumerate() {
-            for (earlier, _) in &entries[..at] {
-                if same(earlier, key)? {
-                    return Err(Error::invalid_input("Map keys must be unique."));
-                }
-            }
-        }
-    } else {
-        let mut keys: Vec<&Value> = entries.iter().map(|(key, _)| key).collect();
-        let mut failed = None;
-        keys.sort_by(|a, b| {
-            compare::order(a, b).unwrap_or_else(|error| {
-                failed = Some(error);
-                Ordering::Equal
-            })
-        });
-        if let Some(error) = failed {
-            return Err(error);
-        }
-        for pair in keys.windows(2) {
-            if same(pair[0], pair[1])? {
-                return Err(Error::invalid_input("Map keys must be unique."));
-            }
-        }
-    }
-    Ok(Value::Map { key: key.clone(), value: value.clone(), entries })
 }
 
 /// Maps joined left to right, where a key seen again takes the later value in the earlier place,

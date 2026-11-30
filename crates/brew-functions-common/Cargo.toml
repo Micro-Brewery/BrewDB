@@ -1,6 +1,6 @@
 [package]
 name = "brew-functions-common"
-description = "Shared function batch helpers."
+description = "Shared type conversions, comparisons, selections and function computation."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,9 +12,15 @@ keywords.workspace = true
 categories.workspace = true
 readme.workspace = true
 
+[features]
+# Unit tests in dependent function crates need the same per-thread counters as local unit tests.
+test-counters = []
+
 [dependencies]
 brew-common.workspace = true
 brew-vector.workspace = true
+brew-pgtypes.workspace = true
+brew-encoding.workspace = true
 
 [lints]
 workspace = true

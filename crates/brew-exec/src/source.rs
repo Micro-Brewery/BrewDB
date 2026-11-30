@@ -24,9 +24,10 @@ use brew_functions::{
     FILE_ROW_NUMBER, Given, TableFunction, csv_given, hive_value, json_text, open_csv,
     open_parquet, partitions, series_length,
 };
+use brew_functions_common::cast;
 use brew_graph::{NO_PARENT, Rid, Rids};
 use brew_kernels::json::scan;
-use brew_kernels::{Stepping, cast, moment_steps, zoned_steps};
+use brew_kernels::{Stepping, moment_steps, zoned_steps};
 use brew_metrics::Counters;
 use brew_native::{Reader as NativeReader, RunProjectionPart, RunProjectionScan};
 use brew_parquet::{Bound, Op, Reader, Test, skips_with_nan};

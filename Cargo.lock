@@ -65,6 +65,7 @@ dependencies = [
  "brew-exec",
  "brew-expr",
  "brew-functions",
+ "brew-functions-common",
  "brew-graph",
  "brew-io",
  "brew-kernels",
@@ -95,6 +96,7 @@ dependencies = [
  "brew-common",
  "brew-expr",
  "brew-functions",
+ "brew-functions-common",
  "brew-kernels",
  "brew-parquet",
  "brew-parser",
@@ -157,6 +159,7 @@ name = "brew-csv"
 version = "0.10.16"
 dependencies = [
  "brew-common",
+ "brew-functions-common",
  "brew-io",
  "brew-kernels",
  "brew-vector",
@@ -203,6 +206,7 @@ dependencies = [
  "brew-exec",
  "brew-expr",
  "brew-functions",
+ "brew-functions-common",
  "brew-functions-scalar",
  "brew-graph",
  "brew-io",
@@ -234,6 +238,7 @@ dependencies = [
  "brew-encoding",
  "brew-expr",
  "brew-functions",
+ "brew-functions-common",
  "brew-graph",
  "brew-io",
  "brew-kernels",
@@ -273,6 +278,7 @@ dependencies = [
  "brew-common",
  "brew-compress",
  "brew-csv",
+ "brew-functions-common",
  "brew-io",
  "brew-kernels",
  "brew-parquet",
@@ -285,6 +291,8 @@ name = "brew-functions-common"
 version = "0.10.16"
 dependencies = [
  "brew-common",
+ "brew-encoding",
+ "brew-pgtypes",
  "brew-vector",
 ]
 
@@ -345,6 +353,7 @@ version = "0.10.16"
 dependencies = [
  "brew-common",
  "brew-encoding",
+ "brew-functions-common",
  "brew-pgtypes",
  "brew-regex",
  "brew-vector",
@@ -462,6 +471,7 @@ dependencies = [
  "brew-catalog",
  "brew-common",
  "brew-exec",
+ "brew-functions-common",
  "brew-kernels",
  "brew-pipeline",
  "brew-plan",
@@ -1424,6 +1434,7 @@ dependencies = [
  "brew-compress",
  "brew-encoding",
  "brew-exec",
+ "brew-functions-common",
  "brew-io",
  "brew-kernels",
  "brew-native",

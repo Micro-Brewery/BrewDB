@@ -29,8 +29,9 @@ use brew_functions::{
     open_parquet, parquet_footers, parquet_outline, resolve, resolve_pragma, resolve_table,
     union_fields,
 };
+use brew_functions_common::{percentage, row_count};
 use brew_kernels::json::scan;
-use brew_kernels::{percentage, row_count};
+
 use brew_parser::ast::{self, Ast, Distinct, LiteralKind, Nulls, Order, Quantifier, SetOp};
 use brew_parser::{NONE, identifier_parts, parse_ast_with_case};
 use brew_plan::{
@@ -5330,7 +5331,7 @@ impl<'a> Binder<'a> {
         }
         // Anything else is cast to the type the parameter wants, so `header=0` is false and
         // `delim=1` is the string `1`, as the pin casts it.
-        match brew_kernels::cast_value(&value, wanted, false) {
+        match brew_functions_common::cast_value(&value, wanted, false) {
             Ok(value) => {
                 let at = self.plan.add_value(value.clone());
                 let cast = self.plan.add_expr(Expr::Constant(at), wanted.clone());
