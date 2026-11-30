@@ -4,6 +4,7 @@
 
 mod unary;
 
+pub mod batch;
 pub mod cast;
 pub mod compare;
 pub mod fallback;
@@ -38,3 +39,5 @@ pub use prepare::Held;
 pub use select::{refine as refine_flags, selection};
 
 pub use unary::{checked_signed_unary, checked_unary};
+
+mod form;

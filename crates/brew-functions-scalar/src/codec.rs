@@ -28,7 +28,7 @@ const NOT_UTF8: &str = "Failure in decode: could not convert blob to UTF8 string
 /// negative one as its two's complement at its width, which is 64 bits for everything up to a
 /// BIGINT, since that is the type the pin casts those to. A float is written as the BIGNUM the pin
 /// casts it to.
-pub(crate) fn written(binary: bool, value: &Value) -> Result<Value> {
+pub fn written(binary: bool, value: &Value) -> Result<Value> {
     let number = |bits: u128| if binary { format!("{bits:b}") } else { format!("{bits:X}") };
     let bytes = |bytes: &[u8]| if binary { bin_of_bytes(bytes) } else { hex_of_bytes(bytes) };
     let float = |value: f64, type_name: &str| -> Result<String> {
@@ -54,7 +54,7 @@ pub(crate) fn written(binary: bool, value: &Value) -> Result<Value> {
 }
 
 /// Every byte of `bytes` as two hexadecimal digits.
-pub(crate) fn hex_of_bytes(bytes: &[u8]) -> String {
+pub fn hex_of_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         out.push(HEX_DIGITS[usize::from(byte >> 4)] as char);
@@ -64,7 +64,7 @@ pub(crate) fn hex_of_bytes(bytes: &[u8]) -> String {
 }
 
 /// Every byte of `bytes` as eight binary digits.
-pub(crate) fn bin_of_bytes(bytes: &[u8]) -> String {
+pub fn bin_of_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:08b}")).collect()
 }
 
@@ -79,7 +79,7 @@ pub(crate) fn bin_of_bytes(bytes: &[u8]) -> String {
 /// A float with no integer value is the pin's conversion error. Its words name VARCHAR as the type
 /// it was cast to, which is the pin's own mistake and is kept, and the pin's cast from a FLOAT
 /// raises it as an internal error, which is not.
-pub(crate) fn bignum_of_float(value: f64, type_name: &str, shown: &str) -> Result<Vec<u8>> {
+pub fn bignum_of_float(value: f64, type_name: &str, shown: &str) -> Result<Vec<u8>> {
     if !value.is_finite() {
         return Err(Error::conversion(format!(
             "Type {type_name} with value {shown} can't be cast to the destination type VARCHAR"
@@ -121,7 +121,7 @@ pub(crate) fn bignum_of_float(value: f64, type_name: &str, shown: &str) -> Resul
 }
 
 /// `unhex(text)`. An odd count of digits makes the first digit a byte of its own.
-pub(crate) fn unhex(text: &str) -> Result<Vec<u8>> {
+pub fn unhex(text: &str) -> Result<Vec<u8>> {
     let digit = |byte: u8| match byte {
         b'0'..=b'9' => Ok(byte - b'0'),
         b'a'..=b'f' => Ok(byte - b'a' + 10),
@@ -145,7 +145,7 @@ pub(crate) fn unhex(text: &str) -> Result<Vec<u8>> {
 
 /// `unbin(text)`. A count of digits that is not a multiple of eight makes the leading ones a byte
 /// of their own.
-pub(crate) fn unbin(text: &str) -> Result<Vec<u8>> {
+pub fn unbin(text: &str) -> Result<Vec<u8>> {
     let bytes = text.as_bytes();
     let (first, rest) = bytes.split_at(bytes.len() % 8);
     let mut out = Vec::with_capacity(bytes.len().div_ceil(8));
@@ -177,7 +177,7 @@ pub(crate) fn unbin(text: &str) -> Result<Vec<u8>> {
 }
 
 /// `base64(blob)`, padded with `=` to a multiple of four characters.
-pub(crate) fn base64(bytes: &[u8]) -> String {
+pub fn base64(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for group in bytes.chunks(3) {
         let joined = group
@@ -201,7 +201,7 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
 /// characters alone, and only the last group may hold `=` and only in its last two places, where it
 /// stands for zero. That lets `YW=j` through as `a` with the `j` dropped, which is what the pin
 /// answers, and is historical DuckDB report #24.
-pub(crate) fn from_base64(text: &str) -> Result<Vec<u8>> {
+pub fn from_base64(text: &str) -> Result<Vec<u8>> {
     let bytes = text.as_bytes();
     if !bytes.len().is_multiple_of(4) {
         return Err(Error::conversion(format!(
@@ -258,7 +258,7 @@ enum Behavior {
 ///
 /// Bytes that are UTF-8 are the answer whatever the behavior says, so a behavior the pin does not
 /// know is only refused when it would have been used.
-pub(crate) fn decode(bytes: &[u8], behavior: Option<&str>) -> Result<String> {
+pub fn decode(bytes: &[u8], behavior: Option<&str>) -> Result<String> {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return Ok(text.to_string());
     }

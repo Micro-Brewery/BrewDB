@@ -39,8 +39,11 @@ pub(crate) struct BindingContext<'a> {
     pub(crate) functions: brew_expr::FunctionView,
 }
 impl<'a> BindingContext<'a> {
-    pub(crate) fn new(parameters: &'a Parameters, functions: brew_expr::FunctionView) -> Self {
-        Self { parameters, functions }
+    pub(crate) fn new(
+        parameters: &'a Parameters,
+        functions: impl Into<brew_expr::FunctionView>,
+    ) -> Self {
+        Self { parameters, functions: functions.into() }
     }
     pub(crate) fn uncaught(&self) -> Parameters {
         self.parameters.uncaught().with_functions(self.functions.clone())
@@ -215,8 +218,8 @@ pub struct Written {
 impl Parameters {
     /// Bind against this immutable function environment, including nested statement binders.
     #[must_use]
-    pub fn with_functions(mut self, functions: brew_expr::FunctionView) -> Self {
-        self.functions = Some(functions);
+    pub fn with_functions(mut self, functions: impl Into<brew_expr::FunctionView>) -> Self {
+        self.functions = Some(functions.into());
         self
     }
     /// The single registry snapshot used throughout binding.

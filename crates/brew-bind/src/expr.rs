@@ -511,7 +511,7 @@ impl Binder<'_> {
             return Ok(None);
         };
         let Some(returns) = brew_pgtypes::logical_type(target) else { return Ok(None) };
-        let call = self.pgproc_kernel(proc.src, &[input], returns);
+        let call = self.pgproc_kernel(proc.src, &[input], returns)?;
         self.checked_cast_to(call, ty, false).map(Some)
     }
 
@@ -3438,7 +3438,7 @@ impl Binder<'_> {
             if let Some(function) = self
                 .functions
                 .as_ref()
-                .map(|f| f.resolve(resolved_name, &types))
+                .map(|f| f.resolve_exact(resolved_name, &types))
                 .transpose()?
                 .flatten()
             {
@@ -3587,8 +3587,21 @@ impl Binder<'_> {
             && !self.semantics.ieee_floating_point_ops()
             && STRICT_MATH.contains(&resolved.name))
         .then(|| format!("__brew_strict_{}", resolved.name));
-        let name =
-            self.plan_mut().intern(strict.as_deref().or(stored_name).unwrap_or(resolved.name));
+        let implementation_name = strict.as_deref().or(stored_name).unwrap_or(resolved.name);
+        let signature = brew_expr::Signature {
+            arguments: cast.iter().map(|&arg| self.plan().expr_type(arg).clone()).collect(),
+            returns: returns.clone(),
+        };
+        let function = self
+            .functions
+            .as_ref()
+            .map(|functions| functions.bind_scalar(implementation_name, &signature))
+            .transpose()?
+            .flatten();
+        let name = match function {
+            Some(function) => self.plan_mut().bind_function(function),
+            None => self.plan_mut().intern(implementation_name),
+        };
         Ok(self.add_expr(Expr::Function { name, args }, returns))
     }
 

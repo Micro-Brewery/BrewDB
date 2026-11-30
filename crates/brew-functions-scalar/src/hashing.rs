@@ -12,7 +12,7 @@ use brew_common::Value;
 ///
 /// The digests are written in lower case hexadecimal, and `md5_number` reads the MD5 digest as a
 /// UHUGEINT little endian, which is how the pin reads it.
-pub(crate) fn hashed(name: &str, bytes: &[u8]) -> Value {
+pub fn hashed(name: &str, bytes: &[u8]) -> Value {
     match name {
         "md5" => Value::Varchar(lower_hex(&md5(bytes))),
         "md5_number" => Value::UHugeInt(u128::from_le_bytes(md5(bytes))),
@@ -43,7 +43,7 @@ const MD5_SHIFTS: [u32; 64] = [
 ];
 
 /// The MD5 digest of `message`.
-pub(crate) fn md5(message: &[u8]) -> [u8; 16] {
+pub fn md5(message: &[u8]) -> [u8; 16] {
     // The constants are the integer part of 2^32 times the sine of 1 to 64, which is how RFC 1321
     // defines them. The sine of a small integer is exact enough in a double for every one of them.
     let constants: [u32; 64] =
@@ -80,7 +80,7 @@ pub(crate) fn md5(message: &[u8]) -> [u8; 16] {
 }
 
 /// The SHA-1 digest of `message`.
-pub(crate) fn sha1(message: &[u8]) -> [u8; 20] {
+pub fn sha1(message: &[u8]) -> [u8; 20] {
     let mut state: [u32; 5] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
     for block in padded(message, false).chunks_exact(64) {
         let mut words = [0u32; 80];
@@ -191,7 +191,7 @@ const SHA256_CONSTANTS: [u32; 64] = [
 ];
 
 /// The SHA-256 digest of `message`.
-pub(crate) fn sha256(message: &[u8]) -> [u8; 32] {
+pub fn sha256(message: &[u8]) -> [u8; 32] {
     let state = sha256_state(
         message,
         [
@@ -213,7 +213,7 @@ pub(crate) fn sha256(message: &[u8]) -> [u8; 32] {
 }
 
 /// The SHA-224 digest of `message`, which is SHA-256 from other first values, cut to 28 bytes.
-pub(crate) fn sha224(message: &[u8]) -> [u8; 28] {
+pub fn sha224(message: &[u8]) -> [u8; 28] {
     let state = sha256_state(
         message,
         [
@@ -362,7 +362,7 @@ const SHA512_CONSTANTS: [u64; 80] = [
 ];
 
 /// The SHA-512 digest of `message`.
-pub(crate) fn sha512(message: &[u8]) -> [u8; 64] {
+pub fn sha512(message: &[u8]) -> [u8; 64] {
     let state = sha512_state(
         message,
         [
@@ -384,7 +384,7 @@ pub(crate) fn sha512(message: &[u8]) -> [u8; 64] {
 }
 
 /// The SHA-384 digest of `message`, which is SHA-512 from other first values, cut to 48 bytes.
-pub(crate) fn sha384(message: &[u8]) -> [u8; 48] {
+pub fn sha384(message: &[u8]) -> [u8; 48] {
     let state = sha512_state(
         message,
         [
@@ -454,7 +454,7 @@ fn sha512_state(message: &[u8], mut state: [u64; 8]) -> [u64; 8] {
 
 /// The CRC-32 of `message` with the reflected polynomial `polynomial`: `0xedb8_8320` for the
 /// CRC-32 of ISO 3309 and `0x82f6_3b78` for the CRC-32C of Castagnoli.
-pub(crate) fn crc32(message: &[u8], polynomial: u32) -> u32 {
+pub fn crc32(message: &[u8], polynomial: u32) -> u32 {
     let mut crc = !0u32;
     for &byte in message {
         crc ^= u32::from(byte);
@@ -466,7 +466,7 @@ pub(crate) fn crc32(message: &[u8], polynomial: u32) -> u32 {
 }
 
 /// A digest in lower case hexadecimal, which is how the pin writes all three.
-pub(crate) fn lower_hex(digest: &[u8]) -> String {
+pub fn lower_hex(digest: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {

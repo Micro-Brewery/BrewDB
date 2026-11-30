@@ -662,7 +662,7 @@ impl Binder<'_> {
             }
             let values = self.call("list_value", texts)?;
             args.push(values);
-            return Ok(Some(self.pgproc_kernel(proc.src, &args, returns)));
+            return Ok(Some(self.pgproc_kernel(proc.src, &args, returns)?));
         }
         // `VARIADIC` before the argument of a variadic `any` gives the values as one array.
         if how.variadic && proc.variadic == oid::ANY {
@@ -699,7 +699,7 @@ impl Binder<'_> {
                     _ => self.json_datum(bound[at])?,
                 });
             }
-            return Ok(Some(self.pgproc_kernel(proc.src, &args, returns)));
+            return Ok(Some(self.pgproc_kernel(proc.src, &args, returns)?));
         }
         // A function that returns a set is the unnest of the array of its kernel, or of the list
         // of the series of the engine, so it binds only as the argument of the unnest of a select
@@ -790,13 +790,13 @@ impl Binder<'_> {
         }
         if let Some(array) = rows {
             let list = LogicalType::List(Box::new(returns));
-            return Ok(Some(self.pgproc_kernel(array, &cast, list)));
+            return Ok(Some(self.pgproc_kernel(array, &cast, list)?));
         }
         if brew_kernels::pgproc::collated(proc.src) {
             let oid = self.call_collation(&cast, &format!("{}() function", proc.src))?;
             cast.push(self.add_constant(Value::BigInt(i64::from(oid))));
         }
-        Ok(Some(self.pgproc_kernel(proc.src, &cast, returns)))
+        Ok(Some(self.pgproc_kernel(proc.src, &cast, returns)?))
     }
 
     /// The function of `pg_proc` named `written` that PostgreSQL finds for the bound arguments,
@@ -870,10 +870,24 @@ impl Binder<'_> {
         src: &str,
         args: &[ExprRef],
         returns: LogicalType,
-    ) -> ExprRef {
-        let name = self.plan_mut().intern(&format!("{}{src}", brew_kernels::pgproc::PREFIX));
+    ) -> Result<ExprRef> {
+        let spelling = format!("{}{src}", brew_kernels::pgproc::PREFIX);
+        let signature = brew_expr::Signature {
+            arguments: args.iter().map(|&arg| self.plan().expr_type(arg).clone()).collect(),
+            returns: returns.clone(),
+        };
+        let function = self
+            .functions
+            .as_ref()
+            .map(|functions| functions.bind_scalar(&spelling, &signature))
+            .transpose()?
+            .flatten();
+        let name = match function {
+            Some(function) => self.plan_mut().bind_function(function),
+            None => self.plan_mut().intern(&spelling),
+        };
         let args = self.plan_mut().add_expr_list(args);
-        self.add_expr(Expr::Function { name, args }, returns)
+        Ok(self.add_expr(Expr::Function { name, args }, returns))
     }
 
     /// The operator `symbol` over `bound` as the operator of `pg_operator` that PostgreSQL finds
@@ -1054,7 +1068,7 @@ impl Binder<'_> {
             let Some(ty) = actual(oid) else { return Ok(None) };
             cast.push(self.argument_as(ast, written[index], bound[index], &ty)?);
         }
-        Ok(Some(self.pgproc_kernel(proc.src, &cast, returns)))
+        Ok(Some(self.pgproc_kernel(proc.src, &cast, returns)?))
     }
 
     /// The operands of an operator between numbers, each cast to the declared type of the
@@ -1160,7 +1174,7 @@ impl Binder<'_> {
             let values = self.bind_macro_body(written, &texts, scope);
             self.inlined = outer;
             let format = self.cast_to(*format, &LogicalType::Varchar);
-            return Ok(self.pgproc_kernel("text_format", &[format, values?], LogicalType::Varchar));
+            return self.pgproc_kernel("text_format", &[format, values?], LogicalType::Varchar);
         }
         let text = match fixed {
             [] if named("concat") => format!("array_to_string({texts}, '')"),
@@ -1356,7 +1370,7 @@ impl Binder<'_> {
     ) -> Result<ExprRef> {
         let (key, _) = self.jsonb_key(ast, arguments, bound)?;
         let path = self.call("list_value", vec![key])?;
-        Ok(self.pgproc_kernel("jsonb_extract_path", &[bound[0], path], LogicalType::Jsonb))
+        self.pgproc_kernel("jsonb_extract_path", &[bound[0], path], LogicalType::Jsonb)
     }
 
     /// The key of a subscript of a `jsonb` value as text, and whether it is an `integer`. The

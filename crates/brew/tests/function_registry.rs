@@ -99,6 +99,7 @@ fn snapshots_aliases_overloads_conflicts_and_cached_descriptions_observe_registr
     assert!(!before.contains("choice"));
     assert_eq!(view.resolve("CHOICE_ALIAS", &[LogicalType::BigInt]).unwrap().unwrap().id(), id);
     let version = view.version();
+    assert_eq!(view.resolve("choice", &[LogicalType::BigInt]).unwrap().unwrap().version(), version);
     assert!(db.register_scalar(descriptor, f).is_err());
     assert_eq!(db.functions().version(), version);
     assert_eq!(db.value("SELECT choice_alias(1::BIGINT)").unwrap(), Value::BigInt(11));
@@ -295,4 +296,108 @@ fn unsupported_or_mismatched_execution_families_fail_during_binding() {
     let error = brew_bind::bind_with(&ast, &catalog, &parameters, &brew_common::Session::new())
         .unwrap_err();
     assert_eq!(error.code(), brew::ErrorCode::Binder);
+}
+
+#[test]
+fn builtin_factories_keep_typed_leases_aliases_and_literal_dependent_returns() {
+    let db = Database::new();
+    let view = db.functions();
+    let integer = view.resolve("abs", &[LogicalType::Integer]).unwrap().unwrap();
+    let same = view.resolve("ABS", &[LogicalType::Integer]).unwrap().unwrap();
+    let bigint = view.resolve("abs", &[LogicalType::BigInt]).unwrap().unwrap();
+    assert_eq!(integer.id(), same.id());
+    assert_ne!(integer.id(), bigint.id());
+    let power =
+        view.resolve("power", &[LogicalType::Double, LogicalType::Double]).unwrap().unwrap();
+    assert_eq!(power.descriptor().name, "pow");
+    assert!(power.descriptor().aliases.iter().any(|alias| alias == "power"));
+    let signature = brew_expr::Signature {
+        arguments: vec![LogicalType::Decimal { width: 5, scale: 2 }, LogicalType::Integer],
+        returns: LogicalType::Decimal { width: 5, scale: 1 },
+    };
+    let rounded = view.bind_scalar("round", &signature).unwrap().unwrap();
+    drop(view);
+    drop(db);
+    let input = Vector::constant(
+        signature.arguments[0].clone(),
+        Value::Decimal { unscaled: 1234, width: 5, scale: 2 },
+        3,
+    );
+    let precision = Vector::constant(LogicalType::Integer, Value::Integer(1), 3);
+    assert_eq!(
+        rounded.evaluate(&[&input, &precision], 3).unwrap().value_at(2),
+        Value::Decimal { unscaled: 123, width: 5, scale: 1 }
+    );
+    let source = Vector::constant(LogicalType::Integer, Value::Integer(-8), 2);
+    assert_eq!(integer.evaluate(&[&source], 2).unwrap().value_at(1), Value::Integer(8));
+}
+
+#[test]
+fn migrated_numeric_calls_keep_both_execution_paths_and_nulls() {
+    for engine in ["vectorized", "compiled"] {
+        let db = Database::new();
+        db.execute(&format!("SET engine='{engine}'")).unwrap();
+        let rows=db.query("SELECT i+1, i*2, abs(i), xor(i,7), bit_count(i) FROM (VALUES (-2),(NULL),(3)) t(i)").unwrap();
+        assert_eq!(
+            rows.rows().collect::<Vec<_>>(),
+            vec![
+                vec![
+                    Value::Integer(-1),
+                    Value::Integer(-4),
+                    Value::Integer(2),
+                    Value::Integer(-7),
+                    Value::TinyInt(31)
+                ],
+                vec![Value::Null; 5],
+                vec![
+                    Value::Integer(4),
+                    Value::Integer(6),
+                    Value::Integer(3),
+                    Value::Integer(4),
+                    Value::TinyInt(2)
+                ],
+            ]
+        );
+        if engine == "compiled" {
+            assert!(db.refusals().is_empty(), "{:?}", db.refusals());
+        }
+        assert_eq!(
+            db.value("SELECT round(12.34::DECIMAL(5,2),1)").unwrap(),
+            Value::Decimal { unscaled: 123, width: 5, scale: 1 }
+        );
+        assert_eq!(
+            db.value("SELECT DATE '2020-01-03' - DATE '2020-01-01'").unwrap(),
+            Value::BigInt(2)
+        );
+        assert_eq!(
+            db.value("SELECT hex(from_base64('YWI='))").unwrap(),
+            Value::Varchar("6162".into())
+        );
+    }
+}
+
+#[test]
+fn numeric_factory_renders_division_context_only_on_error() {
+    let db = Database::new();
+    let function = db
+        .functions()
+        .resolve("//", &[LogicalType::Integer, LogicalType::Integer])
+        .unwrap()
+        .unwrap();
+    let left = Vector::constant(LogicalType::Integer, Value::Integer(7), 2);
+    let good = Vector::constant(LogicalType::Integer, Value::Integer(2), 2);
+    let zero = Vector::constant(LogicalType::Integer, Value::Integer(0), 2);
+    let renders = AtomicUsize::new(0);
+    let written = || {
+        renders.fetch_add(1, Ordering::Relaxed);
+        "i // j".to_owned()
+    };
+    assert_eq!(
+        function.evaluate_written(&[&left, &good], 2, Some(&written)).unwrap().value_at(0),
+        Value::Integer(3)
+    );
+    assert_eq!(renders.load(Ordering::Relaxed), 0);
+    let error = function.evaluate_written(&[&left, &zero], 2, Some(&written)).unwrap_err();
+    assert!(error.message().contains("i // j"), "{error}");
+    assert_eq!(renders.load(Ordering::Relaxed), 1);
 }

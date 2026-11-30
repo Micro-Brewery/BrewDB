@@ -25,3 +25,5 @@ Vectorized evaluation, filtering, sorting and prepared expressions call common d
 `fallback` owns the single production counter table, using the existing process-wide atomics. Local unit tests use thread-local tables. Dependent function unit tests enable `test-counters` only through their dev dependency to preserve that isolation across the crate boundary. Default release builds do not enable the feature. The public embedding diagnostics continue to expose the same report and reset operations.
 
 `brew-kernels` retains transitional aliases for the builtin families that have not moved. They reference the common implementation rather than duplicate it. Consumers of shared computation depend directly on common; kernels is not its implementation dependency or a permanent facade.
+
+The batch module owns validity-aware output construction and null-slot clearing shared by function implementations. The form module exports the existing static binary form-pairing macro. Numeric SQL adapters and their typed arithmetic loops live in brew-functions-scalar; these shared helpers carry no SQL registration or function identity.

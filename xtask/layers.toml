@@ -52,7 +52,8 @@ brew-expr = 2
 # Function implementations depend on it and expr; common never imports either family or registry.
 brew-functions-common = 3
 brew-functions-scalar = 4
-brew-kernels = 4
+# Legacy families forward migrated numeric calls to scalar; downstream ranks stay strictly ordered.
+brew-kernels = 5
 brew-qc-interp = 3
 # The query compiler's second tier, which lowers QIR through Cranelift. Rank 3, beside the
 # interpreter, because it reads the IR and writes bytes and relocations and nothing else: the code
@@ -92,9 +93,9 @@ brew-stats = 5
 # a row id and nothing about a file or a plan. `brew-native` above is what puts its runs in a file,
 # and the catalog above that is what keeps one per key.
 brew-index = 5
-brew-native = 6
+brew-native = 7
 brew-arrow = 5
-brew-csv = 5
+brew-csv = 6
 brew-json = 5
 brew-parquet = 5
 brew-duckdb-format = 5
@@ -103,36 +104,36 @@ brew-iceberg = 6
 brew-delta = 6
 
 # Catalog, planning and execution.
-brew-functions = 7
-brew-catalog = 8
-brew-plan = 9
-brew-bind = 10
-brew-optimizer = 11
+brew-functions = 8
+brew-catalog = 9
+brew-plan = 10
+brew-bind = 11
+brew-optimizer = 12
 # The pg_catalog and information_schema tables, the catalog functions and the deparser. Rank 11
 # because it reads brew-catalog, brew-plan and brew-bind. The binder does not depend on it. brew at
 # rank 16 registers its tables when a database opens, the same way as the DuckDB system views.
 # brew-pgcatalog = 11, which goes in with the crate.
-brew-exec = 12
+brew-exec = 13
 
 # The compiled engine above the planner, per docs/specs/compiler/19-crate-layout.md. The physical plan
 # reads the optimized plan and must never be called by the optimizer, the pipelines read the
 # physical plan, and so on up to the engine entry that `brew` routes to.
-brew-qc-plan = 12
-brew-qc-pipe = 13
-brew-qc-gen = 14
-brew-qc = 15
+brew-qc-plan = 13
+brew-qc-pipe = 14
+brew-qc-gen = 15
+brew-qc = 16
 
 # Instance and session ownership sits above the compiled engine. The embedding facade sits above
 # that owner, followed by extensions and client protocols.
-brew-engine = 16
-brew = 17
-brew-extension = 18
-brew-c-api = 19
-brew-cli = 19
+brew-engine = 17
+brew = 18
+brew-extension = 19
+brew-c-api = 20
+brew-cli = 20
 # The PostgreSQL server: listeners, sessions, TLS, authentication and cancel. Rank 19 beside the
 # shell, because it depends on brew and may load extensions, and neither of the two depends on the
 # other. It is the only crate that knows a socket exists.
-brew-server = 19
+brew-server = 20
 # A command line tool over the native format that builds a file's optional sorted projections. It is
 # a surface like the shell, so it sits with them rather than beside the format it writes.
 brew-projection = 18

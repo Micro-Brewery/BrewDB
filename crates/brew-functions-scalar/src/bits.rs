@@ -7,10 +7,10 @@
 
 use brew_common::{Error, Result, Value};
 
-use crate::number::integral;
+use brew_functions_common::number::integral;
 
 /// The answer to one of the bitwise functions, or `None` if `name` is not one of them.
-pub(crate) fn value(name: &str, args: &[Value]) -> Option<Result<Value>> {
+pub fn value(name: &str, args: &[Value]) -> Option<Result<Value>> {
     let answer = match (name, args) {
         ("&", [left, right]) => both(left, right, |a, b| a & b),
         ("|", [left, right]) => both(left, right, |a, b| a | b),

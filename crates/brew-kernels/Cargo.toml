@@ -13,6 +13,7 @@ categories.workspace = true
 readme.workspace = true
 
 [dependencies]
+brew-functions-scalar.workspace = true
 libm.workspace = true
 memchr.workspace = true
 brew-common.workspace = true

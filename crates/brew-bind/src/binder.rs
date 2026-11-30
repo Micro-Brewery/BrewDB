@@ -4592,7 +4592,7 @@ impl<'a> Binder<'a> {
             && let Some(array) = brew_kernels::pgproc::rows_of(proc.src)
             && let Some(returns) = brew_pgtypes::logical_type(proc.result)
         {
-            let list = self.pgproc_kernel(array, &bound, LogicalType::List(Box::new(returns)));
+            let list = self.pgproc_kernel(array, &bound, LogicalType::List(Box::new(returns)))?;
             return self.bind_list_source(
                 ast,
                 list,
@@ -7634,7 +7634,7 @@ impl<'a> Binder<'a> {
         self.carry_collation(call, column)?;
         if let Some(written) = refused {
             let written = self.add_constant(Value::Varchar(written));
-            return Ok(self.pgproc_kernel("window_null_treatment", &[column, written], ty));
+            return self.pgproc_kernel("window_null_treatment", &[column, written], ty);
         }
         Ok(self.typed_as_postgres(resolved.name, &types, column))
     }

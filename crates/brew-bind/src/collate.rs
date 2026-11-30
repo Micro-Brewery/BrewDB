@@ -477,7 +477,7 @@ impl Binder<'_> {
         let mut sides = Vec::with_capacity(2);
         for side in [left, right] {
             let side = self.cast_to(side, &LogicalType::Varchar);
-            sides.push(self.pgproc_kernel("lower", &[side, oid], LogicalType::Varchar));
+            sides.push(self.pgproc_kernel("lower", &[side, oid], LogicalType::Varchar)?);
         }
         self.call(if negated { "!~~" } else { "~~" }, sides)
     }

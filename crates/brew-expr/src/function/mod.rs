@@ -14,5 +14,5 @@ pub use registry::{
     BoundFunction, FunctionId, FunctionImplementation, FunctionRegistry, FunctionView,
     Registration, Registry, RegistryView,
 };
-pub use scalar::ScalarFunction;
+pub use scalar::{ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Written};
 pub use window::WindowFunction;

@@ -183,7 +183,7 @@ enum Step {
         len: usize,
     },
     /// A scalar function over a run of [`Prepared::operands`].
-    Registered { function: brew_expr::BoundFunction, start: usize, len: usize },
+    Registered { function: brew_expr::BoundFunction, written: String, start: usize, len: usize },
     Function {
         /// The call, with the name resolved and whatever the kernel could work out from the
         /// arguments that were literals already worked out.
@@ -1366,9 +1366,9 @@ impl Prepared {
                     })?,
                 )
             }
-            Step::Registered { function, start, len } => {
+            Step::Registered { function, written, start, len } => {
                 Some(self.with_operands(*start, *len, chunk, slots, |args| {
-                    function.evaluate(args, chunk.len())
+                    function.evaluate_written(args, chunk.len(), Some(&|| written.clone()))
                 })?)
             }
             // The calls with no argument to take a row count from, so they are given the chunk's.
@@ -1713,7 +1713,7 @@ impl Prepared {
             Expr::Function { name, args } if plan.function(name).is_some() => {
                 let function = plan.function(name).expect("registered function").clone();
                 let (start, len) = self.push_list(plan, plan.expr_list(args), schema)?;
-                Step::Registered { function, start, len }
+                Step::Registered { function, written: written(plan, expr, schema), start, len }
             }
             Expr::Function { name, args } => {
                 let (start, len) = self.push_list(plan, plan.expr_list(args), schema)?;
