@@ -9,7 +9,7 @@ pub fn registration_name_conflict(name: &str, catalog: &Catalog) -> bool {
     brew_functions::kind_of(name).is_some()
         || crate::macros::is_macro(name)
         || crate::context::reserved_call(name)
-        || brew_pgtypes::procs(name).next().is_some()
+        || !brew_pgtypes::procs(name).is_empty()
         || catalog.resolve_macro(&[name], None).is_some()
         || matches!(
             name.to_ascii_lowercase().as_str(),
