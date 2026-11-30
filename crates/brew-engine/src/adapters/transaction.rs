@@ -289,7 +289,11 @@ impl Shared {
     ///
     /// Called without the catalog held, because a commit takes the committed catalog to put the
     /// transaction's into it.
-    pub(crate) fn transaction(&self, kind: ast::Transaction) -> Result<QueryResult> {
+    pub(crate) fn transaction(
+        &self,
+        kind: ast::Transaction,
+        query: &crate::query::Query<'_>,
+    ) -> Result<QueryResult> {
         let mut open = self.open();
         match kind {
             ast::Transaction::Begin { read_only, serializable } => {
@@ -300,9 +304,7 @@ impl Shared {
                 }
                 *open = Some(Open::new(read_only));
                 // The transaction begins when the client sent the statement, as in PostgreSQL.
-                let received = self.conn.received.load(Ordering::Acquire);
-                let begun = if received == 0 { brew_bind::micros_now() } else { received };
-                self.conn.begun.store(begun, Ordering::Release);
+                self.conn.begun.store(query.statement_start(), Ordering::Release);
                 self.conn.reads.begin(serializable);
             }
             ast::Transaction::Commit => {

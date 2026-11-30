@@ -311,18 +311,6 @@ impl Shared {
 }
 
 impl Shared {
-    /// What `now()` gives in this connection: the start of the open transaction, else the time
-    /// the statement arrived, else the clock.
-    pub(crate) fn transaction_start(&self) -> i64 {
-        [&self.conn.begun, &self.conn.received]
-            .into_iter()
-            .map(|held| held.load(Ordering::Acquire))
-            .find(|&micros| micros != 0)
-            .unwrap_or_else(brew_bind::micros_now)
-    }
-}
-
-impl Shared {
     /// A fresh token for one statement, sharing `cancel`'s flag and carrying the time limit.
     ///
     /// In a PostgreSQL session the limit is `statement_timeout` when it is above zero. The token is
@@ -369,8 +357,8 @@ impl Shared {
     ///
     /// It carries the time limit and nothing can interrupt it, because there is nobody holding the
     /// other half. [`Connection`] is where the other half lives.
-    pub(crate) fn token(&self) -> Cancel {
-        self.restart(&Cancel::new())
+    pub(crate) fn token<'a>(&'a self, sql: &'a str) -> crate::query::Query<'a> {
+        self.scope(sql, self.restart(&Cancel::new()))
     }
 }
 
@@ -388,7 +376,7 @@ impl Shared {
         &self,
         ast: &Ast,
         sql: &str,
-        cancel: &Cancel,
+        cancel: &crate::query::Query<'_>,
     ) -> Option<Result<QueryResult>> {
         let answer = match *ast.statements.first()? {
             ast::Statement::Prepare { name, text } => {
@@ -499,7 +487,7 @@ impl Shared {
         name: &str,
         values: ast::QueryRef,
         sql: &str,
-        cancel: &Cancel,
+        cancel: &crate::query::Query<'_>,
     ) -> Result<QueryResult> {
         let named = self.prepared().get(&name.to_lowercase()).cloned();
         let named = named.ok_or_else(|| {
@@ -509,7 +497,7 @@ impl Shared {
         if values != brew_parser::NONE {
             let mut asked = ast.clone();
             asked.statements = vec![ast::Statement::Query(values)];
-            let row = self.execute_ast(&asked, sql, &Parameters::new(), cancel, 0)?;
+            let row = self.execute_ast(&asked, sql, &Parameters::new(), &cancel.internal(), 0)?;
             let ast::QueryBody::Select(select) = ast.query(values).body else {
                 return Err(Error::internal("the values of an EXECUTE are not a select list"));
             };
@@ -540,7 +528,7 @@ impl Shared {
                 excess.join(", ")
             )));
         }
-        supply_parameters(&self.session(), &named.names, &mut parameters)?;
+        supply_parameters(&cancel.session(self.session()), &named.names, &mut parameters)?;
         parameters.keep_in(named.kept.clone());
         self.execute_ast(&named.ast, &named.sql, &parameters, cancel, 0)
     }

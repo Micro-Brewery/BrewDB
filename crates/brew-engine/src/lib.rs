@@ -15,6 +15,7 @@ mod journal;
 mod mirror;
 mod ordered;
 mod prepared;
+mod query;
 mod recluster;
 mod result;
 mod serial;

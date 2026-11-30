@@ -200,3 +200,27 @@ fn a_serializable_transaction_that_wrote_nothing_always_commits() {
     two.execute("COMMIT").expect("commits");
     one.execute("COMMIT").expect("what it read is what was there at its snapshot");
 }
+
+#[test]
+fn both_backends_and_named_execute_keep_the_serializable_read_set() {
+    for backend in ["vectorized", "compiled"] {
+        for named in [false, true] {
+            let (_db, reader, writer) = doctors();
+            reader.execute(&format!("SET engine = '{backend}'")).expect("backend");
+            reader
+                .execute("PREPARE scoped_doctors AS SELECT count(*) FROM doctors WHERE on_call")
+                .expect("prepares");
+            reader.execute("BEGIN ISOLATION LEVEL SERIALIZABLE").expect("begins");
+            let sql = if named {
+                "EXECUTE scoped_doctors"
+            } else {
+                "SELECT count(*) FROM doctors WHERE on_call"
+            };
+            assert_eq!(count(&reader, sql), Value::BigInt(2));
+            writer.execute("INSERT INTO doctors VALUES ('scoped', true)").expect("phantom");
+            reader.execute("INSERT INTO doctors VALUES ('writer', false)").expect("writes");
+            let error = reader.execute("COMMIT").expect_err("the read saw no new doctor");
+            assert!(error.to_string().contains("could not serialize access"), "{backend}: {error}");
+        }
+    }
+}

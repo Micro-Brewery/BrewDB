@@ -45,7 +45,12 @@ impl Shared {
     /// because the part that writes is decided by what the part that reads produced. `INSERT INTO t
     /// SELECT * FROM t` would otherwise read the table under a read lock, let go, and append to
     /// whatever the table had become in between.
-    pub(crate) fn execute(&self, sql: &str, cancel: &Cancel) -> Result<QueryResult> {
+    pub(crate) fn execute(
+        &self,
+        sql: &str,
+        cancel: &crate::query::Query<'_>,
+    ) -> Result<QueryResult> {
+        cancel.check()?;
         if let Some(script) = several(sql) {
             return self.run_script(&script, cancel, Self::execute);
         }
@@ -56,7 +61,7 @@ impl Shared {
             if let Some(answer) = self.cached_native_aggregate(sql, cancel)? {
                 return Ok(answer);
             }
-            let session = self.session();
+            let session = cancel.session(self.session());
             let (ast, parse_ns) = timed(|| parse_statement(&session, sql))?;
             if let Some(answer) = self.prepared_statement(&ast, sql, cancel) {
                 return answer;
@@ -66,7 +71,7 @@ impl Shared {
             if ast.parameters().is_empty()
                 && let Some(answer) =
                     crate::prepared::Short::written(&ast, session.semantics().identifier_compare())
-                        .run(self, crate::prepared::Given::Positional(&[]), sql)
+                        .run(self, crate::prepared::Given::Positional(&[]), sql, cancel)
             {
                 return answer;
             }
@@ -86,8 +91,8 @@ impl Shared {
     pub(crate) fn run_script(
         &self,
         script: &[&str],
-        cancel: &Cancel,
-        last: impl Fn(&Self, &str, &Cancel) -> Result<QueryResult>,
+        cancel: &crate::query::Query<'_>,
+        last: impl Fn(&Self, &str, &crate::query::Query<'_>) -> Result<QueryResult>,
     ) -> Result<QueryResult> {
         let Some((final_statement, before)) = script.split_last() else {
             return Err(Error::binder("no statement to bind"));
@@ -95,9 +100,9 @@ impl Shared {
         // Each statement gets a clock of its own, so a `SET max_execution_time` early in a script
         // limits the statements after it, and a limit is on one statement and not on the script.
         for statement in before {
-            self.execute(statement, &self.restart(cancel))?;
+            self.execute(statement, &self.scope(statement, self.restart(cancel)))?;
         }
-        last(self, final_statement, &self.restart(cancel))
+        last(self, final_statement, &self.scope(final_statement, self.restart(cancel)))
     }
 }
 
@@ -117,7 +122,7 @@ impl Shared {
         ast: &Ast,
         sql: &str,
         parameters: &Parameters,
-        cancel: &Cancel,
+        cancel: &crate::query::Query<'_>,
         parse_ns: u64,
     ) -> Result<QueryResult> {
         if let Some(&ast::Statement::Delete(at)) = ast.statements.first()
@@ -168,7 +173,7 @@ impl Shared {
         options: ast::Truncate,
         sql: &str,
         parameters: &Parameters,
-        cancel: &Cancel,
+        cancel: &crate::query::Query<'_>,
     ) -> Result<QueryResult> {
         let mut tables: Vec<QualifiedName> = Vec::new();
         let mut notices = Vec::new();
@@ -228,7 +233,7 @@ impl Shared {
             }
             tables = ordered;
         }
-        let session = self.session();
+        let session = cancel.session(self.session());
         *self.conn.truncating.lock().unwrap_or_else(PoisonError::into_inner) = tables.clone();
         let result = self.atomically(|| {
             let mut last = None;
@@ -275,7 +280,7 @@ impl Shared {
         ast: &Ast,
         sql: &str,
         parameters: &Parameters,
-        cancel: &Cancel,
+        cancel: &crate::query::Query<'_>,
         parse_ns: u64,
     ) -> Result<QueryResult> {
         let mut deadline = None;
@@ -313,7 +318,7 @@ impl Shared {
         ast: &Ast,
         sql: &str,
         parameters: &Parameters,
-        cancel: &Cancel,
+        cancel: &crate::query::Query<'_>,
         parse_ns: u64,
         unwritten: &[u32],
     ) -> Result<QueryResult> {
@@ -424,7 +429,7 @@ impl Shared {
         ast: &Ast,
         sql: &str,
         parameters: &Parameters,
-        cancel: &Cancel,
+        cancel: &crate::query::Query<'_>,
         parse_ns: u64,
         fired: Vec<brew_catalog::Trigger>,
     ) -> Result<QueryResult> {
@@ -452,7 +457,7 @@ impl Shared {
         &self,
         trigger: &brew_catalog::Trigger,
         caught: &brew_bind::Caught,
-        cancel: &Cancel,
+        cancel: &crate::query::Query<'_>,
     ) -> Result<()> {
         let fields = self.read().table(&trigger.table)?.columns().to_vec();
         let rows = |values: &[Vec<Value>]| brew_bind::Written {
@@ -479,8 +484,8 @@ impl Shared {
         if let Some(name) = &trigger.old_table {
             given.relate(name.clone(), rows(&caught.old));
         }
-        let body = parse(&self.session(), &trigger.fired)?;
-        self.execute_ast(&body, &trigger.fired, &given, cancel, 0)?;
+        let body = parse(&cancel.session(self.session()), &trigger.fired)?;
+        self.execute_ast(&body, &trigger.fired, &given, &cancel.internal(), 0)?;
         Ok(())
     }
 }
@@ -492,7 +497,7 @@ impl Shared {
         ast: &Ast,
         sql: &str,
         parameters: &Parameters,
-        cancel: &Cancel,
+        cancel: &crate::query::Query<'_>,
         parse_ns: u64,
         unwritten: &[u32],
     ) -> Result<QueryResult> {
@@ -507,7 +512,7 @@ impl Shared {
             };
             let mut step = ast.clone();
             step.statements = vec![statement];
-            let answer = self.execute_ast(&step, sql, &provided, cancel, 0)?;
+            let answer = self.execute_ast(&step, sql, &provided, &cancel.internal(), 0)?;
             let written = if returning {
                 brew_bind::Written {
                     names: answer.names().to_vec(),
@@ -532,11 +537,11 @@ impl Shared {
         ast: &Ast,
         sql: &str,
         parameters: &Parameters,
-        cancel: &Cancel,
+        cancel: &crate::query::Query<'_>,
         parse_ns: u64,
     ) -> Result<QueryResult> {
         if self.private_statement(ast) {
-            return kept(sql, parse_ns, |noted| {
+            return kept(sql, parse_ns, cancel, |noted| {
                 self.execute_mirrored(ast, sql, parameters, cancel, parse_ns, true, noted)
             });
         }
@@ -544,7 +549,7 @@ impl Shared {
             // A transaction of its own, so the rows are found and changed on a copy of the
             // catalog without the writer lock, and only the commit waits for it.
             *self.open() = Some(Open::new(false));
-            let result = kept(sql, parse_ns, |noted| {
+            let result = kept(sql, parse_ns, cancel, |noted| {
                 self.execute_mirrored(ast, sql, parameters, cancel, parse_ns, true, noted)
             });
             let closed = self.open().take();
@@ -564,7 +569,7 @@ impl Shared {
             // keeps no writer and no other query waiting on it. It settles only what it moved,
             // which is the counters of a `nextval`, because settling writes the catalog and so
             // waits for every query still reading it.
-            let result = kept(sql, parse_ns, |noted| {
+            let result = kept(sql, parse_ns, cancel, |noted| {
                 self.execute_mirrored(ast, sql, parameters, cancel, parse_ns, true, noted)
             });
             let moved = self.read().sequences().any(|held| held.counter().moved());
@@ -574,7 +579,7 @@ impl Shared {
             return Ok(result);
         }
         let writing = self.writing();
-        let result = kept(sql, parse_ns, |noted| {
+        let result = kept(sql, parse_ns, cancel, |noted| {
             self.execute_mirrored(ast, sql, parameters, cancel, parse_ns, true, noted)
         });
         let settled = self.settle(writing);
@@ -592,7 +597,7 @@ impl Shared {
         ast: &Ast,
         sql: &str,
         parameters: &Parameters,
-        cancel: &Cancel,
+        cancel: &crate::query::Query<'_>,
         parse_ns: u64,
         mirror: bool,
         noted: &mut Noted,
@@ -603,7 +608,7 @@ impl Shared {
         let seams = self.seams(sql)?;
         let mut catalog = self.write();
         let context = self.optimizer(&catalog)?;
-        let session = self.session();
+        let session = cancel.session(self.session());
         let outlined = mirror && self.inner.settings.config().parquet_mirror();
         // A prepared statement keeps its plan under the names it resolved and the settings it was
         // bound with, and sets the values of the next execution into it.
@@ -764,7 +769,7 @@ impl Shared {
                 let budget = self.budget();
                 let under = Under::new(budget, context.facts(), &seams, &session, Rows::ForACaller)
                     .after(Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns });
-                let result = run(sql, &copy.plan, &catalog, cancel, under)
+                let result = run(sql, &copy.plan, &catalog, &cancel.internal(), under)
                     .inspect_err(|_| crate::export::query_failed(&copy))?;
                 let zone = session.session_time_zone();
                 let threads = self.inner.pool.threads();
@@ -826,7 +831,7 @@ impl Shared {
                             &session,
                             Rows::ForACaller,
                         );
-                        let result = run(sql, &plan, &catalog, cancel, under)?;
+                        let result = run(sql, &plan, &catalog, &cancel.internal(), under)?;
                         let value =
                             if result.is_empty() { Value::Null } else { result.value_at(0, 0) };
                         Some((value, result.column_type(0)))
@@ -838,7 +843,7 @@ impl Shared {
             }
             Bound::Transaction(kind) => {
                 drop(catalog);
-                self.transaction(kind)
+                self.transaction(kind, cancel)
             }
             Bound::Checkpoint(name) => {
                 // A read only database answers this the way the pinned DuckDB does, which is by
@@ -973,7 +978,7 @@ impl Shared {
                         if let Some(told) = self.inner.loading.lock().unwrap().take() {
                             let _ = told.send(());
                         }
-                        self.conn.reads.note(plan, &reading);
+                        cancel.note(plan, &reading);
                         let query = brew_exec::build_measured_into(
                             plan,
                             &reading,
@@ -1281,7 +1286,7 @@ impl Shared {
                                 keys,
                             )?
                         });
-                        self.conn.reads.note(&insert.source, &catalog);
+                        cancel.note(&insert.source, &catalog);
                         let query = brew_exec::build_measured_into(
                             &insert.source,
                             &catalog,
@@ -1321,13 +1326,14 @@ impl Shared {
                 let facts = context.facts();
                 // The rows an update or a delete reads are the ones its flag picks, which the
                 // source's plan alone does not say.
-                let mut budget = self.budget();
-                if matches!(insert.write, Write::Update | Write::Delete) {
-                    self.conn.reads.note_change(&insert.source, &catalog);
-                    budget.reads = None;
+                let budget = self.budget();
+                let changes = matches!(insert.write, Write::Update | Write::Delete);
+                if changes {
+                    cancel.reads().note_change(&insert.source, &catalog);
                 }
                 let under = Under::new(budget, facts, &seams, &session, Rows::ForATable)
                     .after(Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns });
+                let under = if changes { under.without_reads() } else { under };
                 let result = run(sql, &insert.source, &catalog, cancel, under)?;
                 let workers = self.inner.pool.threads();
                 let chunks = result.into_chunks();
@@ -1349,7 +1355,7 @@ impl Shared {
                         let oid = catalog.table(&name)?.oid();
                         // It looked its keys up in the table, which a serializable transaction
                         // takes as a read of all of it.
-                        self.conn.reads.note_table(oid);
+                        cancel.reads().note_table(oid);
                         self.wrote(oid, |written, _| written.opaque());
                         done
                     }
@@ -1656,7 +1662,8 @@ impl Shared {
             brew_bind::bind_checks(&catalog, &Parameters::default(), &session, name)?
         {
             let seams = self.inner.settings.seams();
-            let place = (&Cancel::new(), &seams, &session);
+            let scope = self.scope("", Cancel::new());
+            let place = (&scope, &seams, &session);
             self.check("", &mut catalog, place, name, &mut checks, &chunks)?;
         }
         foreign::missing(&catalog, name, &chunks)?;
@@ -1692,7 +1699,7 @@ impl Shared {
         &self,
         sql: &str,
         catalog: &mut Catalog,
-        (cancel, seams, session): (&Cancel, &brew_seam::Settings, &Session),
+        (cancel, seams, session): (&crate::query::Query<'_>, &brew_seam::Settings, &Session),
         name: &QualifiedName,
         checks: &mut brew_bind::Checks,
         rows: &[Chunk],
@@ -1707,7 +1714,7 @@ impl Shared {
             brew_optimizer::optimize_with(&mut checks.plan, &context)?;
             let under =
                 Under::new(self.budget(), context.facts(), seams, session, Rows::ForACaller);
-            run(sql, &checks.plan, catalog, cancel, under)
+            run(sql, &checks.plan, catalog, &cancel.internal(), under)
         })();
         catalog.table_mut(name)?.put_back(before);
         let chunks = answer?.into_chunks();
@@ -1736,7 +1743,7 @@ impl Shared {
         &self,
         sql: &str,
         catalog: &mut Catalog,
-        (cancel, seams, session): (&Cancel, &brew_seam::Settings, &Session),
+        (cancel, seams, session): (&crate::query::Query<'_>, &brew_seam::Settings, &Session),
         name: &QualifiedName,
         (conflict, checks): (brew_bind::Conflict, Option<&mut brew_bind::Checks>),
         chunks: Vec<Chunk>,
@@ -1800,7 +1807,7 @@ impl Shared {
                             session,
                             Rows::ForACaller,
                         );
-                        run(sql, &plan, catalog, cancel, under)
+                        run(sql, &plan, catalog, &cancel.internal(), under)
                     })();
                     catalog.table_mut(name)?.put_back(before);
                     answer
@@ -1831,7 +1838,7 @@ impl Shared {
                             session,
                             Rows::ForACaller,
                         );
-                        run(sql, &generate, catalog, cancel, under)
+                        run(sql, &generate, catalog, &cancel.internal(), under)
                     })();
                     catalog.table_mut(name)?.put_back(before);
                     let rows = upsert::rows_of(&answer?.into_chunks());
@@ -1888,7 +1895,7 @@ pub(crate) fn create_table(
     sql: &str,
     mut create: brew_bind::CreateTable,
     catalog: &mut Catalog,
-    cancel: &Cancel,
+    cancel: &crate::query::Query<'_>,
     budget: Budget<'_>,
     context: &brew_optimizer::pass::Context,
     seams: &brew_seam::Settings,

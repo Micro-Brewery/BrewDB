@@ -115,7 +115,7 @@ pub use report::Report;
 pub use split::Split;
 pub use statements::{
     KEPT_STATEMENTS, KEPT_TEXT, Statement, recent_statements, remember, remember_unplanned,
-    remembered_here,
+    remember_unplanned_execution, remembered_here,
 };
 
 /// The version of the document this crate writes.

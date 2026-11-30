@@ -2084,7 +2084,18 @@ fn a_long_query_keeps_no_query_of_another_session_waiting() {
     other.execute("", 0);
     assert_eq!(tags(&other.sync()), "12DCZ");
     assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
-    assert_eq!(tags(&long.until_ready()), "TDCZ");
+    let messages = long.until_ready();
+    assert_eq!(
+        tags(&messages),
+        "TDCZ",
+        "elapsed={:?}; errors={:?}",
+        started.elapsed(),
+        messages
+            .iter()
+            .filter(|message| message.tag == b'E')
+            .map(|message| (message.field(b'C'), message.field(b'M')))
+            .collect::<Vec<_>>()
+    );
     server.stop().unwrap();
 }
 
@@ -5719,7 +5730,17 @@ fn pg_sleep_waits_and_a_cancel_request_stops_it() {
     let (pid, key) = connect(&mut client, PROTOCOL_3_2);
     let started = std::time::Instant::now();
     let messages = client.query("select pg_sleep(0.2), pg_typeof(pg_sleep(-1))");
-    assert!(started.elapsed() >= Duration::from_millis(200));
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "elapsed={:?}; tags={}; errors={:?}",
+        started.elapsed(),
+        tags(&messages),
+        messages
+            .iter()
+            .filter(|message| message.tag == b'E')
+            .map(|message| (message.field(b'C'), message.field(b'M')))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(tags(&messages), "TDCZ");
     assert_eq!(data_row(&messages[1]), [Some(Vec::new()), Some(b"void".to_vec())]);
 

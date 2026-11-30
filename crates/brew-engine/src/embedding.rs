@@ -338,7 +338,7 @@ impl Database {
     /// mostly cast failures and arithmetic that leaves the range of its type.
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
         self.shared
-            .query(sql, &self.shared.token())
+            .query(sql, &self.shared.token(sql))
             .map_err(|error| self.shared.process_error(error))
     }
 }
@@ -351,7 +351,7 @@ impl Database {
     /// A parse error, a binder error, a catalog error, or anything the operators raise.
     pub fn execute(&self, sql: &str) -> Result<QueryResult> {
         self.shared
-            .execute(sql, &self.shared.token())
+            .execute(sql, &self.shared.token(sql))
             .map_err(|error| self.shared.process_error(error))
     }
 }

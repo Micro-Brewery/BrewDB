@@ -55,6 +55,8 @@ pub const KEPT_TEXT: usize = 4096;
 /// that a row is four disjoint numbers rather than one number and a part of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Statement {
+    /// Identity shared by nested work in one execution, when supplied by the engine.
+    pub query_id: Option<u64>,
     /// The number the process gave it, in the order statements finished, see the module.
     pub id: u64,
     /// The text as it was given, cut at [`KEPT_TEXT`] bytes.
@@ -104,6 +106,7 @@ impl Statement {
 
     /// Everything but the text and the number, copied out of a document.
     fn timed(&mut self, metrics: &Document) {
+        self.query_id = metrics.query.query_id;
         let timing = &metrics.timing;
         self.parse_ns = timing.parse_ns;
         self.bind_ns = timing.bind_ns;
@@ -200,9 +203,21 @@ pub fn remember(metrics: &Document) {
 /// Keep a statement that did not run a plan, such as `CREATE TABLE` or `SET`, with the two phases
 /// it had and the whole of it.
 pub fn remember_unplanned(sql: &str, parse_ns: u64, bind_ns: u64, total_ns: u64) {
+    remember_unplanned_execution(sql, parse_ns, bind_ns, total_ns, None);
+}
+
+/// Keep an unplanned statement with its execution scope, without constructing a document.
+pub fn remember_unplanned_execution(
+    sql: &str,
+    parse_ns: u64,
+    bind_ns: u64,
+    total_ns: u64,
+    query_id: Option<u64>,
+) {
     keep(sql, |slot| {
         *slot =
             Statement { id: slot.id, sql: std::mem::take(&mut slot.sql), ..Statement::default() };
+        slot.query_id = query_id;
         slot.parse_ns = parse_ns;
         slot.bind_ns = bind_ns;
         slot.total_ns = total_ns;

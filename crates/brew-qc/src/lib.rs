@@ -38,8 +38,8 @@ use std::time::Instant;
 
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::bounds::Bound;
-use brew_common::{Cancel, LogicalType, Memory, Result, Session, Value};
-use brew_pipeline::{Pool, Progress};
+use brew_common::{Cancel, LogicalType, Result, Value};
+use brew_pipeline::Progress;
 use brew_plan::{Node, NodeRef, Plan};
 use brew_qc_gen::{Known, Out, Query};
 use brew_qc_pipe::{Graph, Source, Stage};
@@ -253,16 +253,10 @@ fn check(graph: &Graph) -> std::result::Result<(), Refusal> {
 pub struct Under<'a> {
     /// The catalog.
     pub catalog: &'a Catalog,
-    /// Stops the query.
-    pub cancel: &'a Cancel,
-    /// The memory budget.
-    pub memory: &'a Memory,
+    /// The common statement identity, token, semantic inputs and resource borrow.
+    pub execution: brew_pipeline::Execution<'a>,
     /// The seam settings.
     pub seams: &'a brew_seam::Settings,
-    /// The session.
-    pub session: &'a Session,
-    /// The threads.
-    pub pool: &'a Pool,
 }
 
 impl Compiled {
@@ -374,7 +368,7 @@ impl Compiled {
                         p,
                         body,
                         &mut self.rt,
-                        under.cancel,
+                        under.execution.cancel,
                         unordered[at],
                     )?;
                     let feed = feed.sized(rows);
@@ -404,7 +398,7 @@ impl Compiled {
                                 let handoff = brew_exec::Handoff::for_scan(
                                     &scan,
                                     under.catalog,
-                                    under.session,
+                                    under.execution.session,
                                     *node,
                                     *column,
                                     at > 0,
