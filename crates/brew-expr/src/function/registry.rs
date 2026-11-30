@@ -1,6 +1,6 @@
 //! Function identities, registration leases and immutable registry views.
 
-use crate::{
+use super::{
     AggregateFunction, FunctionDescriptor, FunctionKind, NullBehavior, ScalarFunction,
     WindowFunction,
 };

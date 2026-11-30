@@ -52,10 +52,10 @@ AggregateState defines local update, merge, finalize and state inspection; Aggre
 
 ## Module organization
 
-The crate root only declares modules and reexports the public API. FunctionDescriptor and semantic enums live in descriptor.rs; ScalarFunction, AggregateFunction/AggregateState and WindowFunction live in scalar.rs, aggregate.rs and window.rs. Identity, registration leases and immutable views live in registry.rs. Existing brew_expr root paths remain available. In brew-functions-scalar, abs.rs owns the absolute-value implementation and its tests, while registration.rs assembles the registration set.
+The crate root only declares modules and reexports the public API. Function contracts and registration are grouped under function/. FunctionDescriptor and semantic enums live in function/descriptor.rs; ScalarFunction, AggregateFunction/AggregateState and WindowFunction live in function/scalar.rs, function/aggregate.rs and function/window.rs. Identity, registration leases and immutable views live in function/registry.rs. Function-specific scalar and window module names are scoped to function/. Existing brew_expr root paths remain available. In brew-functions-scalar, abs.rs owns the absolute-value implementation and its tests, while registration.rs assembles the registration set.
 
 ## Verification
 
-[Registry unit tests](../../crates/brew-expr/src/registry.rs) exercise identity, immutable views, alias conflicts and overload selection. [Public API integration tests](../../crates/brew/tests/function_registry.rs) cover user scalar registration, selected implementation leases, cache versioning and concurrent registration, NULL/error behavior, ordinary and Prepared execution, compiled admission and batch-only fallback.
+[Registry unit tests](../../crates/brew-expr/src/function/registry.rs) exercise identity, immutable views, alias conflicts and overload selection. [Public API integration tests](../../crates/brew/tests/function_registry.rs) cover user scalar registration, selected implementation leases, cache versioning and concurrent registration, NULL/error behavior, ordinary and Prepared execution, compiled admission and batch-only fallback.
 
 [Performance evidence](perf/189-function-registry.md) records the measured overloads, actual plans, benchmark conditions, per-query comparisons and diagnostic limitations.

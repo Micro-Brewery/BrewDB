@@ -1,19 +1,10 @@
-//! Function semantics and instance-independent, versioned registration facilities.
+//! Expression semantics and function contracts.
 #![forbid(unsafe_code)]
 
-mod aggregate;
-mod descriptor;
-mod registry;
-mod scalar;
-mod window;
+pub mod function;
 
-pub use aggregate::{AggregateFunction, AggregateState};
-pub use descriptor::{
-    ErrorBehavior, FunctionDescriptor, FunctionKind, NullBehavior, Signature, Volatility,
+pub use function::{
+    AggregateFunction, AggregateState, BoundFunction, ErrorBehavior, FunctionDescriptor,
+    FunctionId, FunctionImplementation, FunctionKind, FunctionRegistry, FunctionView, NullBehavior,
+    Registration, Registry, RegistryView, ScalarFunction, Signature, Volatility, WindowFunction,
 };
-pub use registry::{
-    BoundFunction, FunctionId, FunctionImplementation, FunctionRegistry, FunctionView,
-    Registration, Registry, RegistryView,
-};
-pub use scalar::ScalarFunction;
-pub use window::WindowFunction;
