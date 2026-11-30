@@ -42,7 +42,7 @@ The failure mode being avoided is a crate tree that looks modular and is not: fo
 
 `brew-expr` owns function identities, descriptors, signatures, scalar/aggregate/window contracts and immutable registration views at rank 2. It depends only on `brew-common` and `brew-vector`; concrete function implementations and planning consumers depend on it.
 
-`brew-functions-common` contains shared native batch computation at rank 2, without SQL name registration. `brew-functions-scalar` installs the first registered INTEGER and BIGINT abs overloads at rank 3. Engine owns and assembles the instance registry. The remaining function families still use their existing catalogs and kernels until their separate migrations. [Function contracts and registration](22-function-registry.md) specifies the implemented boundary.
+`brew-functions-common` contains shared native batch computation at rank 2, without SQL name registration. `brew-functions-scalar` installs the registered INTEGER and BIGINT abs overloads at rank 3. Engine owns and assembles the instance registry. Other function families use their existing catalogs and kernels. [Function contracts and registration](22-function-registry.md) specifies the implemented boundary.
 
 **Optimization and planning.**
 
