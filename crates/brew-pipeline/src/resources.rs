@@ -18,7 +18,7 @@ pub struct Budget<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct Execution<'a> {
     /// Process-local statement identity, retained across nested work and retries.
-    pub id: u64,
+    pub query_id: u64,
     /// Stops this execution without restarting its deadline.
     pub cancel: &'a Cancel,
     /// Resources borrowed from their existing owner.

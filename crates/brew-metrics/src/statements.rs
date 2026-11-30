@@ -56,7 +56,7 @@ pub const KEPT_TEXT: usize = 4096;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Statement {
     /// Identity shared by nested work in one execution, when supplied by the engine.
-    pub execution_id: Option<u64>,
+    pub query_id: Option<u64>,
     /// The number the process gave it, in the order statements finished, see the module.
     pub id: u64,
     /// The text as it was given, cut at [`KEPT_TEXT`] bytes.
@@ -106,7 +106,7 @@ impl Statement {
 
     /// Everything but the text and the number, copied out of a document.
     fn timed(&mut self, metrics: &Document) {
-        self.execution_id = metrics.query.execution_id;
+        self.query_id = metrics.query.query_id;
         let timing = &metrics.timing;
         self.parse_ns = timing.parse_ns;
         self.bind_ns = timing.bind_ns;
@@ -212,12 +212,12 @@ pub fn remember_unplanned_execution(
     parse_ns: u64,
     bind_ns: u64,
     total_ns: u64,
-    execution_id: Option<u64>,
+    query_id: Option<u64>,
 ) {
     keep(sql, |slot| {
         *slot =
             Statement { id: slot.id, sql: std::mem::take(&mut slot.sql), ..Statement::default() };
-        slot.execution_id = execution_id;
+        slot.query_id = query_id;
         slot.parse_ns = parse_ns;
         slot.bind_ns = bind_ns;
         slot.total_ns = total_ns;

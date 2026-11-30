@@ -766,7 +766,7 @@ pub(crate) fn kept(
             noted.parse_ns,
             noted.bind_ns,
             total_ns,
-            Some(query.id),
+            Some(query.query_id),
         );
     }
     Ok(answer)

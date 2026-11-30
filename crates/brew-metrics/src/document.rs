@@ -99,11 +99,11 @@ impl Document {
         out.object(|out| {
             out.words("sql", &self.query.sql);
             out.words("hash", &self.query.hash);
-            if let Some(id) = self.query.execution_id {
-                out.count("execution_id", id);
+            if let Some(id) = self.query.query_id {
+                out.count("query_id", id);
             }
             out.maybe_words("suite", self.query.suite.as_deref());
-            out.maybe_words("id", self.query.id.as_deref());
+            out.maybe_words("id", self.query.benchmark_id.as_deref());
         });
         out.key("engine");
         out.object(|out| {
@@ -344,23 +344,29 @@ impl Document {
 #[derive(Debug, Clone)]
 pub struct Query {
     /// Process-local identity of this execution, distinct from a benchmark query label.
-    pub execution_id: Option<u64>,
+    pub query_id: Option<u64>,
     /// The SQL as it was given, not as it was rewritten.
     pub sql: String,
     /// A hash of that text, so that two runs of the same statement group together.
     pub hash: String,
     /// The suite it came from, when a harness ran it.
     pub suite: Option<String>,
-    /// The name it has in that suite, such as `q32`.
-    pub id: Option<String>,
+    /// The name it has in that suite, such as `q32`; written as `id` in schema 1 JSON.
+    pub benchmark_id: Option<String>,
 }
 
 impl Query {
-    /// The statement and its hash. The suite and the id are the harness's to fill in, because the
+    /// The statement and its hash. The suite and benchmark id are the harness's to fill in, because the
     /// engine is handed a statement and has no idea what list it came from.
     #[must_use]
     pub fn new(sql: &str) -> Self {
-        Self { sql: sql.to_string(), hash: hash(sql), suite: None, id: None, execution_id: None }
+        Self {
+            sql: sql.to_string(),
+            hash: hash(sql),
+            suite: None,
+            benchmark_id: None,
+            query_id: None,
+        }
     }
 }
 
@@ -1024,7 +1030,7 @@ mod tests {
     fn sample() -> Document {
         let mut metrics = Document::new("select ClientIP, count(*) from hits group by 1");
         metrics.query.suite = Some("clickbench".to_string());
-        metrics.query.id = Some("q32".to_string());
+        metrics.query.benchmark_id = Some("q32".to_string());
         metrics.engine = Engine {
             version: "0.3.0".to_string(),
             commit: Some("ab1510c".to_string()),
@@ -1169,8 +1175,11 @@ mod tests {
     /// readable a record at a time without a second schema to describe it.
     #[test]
     fn the_one_line_form_is_the_indented_one_with_the_whitespace_taken_out() {
-        let document = sample();
+        let mut document = sample();
+        document.query.query_id = Some(42);
         let line = document.one_line();
+        assert!(line.contains("\"query_id\":42"), "{line}");
+        assert!(line.contains("\"id\":\"q32\""), "{line}");
         assert!(!line.contains('\n'), "{line}");
         assert!(line.starts_with("{\"schema\":1,"), "{line}");
         assert!(line.ends_with('}'), "{line}");

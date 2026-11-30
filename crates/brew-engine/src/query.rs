@@ -14,7 +14,7 @@ use crate::serial::Reads;
 /// No resource ownership lives here. Reads remain the connection's; cancellation retains the
 /// caller's flag. A retry or nested statement borrows this scope rather than resetting either.
 pub(crate) struct Query<'a> {
-    pub(crate) id: u64,
+    pub(crate) query_id: u64,
     external_output: bool,
     output_bound: bool,
     cancel: Cancel,
@@ -30,11 +30,11 @@ impl Shared {
         let statement = self.conn.received.load(Ordering::Acquire);
         let statement = if statement == 0 { brew_bind::micros_now() } else { statement };
         let transaction = self.conn.begun.load(Ordering::Acquire);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let query_id = NEXT.fetch_add(1, Ordering::Relaxed);
         Query {
-            id,
+            query_id,
             external_output: true,
-            output_bound: crate::stream::bind(sql, id),
+            output_bound: crate::stream::bind(sql, query_id),
             cancel,
             reads: &self.conn.reads,
             statement,
@@ -46,7 +46,7 @@ impl Shared {
 impl Query<'_> {
     pub(crate) fn internal(&self) -> Query<'_> {
         Query {
-            id: self.id,
+            query_id: self.query_id,
             external_output: false,
             output_bound: false,
             cancel: self.cancel.clone(),
@@ -58,16 +58,16 @@ impl Query<'_> {
 
     pub(crate) fn document(&self, sql: &str) -> brew_metrics::Document {
         let mut document = brew_metrics::Document::new(sql);
-        document.query.execution_id = Some(self.id);
+        document.query.query_id = Some(self.query_id);
         document
     }
 
     pub(crate) fn waits(&self) -> bool {
-        self.external_output && crate::stream::waits(self.id)
+        self.external_output && crate::stream::waits(self.query_id)
     }
 
     pub(crate) fn output(&self) -> Option<Box<dyn crate::stream::RowSink>> {
-        self.external_output.then(|| crate::stream::take(self.id)).flatten()
+        self.external_output.then(|| crate::stream::take(self.query_id)).flatten()
     }
 
     pub(crate) fn session(&self, mut session: Session) -> Session {
@@ -81,7 +81,7 @@ impl Query<'_> {
         budget: Budget<'a>,
         session: &'a Session,
     ) -> Execution<'a> {
-        Execution { id: self.id, cancel: &self.cancel, budget, session }
+        Execution { query_id: self.query_id, cancel: &self.cancel, budget, session }
     }
 
     pub(crate) fn statement_start(&self) -> i64 {
@@ -112,7 +112,7 @@ impl Deref for Query<'_> {
 impl Drop for Query<'_> {
     fn drop(&mut self) {
         if self.output_bound {
-            crate::stream::unbind(self.id);
+            crate::stream::unbind(self.query_id);
         }
     }
 }
@@ -158,7 +158,7 @@ mod tests {
         let db = Database::new();
         let scope = db.shared.scope("outer", Cancel::after(Duration::ZERO));
         let nested = scope.internal();
-        assert_eq!(scope.id, nested.id);
+        assert_eq!(scope.query_id, nested.query_id);
         assert!(nested.check().is_err(), "nested execution must not restart the timeout");
         let first = scope.session(db.shared.session());
         assert_eq!(first, db.shared.session(), "execution time is not a plan cache key");
@@ -192,12 +192,12 @@ mod tests {
             db.execute(&format!("SET engine = '{backend}'")).expect("backend");
             db.execute("PREPARE scoped AS SELECT $1::BIGINT + 100239").expect("names");
             let result = db.execute("EXECUTE scoped(4)").expect("executes");
-            let id = result.metrics().expect("metrics").query.execution_id.expect("identity");
+            let query_id = result.metrics().expect("metrics").query.query_id.expect("identity");
             let rows = brew_metrics::recent_statements();
-            let nested: Vec<_> = rows.iter().filter(|row| row.execution_id == Some(id)).collect();
+            let nested: Vec<_> = rows.iter().filter(|row| row.query_id == Some(query_id)).collect();
             assert!(nested.len() >= 2, "parameter expression and prepared query share identity");
             let next = db.query("SELECT 100239").expect("next");
-            assert_ne!(next.metrics().expect("metrics").query.execution_id, Some(id));
+            assert_ne!(next.metrics().expect("metrics").query.query_id, Some(query_id));
         }
     }
 }

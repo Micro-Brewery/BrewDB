@@ -39,7 +39,7 @@ pub trait RowSink {
 struct Waiting {
     sql: String,
     sink: Box<dyn RowSink>,
-    query: Option<u64>,
+    query_id: Option<u64>,
 }
 
 thread_local! {
@@ -63,16 +63,16 @@ pub fn streaming<R>(sql: &str, sink: Box<dyn RowSink>, run: impl FnOnce() -> R) 
         }
     }
     let previous =
-        SINK.with(|slot| slot.replace(Some(Waiting { sql: sql.to_owned(), sink, query: None })));
+        SINK.with(|slot| slot.replace(Some(Waiting { sql: sql.to_owned(), sink, query_id: None })));
     let _restore = Restore(previous);
     run()
 }
 
 /// The sink bound at the public entry to this execution identity.
-pub(crate) fn take(query: u64) -> Option<Box<dyn RowSink>> {
+pub(crate) fn take(query_id: u64) -> Option<Box<dyn RowSink>> {
     SINK.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if slot.as_ref().is_some_and(|waiting| waiting.query == Some(query)) {
+        if slot.as_ref().is_some_and(|waiting| waiting.query_id == Some(query_id)) {
             return slot.take().map(|waiting| waiting.sink);
         }
         None
@@ -80,31 +80,33 @@ pub(crate) fn take(query: u64) -> Option<Box<dyn RowSink>> {
 }
 
 /// Whether a sink waits for this execution identity, without taking it.
-pub(crate) fn waits(query: u64) -> bool {
-    SINK.with(|slot| slot.borrow().as_ref().is_some_and(|waiting| waiting.query == Some(query)))
+pub(crate) fn waits(query_id: u64) -> bool {
+    SINK.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|waiting| waiting.query_id == Some(query_id))
+    })
 }
 
 /// Claim the waiting registration for exactly one public execution.
-pub(crate) fn bind(sql: &str, query: u64) -> bool {
+pub(crate) fn bind(sql: &str, query_id: u64) -> bool {
     SINK.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(waiting) =
-            slot.as_mut().filter(|waiting| waiting.sql == sql && waiting.query.is_none())
+            slot.as_mut().filter(|waiting| waiting.sql == sql && waiting.query_id.is_none())
         else {
             return false;
         };
-        waiting.query = Some(query);
+        waiting.query_id = Some(query_id);
         true
     })
 }
 
 /// Release an unused binding, including an execution that failed or unwound.
-pub(crate) fn unbind(query: u64) {
+pub(crate) fn unbind(query_id: u64) {
     SINK.with(|slot| {
         if let Some(waiting) =
-            slot.borrow_mut().as_mut().filter(|waiting| waiting.query == Some(query))
+            slot.borrow_mut().as_mut().filter(|waiting| waiting.query_id == Some(query_id))
         {
-            waiting.query = None;
+            waiting.query_id = None;
         }
     });
 }

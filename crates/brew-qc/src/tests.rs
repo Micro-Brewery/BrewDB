@@ -291,7 +291,7 @@ fn answer(text: &str, options: Options) -> Result<Answer> {
     let under = Under {
         catalog: &catalog,
         execution: brew_pipeline::Execution {
-            id: 1,
+            query_id: 1,
             cancel: &cancel,
             budget: brew_pipeline::Budget { memory: &memory, pool: &pool },
             session: &session,
@@ -376,7 +376,7 @@ fn a_guard_that_fails_in_a_body_sends_the_morsel_back_and_is_given_up_after_thre
     let under = Under {
         catalog: &catalog,
         execution: brew_pipeline::Execution {
-            id: 1,
+            query_id: 1,
             cancel: &cancel,
             budget: brew_pipeline::Budget { memory: &memory, pool: &pool },
             session: &session,
@@ -744,7 +744,7 @@ fn a_morsel_past_the_ranges_the_code_was_made_for_runs_the_version_that_checks()
         let under = Under {
             catalog: &catalog,
             execution: brew_pipeline::Execution {
-                id: 1,
+                query_id: 1,
                 cancel: &cancel,
                 budget: brew_pipeline::Budget { memory: &memory, pool: &pool },
                 session: &session,
@@ -835,7 +835,7 @@ fn a_value_the_statistics_did_not_have_when_the_code_was_made_goes_through_the_h
         let under = Under {
             catalog: &catalog,
             execution: brew_pipeline::Execution {
-                id: 1,
+                query_id: 1,
                 cancel: &cancel,
                 budget: brew_pipeline::Budget { memory: &memory, pool: &pool },
                 session: &session,
