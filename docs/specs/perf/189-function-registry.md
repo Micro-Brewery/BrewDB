@@ -88,3 +88,9 @@ Artifacts are local, under `target/`, and are not committed:
 - `targeted-tpch/`, `targeted-tpch-q10-bcb/`, `controls-tpch-q21/`, `controls-clickbench-q7-q40/` and `controls-compiled-clickbench-q16-q20-q21-q22/` retain plans, actual query order, per-side commands/statuses and raw samples. `targeted-controls/controls.exit` is zero.
 - `abs-baseline/`, `abs-candidate/` and `abs-integer/` contain the supplemental SQL, raw results and actual optimized EXPLAIN plans; `abs-integer/range.json` verifies the INTEGER range.
 - `profiles/` retains original and repaired doctor results, the ordinary-user failure, sudo captures/reports, exact querybrew patch and runner audit. `profiles/authorized-plan.json` defines the diagnostic pairs; the interrupted original compiled CB22 capture is excluded.
+
+## Acceptance on 30 November 2026
+
+The user reviewed the aggregate comparison and explicitly accepted the measured R04 variation, then authorized merging BrewDB PR 6: “可接受的浮动，推进合入吧”. This acceptance applies to runtime `068f21d20a0f3c913ad8135c776b2ed92133c40e`, release SHA256 `d20c011c7015015b3a26a4b131bfefdccb93f6dac82466c254f934de2264310d`, and the measurements and residual losses recorded above. It does not establish a numerical threshold for future changes or assert that the unexplained differences were fixed.
+
+This acceptance record changes Markdown only. Runtime, compiler settings, datasets and both measured binary identities remain unchanged, so the accepted results are reused without another performance run. The complete G1 on `641c627fd6c83ed96067d45ac2061f5f767794e0` and the subsequent prose validation remain the local evidence. The earlier cancellation failure stays recorded without a claim of repair. Remote CI remains explicitly waived and unverified.
