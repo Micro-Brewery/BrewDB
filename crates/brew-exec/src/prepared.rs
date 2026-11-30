@@ -182,6 +182,7 @@ enum Step {
         len: usize,
     },
     /// A scalar function over a run of [`Prepared::operands`].
+    Registered { function: brew_expr::BoundFunction, start: usize, len: usize },
     Function {
         /// The call, with the name resolved and whatever the kernel could work out from the
         /// arguments that were literals already worked out.
@@ -468,7 +469,11 @@ impl Prepared {
         let text = |ty: &LogicalType| matches!(ty, LogicalType::Varchar | LogicalType::Blob);
         if !matches!(
             self.steps[index],
-            Step::Cast { .. } | Step::Compare { .. } | Step::Function { .. } | Step::InSet { .. }
+            Step::Cast { .. }
+                | Step::Compare { .. }
+                | Step::Registered { .. }
+                | Step::Function { .. }
+                | Step::InSet { .. }
         ) {
             return false;
         }
@@ -494,7 +499,9 @@ impl Prepared {
                 visit(*left);
                 visit(*right);
             }
-            Step::Conjunction { start, len, .. } | Step::Function { start, len, .. } => {
+            Step::Conjunction { start, len, .. }
+            | Step::Registered { start, len, .. }
+            | Step::Function { start, len, .. } => {
                 for &operand in &self.operands[*start..*start + *len] {
                     visit(operand);
                 }
@@ -1188,7 +1195,7 @@ impl Prepared {
             // One hash and one probe a row, whatever the list holds, which is the point of it. It
             // is dearer than a comparison and much cheaper than the chain of them it replaced.
             Step::InSet { input, .. } => 2.0 * touching(&self.types[*input]),
-            Step::Function { start, len, .. } => {
+            Step::Registered { start, len, .. } | Step::Function { start, len, .. } => {
                 let widest = self.operands[*start..*start + *len]
                     .iter()
                     .map(|&argument| touching(&self.types[argument]))
@@ -1356,6 +1363,11 @@ impl Prepared {
                         combine(*op, children)
                     })?,
                 )
+            }
+            Step::Registered { function, start, len } => {
+                Some(self.with_operands(*start, *len, chunk, slots, |args| {
+                    function.evaluate(args, chunk.len())
+                })?)
             }
             // The calls with no argument to take a row count from, so they are given the chunk's.
             Step::Function { recipe, len: 0, .. } if brew_kernels::needs_rows(recipe.name()) => {
@@ -1695,6 +1707,11 @@ impl Prepared {
                     return Err(Error::internal("a generated column named by an expression"));
                 };
                 Step::Generated { inner: Box::new(Self::one(plan, only, schema)?), column }
+            }
+            Expr::Function { name, args } if plan.function(name).is_some() => {
+                let function = plan.function(name).expect("registered function").clone();
+                let (start, len) = self.push_list(plan, plan.expr_list(args), schema)?;
+                Step::Registered { function, start, len }
             }
             Expr::Function { name, args } => {
                 let (start, len) = self.push_list(plan, plan.expr_list(args), schema)?;

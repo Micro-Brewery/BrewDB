@@ -414,7 +414,7 @@ impl Shared {
         for parameter in &names {
             trial.set(parameter.clone(), Value::Null);
         }
-        let bound = brew_bind::bind_statement_with(&ast, &self.read(), &trial, &session);
+        let bound = self.bind_statement(&ast, &self.read(), &trial, &session);
         if let Err(error) = bound
             && (error.code() == brew_common::ErrorCode::Catalog
                 || error.message().starts_with("Referenced column"))
@@ -472,7 +472,7 @@ impl Shared {
                     parameters.declare(name.clone(), *ty);
                 }
             }
-            brew_bind::bind_statement_with(ast, &self.read(), &parameters, &self.session())?;
+            self.bind_statement(ast, &self.read(), &parameters, &self.session())?;
         }
         Ok(placeholders.described())
     }

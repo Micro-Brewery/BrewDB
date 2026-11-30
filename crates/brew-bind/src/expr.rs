@@ -2095,6 +2095,18 @@ impl Binder<'_> {
             return self.bind_try(ast, only, scope);
         }
         let modified = distinct || filter != NONE || !sorted.is_empty();
+        if self.functions.as_ref().is_some_and(|f| f.contains(&written))
+            && kind_of(&written).is_none()
+        {
+            if modified {
+                return Err(Error::binder("scalar functions do not accept aggregate modifiers"));
+            }
+            let bound = arguments
+                .iter()
+                .map(|&a| self.bind_expr(ast, a, scope))
+                .collect::<Result<Vec<_>>>()?;
+            return self.call(&written, bound);
+        }
         if modified && crate::macros::is_macro(&written) {
             return Err(Error::invalid_input(format!(
                 "Function \"{written}\" is a Macro Function. \"DISTINCT\", \"FILTER\", and \
@@ -3418,6 +3430,49 @@ impl Binder<'_> {
         stored_name: Option<&str>,
         args: Vec<ExprRef>,
     ) -> Result<ExprRef> {
+        if resolved_name.starts_with("__brew_registered_") {
+            return Err(Error::binder("reserved function execution identity"));
+        }
+        if self.functions.as_ref().is_some_and(|f| f.contains(resolved_name)) {
+            let types: Vec<_> = args.iter().map(|&a| self.plan().expr_type(a).clone()).collect();
+            if let Some(function) = self
+                .functions
+                .as_ref()
+                .map(|f| f.resolve(resolved_name, &types))
+                .transpose()?
+                .flatten()
+            {
+                if function.descriptor().kind != brew_expr::FunctionKind::Scalar
+                    || !matches!(
+                        function.implementation(),
+                        brew_expr::FunctionImplementation::Scalar(_)
+                    )
+                {
+                    return Err(Error::binder(
+                        "this registered execution family is not yet supported by scalar binding",
+                    ));
+                }
+                // Legacy overloads outside the migrated exact signatures retain their original rules.
+                if kind_of(resolved_name).is_none()
+                    || types == function.descriptor().signature.arguments
+                {
+                    let mut cast = Vec::with_capacity(args.len());
+                    for (&arg, wanted) in
+                        args.iter().zip(&function.descriptor().signature.arguments)
+                    {
+                        cast.push(self.checked_cast_to(arg, wanted, false)?);
+                    }
+                    let returns = function.descriptor().signature.returns.clone();
+                    let name = self.plan_mut().bind_function(function);
+                    let args = self.plan_mut().add_expr_list(&cast);
+                    return Ok(self.add_expr(Expr::Function { name, args }, returns));
+                }
+            } else if self.functions.as_ref().is_some_and(|f| f.contains(resolved_name))
+                && kind_of(resolved_name).is_none()
+            {
+                return Err(Error::binder(format!("no registered overload for {resolved_name}")));
+            }
+        }
         let mut args = self.push_collations(resolved_name, args)?;
         // The pin's string literal reaches any parameter type by a cast, and the UUID readers and
         // `timetz_byte_comparable` are the calls here whose one parameter takes nothing else, so a
@@ -3899,7 +3954,10 @@ impl Binder<'_> {
             Ok(types) => types.clone(),
             Err(sql) => crate::statement::index_key_types(
                 self.catalog(),
-                self.parameters,
+                &crate::parameters::BindingContext::new(
+                    self.parameters,
+                    self.functions.clone().unwrap_or_default(),
+                ),
                 self.session,
                 sql,
             )?,
@@ -6136,7 +6194,11 @@ const STRICT_MATH: &[&str] = &[
 pub(crate) fn volatile(plan: &Plan, expr: ExprRef) -> bool {
     let within = |slice| plan.expr_list(slice).iter().any(|&child| volatile(plan, child));
     match *plan.expr(expr) {
-        Expr::Function { name, args } => fold::volatile_function(plan.string(name)) || within(args),
+        Expr::Function { name, args } => {
+            plan.function_volatile(name)
+                || fold::volatile_function(plan.string(name))
+                || within(args)
+        }
         Expr::Cast { input, .. } => volatile(plan, input),
         Expr::Compare { left, right, .. } => volatile(plan, left) || volatile(plan, right),
         Expr::Conjunction { children, .. } => within(children),

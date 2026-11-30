@@ -241,6 +241,7 @@ impl Shared {
         let session = cancel.session(self.session());
         if plan.catalog_generation != catalog.generation()
             || plan.settings_revision != self.inner.settings_revision.load(Ordering::Relaxed)
+            || plan.plan.function_version() != Some(self.function_view().version())
             || plan.session != session
         {
             return Ok(None);
@@ -331,13 +332,16 @@ impl Shared {
         let kept = parameters.kept();
         let at = (catalog.naming(), self.inner.settings_revision.load(Ordering::Relaxed));
         let (mut bound, bind_ns) = timed(|| {
-            if let Some(plan) = kept.and_then(|kept| kept.take(at, parameters, &catalog)) {
+            if let Some(plan) = kept
+                .and_then(|kept| kept.take(at, parameters, &catalog))
+                .filter(|p| p.function_version() == Some(self.function_view().version()))
+            {
                 return Ok(Bound::Query(plan));
             }
             if outlined {
-                brew_bind::bind_statement_outlined(ast, &catalog, parameters, &session)
+                self.bind_outlined(ast, &catalog, parameters, &session)
             } else {
-                brew_bind::bind_statement_with(ast, &catalog, parameters, &session)
+                self.bind_statement(ast, &catalog, parameters, &session)
             }
         })?;
         noted.bind_ns = bind_ns;
@@ -739,7 +743,7 @@ impl Shared {
     pub(crate) fn plan(&self, sql: &str) -> Result<String> {
         let catalog = self.read();
         let context = self.optimizer(&catalog)?;
-        Ok(planned(sql, &catalog, &context, &self.session())?.to_string())
+        Ok(planned(sql, &catalog, &context, &self.session(), self.function_view())?.to_string())
     }
 }
 

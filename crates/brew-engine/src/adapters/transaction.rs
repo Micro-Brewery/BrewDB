@@ -97,12 +97,7 @@ impl Shared {
             // anyway says why rather than that the transaction is aborted.
             let session = self.session();
             let ast = parse(&session, sql)?;
-            let bound = brew_bind::bind_statement_with(
-                &ast,
-                &self.read(),
-                &Parameters::default(),
-                &session,
-            );
+            let bound = self.bind_statement(&ast, &self.read(), &Parameters::default(), &session);
             if let Err(error) = bound
                 && matches!(
                     error.code(),

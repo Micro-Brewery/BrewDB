@@ -125,6 +125,10 @@ const CALLS: &[(&str, Context)] = &[
     ("user", Context::User),
 ];
 
+pub(crate) fn reserved_call(name: &str) -> bool {
+    CALLS.iter().chain(KEYWORDS).any(|(held, _)| held.eq_ignore_ascii_case(name))
+}
+
 /// Whether a target is one of the spellings above that PostgreSQL types as `name`, such as
 /// `current_user` or `current_database()`. The caller checks that a bare word did not bind to a
 /// column of that name first.

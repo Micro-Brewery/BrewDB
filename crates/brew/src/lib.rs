@@ -131,6 +131,14 @@ pub use brew_common::{
     format_double,
 };
 pub use brew_vector::{Chunk, VECTOR_SIZE};
+/// Contracts for user-defined functions registered on a database instance.
+pub mod functions {
+    pub use brew_expr::{
+        ErrorBehavior, FunctionDescriptor, FunctionId, FunctionView, NullBehavior, ScalarFunction,
+        Volatility,
+    };
+    pub use brew_vector::Vector;
+}
 
 /// How the program hands freed memory back to the system, for the binary that owns the allocator.
 ///

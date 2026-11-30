@@ -50,6 +50,42 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    pub(crate) fn function_view(&self) -> brew_expr::FunctionView {
+        self.inner.functions.lock().unwrap_or_else(PoisonError::into_inner).view()
+    }
+    pub(crate) fn bind_statement(
+        &self,
+        ast: &brew_parser::ast::Ast,
+        catalog: &Catalog,
+        parameters: &brew_bind::Parameters,
+        session: &brew_common::Session,
+    ) -> Result<brew_bind::Bound> {
+        brew_bind::bind_statement_functions(
+            ast,
+            catalog,
+            parameters,
+            session,
+            self.function_view(),
+            false,
+        )
+    }
+    pub(crate) fn bind_outlined(
+        &self,
+        ast: &brew_parser::ast::Ast,
+        catalog: &Catalog,
+        parameters: &brew_bind::Parameters,
+        session: &brew_common::Session,
+    ) -> Result<brew_bind::Bound> {
+        brew_bind::bind_statement_functions(
+            ast,
+            catalog,
+            parameters,
+            session,
+            self.function_view(),
+            true,
+        )
+    }
+
     /// A handle on a new database, speaking for its first connection.
     pub(crate) fn first(inner: Inner) -> Self {
         let inner = Arc::new(inner);
@@ -69,6 +105,7 @@ impl Shared {
 
 #[derive(Debug)]
 pub(crate) struct Inner {
+    pub(crate) functions: Mutex<brew_expr::FunctionRegistry>,
     /// What every statement reads, under a lock whose readers write no line another thread does,
     /// see [`ReadMostly`].
     pub(crate) catalog: ReadMostly<Catalog>,
@@ -201,6 +238,33 @@ pub(crate) fn runtime(config: &Config) -> Pool {
 }
 
 impl Database {
+    /// Register one scalar overload for this database. Existing bound plans retain their lease;
+    /// new bindings and cached descriptions observe the new registry version.
+    pub fn register_scalar(
+        &self,
+        descriptor: brew_expr::FunctionDescriptor,
+        function: Arc<dyn brew_expr::ScalarFunction>,
+    ) -> Result<brew_expr::FunctionId> {
+        let catalog = self.shared.read();
+        if brew_bind::registration_name_conflict(&descriptor.name, &catalog)
+            || descriptor.aliases.iter().any(|a| brew_bind::registration_name_conflict(a, &catalog))
+        {
+            return Err(brew_common::Error::binder(
+                "user registration conflicts with a builtin function name",
+            ));
+        }
+        let mut registry =
+            self.shared.inner.functions.lock().unwrap_or_else(PoisonError::into_inner);
+        let selected = registry.register_scalar(descriptor, function)?;
+        self.shared.inner.settings_revision.fetch_add(1, Ordering::Relaxed);
+        Ok(selected.id())
+    }
+    /// Capture a read-only function registry view.
+    #[must_use]
+    pub fn functions(&self) -> brew_expr::FunctionView {
+        self.shared.function_view()
+    }
+
     /// An empty database with the default catalog and schema, held in memory.
     #[must_use]
     pub fn new() -> Self {
@@ -210,13 +274,21 @@ impl Database {
 
 impl Database {
     /// An empty database held in memory, opened with these settings.
+    ///
+    /// # Panics
+    ///
+    /// If the compiled-in default function set contains conflicting definitions.
     #[must_use]
     pub fn with_config(config: Config) -> Self {
         let memory = Memory::new(config.memory_limit());
         let pool = runtime(&config);
         let writable = !config.read_only();
         let settings = Settings::new(config);
+        let mut functions = brew_expr::FunctionRegistry::default();
+        brew_functions_scalar::register_all(&mut functions)
+            .expect("default function set has no conflicts");
         let inner = Inner {
+            functions: Mutex::new(functions),
             catalog: ReadMostly::new(Catalog::new()),
             writer: Mutex::default(),
             registry: Arc::default(),
@@ -312,7 +384,10 @@ impl Database {
         let memory = Memory::new(config.memory_limit());
         let pool = runtime(&config);
         let settings = Settings::new(config);
+        let mut functions = brew_expr::FunctionRegistry::default();
+        brew_functions_scalar::register_all(&mut functions)?;
         let inner = Inner {
+            functions: Mutex::new(functions),
             catalog: ReadMostly::new(catalog),
             writer: Mutex::default(),
             registry: Arc::default(),

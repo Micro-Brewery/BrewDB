@@ -93,6 +93,7 @@ pub enum Kind {
     /// `OR` of the children, with SQL's three valued logic.
     Or(Vec<Expr>),
     /// A scalar function by the name the binder gave it.
+    Registered { function: brew_expr::BoundFunction, args: Vec<Expr> },
     Function {
         /// The name, such as `+`, `~~` or `regexp_replace`.
         name: String,
@@ -124,7 +125,10 @@ impl Expr {
                 f(left);
                 f(right);
             }
-            Kind::And(c) | Kind::Or(c) | Kind::Function { args: c, .. } => c.iter().for_each(f),
+            Kind::And(c)
+            | Kind::Or(c)
+            | Kind::Registered { args: c, .. }
+            | Kind::Function { args: c, .. } => c.iter().for_each(f),
             Kind::Case { arms, otherwise } => {
                 for (w, t) in arms {
                     f(w);
@@ -150,6 +154,10 @@ impl Expr {
             }
             Kind::And(c) => Kind::And(c.iter().map(|e| e.substitute(with)).collect()),
             Kind::Or(c) => Kind::Or(c.iter().map(|e| e.substitute(with)).collect()),
+            Kind::Registered { function, args } => Kind::Registered {
+                function: function.clone(),
+                args: args.iter().map(|e| e.substitute(with)).collect(),
+            },
             Kind::Function { name, args } => Kind::Function {
                 name: name.clone(),
                 args: args.iter().map(|e| e.substitute(with)).collect(),
@@ -702,6 +710,20 @@ impl Lower<'_> {
                 Kind::And(list(children)?)
             }
             PlanExpr::Conjunction { op: ConjunctionOp::Or, children } => Kind::Or(list(children)?),
+            PlanExpr::Function { name, args } if plan.function(name).is_some() => {
+                let function = plan.function(name).expect("selected registration").clone();
+                if !function
+                    .scalar()
+                    .map_err(|e| Refusal::new("registered function", e.to_string()))?
+                    .supports_compiled_vcall()
+                {
+                    return Err(Refusal::new(
+                        &function.descriptor().name,
+                        "registered function requires batch execution",
+                    ));
+                }
+                Kind::Registered { function, args: list(args)? }
+            }
             PlanExpr::Function { name, args } => {
                 Kind::Function { name: plan.string(name).to_owned(), args: list(args)? }
             }

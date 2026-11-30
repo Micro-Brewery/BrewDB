@@ -313,6 +313,19 @@ fn evaluate(plan: &Plan, expr: ExprRef, lambdas: &mut Lambdas) -> Result<Option<
             combine(connective(op), &vectors)?.value_at(0)
         }
         Expr::Function { name, args } => {
+            if let Some(function) = plan.function(name) {
+                if !function.descriptor().folds() {
+                    return Ok(None);
+                }
+                let Some(values) = values_of(plan, args, lambdas)? else { return Ok(None) };
+                let vectors: Vec<_> = values
+                    .into_iter()
+                    .zip(&function.descriptor().signature.arguments)
+                    .map(|(v, t)| Vector::constant(t.clone(), v, 1))
+                    .collect();
+                let refs: Vec<_> = vectors.iter().collect();
+                return function.evaluate(&refs, 1).map(|v| Some(v.value_at(0)));
+            }
             let name = plan.string(name);
             if volatile_function(name)
                 || (lambdas.planning && !planner_folds(name, plan.expr_list(args).len()))

@@ -26,7 +26,7 @@ use brew_parser::{NONE, deparse, parse_ast};
 use brew_plan::{Arm, Expr, ExprRef, Node, Plan, SortKey};
 
 use crate::binder::{Binder, missing_relation};
-use crate::parameters::{Parameters, Placeholders};
+use crate::parameters::{BindingContext, Parameters, Placeholders};
 
 /// One statement, bound.
 ///
@@ -595,7 +595,7 @@ fn per_row(ast: &Ast, catalog: &Catalog, exprs: &[ast::ExprRef], clause: RowClau
 fn returning(
     ast: &Ast,
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
     query: Option<ast::QueryRef>,
     rowid: bool,
@@ -606,7 +606,7 @@ fn returning(
         let exprs: Vec<ast::ExprRef> = items.iter().map(|item| item.expr).collect();
         per_row(ast, catalog, &exprs, RowClause::Returning)?;
     }
-    let mut binder = Binder::with(catalog, parameters, session);
+    let mut binder = Binder::with_context(catalog, parameters, session);
     binder.unnumbered = !rowid;
     let (root, scope) = binder.bind_query(ast, query)?;
     if let Some(placeholders) = parameters.placeholders() {
@@ -667,10 +667,39 @@ pub fn bind_statement_outlined(
     bind_one(ast, catalog, parameters, session, true)
 }
 
+/// Bind with an owner-selected function snapshot, borrowing all parameter values.
+pub fn bind_statement_functions(
+    ast: &Ast,
+    catalog: &Catalog,
+    parameters: &Parameters,
+    session: &Session,
+    functions: brew_expr::FunctionView,
+    outlined: bool,
+) -> Result<Bound> {
+    let context = BindingContext::new(parameters, functions);
+    bind_one_context(ast, catalog, &context, session, outlined)
+}
 pub(crate) fn bind_one(
     ast: &Ast,
     catalog: &Catalog,
     parameters: &Parameters,
+    session: &Session,
+    outlined: bool,
+) -> Result<Bound> {
+    bind_statement_functions(
+        ast,
+        catalog,
+        parameters,
+        session,
+        parameters.functions().cloned().unwrap_or_default(),
+        outlined,
+    )
+}
+
+fn bind_one_context(
+    ast: &Ast,
+    catalog: &Catalog,
+    parameters: &BindingContext<'_>,
     session: &Session,
     outlined: bool,
 ) -> Result<Bound> {
@@ -684,7 +713,7 @@ pub(crate) fn bind_one(
             if let Some(call) = call(ast, catalog, parameters, session, query)? {
                 return Ok(Bound::Call(call));
             }
-            let mut binder = Binder::with(catalog, parameters, session);
+            let mut binder = Binder::with_context(catalog, parameters, session);
             binder.outlined = outlined;
             let (root, scope) = binder.bind_query(ast, query)?;
             if let Some(placeholders) = parameters.placeholders() {
@@ -800,7 +829,7 @@ pub(crate) fn bind_one(
                     catalog.resolve_for_create(&parts)?
                 };
                 if written.query != NONE {
-                    let mut binder = Binder::with(catalog, parameters, session);
+                    let mut binder = Binder::with_context(catalog, parameters, session);
                     let (root, scope) = binder.bind_query(ast, written.query)?;
                     if scope.columns.len() != 1 {
                         return Err(Error::binder("The query must return a single column"));
@@ -845,17 +874,19 @@ pub(crate) fn bind_one(
         ast::Statement::Explain { query, analyze, statistics, codegen, options } => {
             let postgres = session.semantics().explain_output() == ExplainOutput::Postgres;
             let described;
+            let described_context;
             let parameters = if postgres
                 && parameters.placeholders().is_none()
                 && crate::explain::generic(ast, options)
             {
                 let names = ast.parameters().into_iter().map(|name| (name.to_owned(), None));
                 described = Parameters::describing(Placeholders::new(names.collect()));
-                &described
+                described_context = BindingContext::new(&described, parameters.functions.clone());
+                &described_context
             } else {
                 parameters
             };
-            let mut binder = Binder::with(catalog, parameters, session);
+            let mut binder = Binder::with_context(catalog, parameters, session);
             let (root, _) = binder.bind_query(ast, query)?;
             let plan = finish(binder, root)?;
             // PostgreSQL reads the options after the query is bound, so a wrong column is reported
@@ -869,7 +900,7 @@ pub(crate) fn bind_one(
         }
         ast::Statement::CopyTo(index) => {
             let copy = &ast.copies[index as usize];
-            let mut binder = Binder::with(catalog, parameters, session);
+            let mut binder = Binder::with_context(catalog, parameters, session);
             let (root, scope) = binder.bind_query(ast, copy.query)?;
             let plan = finish(binder, root)?;
             let typed = copy_values(ast, copy, catalog, parameters, session);
@@ -916,7 +947,7 @@ fn copy_values(
     ast: &Ast,
     copy: &ast::CopyTo,
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
 ) -> Vec<Option<Written>> {
     let written = |name: &str, expr: ast::ExprRef| {
@@ -924,7 +955,7 @@ fn copy_values(
             return None;
         }
         let ids = name == "field_ids";
-        let mut binder = Binder::with(catalog, parameters, session);
+        let mut binder = Binder::with_context(catalog, parameters, session);
         binder.identifiers_as_strings = ids;
         let bound = match binder.bind_expr(ast, expr, &crate::scope::Scope::empty()) {
             Ok(bound) => bound,
@@ -1635,7 +1666,7 @@ fn pg_declared(text: &str, ty: &LogicalType) -> Option<DeclaredType> {
 fn create_table(
     ast: &Ast,
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
     index: ast::CreateTableRef,
 ) -> Result<Bound> {
@@ -1712,7 +1743,7 @@ fn create_table(
         }
         (columns, None)
     } else {
-        let mut binder = Binder::with(catalog, parameters, session);
+        let mut binder = Binder::with_context(catalog, parameters, session);
         let (root, scope) = binder.bind_query(ast, written.query)?;
         if defs.len() > scope.len() {
             // DuckDB's sentence, typo and all. A column list shorter than the query is fine and
@@ -2130,13 +2161,13 @@ fn check_text(
     expr: ast::ExprRef,
     columns: &[Field],
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
 ) -> Result<String> {
     if crate::expr::has_aggregate(ast, expr) {
         return Err(Error::binder("aggregate functions are not allowed in check constraints"));
     }
-    let mut binder = Binder::with(catalog, parameters, session);
+    let mut binder = Binder::with_context(catalog, parameters, session);
     let index = binder.fresh_index();
     let mut scope = crate::scope::Scope::empty();
     for (at, field) in columns.iter().enumerate() {
@@ -2180,7 +2211,7 @@ fn generated_columns(
     ast: &Ast,
     defs: &[ast::ColumnDef],
     columns: &mut [Field],
-    (catalog, parameters, session): (&Catalog, &Parameters, &Session),
+    (catalog, parameters, session): (&Catalog, &BindingContext<'_>, &Session),
 ) -> Result<Vec<Option<String>>> {
     let compare = session.semantics().identifier_compare();
     let mut texts = vec![None; defs.len()];
@@ -2274,7 +2305,7 @@ fn generated_columns(
         if crate::expr::has_aggregate(&parsed, expr) {
             return Err(Error::binder("Aggregate functions are not supported here"));
         }
-        let mut binder = Binder::with(catalog, parameters, session);
+        let mut binder = Binder::with_context(catalog, parameters, session);
         let index = binder.fresh_index();
         let mut scope = crate::scope::Scope::empty();
         for (place, field) in columns.iter().enumerate() {
@@ -2321,6 +2352,17 @@ pub fn bind_checks(
     session: &Session,
     name: &QualifiedName,
 ) -> Result<Option<Checks>> {
+    let context =
+        BindingContext::new(parameters, parameters.functions().cloned().unwrap_or_default());
+    bind_checks_context(catalog, &context, session, name)
+}
+
+fn bind_checks_context(
+    catalog: &Catalog,
+    parameters: &BindingContext<'_>,
+    session: &Session,
+    name: &QualifiedName,
+) -> Result<Option<Checks>> {
     let table = catalog.table(name)?;
     if table.checks().is_empty() {
         return Ok(None);
@@ -2334,7 +2376,7 @@ pub fn bind_checks(
     let ast::QueryBody::Select(select) = ast.query(query).body else {
         return Err(Error::internal("a check that is not an expression"));
     };
-    let mut binder = Binder::with(catalog, parameters, session);
+    let mut binder = Binder::with_context(catalog, parameters, session);
     let (root, scope) =
         binder.bind_catalog_table(&ast, name, name.table.clone(), ast::Slice::default())?;
     let mut exprs = Vec::with_capacity(failed.len());
@@ -2367,13 +2409,13 @@ fn default_text(
     ast: &Ast,
     expr: ast::ExprRef,
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
 ) -> Result<(String, Vec<QualifiedName>)> {
     if crate::expr::has_aggregate(ast, expr) {
         return Err(Error::binder("DEFAULT value cannot contain aggregates!"));
     }
-    let mut binder = Binder::with(catalog, parameters, session);
+    let mut binder = Binder::with_context(catalog, parameters, session);
     let before = binder.plan_mut().node_count();
     match binder.bind_expr(ast, expr, &crate::scope::Scope::empty()) {
         Err(error) if error.message().starts_with("Referenced ") => {
@@ -2397,7 +2439,7 @@ fn default_text(
 fn alter(
     ast: &Ast,
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
     index: ast::AlterRef,
 ) -> Result<Bound> {
@@ -2698,7 +2740,7 @@ fn alter(
 fn create_index(
     ast: &Ast,
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
     at: ast::IndexRef,
 ) -> Result<Bound> {
@@ -2710,7 +2752,7 @@ fn create_index(
 /// catalog does not keep.
 pub(crate) fn index_key_types(
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
     sql: &str,
 ) -> Result<Vec<LogicalType>> {
@@ -2725,7 +2767,7 @@ pub(crate) fn index_key_types(
 fn create_typed_index(
     ast: &Ast,
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
     at: ast::IndexRef,
 ) -> Result<(Bound, Vec<LogicalType>)> {
@@ -2744,7 +2786,7 @@ fn create_typed_index(
         return Err(Error::binder(format!("Unknown index type: {}", ast.string(written.using))));
     }
     let fields = catalog.table(&name)?.columns();
-    let mut binder = Binder::with(catalog, parameters, session);
+    let mut binder = Binder::with_context(catalog, parameters, session);
     let (_, scope) =
         binder.bind_catalog_table(ast, &name, name.table.clone(), ast::Slice::default())?;
     let mut columns = Vec::new();
@@ -2888,7 +2930,7 @@ fn in_foreign_key(
 /// the column expressions and their names in order and can add, drop or replace any of them.
 fn table_rewrite(
     ast: &Ast,
-    (catalog, parameters, session): (&Catalog, &Parameters, &Session),
+    (catalog, parameters, session): (&Catalog, &BindingContext<'_>, &Session),
     name: &QualifiedName,
     change: impl FnOnce(
         &mut Binder<'_>,
@@ -2896,7 +2938,7 @@ fn table_rewrite(
         &mut Vec<(ExprRef, String)>,
     ) -> Result<()>,
 ) -> Result<Plan> {
-    let mut binder = Binder::with(catalog, parameters, session);
+    let mut binder = Binder::with_context(catalog, parameters, session);
     let (root, scope) =
         binder.bind_catalog_table(ast, name, name.table.clone(), ast::Slice::default())?;
     let mut out = Vec::with_capacity(scope.columns.len() + 1);
@@ -3004,7 +3046,7 @@ fn deduplicate(columns: &mut [Field]) {
 fn create_view(
     ast: &Ast,
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
     index: ast::CreateViewRef,
 ) -> Result<Bound> {
@@ -3017,7 +3059,7 @@ fn create_view(
     };
     let aliases: Vec<String> = ast.name(written.columns).map(str::to_string).collect();
 
-    let mut binder = Binder::with(catalog, parameters, session);
+    let mut binder = Binder::with_context(catalog, parameters, session);
     // The plan is thrown away and the columns are all that is kept, so a file is read for its
     // columns and nothing else.
     binder.outlined = true;
@@ -3052,7 +3094,7 @@ fn create_view(
 fn trigger(
     ast: &Ast,
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
     index: ast::TriggerRef,
 ) -> Result<Bound> {
@@ -3320,7 +3362,7 @@ fn drop_table(ast: &Ast, catalog: &Catalog, index: ast::DropTableRef) -> Result<
 fn call(
     ast: &Ast,
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
     query: ast::QueryRef,
 ) -> Result<Option<Call>> {
@@ -3352,7 +3394,7 @@ fn call(
     };
     let mut out = Call { name: function.to_string(), positional: Vec::new(), named: Vec::new() };
     for argument in ast.target_list(args) {
-        let mut binder = Binder::with(catalog, parameters, session);
+        let mut binder = Binder::with_context(catalog, parameters, session);
         let bound = binder.bind_setting_value(ast, argument.expr)?;
         let value = if let Expr::Constant(value) = *binder.plan().expr(bound) {
             binder.plan().value(value).clone()
@@ -3380,7 +3422,7 @@ fn call(
 fn setting(
     ast: &Ast,
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
     index: ast::SettingRef,
 ) -> Result<Bound> {
@@ -3390,14 +3432,14 @@ fn setting(
         if written.value == NONE {
             return Ok(Bound::Variable { name, value: None });
         }
-        let mut binder = Binder::with(catalog, parameters, session);
+        let mut binder = Binder::with_context(catalog, parameters, session);
         let root = binder.bind_variable_value(ast, written.value)?;
         return Ok(Bound::Variable { name, value: Some(finish(binder, root)?) });
     }
     let value = if written.value == NONE {
         None
     } else {
-        let mut binder = Binder::with(catalog, parameters, session);
+        let mut binder = Binder::with_context(catalog, parameters, session);
         let bound = binder.bind_setting_value(ast, written.value)?;
         if !binder.scalar_subqueries.is_empty() {
             return Err(Error::binder("SET value cannot contain subqueries"));
@@ -3421,12 +3463,12 @@ fn setting(
 fn attach(
     ast: &Ast,
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
     index: ast::AttachRef,
 ) -> Result<Bound> {
     let written = ast.attach(index);
-    let mut binder = Binder::with(catalog, parameters, session);
+    let mut binder = Binder::with_context(catalog, parameters, session);
     let mut constant = |expr: ast::ExprRef, what: &str| -> Result<Value> {
         let bound = binder.bind_setting_value(ast, expr)?;
         let Expr::Constant(value) = *binder.plan().expr(bound) else {
@@ -3611,7 +3653,7 @@ fn written_target(
 fn insert(
     ast: &Ast,
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
     index: ast::InsertRef,
 ) -> Result<Bound> {
@@ -3671,7 +3713,7 @@ fn insert(
     let defaults: Vec<(LogicalType, Option<String>)> = (0..fields.len())
         .map(|at| (fields[at].ty.clone(), target.default(at).map(str::to_owned)))
         .collect();
-    let mut binder = Binder::with(catalog, parameters, session);
+    let mut binder = Binder::with_context(catalog, parameters, session);
     let (root, scope) = if written.source == NONE {
         // `DEFAULT VALUES` is one row with nothing in it, and the projection below fills every
         // column with its default.
@@ -3819,7 +3861,7 @@ fn insert(
         }
         None => None,
     };
-    let checks = bind_checks(catalog, parameters, session, &name)?;
+    let checks = bind_checks_context(catalog, parameters, session, &name)?;
     Ok(Bound::Insert(Insert {
         name,
         source,
@@ -3951,12 +3993,12 @@ fn generated_order(table: &brew_catalog::Table) -> Result<Vec<usize>> {
 /// that changed the columns they read.
 fn regenerate(
     ast: &Ast,
-    (catalog, parameters, session): (&Catalog, &Parameters, &Session),
+    (catalog, parameters, session): (&Catalog, &BindingContext<'_>, &Session),
     name: &QualifiedName,
 ) -> Result<Plan> {
     let table = catalog.table(name)?;
     let fields = table.columns();
-    let mut binder = Binder::with(catalog, parameters, session);
+    let mut binder = Binder::with_context(catalog, parameters, session);
     let (root, scope) =
         binder.bind_catalog_table(ast, name, name.table.clone(), ast::Slice::default())?;
     let mut exprs = Vec::with_capacity(fields.len());
@@ -4016,7 +4058,7 @@ fn all_default(ast: &Ast, source: ast::QueryRef, from: usize) -> bool {
 fn bind_conflict(
     ast: &Ast,
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
     name: &QualifiedName,
     targets: &[usize],
@@ -4113,7 +4155,7 @@ fn bind_conflict(
                 columns.push(at);
             }
             let defaulted = conflict_defaults(ast, query, arbiter)?;
-            let mut binder = Binder::with(catalog, parameters, session);
+            let mut binder = Binder::with_context(catalog, parameters, session);
             binder.upsert = true;
             binder.default_as_null = defaulted.contains(&true);
             let (root, scope) = binder.bind_query(ast, query)?;
@@ -4288,7 +4330,7 @@ fn repeated_update_column(column: &str) -> Error {
 fn change(
     ast: &Ast,
     catalog: &Catalog,
-    parameters: &Parameters,
+    parameters: &BindingContext<'_>,
     session: &Session,
     index: ast::InsertRef,
     delete: bool,
@@ -4351,7 +4393,7 @@ fn change(
     }
     per_row(ast, catalog, &[written.filter], RowClause::Where)?;
     per_row(ast, catalog, ast.expr_list(written.values), RowClause::Set)?;
-    let mut binder = Binder::with(catalog, parameters, session);
+    let mut binder = Binder::with_context(catalog, parameters, session);
     binder.default_as_null = defaulted.contains(&true);
     binder.unknowns_kept = true;
     let (root, scope) = binder.bind_query(ast, written.source)?;
@@ -4438,7 +4480,8 @@ fn change(
     let root = if delete { root } else { generate(&mut binder, (root, index), &fields, table, 1)? };
     let source = finish(binder, root)?;
     let write = if delete { Write::Delete } else { Write::Update };
-    let checks = if delete { None } else { bind_checks(catalog, parameters, session, &name)? };
+    let checks =
+        if delete { None } else { bind_checks_context(catalog, parameters, session, &name)? };
     Ok(Bound::Insert(Insert { name, source, write, returning, conflict: None, checks, patched }))
 }
 

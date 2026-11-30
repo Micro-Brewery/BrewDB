@@ -463,13 +463,13 @@ fn write_form<W: Write>(plan: &Plan, out: &mut W, expr: ExprRef) -> fmt::Result 
             out.write_char(')')
         }
         Expr::Function { name, args } => {
-            write_function_name(out, plan.string(name))?;
+            write_function_name(out, plan.function_name(name))?;
             out.write_char('(')?;
             write_arguments_of(plan, out, args)?;
             out.write_char(')')
         }
         Expr::Aggregate { name, args, distinct, filter } => {
-            write_function_name(out, plan.string(name))?;
+            write_function_name(out, plan.function_name(name))?;
             out.write_char('(')?;
             if distinct {
                 out.write_str("DISTINCT ")?;
@@ -487,7 +487,7 @@ fn write_form<W: Write>(plan: &Plan, out: &mut W, expr: ExprRef) -> fmt::Result 
             out.write_char(')')
         }
         Expr::Window { name, args, distinct, filter, ignore_nulls, order } => {
-            write_function_name(out, plan.string(name))?;
+            write_function_name(out, plan.function_name(name))?;
             out.write_char('(')?;
             if distinct {
                 out.write_str("DISTINCT ")?;
