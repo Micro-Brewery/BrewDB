@@ -1,6 +1,6 @@
 # 188. Query scope and remaining performance differences
 
-The first investigation below records the 29 November 2026 runtime. A separate naming follow-up on 30 November is recorded at the end, with its own source identity and measurements.
+The first investigation below records the 29 November 2026 runtime. A separate naming follow-up on 30 November records its own source identity and measurements. The final section records the user's subsequent performance acceptance and merge authorization; earlier acceptance states are historical checkpoints.
 
 ## The problem
 
@@ -124,3 +124,9 @@ Fresh CLI diagnostics complete 260 executions. All 130 candidate documents conta
 Per-query accounted memory and I/O/decode fields retain the instrumentation limits described above. No new per-query RSS, Prepared-latency or first-output-latency measurements are claimed.
 
 This follow-up's artifacts are under target/r03-query-id-20261130/ and target/querybrew/r03-query-id-20261130/. They include source manifests, full G1 logs and actual corpus linkage, compiler/binary/data identities, commands/configurations, PIDs/logs/exits, all formal and compiled raw samples, per-query comparisons, and actual query-id/route/resource captures. The later documentation-only delivery commit maps back to this measured runtime and does not repeat its benchmarks. Remote CI remains explicitly waived, not passed. No merge or R04 work is authorized by these results.
+
+## User acceptance, 30 November 2026
+
+The user accepted the overall measured performance variation and explicitly requested merging R03 on 30 November 2026. This is engineering acceptance of runtime revision 99730cee7707b8f2f7e09a2b6ea5ccda5421519e and its documented delivery, including the individual increases, diagnostic limits and unresolved causes recorded above. Acceptance is specific to this candidate; future tasks retain their existing regression requirements without a numerical allowance derived from this decision.
+
+The release identity remains 06de1a9aafc24b5309a0c90c343f86c7ed0cfd083bfed9f649566685d1ac1caf. The acceptance update changes this Markdown record only. Full G1, actual Rust 1.88 and external corpus provenance, complete formal and compiled measurements, and actual route/resource captures remain the validation evidence for the identical runtime. The user's existing instruction for Markdown follow-ups applies, so no duplicate performance run is started. Remote CI remains recorded as explicitly waived and unexecuted.
