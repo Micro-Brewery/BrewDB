@@ -1555,6 +1555,7 @@ where
     Ok((out, validity))
 }
 
+/// `||`, where both sides are already strings.
 fn concat_of(left: &Vector, right: &Vector, returns: &LogicalType) -> Result<Option<Vector>> {
     if !matches!(returns, LogicalType::Varchar)
         || !matches!(left.logical_type(), LogicalType::Varchar)

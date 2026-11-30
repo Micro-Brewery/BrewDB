@@ -39,6 +39,10 @@ pub fn finish(returns: &LogicalType, data: Data, validity: Validity) -> Result<O
     Ok(Some(Vector::flat(returns.clone(), data)?.with_validity(validity)))
 }
 
+/// The optimistic loop computes at every row including the null ones, so whatever was stored under
+/// a null comes out the other side as an answer nobody should read. Nobody does read it, but the
+/// row at a time path writes a zero there and two vectors that hold different rubbish under their
+/// nulls are not equal, and the property test compares vectors rather than answers on purpose.
 pub fn blank<T: Copy + Default>(out: &mut [T], validity: &Validity) {
     match validity {
         Validity::AllValid => {}

@@ -297,11 +297,6 @@ where
 
 /// Writes the type's zero at every null position.
 ///
-/// The optimistic loop computes at every row including the null ones, so whatever was stored under
-/// a null comes out the other side as an answer nobody should read. Nobody does read it, but the
-/// row at a time path writes a zero there and two vectors that hold different rubbish under their
-/// nulls are not equal, and the property test compares vectors rather than answers on purpose.
-
 /// The arithmetic, once per form pairing, split by what the operator needs from the loop.
 #[expect(
     clippy::too_many_arguments,
@@ -900,7 +895,7 @@ where
     Ok(None)
 }
 
-/// `||`, where both sides are already strings.
+/// Arithmetic operation shared by numeric overflow diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     Add,
@@ -1317,8 +1312,6 @@ fn absolute(value: &Value, ty: &LogicalType) -> Result<Value> {
         },
     }
 }
-
-/// `length`, which counts characters rather than bytes, the way DuckDB does.
 
 /// A prepared batch retains its output type and dialect spelling; no registry lookup occurs here.
 pub fn call<V: AsRef<Vector>>(

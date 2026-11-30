@@ -29,7 +29,7 @@ impl ScalarFunctionFactory for Factory {
         // Temporal overloads share SQL operators; their implementation remains with R07.
         let numeric =
             signature.arguments.iter().all(|ty| ty.is_numeric() || *ty == LogicalType::Null);
-        let bits = signature.arguments.iter().any(|ty| *ty == LogicalType::Bit);
+        let bits = signature.arguments.contains(&LogicalType::Bit);
         let encoding = crate::signature::definitions()
             .iter()
             .find(|d| d.name == self.name.as_ref())
