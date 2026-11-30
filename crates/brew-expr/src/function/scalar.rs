@@ -6,16 +6,17 @@ use brew_vector::Vector;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-/// A scalar implementation is called once per batch, including constant batches.
 /// Error context is rendered only when a numeric operation needs it.
 pub type Written<'a> = Option<&'a dyn Fn() -> String>;
 
 /// A factory consumes the final signature after casts and literal-dependent return typing.
 /// Resolving SQL overloads stays with the implementation package; this contract has no planner.
 pub trait ScalarFunctionFactory: Debug + Send + Sync {
+    /// Resolve family-owned overload rules. None leaves selection to an external catalog.
     fn resolve(&self, _arguments: &[brew_common::LogicalType]) -> Result<Option<Signature>> {
         Ok(None)
     }
+    /// Select the final signature, or return None for an overload owned by another family.
     fn bind(&self, signature: &Signature) -> Result<Option<ScalarFunctionBinding>>;
 }
 
@@ -26,8 +27,10 @@ pub struct ScalarFunctionBinding {
     pub implementation: Arc<dyn ScalarFunction>,
 }
 
+/// A scalar implementation is called once per batch, including constant batches.
 pub trait ScalarFunction: Debug + Send + Sync {
     fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector>;
+    /// Optional lazy diagnostics; existing extension implementations retain evaluate unchanged.
     fn evaluate_written(
         &self,
         arguments: &[&Vector],
