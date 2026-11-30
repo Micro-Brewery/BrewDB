@@ -206,7 +206,7 @@ pub mod metrics {
 /// query's figures calls [`fallback::reset`] in front of it. A shell run prints the table at the
 /// end under `--fallbacks`.
 pub mod fallback {
-    pub use brew_kernels::fallback::{report, reset};
+    pub use brew_functions_common::fallback::{report, reset};
 }
 
 /// Statements written out of the grammar, for a harness that needs queries nobody wrote.

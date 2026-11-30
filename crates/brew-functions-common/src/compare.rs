@@ -1343,7 +1343,7 @@ where
 /// A caller that already knows the rank pays none of it. The one this was written for is the top N,
 /// whose bound is not a literal from the query at all: it is a value that came out of this same
 /// dictionary, carried by a row that arrived with its code, so its rank was known the moment it was
-/// kept and nothing has to be found. See `crate::topn`.
+/// kept and nothing has to be found. The executor can use it to narrow top-N candidates.
 ///
 /// `None` when the column is not a dictionary over `dictionary`, when that dictionary will not hand
 /// its order back inverted, or for a comparison that is not one of the four inequalities. The
@@ -2593,7 +2593,7 @@ fn numeric_order(left: &Value, right: &Value) -> Result<Ordering> {
 }
 
 /// DuckDB's float order: NaN is equal to itself and above everything else, and zero has one place.
-pub(crate) fn float_order(left: f64, right: f64) -> Ordering {
+pub fn float_order(left: f64, right: f64) -> Ordering {
     if left == right {
         return Ordering::Equal;
     }

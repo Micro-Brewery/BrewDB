@@ -212,7 +212,7 @@ fn unquote(buf: &[u8], start: usize, end: usize, scopes: bool) -> String {
 }
 
 /// The elements of `[a, b, c]`, each as text or as a null.
-pub(crate) fn list(text: &str) -> Option<Vec<Option<String>>> {
+pub fn list(text: &str) -> Option<Vec<Option<String>>> {
     let mut reader = Reader::new(text);
     reader.skip_space();
     if reader.at_end() || reader.byte() != b'[' {
@@ -247,7 +247,7 @@ pub(crate) fn list(text: &str) -> Option<Vec<Option<String>>> {
 
 /// The entries of `{k=v, k2=v2}`, keys as text and values as text or a null. A null key is not a
 /// map the pin will read.
-pub(crate) fn map(text: &str) -> Option<Vec<(String, Option<String>)>> {
+pub fn map(text: &str) -> Option<Vec<(String, Option<String>)>> {
     let mut reader = Reader::new(text);
     reader.skip_space();
     if reader.at_end() || reader.byte() != b'{' {
@@ -281,7 +281,7 @@ pub(crate) fn map(text: &str) -> Option<Vec<(String, Option<String>)>> {
 /// null. A field the text does not give is a null, and a name the struct does not have, or more
 /// places than it has fields, is not a struct the pin will read. `unnamed` is a struct whose names
 /// are all empty, which only the second spelling reaches.
-pub(crate) fn fields(text: &str, names: &[&str], unnamed: bool) -> Option<Vec<Option<String>>> {
+pub fn fields(text: &str, names: &[&str], unnamed: bool) -> Option<Vec<Option<String>>> {
     let mut reader = Reader::new(text);
     let mut out = vec![None; names.len()];
     reader.skip_space();

@@ -146,14 +146,15 @@ fn form_index(form: Form) -> usize {
 const WIDTH: usize = FORMS.len() + 1;
 const CELLS: usize = Kernel::ALL.len() * WIDTH * WIDTH;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-counters")))]
 static COUNTS: [AtomicU64; CELLS] = [const { AtomicU64::new(0) }; CELLS];
 
 // One table per thread in a test build, and one table for the process everywhere else.
 //
 // The counts a harness wants are the counts for a run, so the table the library keeps is process
 // wide. The counts a test wants are its own, and the test harness runs tests in parallel in one
-// process, so under `cfg(test)` every thread gets a table of its own and a test sees nothing but
+// process, so unit tests (including dependent crates enabling `test-counters` only as a dev
+// dependency) give every thread a table of its own and a test sees nothing but
 // what it recorded. A test binary here is a hundred and twenty tests of which fourteen read these
 // counters and the rest call kernels, so with one shared table the fourteen fail whenever one of
 // the other hundred happens to fall through at the same moment. That is what took the 0.2.12
@@ -162,19 +163,19 @@ static COUNTS: [AtomicU64; CELLS] = [const { AtomicU64::new(0) }; CELLS];
 // A lock is the other way to write this and it was the way this was written. It does not work,
 // because it only serializes the tests that take it, and the test that has to take it is every
 // test that calls a kernel rather than the ones that read the counters.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-counters"))]
 thread_local! {
     static COUNTS: [AtomicU64; CELLS] = const { [const { AtomicU64::new(0) }; CELLS] };
 }
 
 /// Reads the table this thread counts into.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-counters")))]
 fn with_counts<T>(read: impl FnOnce(&[AtomicU64; CELLS]) -> T) -> T {
     read(&COUNTS)
 }
 
 /// Reads the table this thread counts into.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-counters"))]
 fn with_counts<T>(read: impl FnOnce(&[AtomicU64; CELLS]) -> T) -> T {
     COUNTS.with(read)
 }

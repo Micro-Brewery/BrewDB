@@ -13,7 +13,7 @@
 //! of a pipeline in the order `build.rs` stacked them.
 
 use brew_common::{Error, Field, Result, Session, Value};
-use brew_kernels::row_count;
+use brew_functions_common::row_count;
 use brew_pipeline::{Compaction, Gauge, Progress, Stream, narrow};
 use brew_plan::{ExprRef, Node, NodeRef, Plan, Slice};
 use brew_seam::{Context, SeamId, Settings};
@@ -571,7 +571,8 @@ impl Stream for Limit {
 /// in a window.
 fn same(left: &[Value], right: &[Value]) -> Result<bool> {
     for (left, right) in left.iter().zip(right) {
-        if brew_kernels::order_with_nulls(left, right, false)? != std::cmp::Ordering::Equal {
+        if brew_functions_common::order_with_nulls(left, right, false)? != std::cmp::Ordering::Equal
+        {
             return Ok(false);
         }
     }

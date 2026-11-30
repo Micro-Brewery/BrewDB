@@ -29,8 +29,9 @@
 //! the session zone, and the optimizer has no session by design.
 
 use brew_common::{ErrorCode, LogicalType, Result, Value};
-use brew_kernels::cast::reads_time_zone;
-use brew_kernels::{Comparison, Connective, call_values, cast_value, combine, compare_values};
+use brew_functions_common::cast::reads_time_zone;
+use brew_functions_common::{Comparison, Connective, cast_value, combine, compare_values};
+use brew_kernels::call_values;
 use brew_plan::{CompareOp, ConjunctionOp, Expr, ExprRef, Node, Plan, Slice};
 use brew_vector::Vector;
 
@@ -289,9 +290,10 @@ fn evaluate(plan: &Plan, expr: ExprRef, lambdas: &mut Lambdas) -> Result<Option<
             let (from, target) = (plan.expr_type(input), plan.expr_type(expr));
             // A union cast needs the type a null came from, which the value alone cannot say.
             if matches!(target, LogicalType::Union(_)) {
-                return brew_kernels::cast::cast_to_union(&inner, from, target, try_cast).map(Some);
+                return brew_functions_common::cast::cast_to_union(&inner, from, target, try_cast)
+                    .map(Some);
             }
-            match brew_kernels::json::cast_typed(&inner, from, target, try_cast, None) {
+            match brew_functions_common::json::cast_typed(&inner, from, target, try_cast, None) {
                 Some(cast) => cast?,
                 None => cast_value(&inner, target, try_cast)?,
             }

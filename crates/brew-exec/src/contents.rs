@@ -13,7 +13,7 @@ use std::time::UNIX_EPOCH;
 
 use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, Value};
 use brew_functions::{TableFunction, content_fields, parquet_bloom_excludes, parquet_footer};
-use brew_kernels::cast_in_time_zone;
+use brew_functions_common::cast_in_time_zone;
 use brew_parquet::{MetadataTable, RawFooter};
 use brew_plan::{Expr, ExprRef, Plan, Slice};
 use brew_vector::Vector;

@@ -37,10 +37,11 @@ use brew_common::stage::{self, Stage};
 use brew_common::{
     Error, ErrorCode, LogicalType, PhysicalType, Result, Session, SessionTimeZone, Span, Value,
 };
-use brew_kernels::{
-    Comparison, Connective, Found, Held, Lookup, Members, Recipe, cast_in_time_zone, combine,
+use brew_functions_common::{
+    Comparison, Connective, Found, Held, Lookup, Members, cast_in_time_zone, combine,
     compare_prepared, in_set, refine_flags, refine_prepared, select_prepared, selection,
 };
+use brew_kernels::Recipe;
 use brew_plan::{CompareOp, ConjunctionOp, Expr, ExprRef, Plan};
 use brew_vector::{Assembly, Chunk, Selection, Vector};
 use std::collections::HashMap;
@@ -967,7 +968,7 @@ impl Prepared {
     /// `l_shipdate >= date '1994-01-01' and l_shipdate < date '1995-01-01'` is two comparisons that
     /// each keep most of a chunk and together keep a seventh of it, so running one and then the
     /// other walks most of the chunk twice and builds a selection of most of it in between. Here it
-    /// is one pass with one test a row, see [`brew_kernels::select_range`]. The plan does not change
+    /// is one pass with one test a row, see [`brew_functions_common::select_range`]. The plan does not change
     /// and neither does the order the operands learn, since both of them are told what the pair
     /// kept. `None` when there is no such pair, when the column has a form the range has no loop
     /// for, and for steps built to be shared, whose slots a later operand may read.
@@ -1004,7 +1005,8 @@ impl Prepared {
         };
         let values = self.operand(left, chunk, &scratch.slots)?;
         let live = live.map(Selection::indices);
-        Ok(brew_kernels::select_range(values, lower, upper, live).map(|kept| (other, kept)))
+        Ok(brew_functions_common::select_range(values, lower, upper, live)
+            .map(|kept| (other, kept)))
     }
 
     /// The operands of an `AND` that compare an integer column with a literal, answered together a
@@ -1013,12 +1015,12 @@ impl Prepared {
     /// The operands are grouped by column, so `l_discount >= 0.05 AND l_discount <= 0.07` is one
     /// pass over the column, and the columns go in the order the connective has learned, so the one
     /// that keeps the fewest rows goes first and the ones after it skip the blocks it left empty.
-    /// See [`brew_kernels::mask_within`] for why a mask rather than a list of rows. Once the rows
+    /// See [`brew_functions_common::mask_within`] for why a mask rather than a list of rows. Once the rows
     /// left are fewer than one in [`MASK_FLOOR`] the rest are left to the threaded walk, because a
     /// block with one row in it is read whole here and a list reads only that row.
     ///
     /// A comparison of two columns of the chunk, `l_commitdate < l_receiptdate` in q12, narrows the
-    /// same mask through [`brew_kernels::mask_against`] as a pass of its own, so q12's range and its
+    /// same mask through [`brew_functions_common::mask_against`] as a pass of its own, so q12's range and its
     /// two date comparisons come out as rows once rather than three times.
     ///
     /// `None` when fewer than two passes would be made, since one is a single pass already, and for
@@ -1066,7 +1068,7 @@ impl Prepared {
             }
             let left = match *column {
                 Masking::Within(column) => {
-                    let bounds: Vec<brew_kernels::Bound<'_>> = those
+                    let bounds: Vec<brew_functions_common::Bound<'_>> = those
                         .iter()
                         .filter_map(|&which| self.end(operands[which]).map(|(_, bound)| bound))
                         .collect();
@@ -1074,11 +1076,11 @@ impl Prepared {
                         continue;
                     }
                     let values = chunk.column(column)?;
-                    brew_kernels::mask_within(values, &bounds, &mut words, fresh)
+                    brew_functions_common::mask_within(values, &bounds, &mut words, fresh)
                 }
                 Masking::Against(op, left, right) => {
                     let (left, right) = (chunk.column(left)?, chunk.column(right)?);
-                    brew_kernels::mask_against(op, left, right, &mut words, fresh)
+                    brew_functions_common::mask_against(op, left, right, &mut words, fresh)
                 }
             };
             let Some(left) = left else { continue };
@@ -1092,11 +1094,11 @@ impl Prepared {
         if fresh {
             return Ok(None);
         }
-        Ok(Some((brew_kernels::mask_selection(words, kept), answered)))
+        Ok(Some((brew_functions_common::mask_selection(words, kept), answered)))
     }
 
     /// The comparison and the places in the chunk of the two columns an operand compares with each
-    /// other, which [`brew_kernels::mask_against`] may take.
+    /// other, which [`brew_functions_common::mask_against`] may take.
     fn pairing(&self, operand: usize) -> Option<Masking> {
         let Step::Compare { op, left, right, .. } = &self.steps[operand] else { return None };
         let (Step::Column(one), Step::Column(other)) = (&self.steps[*left], &self.steps[*right])
@@ -1110,7 +1112,7 @@ impl Prepared {
     }
 
     /// The place in the chunk of the column an operand compares with a literal, when the comparison
-    /// is one [`brew_kernels::mask_within`] takes.
+    /// is one [`brew_functions_common::mask_within`] takes.
     fn masking(&self, operand: usize) -> Option<usize> {
         let Step::Compare { op, left, right, .. } = &self.steps[operand] else { return None };
         let (Step::Column(column), Step::Constant(value)) =
@@ -1152,10 +1154,10 @@ impl Prepared {
     }
 
     /// The column step of a comparison [`Self::bound`] accepted, and its end of the range.
-    fn end(&self, operand: usize) -> Option<(usize, brew_kernels::Bound<'_>)> {
+    fn end(&self, operand: usize) -> Option<(usize, brew_functions_common::Bound<'_>)> {
         let Step::Compare { op, left, right, held } = &self.steps[operand] else { return None };
         let Step::Constant(value) = &self.steps[*right] else { return None };
-        Some((*left, brew_kernels::Bound { op: *op, value, held: held.as_ref() }))
+        Some((*left, brew_functions_common::Bound { op: *op, value, held: held.as_ref() }))
     }
 
     /// What each operand of a connective costs to run over a chunk, for the ordering to divide by.
@@ -1254,10 +1256,10 @@ impl Prepared {
         live: Option<&Selection>,
     ) -> Result<Selection> {
         // Straight to the rows it keeps, and only among the ones still in play, where the list and
-        // the column allow it. See [`brew_kernels::select_in`].
+        // the column allow it. See [`brew_functions_common::select_in`].
         if let Step::InSet { input, members } = &self.steps[index] {
             let column = self.operand(*input, chunk, &scratch.slots)?;
-            if let Some(kept) = brew_kernels::select_in(column, members, live) {
+            if let Some(kept) = brew_functions_common::select_in(column, members, live) {
                 return Ok(kept);
             }
         }
@@ -2257,7 +2259,7 @@ pub(crate) fn connective(op: ConjunctionOp) -> Connective {
 #[cfg(test)]
 mod tests {
     use brew_common::{Field, LogicalType, Value};
-    use brew_kernels::is_true;
+    use brew_functions_common::is_true;
     use brew_plan::{ExprRef, Node, Plan};
     use brew_vector::{Chunk, Selection, Vector};
 

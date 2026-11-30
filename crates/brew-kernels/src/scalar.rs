@@ -4716,8 +4716,10 @@ pub fn call_values(
         return answer;
     }
     // A sort key writes a null like any other value.
-    if let Some(answer) = crate::sortkey::value(name, args, returns) {
-        return answer;
+    match name {
+        "create_sort_key" => return brew_functions_common::sortkey::create(args, returns),
+        "index_key" => return brew_functions_common::sortkey::index_key(args),
+        _ => {}
     }
     // `hash` hashes a null like any other value.
     if name == "hash" {

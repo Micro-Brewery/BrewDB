@@ -325,7 +325,8 @@ impl Binder<'_> {
         let mut key = key;
         if let Expr::Constant(held) = *self.plan().expr(key) {
             let value = self.plan().value(held).clone();
-            let index = brew_kernels::cast::cast_value(&value, &LogicalType::UInteger, true);
+            let index =
+                brew_functions_common::cast::cast_value(&value, &LogicalType::UInteger, true);
             let path = match (&value, index) {
                 (Value::Null, _) => None,
                 (_, Ok(Value::UInteger(index))) if element => Some(format!("$[{index}]")),

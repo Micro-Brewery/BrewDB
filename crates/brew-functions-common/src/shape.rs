@@ -36,7 +36,7 @@ use brew_vector::{Validity, Vector};
 /// definition levels, which land in the mask at this level. Reading only the values was correct
 /// until a Parquet file could reach a kernel, and then `s IS NULL` over a dictionary encoded column
 /// with 586 nulls in it answered zero.
-pub(crate) fn nulls_of(vector: &Vector) -> Validity {
+pub fn nulls_of(vector: &Vector) -> Validity {
     let Some((codes, values)) = vector.positions() else {
         return vector.validity().clone();
     };
@@ -61,12 +61,12 @@ pub(crate) fn nulls_of(vector: &Vector) -> Validity {
 }
 
 /// Row `index` of a side that is stored one value per row.
-pub(crate) fn identity(index: usize) -> usize {
+pub fn identity(index: usize) -> usize {
     index
 }
 
 /// Row `index` of a side that is one value however long the vector is.
-pub(crate) fn first(_: usize) -> usize {
+pub fn first(_: usize) -> usize {
     0
 }
 
@@ -76,7 +76,7 @@ pub(crate) fn first(_: usize) -> usize {
 /// This is what lets the constant loop be the flat loop with a different index mapping rather than
 /// a second body. It allocates once per call to a kernel, not once per row, and for a varchar
 /// literal that allocation is the only one the whole vector pays.
-pub(crate) fn single(ty: &LogicalType, value: &Value) -> Option<Vector> {
+pub fn single(ty: &LogicalType, value: &Value) -> Option<Vector> {
     Vector::from_values(ty.clone(), std::slice::from_ref(value)).ok()
 }
 

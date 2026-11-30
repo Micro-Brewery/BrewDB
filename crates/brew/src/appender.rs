@@ -77,7 +77,7 @@ impl Appender {
         let value = if value.is_null() || value.logical_type() == field.ty {
             value
         } else {
-            brew_kernels::cast::cast_value(&value, &field.ty, false)?
+            brew_functions_common::cast::cast_value(&value, &field.ty, false)?
         };
         self.columns[self.next].push(value);
         self.next += 1;

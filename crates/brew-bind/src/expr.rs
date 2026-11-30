@@ -3811,7 +3811,9 @@ impl Binder<'_> {
             };
             bound[at] = self.add_constant(Value::Varchar(sort_modifier(&modifier)?.to_string()));
             let ty = self.plan().expr_type(bound[at - 1]).clone();
-            width = width.zip(brew_kernels::sortkey::fixed_width(&ty)).map(|(sum, one)| sum + one);
+            width = width
+                .zip(brew_functions_common::sortkey::fixed_width(&ty))
+                .map(|(sum, one)| sum + one);
             fields.push(Field::new(format!("k{}", at / 2), ty));
         }
         let types = Value::List { element: LogicalType::Struct(fields), values: Vec::new() };

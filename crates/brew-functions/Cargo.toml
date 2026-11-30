@@ -13,6 +13,7 @@ categories.workspace = true
 readme.workspace = true
 
 [dependencies]
+brew-functions-common.workspace = true
 brew-common.workspace = true
 brew-compress.workspace = true
 # For the keyword classes behind `duckdb_keywords()`, which the grammar is the only source of.

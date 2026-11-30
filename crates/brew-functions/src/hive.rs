@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 
 use brew_common::{Error, Field, LogicalType, Result, Value};
-use brew_kernels::cast_value;
+use brew_functions_common::cast_value;
 
 /// What the directories of a Hive partitioned file say a partition value is when it is null, which
 /// is what the pin writes for a null key.

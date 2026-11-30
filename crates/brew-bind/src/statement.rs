@@ -1167,7 +1167,7 @@ fn parquet_limits(copy: &ast::CopyTo, typed: &[Option<Written>], out: &mut CopyT
             Some(Written { ty, value: Some(value), .. }) => (value.clone(), ty.clone()),
             _ => (Value::Varchar(text.clone()), LogicalType::Varchar),
         };
-        let number = match brew_kernels::cast::cast_value(&value, &ty, false) {
+        let number = match brew_functions_common::cast::cast_value(&value, &ty, false) {
             Ok(Value::BigInt(number)) => i128::from(number),
             Ok(Value::UBigInt(number)) => i128::from(number),
             Ok(Value::Boolean(on)) => {
@@ -1260,7 +1260,11 @@ fn kv_metadata(copy: &ast::CopyTo, typed: &[Option<Written>]) -> Result<Vec<(Str
                 Value::Blob(bytes) => bytes.clone(),
                 Value::Null => b"NULL".to_vec(),
                 other => {
-                    match brew_kernels::cast::cast_value(other, &LogicalType::Varchar, false)? {
+                    match brew_functions_common::cast::cast_value(
+                        other,
+                        &LogicalType::Varchar,
+                        false,
+                    )? {
                         Value::Varchar(text) => text.into_bytes(),
                         cast => cast.to_string().into_bytes(),
                     }

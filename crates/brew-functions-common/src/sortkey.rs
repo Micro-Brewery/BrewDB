@@ -15,8 +15,6 @@
 
 use brew_common::{Error, LogicalType, PhysicalType, Result, Value};
 
-use crate::topk::payload;
-
 /// Where a key puts its nulls and whether its bytes are flipped.
 #[derive(Clone, Copy)]
 struct Order {
@@ -42,23 +40,13 @@ impl Order {
     }
 }
 
-/// The answer of `create_sort_key` or `index_key` when `name` is one of them, or `None` for any
-/// other function.
-pub(crate) fn value(name: &str, args: &[Value], returns: &LogicalType) -> Option<Result<Value>> {
-    match name {
-        "create_sort_key" => Some(create(args, returns)),
-        "index_key" => Some(index_key(args)),
-        _ => None,
-    }
-}
-
 /// `index_key(path, name, key, ...)`, the key the pin's ART index holds a row under.
 ///
 /// The binder has found the index, cast each key to the type of its column and put the types last
 /// the way it does for a sort key, and passes the keys alone. A key is the bytes of each value one
 /// after another the way a sort key writes them, with no validity byte and nothing flipped, and a
 /// string is escaped and ended like a blob. A null anywhere makes the whole key null.
-fn index_key(args: &[Value]) -> Result<Value> {
+pub fn index_key(args: &[Value]) -> Result<Value> {
     let Some((Value::List { element: LogicalType::Struct(types), .. }, keys)) = args.split_last()
     else {
         return Err(Error::internal("index_key takes the types of its keys last"));
@@ -75,7 +63,7 @@ fn index_key(args: &[Value]) -> Result<Value> {
     Ok(Value::Blob(out))
 }
 
-fn create(args: &[Value], returns: &LogicalType) -> Result<Value> {
+pub fn create(args: &[Value], returns: &LogicalType) -> Result<Value> {
     let Some((Value::List { element: LogicalType::Struct(types), .. }, pairs)) = args.split_last()
     else {
         return Err(Error::internal("create_sort_key takes the types of its keys last"));
@@ -199,4 +187,161 @@ pub fn fixed_width(ty: &LogicalType) -> Option<usize> {
         PhysicalType::Empty => Some(5),
         physical => Some(physical.size() + 1),
     }
+}
+
+const VALID: u8 = 1;
+const NULL: u8 = 2;
+/// The pin's ascending sort key of a value with nulls last, as `create_sort_key` builds it.
+pub fn sort_key(value: &Value, out: &mut Vec<u8>) {
+    if value.is_null() {
+        out.push(NULL);
+        return;
+    }
+    out.push(VALID);
+    match value {
+        Value::List { values, .. } => {
+            for value in values {
+                sort_key(value, out);
+            }
+            out.push(0);
+        }
+        Value::Map { entries, .. } => {
+            for (key, value) in entries {
+                out.push(VALID);
+                sort_key(key, out);
+                sort_key(value, out);
+            }
+            out.push(0);
+        }
+        Value::Struct(fields) => {
+            for (_, value) in fields {
+                sort_key(value, out);
+            }
+        }
+        _ => payload(value, out),
+    }
+}
+
+/// The bytes the pin's `create_sort_key` writes for a value that is not nested, after its validity
+/// byte and before any are flipped for a descending key.
+pub fn payload(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Boolean(v) => out.push(u8::from(*v)),
+        Value::TinyInt(v) => signed(i64::from(*v), 1, out),
+        Value::SmallInt(v) => signed(i64::from(*v), 2, out),
+        Value::Integer(v) | Value::Date(v) => signed(i64::from(*v), 4, out),
+        Value::BigInt(v)
+        | Value::Time(v)
+        | Value::Timestamp(v)
+        | Value::TimestampTz(v)
+        | Value::TimestampS(v)
+        | Value::TimestampMs(v)
+        | Value::TimestampNs(v)
+        | Value::TimeNs(v)
+        | Value::TimestampTzNs(v) => signed(*v, 8, out),
+        #[expect(clippy::cast_sign_loss, reason = "the pin keeps a zoned time in 64 bits")]
+        Value::TimeTz(v) => out.extend_from_slice(&(*v as u64).to_be_bytes()),
+        Value::UTinyInt(v) => out.push(*v),
+        Value::USmallInt(v) => out.extend_from_slice(&v.to_be_bytes()),
+        Value::UInteger(v) => out.extend_from_slice(&v.to_be_bytes()),
+        Value::UBigInt(v) => out.extend_from_slice(&v.to_be_bytes()),
+        Value::HugeInt(v) | Value::Uuid(v) => huge(*v, out),
+        Value::UHugeInt(v) => out.extend_from_slice(&v.to_be_bytes()),
+        Value::Float(v) => out.extend_from_slice(&float_bits(*v).to_be_bytes()),
+        Value::Double(v) => out.extend_from_slice(&double_bits(*v).to_be_bytes()),
+        #[expect(clippy::cast_possible_truncation, reason = "the width says it fits")]
+        Value::Decimal { unscaled, width, .. } => match width {
+            0..=4 => signed(*unscaled as i64, 2, out),
+            5..=9 => signed(*unscaled as i64, 4, out),
+            10..=18 => signed(*unscaled as i64, 8, out),
+            _ => huge(*unscaled, out),
+        },
+        Value::Interval { months, days, micros } => {
+            signed(i64::from(*months), 4, out);
+            signed(i64::from(*days), 4, out);
+            signed(*micros, 8, out);
+        }
+        Value::Varchar(text) => {
+            out.extend(text.bytes().map(|byte| byte.wrapping_add(1)));
+            out.push(0);
+        }
+        // A variant sorts by the pin's comparator key, escaped the way a blob is.
+        Value::Variant(held) => {
+            for byte in brew_common::variant::sort_key_of(held) {
+                if byte <= 1 {
+                    out.push(1);
+                }
+                out.push(byte);
+            }
+            out.push(0);
+        }
+        Value::Blob(data) | Value::Bit(data) | Value::BigNum(data) | Value::Numeric(data) => {
+            let data = match value {
+                Value::Numeric(data) => brew_common::numeric::key(data),
+                _ => data,
+            };
+            for &byte in data {
+                if byte <= 1 {
+                    out.push(1);
+                }
+                out.push(byte);
+            }
+            out.push(0);
+        }
+        other => {
+            out.extend_from_slice(other.to_string().as_bytes());
+            out.push(0);
+        }
+    }
+}
+
+/// The low `width` bytes of a signed number, big end first, with the sign bit flipped.
+#[expect(clippy::cast_sign_loss, reason = "only the bits are written")]
+pub fn signed(n: i64, width: usize, out: &mut Vec<u8>) {
+    let bits = (n as u64).to_be_bytes();
+    let bytes = &bits[8 - width..];
+    out.push(bytes[0] ^ 0x80);
+    out.extend_from_slice(&bytes[1..]);
+}
+
+#[expect(clippy::cast_possible_truncation, reason = "the two halves are taken apart on purpose")]
+pub fn huge(n: i128, out: &mut Vec<u8>) {
+    signed((n >> 64) as i64, 8, out);
+    out.extend_from_slice(&(n as u64).to_be_bytes());
+}
+
+/// The pin's `Radix::EncodeDouble`.
+pub fn double_bits(x: f64) -> u64 {
+    if x == 0.0 {
+        return 1 << 63;
+    }
+    if x.is_nan() {
+        return u64::MAX;
+    }
+    if x > f64::MAX {
+        return u64::MAX - 1;
+    }
+    if x < -f64::MAX {
+        return 0;
+    }
+    let bits = x.to_bits();
+    if bits < 1 << 63 { bits + (1 << 63) } else { !bits }
+}
+
+/// The pin's `Radix::EncodeFloat`.
+pub fn float_bits(x: f32) -> u32 {
+    if x == 0.0 {
+        return 1 << 31;
+    }
+    if x.is_nan() {
+        return u32::MAX;
+    }
+    if x > f32::MAX {
+        return u32::MAX - 1;
+    }
+    if x < -f32::MAX {
+        return 0;
+    }
+    let bits = x.to_bits();
+    if bits & (1 << 31) == 0 { bits | (1 << 31) } else { !bits }
 }

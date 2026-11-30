@@ -507,7 +507,8 @@ impl Window {
     /// Whether two rows belong to the same partition.
     fn same_partition(&self, left: &Windowed, right: &Windowed) -> Result<bool> {
         for at in 0..self.partitions {
-            if brew_kernels::order_with_nulls(&left.0[at], &right.0[at], false)? != Ordering::Equal
+            if brew_functions_common::order_with_nulls(&left.0[at], &right.0[at], false)?
+                != Ordering::Equal
             {
                 return Ok(false);
             }
@@ -522,7 +523,8 @@ impl Window {
     fn peers(&self, left: &Windowed, right: &Windowed) -> Result<bool> {
         for at in 0..self.order.len() {
             let at = self.partitions + at;
-            if brew_kernels::order_with_nulls(&left.0[at], &right.0[at], false)? != Ordering::Equal
+            if brew_functions_common::order_with_nulls(&left.0[at], &right.0[at], false)?
+                != Ordering::Equal
             {
                 return Ok(false);
             }
@@ -955,8 +957,8 @@ impl Window {
             return Err(Error::out_of_range(format!("Invalid RANGE {end} value")));
         }
         let args = [
-            brew_kernels::cast_value(key, &moved.key, false)?,
-            brew_kernels::cast_value(offset, &moved.offset, false)?,
+            brew_functions_common::cast_value(key, &moved.key, false)?,
+            brew_functions_common::cast_value(offset, &moved.offset, false)?,
         ];
         // A clock only holds a day, so a distance can ask for a place outside one, and then the
         // answer the arithmetic gives is not the place the frame wants. The reference binary holds
@@ -993,7 +995,7 @@ impl Window {
             let here = &rows[middle].0[self.partitions];
             let cast;
             let held = if widened {
-                cast = brew_kernels::cast_value(here, &moved.returns, false)?;
+                cast = brew_functions_common::cast_value(here, &moved.returns, false)?;
                 &cast
             } else {
                 here

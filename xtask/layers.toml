@@ -48,9 +48,11 @@ brew-seam = 2
 brew-pgtypes = 2
 brew-pgparser = 2
 brew-expr = 2
-brew-functions-common = 2
-brew-functions-scalar = 3
-brew-kernels = 3
+# Shared computation reads encoded vectors and PostgreSQL conversions at rank 2.
+# Function implementations depend on it and expr; common never imports either family or registry.
+brew-functions-common = 3
+brew-functions-scalar = 4
+brew-kernels = 4
 brew-qc-interp = 3
 # The query compiler's second tier, which lowers QIR through Cranelift. Rank 3, beside the
 # interpreter, because it reads the IR and writes bytes and relocations and nothing else: the code

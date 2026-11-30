@@ -10,7 +10,7 @@ use std::cmp::{Ordering, Reverse};
 
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Error, LogicalType, PhysicalType, Result, Value};
-use brew_kernels::compare::order;
+use brew_functions_common::compare::order;
 use brew_plan::{Node, NodeRef, Plan};
 use brew_qc_gen::{AccOp, Grouping, qir_type};
 use brew_qc_ir::eval::pow10;

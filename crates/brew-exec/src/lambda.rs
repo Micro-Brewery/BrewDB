@@ -26,7 +26,8 @@
 //! the parameters, which makes it the same machinery with a row per row instead of per element.
 
 use brew_common::{Error, Field, LogicalType, Result, Value};
-use brew_kernels::{cast, is_true};
+use brew_functions_common::{cast, is_true};
+
 use brew_plan::{ColumnBinding, Expr, ExprRef, Plan, Slice};
 use brew_vector::{Buffer, Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
