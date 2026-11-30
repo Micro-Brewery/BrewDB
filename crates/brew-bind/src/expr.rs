@@ -3442,7 +3442,12 @@ impl Binder<'_> {
                 .transpose()?
                 .flatten()
             {
-                if function.descriptor().kind != brew_expr::FunctionKind::Scalar {
+                if function.descriptor().kind != brew_expr::FunctionKind::Scalar
+                    || !matches!(
+                        function.implementation(),
+                        brew_expr::FunctionImplementation::Scalar(_)
+                    )
+                {
                     return Err(Error::binder(
                         "this registered execution family is not yet supported by scalar binding",
                     ));

@@ -57,6 +57,8 @@ fn a_real_user_function_runs_ordinary_prepared_constant_batch_and_compiled() {
         db.execute(&format!("SET engine = '{engine}'")).unwrap();
         register(&db, "custom_add", LogicalType::BigInt, 7, true, false);
         assert_eq!(db.value("SELECT custom_add(3::BIGINT)").unwrap(), Value::BigInt(10));
+        let without_parameters = db.prepare("SELECT custom_add(6::BIGINT)").unwrap();
+        assert_eq!(without_parameters.execute(&[]).unwrap().value_at(0, 0), Value::BigInt(13));
         let stmt = db.prepare("SELECT custom_add(?::BIGINT)").unwrap();
         assert_eq!(stmt.execute(&[Value::BigInt(5)]).unwrap().value_at(0, 0), Value::BigInt(12));
         let rows = db
@@ -259,4 +261,38 @@ fn syntax_and_existing_function_names_are_atomic_registration_conflicts() {
     );
     assert!(!db.functions().contains("available_name"));
     assert_eq!(db.functions().version(), before);
+}
+
+#[test]
+fn unsupported_or_mismatched_execution_families_fail_during_binding() {
+    #[derive(Debug)]
+    struct Window;
+    impl brew_expr::WindowFunction for Window {
+        fn evaluate_frame(&self, _: &[&Vector], _: usize, _: usize) -> Result<Value> {
+            panic!("an unsupported execution family must not execute");
+        }
+    }
+    let ast = brew_parser::parse_ast("SELECT not_a_scalar(1::BIGINT)").unwrap();
+    let catalog = brew_catalog::Catalog::new();
+    let mut descriptor =
+        FunctionDescriptor::scalar("not_a_scalar", vec![LogicalType::BigInt], LogicalType::BigInt);
+    descriptor.kind = brew_expr::FunctionKind::Window;
+    let mut functions = brew_expr::FunctionRegistry::default();
+    functions.register_window(descriptor.clone(), Arc::new(Window)).unwrap();
+    let parameters = brew_bind::Parameters::new().with_functions(functions.view());
+    let error = brew_bind::bind_with(&ast, &catalog, &parameters, &brew_common::Session::new())
+        .unwrap_err();
+    assert_eq!(error.code(), brew::ErrorCode::Binder);
+    assert!(error.message().contains("execution family"));
+    // A higher-layer generic registry may hold arbitrary factory payloads. The binder still
+    // checks the actual implementation family rather than trusting a mismatched descriptor.
+    descriptor.kind = brew_expr::FunctionKind::Scalar;
+    let mut generic = brew_expr::Registry::default();
+    generic
+        .register(descriptor, brew_expr::FunctionImplementation::Window(Arc::new(Window)))
+        .unwrap();
+    let parameters = brew_bind::Parameters::new().with_functions(generic.view());
+    let error = brew_bind::bind_with(&ast, &catalog, &parameters, &brew_common::Session::new())
+        .unwrap_err();
+    assert_eq!(error.code(), brew::ErrorCode::Binder);
 }
