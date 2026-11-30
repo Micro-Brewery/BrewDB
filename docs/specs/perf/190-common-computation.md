@@ -1,5 +1,7 @@
 # 190. Shared function computation
 
+The latest namespace revision is recorded in the final follow-up section. Earlier controls and profiles apply only to the earlier runtime explicitly named there.
+
 ## The problem
 
 Casting, comparison, Boolean logic, selection, membership and sort-byte computation shared a crate with named scalar functions and aggregate state. Moving the actual shared algorithms into functions-common changes crate and code-generation boundaries on hot query paths, so unchanged SQL results alone do not establish unchanged performance.
@@ -86,3 +88,44 @@ The exact runtime candidate passes the full strict cargo xtask ci --full gate: 7
 Full-gate artifacts: target/r05-functions-common/g1-summary.json, g1-provenance.json, candidate-source.json, baseline-cache-provenance.json and g1-attempt-1/. Performance artifacts: target/querybrew/r05-functions-common/performance-summary.json, per-query-comparison.csv, default-controls/summary.json, compiled-controls/summary.json, profiles/profile-summary.json and profiles/report.html. The untouched user document hashes are in target/r05-functions-common/initial-state.json.
 
 Remote PR CI is explicitly waived by the user because the corresponding environment is unavailable. It is unexecuted/unverified, rather than passed.
+
+## Function namespace follow-up
+
+This section supersedes the earlier candidate for the current PR. Runtime revision: `09f341468f119c44926531be334a6f39b255e963`. Function contracts now live in brew-expr/src/function/ (descriptor, scalar, aggregate, window and registry). The crate root declares that namespace and reexports the existing root API. No bound-expression tree or placeholder implementation is introduced; the existing Plan arena remains in place. The other function crate roots also contain only modules/reexports: unary helpers live in unary.rs, and scalar implementation/assembly in abs.rs and registration.rs.
+
+SQL sort-key modifier parsing and binder-supplied hidden argument lists now stay in brew-kernels/src/sortkey.rs until their function-family migration. Common owns Order, typed encode/payload and shared sort bytes. The existing wrapper and encoder function bodies are retained; shared algorithms are not forced to implement ScalarFunction. The local body audit verifies 29 expression/registry function bodies, 3 shared unary bodies, 6 scalar/registration bodies and 14 sorting bodies.
+
+Full strict CI in an isolated target passes 7,722 tests, with 0 failures and 3 existing ignored measurements, including Rust 1.88 and 7 external corpus tests. A previous test invocation against the old shared target read stale common metadata during doc-tests; it is retained as a failed invocation, and the complete isolated run resolves that mismatch. The superseded flat-module snapshot was cancelled on user steering, not passed. Unreferenced flat source files left by rename detection were removed from the export; final static checks were repeated, every Git blob was reverified and the actual expr dependency file contains function/ paths rather than the old flat modules.
+
+The baseline reuses the audited main release binary but all timings are fresh. The candidate is built and measured through cargo xtask bench in its isolated target. Both use the unchanged source workload, warmup 3, repetitions 10 and 40 threads. Compiled/direct request modes retain their existing admission fallback. All 260 main rows succeed without errors or timeouts.
+
+Baseline SHA-256: `d20c011c7015015b3a26a4b131bfefdccb93f6dac82466c254f934de2264310d`. Candidate SHA-256: `01a19fecf80979d2a13299ad1a1e857860735ddfd1e79f67c29f85bbb4c14c18`.
+
+| Requested mode | Suite | Baseline server median sum ms | Candidate ms | Difference |
+| --- | --- | ---: | ---: | ---: |
+| default | clickbench | 2888.7965 | 2808.6615 | -2.774% |
+| default | tpch | 775.3085 | 786.2000 | +1.405% |
+| compiled | clickbench | 26252.8335 | 25690.1775 | -2.143% |
+| compiled | tpch | 1874.8885 | 1850.8585 | -1.282% |
+| Total | All four | 31791.8270 | 31135.8975 | -2.063% |
+
+The absolute total difference is -655.9295 ms. These are sums of query medians, not whole-run elapsed time and not a causal speedup claim. Every individual positive difference and its IQR remain in the raw comparisons.
+
+A separate default-mode C/B/C control preserves the original ClickBench prefix through q36 and TPC-H prefix through q18. The selected query deltas against the middle baseline are:
+
+| Suite/query | First candidate delta ms | Second candidate delta ms | First / second delta % |
+| --- | ---: | ---: | ---: |
+| clickbench q8 | -0.7520 | +0.4405 | -0.692% / +0.406% |
+| clickbench q9 | -1.4945 | +1.4345 | -1.103% / +1.059% |
+| clickbench q21 | -5.5710 | +1.8455 | -3.545% / +1.174% |
+| clickbench q32 | -3.0845 | -7.6125 | -0.795% / -1.961% |
+| clickbench q36 | +0.9420 | -0.1145 | +7.177% / -0.872% |
+| tpch q5 | -0.0495 | -1.1555 | -0.071% / -1.648% |
+| tpch q7 | +0.0910 | -2.2750 | +0.215% / -5.366% |
+| tpch q15 | +0.0845 | +0.6070 | +0.298% / +2.142% |
+
+The main default q15 increase of 18.3030 ms (+63.656%, IQR 1.8495/1.4618 ms) is not reproduced at that magnitude: its prefix candidate deltas are +0.0845/+0.6070 ms. Default q36 originally rises by 3.3340 ms (+25.841%, IQR 0.8707/3.2075 ms), and its controls change sign (+0.9420/-0.1145 ms). Those facts do not erase either original measurement or the remaining positive controls.
+
+The current compiled main q20/q21 differences are +6.3775/+5.5390 ms (+1.250%/+0.774%). They have no new compiled-prefix control or paired profile in this follow-up. The earlier six profiles and compiled controls in this note belong to runtime d991a64 and its earlier binary, not this namespace revision. They are historical context, not validation of the new binary. No production performance fix or allowed regression threshold is claimed. Performance acceptance and merge remain pending.
+
+Current artifacts: target/r05-module-layout/{candidate-source.json,g1-summary.json,g1-provenance.json,function-module-provenance.json,body-equivalence.json,final-source-checks.json}; target/querybrew/r05-module-layout/{performance-summary.json,per-query-comparison.csv,default-controls/summary.json}. All commands, native identities, binary copies, samples, resource files, failed/cancelled attempts and earlier evidence are retained. No new runner, test platform or dataset is introduced. Remote CI remains user-waived and unverified.
