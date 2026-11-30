@@ -88,9 +88,7 @@ fn number(value: &Value) -> Result<i128> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn bits(text: &str) -> Value {
-        Value::Bit(bit::from_text(text).unwrap())
-    }
+
     #[test]
     fn bitstring_agg_sets_a_bit_per_value_between_the_bounds() {
         let mut group = Gathered::default();

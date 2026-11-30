@@ -841,7 +841,6 @@ fn unistr(text: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brew_functions_scalar::pgcodec::{decode, encode};
 
     fn text(src: &str, args: &[Value]) -> Result<String> {
         match call(src, args)? {

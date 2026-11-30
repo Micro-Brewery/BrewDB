@@ -712,6 +712,11 @@ const CANDIDATES: &[(&str, &[&str])] = &[
     ("to_base64", &["to_base64(col0 BLOB) -> VARCHAR"]),
 ];
 impl Definition {
+    /// Preserve the old shape's eligibility for implicit VARIANT argument selection.
+    pub fn computes_variant(&self) -> bool {
+        !matches!(self.rule, Rule::PromotedTo(_) | Rule::Constant(_) | Rule::Bits)
+    }
+
     pub fn bit_string(&self) -> bool {
         matches!(self.rule, Rule::Bits)
     }

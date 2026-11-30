@@ -2022,6 +2022,7 @@ fn unvaried(name: &str, arguments: &[LogicalType]) -> Option<Result<Resolved>> {
     }
     let entry = find(name)?;
     let computed = entry.kind == FunctionKind::Scalar
+        && !matches!(entry.shape,Shape::Migrated(at) if !brew_functions_scalar::signature::definitions()[at].computes_variant())
         && matches!(
             entry.shape,
             Shape::Migrated(_)
@@ -5276,6 +5277,17 @@ const ALIASES: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrated_shapes_keep_variant_coercion_eligibility() {
+        assert_eq!(
+            resolve("abs", &[LogicalType::Variant]).unwrap().arguments,
+            vec![LogicalType::BigInt]
+        );
+        for name in ["sign", "bit_length", "octet_length"] {
+            assert!(resolve(name, &[LogicalType::Variant]).is_err(), "{name}");
+        }
+    }
 
     #[test]
     fn arithmetic_returns_what_its_operands_promote_to() {

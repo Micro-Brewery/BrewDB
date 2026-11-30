@@ -4038,6 +4038,27 @@ fn like(text: &[char], pattern: &[char]) -> bool {
     against == pattern.len()
 }
 
+// Non-numeric overloads and volatile services retain their original owners until R07.
+fn legacy_math(name: &str, args: &[Value]) -> Option<Result<Value>> {
+    Some(match (name, args) {
+        ("setseed", [seed]) => crate::random::setseed(seed),
+        ("sleep_ms", [milliseconds]) => {
+            if let Some(milliseconds) = milliseconds.as_i64().and_then(|ms| u64::try_from(ms).ok())
+            {
+                std::thread::sleep(std::time::Duration::from_millis(milliseconds));
+            }
+            Ok(Value::Null)
+        }
+        ("isinf" | "isfinite", [Value::Date(day)]) => {
+            Ok(Value::Boolean(datetime::infinite_day(*day) == (name == "isinf")))
+        }
+        ("isinf" | "isfinite", [Value::Timestamp(stamp) | Value::TimestampTz(stamp)]) => {
+            Ok(Value::Boolean(datetime::infinite_stamp(*stamp) == (name == "isinf")))
+        }
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5819,25 +5840,4 @@ mod tests {
         let answer = call("%", &[left, right], &LogicalType::TinyInt, None).expect("modulo");
         assert_eq!(answer.value_at(0), Value::TinyInt(0));
     }
-}
-
-// Non-numeric overloads and volatile services retain their original owners until R07.
-fn legacy_math(name: &str, args: &[Value]) -> Option<Result<Value>> {
-    Some(match (name, args) {
-        ("setseed", [seed]) => crate::random::setseed(seed),
-        ("sleep_ms", [milliseconds]) => {
-            if let Some(milliseconds) = milliseconds.as_i64().and_then(|ms| u64::try_from(ms).ok())
-            {
-                std::thread::sleep(std::time::Duration::from_millis(milliseconds));
-            }
-            Ok(Value::Null)
-        }
-        ("isinf" | "isfinite", [Value::Date(day)]) => {
-            Ok(Value::Boolean(datetime::infinite_day(*day) == (name == "isinf")))
-        }
-        ("isinf" | "isfinite", [Value::Timestamp(stamp) | Value::TimestampTz(stamp)]) => {
-            Ok(Value::Boolean(datetime::infinite_stamp(*stamp) == (name == "isinf")))
-        }
-        _ => return None,
-    })
 }
