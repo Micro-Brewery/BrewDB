@@ -1,30 +1,18 @@
-//! `create_sort_key(key, modifier, ...)`, the bytes the pin sorts rows by, written byte for byte
-//! the way it writes them.
-//!
-//! Every value starts with a validity byte, which is 1 or 2 by where the key puts its nulls and is
-//! never flipped. What follows is the value's bytes, flipped for a descending key. A string adds
-//! one to every byte and ends in a zero, a blob escapes a zero or a one with a one and ends in a
-//! zero, and a list or an array ends in a zero, flipped like the rest. A struct is its fields one
-//! after another. Inside a nested value nulls go last for an ascending key and first for a
-//! descending one whatever the call asked for at the top, which the pin does after PostgreSQL.
-//!
-//! The binder reads the modifiers once and writes each of them back as `ASC NULLS LAST` or one of
-//! the other three, and passes the types of the keys last as an empty list of a struct of them.
-//! A null carries no type, and a null struct still writes each of its fields as a null, and a null
-//! array each of its elements and its end, so the bytes cannot be had from the values alone.
+//! Typed sort/index byte encoding shared by function implementations and aggregates.
+//! SQL names, modifier parsing and hidden argument lists belong to the calling function.
 
-use brew_common::{Error, LogicalType, PhysicalType, Result, Value};
+use brew_common::{LogicalType, PhysicalType, Value};
 
 /// Where a key puts its nulls and whether its bytes are flipped.
-#[derive(Clone, Copy)]
-struct Order {
+#[derive(Debug, Clone, Copy)]
+pub struct Order {
     descending: bool,
     null: u8,
     valid: u8,
 }
 
 impl Order {
-    fn new(descending: bool, nulls_first: bool) -> Self {
+    pub fn new(descending: bool, nulls_first: bool) -> Self {
         let (null, valid) = if nulls_first { (1, 2) } else { (2, 1) };
         Self { descending, null, valid }
     }
@@ -40,54 +28,8 @@ impl Order {
     }
 }
 
-/// `index_key(path, name, key, ...)`, the key the pin's ART index holds a row under.
-///
-/// The binder has found the index, cast each key to the type of its column and put the types last
-/// the way it does for a sort key, and passes the keys alone. A key is the bytes of each value one
-/// after another the way a sort key writes them, with no validity byte and nothing flipped, and a
-/// string is escaped and ended like a blob. A null anywhere makes the whole key null.
-pub fn index_key(args: &[Value]) -> Result<Value> {
-    let Some((Value::List { element: LogicalType::Struct(types), .. }, keys)) = args.split_last()
-    else {
-        return Err(Error::internal("index_key takes the types of its keys last"));
-    };
-    let mut out = Vec::new();
-    for (key, field) in keys.iter().zip(types) {
-        match (&field.ty, key) {
-            _ if key.is_null() => return Ok(Value::Null),
-            (LogicalType::Enum(_), _) => scalar(key, &field.ty, &mut out),
-            (_, Value::Varchar(text)) => payload(&Value::Blob(text.as_bytes().to_vec()), &mut out),
-            _ => scalar(key, &field.ty, &mut out),
-        }
-    }
-    Ok(Value::Blob(out))
-}
-
-pub fn create(args: &[Value], returns: &LogicalType) -> Result<Value> {
-    let Some((Value::List { element: LogicalType::Struct(types), .. }, pairs)) = args.split_last()
-    else {
-        return Err(Error::internal("create_sort_key takes the types of its keys last"));
-    };
-    let mut out = Vec::new();
-    for (pair, field) in pairs.chunks_exact(2).zip(types) {
-        let Value::Varchar(modifier) = &pair[1] else {
-            return Err(Error::internal("create_sort_key takes its modifiers as text"));
-        };
-        let order = Order::new(modifier.starts_with("DESC"), modifier.ends_with("FIRST"));
-        encode(&pair[0], &field.ty, order, &mut out);
-    }
-    if *returns == LogicalType::BigInt {
-        let mut word = [0; 8];
-        let Some(head) = word.get_mut(..out.len()) else {
-            return Err(Error::internal("create_sort_key has more than eight bytes for a BIGINT"));
-        };
-        head.copy_from_slice(&out);
-        return Ok(Value::BigInt(i64::from_be_bytes(word)));
-    }
-    Ok(Value::Blob(out))
-}
-
-fn encode(value: &Value, ty: &LogicalType, order: Order, out: &mut Vec<u8>) {
+/// Append the typed value using explicit direction and null ordering.
+pub fn encode(value: &Value, ty: &LogicalType, order: Order, out: &mut Vec<u8>) {
     let inner = order.inner();
     if value.is_null() {
         out.push(order.null);
@@ -148,7 +90,7 @@ fn encode(value: &Value, ty: &LogicalType, order: Order, out: &mut Vec<u8>) {
         }
         _ => {
             let start = out.len();
-            scalar(value, ty, out);
+            typed_payload(value, ty, out);
             if order.descending {
                 for byte in &mut out[start..] {
                     *byte = !*byte;
@@ -159,7 +101,7 @@ fn encode(value: &Value, ty: &LogicalType, order: Order, out: &mut Vec<u8>) {
 }
 
 /// The bytes of a value that is not nested and not null.
-fn scalar(value: &Value, ty: &LogicalType, out: &mut Vec<u8>) {
+pub fn typed_payload(value: &Value, ty: &LogicalType, out: &mut Vec<u8>) {
     match (ty, value) {
         (LogicalType::Enum(labels), Value::Varchar(label)) => {
             let code = labels.iter().position(|one| one == label).unwrap_or_default();

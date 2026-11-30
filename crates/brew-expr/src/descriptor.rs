@@ -1,0 +1,81 @@
+//! Function signatures and semantic descriptors.
+
+use brew_common::LogicalType;
+
+/// Whether equal arguments determine a function's result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Volatility {
+    Immutable,
+    Stable,
+    Volatile,
+}
+/// How a function handles null operands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NullBehavior {
+    Strict,
+    CalledOnNull,
+}
+/// When a constant call may raise its error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorBehavior {
+    Foldable,
+    ExecutionOnly,
+}
+/// One exact overload and its fixed return type. Casts are resolved once by the binder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signature {
+    pub arguments: Vec<LogicalType>,
+    pub returns: LogicalType,
+}
+/// The execution family of a registered function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionKind {
+    Scalar,
+    Aggregate,
+    Window,
+}
+/// A versioned semantic contract owned by its implementation package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionDescriptor {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub signature: Signature,
+    pub kind: FunctionKind,
+    pub implementation_version: u64,
+    pub volatility: Volatility,
+    pub side_effects: bool,
+    pub null_behavior: NullBehavior,
+    pub errors: ErrorBehavior,
+    pub parallel_safe: bool,
+    pub retry_safe: bool,
+}
+impl FunctionDescriptor {
+    /// An immutable scalar overload; callers explicitly opt in to other properties.
+    #[must_use]
+    pub fn scalar(
+        name: impl Into<String>,
+        arguments: Vec<LogicalType>,
+        returns: LogicalType,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            aliases: Vec::new(),
+            signature: Signature { arguments, returns },
+            kind: FunctionKind::Scalar,
+            implementation_version: 1,
+            volatility: Volatility::Immutable,
+            side_effects: false,
+            null_behavior: NullBehavior::CalledOnNull,
+            errors: ErrorBehavior::Foldable,
+            parallel_safe: true,
+            retry_safe: true,
+        }
+    }
+    /// Whether constant evaluation is permitted by the semantic contract.
+    #[must_use]
+    pub fn folds(&self) -> bool {
+        self.volatility == Volatility::Immutable
+            && !self.side_effects
+            && self.errors == ErrorBehavior::Foldable
+    }
+}

@@ -4717,8 +4717,8 @@ pub fn call_values(
     }
     // A sort key writes a null like any other value.
     match name {
-        "create_sort_key" => return brew_functions_common::sortkey::create(args, returns),
-        "index_key" => return brew_functions_common::sortkey::index_key(args),
+        "create_sort_key" => return crate::sortkey::create(args, returns),
+        "index_key" => return crate::sortkey::index_key(args),
         _ => {}
     }
     // `hash` hashes a null like any other value.

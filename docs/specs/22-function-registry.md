@@ -50,8 +50,12 @@ Unparameterized Prepared statements can use this compiled path. Parameterized Pr
 
 AggregateState defines local update, merge, finalize and state inspection; AggregateFunction supplies its state factory/type and merge capability. WindowFunction defines local frame evaluation. The registry exposes contracts for these families, but scalar binding rejects them before execution. Aggregate and window queries use the existing builtin implementations. The registered contracts describe local evaluation and do not provide distributed execution.
 
+## Module organization
+
+The crate root only declares modules and reexports the public API. FunctionDescriptor and semantic enums live in descriptor.rs; ScalarFunction, AggregateFunction/AggregateState and WindowFunction live in scalar.rs, aggregate.rs and window.rs. Identity, registration leases and immutable views live in registry.rs. Existing brew_expr root paths remain available. In brew-functions-scalar, abs.rs owns the absolute-value implementation and its tests, while registration.rs assembles the registration set.
+
 ## Verification
 
-[Registry unit tests](../../crates/brew-expr/src/lib.rs) exercise identity, immutable views, alias conflicts and overload selection. [Public API integration tests](../../crates/brew/tests/function_registry.rs) cover user scalar registration, selected implementation leases, cache versioning and concurrent registration, NULL/error behavior, ordinary and Prepared execution, compiled admission and batch-only fallback.
+[Registry unit tests](../../crates/brew-expr/src/registry.rs) exercise identity, immutable views, alias conflicts and overload selection. [Public API integration tests](../../crates/brew/tests/function_registry.rs) cover user scalar registration, selected implementation leases, cache versioning and concurrent registration, NULL/error behavior, ordinary and Prepared execution, compiled admission and batch-only fallback.
 
 [Performance evidence](perf/189-function-registry.md) records the measured overloads, actual plans, benchmark conditions, per-query comparisons and diagnostic limitations.

@@ -14,9 +14,11 @@ The crate depends on `brew-common`, `brew-vector`, `brew-encoding` and `brew-pgt
 | json, variant | Parsing, serialization and typed conversion shared by casts and function families |
 | map, temporal, nested_text, number, shape | Map key validation, calendar bounds, nested text reading and common numeric/vector operations |
 
+The crate root only declares modules and reexports public entry points. Checked unary batch helpers live in unary.rs; their existing root paths remain available.
+
 `Held` belongs to a comparison node and retains its literal column and dictionary memo across chunks. It does not own a registry. `Recipe` and its LIKE/regular-expression preparation remain with the scalar implementations that use them. Top-k's aggregate state and typed column readers remain with the aggregate implementation; they call shared byte encoding.
 
-JSON functions implement their paths, edits and schema operations over the shared document representation through a private, statically dispatched extension trait. JSON and VARIANT function names remain in their family. The scalar dispatcher selects sort-key functions and calls the shared encoders. None of these paths adds a trait object or a per-row registry lookup.
+JSON functions implement their paths, edits and schema operations over the shared document representation through a private, statically dispatched extension trait. JSON and VARIANT function names remain in their family. SQL sort-key adapters parse modifier text and binder-supplied argument lists in their function implementation. Common exposes typed encoding with explicit ordering; it does not interpret those SQL calling conventions. None of these paths adds a trait object or a per-row registry lookup.
 
 Vectorized evaluation, filtering, sorting and prepared expressions call common directly, as do binder conversion/folding, CSV conversion and engine access/export conversion. Existing encoded, dictionary, constant, validity, selection and borrowed-column paths are retained. Values are not flattened merely to cross a crate boundary. Time zone, NULL, NaN, decimal and integer range rules and conversion error timing remain those of the existing algorithms.
 

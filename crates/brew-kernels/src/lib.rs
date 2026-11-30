@@ -75,7 +75,7 @@ mod sequence;
 use brew_functions_common::shape;
 mod similarity;
 mod sleep;
-pub use brew_functions_common::sortkey;
+pub mod sortkey;
 mod split;
 mod statistics;
 pub mod strftime;
