@@ -421,6 +421,7 @@ pub(crate) struct Binder<'a> {
     catalog: &'a Catalog,
     /// What the parameters were given, empty for a statement that is not prepared.
     pub(crate) parameters: &'a Parameters,
+    pub(crate) functions: Option<brew_expr::FunctionView>,
     /// What the settings are now, which is what `current_setting()` folds to.
     pub(crate) session: &'a Session,
     /// Meaning-changing choices copied once and resolved into the plan above execution.
@@ -617,18 +618,33 @@ struct HeldSide {
 }
 
 impl<'a> Binder<'a> {
+    pub(crate) fn with_context(
+        catalog: &'a Catalog,
+        context: &crate::parameters::BindingContext<'a>,
+        session: &'a Session,
+    ) -> Self {
+        let mut binder = Self::with(catalog, context.parameters, session);
+        binder.functions = Some(context.functions.clone());
+        binder.plan.set_function_version(context.functions.version());
+        binder
+    }
+
     pub(crate) fn with(
         catalog: &'a Catalog,
         parameters: &'a Parameters,
         session: &'a Session,
     ) -> Self {
         let mut plan = Plan::new();
+        if let Some(functions) = parameters.functions() {
+            plan.set_function_version(functions.version());
+        }
         if parameters.kept().is_some() {
             plan.watch_parameters();
         }
         Self {
             catalog,
             parameters,
+            functions: parameters.functions().cloned(),
             session,
             semantics: session.semantics(),
             plan,

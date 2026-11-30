@@ -95,6 +95,17 @@ pub(crate) fn evaluate_in_time_zone(
             combine(connective(op), &children)
         }
         Expr::Function { name, args } => {
+            if let Some(function) = plan.function(name) {
+                let vectors = evaluate_all_in_time_zone(
+                    plan,
+                    plan.expr_list(args),
+                    schema,
+                    chunk,
+                    time_zone,
+                )?;
+                let refs: Vec<_> = vectors.iter().collect();
+                return function.evaluate(&refs, chunk.len());
+            }
             if let ("try", [only]) = (plan.string(name), plan.expr_list(args)) {
                 let only = *only;
                 return attempt(chunk, &ty, |rows| {

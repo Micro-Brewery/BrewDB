@@ -47,6 +47,9 @@ brew-seam = 2
 # reads the catalog. The deparser prints bound trees, so it is in brew-pgcatalog and not here.
 brew-pgtypes = 2
 brew-pgparser = 2
+brew-expr = 2
+brew-functions-common = 2
+brew-functions-scalar = 3
 brew-kernels = 3
 brew-qc-interp = 3
 # The query compiler's second tier, which lowers QIR through Cranelift. Rank 3, beside the

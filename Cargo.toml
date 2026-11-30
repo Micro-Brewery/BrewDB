@@ -74,6 +74,9 @@ brew-duckdb-format = { version = "=0.10.16", path = "crates/brew-duckdb-format" 
 brew-encoding = { version = "=0.10.16", path = "crates/brew-encoding" }
 brew-exec = { version = "=0.10.16", path = "crates/brew-exec" }
 brew-extension = { version = "=0.10.16", path = "crates/brew-extension" }
+brew-expr = { version = "=0.10.16", path = "crates/brew-expr" }
+brew-functions-common = { version = "=0.10.16", path = "crates/brew-functions-common" }
+brew-functions-scalar = { version = "=0.10.16", path = "crates/brew-functions-scalar" }
 brew-functions = { version = "=0.10.16", path = "crates/brew-functions" }
 brew-graph = { version = "=0.10.16", path = "crates/brew-graph" }
 brew-index = { version = "=0.10.16", path = "crates/brew-index" }

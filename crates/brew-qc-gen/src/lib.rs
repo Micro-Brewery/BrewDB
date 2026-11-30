@@ -1156,6 +1156,16 @@ impl Gen<'_> {
                 let valid = self.b.bin(Op::Or, any_true, all_valid);
                 Ok((any_true, valid))
             }
+            Kind::Registered { function, args } => {
+                let scalar = function
+                    .scalar()
+                    .map_err(|err| Refusal::new("registered scalar", err.to_string()))?;
+                if let Some(name) = scalar.builtin_lowering() {
+                    self.function(name, args, e)
+                } else {
+                    self.vcall_bound(&function.descriptor().name, args, e, Some(function.clone()))
+                }
+            }
             Kind::Function { name, args } => self.function(name, args, e),
             Kind::Case { arms, otherwise } => {
                 let join = self.b.block(&[(ty, "case"), (Ty::I1, "case.ok")]);
@@ -1756,6 +1766,15 @@ impl Gen<'_> {
     /// kernel is made here and registered in the runtime and the module together, so the id the
     /// code carries names the same kernel in both.
     fn vcall(&mut self, name: &str, args: &[Expr], e: &Expr) -> Result<Pair> {
+        self.vcall_bound(name, args, e, None)
+    }
+    fn vcall_bound(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        e: &Expr,
+        function: Option<brew_expr::BoundFunction>,
+    ) -> Result<Pair> {
         let refuse = |why: &str| {
             let types = args.iter().map(|a| a.ty.to_string()).collect::<Vec<_>>().join(", ");
             Refusal::new(format!("{name}({types})"), why)
@@ -1787,6 +1806,7 @@ impl Gen<'_> {
         let made = self.once(|g| {
             let id = g.rt.add_kernel(std::sync::Arc::new(move || {
                 let mut call = vcall::Call::new(&name_, &args_, &ty_, &columns_);
+                call.bind(function.clone());
                 Box::new(move |n, buffers| call.run(n, buffers))
             }));
             if g.module.kernel(name) == id { u64::from(id) } else { u64::MAX }

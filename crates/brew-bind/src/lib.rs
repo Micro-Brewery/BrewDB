@@ -67,8 +67,8 @@ pub use partition::{Existing, NamePiece, Partitioned, Returns};
 pub use statement::{
     Attach, Bound, Call, Checks, Conflict, ConflictAction, CopyTo, CreateTable, CreateView,
     DropTable, Insert, MacroChange, SchemaChange, SequenceChange, TriggerChange, TypeChange, Write,
-    bind_checks, bind_statement, bind_statement_outlined, bind_statement_sql, bind_statement_with,
-    cascading,
+    bind_checks, bind_statement, bind_statement_functions, bind_statement_outlined,
+    bind_statement_sql, bind_statement_with, cascading,
 };
 pub use vacuum::Vacuum;
 

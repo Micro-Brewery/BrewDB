@@ -615,13 +615,16 @@ impl Shared {
         let kept = parameters.kept();
         let at = (catalog.naming(), self.inner.settings_revision.load(Ordering::Relaxed));
         let (mut bound, bind_ns) = timed(|| {
-            if let Some(plan) = kept.and_then(|kept| kept.take(at, parameters, &catalog)) {
+            if let Some(plan) = kept
+                .and_then(|kept| kept.take(at, parameters, &catalog))
+                .filter(|p| p.function_version() == Some(self.function_view().version()))
+            {
                 return Ok(Bound::Query(plan));
             }
             if outlined {
-                brew_bind::bind_statement_outlined(ast, &catalog, parameters, &session)
+                self.bind_outlined(ast, &catalog, parameters, &session)
             } else {
-                brew_bind::bind_statement_with(ast, &catalog, parameters, &session)
+                self.bind_statement(ast, &catalog, parameters, &session)
             }
         })?;
         noted.bind_ns = bind_ns;

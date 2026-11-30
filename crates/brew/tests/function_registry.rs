@@ -1,0 +1,230 @@
+//! Public embedding API integration, with a genuinely new function implemented only here.
+use brew::functions::{
+    ErrorBehavior, FunctionDescriptor, NullBehavior, ScalarFunction, Vector, Volatility,
+};
+use brew::{Database, Error, LogicalType, Result, Value};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+#[derive(Debug)]
+struct Add {
+    amount: i64,
+    compiled: bool,
+    calls: Arc<AtomicUsize>,
+}
+impl ScalarFunction for Add {
+    fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let values = (0..rows)
+            .map(|r| match arguments[0].value_at(r) {
+                Value::BigInt(n) => n
+                    .checked_add(self.amount)
+                    .map(Value::BigInt)
+                    .ok_or_else(|| Error::out_of_range("custom checked addition overflow")),
+                Value::Integer(n) => Ok(Value::Integer(n + self.amount as i32)),
+                _ => Err(Error::invalid_input("strict implementation must not receive NULL")),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Vector::from_values(arguments[0].logical_type().clone(), &values)
+    }
+    fn supports_compiled_vcall(&self) -> bool {
+        self.compiled
+    }
+}
+fn register(
+    db: &Database,
+    name: &str,
+    ty: LogicalType,
+    amount: i64,
+    compiled: bool,
+    folds: bool,
+) -> Arc<AtomicUsize> {
+    let mut descriptor = FunctionDescriptor::scalar(name, vec![ty.clone()], ty);
+    descriptor.null_behavior = NullBehavior::Strict;
+    if !folds {
+        descriptor.errors = ErrorBehavior::ExecutionOnly;
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    db.register_scalar(descriptor, Arc::new(Add { amount, compiled, calls: calls.clone() }))
+        .unwrap();
+    calls
+}
+#[test]
+fn a_real_user_function_runs_ordinary_prepared_constant_batch_and_compiled() {
+    for engine in ["vectorized", "compiled"] {
+        let db = Database::new();
+        db.execute(&format!("SET engine = '{engine}'")).unwrap();
+        register(&db, "custom_add", LogicalType::BigInt, 7, true, false);
+        assert_eq!(db.value("SELECT custom_add(3::BIGINT)").unwrap(), Value::BigInt(10));
+        let stmt = db.prepare("SELECT custom_add(?::BIGINT)").unwrap();
+        assert_eq!(stmt.execute(&[Value::BigInt(5)]).unwrap().value_at(0, 0), Value::BigInt(12));
+        let rows = db
+            .query("SELECT custom_add(i) FROM (VALUES (1::BIGINT),(NULL::BIGINT),(9::BIGINT)) t(i)")
+            .unwrap();
+        assert_eq!(
+            rows.rows().collect::<Vec<_>>(),
+            vec![vec![Value::BigInt(8)], vec![Value::Null], vec![Value::BigInt(16)]]
+        );
+        if engine == "compiled" {
+            assert!(db.refusals().is_empty(), "{:?}", db.refusals());
+        }
+    }
+}
+#[test]
+fn batch_only_function_falls_back_before_execution_and_is_called_per_batch() {
+    let db = Database::new();
+    db.execute("SET engine = 'compiled'").unwrap();
+    let calls = register(&db, "batch_add", LogicalType::BigInt, 2, false, false);
+    db.execute("CREATE TABLE udf_input AS SELECT i FROM range(2000) t(i)").unwrap();
+    let result = db.query("SELECT batch_add(i) FROM udf_input").unwrap();
+    assert_eq!(result.len(), 2000);
+    assert_eq!(result.value_at(1999, 0), Value::BigInt(2001));
+    assert!(calls.load(Ordering::Relaxed) <= 2);
+    assert!(db.refusals().iter().any(|s| s.contains("requires batch execution")));
+}
+#[test]
+fn snapshots_aliases_overloads_conflicts_and_cached_descriptions_observe_registration() {
+    let db = Database::new();
+    let before = db.functions();
+    let mut descriptor =
+        FunctionDescriptor::scalar("choice", vec![LogicalType::BigInt], LogicalType::BigInt);
+    descriptor.aliases = vec!["choice_alias".into()];
+    descriptor.null_behavior = NullBehavior::Strict;
+    let f = Arc::new(Add { amount: 10, compiled: true, calls: Arc::default() });
+    let id = db.register_scalar(descriptor.clone(), f.clone()).unwrap();
+    let view = db.functions();
+    assert!(!before.contains("choice"));
+    assert_eq!(view.resolve("CHOICE_ALIAS", &[LogicalType::BigInt]).unwrap().unwrap().id(), id);
+    let version = view.version();
+    assert!(db.register_scalar(descriptor, f).is_err());
+    assert_eq!(db.functions().version(), version);
+    assert_eq!(db.value("SELECT choice_alias(1::BIGINT)").unwrap(), Value::BigInt(11));
+    let statement = db.prepare("SELECT choice(?::INTEGER)").unwrap();
+    assert_eq!(statement.execute(&[Value::Integer(1)]).unwrap().value_at(0, 0), Value::BigInt(11));
+    assert_eq!(
+        statement.describe(&[Some(LogicalType::Integer)]).unwrap().fields.unwrap()[0].ty,
+        LogicalType::BigInt
+    );
+    register(&db, "choice", LogicalType::Integer, 20, true, true);
+    assert_eq!(
+        statement.describe(&[Some(LogicalType::Integer)]).unwrap().fields.unwrap()[0].ty,
+        LogicalType::Integer
+    );
+    db.execute("PREPARE registered_named AS SELECT choice($1::INTEGER)").unwrap();
+    assert_eq!(db.query("EXECUTE registered_named(1)").unwrap().value_at(0, 0), Value::Integer(21));
+    assert_eq!(statement.execute(&[Value::Integer(1)]).unwrap().value_at(0, 0), Value::Integer(21));
+    assert_eq!(db.value("SELECT choice(1::INTEGER)").unwrap(), Value::Integer(21));
+    assert_eq!(db.value("SELECT choice(1::INTEGER)").unwrap(), Value::Integer(21));
+    assert!(
+        view.resolve("choice", &[LogicalType::Integer])
+            .unwrap()
+            .unwrap()
+            .descriptor()
+            .signature
+            .returns
+            == LogicalType::BigInt
+    );
+    let other = Database::new();
+    assert!(other.value("SELECT choice(1)").is_err());
+}
+#[test]
+fn null_and_overflow_follow_the_same_execution_boundary() {
+    let db = Database::new();
+    let calls = register(&db, "checked_add", LogicalType::BigInt, 1, true, false);
+    assert_eq!(db.value("SELECT checked_add(NULL::BIGINT)").unwrap(), Value::Null);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(db.plan("SELECT checked_add(9223372036854775807::BIGINT)").is_ok());
+    for engine in ["vectorized", "compiled"] {
+        db.execute(&format!("SET engine='{engine}'")).unwrap();
+        assert!(
+            db.value("SELECT checked_add(9223372036854775807::BIGINT)")
+                .unwrap_err()
+                .message()
+                .contains("custom checked addition overflow")
+        );
+        assert_eq!(db.value("SELECT CASE WHEN false THEN checked_add(9223372036854775807::BIGINT) ELSE 3::BIGINT END").unwrap(),Value::BigInt(3));
+        assert_eq!(db.value("SELECT abs(-12::BIGINT)").unwrap(), Value::BigInt(12));
+        assert!(db.value("SELECT abs('-9223372036854775808'::BIGINT)").is_err());
+    }
+    let mut descriptor = FunctionDescriptor::scalar("bad", vec![], LogicalType::BigInt);
+    descriptor.volatility = Volatility::Volatile;
+    descriptor.retry_safe = false;
+    assert!(
+        db.register_scalar(
+            descriptor,
+            Arc::new(Add { amount: 0, compiled: false, calls: Arc::default() })
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_registration_during_constant_folding_cannot_stamp_an_old_plan_as_current() {
+    use std::sync::Barrier;
+    #[derive(Debug)]
+    struct Paused {
+        entered: Arc<Barrier>,
+        released: Arc<Barrier>,
+    }
+    impl ScalarFunction for Paused {
+        fn evaluate(&self, args: &[&Vector], rows: usize) -> Result<Vector> {
+            self.entered.wait();
+            self.released.wait();
+            Vector::from_values(
+                LogicalType::BigInt,
+                &vec![
+                    Value::BigInt(match args[0].value_at(0) {
+                        Value::BigInt(n) => n + 10,
+                        _ => 0,
+                    });
+                    rows
+                ],
+            )
+        }
+    }
+    let db = Database::new();
+    let entered = Arc::new(Barrier::new(2));
+    let released = Arc::new(Barrier::new(2));
+    db.register_scalar(
+        FunctionDescriptor::scalar("racing_choice", vec![LogicalType::BigInt], LogicalType::BigInt),
+        Arc::new(Paused { entered: entered.clone(), released: released.clone() }),
+    )
+    .unwrap();
+    let worker = db.clone();
+    let thread = std::thread::spawn(move || worker.value("SELECT racing_choice(1::INTEGER)"));
+    entered.wait();
+    register(&db, "racing_choice", LogicalType::Integer, 20, true, true);
+    released.wait();
+    assert_eq!(thread.join().unwrap().unwrap(), Value::BigInt(11));
+    assert_eq!(db.value("SELECT racing_choice(1::INTEGER)").unwrap(), Value::Integer(21));
+}
+
+#[test]
+fn a_bound_plan_retains_its_selected_implementation_after_the_registry_owner_is_dropped() {
+    let db = Database::new();
+    register(&db, "leased_add", LogicalType::BigInt, 9, true, false);
+    let parameters = brew_bind::Parameters::new().with_functions(db.functions());
+    let ast = brew_parser::parse_ast("SELECT leased_add(1::BIGINT)").unwrap();
+    let catalog = brew_catalog::Catalog::new();
+    let plan =
+        brew_bind::bind_with(&ast, &catalog, &parameters, &brew_common::Session::new()).unwrap();
+    let mut cloned = plan.clone();
+    drop(plan);
+    drop(parameters);
+    drop(db);
+    brew_optimizer::optimize(&mut cloned).unwrap();
+    let root = cloned.root();
+    let brew_plan::Node::Project { exprs, .. } = *cloned.node(root) else { panic!("projection") };
+    let expr = cloned.expr_list(exprs)[0];
+    let schema = brew_exec::Schema::new(Vec::new(), Vec::new()).unwrap();
+    let chunk = brew_vector::Chunk::with_rows(Vec::new(), 1).unwrap();
+    let walked = brew_exec::evaluate(&cloned, expr, &schema, &chunk).unwrap();
+    assert_eq!(walked.value_at(0), Value::BigInt(10));
+    let prepared = brew_exec::Prepared::new(&cloned, &[expr], &schema).unwrap();
+    drop(cloned);
+    assert_eq!(
+        prepared.evaluate_one(&chunk, &mut prepared.scratch()).unwrap().value_at(0),
+        Value::BigInt(10)
+    );
+}

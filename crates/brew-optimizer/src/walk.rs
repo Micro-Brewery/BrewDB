@@ -509,7 +509,9 @@ pub fn volatile(plan: &Plan, expr: ExprRef) -> bool {
         Expr::Compare { left, right, .. } => volatile(plan, left) || volatile(plan, right),
         Expr::Conjunction { children, .. } => any_volatile(plan, children),
         Expr::Function { name, args } => {
-            volatile_function(plan.string(name)) || any_volatile(plan, args)
+            plan.function_volatile(name)
+                || volatile_function(plan.string(name))
+                || any_volatile(plan, args)
         }
         Expr::Aggregate { args, filter, .. } => {
             any_volatile(plan, args) || filter.is_some_and(|inner| volatile(plan, inner))
@@ -595,7 +597,9 @@ pub(crate) fn constant(plan: &Plan, expr: ExprRef) -> bool {
         Expr::Compare { left, right, .. } => constant(plan, left) && constant(plan, right),
         Expr::Conjunction { children, .. } => all_constant(plan, children),
         Expr::Function { name, args } => {
-            !volatile_function(plan.string(name)) && all_constant(plan, args)
+            !plan.function_volatile(name)
+                && !volatile_function(plan.string(name))
+                && all_constant(plan, args)
         }
         Expr::Case { arms, otherwise } => {
             plan.arm_list(arms)

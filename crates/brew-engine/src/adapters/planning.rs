@@ -18,8 +18,11 @@ pub(crate) fn planned(
     catalog: &Catalog,
     context: &brew_optimizer::pass::Context,
     session: &Session,
+    functions: brew_expr::FunctionView,
 ) -> Result<Plan> {
-    let mut plan = brew_bind::bind_sql_with(sql, catalog, session)?;
+    let ast = brew_parser::parse_ast_with_case(sql, session.semantics().identifier_case())?;
+    let parameters = brew_bind::Parameters::new().with_functions(functions);
+    let mut plan = brew_bind::bind_with(&ast, catalog, &parameters, session)?;
     brew_optimizer::optimize_with(&mut plan, context)?;
     Ok(plan)
 }

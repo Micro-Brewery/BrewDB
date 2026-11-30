@@ -27,6 +27,7 @@ use brew_vector::{Buffer, Data, StringColumn, Validity, Vector};
 /// One call site's function, with the per query work done.
 pub(crate) struct Call {
     recipe: Recipe,
+    function: Option<brew_expr::BoundFunction>,
     args: Vec<LogicalType>,
     returns: LogicalType,
     /// How the call is written, for the division by zero message that quotes it.
@@ -64,6 +65,7 @@ impl Call {
         let _ = call(&mut written, name, args, columns);
         Call {
             recipe: Recipe::new(name, &literals),
+            function: None,
             args: args.iter().map(|a| a.ty.clone()).collect(),
             returns: returns.clone(),
             written,
@@ -71,6 +73,9 @@ impl Call {
         }
     }
 
+    pub(crate) fn bind(&mut self, function: Option<brew_expr::BoundFunction>) {
+        self.function = function;
+    }
     /// Runs the function over the `n` rows in `buffers`.
     pub(crate) fn run(&mut self, n: u64, buffers: &[u128]) -> Result<()> {
         if n != 1 || buffers.len() != 2 * self.args.len() + 2 {
@@ -88,8 +93,12 @@ impl Call {
             args.push(one(ty, (valid != 0).then_some(value))?);
         }
         let written = || self.written.clone();
-        let answer =
-            brew_kernels::call_prepared(&self.recipe, &args, &self.returns, Some(&written))?;
+        let answer = if let Some(function) = &self.function {
+            let refs: Vec<_> = args.iter().collect();
+            function.evaluate(&refs, 1)?
+        } else {
+            brew_kernels::call_prepared(&self.recipe, &args, &self.returns, Some(&written))?
+        };
         let (bytes, valid) = self.cell(answer)?;
         let at = self.args.len() * 2;
         // SAFETY: the answer's slots are sixteen bytes and one byte of the same state.
@@ -269,6 +278,9 @@ fn form<W: Write>(out: &mut W, e: &Expr, columns: &[Column]) -> fmt::Result {
                 form(out, c, columns)?;
             }
             out.write_char(')')
+        }
+        Kind::Registered { function, args } => {
+            call(out, &function.descriptor().name, args, columns)
         }
         Kind::Function { name, args } => call(out, name, args, columns),
         Kind::Case { arms, otherwise } => {

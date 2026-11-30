@@ -41,6 +41,8 @@ pub struct Plan {
     types: Vec<LogicalType>,
     values: Vec<Value>,
     strings: Vec<String>,
+    functions: BTreeMap<StrRef, brew_expr::BoundFunction>,
+    function_version: Option<u64>,
     expr_lists: Vec<ExprRef>,
     name_lists: Vec<StrRef>,
     fields: Vec<Field>,
@@ -197,6 +199,40 @@ impl Default for Plan {
 }
 
 impl Plan {
+    /// Registry version selected before binding, including calls later folded to constants.
+    #[must_use]
+    pub fn function_version(&self) -> Option<u64> {
+        self.function_version
+    }
+    /// Attach the binding environment's version before building expressions.
+    pub fn set_function_version(&mut self, version: u64) {
+        self.function_version = Some(version);
+    }
+    /// Attach an already selected implementation to an arena-local identity token.
+    pub fn bind_function(&mut self, function: brew_expr::BoundFunction) -> StrRef {
+        let name = self.intern(&function.id().execution_key());
+        self.functions.insert(name, function);
+        name
+    }
+    /// Read a bound implementation by its arena identity; never resolves a SQL name.
+    #[must_use]
+    pub fn function(&self, name: StrRef) -> Option<&brew_expr::BoundFunction> {
+        self.functions.get(&name)
+    }
+    /// SQL display spelling for a function token; identity stays in the bound lease.
+    #[must_use]
+    pub fn function_name(&self, name: StrRef) -> &str {
+        self.function(name).map_or_else(|| self.string(name), |f| f.descriptor().name.as_str())
+    }
+    /// Whether a bound call has effects or cannot be treated as immutable.
+    #[must_use]
+    pub fn function_volatile(&self, name: StrRef) -> bool {
+        self.function(name).is_some_and(|f| {
+            f.descriptor().volatility != brew_expr::Volatility::Immutable
+                || f.descriptor().side_effects
+        })
+    }
+
     /// Whether two expressions of this plan are the same expression, by shape rather than by
     /// reference.
     #[must_use]
@@ -348,6 +384,8 @@ impl Plan {
             types: Vec::new(),
             values: Vec::new(),
             strings: Vec::new(),
+            functions: BTreeMap::new(),
+            function_version: None,
             expr_lists: Vec::new(),
             name_lists: Vec::new(),
             fields: Vec::new(),

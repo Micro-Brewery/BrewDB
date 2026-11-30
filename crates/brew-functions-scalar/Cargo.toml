@@ -1,0 +1,22 @@
+[package]
+name = "brew-functions-scalar"
+description = "Registered scalar function implementations."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+
+[dependencies]
+brew-common.workspace = true
+brew-vector.workspace = true
+brew-expr.workspace = true
+brew-functions-common.workspace = true
+
+[lints]
+workspace = true

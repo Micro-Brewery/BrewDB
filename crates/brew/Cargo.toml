@@ -13,6 +13,7 @@ categories.workspace = true
 readme.workspace = true
 
 [dependencies]
+brew-expr.workspace = true
 brew-engine.workspace = true
 brew-common.workspace = true
 brew-catalog.workspace = true
@@ -32,6 +33,10 @@ default = []
 qc-clif = ["brew-engine/qc-clif"]
 
 [dev-dependencies]
+brew-bind.workspace = true
+brew-plan.workspace = true
+brew-exec.workspace = true
+
 brew-csv.workspace = true
 brew-functions.workspace = true
 brew-graph.workspace = true

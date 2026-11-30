@@ -13,6 +13,8 @@ categories.workspace = true
 readme.workspace = true
 
 [dependencies]
+brew-functions-scalar.workspace = true
+brew-expr.workspace = true
 brew-common.workspace = true
 brew-graph.workspace = true
 brew-parser.workspace = true

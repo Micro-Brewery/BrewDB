@@ -13,6 +13,7 @@ categories.workspace = true
 readme.workspace = true
 
 [dependencies]
+brew-expr.workspace = true
 brew-common.workspace = true
 # For the keyword table behind `duckdb_keywords()`, which is generated from the vendored grammar.
 brew-parser.workspace = true

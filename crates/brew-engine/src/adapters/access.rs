@@ -937,7 +937,7 @@ impl Shared {
         let placeholders =
             Placeholders::new(names.iter().map(|name| (name.clone(), None)).collect());
         let parameters = Parameters::describing(placeholders.clone());
-        let bound = brew_bind::bind_statement_with(ast, &self.read(), &parameters, session).ok()?;
+        let bound = self.bind_statement(ast, &self.read(), &parameters, session).ok()?;
         let reads = |plan: &Plan| {
             (0..plan.node_count())
                 .filter_map(|at| NodeRef::try_from(at).ok())

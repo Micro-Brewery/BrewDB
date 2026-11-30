@@ -15,6 +15,20 @@ impl Default for Database {
     }
 }
 impl Database {
+    /// Add a scalar overload to this instance's function environment.
+    pub fn register_scalar(
+        &self,
+        descriptor: crate::functions::FunctionDescriptor,
+        function: std::sync::Arc<dyn crate::functions::ScalarFunction>,
+    ) -> Result<crate::functions::FunctionId> {
+        self.engine.register_scalar(descriptor, function)
+    }
+    /// An immutable registry snapshot; registration never mutates previously captured views.
+    #[must_use]
+    pub fn functions(&self) -> crate::functions::FunctionView {
+        self.engine.functions()
+    }
+
     /// Returns a filtered count for the narrow read-only CSV path without building a query
     /// result. The count is derived from a leading zero frequency, the row count, and
     /// null statistics when the statement runs.

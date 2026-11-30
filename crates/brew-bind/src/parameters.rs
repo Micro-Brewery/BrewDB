@@ -30,6 +30,27 @@ pub struct Parameters {
     /// `EXECUTE`, which the null itself does not carry.
     nulls: Vec<(String, LogicalType)>,
     kept: Option<Kept>,
+    functions: Option<brew_expr::FunctionView>,
+}
+
+/// A statement's borrowed parameters and the immutable function environment selected by its owner.
+pub(crate) struct BindingContext<'a> {
+    pub(crate) parameters: &'a Parameters,
+    pub(crate) functions: brew_expr::FunctionView,
+}
+impl<'a> BindingContext<'a> {
+    pub(crate) fn new(parameters: &'a Parameters, functions: brew_expr::FunctionView) -> Self {
+        Self { parameters, functions }
+    }
+    pub(crate) fn uncaught(&self) -> Parameters {
+        self.parameters.uncaught().with_functions(self.functions.clone())
+    }
+}
+impl std::ops::Deref for BindingContext<'_> {
+    type Target = Parameters;
+    fn deref(&self) -> &Parameters {
+        self.parameters
+    }
 }
 
 /// What a statement takes and gives, found by binding it with no values, which is what a client
@@ -192,6 +213,18 @@ pub struct Written {
 }
 
 impl Parameters {
+    /// Bind against this immutable function environment, including nested statement binders.
+    #[must_use]
+    pub fn with_functions(mut self, functions: brew_expr::FunctionView) -> Self {
+        self.functions = Some(functions);
+        self
+    }
+    /// The single registry snapshot used throughout binding.
+    #[must_use]
+    pub fn functions(&self) -> Option<&brew_expr::FunctionView> {
+        self.functions.as_ref()
+    }
+
     /// No values, which is what an ordinary statement binds with.
     #[must_use]
     pub const fn new() -> Self {
@@ -204,6 +237,7 @@ impl Parameters {
             types: Vec::new(),
             nulls: Vec::new(),
             kept: None,
+            functions: None,
         }
     }
 
