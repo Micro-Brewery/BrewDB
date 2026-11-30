@@ -274,6 +274,10 @@ impl Database {
 
 impl Database {
     /// An empty database held in memory, opened with these settings.
+    ///
+    /// # Panics
+    ///
+    /// If the compiled-in default function set contains conflicting definitions.
     #[must_use]
     pub fn with_config(config: Config) -> Self {
         let memory = Memory::new(config.memory_limit());
@@ -381,8 +385,7 @@ impl Database {
         let pool = runtime(&config);
         let settings = Settings::new(config);
         let mut functions = brew_expr::FunctionRegistry::default();
-        brew_functions_scalar::register_all(&mut functions)
-            .expect("default function set has no conflicts");
+        brew_functions_scalar::register_all(&mut functions)?;
         let inner = Inner {
             functions: Mutex::new(functions),
             catalog: ReadMostly::new(catalog),
