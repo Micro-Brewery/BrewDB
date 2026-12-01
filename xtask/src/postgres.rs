@@ -212,12 +212,12 @@ const GENERATED: [Generated; 18] = [
         generate: |texts| pgcollation(&texts[0]),
     },
     Generated {
-        output: "crates/brew-kernels/src/pgnormalize/table.rs",
+        output: "crates/brew-functions-scalar/src/pgnormalize/table.rs",
         inputs: &["crates/brew-kernels/vendor/unicode_norm_table.h"],
         generate: norm::tables,
     },
     Generated {
-        output: "crates/brew-kernels/src/pgunicode/table.rs",
+        output: "crates/brew-functions-scalar/src/pgunicode/table.rs",
         inputs: &[
             "crates/brew-kernels/vendor/unicode_case_table.h",
             "crates/brew-kernels/vendor/unicode_category_table.h",
