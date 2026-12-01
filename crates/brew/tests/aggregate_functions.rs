@@ -2,6 +2,28 @@
 use brew::{Database, Value};
 
 #[test]
+fn a_standalone_scalar_only_registry_keeps_builtin_aggregates() {
+    let functions = brew::functions::FunctionRegistry::default();
+    let parameters = brew_bind::Parameters::new().with_functions(functions.view());
+    let ast = brew_parser::parse_ast("SELECT sum(i) FROM range(3) t(i)").unwrap();
+    let plan = brew_bind::bind_with(
+        &ast,
+        &brew_catalog::Catalog::new(),
+        &parameters,
+        &brew_common::Session::new(),
+    )
+    .expect("a partial function registry does not remove builtin aggregates");
+    let aggregate = (0..plan.expr_count())
+        .find_map(|reference| match *plan.expr(u32::try_from(reference).unwrap()) {
+            brew_plan::Expr::Aggregate { name, .. } => Some(name),
+            _ => None,
+        })
+        .expect("sum aggregate");
+    assert_eq!(plan.string(aggregate), "sum");
+    assert!(plan.function(aggregate).unwrap().aggregate().is_ok());
+}
+
+#[test]
 fn group_and_window_calls_retain_the_selected_aggregate_definition() {
     let database = Database::new();
     let parameters = brew_bind::Parameters::new().with_functions(database.functions());

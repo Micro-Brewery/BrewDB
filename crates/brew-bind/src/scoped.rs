@@ -20,9 +20,16 @@ impl Binder<'_> {
             returns: returns.clone(),
         };
         let base = brew_functions_aggregate::registration::base_name(name);
-        let selected = functions
-            .bind_aggregate(base, &signature, name)?
-            .ok_or_else(|| Error::internal(format!("no aggregate implementation for {name}")))?;
+        // A standalone caller may provide only extension/scalar registrations. Preserve its
+        // access to builtin aggregates while still retaining the aggregate owner's typed lease.
+        let selected = match functions.bind_aggregate(base, &signature, name)? {
+            Some(selected) => selected,
+            None => brew_functions_aggregate::builtin_functions()?
+                .bind_aggregate(base, &signature, name)?
+                .ok_or_else(|| {
+                    Error::internal(format!("no aggregate implementation for {name}"))
+                })?,
+        };
         Ok(self.plan_mut().bind_function(selected))
     }
     pub(crate) fn scoped_scalar(
