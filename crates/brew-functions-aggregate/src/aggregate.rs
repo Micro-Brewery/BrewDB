@@ -5590,6 +5590,8 @@ fn extreme<const DIRECT: bool, M: Fn(usize) -> usize>(
     Some(brew_vector::for_each_layout!(exact, best))
 }
 
+// Keep state serialization beside this file while sharing the accumulator's private state.
+#[path = "export.rs"]
 pub(crate) mod export;
 
 #[doc(hidden)]

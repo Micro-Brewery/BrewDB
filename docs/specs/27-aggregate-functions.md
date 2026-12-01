@@ -6,6 +6,8 @@ brew-functions-aggregate owns ordinary aggregate definitions, aliases, overload 
 
 The aggregate implementation is rank 4. It depends on brew-common, brew-vector, brew-expr, brew-functions-common, brew-encoding and brew-pgtypes, with no dependency on scalar/nested implementations, kernels, planner, catalog or engine. Its implementation modules own statistics, quantiles, ordered sets, arg extrema, sketches, PostgreSQL variance/regression, temporal means and string aggregation.
 
+State export/import implementation lives in src/export.rs, beside aggregate.rs. An explicit module path preserves its private access to accumulator state and the existing aggregate::export module identity.
+
 Interval field arithmetic, overflow diagnostics and floating digit rendering are shared algorithms in functions-common. SQL printf/format parsing, registration and wrappers remain in scalar. Temporal avg overloads, including DATE and timestamp-precision casts, belong to aggregate. The remaining kernel entry points forward aggregate and scalar state-companion computation to the new owner while compatibility removal proceeds.
 
 ## Binding and local contracts
