@@ -53,6 +53,7 @@ pub fn fill<V: std::borrow::Borrow<Value>>(
 /// the scale cancels, so nothing is lost by it and the arithmetic stays where upstream puts it. A
 /// null is not an anchor and neither is a NaN or an infinity, since a line through one of those
 /// leads nowhere.
+#[inline]
 pub fn placement(value: &Value) -> Option<f64> {
     let number = match *value {
         Value::TinyInt(held) => f64::from(held),
@@ -90,6 +91,7 @@ pub fn placement(value: &Value) -> Option<f64> {
 /// two values the answer. A spread wide enough to overflow a double is measured again with both
 /// ends divided by the larger of them, which upstream does as well and which keeps the ratio when
 /// the difference itself will not fit.
+#[inline]
 pub fn gradient(x: f64, x0: f64, x1: f64) -> f64 {
     let mut den = x1 - x0;
     if den == 0.0 {
@@ -118,6 +120,7 @@ pub fn gradient(x: f64, x0: f64, x1: f64) -> f64 {
 /// the keys give it, which agrees with upstream wherever the values rise and disagrees where they
 /// fall. Upstream's own tests cover only the rising case, so nothing in the corpus pins the values
 /// this differs on.
+#[inline]
 pub fn blended(y0: f64, y1: f64, d: f64, returns: &LogicalType) -> Value {
     if matches!(*returns, LogicalType::Float | LogicalType::Double) {
         // Written out this way and not as `y0 + (y1 - y0) * d`, which is the same line and not the
@@ -141,6 +144,7 @@ pub fn blended(y0: f64, y1: f64, d: f64, returns: &LogicalType) -> Value {
 }
 
 /// A number the line arrived at, put back into the type it came from, or null when it does not fit.
+#[inline]
 fn seated(number: f64, returns: &LogicalType) -> Value {
     // A double outside this range has no `i128` to round to at all, and the cast below saturates
     // rather than refusing, so the range is checked before the cast and not after it.
@@ -191,6 +195,7 @@ fn seated(number: f64, returns: &LogicalType) -> Value {
 }
 
 /// How many decimal digits an unscaled value takes, which is what a `DECIMAL` width counts.
+#[inline]
 fn digits(unscaled: i128) -> u32 {
     let mut left = unscaled.unsigned_abs();
     let mut counted = 1;

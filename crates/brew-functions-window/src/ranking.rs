@@ -3,6 +3,7 @@ use crate::kind::Ranking;
 use brew_common::{Error, Result, SqlState, Value};
 use brew_expr::function::WindowPosition;
 
+#[inline]
 pub fn counted_as(held: usize) -> Result<Value> {
     i64::try_from(held)
         .map(Value::BigInt)
