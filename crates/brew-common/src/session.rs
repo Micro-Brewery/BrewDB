@@ -32,6 +32,7 @@ use crate::value::Value;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     values: Arc<BTreeMap<String, String>>,
+    random: Random,
     time_zone: SessionTimeZone,
     semantics: Semantics,
     rules: Rules,
@@ -46,6 +47,19 @@ pub struct Session {
     /// `duckdb_settings()` reports as `LOCAL` whatever their usual scope is.
     local: Arc<Vec<String>>,
 }
+
+#[derive(Debug, Clone, Default)]
+struct Random(Option<Arc<crate::random::Generator>>);
+impl PartialEq for Random {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+impl Eq for Random {}
 
 /// When the open transaction began and when the statement arrived, in microseconds since the
 /// epoch, or none.
@@ -82,6 +96,8 @@ pub struct Postgres {
     pub backend: i32,
     /// The OID of the database of the session, which is part of the key of an advisory lock.
     pub database: u32,
+    /// Advisory state belongs to this server/embedding scope, not to a process-wide PID map.
+    pub advisory: Arc<crate::advisory::Locks>,
 }
 
 /// Reads the text of a literal such as `'infinity'::date` with the input function of the type, as
@@ -1380,6 +1396,7 @@ impl Default for Session {
     fn default() -> Self {
         Self {
             values: Arc::new(BTreeMap::new()),
+            random: Random::default(),
             time_zone: SessionTimeZone::default(),
             semantics: Semantics::default(),
             rules: Rules::new(),
@@ -1400,6 +1417,15 @@ impl Session {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach the connection-owned random source to this immutable settings view.
+    pub fn set_random(&mut self, source: Arc<crate::random::Generator>) {
+        self.random = Random(Some(source));
+    }
+    #[must_use]
+    pub fn random(&self) -> Option<&Arc<crate::random::Generator>> {
+        self.random.0.as_ref()
     }
 
     /// Records what one setting is now.

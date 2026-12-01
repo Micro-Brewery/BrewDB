@@ -879,7 +879,13 @@ impl Binder<'_> {
         let function = self
             .functions
             .as_ref()
-            .map(|functions| functions.bind_scalar(&spelling, &signature))
+            .map(|functions| {
+                functions.bind_scoped_scalar(
+                    &spelling,
+                    &signature,
+                    brew_expr::ScalarBindContext { session: self.session, sequence: None },
+                )
+            })
             .transpose()?
             .flatten();
         let name = match function {
@@ -1245,11 +1251,9 @@ impl Binder<'_> {
             return Ok(Some(self.add_constant(Value::TimestampTz(started))));
         }
         if arguments.is_empty() && named("clock_timestamp") {
-            let args = self.plan_mut().add_expr_list(&[]);
-            let name = self.plan_mut().intern("clock_timestamp");
-            return Ok(Some(
-                self.add_expr(Expr::Function { name, args }, LogicalType::TimestampTz),
-            ));
+            return self
+                .scoped_scalar("clock_timestamp", &[], LogicalType::TimestampTz, None)
+                .map(Some);
         }
         // The sequence is found when the statement is bound, so the call has to give two string
         // literals, which is how the ORMs write it.

@@ -18,6 +18,9 @@
 //! caller can rely on and is not one brew copies. Both keep the order of first appearance here,
 //! which is one of the orders the pin could have given.
 
+pub(crate) use brew_functions_common::series::MAX_SERIES;
+use brew_functions_common::series::{series_length, too_long};
+pub use brew_functions_scalar::series::{Stepping, moment_steps};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -29,10 +32,10 @@ use crate::compare::{order, order_as};
 use crate::datetime;
 use crate::number::integral;
 
-/// What the pin says when the mask of `list_where` or the indexes of `list_select` hold a null.
+// What the pin says when the mask of `list_where` or the indexes of `list_select` hold a null.
 const NULL_PICK: &str = "NULLs are not allowed as list elements in the second input parameter.";
 
-/// The answer for a call that has to see its null arguments, or `None` for any other call.
+// The answer for a call that has to see its null arguments, or `None` for any other call.
 pub(crate) fn before_nulls(
     name: &str,
     args: &[Value],
@@ -50,7 +53,7 @@ pub(crate) fn before_nulls(
     })
 }
 
-/// The answer for a call none of whose arguments is null, or `None` for a name that is not here.
+// The answer for a call none of whose arguments is null, or `None` for a name that is not here.
 pub(crate) fn value(name: &str, args: &[Value], returns: &LogicalType) -> Option<Result<Value>> {
     let list = |values| listed(values, returns);
     Some(match (name, args) {
@@ -134,7 +137,7 @@ pub(crate) fn value(name: &str, args: &[Value], returns: &LogicalType) -> Option
     })
 }
 
-/// A list of the element type the call answers in.
+// A list of the element type the call answers in.
 fn listed(values: Vec<Value>, returns: &LogicalType) -> Result<Value> {
     let LogicalType::List(element) = returns else {
         return Err(Error::internal(format!("a list function returning {returns}")));
@@ -142,11 +145,11 @@ fn listed(values: Vec<Value>, returns: &LogicalType) -> Result<Value> {
     Ok(Value::List { element: (**element).clone(), values })
 }
 
-/// `range` and `generate_series` as scalars: the series from the start toward the stop as a list.
-///
-/// `generate_series` takes the stop when a step lands on it and `range` stops short of it. One
-/// argument is the stop, with a start of zero and a step of one. A step of zero, or one that points
-/// away from the stop, is an empty list rather than an error, which is the pin's answer.
+// `range` and `generate_series` as scalars: the series from the start toward the stop as a list.
+//
+// `generate_series` takes the stop when a step lands on it and `range` stops short of it. One
+// argument is the stop, with a start of zero and a step of one. A step of zero, or one that points
+// away from the stop, is an empty list rather than an error, which is the pin's answer.
 fn ranged(inclusive: bool, args: &[Value]) -> Result<Vec<Value>> {
     if let [start, stop, Value::Interval { months, days, micros }] = args {
         return stepped(inclusive, start, stop, (*months, *days, *micros));
@@ -176,23 +179,11 @@ fn ranged(inclusive: bool, args: &[Value]) -> Result<Vec<Value>> {
     Ok(values)
 }
 
-/// How many values an integer series has, counted wide so the gap between the two ends of BIGINT
-/// does not overflow.
-fn series_length(start: i64, stop: i64, step: i64, inclusive: bool) -> Result<usize> {
-    if step == 0 || (start > stop && step > 0) || (start < stop && step < 0) {
-        return Ok(0);
-    }
-    let apart = stop.abs_diff(start);
-    let by = step.unsigned_abs();
-    // A step of one is nearly every series written, and it needs no division at all.
-    let (whole, over) =
-        if by == 1 { (apart, false) } else { (apart / by, !apart.is_multiple_of(by)) };
-    let count = u128::from(whole) + u128::from(inclusive || over);
-    usize::try_from(count).ok().filter(|&count| count <= MAX_SERIES).ok_or_else(too_long)
-}
+// How many values an integer series has, counted wide so the gap between the two ends of BIGINT
+// does not overflow.
 
-/// A series of moments, each one the last with the interval added, which is how the pin steps and
-/// why a step of a month from the thirty first lands where adding a month would.
+// A series of moments, each one the last with the interval added, which is how the pin steps and
+// why a step of a month from the thirty first lands where adding a month would.
 fn stepped(
     inclusive: bool,
     start: &Value,
@@ -204,7 +195,14 @@ fn stepped(
         other => Err(Error::internal(format!("a range from a {}", other.logical_type()))),
     };
     let mut stamps = Vec::new();
-    step_stamps(inclusive, moment(start)?, moment(stop)?, interval, &mut stamps)?;
+    brew_functions_common::series::step_stamps(
+        inclusive,
+        moment(start)?,
+        moment(stop)?,
+        interval,
+        &mut stamps,
+        datetime::shifted_stamp,
+    )?;
     let zoned = matches!(start, Value::TimestampTz(_));
     Ok(stamps
         .into_iter()
@@ -212,138 +210,24 @@ fn stepped(
         .collect())
 }
 
-/// Appends the series of moments from `start` toward `end` to `out` and says how many it added.
-///
-/// An interval that is neither forward nor backward is an empty series, and one that is both is
-/// refused, which are the pin's two answers.
-fn step_stamps(
-    inclusive: bool,
-    start: i64,
-    end: i64,
-    (months, days, micros): (i32, i32, i64),
-    out: &mut Vec<i64>,
-) -> Result<usize> {
-    let forward = months > 0 || days > 0 || micros > 0;
-    let backward = months < 0 || days < 0 || micros < 0;
-    if forward && backward {
-        return Err(Error::invalid_input(
-            "Interval with mix of negative/positive entries not supported",
-        ));
-    }
-    // The two infinities are the two ends of the `i64`, less one at the bottom as upstream has it.
-    if [start, end].iter().any(|&stamp| stamp == i64::MAX || stamp == -i64::MAX) {
-        return Err(Error::invalid_input("Interval infinite bounds not supported"));
-    }
-    let from = out.len();
-    if !forward && !backward {
-        return Ok(0);
-    }
-    // Without months every step is the same number of microseconds, so the series is counted and
-    // written the way an integer one is, and every moment in it is between the start and the end.
-    let whole = i128::from(days) * i128::from(datetime::MICROS_PER_DAY) + i128::from(micros);
-    if let (0, Ok(step)) = (months, i64::try_from(whole)) {
-        let count = series_length(start, end, step, inclusive)?;
-        let steps = i64::try_from(count).map_err(|_| too_long())?;
-        out.reserve(count);
-        out.extend((0..steps).map(|at| start.wrapping_add(at.wrapping_mul(step))));
-        return Ok(count);
-    }
-    let (months, days, micros) = (i64::from(months), i64::from(days), i128::from(micros));
-    let mut at = start;
-    loop {
-        let past = if forward { at > end } else { at < end };
-        if past || (at == end && !inclusive) {
-            return Ok(out.len() - from);
-        }
-        if out.len() - from == MAX_SERIES {
-            return Err(too_long());
-        }
-        let next = datetime::shifted_stamp(at, months, days, micros)?;
-        out.push(at);
-        at = next;
-    }
-}
+// Appends the series of moments from `start` toward `end` to `out` and says how many it added.
+//
+// An interval that is neither forward nor backward is an empty series, and one that is both is
+// refused, which are the pin's two answers.
 
-/// A series of moments as the table form of `range` hands it out, one position at a time.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Stepping {
-    /// Every step the same number of microseconds, so a position is worked out and not kept.
-    Even {
-        /// The moment at position zero.
-        start: i64,
-        /// Microseconds between one moment and the next.
-        step: i64,
-        /// How many moments there are.
-        count: usize,
-    },
-    /// A step with months in it, walked on the calendar and kept.
-    Listed(Vec<i64>),
-}
+// A series of moments as the table form of `range` hands it out, one position at a time.
+// The moments from `start` toward `end` by `interval`, for the table form of `range` and
+// `generate_series`, which checks the interval itself because it words the refusals differently.
+//
+// # Errors
+//
+// A series past 2^32 moments, and a moment the calendar cannot reach.
 
-impl Stepping {
-    /// How many moments there are.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        match self {
-            Self::Even { count, .. } => *count,
-            Self::Listed(stamps) => stamps.len(),
-        }
-    }
+// The longest list the pin builds for a series, which is the most entries a list can hold.
 
-    /// Whether there are none.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
+// The pin's refusal of a series longer than [`MAX_SERIES`].
 
-    /// The moment at a position, which is below [`Self::len`].
-    #[must_use]
-    pub fn at(&self, position: usize) -> i64 {
-        match self {
-            Self::Even { start, step, .. } => {
-                let steps = i64::try_from(position).unwrap_or(i64::MAX);
-                start.wrapping_add(steps.wrapping_mul(*step))
-            }
-            Self::Listed(stamps) => stamps[position],
-        }
-    }
-}
-
-/// The moments from `start` toward `end` by `interval`, for the table form of `range` and
-/// `generate_series`, which checks the interval itself because it words the refusals differently.
-///
-/// # Errors
-///
-/// A series past 2^32 moments, and a moment the calendar cannot reach.
-pub fn moment_steps(
-    inclusive: bool,
-    start: i64,
-    end: i64,
-    interval: (i32, i32, i64),
-) -> Result<Stepping> {
-    let (months, days, micros) = interval;
-    let whole = i128::from(days) * i128::from(datetime::MICROS_PER_DAY) + i128::from(micros);
-    if let (0, Ok(step)) = (months, i64::try_from(whole)) {
-        return Ok(Stepping::Even {
-            start,
-            step,
-            count: series_length(start, end, step, inclusive)?,
-        });
-    }
-    let mut stamps = Vec::new();
-    step_stamps(inclusive, start, end, interval, &mut stamps)?;
-    Ok(Stepping::Listed(stamps))
-}
-
-/// The longest list the pin builds for a series, which is the most entries a list can hold.
-pub(crate) const MAX_SERIES: usize = u32::MAX as usize;
-
-/// The pin's refusal of a series longer than [`MAX_SERIES`].
-fn too_long() -> Error {
-    Error::invalid_input("Lists larger than 2^32 elements are not supported")
-}
-
-/// Whether two values are the same value, with a null the same as another null.
+// Whether two values are the same value, with a null the same as another null.
 fn same(left: &Value, right: &Value) -> Result<bool> {
     Ok(match (left.is_null(), right.is_null()) {
         (true, true) => true,
@@ -352,7 +236,7 @@ fn same(left: &Value, right: &Value) -> Result<bool> {
     })
 }
 
-/// Where `needle` first is in `values`, nulls matching nulls.
+// Where `needle` first is in `values`, nulls matching nulls.
 fn found(values: &[Value], needle: &Value) -> Result<Option<usize>> {
     for (at, value) in values.iter().enumerate() {
         if same(value, needle)? {
@@ -362,7 +246,7 @@ fn found(values: &[Value], needle: &Value) -> Result<Option<usize>> {
     Ok(None)
 }
 
-/// `list_position`, one based, or null when the value is not there.
+// `list_position`, one based, or null when the value is not there.
 fn position(values: &[Value], needle: &Value) -> Result<Value> {
     Ok(match found(values, needle)? {
         Some(at) => Value::Integer(i32::try_from(at + 1).map_err(|_| {
@@ -372,7 +256,7 @@ fn position(values: &[Value], needle: &Value) -> Result<Value> {
     })
 }
 
-/// The values that are not null, sorted, so that a lookup is a binary search.
+// The values that are not null, sorted, so that a lookup is a binary search.
 fn sorted(values: &[Value]) -> Result<Vec<&Value>> {
     let mut held: Vec<&Value> = values.iter().filter(|value| !value.is_null()).collect();
     let mut failed = None;
@@ -388,7 +272,7 @@ fn sorted(values: &[Value]) -> Result<Vec<&Value>> {
     }
 }
 
-/// Whether `needle`, which is not null, is in `haystack`, which [`sorted`] made.
+// Whether `needle`, which is not null, is in `haystack`, which [`sorted`] made.
 fn contains(haystack: &[&Value], needle: &Value) -> Result<bool> {
     let mut failed = None;
     let hit = haystack
@@ -405,7 +289,7 @@ fn contains(haystack: &[&Value], needle: &Value) -> Result<bool> {
     }
 }
 
-/// `list_has_any`: whether some value that is not null is in both lists.
+// `list_has_any`: whether some value that is not null is in both lists.
 fn has_any(values: &[Value], wanted: &[Value]) -> Result<bool> {
     let haystack = sorted(values)?;
     for value in wanted.iter().filter(|value| !value.is_null()) {
@@ -416,8 +300,8 @@ fn has_any(values: &[Value], wanted: &[Value]) -> Result<bool> {
     Ok(false)
 }
 
-/// Whether some value of `wanted` that is not null is missing from `values`, which is `list_has_all`
-/// turned over. A null in `wanted` is not asked about, so `list_has_all([1], [NULL])` is true.
+// Whether some value of `wanted` that is not null is missing from `values`, which is `list_has_all`
+// turned over. A null in `wanted` is not asked about, so `list_has_all([1], [NULL])` is true.
 fn has_any_missing(values: &[Value], wanted: &[Value]) -> Result<bool> {
     let haystack = sorted(values)?;
     for value in wanted.iter().filter(|value| !value.is_null()) {
@@ -428,7 +312,7 @@ fn has_any_missing(values: &[Value], wanted: &[Value]) -> Result<bool> {
     Ok(false)
 }
 
-/// The values that are not null, each once, in the order they first appear.
+// The values that are not null, each once, in the order they first appear.
 fn distinct(values: &[Value]) -> Result<Vec<Value>> {
     let mut at: Vec<usize> = (0..values.len()).filter(|&at| !values[at].is_null()).collect();
     let mut failed = None;
@@ -455,7 +339,7 @@ fn distinct(values: &[Value]) -> Result<Vec<Value>> {
     Ok(kept.into_iter().map(|at| values[at].clone()).collect())
 }
 
-/// `list_intersect`: the values of the first list that are also in the second, each once.
+// `list_intersect`: the values of the first list that are also in the second, each once.
 fn intersect(values: &[Value], other: &[Value]) -> Result<Vec<Value>> {
     let haystack = sorted(other)?;
     let mut kept = Vec::new();
@@ -467,8 +351,8 @@ fn intersect(values: &[Value], other: &[Value]) -> Result<Vec<Value>> {
     Ok(kept)
 }
 
-/// `list_where`: the values whose place in the mask is true. A mask longer than the list picks
-/// nulls past its end, so `list_where([1], [true, true])` is `[1, NULL]`.
+// `list_where`: the values whose place in the mask is true. A mask longer than the list picks
+// nulls past its end, so `list_where([1], [true, true])` is `[1, NULL]`.
 fn masked(values: &[Value], mask: &[Value]) -> Result<Vec<Value>> {
     let mut kept = Vec::new();
     for (at, flag) in mask.iter().enumerate() {
@@ -487,8 +371,8 @@ fn masked(values: &[Value], mask: &[Value]) -> Result<Vec<Value>> {
     Ok(kept)
 }
 
-/// `list_select`: the values at the given one based places, and a null for a place that is not in
-/// the list. A negative place does not count from the end here, unlike a subscript.
+// `list_select`: the values at the given one based places, and a null for a place that is not in
+// the list. A negative place does not count from the end here, unlike a subscript.
 fn selected(values: &[Value], indexes: &[Value]) -> Result<Vec<Value>> {
     let mut kept = Vec::with_capacity(indexes.len());
     for index in indexes {
@@ -505,8 +389,8 @@ fn selected(values: &[Value], indexes: &[Value]) -> Result<Vec<Value>> {
     Ok(kept)
 }
 
-/// `list_resize`: the list cut or padded to `size`, padding with `filler`. A null size is the empty
-/// list, which is the pin's answer and not a null one.
+// `list_resize`: the list cut or padded to `size`, padding with `filler`. A null size is the empty
+// list, which is the pin's answer and not a null one.
 fn resize(values: &[Value], size: &Value, filler: &Value, returns: &LogicalType) -> Result<Value> {
     let size = match size {
         Value::Null => 0,
@@ -532,11 +416,11 @@ fn resize(values: &[Value], size: &Value, filler: &Value, returns: &LogicalType)
     listed(kept, returns)
 }
 
-/// The most bytes the pin lets one vector hold. A `list_resize` past it is refused before anything
-/// is allocated, so a size of a few quintillion is an error and not an abort.
+// The most bytes the pin lets one vector hold. A `list_resize` past it is refused before anything
+// is allocated, so a size of a few quintillion is an error and not an abort.
 const MAX_VECTOR_BYTES: u128 = 1 << 37;
 
-/// Whether a sort order spelled out as a string is descending.
+// Whether a sort order spelled out as a string is descending.
 fn spelled_order(spelled: &Value) -> Result<bool> {
     let spelled = spelled.to_string().to_uppercase();
     match spelled.as_str() {
@@ -546,7 +430,7 @@ fn spelled_order(spelled: &Value) -> Result<bool> {
     }
 }
 
-/// Whether a null order spelled out as a string puts the nulls first.
+// Whether a null order spelled out as a string puts the nulls first.
 fn spelled_nulls(spelled: &Value) -> Result<bool> {
     let spelled = spelled.to_string().to_uppercase();
     match spelled.as_str() {
@@ -556,15 +440,15 @@ fn spelled_nulls(spelled: &Value) -> Result<bool> {
     }
 }
 
-/// The pin's refusal of a name that is not one of an enum's values. The pin follows it with a line
-/// of candidates picked by how close they are to what was written, which is left out here.
+// The pin's refusal of a name that is not one of an enum's values. The pin follows it with a line
+// of candidates picked by how close they are to what was written, which is left out here.
 fn unrecognized(spelled: &str, kind: &str) -> Error {
     Error::not_implemented(format!(
         "Enum value: unrecognized value \"{spelled}\" for enum \"{kind}\""
     ))
 }
 
-/// `list_sort`: the values in order, with the nulls kept together at one end.
+// `list_sort`: the values in order, with the nulls kept together at one end.
 fn sort(
     element: &LogicalType,
     values: &[Value],
@@ -577,7 +461,7 @@ fn sort(
         .collect())
 }
 
-/// `list_grade_up`: the one based place of each value in the order `list_sort` would put it.
+// `list_grade_up`: the one based place of each value in the order `list_sort` would put it.
 fn graded(
     element: &LogicalType,
     values: &[Value],
@@ -594,11 +478,11 @@ fn graded(
         .collect()
 }
 
-/// The places of the values in sorted order, with the nulls kept together at one end.
-///
-/// The nulls go last unless asked otherwise whichever way the rest are sorted, which is the pin's
-/// default and not the reverse of an ascending sort. The sort is stable, so equal values keep the
-/// order they came in, which is what makes the grade of a list with repeats the pin's.
+// The places of the values in sorted order, with the nulls kept together at one end.
+//
+// The nulls go last unless asked otherwise whichever way the rest are sorted, which is the pin's
+// default and not the reverse of an ascending sort. The sort is stable, so equal values keep the
+// order they came in, which is what makes the grade of a list with repeats the pin's.
 fn grade(
     element: &LogicalType,
     values: &[Value],
@@ -621,13 +505,13 @@ fn grade(
     Ok(if nulls_first { [nulls, held].concat() } else { [held, nulls].concat() })
 }
 
-/// A loop over whole vectors for the list calls that have one, or `None` for a call that goes
-/// through the row at a time path.
-///
-/// A list vector is entries over one child, so building a list, reversing one or searching one for
-/// a constant can be a gather or a scan of the child with no `Value` made for any row. These are
-/// the calls that were furthest behind the pin when measured, and each one here gives the same
-/// answer as its arm in [`value`], which the tests in the facade check row for row.
+// A loop over whole vectors for the list calls that have one, or `None` for a call that goes
+// through the row at a time path.
+//
+// A list vector is entries over one child, so building a list, reversing one or searching one for
+// a constant can be a gather or a scan of the child with no `Value` made for any row. These are
+// the calls that were furthest behind the pin when measured, and each one here gives the same
+// answer as its arm in [`value`], which the tests in the facade check row for row.
 pub(crate) fn vectorized<V: AsRef<Vector>>(
     name: &str,
     args: &[V],
@@ -661,10 +545,10 @@ pub(crate) fn vectorized<V: AsRef<Vector>>(
     }
 }
 
-/// `list_value` over columns: every argument laid end to end and read back a row at a time.
-///
-/// Left to the row path when the element is nested, because laying a nested column is a row at a
-/// time there too, or when an argument is not already of the element type.
+// `list_value` over columns: every argument laid end to end and read back a row at a time.
+//
+// Left to the row path when the element is nested, because laying a nested column is a row at a
+// time there too, or when an argument is not already of the element type.
 fn built<V: AsRef<Vector>>(
     args: &[V],
     returns: &LogicalType,
@@ -688,8 +572,8 @@ fn built<V: AsRef<Vector>>(
     Ok(Some(Vector::list(entries, child)?.relabeled(returns.clone())))
 }
 
-/// `range` and `generate_series` over integer columns, with every row's series written straight
-/// into one child and no `Value` made for any element. A row with a null argument is a null list.
+// `range` and `generate_series` over integer columns, with every row's series written straight
+// into one child and no `Value` made for any element. A row with a null argument is a null list.
 fn series<V: AsRef<Vector>>(
     inclusive: bool,
     args: &[V],
@@ -750,8 +634,8 @@ fn series<V: AsRef<Vector>>(
     Ok(Some(Vector::list(entries, child)?.with_validity(validity)))
 }
 
-/// `range` and `generate_series` over moments and an interval, the same way as [`series`] and
-/// with each step taken on the raw microseconds.
+// `range` and `generate_series` over moments and an interval, the same way as [`series`] and
+// with each step taken on the raw microseconds.
 fn timed(
     inclusive: bool,
     args: [&Vector; 3],
@@ -787,7 +671,14 @@ fn timed(
             live[row] = false;
             continue;
         }
-        let count = step_stamps(inclusive, from, to, interval, &mut child)?;
+        let count = brew_functions_common::series::step_stamps(
+            inclusive,
+            from,
+            to,
+            interval,
+            &mut child,
+            datetime::shifted_stamp,
+        )?;
         entries.push((at, entry(count)?));
     }
     let child = Vector::flat((**element).clone(), Data::Int64(Buffer::from(child)))?;
@@ -795,7 +686,7 @@ fn timed(
     Ok(Some(Vector::list(entries, child)?.with_validity(validity)))
 }
 
-/// `length` of a list column, which is every entry's length with the column's nulls.
+// `length` of a list column, which is every entry's length with the column's nulls.
 fn counted(list: &Vector) -> Result<Option<Vector>> {
     let Some((entries, _)) = list.list_parts() else {
         return Ok(None);
@@ -808,14 +699,14 @@ fn counted(list: &Vector) -> Result<Option<Vector>> {
     Ok(Some(answer.with_validity(list.validity().clone())))
 }
 
-/// `list_aggr` over a column, as a grouped aggregate whose groups are the lists.
-///
-/// Every element of the child belongs to the row whose list holds it, so the child is the input and
-/// the rows are the slots, and the same one pass folds a `GROUP BY` uses do the rest. The elements
-/// of one list are walked in order, which keeps a floating point total adding the way the row path
-/// adds it. A null list folds nothing and is null. Left to the row path when two lists share an
-/// element of the child, since a row of the input can only go to one slot, and when the call has
-/// arguments after the aggregate's name.
+// `list_aggr` over a column, as a grouped aggregate whose groups are the lists.
+//
+// Every element of the child belongs to the row whose list holds it, so the child is the input and
+// the rows are the slots, and the same one pass folds a `GROUP BY` uses do the rest. The elements
+// of one list are walked in order, which keeps a floating point total adding the way the row path
+// adds it. A null list folds nothing and is null. Left to the row path when two lists share an
+// element of the child, since a row of the input can only go to one slot, and when the call has
+// arguments after the aggregate's name.
 fn aggregated(list: &Vector, aggregate: &Vector, returns: &LogicalType) -> Result<Option<Vector>> {
     let (Some((entries, child)), Some(Value::Varchar(aggregate))) =
         (list.list_parts(), aggregate.constant_value())
@@ -861,7 +752,7 @@ fn aggregated(list: &Vector, aggregate: &Vector, returns: &LogicalType) -> Resul
     Ok(Some(answer.with_validity(validity)))
 }
 
-/// `list_reverse` over a column: one gather of the child with every row's run turned round.
+// `list_reverse` over a column: one gather of the child with every row's run turned round.
 fn reversed(list: &Vector) -> Result<Option<Vector>> {
     let Some((entries, child)) = list.list_parts() else {
         return Ok(None);
@@ -885,12 +776,12 @@ fn reversed(list: &Vector) -> Result<Option<Vector>> {
     Ok(Some(Vector::list(placed, child)?.with_validity(list.validity().clone())))
 }
 
-/// `list_contains` and `list_position` over an integer column with a constant needle, as one scan
-/// of the child.
-///
-/// A null needle is left to the row path, since `list_position` finds a null element with it and
-/// `list_contains` is null, and so is anything that is not a plain integer, where equality is not
-/// the same thing as equal bits.
+// `list_contains` and `list_position` over an integer column with a constant needle, as one scan
+// of the child.
+//
+// A null needle is left to the row path, since `list_position` finds a null element with it and
+// `list_contains` is null, and so is anything that is not a plain integer, where equality is not
+// the same thing as equal bits.
 fn searched(position: bool, list: &Vector, needle: &Vector) -> Result<Option<Vector>> {
     let (Some((entries, child)), Some(wanted)) = (list.list_parts(), needle.constant_value())
     else {
@@ -927,14 +818,14 @@ fn searched(position: bool, list: &Vector, needle: &Vector) -> Result<Option<Vec
     Ok(Some(answer.with_validity(list.validity().clone())))
 }
 
-/// `list_sort`, `list_reverse_sort` and `list_grade_up` over an integer column: each row's run of
-/// the child sorted as indices, and the child gathered once in that order. A grade answers with the
-/// places themselves and gathers nothing.
-///
-/// The order and null order are constants, which the binder insists on, so they are read once for
-/// the whole vector. A null one is left to the row path, where it makes every row null. So is a
-/// vector with no row that is not null, because the row path never reads the order for those and
-/// so never refuses a bad one.
+// `list_sort`, `list_reverse_sort` and `list_grade_up` over an integer column: each row's run of
+// the child sorted as indices, and the child gathered once in that order. A grade answers with the
+// places themselves and gathers nothing.
+//
+// The order and null order are constants, which the binder insists on, so they are read once for
+// the whole vector. A null one is left to the row path, where it makes every row null. So is a
+// vector with no row that is not null, because the row path never reads the order for those and
+// so never refuses a bad one.
 fn ordered(
     list: &Vector,
     order: Option<&Vector>,
@@ -989,8 +880,8 @@ fn ordered(
     Ok(Some(Vector::list(placed, child)?.with_validity(list.validity().clone())))
 }
 
-/// `list_distinct` and `list_unique` over an integer column, as one pass over each row's run that
-/// keeps the first appearance of every value that is not null.
+// `list_distinct` and `list_unique` over an integer column, as one pass over each row's run that
+// keeps the first appearance of every value that is not null.
 fn deduplicated(unique: bool, list: &Vector) -> Result<Option<Vector>> {
     let Some((entries, child)) = list.list_parts() else {
         return Ok(None);
@@ -1021,11 +912,11 @@ fn deduplicated(unique: bool, list: &Vector) -> Result<Option<Vector>> {
     Ok(Some(Vector::list(placed, child)?.with_validity(list.validity().clone())))
 }
 
-/// The new entries and the child indices that keep the first element of every `key` in each row's
-/// run and drop the nulls, which is what [`distinct`] does with values.
-///
-/// A short run is checked against what it has kept so far, which for the lists people write is a
-/// handful of comparisons and no allocation. A long one goes through a set.
+// The new entries and the child indices that keep the first element of every `key` in each row's
+// run and drop the nulls, which is what [`distinct`] does with values.
+//
+// A short run is checked against what it has kept so far, which for the lists people write is a
+// handful of comparisons and no allocation. A long one goes through a set.
 fn firsts(
     entries: &[(u32, u32)],
     rows: Live<'_>,
@@ -1069,14 +960,14 @@ fn firsts(
     Ok((placed, indices))
 }
 
-/// A list column rearranged but not yet gathered: its new entries, and the child index each new
-/// element is read from.
+// A list column rearranged but not yet gathered: its new entries, and the child index each new
+// element is read from.
 type Permuted = (Vec<(u32, u32)>, Vec<u32>);
 
-/// The new entries and the child indices in order, for sorting every row's run with `compare`.
-///
-/// The nulls in a run are set aside, the rest are sorted stably, and the nulls go back in at the
-/// front or the back, which is what [`sort`] does with values.
+// The new entries and the child indices in order, for sorting every row's run with `compare`.
+//
+// The nulls in a run are set aside, the rest are sorted stably, and the nulls go back in at the
+// front or the back, which is what [`sort`] does with values.
 fn permutation(
     entries: &[(u32, u32)],
     rows: Live<'_>,
@@ -1113,8 +1004,8 @@ fn permutation(
     Ok((placed, indices))
 }
 
-/// Whether equal values of `ty` are equal bits, which is what lets a search or a sort compare the
-/// child's native values instead of going through [`order`].
+// Whether equal values of `ty` are equal bits, which is what lets a search or a sort compare the
+// child's native values instead of going through [`order`].
 fn plain(ty: &LogicalType) -> bool {
     matches!(
         ty,
@@ -1129,12 +1020,12 @@ fn plain(ty: &LogicalType) -> bool {
     )
 }
 
-/// The one based place in each row's run of the first element equal to `wanted` that is not null,
-/// or 0 for none.
-///
-/// The needle is narrowed to the child's own type once, so the scan compares native values and a
-/// child with no nulls is a plain search of each run. A needle that does not fit the type is in no
-/// run at all.
+// The one based place in each row's run of the first element equal to `wanted` that is not null,
+// or 0 for none.
+//
+// The needle is narrowed to the child's own type once, so the scan compares native values and a
+// child with no nulls is a plain search of each run. A needle that does not fit the type is in no
+// run at all.
 fn first_places<T: Copy + PartialEq + TryFrom<i128>>(
     entries: &[(u32, u32)],
     values: &[T],
@@ -1162,7 +1053,7 @@ fn first_places<T: Copy + PartialEq + TryFrom<i128>>(
         .collect()
 }
 
-/// Whether a list of `element` has to be laid a row at a time.
+// Whether a list of `element` has to be laid a row at a time.
 fn nested_or_null(element: &LogicalType) -> bool {
     matches!(
         element,
@@ -1175,7 +1066,7 @@ fn nested_or_null(element: &LogicalType) -> bool {
     )
 }
 
-/// A child offset as a list entry holds it.
+// A child offset as a list entry holds it.
 fn entry(offset: usize) -> Result<u32> {
     u32::try_from(offset)
         .map_err(|_| Error::out_of_range(format!("a list child of {offset} elements")))

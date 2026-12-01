@@ -1711,8 +1711,9 @@ impl Prepared {
                 Step::Generated { inner: Box::new(Self::one(plan, only, schema)?), column }
             }
             Expr::Function { name, args } if plan.function(name).is_some() => {
-                let function = plan.function(name).expect("registered function").clone();
+                let function = plan.function(name).expect("registered function");
                 let (start, len) = self.push_list(plan, plan.expr_list(args), schema)?;
+                let function = function.prepared(&self.literals(start, len))?;
                 Step::Registered { function, written: written(plan, expr, schema), start, len }
             }
             Expr::Function { name, args } => {

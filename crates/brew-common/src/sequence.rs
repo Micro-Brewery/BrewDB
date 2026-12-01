@@ -1,16 +1,14 @@
-//! The counter behind a `CREATE SEQUENCE`, and the registry the kernels find one in by number.
+//! The counter behind a CREATE SEQUENCE, shared directly by its catalog and bound callers.
 //!
 //! The pin keeps a sequence's state on its catalog entry and changes it in place, so a value handed
 //! out by `nextval` stays handed out when the transaction that asked for it rolls back, and
 //! `currval` reads the last value the entry gave to anyone rather than one kept per session. The
 //! counter here is shared the same way. The catalog holds it behind an [`Arc`], the copy of the
 //! catalog a transaction keeps to roll back to holds the same one, and the binder turns
-//! `nextval('seq')` into a call that carries the counter's number rather than its name, which is
-//! what lets a kernel that knows nothing about catalogs reach it.
+//! nextval into a call that retains its counter directly, without a runtime registry lookup.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use crate::{Error, Result, SqlState};
 
@@ -51,7 +49,7 @@ pub const PREFETCH: i64 = 32;
 /// One sequence's counter.
 #[derive(Debug)]
 pub struct Counter {
-    /// The number the registry knows it by.
+    /// A process-unique diagnostic identity; execution retains this counter directly.
     id: u64,
     /// The sequence's name, for the messages.
     name: String,
@@ -61,28 +59,20 @@ pub struct Counter {
     state: Mutex<State>,
 }
 
-/// Every counter alive, by number.
-static COUNTERS: LazyLock<Mutex<HashMap<u64, Weak<Counter>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 /// The number the next counter gets.
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 impl Counter {
-    /// A new counter at its start value, registered so [`lookup`] finds it.
+    /// A new counter at its start value, retained directly by its catalog and bound callers.
     #[must_use]
     pub fn register(name: &str, options: Options) -> Arc<Self> {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let counter = Arc::new(Self {
+        Arc::new(Self {
             id,
             name: name.to_owned(),
             options,
             state: Mutex::new(State { counter: options.start, last: None, uses: 0, durable: 0 }),
-        });
-        let mut all = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        all.retain(|_, counter| counter.strong_count() > 0);
-        all.insert(id, Arc::downgrade(&counter));
-        counter
+        })
     }
 
     /// A counter that a database file kept, at the place it had got to when the file was written.
@@ -144,7 +134,7 @@ impl Counter {
         Some((value, called))
     }
 
-    /// The number [`lookup`] finds this counter by.
+    /// A process-unique identity for diagnostics; consumers retain the counter itself.
     #[must_use]
     pub fn id(&self) -> u64 {
         self.id
@@ -267,18 +257,6 @@ impl Counter {
     }
 }
 
-/// The counter with this number.
-///
-/// # Errors
-///
-/// None is alive with it, which means the sequence was dropped after the statement was bound.
-pub fn lookup(id: u64) -> Result<Arc<Counter>> {
-    let all = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    all.get(&id)
-        .and_then(Weak::upgrade)
-        .ok_or_else(|| Error::catalog("The sequence this statement uses no longer exists"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,7 +273,6 @@ mod tests {
         let error = seq.next().unwrap_err().to_string();
         assert!(error.contains("reached maximum value of sequence \"\"seq\"\" (2)"), "{error}");
         assert_eq!(seq.current().unwrap(), 2);
-        assert!(Arc::ptr_eq(&lookup(seq.id()).unwrap(), &seq));
     }
 
     #[test]

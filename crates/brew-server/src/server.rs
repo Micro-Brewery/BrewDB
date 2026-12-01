@@ -154,6 +154,7 @@ pub(crate) struct Shared {
     pub(crate) roles: Arc<Roles>,
     /// The databases of the cluster.
     pub(crate) databases: Databases,
+    pub(crate) advisory: Arc<brew_common::advisory::Locks>,
     /// The values that `ALTER DATABASE SET` and `ALTER ROLE SET` keep.
     pub(crate) db_role_settings: DbRoleSettings,
     /// The open databases by OID. The lock goes after the lock of the sessions and after the lock
@@ -1023,6 +1024,7 @@ impl Server {
             roles,
             databases,
             db_role_settings,
+            advisory: Arc::default(),
             open: Mutex::new(HashMap::new()),
             ddl: Mutex::new(()),
             sessions: Mutex::new(Sessions {

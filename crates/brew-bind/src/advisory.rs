@@ -1,19 +1,17 @@
 //! The advisory lock functions of a PostgreSQL session, such as `pg_advisory_lock(1)`.
 //!
-//! These functions are not in the function list of the pin, so the binder makes the calls itself,
-//! as it does for `nextval`. It adds the backend number of the session, the OID of its database
-//! and its `lock_timeout` before the keys, which is all that the kernel in
-//! [`brew_kernels::advisory`] needs to know about the session.
+//! The binder handles PostgreSQL overloads and passes only the SQL keys. The selected function
+//! captures the explicit advisory scope, owner, database and timeout from the session view.
 
-use brew_common::{Error, ErrorCode, LogicalType, Result, SqlState, Value};
+use brew_common::{Error, ErrorCode, LogicalType, Result, SqlState};
 use brew_parser::ast::{self, Ast, LiteralKind};
-use brew_plan::{Expr, ExprRef};
+use brew_plan::ExprRef;
 
 use crate::binder::Binder;
 use crate::scope::Scope;
 
 fn advisory_name(written: &str) -> Option<&'static str> {
-    brew_kernels::advisory::FUNCTIONS
+    brew_functions_scalar::advisory::FUNCTIONS
         .into_iter()
         .find(|name| brew_catalog::same_name(written, name))
 }
@@ -24,7 +22,7 @@ pub(crate) fn gives_void(ast: &Ast, expr: ast::ExprRef) -> bool {
     match ast.expr(expr) {
         ast::Expr::Function { name, .. } => ast.name(name).last().is_some_and(|written| {
             brew_catalog::same_name(written, "pg_sleep")
-                || advisory_name(written).is_some_and(brew_kernels::advisory::gives_void)
+                || advisory_name(written).is_some_and(brew_functions_scalar::advisory::gives_void)
         }),
         _ => false,
     }
@@ -43,17 +41,9 @@ impl Binder<'_> {
         let Some(name) = advisory_name(written) else {
             return Ok(None);
         };
-        let Some(postgres) = self.session.postgres() else {
+        if self.session.postgres().is_none() {
             return Ok(None);
-        };
-        let backend = i64::from(postgres.backend);
-        let database = i64::from(postgres.database);
-        let timeout = match brew_common::guc::find("lock_timeout")
-            .map(|parameter| postgres.settings.setting(parameter))
-        {
-            Some(brew_common::guc::Setting::Int(ms)) => i64::from(ms),
-            _ => 0,
-        };
+        }
         let mut bound = Vec::with_capacity(arguments.len());
         let mut unknown = Vec::with_capacity(arguments.len());
         // A string literal is read as the key type, as in PostgreSQL, so that a bad key gives the
@@ -97,27 +87,21 @@ impl Binder<'_> {
         let Some(wanted) = wanted.filter(|_| fit) else {
             return Err(no_such_function(name, &types, &unknown));
         };
-        let mut args = vec![
-            self.add_constant(Value::BigInt(backend)),
-            self.add_constant(Value::BigInt(database)),
-            self.add_constant(Value::BigInt(timeout)),
-        ];
+        let mut args = Vec::with_capacity(bound.len());
         for arg in bound {
             args.push(self.checked_cast_to(arg, &wanted, false)?);
         }
-        let returns = match brew_kernels::advisory::gives_void(name) {
+        let returns = match brew_functions_scalar::advisory::gives_void(name) {
             true => LogicalType::Varchar,
             false => LogicalType::Boolean,
         };
-        let args = self.plan_mut().add_expr_list(&args);
-        let name = self.plan_mut().intern(name);
-        Ok(Some(self.add_expr(Expr::Function { name, args }, returns)))
+        self.scoped_scalar(name, &args, returns, None).map(Some)
     }
 }
 
 impl Binder<'_> {
     /// The call `pg_sleep(seconds)` in a PostgreSQL session, or `None` for another name or another
-    /// session. The kernel reads the backend number to find the cancel flag of the session.
+    /// session. The bound function reads its current cancel flag through the captured scope.
     pub(crate) fn sleep_call(
         &mut self,
         ast: &Ast,
@@ -128,10 +112,9 @@ impl Binder<'_> {
         if !brew_catalog::same_name(written, "pg_sleep") {
             return Ok(None);
         }
-        let Some(postgres) = self.session.postgres() else {
+        if self.session.postgres().is_none() {
             return Ok(None);
-        };
-        let backend = i64::from(postgres.backend);
+        }
         let [seconds] = arguments[..] else {
             let unknown: Vec<bool> = arguments
                 .iter()
@@ -154,10 +137,7 @@ impl Binder<'_> {
             None => self.bind_expr(ast, seconds, scope)?,
         };
         let seconds = self.checked_cast_to(bound, &LogicalType::Double, false)?;
-        let args = [self.add_constant(Value::BigInt(backend)), seconds];
-        let args = self.plan_mut().add_expr_list(&args);
-        let name = self.plan_mut().intern("pg_sleep");
-        Ok(Some(self.add_expr(Expr::Function { name, args }, LogicalType::Varchar)))
+        self.scoped_scalar("pg_sleep", &[seconds], LogicalType::Varchar, None).map(Some)
     }
 }
 

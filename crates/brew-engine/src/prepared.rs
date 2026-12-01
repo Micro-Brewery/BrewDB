@@ -158,8 +158,8 @@ pub(crate) struct Targets {
 pub(crate) enum Fill {
     /// A constant, already of the column's type.
     Value(Value),
-    /// `nextval('name')`, by the number of the sequence's counter.
-    Next(u64),
+    /// `nextval('name')`, retaining the already resolved sequence counter.
+    Next(Arc<brew_common::sequence::Counter>),
     /// `now()` or `current_timestamp`, the start of the transaction.
     Now,
 }

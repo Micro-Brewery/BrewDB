@@ -167,8 +167,8 @@ impl Shared {
                 let ty = &fields[*at].ty;
                 row[*at] = match fill {
                     Fill::Value(value) => value.clone(),
-                    Fill::Next(id) => {
-                        let next = Value::BigInt(brew_common::sequence::lookup(*id)?.next()?);
+                    Fill::Next(counter) => {
+                        let next = Value::BigInt(counter.next()?);
                         if *ty == LogicalType::BigInt {
                             next
                         } else {
@@ -1244,7 +1244,7 @@ pub(crate) fn fill_of(
         }
         let parts: Vec<&str> = sequence.split('.').collect();
         let resolved = catalog.resolve_sequence(&parts).ok()?;
-        return Some(Fill::Next(catalog.sequence(&resolved).ok()?.counter().id()));
+        return Some(Fill::Next(catalog.sequence(&resolved).ok()?.counter().clone()));
     }
     let value = match lower.as_str() {
         "null" => Value::Null,

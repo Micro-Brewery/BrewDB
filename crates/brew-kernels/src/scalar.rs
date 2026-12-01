@@ -1,109 +1,63 @@
-//! The scalar functions, which for M0 is arithmetic, the string functions and `LIKE`.
+//! Compatibility dispatch for nested functions and legacy scalar callers.
 //!
-//! One entry point rather than a function pointer per name, because the binder has already decided
-//! which function this is and what its arguments were cast to, so all that is left is to do the
-//! work. When the kernel generator in `docs/specs/07-execution.md` section 7.3 arrives this becomes a
-//! table lookup and the bodies below become the generated specializations, and the interface the
-//! executor calls does not change.
-//!
-//! Null in, null out, for everything except `coalesce` and `nullif`. That rule is applied once here
-//! rather than inside each function, which is the only way to be sure that a function added later
-//! does not quietly forget it. The two exceptions are the two functions whose whole job is to answer
-//! something other than null when a null goes in.
-//!
-//! Dividing by zero is three behaviours and not one, which `divided_by_zero` writes out. `/` is
-//! IEEE arithmetic on two doubles and answers an infinity or a nan, `//` raises whatever it was
-//! given, and `%` raises on integers and decimals and answers a nan on floats. All three were
-//! measured against the pinned binary rather than reasoned about, because a query that returns a
-//! row where another engine raises is a difference a user notices.
-//!
-//! # How the vectorized path is put together
-//!
-//! Same shape as `compare`, and for the same reason. [`call_values`] takes and returns owned
-//! `Value`s, so a batch that goes through it once per row pays a match on the function name, a
-//! clone of every argument and a push into a `Vec<Value>` that a second pass then packs. On a
-//! string function it pays several heap allocations per row on top.
-//!
-//! [`call`] now decides the function, the physical layout and the form pair once per vector and
-//! then runs a loop over slices. What it specializes is what a real query spends its time in:
-//! integer, float and decimal arithmetic where the binder has already cast both sides to the result
-//! type, the four `LIKE` spellings against a constant pattern, `length`, `lower`, `upper`, `not`,
-//! unary minus, `abs` and string concatenation. Everything else falls through to the row at a time
-//! loop, which is still here, is still correct, and increments a counter in [`crate::fallback`].
-//!
-//! Three details are worth knowing before reading the code.
-//!
-//! The fast path is taken only when every argument's logical type is the result type. That is the
-//! normal case, because the binder inserts the casts, and it is what makes a native `checked_add`
-//! on the run's own width exactly equivalent to the oracle's widen to `i128` and narrow back. Where
-//! the types differ the fallback handles it, which is one of the things the counter is there to
-//! tell us about.
-//!
-//! The body is not run at a row that is already null. That is not an optimization, it is
-//! correctness: the value stored under a null is a zero, and adding two zeros is fine but dividing
-//! by one raises an error the oracle never raised and overflowing on one raises another.
-//!
-//! A `LIKE` pattern is compiled once per vector rather than once per row. `%google%`, which is
-//! ClickBench query 21 over a hundred million rows, comes out as a substring search rather than as
-//! a backtracking automaton, and the pattern stops being converted from a `Value` to a `String` to
-//! a `Vec<char>` on every row.
+//! Text, temporal, JSON and numeric implementations live in the scalar family. These directed
+//! adapters retain the original vector forms while remaining families migrate through R08–R11.
+//! The name-based facade is removed in R19.
 
-use brew_common::{Error, LogicalType, Result, Value, civil_from_days, days_from_civil};
-use brew_vector::{Data, Form, NO_ROW, StringColumn, Validity, Vector, picked};
-use memchr::memmem;
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use brew_common::{Error, LogicalType, Result, Value};
+use brew_functions_scalar::temporal::{
+    count_of, date_of, made_date, made_interval, made_timestamp, shift_of, stamp_seconds,
+    stamp_seconds_of,
+};
+use brew_vector::{Data, Form, NO_ROW, Validity, Vector, picked};
 
 use crate::aggregate::{Accumulator, divide_mean, exactly};
 use crate::cast;
 use crate::compare::{self, Comparison};
-use crate::datetime::{self, Count, Part};
+use crate::datetime;
 use crate::fallback::{self, Kernel};
 use crate::folds;
 use crate::hash;
 use crate::histogram;
 use crate::lists;
 use crate::maps;
-use crate::normalize;
-use crate::number::{approximate, integral, pow10};
 use crate::prepare::{Hoisted, Recipe};
 use crate::regexp;
-use crate::shape::{first, identity, nulls_of, single};
-use crate::similarity;
+use crate::shape::{identity, nulls_of};
 use crate::split;
 use crate::structs;
 use crate::subscript;
 use crate::text;
 pub(crate) use brew_functions_common::batch::{finish, over_valid};
-use brew_functions_common::by_form;
 use brew_functions_scalar::compat as numeric;
-pub(crate) use numeric::{Op, divided_by_zero, negation_overflow, overflow};
+use brew_functions_scalar::string::{
+    Text, concat_of, cut_of, end_of, like_of, read_text, substring_of, text_of,
+};
 pub use numeric::{PG_FLOAT_ADD, PG_FLOAT_DIVIDE, PG_FLOAT_MULTIPLY, PG_FLOAT_SUBTRACT};
 
-/// How the call being evaluated is written, for the one error that quotes it.
-///
-/// DuckDB's division by zero message names the expression rather than the numbers in it, and the
-/// expression it names is the bound one, so `a // 0` over a column says `a` and a decimal literal
-/// says the digits the cast gave it. A kernel has the numbers and not the expression, so the caller
-/// that has the plan hands this down.
-///
-/// It is a closure rather than a string because it is wanted only on the row that fails. Rendering
-/// an expression once a chunk to carry it into an error that almost never happens is a cost every
-/// chunk pays for a message nobody reads. `None` is a caller with no expression to name, which
-/// quotes the two values instead.
+// How the call being evaluated is written, for the one error that quotes it.
+//
+// DuckDB's division by zero message names the expression rather than the numbers in it, and the
+// expression it names is the bound one, so `a // 0` over a column says `a` and a decimal literal
+// says the digits the cast gave it. A kernel has the numbers and not the expression, so the caller
+// that has the plan hands this down.
+//
+// It is a closure rather than a string because it is wanted only on the row that fails. Rendering
+// an expression once a chunk to carry it into an error that almost never happens is a cost every
+// chunk pays for a message nobody reads. `None` is a caller with no expression to name, which
+// quotes the two values instead.
 pub use brew_functions_scalar::Written;
 
-/// Calls a scalar function on a batch.
-///
-/// `returns` is the type the binder resolved the call to, and it is passed in rather than derived
-/// because deriving it would mean consulting the signature table from inside a kernel, and the
-/// signature table lives seven ranks above this crate.
-///
-/// # Errors
-///
-/// If the arguments are not all the same length, if the function is not one of the ones written
-/// here, or if the call fails at some row.
+// Calls a scalar function on a batch.
+//
+// `returns` is the type the binder resolved the call to, and it is passed in rather than derived
+// because deriving it would mean consulting the signature table from inside a kernel, and the
+// signature table lives seven ranks above this crate.
+//
+// # Errors
+//
+// If the arguments are not all the same length, if the function is not one of the ones written
+// here, or if the call fails at some row.
 pub fn call<V: AsRef<Vector>>(
     name: &str,
     args: &[V],
@@ -113,15 +67,15 @@ pub fn call<V: AsRef<Vector>>(
     run(name, &Hoisted::Nothing, args, returns, written)
 }
 
-/// Calls a scalar function on a batch, with the per query work already done.
-///
-/// The same function as [`call`] and the same answer. What the recipe saves is everything the call
-/// would otherwise decide on every chunk from arguments that were literals in the query, which for
-/// a regular expression is compiling it. See [`crate::prepare`].
-///
-/// # Errors
-///
-/// The same ones [`call`] reports, on the same inputs. A recipe never moves an error earlier.
+// Calls a scalar function on a batch, with the per query work already done.
+//
+// The same function as [`call`] and the same answer. What the recipe saves is everything the call
+// would otherwise decide on every chunk from arguments that were literals in the query, which for
+// a regular expression is compiling it. See [`crate::prepare`].
+//
+// # Errors
+//
+// The same ones [`call`] reports, on the same inputs. A recipe never moves an error earlier.
 pub fn call_prepared<V: AsRef<Vector>>(
     recipe: &Recipe,
     args: &[V],
@@ -131,7 +85,7 @@ pub fn call_prepared<V: AsRef<Vector>>(
     run(recipe.name(), recipe.hoisted(), args, returns, written)
 }
 
-/// The body both entry points share.
+// The body both entry points share.
 fn run<V: AsRef<Vector>>(
     name: &str,
     hoisted: &Hoisted,
@@ -169,15 +123,6 @@ fn run<V: AsRef<Vector>>(
     }
     if let Some(answer) = crate::json::build_vectors(name, args, None) {
         return answer;
-    }
-    if let Some(vector) = crate::sequence::call(name, args, rows)? {
-        return Ok(vector);
-    }
-    if let Some(vector) = crate::advisory::call(name, args, rows)? {
-        return Ok(vector);
-    }
-    if let Some(vector) = crate::sleep::call(name, args, rows)? {
-        return Ok(vector);
     }
     if name == "strftime" {
         let refs: Vec<&Vector> = args.iter().map(AsRef::as_ref).collect();
@@ -242,7 +187,7 @@ fn run<V: AsRef<Vector>>(
     Vector::from_values(returns.clone(), &values)
 }
 
-/// The result for a call this file has a loop for, or `None` to say it has not.
+// The result for a call this file has a loop for, or `None` to say it has not.
 fn specialized<V: AsRef<Vector>>(
     name: &str,
     hoisted: &Hoisted,
@@ -290,39 +235,26 @@ fn specialized<V: AsRef<Vector>>(
     }
 }
 
-/// What a recipe can lift out of a call to `name`, given the arguments that were literals.
-///
-/// `None` says there was nothing to lift, which covers three cases that behave the same: the
-/// function has no prepare step, the argument that would drive it is not a literal, and the literal
-/// is one that does not compile. The third is the one worth stating, because it is what keeps a
-/// recipe from moving an error to a place the query did not put it.
-pub(crate) fn hoist(name: &str, literals: &[Option<Value>]) -> Option<Hoisted> {
-    if regexp::is_regexp(name) {
-        return regexp::hoist(name, literals).map(|call| Hoisted::Regexp(Box::new(call)));
-    }
-    if crate::pgregexp::is_pg_regexp(name) {
-        return crate::pgregexp::hoist(name, literals)
-            .map(|call| Hoisted::PgRegexp(Box::new(call)));
-    }
-    let [_, Some(Value::Varchar(spelling))] = literals else {
-        return None;
-    };
-    Like::of(name, spelling).map(Hoisted::Like)
-}
+// What a recipe can lift out of a call to `name`, given the arguments that were literals.
+//
+// `None` says there was nothing to lift, which covers three cases that behave the same: the
+// function has no prepare step, the argument that would drive it is not a literal, and the literal
+// is one that does not compile. The third is the one worth stating, because it is what keeps a
+// recipe from moving an error to a place the query did not put it.
 
-/// A one argument call, for the functions with a loop.
-///
-/// The argument is read through an index mapping rather than out of a slice, for the reason given on
-/// `by_form!`: a string column out of Parquet is dictionary encoded, and asking for `Vector::data`
-/// here meant every one of these functions fell out of its loop and took the row at a time path on
-/// the only files anybody runs. That was the second half of #288, and on the ClickBench file it is
-/// `length`, `strlen` and the `lower` in front of a `LIKE`.
-///
-/// A column read out of a native table is a third shape: its bytes are in the file, so there is no
-/// run of them to index into and `Vector::data` answers `None` whether it is asked of the vector or
-/// of a dictionary's values. Every string function here used to decline on that and fall to the row
-/// at a time path, which reads the same value and then pays for a `Value` and the boxed string
-/// inside it as well. They go through [`Text`] now, which reads it either way.
+// A one argument call, for the functions with a loop.
+//
+// The argument is read through an index mapping rather than out of a slice, for the reason given on
+// `by_form!`: a string column out of Parquet is dictionary encoded, and asking for `Vector::data`
+// here meant every one of these functions fell out of its loop and took the row at a time path on
+// the only files anybody runs. That was the second half of #288, and on the ClickBench file it is
+// `length`, `strlen` and the `lower` in front of a `LIKE`.
+//
+// A column read out of a native table is a third shape: its bytes are in the file, so there is no
+// run of them to index into and `Vector::data` answers `None` whether it is asked of the vector or
+// of a dictionary's values. Every string function here used to decline on that and fall to the row
+// at a time path, which reads the same value and then pays for a `Value` and the boxed string
+// inside it as well. They go through [`Text`] now, which reads it either way.
 fn unary(name: &str, arg: &Vector, returns: &LogicalType, rows: usize) -> Result<Option<Vector>> {
     let base = nulls_of(arg);
     match arg.form() {
@@ -364,7 +296,7 @@ fn unary(name: &str, arg: &Vector, returns: &LogicalType, rows: usize) -> Result
     }
 }
 
-/// Which one argument function this is, once the argument's form has been turned into a mapping.
+// Which one argument function this is, once the argument's form has been turned into a mapping.
 fn one_of<A: Fn(usize) -> usize>(
     name: &str,
     data: &Data,
@@ -389,125 +321,32 @@ fn one_of<A: Fn(usize) -> usize>(
     }
 }
 
-/// Where a one argument string function reads its argument.
-///
-/// A string column that lives in a buffer is a run of bytes and an index into it, and a string
-/// column that lives in a file is neither. `Vector::data` answers `None` for the second one, because
-/// the bytes are in the file and the only way to a value is to ask the vector to read it, and every
-/// string function here used to give up the moment it saw that. That is the form every column of a
-/// native table arrives in, so all of them fell to the row at a time path, which does the same read
-/// and then pays for a `Value` and the boxed string inside it on top of it. Measured on `Referer`
-/// under `WHERE Referer <> ''`, which is eighty one million rows, `COUNT(LOWER(Referer))` took 1.98
-/// seconds against 1.11 for `COUNT(LENGTH(Referer))`, and the only difference between the two was
-/// that `length` had a special case written for this shape and `lower` did not. This is that special
-/// case, written once for the shape rather than again for each function.
-enum Text<'a, A> {
-    /// The bytes are in a column, and `at` says which of its values a row wants.
-    Held { column: &'a StringColumn, at: A },
-    /// The bytes are behind a reader, and the vector follows a row to them itself.
-    Read(&'a Vector),
-}
+// Where a one argument string function reads its argument.
+//
+// A string column that lives in a buffer is a run of bytes and an index into it, and a string
+// column that lives in a file is neither. `Vector::data` answers `None` for the second one, because
+// the bytes are in the file and the only way to a value is to ask the vector to read it, and every
+// string function here used to give up the moment it saw that. That is the form every column of a
+// native table arrives in, so all of them fell to the row at a time path, which does the same read
+// and then pays for a `Value` and the boxed string inside it on top of it. Measured on `Referer`
+// under `WHERE Referer <> ''`, which is eighty one million rows, `COUNT(LOWER(Referer))` took 1.98
+// seconds against 1.11 for `COUNT(LENGTH(Referer))`, and the only difference between the two was
+// that `length` had a special case written for this shape and `lower` did not. This is that special
+// case, written once for the shape rather than again for each function.
+// The string functions, over a vector that reads its own values.
 
-impl<'a> Text<'a, fn(usize) -> usize> {
-    /// Reading through the vector, for the forms that keep no bytes of their own.
-    ///
-    /// `None` for anything that is not text, because a vector holding no `Data` need not be holding
-    /// bytes either, and `Vector::try_bytes_at` answers `None` for every row of one of those rather
-    /// than failing, which would turn a length into a plausible looking zero.
-    ///
-    /// The mapping is a function pointer that nothing ever calls, since the `Read` arm has no
-    /// mapping. It is here so the enum has a type to be, and naming it once here beats a turbofish
-    /// at the call.
-    fn read(vector: &'a Vector) -> Option<Self> {
-        matches!(vector.logical_type(), LogicalType::Varchar).then_some(Text::Read(vector))
-    }
-}
+// Which one argument string function this is, once its argument has been turned into a source.
 
-impl<A: Fn(usize) -> usize> Text<'_, A> {
-    /// The bytes of the value at `index`, and nothing where there is no value.
-    ///
-    /// # Errors
-    ///
-    /// Whatever reading the value out of storage raises.
-    fn bytes(&self, index: usize) -> Result<&[u8]> {
-        match self {
-            Text::Held { column, at } => Ok(column.bytes(at(index)).unwrap_or_default()),
-            Text::Read(vector) => Ok(vector.try_bytes_at(index)?.unwrap_or_default()),
-        }
-    }
-
-    /// The value at `index` as text, and nothing where it is not valid UTF-8.
-    ///
-    /// `StringColumn::get` answers nothing for that too, so a kernel reading through here writes
-    /// what one reading through a held column writes.
-    ///
-    /// # Errors
-    ///
-    /// Whatever reading the value out of storage raises.
-    fn get(&self, index: usize) -> Result<&str> {
-        Ok(std::str::from_utf8(self.bytes(index)?).unwrap_or_default())
-    }
-
-    /// How many bytes the value at `index` has, without reading them where that can be avoided.
-    ///
-    /// A source that keeps its values end to end knows the length from the two offsets that say
-    /// where the value starts and stops, and those are what it would read the value through anyway.
-    /// On `Referer` that is the difference between `COUNT(STRLEN(Referer))` costing 0.28 seconds and
-    /// 147 MB and `COUNT(LENGTH(Referer))` costing 1.11 and 3,213 MB, because the second one has to
-    /// look at the bytes to count characters and the first one does not.
-    ///
-    /// # Errors
-    ///
-    /// Whatever reading the length out of storage raises.
-    fn len(&self, index: usize) -> Result<usize> {
-        match self {
-            Text::Held { column, at } => Ok(column.bytes(at(index)).unwrap_or_default().len()),
-            Text::Read(vector) => Ok(vector.try_bytes_len_at(index)?.unwrap_or_default()),
-        }
-    }
-}
-
-/// The string functions, over a vector that reads its own values.
-fn read_text(
-    name: &str,
-    arg: &Vector,
-    base: Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    match Text::read(arg) {
-        Some(text) => text_of(name, &text, base, rows, returns),
-        None => Ok(None),
-    }
-}
-
-/// Which one argument string function this is, once its argument has been turned into a source.
-fn text_of<A: Fn(usize) -> usize>(
-    name: &str,
-    text: &Text<'_, A>,
-    base: Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    match name {
-        "length" => length_of(text, base, rows, returns),
-        "strlen" => bytes_of(text, base, rows, returns),
-        "lower" | "upper" => fold_of(name, text, base, rows, returns),
-        "nfc_normalize" | "strip_accents" => normalized_of(name, text, base, rows, returns),
-        _ => Ok(None),
-    }
-}
-
-/// `coalesce` over columns, as one pick per row of the first argument that is not null there.
-///
-/// TPC-H q13 counts each customer's orders under a left join and reads the count through
-/// `coalesce(count, 0)`, which on the row at a time path built a `Value` for both arguments of all
-/// 150 thousand customers and a vector back out of them. The pick is a copy of one value a row.
-///
-/// An argument that is never null answers every row that gets to it, so nothing after it is read,
-/// and when that is the first one it is the answer as it stands. A null constant answers no row and
-/// is left out. `None` for arguments of another type than the answer, which the signature casts
-/// away, and for a form the pick does not copy, which goes the row at a time way.
+// `coalesce` over columns, as one pick per row of the first argument that is not null there.
+//
+// TPC-H q13 counts each customer's orders under a left join and reads the count through
+// `coalesce(count, 0)`, which on the row at a time path built a `Value` for both arguments of all
+// 150 thousand customers and a vector back out of them. The pick is a copy of one value a row.
+//
+// An argument that is never null answers every row that gets to it, so nothing after it is read,
+// and when that is the first one it is the answer as it stands. A null constant answers no row and
+// is left out. `None` for arguments of another type than the answer, which the signature casts
+// away, and for a form the pick does not copy, which goes the row at a time way.
 fn coalesced<V: AsRef<Vector>>(
     args: &[V],
     returns: &LogicalType,
@@ -565,17 +404,17 @@ fn coalesced<V: AsRef<Vector>>(
     picked(returns, &sources, &picks)
 }
 
-/// `coalesce(column, constant)` over a column of fixed width values, as the column's values with
-/// the constant written over its nulls.
-///
-/// That is the shape nearly every `coalesce` has, a default for a value that may be missing, and
-/// q13's `coalesce(count, 0)` over the 150 thousand customers of a left join is one. The pick above
-/// asks each row which argument it reads and then copies one value at a time, 27 million
-/// instructions a run on q13. Here the values are copied whole and the mask is walked a word at a
-/// time, so a row costs nothing unless it is null, and the answer has no nulls left to carry.
-///
-/// `None` for a column of another form than flat or a gather, for a value that is not fixed width,
-/// and for a constant that does not lay out as one, which all go the way of the pick.
+// `coalesce(column, constant)` over a column of fixed width values, as the column's values with
+// the constant written over its nulls.
+//
+// That is the shape nearly every `coalesce` has, a default for a value that may be missing, and
+// q13's `coalesce(count, 0)` over the 150 thousand customers of a left join is one. The pick above
+// asks each row which argument it reads and then copies one value at a time, 27 million
+// instructions a run on q13. Here the values are copied whole and the mask is walked a word at a
+// time, so a row costs nothing unless it is null, and the answer has no nulls left to carry.
+//
+// `None` for a column of another form than flat or a gather, for a value that is not fixed width,
+// and for a constant that does not lay out as one, which all go the way of the pick.
 fn filled(
     column: &Vector,
     value: &Value,
@@ -613,8 +452,8 @@ fn filled(
     Ok(Some(Vector::flat(returns.clone(), data)?.with_validity(Validity::AllValid)))
 }
 
-/// `values` with `one` in every row whose bit in `words` is clear, a row past the last word being a
-/// clear bit, which is how a mask reads one.
+// `values` with `one` in every row whose bit in `words` is clear, a row past the last word being a
+// clear bit, which is how a mask reads one.
 fn written_over<T: Copy>(values: &[T], words: &[u64], one: T) -> Vec<T> {
     let mut out = values.to_vec();
     for (at, &word) in words.iter().enumerate() {
@@ -630,273 +469,55 @@ fn written_over<T: Copy>(values: &[T], words: &[u64], one: T) -> Vec<T> {
     out
 }
 
-/// `substring` over a column, with a start and a length that are the same on every row.
-///
-/// TPC-H q22 is `substring(c_phone, 1, 2)` over every customer, and the planner expands the `IN`
-/// list around it into seven comparisons that each evaluate it again. On the row at a time path
-/// each of those built a `Value`, a `Vec<char>` and a new string for every row, which was about 220
-/// nanoseconds a row. A start or a length that differs from row to row still goes that way, and so
-/// does a null one, because the answer is then null everywhere and the row at a time path says so.
-fn substring_of<V: AsRef<Vector>>(
-    args: &[V],
-    returns: &LogicalType,
-    rows: usize,
-) -> Result<Option<Vector>> {
-    cut_of(args, returns, rows, false)
-}
+// `substring` over a column, with a start and a length that are the same on every row.
+//
+// TPC-H q22 is `substring(c_phone, 1, 2)` over every customer, and the planner expands the `IN`
+// list around it into seven comparisons that each evaluate it again. On the row at a time path
+// each of those built a `Value`, a `Vec<char>` and a new string for every row, which was about 220
+// nanoseconds a row. A start or a length that differs from row to row still goes that way, and so
+// does a null one, because the answer is then null everywhere and the row at a time path says so.
 
-/// [`substring_of`] with the rule of the pin, or with the rule of [`text::PG_SUBSTR`] when
-/// `postgres` is set.
-fn cut_of<V: AsRef<Vector>>(
-    args: &[V],
-    returns: &LogicalType,
-    rows: usize,
-    postgres: bool,
-) -> Result<Option<Vector>> {
-    let (held, start, length) = match args {
-        [held, start] => (held.as_ref(), start.as_ref(), None),
-        [held, start, length] => (held.as_ref(), start.as_ref(), Some(length.as_ref())),
-        _ => return Ok(None),
-    };
-    if returns != &LogicalType::Varchar {
-        return Ok(None);
-    }
-    let fixed = |arg: &Vector| -> Result<Option<i128>> {
-        if arg.form() != Form::Constant || arg.is_null_at(0) {
-            return Ok(None);
-        }
-        text::whole(&arg.try_value_at(0)?).map(Some)
-    };
-    let Some(start) = fixed(start)? else {
-        return Ok(None);
-    };
-    let length = match length {
-        Some(length) => match fixed(length)? {
-            Some(length) => Some(length),
-            None => return Ok(None),
-        },
-        None => None,
-    };
-    // A negative length is an error on the first row that is not null, which the row at a time
-    // path finds.
-    let (start, length) = match postgres {
-        true => match text::pg_span(start, length) {
-            Ok(span) => span,
-            Err(_) => return Ok(None),
-        },
-        false => (start, length),
-    };
-    let base = nulls_of(held);
-    let text = match held.form() {
-        Form::Flat => match held.data() {
-            Some(Data::Varlen(column)) => {
-                return cut_each(&Text::Held { column, at: identity }, start, length, base, rows);
-            }
-            _ => return Ok(None),
-        },
-        Form::Dictionary | Form::Rle => match held.positions() {
-            Some((codes, values)) if codes.len() >= rows => match values.data() {
-                Some(Data::Varlen(column)) => {
-                    let at = move |index: usize| codes[index] as usize;
-                    return cut_each(&Text::Held { column, at }, start, length, base, rows);
-                }
-                _ => Text::read(held),
-            },
-            _ => None,
-        },
-        Form::StringView => Text::read(held),
-        _ => None,
-    };
-    match text {
-        Some(text) => cut_each(&text, start, length, base, rows),
-        None => Ok(None),
-    }
-}
+// [`substring_of`] with the rule of the pin, or with the rule of [`text::PG_SUBSTR`] when
+// `postgres` is set.
 
-/// `left` and `right` over a column, with a count that is the same on every row, as the
-/// `substring` each of them is.
-///
-/// `left(text, count)` is `substring(text, 1, count)` and `right(text, count)` is
-/// `substring(text, -count)`, so both go through the loop [`substring_of`] has. On the row at a time
-/// path each row built a `Value`, a `Vec<char>` and a new string, and `count(DISTINCT left(Referer,
-/// 12))` over the ten million row ClickBench file spent 19 seconds there. A negative count keeps all
-/// but that many characters, which is no fixed window, and a `right` of zero keeps nothing where
-/// `substring(text, 0)` keeps everything, so those two stay on the row at a time path, as does a
-/// null count.
-fn end_of<V: AsRef<Vector>>(
-    name: &str,
-    args: &[V],
-    returns: &LogicalType,
-    rows: usize,
-) -> Result<Option<Vector>> {
-    let [held, count] = args else {
-        return Ok(None);
-    };
-    let count = count.as_ref();
-    if count.form() != Form::Constant || count.is_null_at(0) {
-        return Ok(None);
-    }
-    let count = text::whole(&count.try_value_at(0)?)?;
-    let whole = |at: i128| -> Option<Vector> {
-        let at = i64::try_from(at).ok()?;
-        Some(Vector::constant(LogicalType::BigInt, Value::BigInt(at), rows))
-    };
-    let held = held.as_ref();
-    match (name, count) {
-        ("left", 0..) => match (whole(1), whole(count)) {
-            (Some(start), Some(length)) => substring_of(&[held, &start, &length], returns, rows),
-            _ => Ok(None),
-        },
-        ("right", 1..) => match whole(-count) {
-            Some(start) => substring_of(&[held, &start], returns, rows),
-            None => Ok(None),
-        },
-        _ => Ok(None),
-    }
-}
+// `left` and `right` over a column, with a count that is the same on every row, as the
+// `substring` each of them is.
+//
+// `left(text, count)` is `substring(text, 1, count)` and `right(text, count)` is
+// `substring(text, -count)`, so both go through the loop [`substring_of`] has. On the row at a time
+// path each row built a `Value`, a `Vec<char>` and a new string, and `count(DISTINCT left(Referer,
+// 12))` over the ten million row ClickBench file spent 19 seconds there. A negative count keeps all
+// but that many characters, which is no fixed window, and a `right` of zero keeps nothing where
+// `substring(text, 0)` keeps everything, so those two stay on the row at a time path, as does a
+// null count.
 
-/// The loop `substring_of` runs once it knows where the text is.
-fn cut_each<A: Fn(usize) -> usize>(
-    text: &Text<'_, A>,
-    start: i128,
-    length: Option<i128>,
-    base: Validity,
-    rows: usize,
-) -> Result<Option<Vector>> {
-    // Nested rather than a let chain, because the minimum supported Rust version is 1.85.
-    if let Some(length) = length
-        && start >= 1
-        && length >= 0
-    {
-        let skip = usize::try_from(start - 1).unwrap_or(usize::MAX);
-        let take = usize::try_from(length).unwrap_or(usize::MAX);
-        if let Text::Read(vector) = text {
-            let visited = visited_bytes(vector, &base, rows, |value, into| {
-                into.extend_from_slice(text::cut_forward(value, skip, take));
-            })?;
-            if let Some(out) = visited {
-                return finish(&LogicalType::Varchar, Data::Varlen(out), base.normalize(rows));
-            }
-        }
-        let out = try_each_string(rows, &base, |index, into| {
-            into.push_bytes(text::cut_forward(text.bytes(index)?, skip, take));
-            Ok(())
-        })?;
-        return finish(&LogicalType::Varchar, Data::Varlen(out), base.normalize(rows));
-    }
-    if let Text::Read(vector) = text {
-        let visited = visited_strings(vector, &base, rows, |value, into| {
-            into.push_str(text::cut(value, start, length));
-        })?;
-        if let Some(out) = visited {
-            return finish(&LogicalType::Varchar, Data::Varlen(out), base.normalize(rows));
-        }
-    }
-    let out = try_each_string(rows, &base, |index, into| {
-        into.push(text::cut(text.get(index)?, start, length));
-        Ok(())
-    })?;
-    finish(&LogicalType::Varchar, Data::Varlen(out), base.normalize(rows))
-}
+// The loop `substring_of` runs once it knows where the text is.
 
-/// `make_date(days)`, which is the identity on the bytes.
-///
-/// A date is days since the epoch in an `i32` and so is the argument, so the whole function is the
-/// logical type changing and the run of values staying exactly as it was. It is here rather than
-/// left to the row at a time path because the ClickBench entry wraps a hundred million row column in
-/// it, and a copy is the difference between that costing one pass over a run of integers and costing
-/// a hundred million boxed values.
-fn made_date<A: Fn(usize) -> usize>(
-    data: &Data,
-    at: A,
-    base: Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    let (Data::Int32(days), LogicalType::Date) = (data, returns) else {
-        return Ok(None);
-    };
-    let out: Vec<i32> = (0..rows).map(|index| days[at(index)]).collect();
-    finish(returns, Data::Int32(out.into()), base.normalize(rows))
-}
+// `make_date(days)`, which is the identity on the bytes.
+//
+// A date is days since the epoch in an `i32` and so is the argument, so the whole function is the
+// logical type changing and the run of values staying exactly as it was. It is here rather than
+// left to the row at a time path because the ClickBench entry wraps a hundred million row column in
+// it, and a copy is the difference between that costing one pass over a run of integers and costing
+// a hundred million boxed values.
 
-/// `epoch_ms(milliseconds)`, which is one multiply per row.
-fn made_timestamp<A: Fn(usize) -> usize>(
-    data: &Data,
-    at: A,
-    base: Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    let (Data::Int64(millis), LogicalType::Timestamp) = (data, returns) else {
-        return Ok(None);
-    };
-    let mut out = vec![0i64; rows];
-    let validity = over_valid(rows, base, |index| {
-        out[index] = micros_of_millis(millis[at(index)])?;
-        Ok(())
-    })?;
-    finish(returns, Data::Int64(out.into()), validity)
-}
+// `epoch_ms(milliseconds)`, which is one multiply per row.
 
-/// `to_seconds(count)` and the other twelve interval constructors, over a run of counts.
-///
-/// The benchmark view turns every stored `EventTime` into a timestamp through `to_seconds`, and on
-/// the row at a time path that cost six times what DuckDB spends on it, most of it in making a
-/// `Value` of each count and each interval. The arithmetic is [`datetime::Unit::count`], the same
-/// one that path calls, so the answers and the errors are the ones it gives.
-fn made_interval<A: Fn(usize) -> usize>(
-    name: &str,
-    data: &Data,
-    at: A,
-    base: Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    if returns != &LogicalType::Interval {
-        return Ok(None);
-    }
-    let unit = datetime::Unit::of(name)?;
-    match data {
-        Data::Float64(counts) => {
-            counted(rows, base, returns, |index| unit.count(Count::Real(counts[at(index)])))
-        }
-        Data::Int64(counts) => counted(rows, base, returns, |index| {
-            unit.count(Count::Whole(i128::from(counts[at(index)])))
-        }),
-        Data::Int32(counts) => counted(rows, base, returns, |index| {
-            unit.count(Count::Whole(i128::from(counts[at(index)])))
-        }),
-        _ => Ok(None),
-    }
-}
+// `to_seconds(count)` and the other twelve interval constructors, over a run of counts.
+//
+// The benchmark view turns every stored `EventTime` into a timestamp through `to_seconds`, and on
+// the row at a time path that cost six times what DuckDB spends on it, most of it in making a
+// `Value` of each count and each interval. The arithmetic is [`datetime::Unit::count`], the same
+// one that path calls, so the answers and the errors are the ones it gives.
 
-/// The intervals `make` gives for every row that is not null.
-fn counted(
-    rows: usize,
-    base: Validity,
-    returns: &LogicalType,
-    make: impl Fn(usize) -> Result<(i32, i32, i64)>,
-) -> Result<Option<Vector>> {
-    let mut out = vec![(0, 0, 0); rows];
-    let validity = over_valid(rows, base, |index| {
-        out[index] = make(index)?;
-        Ok(())
-    })?;
-    finish(returns, Data::Interval(out.into()), validity)
-}
+// The intervals `make` gives for every row that is not null.
 
-/// Milliseconds since the epoch as microseconds since the epoch.
-///
-/// The overflow is upstream's sentence, which names the two units rather than the function, because
-/// upstream reads the argument as a millisecond timestamp and then converts it.
-fn micros_of_millis(millis: i64) -> Result<i64> {
-    millis.checked_mul(1_000).ok_or_else(|| {
-        Error::conversion("Could not convert Timestamp(MS) to Timestamp(US)".to_owned())
-    })
-}
+// Milliseconds since the epoch as microseconds since the epoch.
+//
+// The overflow is upstream's sentence, which names the two units rather than the function, because
+// upstream reads the argument as a millisecond timestamp and then converts it.
 
-/// `NOT`, which is one pass over a run of bytes.
+// `NOT`, which is one pass over a run of bytes.
 fn not_of<A: Fn(usize) -> usize>(
     data: &Data,
     at: A,
@@ -915,275 +536,53 @@ fn not_of<A: Fn(usize) -> usize>(
     finish(returns, Data::Bool(out.into()), validity)
 }
 
-/// `length`, which counts characters rather than bytes.
-fn length_of<A: Fn(usize) -> usize>(
-    text: &Text<'_, A>,
-    base: Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    if returns != &LogicalType::BigInt {
-        return Ok(None);
-    }
-    // A stored column answers the whole vector in one call where it can, the way `strlen` does in
-    // `bytes_of`. That matters more here than there: reading the bytes a row at a time makes a
-    // stored dictionary decode each block a row lands in and keep it for as long as the table is
-    // open, so a scan of `length` over a whole column held every distinct value of it decoded, 13.9
-    // GB for seven string columns of ClickBench. The source keeps the counts instead. Unlike
-    // `strlen` this takes a vector with nulls too, since a column with one null in every vector
-    // would otherwise be read the way that kept the blocks.
-    let mut out = Vec::new();
-    let whole = match text {
-        Text::Read(vector) if !matches!(base, Validity::AllInvalid) => {
-            vector.try_chars_lens(&mut out)?
-        }
-        _ => false,
-    };
-    if whole && out.len() == rows {
-        // A null row was counted along with the others, out of whatever its slot points at. The
-        // row at a time loop below leaves zero under a null, so this does too.
-        if let Validity::Mask(mask) = &base {
-            for (index, len) in out.iter_mut().enumerate() {
-                if !mask.get(index) {
-                    *len = 0;
-                }
-            }
-        }
-        let validity = if rows == 0 { Validity::AllValid } else { base.normalize(rows) };
-        return finish(returns, Data::Int64(out.into()), validity);
-    }
-    out.clear();
-    out.resize(rows, 0);
-    let validity = over_valid(rows, base, |index| {
-        let bytes = text.bytes(index)?;
-        // A character in UTF-8 is one lead byte and some continuation bytes, and a continuation
-        // byte is the ones matching `0b10xx_xxxx`. Counting the bytes that are not continuations is
-        // the same number `chars().count()` reaches and it never decodes anything.
-        let characters = bytes.iter().filter(|byte| (**byte as i8) >= -0x40).count();
-        out[index] = i64::try_from(characters).unwrap_or(i64::MAX);
-        Ok(())
-    })?;
-    finish(returns, Data::Int64(out.into()), validity)
-}
+// `length`, which counts characters rather than bytes.
 
-/// `strlen`, which counts bytes where `length` counts characters.
-///
-/// The two differ on anything outside ASCII. `strlen('héllo')` is 6 and `length('héllo')` is 5,
-/// which is why this is a function of its own upstream rather than another name for `length`.
-/// ClickBench queries 28 and 29 are `AVG(STRLEN(URL))` and `AVG(STRLEN(Referer))` over a hundred
-/// million rows, so it gets the vectorized path for the same reason `length` has one.
-fn bytes_of<A: Fn(usize) -> usize>(
-    text: &Text<'_, A>,
-    base: Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    if returns != &LogicalType::BigInt {
-        return Ok(None);
-    }
-    let mut out = Vec::new();
-    // A stored column answers the whole vector in one call where it can, which on ClickBench 28 is
-    // the difference between a length costing a load and costing four calls. A vector with no nulls
-    // has the argument's mask as its answer's, so there is nothing left to do after it. The lengths
-    // are appended, so the buffer is not zeroed first for every slot of it to be written over.
-    let whole = match text {
-        Text::Read(vector) if matches!(base, Validity::AllValid) => {
-            vector.try_bytes_lens(&mut out)?
-        }
-        _ => false,
-    };
-    if whole {
-        return finish(returns, Data::Int64(out.into()), Validity::AllValid);
-    }
-    out.clear();
-    out.resize(rows, 0);
-    let validity = over_valid(rows, base, |index| {
-        out[index] = i64::try_from(text.len(index)?).unwrap_or(i64::MAX);
-        Ok(())
-    })?;
-    finish(returns, Data::Int64(out.into()), validity)
-}
+// `strlen`, which counts bytes where `length` counts characters.
+//
+// The two differ on anything outside ASCII. `strlen('héllo')` is 6 and `length('héllo')` is 5,
+// which is why this is a function of its own upstream rather than another name for `length`.
+// ClickBench queries 28 and 29 are `AVG(STRLEN(URL))` and `AVG(STRLEN(Referer))` over a hundred
+// million rows, so it gets the vectorized path for the same reason `length` has one.
 
-/// `lower` and `upper`.
-fn fold_of<A: Fn(usize) -> usize>(
-    name: &str,
-    text: &Text<'_, A>,
-    base: Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    if returns != &LogicalType::Varchar {
-        return Ok(None);
-    }
-    let lowering = name == "lower";
-    if let Text::Read(vector) = text {
-        let visited = visited_strings(vector, &base, rows, |value, into| {
-            // The same string functions as the loop below, for the reason given there.
-            into.push_str(&if lowering { value.to_lowercase() } else { value.to_uppercase() });
-        })?;
-        if let Some(out) = visited {
-            return finish(returns, Data::Varlen(out), base.normalize(rows));
-        }
-    }
-    let out = try_each_string(rows, &base, |index, into| {
-        let value = text.get(index)?;
-        // `str::to_lowercase` rather than folding the characters into a buffer that is reused
-        // across the vector, which would save the allocation. It is not the same function: the
-        // string form knows that a final sigma lowercases to a different letter than a medial one
-        // does, and the character form cannot know that. A saved allocation is not worth being
-        // wrong about Greek. What the vectorized path removes here is the `Value` clone, the second
-        // `to_string` and the packing pass, which was three allocations of the four.
-        let folded = if lowering { value.to_lowercase() } else { value.to_uppercase() };
-        into.push(&folded);
-        Ok(())
-    })?;
-    finish(returns, Data::Varlen(out), base.normalize(rows))
-}
+// `lower` and `upper`.
 
-/// `nfc_normalize` and `strip_accents`.
-fn normalized_of<A: Fn(usize) -> usize>(
-    name: &str,
-    text: &Text<'_, A>,
-    base: Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    if returns != &LogicalType::Varchar {
-        return Ok(None);
-    }
-    let map = if name == "nfc_normalize" { normalize::nfc } else { normalize::strip_accents };
-    if let Text::Read(vector) = text {
-        let visited =
-            visited_strings(vector, &base, rows, |value, into| into.push_str(&map(value)))?;
-        if let Some(out) = visited {
-            return finish(returns, Data::Varlen(out), base.normalize(rows));
-        }
-    }
-    let out = try_each_string(rows, &base, |index, into| {
-        into.push(&map(text.get(index)?));
-        Ok(())
-    })?;
-    finish(returns, Data::Varlen(out), base.normalize(rows))
-}
+// `nfc_normalize` and `strip_accents`.
 
-/// Builds a string column where every row gets a push, including the null ones.
-///
-/// A string column is append only and has no way to write row 7 without having written rows 0
-/// through 6, so this is the shape a string producing kernel has to take rather than the shape
-/// [`over_valid`] takes. A null pushes the empty string, which is what `Vector::from_values` writes
-/// under a null and is therefore what keeps a specialized result equal to the oracle's.
-pub(crate) fn each_string(
-    rows: usize,
-    base: &Validity,
-    mut body: impl FnMut(usize, &mut StringColumn),
-) -> StringColumn {
-    let mut out = StringColumn::with_capacity(rows);
-    for index in 0..rows {
-        if base.is_valid(index) {
-            body(index, &mut out);
-        } else {
-            out.push("");
-        }
-    }
-    out
-}
+// Builds a string column where every row gets a push, including the null ones.
+//
+// A string column is append only and has no way to write row 7 without having written rows 0
+// through 6, so this is the shape a string producing kernel has to take rather than the shape
+// [`over_valid`] takes. A null pushes the empty string, which is what `Vector::from_values` writes
+// under a null and is therefore what keeps a specialized result equal to the oracle's.
 
-/// [`each_string`], for a body that reads its values out of storage and can fail doing it.
-///
-/// # Errors
-///
-/// Whatever `body` raises, at the first row that raises it.
-fn try_each_string(
-    rows: usize,
-    base: &Validity,
-    mut body: impl FnMut(usize, &mut StringColumn) -> Result<()>,
-) -> Result<StringColumn> {
-    let mut out = StringColumn::with_capacity(rows);
-    for index in 0..rows {
-        if base.is_valid(index) {
-            body(index, &mut out)?;
-        } else {
-            out.push("");
-        }
-    }
-    Ok(out)
-}
+// [`each_string`], for a body that reads its values out of storage and can fail doing it.
+//
+// # Errors
+//
+// Whatever `body` raises, at the first row that raises it.
 
-/// [`try_each_string`] for a vector whose text is read out of storage, read in one visit.
-///
-/// Read a row at a time through [`Text::get`], a stored dictionary decodes the block each row lands
-/// in and keeps it for as long as the table is open, so a scan of `lower` over a whole column ended
-/// up holding the column decoded. [`Vector::try_visit_text`] hands the whole vector to the source
-/// instead, which reads each block once for the call and decides for itself what to keep. The rows
-/// come back in the source's order rather than in row order, so `each` writes each answer into one
-/// buffer for the vector and the column is built from that in row order afterwards.
-///
-/// `each` is handed the value as text, empty where it is not valid UTF-8 the way [`Text::get`]
-/// makes it, and appends its answer to the buffer. `None` is a vector the source cannot take whole,
-/// which the caller reads a row at a time as before.
-///
-/// # Errors
-///
-/// Whatever reading the text out of storage raises.
-fn visited_strings(
-    vector: &Vector,
-    base: &Validity,
-    rows: usize,
-    mut each: impl FnMut(&str, &mut String),
-) -> Result<Option<StringColumn>> {
-    if vector.len() != rows {
-        return Ok(None);
-    }
-    let mut answers = String::new();
-    let mut spans = vec![(0, 0); rows];
-    let visited = vector.try_visit_text(&mut |row, bytes| {
-        let from = answers.len();
-        each(std::str::from_utf8(bytes).unwrap_or_default(), &mut answers);
-        if let Some(span) = spans.get_mut(row) {
-            *span = (from, answers.len());
-        }
-        Ok(())
-    })?;
-    if !visited {
-        return Ok(None);
-    }
-    Ok(Some(each_string(rows, base, |row, into| {
-        let (from, to) = spans[row];
-        into.push(&answers[from..to]);
-    })))
-}
+// [`try_each_string`] for a vector whose text is read out of storage, read in one visit.
+//
+// Read a row at a time through [`Text::get`], a stored dictionary decodes the block each row lands
+// in and keeps it for as long as the table is open, so a scan of `lower` over a whole column ended
+// up holding the column decoded. [`Vector::try_visit_text`] hands the whole vector to the source
+// instead, which reads each block once for the call and decides for itself what to keep. The rows
+// come back in the source's order rather than in row order, so `each` writes each answer into one
+// buffer for the vector and the column is built from that in row order afterwards.
+//
+// `each` is handed the value as text, empty where it is not valid UTF-8 the way [`Text::get`]
+// makes it, and appends its answer to the buffer. `None` is a vector the source cannot take whole,
+// which the caller reads a row at a time as before.
+//
+// # Errors
+//
+// Whatever reading the text out of storage raises.
 
-/// [`visited_strings`] for a body that works on bytes, and whose answer is text wherever its input
-/// was, which a value read out of a string column already is.
-fn visited_bytes(
-    vector: &Vector,
-    base: &Validity,
-    rows: usize,
-    mut each: impl FnMut(&[u8], &mut Vec<u8>),
-) -> Result<Option<StringColumn>> {
-    if vector.len() != rows {
-        return Ok(None);
-    }
-    let mut answers = Vec::new();
-    let mut spans = vec![(0, 0); rows];
-    let visited = vector.try_visit_text(&mut |row, bytes| {
-        let from = answers.len();
-        each(bytes, &mut answers);
-        if let Some(span) = spans.get_mut(row) {
-            *span = (from, answers.len());
-        }
-        Ok(())
-    })?;
-    if !visited {
-        return Ok(None);
-    }
-    Ok(Some(each_string(rows, base, |row, into| {
-        let (from, to) = spans[row];
-        into.push_bytes(&answers[from..to]);
-    })))
-}
+// [`visited_strings`] for a body that works on bytes, and whose answer is text wherever its input
+// was, which a value read out of a string column already is.
 
-/// A two argument call, for the functions with a loop.
+// A two argument call, for the functions with a loop.
 fn binary(
     name: &str,
     hoisted: &Hoisted,
@@ -1217,78 +616,37 @@ fn binary(
     }
 }
 
-/// The number of rows an end of a limit asks for, as a `BIGINT`, or a null. See
-/// [`cast::bound_rows`].
+// The number of rows an end of a limit asks for, as a `BIGINT`, or a null. See
+// [`cast::bound_rows`].
 pub const LIMIT_ROWS: &str = "__brew_limit_rows";
-/// See [`LIMIT_ROWS`].
+// See [`LIMIT_ROWS`].
 pub const OFFSET_ROWS: &str = "__brew_offset_rows";
 
-/// A timestamp with an interval added to it or taken off it, over runs of both.
-///
-/// This is the other half of the benchmark view's `EventTime`, the epoch plus the interval
-/// `to_seconds` made, and it is [`datetime::shifted_stamp`] on each row, which is what the row at a
-/// time path reaches through `datetime::shift`. A date or a time on the moving side is left to that
-/// path, since neither comes back as the type it went in as.
-fn shift_of(
-    subtract: bool,
-    left: &Vector,
-    right: &Vector,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    let stamped = |ty: &LogicalType| {
-        matches!(ty, LogicalType::Timestamp | LogicalType::TimestampTz) && ty == returns
-    };
-    let interval = |ty: &LogicalType| matches!(ty, LogicalType::Interval);
-    let (one, other) = (left.logical_type(), right.logical_type());
-    let stamp_first = if stamped(one) && interval(other) {
-        true
-    } else if !subtract && interval(one) && stamped(other) {
-        false
-    } else {
-        return Ok(None);
-    };
-    by_form!(left, right, shift_runs, subtract, stamp_first, left, right, returns)
-}
+// A timestamp with an interval added to it or taken off it, over runs of both.
+//
+// This is the other half of the benchmark view's `EventTime`, the epoch plus the interval
+// `to_seconds` made, and it is [`datetime::shifted_stamp`] on each row, which is what the row at a
+// time path reaches through `datetime::shift`. A date or a time on the moving side is left to that
+// path, since neither comes back as the type it went in as.
 
-/// `stamp + to_seconds(CAST(count AS DOUBLE))` with a whole count, which the prepared expression
-/// writes as one call to `__brew_stamp_seconds` so the doubles and the intervals in between are
-/// never built.
-///
-/// The benchmark view's `EventTime` is this, and on ClickBench 43 the cast, the interval and the
-/// shift were three passes and three vectors for every row the filter kept. A count of seconds
-/// under 2^53 microseconds is exact as a double and exact once multiplied, so it is the integer
-/// product. Anything larger takes the double the way the three calls would have.
-fn stamp_seconds(stamp: i64, count: i64) -> Result<i64> {
-    const EXACT: u64 = (1 << 53) / datetime::MICROS_PER_SECOND.unsigned_abs();
-    if count.unsigned_abs() <= EXACT {
-        return datetime::nudged_stamp(stamp, count * datetime::MICROS_PER_SECOND);
-    }
-    #[expect(clippy::cast_precision_loss, reason = "the double is what the cast would have made")]
-    let (_, _, micros) = datetime::interval("to_seconds", Count::Real(count as f64))?;
-    datetime::nudged_stamp(stamp, micros)
-}
+// `stamp + to_seconds(CAST(count AS DOUBLE))` with a whole count, which the prepared expression
+// writes as one call to `__brew_stamp_seconds` so the doubles and the intervals in between are
+// never built.
+//
+// The benchmark view's `EventTime` is this, and on ClickBench 43 the cast, the interval and the
+// shift were three passes and three vectors for every row the filter kept. A count of seconds
+// under 2^53 microseconds is exact as a double and exact once multiplied, so it is the integer
+// product. Anything larger takes the double the way the three calls would have.
 
-/// [`stamp_seconds`] over runs of timestamps and counts.
-fn stamp_seconds_of(
-    stamp: &Vector,
-    count: &Vector,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    if returns != &LogicalType::Timestamp || stamp.logical_type() != &LogicalType::Timestamp {
-        return Ok(None);
-    }
-    let opened = opened_integer(count)?;
-    let count = opened.as_ref().unwrap_or(count);
-    by_form!(stamp, count, stamp_seconds_runs, stamp, count, returns)
-}
+// [`stamp_seconds`] over runs of timestamps and counts.
 
-/// `__brew_mean(total, count)`, an average put back together from a `sum` and a `count` of the same
-/// argument.
-///
-/// The optimizer writes `avg(x)` this way when the same aggregate already adds `x` up, so that the
-/// column is added up once rather than twice. The answer is null where the total is, which is where
-/// the count is zero, and otherwise the division [`divide_mean`] does for `avg` itself, so the two
-/// agree to the bit. `None` for a side in a form other than flat, which the value path answers.
+// `__brew_mean(total, count)`, an average put back together from a `sum` and a `count` of the same
+// argument.
+//
+// The optimizer writes `avg(x)` this way when the same aggregate already adds `x` up, so that the
+// column is added up once rather than twice. The answer is null where the total is, which is where
+// the count is zero, and otherwise the division [`divide_mean`] does for `avg` itself, so the two
+// agree to the bit. `None` for a side in a form other than flat, which the value path answers.
 fn mean_of(
     total: &Vector,
     count: &Vector,
@@ -1318,7 +676,7 @@ fn mean_of(
     finish(returns, Data::Float64(answers.into()), Validity::from_run(&valid))
 }
 
-/// Where the point goes in a total `__brew_mean` divides, or `None` for a type it does not take.
+// Where the point goes in a total `__brew_mean` divides, or `None` for a type it does not take.
 fn mean_scale(ty: &LogicalType) -> Option<u8> {
     match ty {
         LogicalType::HugeInt => Some(0),
@@ -1327,7 +685,7 @@ fn mean_scale(ty: &LogicalType) -> Option<u8> {
     }
 }
 
-/// The unscaled total in one value of a `sum`, or `None` for a null.
+// The unscaled total in one value of a `sum`, or `None` for a null.
 fn mean_total(value: &Value) -> Option<i128> {
     match *value {
         Value::HugeInt(total) => Some(total),
@@ -1336,2098 +694,80 @@ fn mean_total(value: &Value) -> Option<i128> {
     }
 }
 
-/// An integer side opened into flat values when it is in a form [`by_form!`] has no arm for, which
-/// is a packed column or a dictionary over one, and `None` when it can be read where it lies.
-///
-/// The seconds under the benchmark view's `EventTime` come out of a scan packed about one batch in
-/// twelve, and ClickBench q19 sent those four hundred batches through the row at a time path.
-fn opened_integer(side: &Vector) -> Result<Option<Vector>> {
-    let readable = side.data().is_some()
-        || side.constant_value().is_some()
-        || side.positions().is_some_and(|(_, values)| values.data().is_some());
-    if readable || !side.logical_type().is_integer() {
-        return Ok(None);
-    }
-    side.opened().map(Some)
-}
-
-/// [`stamp_seconds`] at every row as one pass with no branch in it, or `false` when some row is one
-/// it would answer another way, which is an infinity, a count too large to be exact or a sum out of
-/// range. Those rows are rare enough that the run is then done again the careful way.
-///
-/// The careful loop asks three questions of every row and can stop at each, so it never became
-/// vector code, and on ClickBench q19 over Parquet it was a twentieth of the query.
-fn stamp_seconds_quick(out: &mut [i64], row: impl Fn(usize) -> (i64, i64)) -> bool {
-    const EXACT: i64 = (1 << 53) / datetime::MICROS_PER_SECOND;
-    let held = datetime::OLDEST_TIMESTAMP..=datetime::NEWEST_TIMESTAMP;
-    let mut wild = false;
-    for (index, slot) in out.iter_mut().enumerate() {
-        let (stamp, count) = row(index);
-        let (moved, over) = stamp.overflowing_add(count.wrapping_mul(datetime::MICROS_PER_SECOND));
-        wild |= over
-            | !(-EXACT..=EXACT).contains(&count)
-            | !held.contains(&stamp)
-            | !held.contains(&moved);
-        *slot = moved;
-    }
-    !wild
-}
-
-/// The loop under [`stamp_seconds_of`], once each side's form has been turned into a mapping.
-fn stamp_seconds_runs<S, C>(
-    stamps: &Data,
-    at_stamp: S,
-    counts: &Data,
-    at_count: C,
-    stamp: &Vector,
-    count: &Vector,
-    returns: &LogicalType,
-) -> Result<Option<Vector>>
-where
-    S: Fn(usize) -> usize,
-    C: Fn(usize) -> usize,
-{
-    let Data::Int64(stamps) = stamps else {
-        return Ok(None);
-    };
-    let rows = stamp.len();
-    let base = nulls_of(stamp).and(&nulls_of(count), rows);
-    let mut out = vec![0i64; rows];
-    macro_rules! over {
-        ($counts:expr) => {
-            if matches!(base, Validity::AllValid)
-                && stamp_seconds_quick(&mut out, |index| {
-                    (stamps[at_stamp(index)], i64::from($counts[at_count(index)]))
-                })
-            {
-                Validity::AllValid
-            } else {
-                over_valid(rows, base, |index| {
-                    let seconds = i64::from($counts[at_count(index)]);
-                    out[index] = stamp_seconds(stamps[at_stamp(index)], seconds)?;
-                    Ok(())
-                })?
-            }
-        };
-    }
-    let validity = match counts {
-        Data::Int64(counts) => over!(counts),
-        Data::Int32(counts) => over!(counts),
-        Data::Int16(counts) => over!(counts),
-        Data::Int8(counts) => over!(counts),
-        Data::UInt32(counts) => over!(counts),
-        Data::UInt16(counts) => over!(counts),
-        Data::UInt8(counts) => over!(counts),
-        _ => return Ok(None),
-    };
-    finish(returns, Data::Int64(out.into()), validity)
-}
-
-/// A date with a count of days added to it or taken off it, over runs of both.
-///
-/// The benchmark view's `EventDate` is the epoch plus the stored day count, and this is
-/// [`datetime::counted`] on each row, which is what the row at a time path reaches. ClickBench q41
-/// hands the answer's seventy five thousand rows to that path one `Value` at a time without it.
-/// A count can only be taken off a date and not the other way round, the same as the signature.
-fn count_of(
-    subtract: bool,
-    left: &Vector,
-    right: &Vector,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    if returns != &LogicalType::Date {
-        return Ok(None);
-    }
-    let date_first = match (left.logical_type(), right.logical_type()) {
-        (LogicalType::Date, LogicalType::Integer) => true,
-        (LogicalType::Integer, LogicalType::Date) if !subtract => false,
-        _ => return Ok(None),
-    };
-    let (opened_left, opened_right) = (opened_integer(left)?, opened_integer(right)?);
-    let left = opened_left.as_ref().unwrap_or(left);
-    let right = opened_right.as_ref().unwrap_or(right);
-    by_form!(left, right, count_runs, subtract, date_first, left, right, returns)
-}
-
-/// The loop under [`count_of`], once each side's form has been turned into a mapping.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "two sides with an index each, the direction, which side is the date, and the \
-              vectors and type the answer is built from"
-)]
-fn count_runs<L, R>(
-    one: &Data,
-    at_left: L,
-    other: &Data,
-    at_right: R,
-    subtract: bool,
-    date_first: bool,
-    left: &Vector,
-    right: &Vector,
-    returns: &LogicalType,
-) -> Result<Option<Vector>>
-where
-    L: Fn(usize) -> usize,
-    R: Fn(usize) -> usize,
-{
-    let (Data::Int32(one), Data::Int32(other)) = (one, other) else {
-        return Ok(None);
-    };
-    let rows = left.len();
-    let base = nulls_of(left).and(&nulls_of(right), rows);
-    let mut out = vec![0i32; rows];
-    let validity = over_valid(rows, base, |index| {
-        let (day, count) = if date_first {
-            (one[at_left(index)], other[at_right(index)])
-        } else {
-            (other[at_right(index)], one[at_left(index)])
-        };
-        let count = i64::from(count);
-        out[index] = datetime::shifted_days(day, 0, if subtract { -count } else { count })?;
-        Ok(())
-    })?;
-    finish(returns, Data::Int32(out.into()), validity)
-}
-
-/// The loop under [`shift_of`], once each side's form has been turned into a mapping.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "two sides with an index each, the direction, which side is the timestamp, and the \
-              vectors and type the answer is built from"
-)]
-fn shift_runs<L, R>(
-    one: &Data,
-    at_left: L,
-    other: &Data,
-    at_right: R,
-    subtract: bool,
-    stamp_first: bool,
-    left: &Vector,
-    right: &Vector,
-    returns: &LogicalType,
-) -> Result<Option<Vector>>
-where
-    L: Fn(usize) -> usize,
-    R: Fn(usize) -> usize,
-{
-    let rows = left.len();
-    let base = nulls_of(left).and(&nulls_of(right), rows);
-    let out = match (stamp_first, one, other) {
-        (true, Data::Int64(stamps), Data::Interval(intervals)) => {
-            shifted(stamps, at_left, intervals, at_right, subtract, base, rows)?
-        }
-        (false, Data::Interval(intervals), Data::Int64(stamps)) => {
-            shifted(stamps, at_right, intervals, at_left, subtract, base, rows)?
-        }
-        _ => return Ok(None),
-    };
-    let (out, validity) = out;
-    finish(returns, Data::Int64(out.into()), validity)
-}
-
-/// Each timestamp moved by the interval beside it, with the timestamps and the intervals each
-/// read through their own mapping.
-fn shifted<S, I>(
-    stamps: &[i64],
-    at_stamp: S,
-    intervals: &[(i32, i32, i64)],
-    at_interval: I,
-    subtract: bool,
-    base: Validity,
-    rows: usize,
-) -> Result<(Vec<i64>, Validity)>
-where
-    S: Fn(usize) -> usize,
-    I: Fn(usize) -> usize,
-{
-    let sign = if subtract { -1 } else { 1 };
-    let mut out = vec![0i64; rows];
-    let validity = over_valid(rows, base, |index| {
-        let (months, days, micros) = intervals[at_interval(index)];
-        out[index] = datetime::shifted_stamp(
-            stamps[at_stamp(index)],
-            i64::from(months) * sign,
-            i64::from(days) * sign,
-            i128::from(micros) * i128::from(sign),
-        )?;
-        Ok(())
-    })?;
-    Ok((out, validity))
-}
-
-/// `||`, where both sides are already strings.
-fn concat_of(left: &Vector, right: &Vector, returns: &LogicalType) -> Result<Option<Vector>> {
-    if !matches!(returns, LogicalType::Varchar)
-        || !matches!(left.logical_type(), LogicalType::Varchar)
-        || !matches!(right.logical_type(), LogicalType::Varchar)
-    {
-        return Ok(None);
-    }
-    by_form!(left, right, concat_runs, left, right, returns)
-}
-
-/// The `||` loop itself, once per form pairing.
-fn concat_runs<L, R>(
-    one: &Data,
-    at_left: L,
-    other: &Data,
-    at_right: R,
-    left: &Vector,
-    right: &Vector,
-    returns: &LogicalType,
-) -> Result<Option<Vector>>
-where
-    L: Fn(usize) -> usize,
-    R: Fn(usize) -> usize,
-{
-    let (Data::Varlen(a), Data::Varlen(b)) = (one, other) else {
-        return Ok(None);
-    };
-    let rows = left.len();
-    let base = nulls_of(left).and(&nulls_of(right), rows);
-    let mut joined = String::new();
-    let out = each_string(rows, &base, |index, into| {
-        joined.clear();
-        joined.push_str(a.get(at_left(index)).unwrap_or_default());
-        joined.push_str(b.get(at_right(index)).unwrap_or_default());
-        into.push(&joined);
-    });
-    finish(returns, Data::Varlen(out), base.normalize(rows))
-}
-
-/// The four `LIKE` spellings, against a pattern that is the same on every row.
-///
-/// A pattern that varies per row is possible in SQL and is vanishingly rare, and it falls through
-/// to the row at a time path where it is counted. Everything that matters is a literal.
-///
-/// The text is read through an index mapping and not straight out of a slice, for the reason given
-/// on `by_form!`: a dictionary encoded column is the normal shape of a string column read out of
-/// Parquet, and every string column in the published ClickBench file is one. Asking for a flat
-/// vector here meant the real file never reached this loop at all. That was #288, and it cost six
-/// times the whole predicate.
-fn like_of(
-    name: &str,
-    prepared: Option<&Like>,
-    text: &Vector,
-    pattern: &Vector,
-    returns: &LogicalType,
-    rows: usize,
-) -> Result<Option<Vector>> {
-    if !matches!(returns, LogicalType::Boolean) {
-        return Ok(None);
-    }
-    // A pipeline that was built from a plan has already compiled this, and one that was not
-    // compiles it here for the whole vector, which is still the difference between ClickBench
-    // query 21 doing a substring search per row and doing four allocations and a backtracking walk.
-    let held;
-    let like = match prepared {
-        Some(like) => like,
-        None => {
-            let Some(Value::Varchar(spelling)) = pattern.constant_value() else {
-                return Ok(None);
-            };
-            let Some(built) = Like::of(name, spelling) else {
-                return Ok(None);
-            };
-            held = built;
-            &held
-        }
-    };
-    let base = nulls_of(text).and(&nulls_of(pattern), rows);
-    if let Some((codes, dictionary)) = text.shared_dictionary_parts()
-        && let Some(span) = like.ranked(dictionary)?
-    {
-        return like_ranked(dictionary, codes, span, like.negated, base, rows, returns);
-    }
-    if let Some((codes, dictionary)) = text.stable_dictionary_parts() {
-        return like_stable(dictionary, codes, like, base, rows, returns);
-    }
-    // Codes that are not stable still name the right values of the dictionary they come with, and
-    // the memo is kept against that one dictionary, so a demoted column whose parts all point into
-    // the file's dictionary is answered once per value for the query like a stable one. Without
-    // this `movie_info.info` copied every row's string to search it, a third of JOB 19a and 24a.
-    if let Some((codes, dictionary)) = text.shared_dictionary_parts()
-        && dictionary.form() == Form::StringView
-        && codes.len() >= rows
-    {
-        return like_stable(dictionary, codes, like, base, rows, returns);
-    }
-    match text.form() {
-        Form::Flat => {
-            let Some(Data::Varlen(column)) = text.data() else {
-                return Ok(None);
-            };
-            if column.len() >= rows {
-                if let Some(hits) = like_laid(column, like, &base, rows) {
-                    return like_answered(&hits, |index| index, like, &base, rows, returns);
-                }
-                let text = |index: usize| Ok(column.bytes(index).unwrap_or_default());
-                if let Some(done) = like_joined(text, like, &base, rows, returns)? {
-                    return Ok(Some(done));
-                }
-            }
-            like_run(column, identity, like, base, rows, returns)
-        }
-        Form::Dictionary | Form::Rle => {
-            let Some((codes, values)) = text.positions() else {
-                return Ok(None);
-            };
-            if codes.len() < rows {
-                return Ok(None);
-            }
-            let Some(Data::Varlen(column)) = values.data() else {
-                return like_vector_run(values, &codes, like, base, rows, returns);
-            };
-            // Every code is inside the dictionary because `Vector::dictionary` checks that on the
-            // way in, so the gather indexes without a bound of its own.
-            if column.len() < rows {
-                return like_over(column, &codes, like, base, rows, returns);
-            }
-            if let Some(hits) = like_laid(column, like, &base, rows) {
-                let at = |index: usize| codes[index] as usize;
-                return like_answered(&hits, at, like, &base, rows, returns);
-            }
-            let text = |index: usize| Ok(column.bytes(codes[index] as usize).unwrap_or_default());
-            if let Some(done) = like_joined(text, like, &base, rows, returns)? {
-                return Ok(Some(done));
-            }
-            let at = move |index: usize| codes[index] as usize;
-            like_run(column, at, like, base, rows, returns)
-        }
-        // There is no constant arm and there cannot be a useful one. This function needs the pattern
-        // to be constant to get this far, so a constant text here would be a call whose every
-        // argument is constant, and `call` answers one of those in a single row before it reaches
-        // any of this.
-        _ => Ok(None),
-    }
-}
-
-/// A `LIKE` whose pattern has been looked at, which is everything about the call bar the text.
-///
-/// This is what [`crate::prepare`] lifts out of the per chunk path. It is small, and what it saves
-/// per chunk is the walk over the spelling, the four allocations the walk can make and, for the
-/// case folding spellings, a `to_lowercase` of the pattern.
-#[derive(Debug)]
-pub(crate) struct Like {
-    /// The pattern, already folded to lower case where `fold_case` is set.
-    compiled: Pattern,
-    /// Whether the match ignores case, which is the `*` in the spelling.
-    fold_case: bool,
-    /// Whether the answer is inverted, which is the `!` in the spelling.
-    negated: bool,
-    stable: OnceLock<StableLike>,
-    /// The ranks a prefix covers in the last sorted dictionary asked about, with that dictionary.
-    /// See [`Like::ranked`].
-    ranked: Mutex<Option<(Arc<Vector>, usize, usize)>>,
-}
-
-/// How many dictionary values one decision of the stable memo covers.
-///
-/// It is what the native format puts in a payload block, so deciding a group reads one block of the
-/// dictionary and reads all of it, in the order it decodes to. A dictionary that groups its values
-/// some other way still gets the locality, since what this is really buying is a run of consecutive
-/// values rather than a scatter, and it is a whole number of words either way.
-const LIKE_GROUP: usize = 1024;
-
-/// A `LIKE` answered once per distinct value, for a dictionary that outlives the chunk.
-///
-/// The memo used to be a byte a value holding unknown, no or yes, and the row loop probed it at a
-/// random position once a row. On ClickBench `URL` that is a byte array of 18.3 million probed a
-/// hundred million times, and eighteen megabytes across a dozen threads does not stay in the last
-/// level cache, so the loop was paying a miss a row to answer a question it had already answered.
-/// The substring search was not the cost: the same query with a pattern that matches nothing, and
-/// the same query written as a prefix, both cost what `%google%` costs to the hundredth of a
-/// second.
-///
-/// So the memo is two bits a value, one saying the value has been decided and one holding what was
-/// decided, which is 4.6 MB for `URL` against the eighteen a byte a value took. Both bits live in
-/// the same word of thirty two values, so the row loop reads one word and reads it once, and a
-/// reader that sees the decided bit is looking at the answer that was written with it.
-///
-/// The memo also decides a whole group at a time rather than a value at a time. Deciding a group is
-/// a walk over 1,024 consecutive dictionary values, which is one payload block read in the order it
-/// decodes to rather than a scatter across a gigabyte of them.
-///
-/// A group is only worth deciding whole where the chunk asking is a scan rather than what a
-/// selective filter left behind. A chunk of ten rows that happen to point at ten distant values has
-/// no use for the ten thousand values either side of them, so it decides the ten. The rule is the
-/// chunk holding fewer rows than a group and its undecided values being spread thin over the
-/// groups they fall in, which is a guess about intent and not a fact about the query. Both ways
-/// read a block once for the call, so a wrong guess costs searches and never kept memory.
-///
-/// Two threads can decide the same value at the same time, or one a value and the other its group.
-/// They walk the same values with the same pattern and reach the same answer, so the race is
-/// benign: the group write and the single value write agree wherever they overlap, and neither can
-/// clear a bit the other set. Two threads never decide the same group at once, since the second
-/// waits for the first and then finds the group decided. A decision is one `fetch_or` carrying
-/// both bits, released by the thread that made it and acquired by the thread that skips the walk
-/// because of it.
-#[derive(Debug)]
-struct StableLike {
-    dictionary: Arc<Vector>,
-    /// Two bits a value, the low one of the pair saying the value was decided and the high one
-    /// saying it matched, packed thirty two values to the word.
-    state: Vec<AtomicU64>,
-    /// Held by the thread deciding a group, one lock a group.
-    deciding: Vec<Mutex<()>>,
-}
-
-/// How much more than the values asked about a group walk may search before a sparse chunk decides
-/// only those values. A walk reads its values in order out of a block it decodes once and a visit
-/// sorts and looks each one up, so the walk gets some room.
-const SPARSE_LIKE: usize = 8;
-
-/// How few of a group's values a sparse chunk can ask about before a pattern that is one run of
-/// bytes decides the whole group in place. On JOB 14b the titles `kind_id` and the year leave are
-/// about a hundred to a group, and copying each out to search them cost more than searching the
-/// group's block where it lies.
-const CROWDED: usize = 16;
-
-/// The values the last sparse chunk on this thread copied out of a dictionary, laid end to end.
-///
-/// `title LIKE '%murder%' OR title LIKE '%Murder%' OR title LIKE '%Mord%'` on JOB 14b asks each
-/// arm about the same few titles of a chunk, and every arm copied them out again, which was a third
-/// of the query. An arm asked about values the last one copied searches that copy instead, and
-/// decides all of them, which is more than it was asked but never wrong.
-struct Gathered {
-    dictionary: Weak<Vector>,
-    once: bool,
-    /// The values the copy was made for, in ascending order, where `visited` is in the order the
-    /// source handed them over.
-    asked: Vec<usize>,
-    visited: Vec<usize>,
-    joined: Vec<u8>,
-    ends: Vec<usize>,
-}
-
-thread_local! {
-    static GATHERED: RefCell<Option<Gathered>> = const { RefCell::new(None) };
-}
-
-/// Whether every value of `wanted` is in `asked`, both in ascending order.
-fn covers(asked: &[usize], wanted: &[usize]) -> bool {
-    if wanted.len() > asked.len() {
-        return false;
-    }
-    let mut at = 0;
-    wanted.iter().all(|&code| {
-        at += asked[at..].partition_point(|&seen| seen < code);
-        asked.get(at) == Some(&code)
-    })
-}
-
-/// How many dictionary values one word of the memo holds, at two bits each.
-const MEMO_VALUES: usize = 32;
-
-/// The low bit of every pair in a word, which is set for each value decided.
-const DECIDED: u64 = 0x5555_5555_5555_5555;
-
-impl StableLike {
-    /// The word `code` lives in and how far into it the pair of bits sits.
-    fn slot(code: usize) -> (usize, usize) {
-        (code / MEMO_VALUES, code % MEMO_VALUES * 2)
-    }
-
-    /// Whether `code` matches, or `None` where nothing has decided it yet.
-    ///
-    /// One load for both bits, which is the whole point of packing them together: this runs once a
-    /// row over a memo too big to stay in the last level cache, so a second array would be a second
-    /// miss for a question the first one already answered.
-    fn peek(&self, code: usize) -> Option<bool> {
-        let (index, shift) = Self::slot(code);
-        let word = self.state.get(index)?.load(Ordering::Acquire);
-        ((word >> shift) & 1 == 1).then(|| (word >> (shift + 1)) & 1 == 1)
-    }
-
-    /// Decides every value of the group holding `code`, which reads one payload block in order.
-    ///
-    /// The walk goes through [`Vector::sweep_text`] rather than reading a value at a time, and that
-    /// is the whole reason the group exists. A dictionary that reads out of a file decodes a block
-    /// to answer for any value in it, and the reader that answers one value at a time has to keep
-    /// every block it decoded, so a walk of the whole dictionary ends up holding the whole
-    /// dictionary decoded: 4.2 GB for ClickBench `URL`, none of it read twice. A sweep hands the
-    /// block over for the length of the call and drops it, so what is left behind is the two bits a
-    /// value written here.
-    ///
-    /// The answers go into a buffer and are written a word at a time at the end rather than as they
-    /// are decided, because a sweep may hand over less than a group at a time and the buffer is 256
-    /// bytes. Nothing reads a bit before it is written, since a thread that finds the value
-    /// undecided walks it itself.
-    ///
-    /// A thread landing on a group another is deciding waits for it rather than decoding the same
-    /// block again. The lock is the group's own and covers no block, so nothing is kept past the
-    /// call. Without it ClickBench q21 to q23 decoded six to twelve in a hundred blocks twice on
-    /// eight threads, since the threads scan neighbouring parts that ask about the same groups.
-    ///
-    /// A small chunk whose values crowd into few groups walks the group too. Small chunks used to
-    /// read the one value they asked about a value at a time, and on a filter that leaves a few
-    /// rows a chunk that is every chunk of the query, so the blocks they kept added up to 237 MB of
-    /// ClickBench q22. A small chunk spread thin goes to [`Self::decide_codes`] instead, which
-    /// reads a block once for the call the way this does.
-    fn decide_group(&self, code: usize, like: &Like, characters: &mut Vec<char>) -> Result<()> {
-        let first = code / LIKE_GROUP * LIKE_GROUP;
-        let last = (first + LIKE_GROUP).min(self.dictionary.len());
-        // A thread that failed or panicked deciding the group left it undecided, so this one
-        // decides it.
-        let _deciding = self
-            .deciding
-            .get(first / LIKE_GROUP)
-            .ok_or_else(|| Error::internal("a stable dictionary code is out of range"))?
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if self.decided(first, last) || self.ruled_out(first, last, like)? {
-            return Ok(());
-        }
-        let mut bits = [0_u64; LIKE_GROUP / MEMO_VALUES];
-        let mut at = first;
-        // One search over the group's values laid end to end, for the reason on `like_joined`: a
-        // name is fifteen bytes and starting a search costs more than running it over them.
-        if let Some(joined_like) = Joined::of(like) {
-            let mut held = vec![false; last - first];
-            // A source that keeps its values laid end to end is searched where they lie, and only
-            // one that does not has them copied into one buffer first.
-            while at < last {
-                let found = self.dictionary.sweep_text_runs(at, last, &mut |from, run, ends| {
-                    joined_like.search(run, ends, &mut held[from - first..]);
-                    Ok(())
-                })?;
-                let Some(stopped) = found else { break };
-                if stopped <= at {
-                    return Err(Error::internal("a dictionary sweep did not move"));
-                }
-                at = stopped;
-            }
-            let copied = at;
-            let mut joined = Vec::new();
-            let mut ends = Vec::with_capacity(last - at);
-            while at < last {
-                let stopped = self.dictionary.sweep_text(at, last, &mut |index, text: &[u8]| {
-                    // A value the sweep passes over is an empty string, which matches nothing.
-                    while ends.len() < index - copied {
-                        ends.push(joined.len());
-                    }
-                    joined.extend_from_slice(text);
-                    ends.push(joined.len());
-                    Ok(())
-                })?;
-                if stopped <= at {
-                    return Err(Error::internal("a dictionary sweep did not move"));
-                }
-                at = stopped;
-            }
-            joined_like.search(&joined, &ends, &mut held[copied - first..]);
-            for (index, held) in held.into_iter().enumerate() {
-                let (word, shift) = Self::slot(index);
-                bits[word] |= (1 | u64::from(held != like.negated) << 1) << shift;
-            }
-            at = last;
-        }
-        while at < last {
-            let stopped =
-                self.dictionary.sweep_text(at, last, &mut |index: usize, text: &[u8]| {
-                    let held = like.holds_loan(text, characters)?;
-                    let (word, shift) = Self::slot(index - first);
-                    bits[word] |= (1 | u64::from(held) << 1) << shift;
-                    Ok(())
-                })?;
-            if stopped <= at {
-                return Err(Error::internal("a dictionary sweep did not move"));
-            }
-            at = stopped;
-        }
-        for (step, word) in bits.iter().take((last - first).div_ceil(MEMO_VALUES)).enumerate() {
-            self.word(first / MEMO_VALUES + step)?.fetch_or(*word, Ordering::Release);
-        }
-        Ok(())
-    }
-
-    /// Decides the values at `codes`, which rise and repeat nothing, and none of the values around
-    /// them.
-    ///
-    /// This is for a chunk that a selective read left behind, such as the rows of `name` a join has
-    /// already narrowed to 42 thousand of its 4 million. Their codes land about ten to a group, so
-    /// deciding each group whole searches a hundred values for every one asked about, which on JOB
-    /// 20b was 117 ms of a query whose other scans took 40. The values are read through
-    /// [`Vector::visit_text`], which decodes each block once for the call and leaves keeping it to
-    /// the source, so this does not bring back the per value reads that kept 237 MB of ClickBench
-    /// q22 alive. A group the stored signature rules out is still decided whole, since that costs
-    /// no decoding at all.
-    fn decide_codes(&self, codes: &[u32], like: &Like, characters: &mut Vec<char>) -> Result<()> {
-        // A pattern that is one run of bytes is searched for about what decoding the values costs,
-        // so deciding a whole group it comes back to is at most one more read of its block, and no
-        // block has to be kept for it. Any other pattern costs many decodes a value, which is what
-        // JOB 20b above paid, so it decides only what it is asked and leaves keeping to the source.
-        let once = !like.fold_case
-            && matches!(
-                like.compiled,
-                Pattern::Exact(_) | Pattern::Prefix(_) | Pattern::Suffix(_) | Pattern::Contains(_)
-            );
-        let mut wanted = Vec::with_capacity(codes.len());
-        let mut at = 0;
-        while at < codes.len() {
-            let first = codes[at] as usize / LIKE_GROUP * LIKE_GROUP;
-            let upto =
-                at + codes[at..].partition_point(|&code| (code as usize) < first + LIKE_GROUP);
-            let last = (first + LIKE_GROUP).min(self.dictionary.len());
-            if once && ((upto - at) * CROWDED >= LIKE_GROUP || self.touched(first, last)) {
-                // A group a chunk asks about this many values of, or one an earlier chunk read
-                // already, is searched where it lies, the way a scan's group is, rather than
-                // copied out a value at a time.
-                self.decide_group(first, like, characters)?;
-            } else if !self.ruled_out(first, last, like)? {
-                wanted.extend(codes[at..upto].iter().map(|&code| code as usize));
-            }
-            at = upto;
-        }
-        // The values are copied end to end and searched once, for the reason on `like_joined`.
-        // Asking a value at a time started a search per title on JOB 14b, and starting them was a
-        // third of the query.
-        if let Some(joined_like) = Joined::of(like) {
-            if wanted.is_empty() {
-                return Ok(());
-            }
-            return GATHERED.with(|gathered| {
-                let mut gathered = gathered.borrow_mut();
-                let reused = gathered.as_ref().is_some_and(|gathered| {
-                    Weak::ptr_eq(&gathered.dictionary, &Arc::downgrade(&self.dictionary))
-                        && gathered.once == once
-                        && covers(&gathered.asked, &wanted)
-                });
-                if !reused {
-                    let (mut joined, mut ends) = (Vec::new(), Vec::with_capacity(wanted.len()));
-                    let mut visited = Vec::with_capacity(wanted.len());
-                    let mut gather = |at: usize, text: &[u8]| {
-                        joined.extend_from_slice(text);
-                        ends.push(joined.len());
-                        visited.push(wanted[at]);
-                        Ok(())
-                    };
-                    if once {
-                        self.dictionary.visit_text_once(&wanted, &mut gather)?;
-                    } else {
-                        let codes = wanted.iter().map(|&code| code as u32).collect::<Vec<_>>();
-                        self.dictionary.visit_text(&codes, &mut gather)?;
-                    }
-                    *gathered = Some(Gathered {
-                        dictionary: Arc::downgrade(&self.dictionary),
-                        once,
-                        asked: wanted.clone(),
-                        visited,
-                        joined,
-                        ends,
-                    });
-                }
-                let Some(gathered) = gathered.as_ref() else {
-                    return Err(Error::internal("the gathered values are missing"));
-                };
-                let mut held = vec![false; gathered.ends.len()];
-                joined_like.search(&gathered.joined, &gathered.ends, &mut held);
-                for (&code, held) in gathered.visited.iter().zip(held) {
-                    let (index, shift) = Self::slot(code);
-                    let pair = (1 | u64::from(held != like.negated) << 1) << shift;
-                    self.word(index)?.fetch_or(pair, Ordering::Release);
-                }
-                Ok(())
-            });
-        }
-        let mut decide = |at: usize, text: &[u8]| {
-            let held = like.holds_loan(text, characters)?;
-            let (index, shift) = Self::slot(wanted[at]);
-            self.word(index)?.fetch_or((1 | u64::from(held) << 1) << shift, Ordering::Release);
-            Ok(())
-        };
-        if once {
-            self.dictionary.visit_text_once(&wanted, &mut decide)
-        } else {
-            let codes = wanted.iter().map(|&code| code as u32).collect::<Vec<_>>();
-            self.dictionary.visit_text(&codes, &mut decide)
-        }
-    }
-
-    /// Whether every value from `first` to `last` is decided already.
-    fn decided(&self, first: usize, last: usize) -> bool {
-        (first..last).step_by(MEMO_VALUES).all(|at| {
-            let mask = DECIDED >> (64 - 2 * (last - at).min(MEMO_VALUES));
-            self.state[at / MEMO_VALUES].load(Ordering::Acquire) & mask == mask
-        })
-    }
-
-    /// Whether some value from `first` to `last` is decided already, which means an earlier chunk
-    /// read this group's block for a few of its values.
-    ///
-    /// A group a cheap pattern is asked about a second time is decided whole, so that its block is
-    /// read at most twice and no chunk after that reads it at all. Deciding only the values asked about each time read
-    /// the same block again for every chunk that landed in it, and the source kept the block to
-    /// make that cheap: on ClickBench q23 that was 86 MB of `Title` and `URL` held for a filter
-    /// whose answers are two bits a value.
-    ///
-    /// The whole group is searched in its block rather than copied out first. Copying it cost JOB
-    /// 14b 934 thousand titles a run to decide the 99 thousand its year and kind leave, since its
-    /// chunks come back to the same groups, and the copy was most of the query.
-    fn touched(&self, first: usize, last: usize) -> bool {
-        self.state[first / MEMO_VALUES..last.div_ceil(MEMO_VALUES)]
-            .iter()
-            .any(|word| word.load(Ordering::Acquire) != 0)
-    }
-
-    /// Whether the stored signature proves no value from `first` to `last` holds the pattern, in
-    /// which case the whole group is marked decided with the answer that proof gives, which is the
-    /// negated one for `NOT LIKE`, without decoding its payload.
-    ///
-    /// Every piece of literal text in the pattern has to be somewhere in a value that matches, so
-    /// one piece the signature rules out is enough. Asking only about `%abc%` left the pattern
-    /// `'%Downey%Robert%'` of JOB 6d decoding all four million names to find the two it keeps.
-    fn ruled_out(&self, first: usize, last: usize, like: &Like) -> Result<bool> {
-        if like.fold_case {
-            return Ok(false);
-        }
-        let pieces: Vec<&[u8]> = match &like.compiled {
-            Pattern::Contains(finder) => vec![finder.needle()],
-            Pattern::Segments(split) => {
-                let ends = [split.prefix.as_bytes(), split.suffix.as_bytes()];
-                split.middles.iter().map(memmem::Finder::needle).chain(ends).collect()
-            }
-            Pattern::Exact(text) | Pattern::Prefix(text) | Pattern::Suffix(text) => {
-                vec![text.as_bytes()]
-            }
-            Pattern::General(_) => return Ok(false),
-        };
-        let mut absent = false;
-        for piece in pieces.into_iter().filter(|piece| piece.len() >= 4) {
-            if !self.dictionary.text_block_might_contain(first, piece)? {
-                absent = true;
-                break;
-            }
-        }
-        if !absent {
-            return Ok(false);
-        }
-        let word = if like.negated { u64::MAX } else { 0x5555_5555_5555_5555 };
-        for step in 0..(last - first).div_ceil(MEMO_VALUES) {
-            let remaining = (last - first - step * MEMO_VALUES).min(MEMO_VALUES);
-            let mask =
-                if remaining == MEMO_VALUES { u64::MAX } else { (1_u64 << (remaining * 2)) - 1 };
-            self.word(first / MEMO_VALUES + step)?.fetch_or(word & mask, Ordering::Release);
-        }
-        Ok(true)
-    }
-
-    /// The word of the memo at `index`.
-    fn word(&self, index: usize) -> Result<&AtomicU64> {
-        self.state
-            .get(index)
-            .ok_or_else(|| Error::internal("a stable dictionary code is out of range"))
-    }
-}
-
-impl Like {
-    /// The call `name` spells against `spelling`, or `None` when the name is not a `LIKE`.
-    pub(crate) fn of(name: &str, spelling: &str) -> Option<Self> {
-        let (fold_case, negated) = match name {
-            "~~" => (false, false),
-            "!~~" => (false, true),
-            "~~*" => (true, false),
-            "!~~*" => (true, true),
-            _ => return None,
-        };
-        // Folding the pattern here rather than per chunk is the same answer, because the loop folds
-        // the text on both paths and a fold of a fold is a fold.
-        let folded;
-        let spelling = if fold_case {
-            folded = spelling.to_lowercase();
-            &folded
-        } else {
-            spelling
-        };
-        Some(Self {
-            compiled: Pattern::compile(spelling),
-            fold_case,
-            negated,
-            stable: OnceLock::new(),
-            ranked: Mutex::new(None),
-        })
-    }
-
-    /// The ranks of the values a prefix pattern holds in `dictionary`, from the first to one past
-    /// the last, or `None` for any other pattern or a dictionary that does not know its order.
-    ///
-    /// The values that start with `abc` are the values from `abc` up to but not including `abd`,
-    /// because the order is the byte order, so `LIKE 'abc%'` is two searches of the order and then
-    /// a rank against two bounds a row. Asking the dictionary for the text of each row cost JOB 17a
-    /// a lookup in a global dictionary of four million names per row of `name`. The two bounds are
-    /// kept for the dictionary they were found in, which on a stored column is the same one for
-    /// every part of the scan.
-    fn ranked(&self, dictionary: &Arc<Vector>) -> Result<Option<(usize, usize)>> {
-        let Pattern::Prefix(prefix) = &self.compiled else { return Ok(None) };
-        if self.fold_case {
-            return Ok(None);
-        }
-        let Some(ranks) = dictionary.ranks() else { return Ok(None) };
-        if dictionary.code_ranks().is_none() {
-            return Ok(None);
-        }
-        let mut held =
-            self.ranked.lock().map_err(|_| Error::internal("a LIKE memo was poisoned"))?;
-        if let Some((known, first, past)) = &*held
-            && Arc::ptr_eq(known, dictionary)
-        {
-            return Ok(Some((*first, *past)));
-        }
-        let (first, _) = crate::peel::below(dictionary, ranks, prefix.as_bytes())?;
-        let past = match successor(prefix.as_bytes()) {
-            Some(next) => crate::peel::below(dictionary, ranks, &next)?.0,
-            None => ranks,
-        };
-        *held = Some((Arc::clone(dictionary), first, past));
-        Ok(Some((first, past)))
-    }
-
-    /// Whether the string at `position` matches, negation included.
-    ///
-    /// One place rather than one per loop, because the two loops below differ in what they walk and
-    /// not in what they decide, and `characters` is the buffer the general walk reuses so that a
-    /// chunk costs one allocation and not one per value.
-    fn holds_at(&self, column: &StringColumn, position: usize, characters: &mut Vec<char>) -> bool {
-        if !self.fold_case && !matches!(self.compiled, Pattern::General(_)) {
-            let text = column.bytes(position).unwrap_or_default();
-            return self.compiled.holds_bytes(text) != self.negated;
-        }
-        let text = column.get(position).unwrap_or_default();
-        // `str::to_lowercase` and not a character by character fold, for the same reason the
-        // `lower` kernel uses it: the two functions disagree about a final sigma, and the oracle
-        // this is checked against calls the string one.
-        let folded = if self.fold_case { Some(text.to_lowercase()) } else { None };
-        let text = folded.as_deref().unwrap_or(text);
-        self.compiled.holds(text, characters) != self.negated
-    }
-
-    fn holds_vector(
-        &self,
-        vector: &Vector,
-        position: usize,
-        characters: &mut Vec<char>,
-    ) -> Result<bool> {
-        if !self.fold_case && !matches!(self.compiled, Pattern::General(_)) {
-            let text = vector.try_bytes_at(position)?.unwrap_or_default();
-            return Ok(self.compiled.holds_bytes(text) != self.negated);
-        }
-        let text = vector.try_text_at(position)?.unwrap_or_default();
-        let folded = if self.fold_case { Some(text.to_lowercase()) } else { None };
-        let text = folded.as_deref().unwrap_or(text);
-        Ok(self.compiled.holds(text, characters) != self.negated)
-    }
-
-    /// The same answer for a value already in hand rather than one to be read out of a vector.
-    ///
-    /// What a sweep hands over is bytes on loan, so this is [`Self::holds_vector`] with the read
-    /// taken out of it, including the reason the two halves are there: a pattern that neither folds
-    /// case nor needs characters never looks at whether the bytes are UTF-8, and the two that do
-    /// raise the same conversion error reading a value out of a vector raises.
-    fn holds_loan(&self, text: &[u8], characters: &mut Vec<char>) -> Result<bool> {
-        if !self.fold_case && !matches!(self.compiled, Pattern::General(_)) {
-            return Ok(self.compiled.holds_bytes(text) != self.negated);
-        }
-        let text = std::str::from_utf8(text)
-            .map_err(|error| Error::conversion(format!("invalid UTF-8 in VARCHAR: {error}")))?;
-        let folded = if self.fold_case { Some(text.to_lowercase()) } else { None };
-        let text = folded.as_deref().unwrap_or(text);
-        Ok(self.compiled.holds(text, characters) != self.negated)
-    }
-}
-
-/// The `LIKE` loop itself, once per form the text can arrive in.
-///
-/// The mapping is a generic parameter for the reason spelled out on [`by_form`], which is that a
-/// function pointer here is an indirect call per row and this loop is one of the two or three that
-/// ClickBench spends real time in.
-fn like_run<A: Fn(usize) -> usize>(
-    column: &StringColumn,
-    at: A,
-    like: &Like,
-    base: Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    let mut out = vec![false; rows];
-    // A prefix is decided on the length and the first four bytes, which every view holds whether
-    // the string is in it or in the arena, and only a row they agree with is read from the arena.
-    // TPC-H q20 asks `p_name LIKE 'forest%'` of the two hundred thousand parts twice, and a call to
-    // compare bytes for each of them was a fifth of the query. The four bytes are compared as one
-    // number under a mask, because a slice of a length known only at run time is compared by a call
-    // to `memcmp`, and that call was still made on every row.
-    if let (false, Pattern::Prefix(prefix)) = (like.fold_case, &like.compiled) {
-        let prefix = prefix.as_bytes();
-        let views = column.views();
-        let head = prefix.len().min(4);
-        let (mut wanted, mut keep) = ([0u8; 4], [0u8; 4]);
-        wanted[..head].copy_from_slice(&prefix[..head]);
-        keep[..head].fill(u8::MAX);
-        let (wanted, keep) = (u32::from_ne_bytes(wanted), u32::from_ne_bytes(keep));
-        // With no null to skip the length and the first four bytes are one pass with no branch in
-        // it, and the arena is read in a second pass only at the rows they agree with. The loop
-        // below asked both of every row with the arena read between them, so a row was a call and
-        // a few branches, and q20, which asks this of all 200,000 parts twice at SF1, spent about
-        // forty instructions a row more than it does here.
-        if matches!(base, Validity::AllValid) && !prefix.is_empty() {
-            for (index, slot) in out.iter_mut().enumerate() {
-                *slot = views.get(at(index)).is_some_and(|view| {
-                    (view.len() >= prefix.len())
-                        & (u32::from_ne_bytes(view.prefix()) & keep == wanted)
-                });
-            }
-            if prefix.len() > 4 {
-                for (index, slot) in out.iter_mut().enumerate() {
-                    if *slot {
-                        *slot =
-                            column.bytes(at(index)).is_some_and(|text| text.starts_with(prefix));
-                    }
-                }
-            }
-            if like.negated {
-                for slot in &mut out {
-                    *slot = !*slot;
-                }
-            }
-            return finish(returns, Data::Bool(out.into()), base);
-        }
-        let validity = over_valid(rows, base, |index| {
-            let at = at(index);
-            let held = views.get(at).is_some_and(|view| {
-                view.len() >= prefix.len()
-                    && u32::from_ne_bytes(view.prefix()) & keep == wanted
-                    && (prefix.len() <= 4
-                        || column.bytes(at).is_some_and(|text| text.starts_with(prefix)))
-            }) || (prefix.is_empty() && views.get(at).is_none());
-            out[index] = held != like.negated;
-            Ok(())
-        })?;
-        return finish(returns, Data::Bool(out.into()), validity);
-    }
-    let mut characters: Vec<char> = Vec::new();
-    let validity = over_valid(rows, base, |index| {
-        out[index] = like.holds_at(column, at(index), &mut characters);
-        Ok(())
-    })?;
-    finish(returns, Data::Bool(out.into()), validity)
-}
-
-/// A substring `LIKE` over a chunk, found by one search over the chunk's strings laid end to end
-/// rather than by one search a string.
-///
-/// A name in IMDb is fifteen bytes, and a search over fifteen bytes is nearly all the cost of
-/// starting one: `memmem` looks at the length, picks a strategy and sets up its vector registers
-/// before it reads a byte. JOB 6a asks `name LIKE '%Downey%Robert%'` of 4.2 million names and was
-/// paying that setup 4.2 million times, 700 ms of CPU, for two rows. Copying the chunk into one
-/// buffer costs a `memcpy` a string, and then the search runs at the speed it runs over a page of
-/// text, stopping only where the needle is.
-///
-/// A match found this way can run across the end of one string into the next. That string has no
-/// match starting at or after the one found, since any such match would end later still, so the
-/// search goes on from the start of the next string either way, and a string with a match is not
-/// searched again. A pattern of several pieces searches for its longest middle piece and asks the
-/// whole pattern only of the strings that hold it.
-///
-/// `None` is every pattern this does not speed up, which is anything with no middle piece to look
-/// for or that folds case, and those take the loop a string at a time.
-fn like_joined<'a>(
-    text: impl Fn(usize) -> Result<&'a [u8]>,
-    like: &Like,
-    base: &Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    let Some(joined_like) = Joined::of(like) else { return Ok(None) };
-    if matches!(base, Validity::AllInvalid) {
-        return Ok(None);
-    }
-    // Sized once, because growing it as it went copied what was already joined every time it
-    // doubled, and for the people a JOB 6d chunk names that was as much again as the join itself.
-    let total = (0..rows).map(|index| text(index).map(<[u8]>::len)).sum::<Result<usize>>()?;
-    let mut joined = Vec::with_capacity(total);
-    let mut ends = Vec::with_capacity(rows);
-    for index in 0..rows {
-        joined.extend_from_slice(text(index)?);
-        ends.push(joined.len());
-    }
-    let mut out = vec![false; rows];
-    joined_like.search(&joined, &ends, &mut out);
-    // A null row answers false underneath its null, which is what the loop a string at a time
-    // leaves there, so the two give the same bytes and not only the same values.
-    for (index, slot) in out.iter_mut().enumerate() {
-        *slot =
-            (*slot != like.negated) && !matches!(base, Validity::Mask(mask) if !mask.get(index));
-    }
-    finish(returns, Data::Bool(out.into()), base.clone().normalize(rows))
-}
-
-/// [`like_joined`] for every value of a column whose strings already sit end to end in its arena,
-/// which is a page as a scan lays it out, so the search runs over the page and nothing is copied.
-///
-/// The copy was most of what JOB 27a spent on `company_name.name LIKE '%Film%'`, a `memcpy` a name
-/// for 235 thousand names a pattern, where the search itself stops only at the names that match.
-/// The answer is a value of the column a row, for the caller to read at its rows, and it is only
-/// worth it where the rows read most of the column, as a filter that kept most of a chunk does.
-/// `None` for a pattern [`like_joined`] does not speed up, for a column laid out any other way and
-/// for one whose rows are a few of its values.
-fn like_laid(
-    column: &StringColumn,
-    like: &Like,
-    base: &Validity,
-    rows: usize,
-) -> Option<Vec<bool>> {
-    if matches!(base, Validity::AllInvalid) || rows * 2 < column.len() {
-        return None;
-    }
-    let joined = Joined::of(like)?;
-    let mut ends = Vec::new();
-    let run = column.laid_end_to_end(&mut ends)?;
-    let mut hits = vec![false; ends.len()];
-    joined.search(run, &ends, &mut hits);
-    Some(hits)
-}
-
-/// The answer of [`like_laid`] at each of `rows` rows, row `index` reading value `at(index)`.
-///
-/// A null row answers false underneath its null, as [`like_joined`] leaves it.
-fn like_answered(
-    hits: &[bool],
-    at: impl Fn(usize) -> usize,
-    like: &Like,
-    base: &Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    let out: Vec<bool> = (0..rows)
-        .map(|index| {
-            (hits[at(index)] != like.negated)
-                && !matches!(base, Validity::Mask(mask) if !mask.get(index))
-        })
-        .collect();
-    finish(returns, Data::Bool(out.into()), base.clone().normalize(rows))
-}
-
-/// The search [`like_joined`] runs, for a pattern it speeds up.
-struct Joined<'a> {
-    finder: &'a memmem::Finder<'static>,
-    split: Option<&'a Split>,
-}
-
-impl<'a> Joined<'a> {
-    fn of(like: &'a Like) -> Option<Self> {
-        if like.fold_case {
-            return None;
-        }
-        let (finder, split) = match &like.compiled {
-            Pattern::Contains(finder) => (&**finder, None),
-            Pattern::Segments(split) => {
-                let longest = split.middles.iter().max_by_key(|finder| finder.needle().len())?;
-                (longest, Some(&**split))
-            }
-            _ => return None,
-        };
-        (!finder.needle().is_empty()).then_some(Self { finder, split })
-    }
-
-    /// Sets `out[row]` for each string of `joined` that matches, where string `row` ends at
-    /// `ends[row]` and starts where the one before it ends, leaving the rest alone.
-    fn search(&self, joined: &[u8], ends: &[usize], out: &mut [bool]) {
-        let needle = self.finder.needle().len();
-        let (mut from, mut row) = (0, 0);
-        while row < ends.len()
-            && let Some(found) = joined.get(from..).and_then(|rest| self.finder.find(rest))
-        {
-            let at = from + found;
-            while ends[row] <= at {
-                row += 1;
-            }
-            if at + needle <= ends[row] {
-                let start = if row == 0 { 0 } else { ends[row - 1] };
-                out[row] = self.split.is_none_or(|split| split.holds(&joined[start..ends[row]]));
-            }
-            from = ends[row];
-            row += 1;
-        }
-    }
-}
-
-fn like_vector_run(
-    values: &Vector,
-    codes: &[u32],
-    like: &Like,
-    base: Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    // A chunk of a column like `movie_companies.note` points at a few hundred values over thousands
-    // of rows, and copying each row's string to search it was a third of JOB 19a. When the codes
-    // repeat, the search runs once per distinct code and the rows take the answer of theirs.
-    let mut distinct = codes.get(..rows).map(<[u32]>::to_vec).unwrap_or_default();
-    distinct.sort_unstable();
-    distinct.dedup();
-    if !distinct.is_empty() && distinct.len() * 2 <= rows {
-        let answered = like_codes(
-            values,
-            &distinct,
-            like,
-            Validity::AllValid,
-            distinct.len(),
-            &LogicalType::Boolean,
-        )?;
-        let Some(answered) = answered else { return Ok(None) };
-        let held: Vec<bool> =
-            (0..distinct.len()).map(|at| answered.value_at(at) == Value::Boolean(true)).collect();
-        let mut out = vec![false; rows];
-        let validity = over_valid(rows, base, |index| {
-            let at = distinct
-                .binary_search(&codes[index])
-                .map_err(|_| Error::internal("a code is missing from its own distinct list"))?;
-            out[index] = held[at];
-            Ok(())
-        })?;
-        return finish(returns, Data::Bool(out.into()), validity);
-    }
-    like_codes(values, codes, like, base, rows, returns)
-}
-
-/// [`like_vector_run`] a row at a time, with no look at whether the codes repeat.
-fn like_codes(
-    values: &Vector,
-    codes: &[u32],
-    like: &Like,
-    base: Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    let text = |index: usize| Ok(values.try_bytes_at(codes[index] as usize)?.unwrap_or_default());
-    if let Some(done) = like_joined(text, like, &base, rows, returns)? {
-        return Ok(Some(done));
-    }
-    let mut out = vec![false; rows];
-    let mut characters = Vec::new();
-    let validity = over_valid(rows, base, |index| {
-        out[index] = like.holds_vector(values, codes[index] as usize, &mut characters)?;
-        Ok(())
-    })?;
-    finish(returns, Data::Bool(out.into()), validity)
-}
-
-/// The smallest byte string past every string that starts with `prefix`, or `None` when there is
-/// none, which is a prefix of nothing but `0xFF` bytes.
-fn successor(prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut next = prefix.to_vec();
-    while let Some(last) = next.pop() {
-        if last < u8::MAX {
-            next.push(last + 1);
-            return Some(next);
-        }
-    }
-    None
-}
-
-/// A prefix `LIKE` over a sorted dictionary, a rank against two bounds a row. See [`Like::ranked`].
-fn like_ranked(
-    dictionary: &Vector,
-    codes: &[u32],
-    (first, past): (usize, usize),
-    negated: bool,
-    base: Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    let Some(order) = dictionary.code_ranks() else { return Ok(None) };
-    if codes.len() < rows {
-        return Ok(None);
-    }
-    let mut out = vec![false; rows];
-    // row at a time: two loads and a compare, with the null rows' answers thrown away by `base`.
-    for (slot, &code) in out.iter_mut().zip(&codes[..rows]) {
-        let rank = *order
-            .get(code as usize)
-            .ok_or_else(|| Error::internal("a ranked code is past the end of its dictionary"))?;
-        *slot = (first <= rank as usize && (rank as usize) < past) != negated;
-    }
-    finish(returns, Data::Bool(out.into()), base)
-}
-
-fn like_stable(
-    dictionary: &Arc<Vector>,
-    codes: &[u32],
-    like: &Like,
-    base: Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    let cache = like.stable.get_or_init(|| {
-        let words = dictionary.len().div_ceil(MEMO_VALUES);
-        StableLike {
-            dictionary: Arc::clone(dictionary),
-            state: (0..words).map(|_| AtomicU64::new(0)).collect(),
-            deciding: (0..dictionary.len().div_ceil(LIKE_GROUP)).map(|_| Mutex::new(())).collect(),
-        }
-    });
-    if !Arc::ptr_eq(&cache.dictionary, dictionary) {
-        return like_vector_run(dictionary, codes, like, base, rows, returns);
-    }
-    // One pass answers every row the memo has decided and notes the ones it has not, and only
-    // those are decided and filled in after. The answer is one load and a test a row, and the load
-    // is a miss into a memo of a few hundred kilobytes, so it is done once a row. The pass used to
-    // be tried as a loop with nothing in it that could stop it, and any row it found undecided sent
-    // the whole chunk round again through a loop that looked every row up a second time. On
-    // ClickBench `URL` that was nearly every chunk: the dictionary is in the order values were first
-    // seen, so a scan keeps meeting values of groups nobody has decided yet, and q21 spent a quarter
-    // of its time looking rows up.
-    let Some(codes) = codes.get(..rows) else {
-        return Err(Error::internal("a stable dictionary chunk has fewer codes than rows"));
-    };
-    if matches!(base, Validity::AllInvalid) && rows > 0 {
-        return finish(returns, Data::Bool(vec![false; rows].into()), base.normalize(rows));
-    }
-    let pair = |code: u32| {
-        let (index, shift) = StableLike::slot(code as usize);
-        cache.state.get(index).map_or(0, |word| word.load(Ordering::Acquire)) >> shift
-    };
-    let mut out = vec![false; rows];
-    let mut pending = Vec::new();
-    for (index, (slot, &code)) in out.iter_mut().zip(codes).enumerate() {
-        let pair = pair(code);
-        *slot = pair & 3 == 3;
-        if pair & 1 == 0 {
-            pending.push(index);
-        }
-    }
-    // A null row's code is whatever the column left there, so it is not asked about.
-    if let Validity::Mask(mask) = &base {
-        pending.retain(|&index| mask.get(index));
-    }
-    let mut characters = Vec::new();
-    // A chunk of fewer rows than a group is what a selective read left behind, so its values are
-    // decided on their own when they are spread too thin over their groups for a group walk to pay.
-    if rows < LIKE_GROUP && !pending.is_empty() {
-        let mut wanted: Vec<u32> = pending.iter().map(|&index| codes[index]).collect();
-        wanted.sort_unstable();
-        wanted.dedup();
-        let groups = 1 + wanted
-            .windows(2)
-            .filter(|pair| pair[0] as usize / LIKE_GROUP != pair[1] as usize / LIKE_GROUP)
-            .count();
-        if wanted.len() * SPARSE_LIKE < groups * LIKE_GROUP {
-            cache.decide_codes(&wanted, like, &mut characters)?;
-        }
-    }
-    for index in pending {
-        let code = codes[index] as usize;
-        out[index] = match cache.peek(code) {
-            Some(held) => held,
-            None => {
-                cache.decide_group(code, like, &mut characters)?;
-                cache
-                    .peek(code)
-                    .ok_or_else(|| Error::internal("a stable dictionary code is out of range"))?
-            }
-        };
-    }
-    let validity = if rows == 0 { Validity::AllValid } else { base.normalize(rows) };
-    finish(returns, Data::Bool(out.into()), validity)
-}
-
-/// The same loop over a dictionary, answering once per distinct value instead of once per row.
-///
-/// A substring search is the most expensive thing any of these kernels does per value, and a
-/// dictionary is a promise that the same value turns up again. ClickBench reads `URL` and `Title`
-/// against a dictionary of a few tens of thousands over chunks of a million, so this is the same
-/// answer for a fraction of the searches, and it is the difference between a filter that is linear
-/// in rows and one that is linear in distinct values.
-///
-/// The caller only sends a chunk here when the dictionary is smaller than the chunk, because a
-/// dictionary with more entries than the rows that point at it would have this searching values
-/// nobody asked about.
-fn like_over(
-    column: &StringColumn,
-    codes: &[u32],
-    like: &Like,
-    base: Validity,
-    rows: usize,
-    returns: &LogicalType,
-) -> Result<Option<Vector>> {
-    let mut characters: Vec<char> = Vec::new();
-    let answer: Vec<bool> =
-        (0..column.len()).map(|value| like.holds_at(column, value, &mut characters)).collect();
-    let mut out = vec![false; rows];
-    let validity = over_valid(rows, base, |index| {
-        // Every code is inside the dictionary for the reason the caller gives, so this indexes a
-        // vector built to the dictionary's length without a bound of its own.
-        out[index] = answer[codes[index] as usize];
-        Ok(())
-    })?;
-    finish(returns, Data::Bool(out.into()), validity)
-}
-
-/// A `LIKE` pattern, after the shape of it has been looked at once.
-///
-/// The four literal shapes are the ones that appear in queries people actually write, and each of
-/// them answers on bytes without decoding a character, which is correct because UTF-8 is self
-/// synchronizing and a byte substring of a valid string is therefore a character substring of it.
-/// Everything else keeps the backtracking walk.
-#[derive(Debug)]
-enum Pattern {
-    /// No wildcard at all, so `LIKE` is `=`.
-    Exact(String),
-    /// `abc%`.
-    Prefix(String),
-    /// `%abc`.
-    Suffix(String),
-    /// `%abc%`, which is the one ClickBench spends its time in.
-    ///
-    /// The searcher is built here and not at the row, because `memmem::find` builds one out of the
-    /// needle before it looks at the haystack: it picks the two rarest bytes and works out the
-    /// stride from them. That is a few hundred instructions, which is more than searching a URL
-    /// with a searcher that already exists, and a scan was paying it once a row.
-    ///
-    /// Boxed because a `Finder` is 288 bytes on x86_64, where it carries the packed pair prefilter,
-    /// and every other arm of this is a `String`. Without the box the enum is 288 bytes wherever it
-    /// is held, including inside the prepared expression tree, and one allocation per `LIKE` in a
-    /// query is the cheaper of the two. It is 24 bytes on aarch64, which is why this only shows up
-    /// when the build is on a Linux machine.
-    Contains(Box<memmem::Finder<'static>>),
-    /// Literal text with `%` between the pieces and no `_` anywhere, such as `%a%b%` or `a%b%c`.
-    ///
-    /// This is the shape the four above are the short cases of, and it covers the rest of them:
-    /// `o_comment NOT LIKE '%special%requests%'` in TPC-H q13, and every `LIKE 'a%b%'` somebody
-    /// writes to mean two things in order.
-    ///
-    /// Boxed for the reason [`Self::Contains`] is boxed, since it holds finders of its own.
-    Segments(Box<Split>),
-    /// Anything else, walked with one backtracking point.
-    General(Vec<char>),
-}
-
-/// A `LIKE` pattern cut at its `%` signs.
-///
-/// The first piece is anchored at the start of the text and the last at the end, and the pieces
-/// between them are looked for in order in what is left over. The two ends may be empty, which is
-/// what a pattern starting or ending with `%` gives, and then that end is not anchored at all.
-#[derive(Debug)]
-struct Split {
-    prefix: String,
-    suffix: String,
-    middles: Vec<memmem::Finder<'static>>,
-}
-
-impl Split {
-    /// Whether the text matches, on bytes and without backtracking.
-    ///
-    /// Taking the leftmost occurrence of each middle piece is the right answer and not a guess.
-    /// The pieces are separated by `%`, which stands for any run at all, so a match that puts a
-    /// piece later can always be rewritten to put it earlier without disturbing the pieces before
-    /// it, and leaving the most text over for the pieces after it can only help them. That is the
-    /// whole of why this does not need the backtracking point [`like`] keeps: a `_` would break the
-    /// argument, because then the run between two pieces has a length to satisfy, which is why
-    /// [`Pattern::compile`] only builds this for a spelling with no `_` in it.
-    ///
-    /// Bytes rather than characters for the reason given on [`Pattern`]: a byte substring of valid
-    /// UTF-8 found in valid UTF-8 starts and ends on a character boundary, because the leading byte
-    /// of a sequence cannot appear inside another one.
-    fn holds(&self, text: &[u8]) -> bool {
-        if !text.starts_with(self.prefix.as_bytes()) || !text.ends_with(self.suffix.as_bytes()) {
-            return false;
-        }
-        // The two ends are matched against the same text and may have found the same bytes, which
-        // the pattern does not allow: there is a `%` between them and so they sit side by side at
-        // the closest. A text shorter than the two of them together is the case where they did.
-        let Some(end) = text.len().checked_sub(self.suffix.len()) else {
-            return false;
-        };
-        if self.prefix.len() > end {
-            return false;
-        }
-        let mut rest = &text[self.prefix.len()..end];
-        for finder in &self.middles {
-            let Some(at) = finder.find(rest) else {
-                return false;
-            };
-            rest = &rest[at + finder.needle().len()..];
-        }
-        true
-    }
-}
-
-impl Pattern {
-    fn compile(spelling: &str) -> Self {
-        let plain = |text: &str| !text.contains('%') && !text.contains('_');
-        if plain(spelling) {
-            return Self::Exact(spelling.to_owned());
-        }
-        if let Some(inner) = spelling.strip_prefix('%').and_then(|rest| rest.strip_suffix('%'))
-            && plain(inner)
-        {
-            return Self::Contains(Box::new(memmem::Finder::new(inner).into_owned()));
-        }
-        if let Some(rest) = spelling.strip_prefix('%')
-            && plain(rest)
-        {
-            return Self::Suffix(rest.to_owned());
-        }
-        if let Some(head) = spelling.strip_suffix('%')
-            && plain(head)
-        {
-            return Self::Prefix(head.to_owned());
-        }
-        // Everything left that has no `_` in it is literal text with `%` between the pieces, since
-        // the four shapes above are the cases of that with one piece or two. A spelling with no `%`
-        // either went to `Exact` already.
-        if !spelling.contains('_') {
-            let mut pieces: Vec<&str> = spelling.split('%').collect();
-            if pieces.len() >= 2 {
-                let suffix = pieces.pop().unwrap_or_default().to_owned();
-                let prefix = pieces.remove(0).to_owned();
-                // An empty piece is what two `%` in a row give, and two in a row mean what one
-                // means, so dropping it is the same pattern with one fewer search per row.
-                let middles = pieces
-                    .into_iter()
-                    .filter(|piece| !piece.is_empty())
-                    .map(|piece| memmem::Finder::new(piece).into_owned())
-                    .collect();
-                return Self::Segments(Box::new(Split { prefix, suffix, middles }));
-            }
-        }
-        Self::General(spelling.chars().collect())
-    }
-
-    /// Whether the pattern matches, reusing `characters` as the buffer the general walk needs so
-    /// that a vector costs one allocation rather than one per row.
-    fn holds(&self, text: &str, characters: &mut Vec<char>) -> bool {
-        match self {
-            Self::Exact(against) => text == against,
-            Self::Prefix(against) => text.starts_with(against.as_str()),
-            Self::Suffix(against) => text.ends_with(against.as_str()),
-            Self::Contains(finder) => finder.find(text.as_bytes()).is_some(),
-            Self::Segments(split) => split.holds(text.as_bytes()),
-            Self::General(against) => {
-                characters.clear();
-                characters.extend(text.chars());
-                like(characters, against)
-            }
-        }
-    }
-
-    fn holds_bytes(&self, text: &[u8]) -> bool {
-        match self {
-            Self::Exact(against) => text == against.as_bytes(),
-            Self::Prefix(against) => text.starts_with(against.as_bytes()),
-            Self::Suffix(against) => text.ends_with(against.as_bytes()),
-            Self::Contains(finder) => finder.find(text).is_some(),
-            Self::Segments(split) => split.holds(text),
-            Self::General(_) => false,
-        }
-    }
-}
-
-/// `date_part` and `date_trunc`, against a part that is the same on every row.
-///
-/// The part is a string literal in every query anybody writes, and it is the whole of what the loop
-/// would otherwise have to decide, so it is read once per vector. What is left per row is one
-/// division or one call into the calendar, over a run of `i32` days or `i64` microseconds.
-///
-/// ClickBench query 43 groups a hundred million rows by `DATE_TRUNC('minute', EventTime)`, so this
-/// is a loop whose shape shows up in a number somebody publishes.
-///
-/// The days or the microseconds are read through an index mapping for the same reason `unary` reads
-/// its argument through one, which is #288: a date column out of Parquet can be dictionary encoded
-/// and a date column that a filter has been through usually is.
-fn date_of(
-    name: &str,
-    spec: &Vector,
-    when: &Vector,
-    returns: &LogicalType,
-    rows: usize,
-) -> Result<Option<Vector>> {
-    let Some(Value::Varchar(spelling)) = spec.constant_value() else {
-        return Ok(None);
-    };
-    let truncating = name == "date_trunc";
-    // A truncation keeps the type it was given, and a part is a bigint or the double the two
-    // fractional parts make it. Anything else is a cast the binder put there, which the row at a
-    // time path handles and counts.
-    if truncating {
-        // A date truncates to the date or to its midnight, which is what the binder asks for.
-        let midnight =
-            *returns == LogicalType::Timestamp && *when.logical_type() == LogicalType::Date;
-        if returns != when.logical_type() && !midnight {
-            return Ok(None);
-        }
-    } else if !matches!(returns, LogicalType::BigInt | LogicalType::Double) {
-        return Ok(None);
-    }
-    let part = Part::parse(spelling)?;
-    // An interval has no calendar in it, so it has fewer parts than a date does, and the check is
-    // here rather than in the loop because it is the same answer on every row.
-    let part = match when.logical_type() {
-        LogicalType::Interval if !truncating => part.of_an_interval(spelling)?,
-        _ => part,
-    };
-    let base = nulls_of(when).and(&nulls_of(spec), rows);
-    match when.form() {
-        Form::Flat => {
-            let Some(data) = when.data() else {
-                return Ok(None);
-            };
-            if holds_infinity(data) {
-                return Ok(None);
-            }
-            date_runs(part, data, identity, base, rows, returns, when, truncating)
-        }
-        Form::Dictionary | Form::Rle => {
-            let Some((codes, values)) = when.positions() else {
-                return Ok(None);
-            };
-            if codes.len() < rows {
-                return Ok(None);
-            }
-            let Some(data) = values.data() else {
-                return Ok(None);
-            };
-            if holds_infinity(data) {
-                return Ok(None);
-            }
-            let at = move |index: usize| codes[index] as usize;
-            date_runs(part, data, at, base, rows, returns, when, truncating)
-        }
-        // No constant arm, because the part is constant in every query that reaches this at all and
-        // a constant date under a constant part is one row of work that `call` has already done.
-        _ => Ok(None),
-    }
-}
-
-/// Whether a run of dates or timestamps has one of the two infinities in it.
-///
-/// The loops below read every value as a place on the calendar, and an infinity is not one, so a
-/// run that holds any goes the row at a time way instead. The values under a null are looked at as
-/// well, which can only send a run there that did not need to go.
-fn holds_infinity(data: &Data) -> bool {
-    match data {
-        Data::Int32(days) => days.iter().any(|&day| datetime::infinite_day(day)),
-        Data::Int64(micros) => micros.iter().any(|&stamp| datetime::infinite_stamp(stamp)),
-        _ => false,
-    }
-}
-
-/// The hour, minute or second of every timestamp, as `micros.rem_euclid(PERIOD) / UNIT`.
-///
-/// The same answer [`Part::of_micros`] gives, with the part settled before the loop rather than
-/// matched on every row and both divisors constants, so each row is a few multiplies rather than a
-/// match, a check for an error it cannot have and two divisions by a number read from memory.
-/// `extract(minute FROM EventTime)` over ten million rows was seven percent of ClickBench 19.
-fn clock<const PERIOD: i64, const UNIT: i64>(
-    micros: &[i64],
-    at: &impl Fn(usize) -> usize,
-    base: Validity,
-    out: &mut [i64],
-) -> Result<Validity> {
-    over_valid(out.len(), base, |index| {
-        out[index] = micros[at(index)].rem_euclid(PERIOD) / UNIT;
-        Ok(())
-    })
-}
-
-/// Every timestamp floored to a whole `UNIT`, as `micros - micros.rem_euclid(UNIT)`.
-///
-/// The same answer [`Part::truncate_micros`] gives for a part shorter than a day, settled before
-/// the loop for the reason [`clock`] is. `date_trunc('minute', EventTime)` in ClickBench 43 was
-/// two fifths of what a row cost the aggregate over it, spent matching on the part.
-fn floored<const UNIT: i64>(
-    micros: &[i64],
-    at: &impl Fn(usize) -> usize,
-    base: Validity,
-    out: &mut [i64],
-) -> Result<Validity> {
-    over_valid(out.len(), base, |index| {
-        let value = micros[at(index)];
-        out[index] = value - value.rem_euclid(UNIT);
-        Ok(())
-    })
-}
-
-/// The years a run of dates falls in, as the first of them and the day each later one starts.
-///
-/// A date column in a chunk usually spans a few years, so the year of a date is the first year plus
-/// how many of those new year days it is on or past, a few compares with nothing to branch on. The
-/// calendar arithmetic that works the year out from scratch was about a hundred instructions a row,
-/// and `extract(year ...)` over `o_orderdate` on TPC-H q09 asked it 320 thousand times.
-struct Years {
-    first: i64,
-    starts: Vec<i32>,
-}
-
-impl Years {
-    /// The most new year days a run is compared against before the arithmetic is cheaper.
-    const MOST: usize = 16;
-
-    /// `None` for no dates, or dates that span more years than [`Self::MOST`] allows. The dates
-    /// under a null are read as well, which only widens the span.
-    fn over(days: impl Iterator<Item = i32>) -> Option<Self> {
-        let (low, high) =
-            days.fold((i32::MAX, i32::MIN), |(low, high), day| (low.min(day), high.max(day)));
-        if low > high {
-            return None;
-        }
-        let (first, _, _) = civil_from_days(low);
-        let (last, _, _) = civil_from_days(high);
-        if usize::try_from(last - first).ok()? > Self::MOST {
-            return None;
-        }
-        let starts = (first + 1..=last).map(|year| days_from_civil(year, 1, 1)).collect();
-        Some(Self { first: i64::from(first), starts })
-    }
-
-    /// The year of each of `days`, which have to be the dates this was made over, into `out`.
-    ///
-    /// One pass over the rows for each new year day rather than one pass over the new year days
-    /// for each row, so the inner loop is a compare and an add across the column with nothing
-    /// carried from one row to the next, which is the shape that goes into vector registers. A row
-    /// at a time was 44 instructions a row on q09 and this is a few for each year the dates span.
-    fn fill(&self, days: &[i32], out: &mut [i64]) {
-        out.fill(self.first);
-        for &start in &self.starts {
-            for (year, &day) in out.iter_mut().zip(days) {
-                *year += i64::from(day >= start);
-            }
-        }
-    }
-}
-
-/// The four `date_part` and `date_trunc` loops, once the form has been turned into a mapping.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the part, the days or microseconds and their mapping, the nulls, the row count, the \
-              type of the answer, the vector whose type picks the arm and which of the two \
-              functions this is"
-)]
-fn date_runs<A: Fn(usize) -> usize>(
-    part: Part,
-    data: &Data,
-    at: A,
-    base: Validity,
-    rows: usize,
-    returns: &LogicalType,
-    when: &Vector,
-    truncating: bool,
-) -> Result<Option<Vector>> {
-    // A part that is read rather than truncated comes back as the type the binder decided, which is
-    // a double when the part carries a fraction and a double as well when the specifier was not a
-    // constant it could look at. So the reading arms come in pairs.
-    let doubled = *returns == LogicalType::Double && !truncating;
-    match (when.logical_type(), data, truncating) {
-        (LogicalType::Date, Data::Int32(days), false) if doubled => {
-            let mut out = vec![0f64; rows];
-            let validity = over_valid(rows, base, |index| {
-                out[index] = part.double_of_days(days[at(index)])?;
-                Ok(())
-            })?;
-            finish(returns, Data::Float64(out.into()), validity)
-        }
-        (LogicalType::Timestamp, Data::Int64(micros), false) if doubled => {
-            let mut out = vec![0f64; rows];
-            let validity = over_valid(rows, base, |index| {
-                out[index] = part.double_of_micros(micros[at(index)])?;
-                Ok(())
-            })?;
-            finish(returns, Data::Float64(out.into()), validity)
-        }
-        (LogicalType::Interval, Data::Interval(fields), false) if doubled => {
-            let mut out = vec![0f64; rows];
-            let validity = over_valid(rows, base, |index| {
-                let (months, days, micros) = fields[at(index)];
-                out[index] = part.double_of_interval(months, days, micros)?;
-                Ok(())
-            })?;
-            finish(returns, Data::Float64(out.into()), validity)
-        }
-        (LogicalType::Date, Data::Int32(days), false) => {
-            let mut out = vec![0i64; rows];
-            // The dates read out once into a column of their own, which both passes then go
-            // through in order. The years under a null are worked out with the rest, since they
-            // cannot fail, and then put back to the zero every other path leaves there.
-            let read: Vec<i32> = if part == Part::Year {
-                (0..rows).map(|index| days[at(index)]).collect()
-            } else {
-                Vec::new()
-            };
-            let validity = if part == Part::Year
-                && let Some(years) = Years::over(read.iter().copied())
-            {
-                years.fill(&read, &mut out);
-                match &base {
-                    Validity::AllValid => {}
-                    Validity::AllInvalid => out.fill(0),
-                    Validity::Mask(mask) => {
-                        for (index, year) in out.iter_mut().enumerate() {
-                            if !mask.get(index) {
-                                *year = 0;
-                            }
-                        }
-                    }
-                }
-                if rows == 0 { Validity::AllValid } else { base.normalize(rows) }
-            } else {
-                over_valid(rows, base, |index| {
-                    out[index] = part.of_days(days[at(index)])?;
-                    Ok(())
-                })?
-            };
-            finish(returns, Data::Int64(out.into()), validity)
-        }
-        (LogicalType::Date, Data::Int32(days), true) if *returns == LogicalType::Timestamp => {
-            let mut out = vec![0i64; rows];
-            let validity = over_valid(rows, base, |index| {
-                out[index] = datetime::checked_midnight(part.truncate_days(days[at(index)])?)?;
-                Ok(())
-            })?;
-            finish(returns, Data::Int64(out.into()), validity)
-        }
-        (LogicalType::Date, Data::Int32(days), true) => {
-            let mut out = vec![0i32; rows];
-            let validity = over_valid(rows, base, |index| {
-                out[index] = part.truncate_days(days[at(index)])?;
-                Ok(())
-            })?;
-            finish(returns, Data::Int32(out.into()), validity)
-        }
-        (LogicalType::Timestamp, Data::Int64(micros), false) => {
-            let mut out = vec![0i64; rows];
-            let validity = match part {
-                Part::Hour => clock::<{ datetime::MICROS_PER_DAY }, { datetime::MICROS_PER_HOUR }>(
-                    micros, &at, base, &mut out,
-                )?,
-                Part::Minute => clock::<
-                    { datetime::MICROS_PER_HOUR },
-                    { datetime::MICROS_PER_MINUTE },
-                >(micros, &at, base, &mut out)?,
-                Part::Second => clock::<
-                    { datetime::MICROS_PER_MINUTE },
-                    { datetime::MICROS_PER_SECOND },
-                >(micros, &at, base, &mut out)?,
-                _ => over_valid(rows, base, |index| {
-                    out[index] = part.of_micros(micros[at(index)])?;
-                    Ok(())
-                })?,
-            };
-            finish(returns, Data::Int64(out.into()), validity)
-        }
-        (LogicalType::Timestamp, Data::Int64(micros), true) => {
-            let mut out = vec![0i64; rows];
-            let validity = match part {
-                Part::Microsecond => floored::<1>(micros, &at, base, &mut out)?,
-                Part::Millisecond => floored::<1_000>(micros, &at, base, &mut out)?,
-                Part::Second | Part::Epoch => {
-                    floored::<{ datetime::MICROS_PER_SECOND }>(micros, &at, base, &mut out)?
-                }
-                Part::Minute => {
-                    floored::<{ datetime::MICROS_PER_MINUTE }>(micros, &at, base, &mut out)?
-                }
-                Part::Hour => {
-                    floored::<{ datetime::MICROS_PER_HOUR }>(micros, &at, base, &mut out)?
-                }
-                _ => over_valid(rows, base, |index| {
-                    out[index] = part.truncate_micros(micros[at(index)])?;
-                    Ok(())
-                })?,
-            };
-            finish(returns, Data::Int64(out.into()), validity)
-        }
-        (LogicalType::Interval, Data::Interval(fields), false) => {
-            let mut out = vec![0i64; rows];
-            let validity = over_valid(rows, base, |index| {
-                let (months, days, micros) = fields[at(index)];
-                out[index] = part.of_interval(months, days, micros)?;
-                Ok(())
-            })?;
-            finish(returns, Data::Int64(out.into()), validity)
-        }
-        (LogicalType::Interval, Data::Interval(fields), true) => {
-            let mut out = vec![(0i32, 0i32, 0i64); rows];
-            let validity = over_valid(rows, base, |index| {
-                let (months, days, micros) = fields[at(index)];
-                out[index] = part.truncate_interval(months, days, micros)?;
-                Ok(())
-            })?;
-            finish(returns, Data::Interval(out.into()), validity)
-        }
-        _ => Ok(None),
-    }
-}
-
-/// One of the parts a time of day has, read off its microseconds since midnight.
-///
-/// The hour is counted rather than wrapped, so `24:00:00` is hour 24 the way it is on the pin, and
-/// a time has no zone, so the three zone parts are 0.
-fn clock_part(part: Part, micros: i64, doubled: bool) -> Value {
-    let whole = match part {
-        Part::Epoch if doubled => return Value::Double(micros as f64 / 1_000_000.0),
-        Part::Hour => micros / 3_600_000_000,
-        Part::Minute => micros / 60_000_000 % 60,
-        Part::Second => micros / 1_000_000 % 60,
-        Part::Epoch => micros / 1_000_000,
-        Part::Millisecond => micros / 1_000 % 60_000,
-        Part::Microsecond => micros % 60_000_000,
-        _ => 0,
-    };
-    if doubled { Value::Double(whole as f64) } else { Value::BigInt(whole) }
-}
-
-/// `date_part` and `date_trunc` on one row.
-///
-/// The answer type is passed in rather than worked out here, because a part that is read is a
-/// bigint or a double and which one it is was decided at binding time. See `narrowed_part` in
-/// `brew-bind`.
-fn date_value(name: &str, spec: &Value, when: &Value, returns: &LogicalType) -> Result<Value> {
-    let Value::Varchar(spelling) = spec else {
-        return Err(Error::internal(format!("{name} of a {} part", spec.logical_type())));
-    };
-    let part = Part::parse(spelling)?;
-    // An infinity has no calendar fields, so every part of it is null and truncating it leaves it
-    // where it is. The part is still parsed first, so a misspelled one is refused the same way.
-    let infinite = match when {
-        Value::Date(days) => datetime::infinite_day(*days),
-        Value::Timestamp(micros) | Value::TimestampTz(micros) => datetime::infinite_stamp(*micros),
-        _ => false,
-    };
-    // A date truncated for a timestamp answer is its midnight, the infinities included, and a
-    // midnight past the end of the timestamps is refused.
-    let midnight = |days: i32| match returns {
-        LogicalType::Timestamp => datetime::checked_midnight(days).map(Value::Timestamp),
-        _ => Ok(Value::Date(days)),
-    };
-    if infinite {
-        return Ok(match (name == "date_trunc", when) {
-            (true, Value::Date(days)) => midnight(*days)?,
-            (true, _) => when.clone(),
-            (false, _) => Value::Null,
-        });
-    }
-    let doubled = *returns == LogicalType::Double;
-    // A nanosecond time answers the parts a time does from its microseconds, cut rather than
-    // rounded, which is how the pin gets 86399.999999 for the epoch of 23:59:59.999999999.
-    if let Value::TimeNs(nanos) = when
-        && name != "date_trunc"
-    {
-        let timed = matches!(
-            part,
-            Part::Hour
-                | Part::Minute
-                | Part::Second
-                | Part::Millisecond
-                | Part::Microsecond
-                | Part::Epoch
-                | Part::Timezone
-                | Part::TimezoneHour
-                | Part::TimezoneMinute
-        );
-        if !timed {
-            return Err(Error::not_implemented(format!(
-                "\"time_ns\" units \"{spelling}\" not recognized"
-            )));
-        }
-        return Ok(clock_part(part, nanos / 1_000, doubled));
-    }
-    // A time of day is read as the moment it is on the first day of 1970, which gives the pin's
-    // answer for the six parts a time has. The rest are refused in the pin's words, since a time
-    // is on no day at all.
-    // A zoned time answers the same six from its own time of day, read where it was written, and
-    // the three zone parts from its offset, which is `-19800`, `-5` and `-30` for `-05:30`.
-    if let Value::TimeTz(key) = when
-        && name != "date_trunc"
-    {
-        let micros = brew_common::time_tz::micros(*key);
-        let offset = i64::from(brew_common::time_tz::offset(*key));
-        let whole = match part {
-            Part::Epoch if doubled => {
-                return Ok(Value::Double(micros as f64 / 1_000_000.0));
-            }
-            Part::Hour => micros / 3_600_000_000,
-            Part::Minute => micros / 60_000_000 % 60,
-            Part::Second => micros / 1_000_000 % 60,
-            Part::Millisecond => micros / 1_000 % 60_000,
-            Part::Microsecond => micros % 60_000_000,
-            Part::Timezone => offset,
-            Part::TimezoneHour => offset / 3_600,
-            Part::TimezoneMinute => offset / 60 % 60,
-            _ => {
-                return Err(Error::not_implemented(format!(
-                    "\"time with time zone\" units \"{spelling}\" not recognized"
-                )));
-            }
-        };
-        return Ok(if doubled { Value::Double(whole as f64) } else { Value::BigInt(whole) });
-    }
-    let when = &match when {
-        Value::Time(micros) if name != "date_trunc" => {
-            let timed = matches!(
-                part,
-                Part::Hour
-                    | Part::Minute
-                    | Part::Second
-                    | Part::Millisecond
-                    | Part::Microsecond
-                    | Part::Epoch
-                    | Part::Timezone
-                    | Part::TimezoneHour
-                    | Part::TimezoneMinute
-            );
-            if !timed {
-                return Err(Error::not_implemented(format!(
-                    "\"time\" units \"{spelling}\" not recognized"
-                )));
-            }
-            return Ok(clock_part(part, *micros, doubled));
-        }
-        other => other.clone(),
-    };
-    match (name == "date_trunc", when) {
-        (false, Value::Date(days)) if doubled => part.double_of_days(*days).map(Value::Double),
-        (false, Value::Timestamp(micros) | Value::TimestampTz(micros)) if doubled => {
-            part.double_of_micros(*micros).map(Value::Double)
-        }
-        (false, Value::Interval { months, days, micros }) if doubled => part
-            .of_an_interval(spelling)?
-            .double_of_interval(*months, *days, *micros)
-            .map(Value::Double),
-        (false, Value::Date(days)) => part.of_days(*days).map(Value::BigInt),
-        (false, Value::Timestamp(micros) | Value::TimestampTz(micros)) => {
-            part.of_micros(*micros).map(Value::BigInt)
-        }
-        (false, Value::Interval { months, days, micros }) => {
-            part.of_an_interval(spelling)?.of_interval(*months, *days, *micros).map(Value::BigInt)
-        }
-        (true, Value::Date(days)) => part.truncate_days(*days).and_then(midnight),
-        (true, Value::Timestamp(micros)) => part.truncate_micros(*micros).map(Value::Timestamp),
-        // The truncation comes back zoned, because `date_trunc` answers the type it was handed and
-        // the plan holds that type next to the value. Which moment it lands on is the calendar's
-        // question and so is the session time zone's, the same as the shift in `datetime`.
-        (true, Value::TimestampTz(micros)) => part.truncate_micros(*micros).map(Value::TimestampTz),
-        (true, Value::Interval { months, days, micros }) => {
-            let (months, days, micros) = part.truncate_interval(*months, *days, *micros)?;
-            Ok(Value::Interval { months, days, micros })
-        }
-        // DuckDB has overloads for a time and for a timestamp with a time zone as well, and refuses
-        // anything else at binding. This refuses the same set a step later, because the signature
-        // table has one row per name and no way to say which types the row accepts.
-        _ => Err(Error::binder(format!(
-            "No function matches the given name and argument types '{name}(VARCHAR, {})'. You might need to add explicit type casts.",
-            when.logical_type()
-        ))),
-    }
-}
-
-/// `make_date(days)` on one row.
-fn made_date_value(days: &Value) -> Result<Value> {
-    let Some(days) = days.as_i64() else {
-        return Err(Error::internal(format!("make_date of a {}", days.logical_type())));
-    };
-    let fitted = i32::try_from(days)
-        .map_err(|_| Error::conversion(format!("Date out of range: {days} days")))?;
-    Ok(Value::Date(fitted))
-}
-
-/// `make_date(year, month, day)` on one row.
-///
-/// The check is a round trip rather than a calendar. Thirty February converts to the second of March
-/// and converts back as the second of March, so a date that does not come back as what went in is a
-/// date that was never there, and that catches the month length and the leap year without a table of
-/// either. The message names the three numbers the way they were written, unpadded, which is what
-/// the binary prints.
-pub(crate) fn made_civil_value(year: &Value, month: &Value, day: &Value) -> Result<Value> {
-    let (Some(year), Some(month), Some(day)) = (year.as_i64(), month.as_i64(), day.as_i64()) else {
-        return Err(Error::internal("make_date of something that is not three numbers"));
-    };
-    let out_of_range = || Error::conversion(format!("Date out of range: {year}-{month}-{day}"));
-    let (fitted, month, day) = match (i32::try_from(year), u32::try_from(month), u32::try_from(day))
-    {
-        (Ok(year), Ok(month), Ok(day)) => (year, month, day),
-        _ => return Err(out_of_range()),
-    };
-    if !(1..=12).contains(&month) || day == 0 {
-        return Err(out_of_range());
-    }
-    let days = days_from_civil(fitted, month, day);
-    // The two ends of the range are the infinities, so a date that lands on one is out of range.
-    if datetime::infinite_day(days) || civil_from_days(days) != (fitted, month, day) {
-        return Err(out_of_range());
-    }
-    Ok(Value::Date(days))
-}
-
-/// One of the thirteen interval constructors on one row.
-///
-/// The signature has already cast the count to the type the function takes, so a DOUBLE here means
-/// `to_seconds` or `to_milliseconds` and an integer means one of the other eleven, and the field the
-/// count lands in is [`datetime::interval`]'s business rather than this one's.
-fn interval_value(name: &str, count: &Value) -> Result<Value> {
-    let count = match count {
-        Value::Double(real) => Count::Real(*real),
-        other => match integral(other) {
-            Some(whole) => Count::Whole(whole),
-            None => return Err(Error::internal(format!("{name} of a {}", other.logical_type()))),
-        },
-    };
-    let (months, days, micros) = datetime::interval(name, count)?;
-    Ok(Value::Interval { months, days, micros })
-}
-
-/// `trunc`, which drops what is after the point rather than rounding it.
-///
-/// The one difference from upstream is the decimal. `trunc(1.7)` is a `DECIMAL(2,0)` there and is a
-/// `DECIMAL(2,1)` holding 1.0 here, because this table has one shape per name and no shape in it
-/// drops a scale. Same number, and the interval rewrite never reaches that arm anyway, since every
-/// call it writes goes through a DOUBLE.
-fn truncated(value: &Value) -> Result<Value> {
-    match value {
-        Value::Float(real) => Ok(Value::Float(real.trunc())),
-        Value::Double(real) => Ok(Value::Double(real.trunc())),
-        Value::Decimal { unscaled, width, scale } => {
-            let step = pow10(*scale);
-            Ok(Value::Decimal { unscaled: unscaled / step * step, width: *width, scale: *scale })
-        }
-        _ if integral(value).is_some() => Ok(value.clone()),
-        _ => Err(Error::not_implemented(format!("trunc of a {}", value.logical_type()))),
-    }
-}
-
-/// `epoch_ms(milliseconds)` on one row.
-fn made_timestamp_value(millis: &Value) -> Result<Value> {
-    let Some(millis) = millis.as_i64() else {
-        return Err(Error::internal(format!("epoch_ms of a {}", millis.logical_type())));
-    };
-    micros_of_millis(millis).map(Value::Timestamp)
-}
-
-/// Whether a call of `name` with no argument is given the row count of the chunk by the executor,
-/// since a kernel takes its row count from its first argument. [`crate::draws`] says which draw
-/// a value for each row, and a kernel of `pg_proc` that is not volatile, such as the one of
-/// `json_build_array()`, has one value for all of them.
-#[must_use]
+// An integer side opened into flat values when it is in a form [`by_form!`] has no arm for, which
+// is a packed column or a dictionary over one, and `None` when it can be read where it lies.
+//
+// The seconds under the benchmark view's `EventTime` come out of a scan packed about one batch in
+// twelve, and ClickBench q19 sent those four hundred batches through the row at a time path.
+
+// [`stamp_seconds`] at every row as one pass with no branch in it, or `false` when some row is one
+// it would answer another way, which is an infinity, a count too large to be exact or a sum out of
+// range. Those rows are rare enough that the run is then done again the careful way.
+//
+// The careful loop asks three questions of every row and can stop at each, so it never became
+// vector code, and on ClickBench q19 over Parquet it was a twentieth of the query.
+
+// The loop under [`stamp_seconds_of`], once each side's form has been turned into a mapping.
+
+// A date with a count of days added to it or taken off it, over runs of both.
+//
+// The benchmark view's `EventDate` is the epoch plus the stored day count, and this is
+// [`datetime::counted`] on each row, which is what the row at a time path reaches. ClickBench q41
+// hands the answer's seventy five thousand rows to that path one `Value` at a time without it.
+// A count can only be taken off a date and not the other way round, the same as the signature.
+
+// The loop under [`count_of`], once each side's form has been turned into a mapping.
+
+// The loop under [`shift_of`], once each side's form has been turned into a mapping.
+
+// Each timestamp moved by the interval beside it, with the timestamps and the intervals each
+// read through their own mapping.
+
+// `||`, where both sides are already strings.
+
+// The `||` loop itself, once per form pairing.
+
+// The four `LIKE` spellings, against a pattern that is the same on every row.
+//
+// A pattern that varies per row is possible in SQL and is vanishingly rare, and it falls through
+// to the row at a time path where it is counted. Everything that matters is a literal.
+//
+// The text is read through an index mapping and not straight out of a slice, for the reason given
+// on `by_form!`: a dictionary encoded column is the normal shape of a string column read out of
+// Parquet, and every string column in the published ClickBench file is one. Asking for a flat
+// vector here meant the real file never reached this loop at all. That was #288, and it cost six
+// times the whole predicate.
+
+// A `LIKE` whose pattern has been looked at, which is everything about the call bar the text.
+//
+// This is what [`crate::prepare`] lifts out of the per chunk path. It is small, and what it saves
+// per chunk is the walk over the spelling, the four allocations the walk can make and, for the
+// case folding spellings, a `to_lowercase` of the pattern.
 pub fn needs_rows(name: &str) -> bool {
     crate::draws(name)
         || (name.starts_with(crate::pgproc::PREFIX) && !crate::pgproc::volatile(name))
 }
 
-/// `rows` answers for one call of `name` with no argument, which [`needs_rows`] said yes to.
-///
-/// # Errors
-///
-/// If the call fails.
+// `rows` answers for one call of `name` with no argument, which [`needs_rows`] said yes to.
+//
+// # Errors
+//
+// If the call fails.
 pub fn call_rows(name: &str, returns: &LogicalType, rows: usize) -> Result<Vector> {
     if crate::draws(name) {
-        return crate::drawn(name, rows);
+        return Err(Error::internal(format!(
+            "{name} requires an explicitly bound connection source"
+        )));
     }
     let value = call_values(name, &[], returns, None)?;
     Ok(Vector::constant(returns.clone(), value, rows))
 }
 
-/// Calls a scalar function on one row.
-///
-/// # Errors
-///
-/// If the function is not one of the ones written here, or if the call fails.
+// Calls a scalar function on one row.
+//
+// # Errors
+//
+// If the function is not one of the ones written here, or if the call fails.
 pub fn call_values(
     name: &str,
     args: &[Value],
@@ -3633,9 +973,6 @@ pub fn call_values(
     if args.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
-    if let Some(answer) = legacy_math(name, args) {
-        return answer;
-    }
     // A zoned time is held in its sort key already, and the key is never negative.
     if let ("timetz_byte_comparable", [Value::TimeTz(key)]) = (name, args) {
         return Ok(Value::UBigInt(key.cast_unsigned()));
@@ -3675,6 +1012,15 @@ pub fn call_values(
         }
         return accumulator.finish();
     }
+    if brew_functions_scalar::string::owns(name, args) {
+        return brew_functions_scalar::string::value(name, args, returns);
+    }
+    if brew_functions_scalar::temporal::owns(name, args) {
+        return brew_functions_scalar::temporal::value(name, args, returns, written);
+    }
+    if let Some(value) = brew_functions_scalar::context::value(name, args)? {
+        return Ok(value);
+    }
     match (name, args) {
         // Two lists joined end to end, which is the reading of this operator the arguments picked.
         // It is below the null rule and the named form is above it, which is the whole of the
@@ -3687,58 +1033,10 @@ pub fn call_values(
             values.extend(right.iter().cloned());
             Ok(Value::List { element: (**element).clone(), values })
         }
-        ("uuid_extract_version", [Value::Uuid(held)]) => {
-            Ok(Value::UInteger(brew_common::uuid::version(*held)))
-        }
-        ("uuid_extract_timestamp", [Value::Uuid(held)]) => {
-            match brew_common::uuid::version(*held) {
-                7 => Ok(Value::TimestampTz(brew_common::uuid::millis(*held) * 1000)),
-                other => Err(Error::invalid_input(format!(
-                    "Given UUID is with version {other}, not version 7."
-                ))),
-            }
-        }
-        ("-", [only @ Value::Interval { .. }]) => datetime::negated(only),
         ("not", [only]) => match only.as_bool() {
             Some(held) => Ok(Value::Boolean(!held)),
             None => Err(Error::internal(format!("not of a {}", only.logical_type()))),
         },
-        // Date arithmetic is above the numeric arithmetic because the two share a spelling, and
-        // it is the argument types that tell them apart, the same way the signature does it.
-        ("+" | "-", [left, right]) if datetime::is_shift(left, right) => {
-            datetime::shift(left, right, name == "-")
-        }
-        ("+" | "-", [left @ Value::Interval { .. }, right @ Value::Interval { .. }]) => {
-            datetime::combine(left, right, name == "-")
-        }
-        ("+" | "-", [left, right]) if datetime::is_counted(left, right) => {
-            datetime::counted(left, right, name == "-")
-        }
-        ("-", [left @ Value::Date(_), right @ Value::Date(_)])
-        | ("-", [left @ Value::Timestamp(_), right @ Value::Timestamp(_)])
-        | ("-", [left @ Value::TimestampTz(_), right @ Value::TimestampTz(_)]) => {
-            datetime::apart(left, right)
-        }
-        ("+", [left, right]) if datetime::is_joined(left, right) => datetime::joined(left, right),
-        // The zero divisor is caught here rather than inside the scaling, because this is where
-        // the written expression is and the sentence names the expression rather than the values.
-        ("/", [left, right])
-            if datetime::is_scale(left, right) && approximate(right) == Some(0.0) =>
-        {
-            // The symbol is a single slash and not [`Op::Divide`]'s double one, since this is
-            // the one division by zero `/` reports rather than answering an infinity.
-            Err(divided_by_zero(written, "/", left, right))
-        }
-        ("*" | "/", [left, right]) if datetime::is_scale(left, right) => {
-            datetime::scaled(left, right, name == "/")
-        }
-        ("||", [Value::Blob(left), Value::Blob(right)]) => {
-            Ok(Value::Blob([&left[..], right].concat()))
-        }
-        ("||", [left, right]) => Ok(Value::Varchar(format!("{left}{right}"))),
-        ("lower", [only]) => Ok(Value::Varchar(only.to_string().to_lowercase())),
-        ("error", [message]) => Err(Error::invalid_input(message.to_string())),
-        ("upper", [only]) => Ok(Value::Varchar(only.to_string().to_uppercase())),
         // A list is counted at its top level, and a null element is an element.
         ("length" | "array_length", [Value::List { values, .. }]) => {
             Ok(Value::BigInt(elements(values)))
@@ -3753,172 +1051,6 @@ pub fn call_values(
             }
             Ok(Value::BigInt(elements(values)))
         }
-        ("length", [only]) => Ok(Value::BigInt(count_characters(only))),
-        ("strlen", [only]) => Ok(Value::BigInt(count_bytes(only))),
-        ("substring" | "substr", [held, start]) => text::substring(held, start, None),
-        ("substring" | "substr", [held, start, length]) => {
-            text::substring(held, start, Some(length))
-        }
-        ("position" | "strpos" | "instr", [haystack, needle]) => text::position(haystack, needle),
-        ("contains", [haystack, needle]) => text::contains(haystack, needle),
-        // The signature cast the count to a BIGINT.
-        ("format_bytes" | "formatReadableSize", [Value::BigInt(bytes)]) => {
-            Ok(Value::Varchar(crate::bytes::format_bytes(*bytes, false)))
-        }
-        ("formatReadableDecimalSize", [Value::BigInt(bytes)]) => {
-            Ok(Value::Varchar(crate::bytes::format_bytes(*bytes, true)))
-        }
-        // The signature cast every argument after the format to a kind the formatter reads.
-        ("format", [Value::Varchar(pattern), rest @ ..]) => crate::printf::format(pattern, rest),
-        ("printf", [Value::Varchar(pattern), rest @ ..]) => crate::printf::printf(pattern, rest),
-        // The signature cast every argument of these to the type the pin declares for it.
-        ("repeat", [held, count]) => crate::strings::repeat(held, count, returns),
-        ("lpad" | "rpad", [Value::Varchar(text), Value::Integer(length), Value::Varchar(pad)]) => {
-            crate::strings::pad(name, text, *length, pad)
-        }
-        ("ascii" | "unicode" | "ord", [Value::Varchar(text)]) => {
-            Ok(crate::strings::code_point(name, text))
-        }
-        ("translate", [Value::Varchar(text), Value::Varchar(from), Value::Varchar(to)]) => {
-            Ok(crate::strings::translate(text, from, to))
-        }
-        ("url_encode", [Value::Varchar(text)]) => Ok(crate::strings::url_encode(text)),
-        ("url_decode", [Value::Varchar(text)]) => crate::strings::url_decode(text),
-        ("bar", [Value::Double(x), Value::Double(min), Value::Double(max), most @ ..]) => {
-            let most = match most {
-                [Value::Double(most)] => *most,
-                _ => 80.0,
-            };
-            crate::strings::bar(*x, *min, *max, most)
-        }
-
-        ("length_grapheme", [Value::Varchar(text)]) => {
-            Ok(Value::BigInt(crate::graphemes::count(text)))
-        }
-        ("reverse", [Value::Varchar(text)]) => Ok(Value::Varchar(crate::graphemes::reverse(text))),
-        ("left_grapheme", [Value::Varchar(text), Value::BigInt(count)]) => {
-            Ok(Value::Varchar(crate::graphemes::left(text, *count)?.to_string()))
-        }
-        ("right_grapheme", [Value::Varchar(text), Value::BigInt(count)]) => {
-            Ok(Value::Varchar(crate::graphemes::right(text, *count)?.to_string()))
-        }
-        ("substring_grapheme", [Value::Varchar(text), Value::BigInt(offset)]) => {
-            Ok(Value::Varchar(crate::graphemes::substring_rest(text, *offset)?.to_string()))
-        }
-        (
-            "substring_grapheme",
-            [Value::Varchar(text), Value::BigInt(offset), Value::BigInt(length)],
-        ) => Ok(Value::Varchar(crate::graphemes::substring(text, *offset, *length)?.to_string())),
-        ("regexp_escape", [Value::Varchar(text)]) => Ok(crate::strings::regexp_escape(text)),
-        // The process's environment, read when the row is, the way the pin reads it. A variable
-        // that is not set, or is not text, is the empty string there rather than a null.
-        // The standard library may panic on a name no environment can hold, so one of those is
-        // answered as not set without asking.
-        ("getenv", [Value::Varchar(name)]) => {
-            let holdable = !name.is_empty() && !name.contains(['=', '\0']);
-            let found = holdable.then(|| std::env::var(name).ok()).flatten();
-            Ok(Value::Varchar(found.unwrap_or_default()))
-        }
-        ("nfc_normalize", [Value::Varchar(text)]) => {
-            Ok(Value::Varchar(normalize::nfc(text).into_owned()))
-        }
-        ("strip_accents", [Value::Varchar(text)]) => {
-            Ok(Value::Varchar(normalize::strip_accents(text).into_owned()))
-        }
-        ("parse_formatted_bytes", [Value::Varchar(text)]) => {
-            Ok(Value::UBigInt(crate::bytes::parse_formatted_bytes(text)?))
-        }
-        ("levenshtein" | "editdist3", [a, b]) => similarity::levenshtein(a, b),
-        ("damerau_levenshtein", [a, b]) => similarity::damerau_levenshtein(a, b),
-        ("mismatches" | "hamming", [a, b]) => similarity::mismatches(a, b),
-        ("jaccard", [a, b]) => similarity::jaccard(a, b),
-        ("jaro_similarity", [a, b, cutoff @ ..]) => {
-            similarity::jaro_similarity(a, b, cutoff.first())
-        }
-        ("jaro_winkler_similarity", [a, b, cutoff @ ..]) => {
-            similarity::jaro_winkler_similarity(a, b, cutoff.first())
-        }
-        ("starts_with" | "prefix" | "^@", [text, affix]) => similarity::affix(text, affix, false),
-        ("ends_with" | "suffix", [text, affix]) => similarity::affix(text, affix, true),
-        ("left" | "right", [held, count]) => text::end(name, held, count),
-        ("replace", [held, needle, replacement]) => text::replace(held, needle, replacement),
-        ("chr", [code]) => text::chr(code),
-        ("trim" | "ltrim" | "rtrim", [only]) => text::trim(name, only, None),
-        ("trim" | "ltrim" | "rtrim", [only, characters]) => {
-            text::trim(name, only, Some(characters))
-        }
-        ("overlay", [held, replacement, start]) => text::overlay(held, replacement, start, None),
-        ("overlay", [held, replacement, start, length]) => {
-            text::overlay(held, replacement, start, Some(length))
-        }
-        ("~~", [text, pattern]) => Ok(Value::Boolean(matches(text, pattern, false))),
-        ("!~~", [text, pattern]) => Ok(Value::Boolean(!matches(text, pattern, false))),
-        ("~~*", [text, pattern]) => Ok(Value::Boolean(matches(text, pattern, true))),
-        ("!~~*", [text, pattern]) => Ok(Value::Boolean(!matches(text, pattern, true))),
-        ("~~~", [text, pattern]) => {
-            let (text, pattern) = (text.to_string(), pattern.to_string());
-            Ok(Value::Boolean(crate::glob::glob(text.as_bytes(), pattern.as_bytes())))
-        }
-        (
-            "like_escape" | "not_like_escape" | "ilike_escape" | "not_ilike_escape",
-            [text, pattern, escape],
-        ) => escaped_like(name, text, pattern, escape),
-        // A list of parts is each part on its own, one to a field of the struct the binder made.
-        ("date_part", [Value::List { values, .. }, when]) => {
-            let LogicalType::Struct(fields) = returns else {
-                return Err(Error::internal(format!("date_part of a list returning {returns}")));
-            };
-            let mut parts = Vec::with_capacity(fields.len());
-            for (spec, field) in values.iter().zip(fields) {
-                parts.push((field.name.clone(), date_value(name, spec, when, &field.ty)?));
-            }
-            Ok(Value::Struct(parts))
-        }
-        ("date_part" | "date_trunc", [spec, when]) => date_value(name, spec, when, returns),
-        ("age", [later, earlier]) => datetime::age(later, earlier),
-        ("trunc", [only]) => truncated(only),
-        (_, [count]) if datetime::is_interval(name) => interval_value(name, count),
-        ("make_date", [Value::Struct(fields)]) => {
-            let field = |wanted: &str| {
-                fields.iter().find(|(name, _)| name.eq_ignore_ascii_case(wanted)).map(|(_, v)| v)
-            };
-            let (Some(year), Some(month), Some(day)) =
-                (field("year"), field("month"), field("day"))
-            else {
-                return Err(Error::internal("make_date of a struct without a year, month and day"));
-            };
-            if [year, month, day].iter().any(|value| value.is_null()) {
-                return Ok(Value::Null);
-            }
-            // The fields are read as INTEGERs, so one too wide for that is refused as the cast.
-            for value in [year, month, day] {
-                cast::narrow(value.as_i64().unwrap_or_default())?;
-            }
-            made_civil_value(year, month, day)
-        }
-        ("make_date", [days]) => made_date_value(days),
-        ("make_date", [year, month, day]) => made_civil_value(year, month, day),
-        ("dayname" | "monthname" | "last_day" | "nanosecond" | "epoch_us" | "epoch_ns", [when]) => {
-            datetime::read_off(name, when)
-        }
-        ("epoch_ms", [when]) if *returns == LogicalType::BigInt => datetime::read_off(name, when),
-        ("strftime", [left, right]) => crate::strftime::value(left, right),
-        ("time_bucket", [_, _] | [_, _, _]) => crate::timebucket::value(args),
-        (
-            "make_time" | "make_timestamp" | "make_timestamp_ns" | "make_timestamp_ms"
-            | "make_timestamptz" | "to_timestamp",
-            _,
-        ) => crate::maketime::value(name, args),
-        ("normalized_interval", [Value::Interval { months, days, micros }]) => {
-            Ok(hash::normalized_interval(*months, *days, *micros))
-        }
-        ("date_diff" | "datediff" | "date_sub" | "datesub", [part, start, end]) => {
-            crate::datediff::value(name, part, start, end)
-        }
-        ("strptime" | "try_strptime", [text, format]) => {
-            crate::strptime::value(text, format, returns, name == "strptime")
-        }
-        ("epoch_ms", [millis]) => made_timestamp_value(millis),
         ("array_extract", [target, index]) => subscript::extract(target, index),
         ("array_slice", [target, begin, end]) => subscript::slice(target, begin, end, None),
         ("array_slice", [target, begin, end, step]) => {
@@ -3932,149 +1064,44 @@ pub fn call_values(
     }
 }
 
-/// Which arithmetic, kept separate from the spelling so that the overflow message can name it the
-/// way DuckDB names it.
-///
-/// How many elements a list holds, as the BIGINT `length` answers with.
+// Which arithmetic, kept separate from the spelling so that the overflow message can name it the
+// way DuckDB names it.
+//
+// How many elements a list holds, as the BIGINT `length` answers with.
 fn elements(values: &[Value]) -> i64 {
     i64::try_from(values.len()).unwrap_or(i64::MAX)
 }
 
-fn count_characters(value: &Value) -> i64 {
-    let text = match value.as_str() {
-        Some(text) => text.chars().count(),
-        None => value.to_string().chars().count(),
-    };
-    i64::try_from(text).unwrap_or(i64::MAX)
-}
+// `strlen`, which counts bytes rather than characters, the way DuckDB does.
 
-/// `strlen`, which counts bytes rather than characters, the way DuckDB does.
-fn count_bytes(value: &Value) -> i64 {
-    let bytes = match value.as_str() {
-        Some(text) => text.len(),
-        None => value.to_string().len(),
-    };
-    i64::try_from(bytes).unwrap_or(i64::MAX)
-}
+// SQL `LIKE`, where `%` is any run and `_` is one character.
+//
+// The loop is the standard one with a single backtracking point, which is linear on the patterns
+// that appear in practice and avoids the exponential blowup a naive recursion has on a pattern
+// like `%a%a%a%a%`. ClickBench query 21 is `LIKE '%google%'` over 100 million rows, so this is
+// somewhere the shape of the algorithm is going to matter.
 
-/// SQL `LIKE`, where `%` is any run and `_` is one character.
-///
-/// The loop is the standard one with a single backtracking point, which is linear on the patterns
-/// that appear in practice and avoids the exponential blowup a naive recursion has on a pattern
-/// like `%a%a%a%a%`. ClickBench query 21 is `LIKE '%google%'` over 100 million rows, so this is
-/// somewhere the shape of the algorithm is going to matter.
-fn matches(text: &Value, pattern: &Value, fold_case: bool) -> bool {
-    let (text, pattern) = if fold_case {
-        (text.to_string().to_lowercase(), pattern.to_string().to_lowercase())
-    } else {
-        (text.to_string(), pattern.to_string())
-    };
-    let text: Vec<char> = text.chars().collect();
-    let pattern: Vec<char> = pattern.chars().collect();
-    like(&text, &pattern)
-}
+// `like_escape` and its three relatives, which are `LIKE`, `NOT LIKE`, `ILIKE` and `NOT ILIKE`
+// with an `ESCAPE` written on them. An empty escape is no escape at all.
 
-/// `like_escape` and its three relatives, which are `LIKE`, `NOT LIKE`, `ILIKE` and `NOT ILIKE`
-/// with an `ESCAPE` written on them. An empty escape is no escape at all.
-fn escaped_like(name: &str, text: &Value, pattern: &Value, escape: &Value) -> Result<Value> {
-    let fold_case = name.contains("ilike");
-    let Some(escape) = crate::glob::escape_char(escape)? else {
-        let held = matches(text, pattern, fold_case);
-        return Ok(Value::Boolean(held != name.starts_with("not_")));
-    };
-    let (text, pattern) = if fold_case {
-        (text.to_string().to_lowercase(), pattern.to_string().to_lowercase())
-    } else {
-        (text.to_string(), pattern.to_string())
-    };
-    let text: Vec<char> = text.chars().collect();
-    let pattern: Vec<char> = pattern.chars().collect();
-    let held = crate::glob::like_escaped(&text, &pattern, escape)?;
-    Ok(Value::Boolean(held != name.starts_with("not_")))
-}
-
-/// The `LIKE` walk itself, on characters that somebody else has already decoded and case folded.
-///
-/// Split out from [`matches`] so that the vectorized path can call it without going through a
-/// `Value` and a `String` per row. It is the only copy of the algorithm, which is the point: a
-/// second copy that drifted would be a wrong answer that only appears on one of the two paths.
-fn like(text: &[char], pattern: &[char]) -> bool {
-    let (mut at, mut against) = (0usize, 0usize);
-    let (mut star, mut resume) = (None, 0usize);
-    while at < text.len() {
-        // The wildcard is tested before the literal, and the order is the whole of the correctness
-        // here. A `%` in a pattern is always a wildcard, so a pattern `%` sitting over a string that
-        // happens to hold a `%` must not take the equal branch and eat one character of each. It did
-        // for a while, and the effect was that `'a%b' LIKE '%a%'` came back false, which is issue
-        // #279. Encoded URLs are full of percent signs, so the queries it was wrong for were the
-        // ordinary ones.
-        if against < pattern.len() && pattern[against] == '%' {
-            star = Some(against);
-            resume = at;
-            against += 1;
-        } else if against < pattern.len()
-            && (pattern[against] == '_' || pattern[against] == text[at])
-        {
-            at += 1;
-            against += 1;
-        } else if let Some(back) = star {
-            against = back + 1;
-            resume += 1;
-            at = resume;
-        } else {
-            return false;
-        }
-    }
-    while against < pattern.len() && pattern[against] == '%' {
-        against += 1;
-    }
-    against == pattern.len()
-}
+// The `LIKE` walk itself, on characters that somebody else has already decoded and case folded.
+//
+// Split out from [`matches`] so that the vectorized path can call it without going through a
+// `Value` and a `String` per row. It is the only copy of the algorithm, which is the point: a
+// second copy that drifted would be a wrong answer that only appears on one of the two paths.
 
 // Non-numeric overloads and volatile services retain their original owners until R07.
-fn legacy_math(name: &str, args: &[Value]) -> Option<Result<Value>> {
-    Some(match (name, args) {
-        ("setseed", [seed]) => crate::random::setseed(seed),
-        ("sleep_ms", [milliseconds]) => {
-            if let Some(milliseconds) = milliseconds.as_i64().and_then(|ms| u64::try_from(ms).ok())
-            {
-                std::thread::sleep(std::time::Duration::from_millis(milliseconds));
-            }
-            Ok(Value::Null)
-        }
-        ("isinf" | "isfinite", [Value::Date(day)]) => {
-            Ok(Value::Boolean(datetime::infinite_day(*day) == (name == "isinf")))
-        }
-        ("isinf" | "isfinite", [Value::Timestamp(stamp) | Value::TimestampTz(stamp)]) => {
-            Ok(Value::Boolean(datetime::infinite_stamp(*stamp) == (name == "isinf")))
-        }
-        _ => return None,
-    })
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brew_common::days_from_civil;
+    use brew_functions_common::number::pow10;
+    use brew_vector::StringColumn;
+    use std::sync::Arc;
 
     fn called(name: &str, args: &[Value], returns: &LogicalType) -> Value {
         call_values(name, args, returns, None).expect("this call is written")
-    }
-
-    /// The year read off the new year days is the year the calendar arithmetic gives, across leap
-    /// years, dates before 1970 and the last and first day of each year, and a span too wide falls
-    /// back.
-    #[test]
-    fn the_year_of_a_date_is_read_off_the_new_year_days() {
-        let days: Vec<i32> =
-            (-800..5000).step_by(7).chain([-731, -366, -365, -1, 0, 364, 365]).collect();
-        let years = Years::over(days.iter().copied()).expect("a span this short has its years");
-        let mut out = vec![0; days.len()];
-        years.fill(&days, &mut out);
-        for (&day, &year) in days.iter().zip(&out) {
-            assert_eq!(year, Part::Year.of_days(day).expect("a date"), "day {day}");
-        }
-        assert!(Years::over(std::iter::empty()).is_none());
-        assert!(Years::over([0, 365 * 40].into_iter()).is_none());
     }
 
     /// What `nullif` does with the nulls and with a comparison that was cast. Per #306.
@@ -4453,70 +1480,6 @@ mod tests {
         }
     }
 
-    /// The compiled shapes and the walk have to agree, since a query reaches one or the other
-    /// depending only on whether the pattern is a literal the binder could fold.
-    ///
-    /// `%a%` compiles to a substring search and `%a%%` does not, and they are the same question.
-    /// That pair is what #279 was: the fast path was right and the walk was wrong, so the answer
-    /// depended on where the pattern came from rather than on what it said.
-    #[test]
-    fn the_compiled_shapes_and_the_walk_answer_the_same_question() {
-        let mut characters = Vec::new();
-        for text in ["a%b", "ax%b", "%ab", "ab%", "a%", "%", "ab", ""] {
-            for (fast, slow) in [("%a%", "%a%%"), ("a%", "a%%"), ("%b", "%%b"), ("ab", "ab")] {
-                assert_eq!(
-                    Pattern::compile(fast).holds(text, &mut characters),
-                    Pattern::compile(slow).holds(text, &mut characters),
-                    "{text:?} against {fast} and {slow}"
-                );
-            }
-        }
-    }
-
-    /// Every pattern of literal text cut at its `%` signs, against every string of the same shape.
-    ///
-    /// The greedy search [`Split::holds`] does is the whole of the claim that it can drop the
-    /// backtracking point, and the strings that catch a greedy search out are the ones where a
-    /// piece appears more than once, which is what an alphabet of two letters and a wildcard gives
-    /// at almost every length. A percent sign is in the alphabet on both sides so that the pattern
-    /// runs `%` together and the text holds one as a character of its own.
-    #[test]
-    fn the_segment_search_answers_what_the_backtracking_walk_answers() {
-        let mut alphabet = vec![String::new()];
-        let mut words = vec![String::new()];
-        for _ in 0..4 {
-            alphabet = alphabet
-                .iter()
-                .flat_map(|word| ['a', 'b', '%'].map(|letter| format!("{word}{letter}")))
-                .collect();
-            words.extend(alphabet.iter().cloned());
-        }
-        let mut characters = Vec::new();
-        let mut seen = 0_usize;
-        for pattern in &words {
-            let compiled = Pattern::compile(pattern);
-            if !matches!(compiled, Pattern::Segments(_)) {
-                continue;
-            }
-            seen += 1;
-            let spelling: Vec<char> = pattern.chars().collect();
-            for text in &words {
-                let walked = like(&text.chars().collect::<Vec<char>>(), &spelling);
-                assert_eq!(
-                    compiled.holds(text, &mut characters),
-                    walked,
-                    "{text:?} LIKE {pattern:?}"
-                );
-                assert_eq!(
-                    compiled.holds_bytes(text.as_bytes()),
-                    walked,
-                    "{text:?} LIKE {pattern:?} on bytes"
-                );
-            }
-        }
-        assert!(seen > 20, "the segment shape was reached {seen} times");
-    }
-
     #[test]
     fn the_case_folding_like_ignores_case_and_the_negated_ones_invert() {
         let text = Value::Varchar("Google".into());
@@ -4750,150 +1713,8 @@ mod tests {
         }
     }
 
-    /// A stable dictionary `LIKE` answers the same whichever way the memo filled.
-    ///
-    /// The memo fills a whole group of `LIKE_GROUP` values where the chunk is big enough to be a
-    /// scan and fills only the values it was asked about where it is small and spread thin, so the
-    /// two have to agree over the same dictionary, and each has to answer from a memo the other
-    /// partly filled. The dictionary here is 2,500 values, which is two whole groups and a part of a
-    /// third, and the codes step by a prime so a chunk lands in every group without repeating a code
-    /// in order. A small chunk runs first on an empty memo, the big one then walks groups around
-    /// what it decided, and a small one last reads decisions it did not make.
-    #[test]
-    fn a_stable_dictionary_like_agrees_whichever_way_the_memo_filled() {
-        let values: Vec<Value> = (0..2_500)
-            .map(|index| match index % 7 {
-                0 => Value::Null,
-                1 => Value::Varchar(format!("http://google.com/{index}")),
-                2 => Value::Varchar(format!("http://goggle.com/{index}")),
-                _ => Value::Varchar(format!("row {index}")),
-            })
-            .collect();
-        let dictionary =
-            Arc::new(Vector::from_values(LogicalType::Varchar, &values).expect("builds"));
-        let like = Like::of("~~", "%google%").expect("a literal pattern compiles");
-        for rows in [64_usize, 2_000, 64] {
-            let codes: Vec<u32> =
-                (0..rows).map(|row| ((row * 991) % values.len()) as u32).collect();
-            let picked: Vec<Value> =
-                codes.iter().map(|&code| values[code as usize].clone()).collect();
-            let flat = Vector::from_values(LogicalType::Varchar, &picked).expect("builds");
-            let pattern =
-                Vector::constant(LogicalType::Varchar, Value::Varchar("%google%".into()), rows);
-            let answer = |text: &Vector| {
-                like_of("~~", Some(&like), text, &pattern, &LogicalType::Boolean, rows)
-                    .expect("the call is written")
-                    .expect("text in this form has a loop of its own")
-            };
-            let column = Vector::stable_dictionary(codes, Arc::clone(&dictionary))
-                .expect("codes are in range");
-            let want = answer(&flat);
-            let got = answer(&column);
-            for row in 0..rows {
-                assert_eq!(got.value_at(row), want.value_at(row), "{rows} rows, row {row}");
-            }
-        }
-    }
-
     /// Text behind a reader with a substring signature per block of [`LIKE_GROUP`] values, which
     /// counts every value read out of a block the signature rules out.
-    #[derive(Debug)]
-    struct Signed {
-        values: Vec<Vec<u8>>,
-        wasted: std::sync::atomic::AtomicUsize,
-    }
-
-    impl Signed {
-        fn block(&self, first: usize) -> &[Vec<u8>] {
-            let start = first / LIKE_GROUP * LIKE_GROUP;
-            &self.values[start..(start + LIKE_GROUP).min(self.values.len())]
-        }
-
-        fn has(&self, first: usize, literal: &[u8]) -> bool {
-            self.block(first).iter().any(|value| memmem::find(value, literal).is_some())
-        }
-    }
-
-    impl brew_vector::TextSource for Signed {
-        fn len(&self) -> usize {
-            self.values.len()
-        }
-
-        fn bytes_at(&self, index: usize) -> Result<Option<&[u8]>> {
-            if !self.has(index, b"Downey") {
-                self.wasted.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(self.values.get(index).map(Vec::as_slice))
-        }
-
-        fn might_contain(&self, first: usize, literal: &[u8]) -> Result<bool> {
-            Ok(self.has(first, literal))
-        }
-
-        fn footprint(&self) -> usize {
-            self.values.iter().map(Vec::len).sum()
-        }
-    }
-
-    /// A pattern of several pieces skips a block the signature rules out any one piece of.
-    ///
-    /// Only the second of three blocks holds `Downey`, so `'%Downey%Robert%'` and the other shapes
-    /// with a piece of four bytes or more read nothing from the other two, and still answer what
-    /// comparing the strings answers, for `NOT LIKE` as well.
-    #[test]
-    fn a_pattern_of_several_pieces_skips_the_blocks_its_signature_rules_out() {
-        let values: Vec<Vec<u8>> = (0..3 * LIKE_GROUP)
-            .map(|index| match (index / LIKE_GROUP, index % 5) {
-                (1, 0) => format!("Downey Jr., Robert {index}"),
-                (1, 1) => format!("Downey, Kim {index}"),
-                (_, 2) => format!("Robert {index}"),
-                _ => format!("Somebody {index}"),
-            })
-            .map(String::into_bytes)
-            .collect();
-        let rows = values.len();
-        let codes: Vec<u32> = (0..rows).map(|row| row as u32).collect();
-        let strings: Vec<Value> = values
-            .iter()
-            .map(|value| Value::Varchar(String::from_utf8(value.clone()).expect("text")))
-            .collect();
-        let flat = Vector::from_values(LogicalType::Varchar, &strings).expect("builds");
-        for (name, spelling) in [
-            ("~~", "%Downey%Robert%"),
-            ("!~~", "%Downey%Robert%"),
-            ("~~", "Downey%"),
-            ("~~", "%Downey, Kim 1026"),
-        ] {
-            let source = Arc::new(Signed { values: values.clone(), wasted: Default::default() });
-            let shared: Arc<dyn brew_vector::TextSource> = Arc::clone(&source) as _;
-            let read =
-                Vector::external_text(LogicalType::Varchar, shared).expect("the source is text");
-            let column = Vector::stable_dictionary(codes.clone(), Arc::new(read))
-                .expect("codes are in range");
-            let like = Like::of(name, spelling).expect("the pattern compiles");
-            let pattern =
-                Vector::constant(LogicalType::Varchar, Value::Varchar(spelling.into()), rows);
-            let answer = |text: &Vector| {
-                like_of(name, Some(&like), text, &pattern, &LogicalType::Boolean, rows)
-                    .expect("the call is written")
-                    .expect("text in this form has a loop of its own")
-            };
-            let want = answer(&flat);
-            let got = answer(&column);
-            for row in 0..rows {
-                assert_eq!(got.value_at(row), want.value_at(row), "{name} {spelling} row {row}");
-            }
-            assert_eq!(source.wasted.load(Ordering::Relaxed), 0, "{name} {spelling}");
-        }
-    }
-
-    /// The one argument kernels and the date ones enter their loop on a dictionary.
-    ///
-    /// The same argument as the `LIKE` test above. `agrees` is satisfied when the row at a time path
-    /// answers for both sides, which is the bug rather than the test of it, so this asserts the loop
-    /// is entered at all. Per #288 `strlen` is the one ClickBench cares about most here, since q28
-    /// and q29 are `AVG(STRLEN(URL))` and `AVG(STRLEN(Referer))` and both of those columns are
-    /// dictionary encoded in the published file.
     #[test]
     fn a_dictionary_argument_reaches_the_one_argument_loops() {
         let values = Vector::from_values(

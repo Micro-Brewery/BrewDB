@@ -9,6 +9,13 @@ use std::sync::Arc;
 /// Error context is rendered only when a numeric operation needs it.
 pub type Written<'a> = Option<&'a dyn Fn() -> String>;
 
+/// Explicit services selected by the binder for a call. No catalog or plan is retained.
+#[derive(Debug, Clone, Copy)]
+pub struct ScalarBindContext<'a> {
+    pub session: &'a brew_common::Session,
+    pub sequence: Option<&'a Arc<brew_common::sequence::Counter>>,
+}
+
 /// A factory consumes the final signature after casts and literal-dependent return typing.
 /// Resolving SQL overloads stays with the implementation package; this contract has no planner.
 pub trait ScalarFunctionFactory: Debug + Send + Sync {
@@ -18,6 +25,14 @@ pub trait ScalarFunctionFactory: Debug + Send + Sync {
     }
     /// Select the final signature, or return None for an overload owned by another family.
     fn bind(&self, signature: &Signature) -> Result<Option<ScalarFunctionBinding>>;
+    /// Bind call/session resources without putting them in the signature cache or SQL arguments.
+    fn bind_scoped(
+        &self,
+        _signature: &Signature,
+        _context: ScalarBindContext<'_>,
+    ) -> Result<Option<ScalarFunctionBinding>> {
+        Ok(None)
+    }
 }
 
 /// Semantic contract and batch implementation selected together by a factory.
@@ -38,6 +53,11 @@ pub trait ScalarFunction: Debug + Send + Sync {
         _written: Written<'_>,
     ) -> Result<Vector> {
         self.evaluate(arguments, rows)
+    }
+    /// Prepare literal-dependent state once per executor. Invalid literals must remain deferred
+    /// to evaluation so unreachable CASE arms retain their original error stage.
+    fn prepare(&self, _literals: &[Option<brew_common::Value>]) -> Option<Arc<dyn ScalarFunction>> {
+        None
     }
     /// Implementations with native validity loops may enforce Strict themselves. The default
     /// filters null rows before calling the batch callback. Claiming this is a promise to skip

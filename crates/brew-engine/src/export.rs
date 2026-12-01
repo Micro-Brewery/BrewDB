@@ -565,7 +565,8 @@ fn file_name(pattern: &[NamePiece], number: usize, zone: SessionTimeZone) -> Res
             NamePiece::Offset => out.push_str(&number.to_string()),
             NamePiece::Uuid | NamePiece::Uuid7 => {
                 let kind = if *piece == NamePiece::Uuid { "uuidv4" } else { "uuidv7" };
-                let drawn = brew_kernels::drawn(kind, 1)?;
+                let drawn =
+                    brew_kernels::drawn(&brew_common::random::Generator::default(), kind, 1)?;
                 let value = drawn.try_value_at(0)?;
                 out.push_str(&text(&value, &LogicalType::Uuid, zone)?.unwrap_or_default());
             }

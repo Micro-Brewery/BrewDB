@@ -404,3 +404,75 @@ fn range_analysis_does_not_trust_an_extension_named_like_an_arithmetic_operator(
     let known = vec![Known { bits: Some(7), ..Known::default() }; 2];
     assert_eq!(range::reach(&expr, &known, &mut Vec::new()), None);
 }
+
+#[test]
+fn registered_like_retains_dictionary_predicate_column_reads() {
+    let make = || Expr {
+        ty: LogicalType::Boolean,
+        kind: Kind::Function {
+            name: "~~".into(),
+            args: vec![
+                Expr::column(0, LogicalType::Varchar),
+                Expr {
+                    ty: LogicalType::Varchar,
+                    kind: Kind::Constant(Value::Varchar("%google%".into())),
+                },
+            ],
+        },
+    };
+    let legacy = make();
+    let mut registered = make();
+    let Kind::Function { args, .. } = &mut registered.kind else { unreachable!() };
+    let mut registry = brew_expr::FunctionRegistry::default();
+    let function = registry
+        .register_scalar(
+            brew_expr::FunctionDescriptor::scalar(
+                "~~",
+                vec![LogicalType::Varchar; 2],
+                LogicalType::Boolean,
+            ),
+            std::sync::Arc::new(RangeTag(Some("~~"))),
+        )
+        .unwrap();
+    registered.kind = Kind::Registered { function, args: std::mem::take(args) };
+    assert_eq!(asked(&legacy), asked(&registered));
+    // The morsel predicate decides the string. Neither path should read it again for each row.
+    let likes =
+        vec![Matched { column: 0, pattern: "%google%".into(), fold: false, order: None, like: 0 }];
+    let mut legacy_reads = Vec::new();
+    let mut registered_reads = Vec::new();
+    read_by(&legacy, 1, &likes, &mut legacy_reads);
+    read_by(&registered, 1, &likes, &mut registered_reads);
+    assert_eq!(legacy_reads, registered_reads);
+    assert!(registered_reads.is_empty());
+}
+
+#[test]
+fn registered_builtin_like_keeps_the_same_generated_body() {
+    let text = concat!(
+        "Project #1 [\"~~\"(#0.0::VARCHAR, '%google%'::VARCHAR)::BOOLEAN AS matched]\n",
+        "  Get memory.main.a AS a #0 [s::VARCHAR]\n",
+    );
+    let legacy = graph(text);
+    let mut registered = graph(text);
+    let Stage::Pipeline(p) = &mut registered.stages[0] else { panic!("pipeline") };
+    let Sink::Result { exprs, .. } = &mut p.sink else { panic!("result") };
+    let expr = &mut exprs[0];
+    let Kind::Function { name, args } = &mut expr.kind else { panic!("function") };
+    let mut registry = brew_expr::FunctionRegistry::default();
+    let function = registry
+        .register_scalar(
+            brew_expr::FunctionDescriptor::scalar(
+                name.clone(),
+                vec![LogicalType::Varchar; 2],
+                LogicalType::Boolean,
+            ),
+            std::sync::Arc::new(RangeTag(Some("~~"))),
+        )
+        .unwrap();
+    expr.kind = Kind::Registered { function, args: std::mem::take(args) };
+    let before = generate(&legacy, &mut Rt::new(Cancel::new())).unwrap();
+    let after = generate(&registered, &mut Rt::new(Cancel::new())).unwrap();
+    assert_eq!(before.bodies, after.bodies);
+    assert_eq!(before.module.kernels, after.module.kernels);
+}

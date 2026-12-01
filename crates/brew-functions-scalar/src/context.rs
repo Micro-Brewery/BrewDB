@@ -1,0 +1,95 @@
+//! Context scalars with no catalog/plan dependency; stable session reads stay folded by the binder.
+use brew_common::{Error, LogicalType, Result, Value};
+use brew_expr::{
+    FunctionDescriptor, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Signature,
+};
+use brew_vector::Vector;
+use std::sync::Arc;
+#[derive(Debug)]
+pub(crate) struct ContextDefinition {
+    pub name: &'static str,
+}
+#[derive(Debug)]
+struct ContextFunction {
+    name: &'static str,
+    returns: LogicalType,
+}
+impl ContextDefinition {
+    fn selected(&self, signature: &Signature) -> ScalarFunctionBinding {
+        let mut descriptor = FunctionDescriptor::scalar(
+            self.name,
+            signature.arguments.clone(),
+            signature.returns.clone(),
+        );
+        if self.name == "sleep_ms" {
+            descriptor.volatility = brew_expr::Volatility::Volatile;
+            descriptor.side_effects = true;
+            descriptor.parallel_safe = false;
+            descriptor.retry_safe = false;
+            descriptor.errors = brew_expr::ErrorBehavior::ExecutionOnly;
+        }
+        ScalarFunctionBinding {
+            descriptor,
+            implementation: Arc::new(ContextFunction {
+                name: self.name,
+                returns: signature.returns.clone(),
+            }),
+        }
+    }
+}
+impl ScalarFunctionFactory for ContextDefinition {
+    fn bind(&self, signature: &Signature) -> Result<Option<ScalarFunctionBinding>> {
+        Ok((self.name != "sleep_ms").then(|| self.selected(signature)))
+    }
+    fn bind_scoped(
+        &self,
+        signature: &Signature,
+        _context: brew_expr::ScalarBindContext<'_>,
+    ) -> Result<Option<ScalarFunctionBinding>> {
+        Ok((self.name == "sleep_ms").then(|| self.selected(signature)))
+    }
+}
+impl ScalarFunction for ContextFunction {
+    fn evaluate(&self, args: &[&Vector], rows: usize) -> Result<Vector> {
+        let mut values = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let value = args[0].try_value_at(row)?;
+            values.push(
+                self::value(self.name, &[value])?
+                    .ok_or_else(|| Error::internal("incorrect context scalar arguments"))?,
+            );
+        }
+        Vector::from_values(self.returns.clone(), &values)
+    }
+}
+
+pub fn value(name: &str, args: &[Value]) -> Result<Option<Value>> {
+    if !matches!(name, "uuid_extract_version" | "uuid_extract_timestamp" | "sleep_ms") {
+        return Ok(None);
+    }
+    let [value] = args else {
+        return Err(Error::internal("incorrect context scalar arguments"));
+    };
+    let value = value.clone();
+    Ok(Some(match (name, value) {
+        ("uuid_extract_version", Value::Uuid(v)) => Value::UInteger(brew_common::uuid::version(v)),
+        ("uuid_extract_timestamp", Value::Uuid(v)) => match brew_common::uuid::version(v) {
+            7 => Value::TimestampTz(brew_common::uuid::millis(v) * 1000),
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "Given UUID is with version {other}, not version 7."
+                )));
+            }
+        },
+        ("sleep_ms", v) => {
+            if let Some(ms) = v.as_i64().and_then(|ms| u64::try_from(ms).ok()) {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            Value::Null
+        }
+        (_, Value::Null) => Value::Null,
+        _ => return Ok(None),
+    }))
+}
+
+pub(crate) const NAMES: &[&str] = &["sleep_ms", "uuid_extract_timestamp", "uuid_extract_version"];
