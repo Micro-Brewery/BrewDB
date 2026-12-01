@@ -570,11 +570,11 @@ impl Binder<'_> {
                         column,
                     })
                     .collect();
-                name = brew_kernels::ordered_name(&name, 1, &flags);
+                name = brew_functions_aggregate::ordered_name(&name, 1, &flags);
             }
-            let args = self.plan_mut().add_expr_list(&args);
-            let name = self.plan_mut().intern(&name);
             ty = resolved.returns;
+            let name = self.aggregate_name(&name, &args, &ty)?;
+            let args = self.plan_mut().add_expr_list(&args);
             let gathered = self.add_expr(
                 Expr::Aggregate { name, args, distinct: false, filter: None },
                 ty.clone(),

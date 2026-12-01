@@ -5,6 +5,7 @@
 //! functions see only values.
 
 use brew_common::{Error, Result, SqlState, Value};
+pub use brew_functions_common::arithmetic::pg_overflow as overflow;
 use brew_pgtypes::Numeric;
 
 /// The C functions of this module, sorted.
@@ -317,13 +318,6 @@ pub fn float_unary(src: &str) -> Option<fn(f64) -> Result<f64>> {
 
 /// `RADIANS_PER_DEGREE` of `float.h`, which is this `f64` with more digits written.
 const RADIANS_PER_DEGREE: f64 = 0.017_453_292_519_943_295;
-
-/// `float_overflow_error`.
-pub fn overflow() -> Error {
-    Error::out_of_range("value out of range: overflow")
-        .state(SqlState::NUMERIC_VALUE_OUT_OF_RANGE)
-        .unplaced()
-}
 
 /// `float_underflow_error`.
 fn underflow() -> Error {

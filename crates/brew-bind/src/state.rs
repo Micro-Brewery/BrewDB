@@ -40,7 +40,7 @@ impl Binder<'_> {
                         bound.push(self.add_constant(value));
                     }
                 }
-                (brew_kernels::finalize_name(state), state.returns.clone())
+                (brew_functions_aggregate::finalize_name(state), state.returns.clone())
             }
             ("combine", [LogicalType::AggregateState(left), right]) => {
                 let LogicalType::AggregateState(right) = right else {
@@ -138,8 +138,9 @@ impl Binder<'_> {
         }
         let constants = self.state_constants(given.get(2), &types)?;
         let resolved = resolve(&name, &types)?;
-        let layout = brew_kernels::state_layout(resolved.name, &types, &resolved.returns)
-            .map_err(|error| converted(resolved.name, error))?;
+        let layout =
+            brew_functions_aggregate::state_layout(resolved.name, &types, &resolved.returns)
+                .map_err(|error| converted(resolved.name, error))?;
         let data = bound[0];
         let (data, layout, order) = match given.get(3) {
             Some(order) => {

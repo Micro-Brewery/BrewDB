@@ -3,11 +3,14 @@
 mod aggregate;
 mod descriptor;
 mod lambda;
+mod list_aggregate;
 mod registry;
 mod scalar;
 mod window;
 
-pub use aggregate::{AggregateFunction, AggregateState};
+pub use aggregate::{
+    AggregateFunction, AggregateFunctionBinding, AggregateFunctionFactory, AggregateState,
+};
 pub use descriptor::{
     ErrorBehavior, FunctionDescriptor, FunctionKind, NullBehavior, Signature, Volatility,
 };
@@ -20,3 +23,5 @@ pub use scalar::{
     ScalarBindContext, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Written,
 };
 pub use window::WindowFunction;
+
+pub use list_aggregate::ListAggregate;

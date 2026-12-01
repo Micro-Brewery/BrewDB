@@ -60,14 +60,14 @@ use brew_common::{Error, LogicalType, PhysicalType, Result, StateKey, Value};
 use brew_vector::{Data, Form, Live, Selection, StringView, Validity, Vector};
 
 use crate::arg_extreme::Key;
-use crate::compare::extreme_order as order;
-use crate::fallback::{self, Kernel};
 use crate::general::{General, Measure};
 use crate::lttb::{Plot, Points};
-use crate::number::{approximate, fit, integral, pow10, rescale};
 use crate::pgorderedset::OrderedSet;
 use crate::quantile::{Column, Held};
-use crate::shape::{identity, nulls_of};
+use brew_functions_common::compare::extreme_order as order;
+use brew_functions_common::fallback::{self, Kernel};
+use brew_functions_common::number::{approximate, fit, integral, pow10, rescale};
+use brew_functions_common::shape::{identity, nulls_of};
 
 /// Where a row that belongs to no accumulator points.
 ///
@@ -4710,7 +4710,8 @@ fn mark(value: &Value, scale: u8) -> Option<i128> {
 ///
 /// `__brew_mean` in the scalar kernels calls this as well, for an `avg` the optimizer has split into
 /// a `sum` and a `count`, so that the two ways of reaching an average reach the same bits.
-pub(crate) fn divide_mean(total: f64, seen: i64, scale: u8) -> f64 {
+#[doc(hidden)]
+pub fn divide_mean(total: f64, seen: i64, scale: u8) -> f64 {
     #[expect(
         clippy::cast_precision_loss,
         reason = "the count of rows in one group is well inside the exact range"
@@ -4762,7 +4763,8 @@ fn variance(count: u64, squared: f64, measure: Measure) -> Option<f64> {
     clippy::cast_precision_loss,
     reason = "a total past 2^53 rounding once here is the definition of a double result"
 )]
-pub(crate) fn exactly(total: i128) -> f64 {
+#[doc(hidden)]
+pub fn exactly(total: i128) -> f64 {
     total as f64
 }
 
@@ -5036,7 +5038,7 @@ const PACKED_BLOCK: usize = 256;
 /// no `Data` to read. That path built one `Value::Varchar` per row, which is an allocation and a
 /// copy of the string for every row of the column, and it was about ninety nanoseconds a row.
 ///
-/// Winning is decided on the bytes and nothing else, which [`order`](crate::compare::order) says
+/// Winning is decided on the bytes and nothing else, which [`order`](brew_functions_common::compare::order) says
 /// for both of the types that arrive this way, so this compares the candidate against the bytes of
 /// the row that is winning and never builds a value at all. The winner's bytes are kept here rather
 /// than read again per row, since reading them can mean going back to the file.
@@ -5590,7 +5592,8 @@ fn extreme<const DIRECT: bool, M: Fn(usize) -> usize>(
 
 pub(crate) mod export;
 
-pub(crate) use export::state_call;
+#[doc(hidden)]
+pub use export::state_call;
 pub use export::{EXPORTED, finalize_name, ordered_layout, state_constants, state_layout};
 
 #[cfg(test)]

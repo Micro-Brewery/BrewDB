@@ -30,12 +30,12 @@ use brew_common::{
     Error, Field, LogicalType, Memory, PhysicalType, Reservation, Result, Session, Stage, Value,
     stage,
 };
-use brew_functions_common::is_true;
-use brew_kernels::{
+use brew_functions_aggregate::{
     Accumulator, NOWHERE, PlaceSums, coded_run, finish_run, group_tally, holds_codes,
     settle_extremes, update_general, update_runs, update_shared_runs, update_shared_slots,
     update_tallied, whole_answers,
 };
+use brew_functions_common::is_true;
 use brew_pipeline::{Lease, Progress, Sink};
 use brew_plan::{Expr, ExprRef, Plan, Slice};
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Validity, Vector};
@@ -654,7 +654,7 @@ const fn slot_tag(hash: u64) -> u32 {
 /// The bit that stands for the call at this offset in a set of calls, and zero for an offset too far
 /// along to have one.
 ///
-/// The sets are the ones [`brew_kernels::update_shared_runs`] is offered and answers with, and zero for
+/// The sets are the ones [`brew_functions_aggregate::update_shared_runs`] is offered and answers with, and zero for
 /// an offset past sixty four leaves that call out of the sharing and folded the way it was folded
 /// before. No plan reaches it: sixty four folding aggregates in one `GROUP BY` is far past the point
 /// where finding runs at all pays for itself.
@@ -735,7 +735,7 @@ fn short_runs(slots: &[usize]) -> bool {
 
 /// The most groups a chunk can have and still be read by slot rather than by run.
 ///
-/// Up to sixteen groups [`brew_kernels::update_shared_slots`] keeps four copies of every group's
+/// Up to sixteen groups [`brew_functions_aggregate::update_shared_slots`] keeps four copies of every group's
 /// totals, and past that one, since two rows in a row are then rarely in the same group. A thousand
 /// groups of eight totals is under a hundred kilobytes to clear a chunk of eight thousand rows.
 const FEW_SLOTS: usize = 1024;
@@ -3455,7 +3455,7 @@ impl<'a> Aggregate<'a> {
         //
         // A chunk of a handful of groups whose rows change group every few rows goes by slot instead,
         // where the calls that share a pass add each row into its group's totals. See
-        // [`brew_kernels::update_shared_slots`].
+        // [`brew_functions_aggregate::update_shared_slots`].
         let groups_now = states.len().checked_div(calls).unwrap_or(usize::MAX);
         let by_slots = !runs_found
             && users > 1
@@ -3486,12 +3486,12 @@ impl<'a> Aggregate<'a> {
         // pass, with the aggregate and the layout of its argument matched on once for the chunk
         // rather than once per row, and with no `Value` built at all on the paths the kernel covers.
         // How many rows land in each group, taken the first time a call can use it. See
-        // [`brew_kernels::group_tally`].
+        // [`brew_functions_aggregate::group_tally`].
         let mut counted: Option<Option<Vec<i64>>> = None;
         // The calls that would each walk the runs on their own, folded in one walk instead. What a run
         // costs before a value of it is read is most of what a run costs at all, and it was paid once
         // per call. Asked again with what it left, because a pass covers one layout and q01 has two.
-        // See [`brew_kernels::update_shared_runs`].
+        // See [`brew_functions_aggregate::update_shared_runs`].
         let mut shared = 0_u64;
         if (by_runs || by_slots) && users > 1 && !self.count_only && !self.compact_numeric {
             let offered = self
@@ -9158,7 +9158,7 @@ mod tests {
     use std::sync::Arc;
 
     use brew_common::{Field, LogicalType, Memory, Value};
-    use brew_kernels::{Accumulator, NOWHERE};
+    use brew_functions_aggregate::{Accumulator, NOWHERE};
     use brew_pipeline::Sink;
     use brew_plan::{Plan, Slice};
     use brew_vector::{Chunk, Data, Selection, Vector};

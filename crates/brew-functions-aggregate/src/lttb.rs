@@ -27,9 +27,9 @@ use std::cmp::Ordering;
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::{Validity, Vector};
 
-use crate::compare::{float_order, order_with_nulls};
-use crate::number::integral;
 use crate::quantile::{Column, Whole};
+use brew_functions_common::compare::{float_order, order_with_nulls};
+use brew_functions_common::number::integral;
 
 /// The points of one `lttb` call and the count it thins them to.
 #[derive(Debug, Clone)]

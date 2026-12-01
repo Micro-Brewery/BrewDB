@@ -27,8 +27,8 @@ use std::cmp::Ordering;
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::{Data, Form, Vector};
 
-use crate::compare::{float_order, order};
-use crate::number::{approximate, pow10};
+use brew_functions_common::compare::{float_order, order};
+use brew_functions_common::number::{approximate, pow10};
 
 /// Which answer a [`crate::general::General::Holistic`] state gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,7 +280,9 @@ impl Sample {
     /// Reads the sample size off the call's arguments the first time.
     pub(crate) fn size(&mut self, size: Option<&Value>) {
         if self.capacity.is_none() {
-            let size = size.and_then(crate::number::integral).and_then(|n| usize::try_from(n).ok());
+            let size = size
+                .and_then(brew_functions_common::number::integral)
+                .and_then(|n| usize::try_from(n).ok());
             self.capacity = Some(size.filter(|&n| n > 0).unwrap_or(Self::SIZE));
         }
     }

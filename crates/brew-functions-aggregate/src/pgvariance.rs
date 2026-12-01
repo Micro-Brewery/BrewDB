@@ -15,8 +15,8 @@ use brew_common::{Error, LogicalType, Result, Value};
 use brew_pgtypes::Numeric;
 
 use crate::general::Measure;
-use crate::number::{approximate, integral};
-use crate::pgmath::overflow;
+use brew_functions_common::arithmetic::pg_overflow as overflow;
+use brew_functions_common::number::{approximate, integral};
 
 impl Measure {
     /// Whether the answer is the variance rather than the standard deviation.
@@ -167,11 +167,11 @@ impl ExactSpread {
 }
 
 /// The C functions of this module that a call reaches, sorted.
-pub(crate) const SOURCES: &[&str] = &["float8_accum", "float8_combine"];
+pub const SOURCES: &[&str] = &["float8_accum", "float8_combine"];
 
 /// The value of a call of `float8_accum` or `float8_combine` outside an aggregate, or `None` for
 /// another C function. A finite sum that overflows is an error here and not at an answer.
-pub(crate) fn call(src: &str, args: &[Value]) -> Result<Option<Value>> {
+pub fn call(src: &str, args: &[Value]) -> Result<Option<Value>> {
     let state = match (src, args) {
         ("float8_accum", [state, Value::Double(value)]) => {
             let mut state = FloatSpread::read(state, src)?;

@@ -102,7 +102,7 @@ pub fn evaluate(args: &[&Vector], returns: &LogicalType, rows: usize) -> Result<
 
 #[derive(Debug)]
 pub struct CollectionAggregate;
-impl brew_functions_nested::aggregate::ListAggregate for CollectionAggregate {
+impl brew_expr::function::ListAggregate for CollectionAggregate {
     fn evaluate(&self, args: &[&Vector], returns: &LogicalType, rows: usize) -> Result<Vector> {
         evaluate(args, returns, rows)
     }

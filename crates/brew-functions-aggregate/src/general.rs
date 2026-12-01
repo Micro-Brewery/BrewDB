@@ -23,12 +23,10 @@ use crate::aggregate::Accumulator;
 use crate::aggregate::export::Merge;
 use crate::arg_extreme::{ArgExtreme, Key};
 use crate::bitstring::Gathered;
-use crate::compare::order_with_nulls;
 use crate::digest::Digest;
 use crate::hash::Sketch;
 use crate::histogram::Binned;
 use crate::lttb::{Plot, Points};
-use crate::number::{approximate, fit, integral};
 use crate::pgorderedset::OrderedSet;
 use crate::pgregression::FloatPairs;
 use crate::pgstringagg::Delimited;
@@ -38,6 +36,8 @@ use crate::statistics::{Moment, Paired, Pairing, Powers};
 use crate::tally::Tally;
 use crate::timed::Timed;
 use crate::topk::TopK;
+use brew_functions_common::compare::order_with_nulls;
+use brew_functions_common::number::{approximate, fit, integral};
 
 /// A running aggregate that is not one of the five the aggregate module keeps inline.
 #[derive(Debug, Clone)]
@@ -371,7 +371,7 @@ impl General {
                 });
             }
             Self::Placed { least, returns, .. } => {
-                let place = crate::compare::enum_place(returns, value)
+                let place = brew_functions_common::compare::enum_place(returns, value)
                     .ok_or_else(|| unexpected(if *least { "min" } else { "max" }, value))?;
                 self.push_place(place);
             }
@@ -895,7 +895,9 @@ impl General {
                 let mut entries = tally.sorted()?;
                 // The keys of an enum come in the order its labels were declared in.
                 if key.labels().is_some() {
-                    entries.sort_by_key(|(value, _)| crate::compare::enum_place(key, value));
+                    entries.sort_by_key(|(value, _)| {
+                        brew_functions_common::compare::enum_place(key, value)
+                    });
                 }
                 if entries.is_empty() {
                     return Ok(Value::Null);

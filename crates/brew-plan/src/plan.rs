@@ -1027,11 +1027,16 @@ impl Plan {
     /// If the reference is not in the arena.
     #[must_use]
     pub fn string(&self, reference: StrRef) -> &str {
-        if let Some(function) = self.functions.get(&reference)
-            && let Ok(scalar) = function.scalar()
-            && let Some(lowering) = scalar.builtin_lowering()
-        {
-            return lowering;
+        if let Some(function) = self.functions.get(&reference) {
+            use brew_expr::function::FunctionImplementation;
+            let lowering = match function.implementation() {
+                FunctionImplementation::Scalar(scalar) => scalar.builtin_lowering(),
+                FunctionImplementation::Aggregate(aggregate) => aggregate.builtin_lowering(),
+                FunctionImplementation::Window(_) => None,
+            };
+            if let Some(lowering) = lowering {
+                return lowering;
+            }
         }
         &self.strings[reference as usize]
     }

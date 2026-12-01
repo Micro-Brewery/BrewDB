@@ -13,16 +13,16 @@
 
 use brew_common::{Error, Result, Value};
 
-use crate::pgmath::overflow;
 use crate::pgvariance::{transition, transition_of};
+use brew_functions_common::arithmetic::pg_overflow as overflow;
 
 /// The C functions of this module that a call reaches, sorted.
-pub(crate) const SOURCES: &[&str] = &["float8_regr_accum", "float8_regr_combine"];
+pub const SOURCES: &[&str] = &["float8_regr_accum", "float8_regr_combine"];
 
 /// The value of a call of `float8_regr_accum` or `float8_regr_combine` outside an aggregate, or
 /// `None` for another C function. A finite sum that overflows is an error here and not at an
 /// answer.
-pub(crate) fn call(src: &str, args: &[Value]) -> Result<Option<Value>> {
+pub fn call(src: &str, args: &[Value]) -> Result<Option<Value>> {
     let state = match (src, args) {
         ("float8_regr_accum", [state, Value::Double(y), Value::Double(x)]) => {
             let mut state = FloatPairs::read(state, src)?;

@@ -229,7 +229,7 @@ impl Binder<'_> {
                 _ => error,
             })?;
         }
-        let name = brew_kernels::ordered_name(inner, args.len(), &order);
+        let name = brew_functions_aggregate::ordered_name(inner, args.len(), &order);
         self.aggregate_call(&name, &args, false, filter, returns)
     }
 }
