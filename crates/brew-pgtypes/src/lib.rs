@@ -216,3 +216,6 @@ pub use string::{bpchar_coerce, bpchar_in, varchar_coerce, varchar_in};
 pub use types::{
     Oid, PgType, TypeInfo, format_type, format_type_extended, format_type_with_typmod,
 };
+
+mod proc_properties;
+pub use proc_properties::source_volatility;

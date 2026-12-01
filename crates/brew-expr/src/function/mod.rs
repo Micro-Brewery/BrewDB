@@ -18,3 +18,6 @@ pub use scalar::{
     ScalarBindContext, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Written,
 };
 pub use window::WindowFunction;
+
+mod lambda;
+pub use lambda::{LambdaBody, LambdaFunction};

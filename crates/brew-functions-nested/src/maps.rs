@@ -7,16 +7,12 @@ use std::cmp::Ordering;
 
 use brew_common::{Error, LogicalType, Result, Value};
 
-use crate::compare;
+use brew_functions_common::compare;
 use brew_functions_common::map::build;
 
 /// The calls that answer something other than null for a null argument: a lookup with a null key
 /// finds nothing, and a null map joined to others is a map with nothing in it.
-pub(crate) fn before_nulls(
-    name: &str,
-    args: &[Value],
-    returns: &LogicalType,
-) -> Option<Result<Value>> {
+pub fn before_nulls(name: &str, args: &[Value], returns: &LogicalType) -> Option<Result<Value>> {
     match (name, args) {
         ("map_extract", [map, Value::Null]) if !map.is_null() => {
             Some(Ok(Value::List { element: element(returns), values: Vec::new() }))
@@ -27,7 +23,7 @@ pub(crate) fn before_nulls(
 }
 
 /// The rest of the map calls, once no argument is null, or `None` for any other name.
-pub(crate) fn value(name: &str, args: &[Value], returns: &LogicalType) -> Option<Result<Value>> {
+pub fn value(name: &str, args: &[Value], returns: &LogicalType) -> Option<Result<Value>> {
     let answer = match (name, args) {
         ("map", [Value::List { values: keys, .. }, Value::List { values, .. }]) => {
             if keys.len() != values.len() {

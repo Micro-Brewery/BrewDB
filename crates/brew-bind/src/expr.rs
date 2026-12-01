@@ -3195,7 +3195,7 @@ impl Binder<'_> {
             .plan_mut()
             .add_expr(Expr::Column(brew_plan::ColumnBinding::new(projected, 0)), candidate_type);
         let condition = self.compare(comparison, subject, candidate)?;
-        let condition = self.tuple_not_equal(condition);
+        let condition = self.tuple_not_equal(condition)?;
         let marker = self.add_expr(
             Expr::Column(brew_plan::ColumnBinding::new(projected, 1)),
             LogicalType::Boolean,
@@ -3252,7 +3252,7 @@ impl Binder<'_> {
                 let mut tests = Vec::with_capacity(row.len());
                 for (&value, &candidate) in row.iter().zip(&candidates) {
                     let test = self.compare(comparison, value, candidate)?;
-                    tests.push(self.tuple_not_equal(test));
+                    tests.push(self.tuple_not_equal(test)?);
                 }
                 if comparison == CompareOp::Equal {
                     tests
@@ -3588,8 +3588,32 @@ impl Binder<'_> {
             && STRICT_MATH.contains(&resolved.name))
         .then(|| format!("__brew_strict_{}", resolved.name));
         let implementation_name = strict.as_deref().or(stored_name).unwrap_or(resolved.name);
+        self.selected_args(implementation_name, args, returns)
+    }
+
+    /// Record a family-specific binding after its literal/field-dependent typing is complete.
+    pub(crate) fn selected_call(
+        &mut self,
+        name: &str,
+        arguments: &[ExprRef],
+        returns: LogicalType,
+    ) -> Result<ExprRef> {
+        let args = self.plan_mut().add_expr_list(arguments);
+        self.selected_args(name, args, returns)
+    }
+    pub(crate) fn selected_args(
+        &mut self,
+        name: &str,
+        args: brew_plan::Slice,
+        returns: LogicalType,
+    ) -> Result<ExprRef> {
         let signature = brew_expr::Signature {
-            arguments: cast.iter().map(|&arg| self.plan().expr_type(arg).clone()).collect(),
+            arguments: self
+                .plan()
+                .expr_list(args)
+                .iter()
+                .map(|&arg| self.plan().expr_type(arg).clone())
+                .collect(),
             returns: returns.clone(),
         };
         let function = self
@@ -3597,7 +3621,7 @@ impl Binder<'_> {
             .as_ref()
             .map(|functions| {
                 functions.bind_scoped_scalar(
-                    implementation_name,
+                    name,
                     &signature,
                     brew_expr::ScalarBindContext { session: self.session, sequence: None },
                 )
@@ -3606,7 +3630,7 @@ impl Binder<'_> {
             .flatten();
         let name = match function {
             Some(function) => self.plan_mut().bind_function(function),
-            None => self.plan_mut().intern(implementation_name),
+            None => self.plan_mut().intern(name),
         };
         Ok(self.add_expr(Expr::Function { name, args }, returns))
     }
@@ -5148,7 +5172,7 @@ impl Binder<'_> {
             return self.against_null(op, expr);
         }
         let mut tests = Vec::with_capacity(fields.len());
-        for (field, _) in self.struct_fields(expr, &fields) {
+        for (field, _) in self.struct_fields(expr, &fields)? {
             tests.push(self.against_null(op, field)?);
         }
         Ok(match tests.len() {

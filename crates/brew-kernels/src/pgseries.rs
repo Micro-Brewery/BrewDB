@@ -13,7 +13,7 @@
 use brew_common::{Error, LogicalType, Result, SqlState, Value};
 use brew_pgtypes::{Numeric, NumericSign};
 
-use crate::lists::MAX_SERIES;
+use brew_functions_common::series::MAX_SERIES;
 
 /// The kernels of this module, sorted. They are not C functions of PostgreSQL: each one gives as
 /// an array the rows of the C functions that [`ROWS`] maps to it.

@@ -6,6 +6,16 @@ use std::sync::Arc;
 
 /// Assemble builtin scalar families; each definition owns its signature and batch implementation.
 pub fn register_all(registry: &mut FunctionRegistry) -> Result<()> {
+    register_with_text(registry, |_, factory| Some(factory))
+}
+/// Let instance assembly select ownership of shared textual overloads before registration.
+pub fn register_with_text(
+    registry: &mut FunctionRegistry,
+    mut text: impl FnMut(
+        &'static str,
+        Arc<dyn brew_expr::ScalarFunctionFactory>,
+    ) -> Option<Arc<dyn brew_expr::ScalarFunctionFactory>>,
+) -> Result<()> {
     crate::advisory::register_all(registry)?;
     crate::sleep::register_all(registry)?;
     crate::sequence::register_all(registry)?;
@@ -67,11 +77,11 @@ pub fn register_all(registry: &mut FunctionRegistry) -> Result<()> {
     }
     // Family modules own their names and evaluator; assembly only installs them.
     for &name in crate::text_function::NAMES {
-        register_definition(
-            registry,
-            name,
-            Arc::new(crate::text_function::TextDefinition { name }),
-        )?;
+        if let Some(definition) =
+            text(name, Arc::new(crate::text_function::TextDefinition { name }))
+        {
+            register_definition(registry, name, definition)?;
+        }
     }
     for &name in crate::json_function::NAMES {
         register_definition(

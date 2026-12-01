@@ -7,15 +7,10 @@
 //! cast every argument to the type the pin declares for it.
 
 use crate::codec::DIGITS;
-use brew_common::{Error, LogicalType, Result, Value};
+use brew_common::{Error, Result, Value};
 
 /// The largest string the pin can hold, in bytes.
 const MOST_BYTES: u64 = u32::MAX as u64;
-
-/// The most elements a repeated list may have here. The pin's own limit is on the bytes behind the
-/// list rather than on the count and it is far past what fits in memory, so this one refuses in its
-/// words before an allocation that could not succeed anyway.
-const MOST_ELEMENTS: u64 = u32::MAX as u64;
 
 /// A full block, and the blocks an eighth to seven eighths wide, which is what a bar is drawn with.
 const FULL_BLOCK: &str = "\u{2588}";
@@ -58,11 +53,11 @@ pub fn concat_ws(arguments: &[Value]) -> Result<Value> {
     Ok(Value::Varchar(out))
 }
 
-/// `repeat(held, count)` on one row, over a string, a blob or a list.
+/// `repeat(held, count)` on one row, over a string or a blob.
 ///
 /// A count below one is the empty answer, and an answer too large for the pin to hold is refused in
 /// its words.
-pub fn repeat(held: &Value, count: &Value, returns: &LogicalType) -> Result<Value> {
+pub fn repeat(held: &Value, count: &Value) -> Result<Value> {
     let count =
         count.as_i64().ok_or_else(|| Error::internal("repeat by a count that is not one"))?;
     let times = |length: usize| if count <= 0 || length == 0 { 0 } else { count.unsigned_abs() };
@@ -83,22 +78,7 @@ pub fn repeat(held: &Value, count: &Value, returns: &LogicalType) -> Result<Valu
             }
             Ok(Value::Blob(bytes.repeat(times as usize)))
         }
-        Value::List { values, element } => {
-            let times = times(values.len());
-            let size = repeated_size(values.len(), times, "list")?;
-            if size > MOST_ELEMENTS {
-                return Err(Error::out_of_range(format!(
-                    "Cannot resize vector to {size} rows: maximum allowed vector size is 128.0 GiB"
-                )));
-            }
-            let element = match returns {
-                LogicalType::List(element) => (**element).clone(),
-                _ => element.clone(),
-            };
-            let values =
-                values.iter().cycle().take(values.len() * times as usize).cloned().collect();
-            Ok(Value::List { element, values })
-        }
+
         other => Err(Error::internal(format!("repeat over a {}", other.logical_type()))),
     }
 }

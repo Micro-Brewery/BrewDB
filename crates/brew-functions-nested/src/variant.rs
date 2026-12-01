@@ -10,7 +10,7 @@ use brew_common::{Error, LogicalType, Result, Value};
 /// # Errors
 ///
 /// Position zero, since positions count from one.
-pub(crate) fn call(name: &str, args: &[Value]) -> Result<Option<Value>> {
+pub fn call(name: &str, args: &[Value]) -> Result<Option<Value>> {
     let answer = match (name, args) {
         ("variant_typeof", [Value::Null]) => {
             Value::Varchar(variant::kind_name(kind::NULL).to_string())

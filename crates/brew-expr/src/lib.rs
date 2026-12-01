@@ -9,3 +9,5 @@ pub use function::{
     Registration, Registry, RegistryView, ScalarBindContext, ScalarFunction, ScalarFunctionBinding,
     ScalarFunctionFactory, Signature, Volatility, WindowFunction, Written,
 };
+
+pub use function::{LambdaBody, LambdaFunction};

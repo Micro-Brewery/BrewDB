@@ -38,7 +38,7 @@ impl Binder<'_> {
                 return Ok(self.json_kernel(ARRAY, &[texts]));
             }
             LogicalType::Struct(fields) => {
-                let fields = self.struct_fields(expr, fields);
+                let fields = self.struct_fields(expr, fields)?;
                 let mut names = Vec::with_capacity(fields.len());
                 let mut texts = Vec::with_capacity(fields.len());
                 for (field, name) in fields {

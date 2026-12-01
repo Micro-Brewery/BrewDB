@@ -184,7 +184,7 @@ fn unequal(name: &str, left: usize, right: usize) -> Error {
 }
 
 /// The answer for one row, with neither list null.
-pub(crate) fn value(name: &str, args: &[Value]) -> Option<Result<Value>> {
+pub fn value(name: &str, args: &[Value]) -> Option<Result<Value>> {
     let [Value::List { element, values: left }, Value::List { values: right, .. }] = args else {
         return None;
     };
@@ -315,7 +315,7 @@ impl<'a, T: Real> Side<'a, T> {
 
 /// The call over whole vectors, or `None` when either side is laid out in a way the loop does not
 /// read, which leaves it to [`value`] a row at a time.
-pub(crate) fn vectorized<V: AsRef<Vector>>(
+pub fn vectorized<V: AsRef<Vector>>(
     name: &str,
     args: &[V],
     returns: &LogicalType,

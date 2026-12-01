@@ -1356,9 +1356,7 @@ impl Binder<'_> {
             };
             args.push(arg);
         }
-        let name = self.plan_mut().intern(name);
-        let args = self.plan_mut().add_expr_list(&args);
-        Ok(Some(self.add_expr(Expr::Function { name, args }, returns)))
+        self.selected_call(name, &args, returns).map(Some)
     }
 
     /// A subscript `value[key]` of a `jsonb` value, as `jsonb_subscript_transform` binds it and
@@ -1883,10 +1881,8 @@ impl Binder<'_> {
         for at in 1..bound.len() {
             cast.push(self.argument_as(ast, arguments[at], bound[at], &dimensions)?);
         }
-        let name = self.plan_mut().intern(pgarray::ARRAY_FILL);
-        let args = self.plan_mut().add_expr_list(&cast);
         let returns = LogicalType::List(Box::new(element));
-        Ok(Some(self.add_expr(Expr::Function { name, args }, returns)))
+        self.selected_call(pgarray::ARRAY_FILL, &cast, returns).map(Some)
     }
 
     /// The argument `bound`, written as `written`, as a `ty`. A string literal is read by the input

@@ -284,9 +284,8 @@ impl Database {
         let pool = runtime(&config);
         let writable = !config.read_only();
         let settings = Settings::new(config);
-        let mut functions = brew_expr::FunctionRegistry::default();
-        brew_functions_scalar::register_all(&mut functions)
-            .expect("default function set has no conflicts");
+        let functions =
+            crate::functions::builtins().expect("default function set has no conflicts");
         let inner = Inner {
             functions: Mutex::new(functions),
             catalog: ReadMostly::new(Catalog::new()),
@@ -384,8 +383,7 @@ impl Database {
         let memory = Memory::new(config.memory_limit());
         let pool = runtime(&config);
         let settings = Settings::new(config);
-        let mut functions = brew_expr::FunctionRegistry::default();
-        brew_functions_scalar::register_all(&mut functions)?;
+        let functions = crate::functions::builtins()?;
         let inner = Inner {
             functions: Mutex::new(functions),
             catalog: ReadMostly::new(catalog),

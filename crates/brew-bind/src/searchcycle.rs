@@ -269,7 +269,7 @@ impl Binder<'_> {
                         else {
                             unreachable!("the sequence of a breadth first search is a row")
                         };
-                        let depth = self.struct_fields(read[0], &fields)[0].0;
+                        let depth = self.struct_fields(read[0], &fields)?[0].0;
                         let one = self.add_constant(Value::BigInt(1));
                         self.call("+", vec![depth, one])?
                     }
@@ -280,7 +280,7 @@ impl Binder<'_> {
                     names.push(over.columns[at].name.clone());
                     row.push(column(self, at));
                 }
-                self.pack_row(&names, &row)
+                self.pack_row(&names, &row)?
             } else {
                 let path = self.path_of(over, positions)?;
                 match &read {
@@ -306,7 +306,7 @@ impl Binder<'_> {
                     let value = constant(self, &mark.value);
                     let predicate = self.compare(CompareOp::NotEqual, read[at], value)?;
                     node = self.add_node(Node::Filter { input: node, predicate });
-                    let row = self.row_of(over, positions);
+                    let row = self.row_of(over, positions)?;
                     let element = self.plan().expr_type(row).clone();
                     let when =
                         self.quantified_list(row, read[at + 1], element, CompareOp::Equal, false);
@@ -356,7 +356,7 @@ impl Binder<'_> {
     }
 
     /// `ROW(a, b)` of the columns at `positions`.
-    fn row_of(&mut self, over: &Scope, positions: &[usize]) -> ExprRef {
+    fn row_of(&mut self, over: &Scope, positions: &[usize]) -> Result<ExprRef> {
         let mut names = Vec::with_capacity(positions.len());
         let mut values = Vec::with_capacity(positions.len());
         for &at in positions {
@@ -369,7 +369,7 @@ impl Binder<'_> {
 
     /// `ARRAY[ROW(a, b)]` of the columns at `positions`.
     fn path_of(&mut self, over: &Scope, positions: &[usize]) -> Result<ExprRef> {
-        let row = self.row_of(over, positions);
+        let row = self.row_of(over, positions)?;
         self.call("list_value", vec![row])
     }
 }

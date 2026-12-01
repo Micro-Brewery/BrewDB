@@ -4,40 +4,14 @@
 //! those two, a list of keys or of values, a list of key and value structs, one value or a list of
 //! at most one. That is a template the signature table does not express, so these are settled here
 //! the same way `struct_pack` and `list_aggr` are, and the plan records the call with the type it
-//! works out. The kernels are in `brew_kernels::maps`.
+//! works out. Map type templates and computation belong to `brew_functions_nested`.
 
-use brew_common::{Error, Field, LogicalType, Result, Value};
-use brew_plan::{Expr, ExprRef};
+use brew_common::{Error, LogicalType, Result, Value};
+use brew_plan::ExprRef;
 
 use crate::binder::Binder;
 
-/// The key and value types of a map, when `ty` is one. A null is a map of nulls to nulls, which is
-/// what `map_keys(NULL)` reads it as on the pin.
-fn parts(ty: &LogicalType) -> Option<(LogicalType, LogicalType)> {
-    match ty {
-        LogicalType::Map(key, value) => Some(((**key).clone(), (**value).clone())),
-        LogicalType::Null => Some((LogicalType::Null, LogicalType::Null)),
-        _ => None,
-    }
-}
-
-/// The element type of a list, or null for a null, which is how `map(NULL, NULL)` binds.
-fn element(ty: &LogicalType) -> Option<LogicalType> {
-    match ty {
-        LogicalType::List(element) => Some((**element).clone()),
-        LogicalType::Null => Some(LogicalType::Null),
-        _ => None,
-    }
-}
-
-fn map_of(key: LogicalType, value: LogicalType) -> LogicalType {
-    LogicalType::Map(Box::new(key), Box::new(value))
-}
-
-/// The struct one entry of a map is read out as by `map_entries`.
-fn entry(key: LogicalType, value: LogicalType) -> LogicalType {
-    LogicalType::Struct(vec![Field::new("key", key), Field::new("value", value)])
-}
+use brew_functions_nested::map_signature::{parts, resolve};
 
 /// The pin's refusal of a call that fits none of the ways it can be written.
 pub(crate) fn no_match(written: &str, types: &[LogicalType], candidates: &[&str]) -> Error {
@@ -75,54 +49,39 @@ impl Binder<'_> {
         match name {
             "map" => self.bind_map(bound, &types).map(Some),
             "map_from_entries" => {
-                let entries = match types.as_slice() {
-                    [LogicalType::List(entry)] => match &**entry {
-                        LogicalType::Struct(fields) if fields.len() == 2 => {
-                            Some((fields[0].ty.clone(), fields[1].ty.clone()))
-                        }
-                        LogicalType::Null => Some((LogicalType::Null, LogicalType::Null)),
-                        _ => None,
-                    },
-                    [LogicalType::Null] => Some((LogicalType::Null, LogicalType::Null)),
-                    _ => None,
-                };
-                let Some((key, value)) = entries else {
+                let Some(signature) = resolve(name, &types)? else {
                     return Err(no_match(
                         written,
                         &types,
                         &["map_from_entries(col0 TUPLE(K, V)[]) -> MAP(K, V)"],
                     ));
                 };
-                Ok(Some(self.record(name, bound, map_of(key, value))))
+                Ok(Some(self.record(name, bound, signature.returns)?))
             }
             "map_keys" | "map_values" | "map_entries" | "cardinality" => {
-                let Some((key, value)) = types.first().and_then(parts).filter(|_| bound.len() == 1)
-                else {
+                let Some(signature) = resolve(name, &types)? else {
                     return Ok(None);
                 };
-                let returns = match name {
-                    "map_keys" => LogicalType::list(key),
-                    "map_values" => LogicalType::list(value),
-                    "map_entries" => LogicalType::list(entry(key, value)),
-                    _ => LogicalType::UBigInt,
-                };
-                Ok(Some(self.record(name, bound, returns)))
+                Ok(Some(self.record(name, bound, signature.returns)?))
             }
             "map_extract" | "element_at" | "map_extract_value" | "map_contains" => {
                 let [map, key] = bound else {
                     return Ok(None);
                 };
-                let Some((key_type, value)) = parts(&types[0]) else {
+                let Some((key_type, _)) = parts(&types[0]) else {
                     return Ok(None);
                 };
                 let key = self.map_key(name, *key, &key_type)?;
-                let returns = match name {
-                    "map_extract_value" => value,
-                    "map_contains" => LogicalType::Boolean,
-                    _ => LogicalType::list(value),
-                };
                 let recorded = if name == "element_at" { "map_extract" } else { name };
-                Ok(Some(self.record(recorded, &[*map, key], returns)))
+                Ok(Some(
+                    self.record(
+                        recorded,
+                        &[*map, key],
+                        resolve(recorded, &types)?
+                            .ok_or_else(|| Error::internal("missing map template"))?
+                            .returns,
+                    )?,
+                ))
             }
             "map_contains_value" => {
                 let [map, needle] = bound else {
@@ -132,7 +91,7 @@ impl Binder<'_> {
                     return Ok(None);
                 };
                 let needle = self.checked_cast_to(*needle, &value, false)?;
-                Ok(Some(self.record(name, &[*map, needle], LogicalType::Boolean)))
+                Ok(Some(self.record(name, &[*map, needle], LogicalType::Boolean)?))
             }
             "map_contains_entry" => {
                 let [map, key, needle] = bound else {
@@ -143,31 +102,13 @@ impl Binder<'_> {
                 };
                 let key = self.map_key(name, *key, &key_type)?;
                 let needle = self.checked_cast_to(*needle, &value, false)?;
-                Ok(Some(self.record(name, &[*map, key, needle], LogicalType::Boolean)))
+                Ok(Some(self.record(name, &[*map, key, needle], LogicalType::Boolean)?))
             }
             "map_concat" => {
-                let mut returns: Option<LogicalType> = None;
-                for ty in &types {
-                    if *ty == LogicalType::Null {
-                        continue;
-                    }
-                    if !matches!(ty, LogicalType::Map(_, _)) {
-                        return Ok(None);
-                    }
-                    match &returns {
-                        None => returns = Some(ty.clone()),
-                        Some(first) if first != ty => {
-                            return Err(Error::invalid_input(format!(
-                                "'value' type of map differs between arguments, expected \
-                                 '{first}', found '{ty}' instead"
-                            )));
-                        }
-                        Some(_) => {}
-                    }
-                }
-                let returns =
-                    returns.unwrap_or_else(|| map_of(LogicalType::Null, LogicalType::Null));
-                Ok(Some(self.record(name, bound, returns)))
+                let Some(signature) = resolve(name, &types)? else {
+                    return Ok(None);
+                };
+                Ok(Some(self.record(name, bound, signature.returns)?))
             }
             _ => Ok(None),
         }
@@ -184,10 +125,10 @@ impl Binder<'_> {
                 entries: Vec::new(),
             })),
             ([_, _], [keys, values]) => {
-                let (Some(key), Some(value)) = (element(keys), element(values)) else {
+                let Some(signature) = resolve("map", &[keys.clone(), values.clone()])? else {
                     return Err(no_match("map", types, &candidates));
                 };
-                Ok(self.record("map", bound, map_of(key, value)))
+                self.record("map", bound, signature.returns)
             }
             _ => Err(no_match("map", types, &candidates)),
         }
@@ -221,9 +162,7 @@ impl Binder<'_> {
     }
 
     /// The call, recorded under `name` with the type worked out for it.
-    fn record(&mut self, name: &str, args: &[ExprRef], returns: LogicalType) -> ExprRef {
-        let args = self.plan_mut().add_expr_list(args);
-        let recorded = self.plan_mut().intern(name);
-        self.add_expr(Expr::Function { name: recorded, args }, returns)
+    fn record(&mut self, name: &str, args: &[ExprRef], returns: LogicalType) -> Result<ExprRef> {
+        self.selected_call(name, args, returns)
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! A struct vector is one child vector per field beside a validity of its own, so building one out
 //! of columns is putting them side by side and picking a field is handing back one of them with
-//! the struct's nulls laid over it. Neither reads a row. The row path in [`crate::scalar`] gives
+//! the struct's nulls laid over it. Neither reads a row. The row path in [`crate::batch`] gives
 //! the same answers one value at a time, for the constant and dictionary forms these step aside
 //! for.
 
@@ -10,7 +10,7 @@ use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_vector::{Form, Vector};
 
 /// The one value path for both calls, or `None` for any other name.
-pub(crate) fn value(name: &str, args: &[Value], returns: &LogicalType) -> Result<Option<Value>> {
+pub fn value(name: &str, args: &[Value], returns: &LogicalType) -> Result<Option<Value>> {
     match (name, args) {
         ("struct_pack", _) => {
             let LogicalType::Struct(fields) = returns else {
@@ -43,7 +43,8 @@ pub(crate) fn value(name: &str, args: &[Value], returns: &LogicalType) -> Result
             };
             let same = |value: &Value| {
                 !value.is_null()
-                    && crate::compare::order(value, needle).ok() == Some(std::cmp::Ordering::Equal)
+                    && brew_functions_common::compare::order(value, needle).ok()
+                        == Some(std::cmp::Ordering::Equal)
             };
             Ok(Some(match (name, needle.is_null()) {
                 ("struct_contains", true) => Value::Null,
@@ -174,7 +175,7 @@ fn place(key: &Value) -> Option<usize> {
 }
 
 /// The vector path for both calls, or `None` to leave the call to the row path.
-pub(crate) fn vectorized<V: AsRef<Vector>>(
+pub fn vectorized<V: AsRef<Vector>>(
     name: &str,
     args: &[V],
     returns: &LogicalType,

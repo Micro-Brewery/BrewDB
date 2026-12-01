@@ -11,6 +11,7 @@ mod database;
 mod embedding;
 mod export;
 mod foreign;
+mod functions;
 mod journal;
 mod mirror;
 mod ordered;

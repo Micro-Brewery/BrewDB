@@ -51,7 +51,7 @@ impl Binder<'_> {
                 )));
             }
         }
-        Ok(self.pack_row(names, values))
+        self.pack_row(names, values)
     }
 
     /// A `<>` in the condition of a mark join, which between two unnamed structs is a `<>` a field
@@ -62,47 +62,42 @@ impl Binder<'_> {
     /// inside one is taken apart the same way, and a named struct, a list and every other type
     /// compare as one value, so `{'a': 1, 'b': 2} <> ANY (SELECT {'a': 1, 'b': NULL})` is true.
     /// Anything other than such a `<>` is given back as it is.
-    pub(crate) fn tuple_not_equal(&mut self, condition: ExprRef) -> ExprRef {
+    pub(crate) fn tuple_not_equal(&mut self, condition: ExprRef) -> Result<ExprRef> {
         let Expr::Compare { op: CompareOp::NotEqual, left, right } = *self.plan().expr(condition)
         else {
-            return condition;
+            return Ok(condition);
         };
         let LogicalType::Struct(fields) = self.plan().expr_type(left).clone() else {
-            return condition;
+            return Ok(condition);
         };
         if fields.is_empty() || !Field::unnamed(&fields) {
-            return condition;
+            return Ok(condition);
         }
-        let name = self.plan_mut().intern(STRUCT_EXTRACT);
         let mut tests = Vec::with_capacity(fields.len());
         for (at, field) in fields.iter().enumerate() {
             let place = self.add_constant(Value::BigInt(at as i64 + 1));
-            let [left, right] = [left, right].map(|side| {
-                let args = self.plan_mut().add_expr_list(&[side, place]);
-                self.add_expr(Expr::Function { name, args }, field.ty.clone())
-            });
+            let left = self.selected_call(STRUCT_EXTRACT, &[left, place], field.ty.clone())?;
+            let right = self.selected_call(STRUCT_EXTRACT, &[right, place], field.ty.clone())?;
             let test = self.add_expr(
                 Expr::Compare { op: CompareOp::NotEqual, left, right },
                 LogicalType::Boolean,
             );
-            tests.push(self.tuple_not_equal(test));
+            tests.push(self.tuple_not_equal(test)?);
         }
-        self.conjunction(ConjunctionOp::Or, tests)
+        Ok(self.conjunction(ConjunctionOp::Or, tests))
     }
 
     /// A struct of bound values with these field names, which can repeat.
-    pub(crate) fn pack_row(&mut self, names: &[String], values: &[ExprRef]) -> ExprRef {
+    pub(crate) fn pack_row(&mut self, names: &[String], values: &[ExprRef]) -> Result<ExprRef> {
         if values.is_empty() {
-            return self.add_constant(Value::Struct(Vec::new()));
+            return Ok(self.add_constant(Value::Struct(Vec::new())));
         }
         let fields = names
             .iter()
             .zip(values)
             .map(|(name, &value)| Field::new(name.clone(), self.plan().expr_type(value).clone()))
             .collect();
-        let args = self.plan_mut().add_expr_list(values);
-        let recorded = self.plan_mut().intern(STRUCT_PACK);
-        self.add_expr(Expr::Function { name: recorded, args }, LogicalType::Struct(fields))
+        self.selected_call(STRUCT_PACK, values, LogicalType::Struct(fields))
     }
 
     /// A table name written where a value goes, which is the whole row of the table as a struct
@@ -155,7 +150,7 @@ impl Binder<'_> {
             });
             names.push(name);
         }
-        let row = self.pack_row(&names, &values);
+        let row = self.pack_row(&names, &values)?;
         let Some((binding, scan)) = marker else {
             return Ok(Some(row));
         };
@@ -220,7 +215,7 @@ impl Binder<'_> {
                     .unplaced());
             }
         };
-        Ok(self.struct_fields(value, &fields))
+        self.struct_fields(value, &fields)
     }
 
     /// A `struct_extract` of each field of a struct value, with the name of the field. A field of
@@ -230,20 +225,16 @@ impl Binder<'_> {
         &mut self,
         value: ExprRef,
         fields: &[Field],
-    ) -> Vec<(ExprRef, String)> {
-        let recorded = self.plan_mut().intern(STRUCT_EXTRACT);
+    ) -> Result<Vec<(ExprRef, String)>> {
         let mut out = Vec::with_capacity(fields.len());
         for (at, field) in fields.iter().enumerate() {
             let key = self.add_constant(Value::BigInt(at as i64 + 1));
-            let args = self.plan_mut().add_expr_list(&[value, key]);
-            let expr = self.add_expr(Expr::Function { name: recorded, args }, field.ty.clone());
-            let name = match field.name.is_empty() {
-                true => format!("f{}", at + 1),
-                false => field.name.clone(),
-            };
+            let expr = self.selected_call(STRUCT_EXTRACT, &[value, key], field.ty.clone())?;
+            let name =
+                if field.name.is_empty() { format!("f{}", at + 1) } else { field.name.clone() };
             out.push((expr, name));
         }
-        out
+        Ok(out)
     }
 
     /// A bound call that picks a field out of a struct, or `None` when the call is not one.
@@ -296,8 +287,7 @@ impl Binder<'_> {
         // a name up again and an unnamed struct is picked from the same way.
         let key = self.add_constant(Value::BigInt(at as i64 + 1));
         let args = self.plan_mut().add_expr_list(&[input, key]);
-        let recorded = self.plan_mut().intern(STRUCT_EXTRACT);
-        Ok(Some(self.add_expr(Expr::Function { name: recorded, args }, fields[at].ty.clone())))
+        Ok(Some(self.selected_args(STRUCT_EXTRACT, args, fields[at].ty.clone())?))
     }
 
     /// `j.a` and `j[1]` on a JSON value, which the pin binds as `json_extract` with the key made
@@ -424,9 +414,8 @@ impl Binder<'_> {
         }
         let key = self.add_constant(Value::BigInt(index));
         let args = self.plan_mut().add_expr_list(&[bound[0], key]);
-        let recorded = self.plan_mut().intern(STRUCT_EXTRACT);
         let returns = fields[index as usize - 1].ty.clone();
-        Ok(self.add_expr(Expr::Function { name: recorded, args }, returns))
+        self.selected_args(STRUCT_EXTRACT, args, returns)
     }
 
     /// `union_tag(u)`, `union_extract(u, 'k')` and `u.k`, or `None` when the call is not one of
@@ -458,9 +447,8 @@ impl Binder<'_> {
             };
             let labels: Vec<String> = members.iter().map(|member| member.name.clone()).collect();
             let args = self.plan_mut().add_expr_list(&[input]);
-            let recorded = self.plan_mut().intern(UNION_TAG);
             let returns = LogicalType::Enum(labels.into());
-            return Ok(Some(self.add_expr(Expr::Function { name: recorded, args }, returns)));
+            return Ok(Some(self.selected_args(UNION_TAG, args, returns)?));
         }
         let (&[input, key], Some(LogicalType::Varchar | LogicalType::Null)) = (bound, types.get(1))
         else {
@@ -487,8 +475,7 @@ impl Binder<'_> {
         };
         let key = self.add_constant(Value::BigInt(at as i64 + 1));
         let args = self.plan_mut().add_expr_list(&[input, key]);
-        let recorded = self.plan_mut().intern(UNION_EXTRACT);
-        Ok(Some(self.add_expr(Expr::Function { name: recorded, args }, members[at].ty.clone())))
+        Ok(Some(self.selected_args(UNION_EXTRACT, args, members[at].ty.clone())?))
     }
 
     /// `union_value(k := v)`, a union of the one member it names, holding the value even when the
@@ -499,9 +486,8 @@ impl Binder<'_> {
         };
         let ty = self.plan().expr_type(value).clone();
         let args = self.plan_mut().add_expr_list(&[value]);
-        let recorded = self.plan_mut().intern(UNION_VALUE);
         let returns = LogicalType::Union(vec![Field::new(name.clone(), ty)]);
-        Ok(self.add_expr(Expr::Function { name: recorded, args }, returns))
+        self.selected_args(UNION_VALUE, args, returns)
     }
 
     /// Where the field of that name is, found without case, or the pin's refusal naming them all.
@@ -688,8 +674,7 @@ impl Binder<'_> {
             _ => return Ok(None),
         };
         let args = self.plan_mut().add_expr_list(bound);
-        let recorded = self.plan_mut().intern(recorded);
-        Ok(Some(self.add_expr(Expr::Function { name: recorded, args }, returns)))
+        Ok(Some(self.selected_args(recorded, args, returns)?))
     }
 }
 

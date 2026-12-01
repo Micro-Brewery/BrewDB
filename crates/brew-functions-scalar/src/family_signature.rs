@@ -1253,14 +1253,6 @@ pub const CANDIDATES: &[(&str, &[&str])] = &[
             "setval(sequence_name VARCHAR, new_value BIGINT, is_called BOOLEAN) -> BIGINT",
         ],
     ),
-    (
-        "repeat",
-        &[
-            "repeat(col0 VARCHAR, col1 BIGINT) -> VARCHAR",
-            "repeat(col0 BLOB, col1 BIGINT) -> BLOB",
-            "repeat(col0 T[], col1 BIGINT) -> T[]",
-        ],
-    ),
 ];
 
 pub const ALIASES: &[(&str, &str)] = &[
@@ -1939,15 +1931,7 @@ pub fn rewritten(
         "translate" => declared(vec![Varchar; 3], Varchar),
         "url_encode" | "url_decode" => declared(vec![Varchar], Varchar),
         "bar" => declared(vec![Double; arguments.len()], Varchar),
-        "repeat" => {
-            let held = match arguments.first() {
-                Some(Varchar) => Varchar,
-                Some(Blob | Null) => Blob,
-                Some(List(element) | Array(element, _)) => List(element.clone()),
-                _ => return Some(Err(no_match(name, arguments))),
-            };
-            declared(vec![held.clone(), BigInt], held)
-        }
+
         "reverse" | "regexp_escape" | "nfc_normalize" | "strip_accents" | "getenv" => {
             declared(vec![Varchar], Varchar)
         }

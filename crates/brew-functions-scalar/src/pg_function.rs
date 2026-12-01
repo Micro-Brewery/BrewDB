@@ -129,32 +129,9 @@ impl ScalarFunction for PgFunction {
 /// Immutable source properties come from the same pinned PostgreSQL declarations as SQL binding.
 /// Caching these declarations shares no session or execution state between engine instances.
 pub(crate) fn volatility(source: &str) -> brew_expr::Volatility {
-    use brew_expr::Volatility;
-    static SOURCES: std::sync::OnceLock<std::collections::HashMap<&'static str, Volatility>> =
-        std::sync::OnceLock::new();
-    SOURCES
-        .get_or_init(|| {
-            let mut sources = std::collections::HashMap::new();
-            for procedure in brew_pgtypes::builtin_procs().iter().filter(|p| p.kind == b'f') {
-                let value = match procedure.volatility {
-                    b's' => Volatility::Stable,
-                    b'v' => Volatility::Volatile,
-                    _ => Volatility::Immutable,
-                };
-                sources
-                    .entry(procedure.src)
-                    .and_modify(|previous| {
-                        if value == Volatility::Volatile
-                            || (*previous == Volatility::Immutable && value == Volatility::Stable)
-                        {
-                            *previous = value;
-                        }
-                    })
-                    .or_insert(value);
-            }
-            sources
-        })
-        .get(source)
-        .copied()
-        .unwrap_or(Volatility::Immutable)
+    match brew_pgtypes::source_volatility(source) {
+        b'v' => brew_expr::Volatility::Volatile,
+        b's' => brew_expr::Volatility::Stable,
+        _ => brew_expr::Volatility::Immutable,
+    }
 }

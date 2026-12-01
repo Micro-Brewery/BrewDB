@@ -49,6 +49,7 @@ pub struct Resolved {
 enum Shape {
     Migrated(usize),
     Family(usize),
+    Nested(usize),
     /// Every argument promotes to one type and the result is that type. `*` and `min`.
     Promoted,
     /// Every argument promotes to one type and the result is fixed. `=` over anything is boolean.
@@ -67,7 +68,6 @@ enum Shape {
     /// The argument type is part of the shape because the same rule holds away from strings.
     /// `chr(col0 INTEGER)` is the only overload upstream has and it refuses `chr(65.9)` and
     /// `chr(65::BIGINT)` rather than narrowing either of them.
-    Exact(Fixed, Fixed),
     /// Every argument has to reach that type by widening and the result is fixed. `to_days`.
     ///
     /// Between [`Shape::Exact`] and [`Shape::FixedTo`], and it is where the interval constructors
@@ -103,56 +103,6 @@ enum Shape {
     /// overloads: `bit_and(1.5)` and `bit_and(true)` are refused there rather than cast. A null
     /// argument is a BIGINT, since that is the type the pin answers `bit_or(NULL)` with.
     Bitwise,
-    /// The first argument is a string or a list and the result is one piece of it. `array_extract`.
-    ///
-    /// The index is a BIGINT and nothing is cast to one, which is upstream's rule rather than an
-    /// omission here: `[1, 2, 3][1.5]` is a binder error there listing the four overloads, so a
-    /// decimal index is refused and not rounded. The bounds of a slice are the other way round,
-    /// which is why that is a shape of its own and not this one with a longer arity.
-    Extracted,
-    /// The first argument is a string or a list, the rest are the bounds, and the result is the first
-    /// argument's own type. `array_slice`.
-    Sliced,
-    /// Two arguments joined end to end, which means two strings or two lists. `||`.
-    ///
-    /// One operator with two readings and the arguments pick which. Two lists concatenate into a
-    /// list of the type their elements promote to, so `[1, 2] || [3.5]` is a list of decimals, and
-    /// anything else is the string reading that [`Shape::FixedTo`] gave this row before lists could
-    /// be concatenated at all, which is what keeps `1 || 'a'` answering `1a`.
-    ///
-    /// A list on one side and something that is not a list on the other is neither reading and is
-    /// refused. It has to be, because the string reading would answer it: `[1, 2] || 3` would be
-    /// `[1, 2]3`, which is not a wrong list so much as a list printed by accident. Upstream refuses
-    /// it too and this is its sentence.
-    ///
-    /// An untyped null on one side takes the other side's reading, since a null belongs to every
-    /// type and the answer is null whichever way it went.
-    Concatenated,
-    /// Every argument is a list and they are joined end to end. `list_concat`.
-    ///
-    /// The variadic sibling of [`Shape::Concatenated`] with the string reading taken away, so
-    /// `list_concat('a', 'b')` is refused where `'a' || 'b'` is a string. The elements of every
-    /// argument promote to one type the way they do for a list literal.
-    ///
-    /// It differs from the operator on nulls, which is not a detail: `list_concat([1], NULL)` is
-    /// `[1]` upstream and `[1] || NULL` is null. A null argument here is a list with nothing in it
-    /// and is skipped, which is the same rule `concat` follows over strings.
-    ListConcatenated,
-    /// One string or one list, and how long it is. `length`.
-    ///
-    /// Characters for a string and elements for a list, and the two are separate overloads on the
-    /// pin that happen to share a name. A list is counted at its top level only, so
-    /// `length([[1], [2]])` is 2, and a null element is an element, so `length([1, NULL])` is 2.
-    /// Anything else is refused rather than turned into a string first, which is what this row
-    /// used to do: `length([1, 2, 3])` counted the nine characters of `[1, 2, 3]`.
-    Counted,
-    /// A list, and a dimension to count it along. `array_length`.
-    ///
-    /// The list half of [`Shape::Counted`] with no string reading, so `array_length('abc')` is
-    /// refused, and a second argument that is a whole number and is not cast to one, the way a
-    /// slice's step is not. Only the first dimension is implemented upstream and asking for any
-    /// other is a runtime error there, so it is one here too, in the same words.
-    ListCounted,
     /// The first `n` arguments have to be strings already, the rest are indexes, and the result is
     /// fixed. `substring(s, a, b)` and `overlay(s, r, a, b)`.
     ///
@@ -226,9 +176,6 @@ enum Shape {
     /// No arguments at all is `"NULL"[]`, which is the pin's answer for `[]` and is a list whose
     /// element type is the untyped null rather than a guess at what somebody meant to put in it.
     Listed,
-    /// `array_value`, which is [`Shape::Listed`] with the length in the type. The pin refuses a call
-    /// of no arguments, since an array of no length is not a type it will make.
-    Arrayed,
     /// `quantile_disc(x, q)`, which answers with one of its values, so in the type it was given,
     /// and with a list of them when `q` is a list of fractions.
     Discrete,
@@ -274,62 +221,6 @@ enum Shape {
     Histogram,
     /// A function over bit strings, whose arguments [`bitstring`] works out by name.
     Bits,
-    /// No arguments at all and a fixed result. `now()` and `current_schema()`.
-    ///
-    /// The session context functions, which are the ones whose answer comes from the connection
-    /// rather than from anything written in the query. The binder folds every one of them into a
-    /// constant before this table is asked, the same way it folds `typeof`, so what these rows are
-    /// for is the two questions the fold does not answer: which names exist, which is what
-    /// `duckdb_functions()` reports, and what `now(1)` says, which is the arity error rather than a
-    /// missing function.
-    /// A list and a value its elements are compared with, and a fixed result. `list_position` and
-    /// `list_contains`.
-    ///
-    /// The pin declares these `(T[], T)`, so the element type and the value meet at one type the way
-    /// the two sides of `=` do. Two that will not meet are refused with the pin's sentence about the
-    /// type variable, which names the two readings of `T` it could not reconcile.
-    ListSearched(Fixed),
-    /// Two lists whose elements meet at one type, and either a list of that type back, which is
-    /// `list_intersect`, or a fixed result, which is `list_has_any` and `list_has_all`.
-    ListsMet(Option<Fixed>),
-    /// One list, and a list of the same type back. `list_distinct` and `list_reverse`.
-    ListKept,
-    /// One list of anything, and a fixed result. `list_unique`.
-    ListTo(Fixed),
-    /// A list, and a second list of a fixed element type that picks from it. `list_where` takes a
-    /// list of booleans and `list_select` a list of whole numbers.
-    ///
-    /// The second list is not cast, so `list_select([1], [1.5])` is refused as it is on the pin and
-    /// not rounded to the first element.
-    ListPicked(Fixed),
-    /// A list of lists, and the list of their elements. `flatten`.
-    Flattened,
-    /// Two lists of FLOAT or of DOUBLE folded into one number of the same type. `list_distance`,
-    /// the inner products and the cosines.
-    ///
-    /// The pin has an overload for each element type and picks the one that is cheaper to cast
-    /// both lists to, which [`folded`] works out.
-    Folded,
-    /// Two arrays of FLOAT or of DOUBLE of one size folded into one number. `array_distance`, the
-    /// array inner products and the array cosines.
-    ///
-    /// The overload is picked the way [`Shape::Folded`] picks it, and then the pin's bind meets
-    /// the two element types and refuses a meeting that is neither FLOAT nor DOUBLE, which
-    /// [`array_folded`] follows.
-    ArrayFolded,
-    /// Two arrays of three FLOAT or DOUBLE and the array of three they cross into.
-    /// `array_cross_product`, which takes a list as the array it casts to.
-    Crossed,
-    /// A list, the length it should have, and what to pad it with. `list_resize`.
-    ///
-    /// The length is cast to UBIGINT, which is where the pin sends it, so a negative length is that
-    /// cast's out of range error. The padding is cast to the element type.
-    Resized,
-    /// A list and up to two strings saying how to order it. `list_sort` and `list_reverse_sort`.
-    ///
-    /// The strings are not cast, so `list_sort([1], 1)` is refused as it is on the pin, and the
-    /// binder holds them to constants.
-    Sorted,
     /// A start, a stop and a step, all BIGINT, or two moments and an INTERVAL, answering with the
     /// list of values from the start toward the stop. `range` and `generate_series`.
     ///
@@ -337,9 +228,6 @@ enum Shape {
     /// decimal is refused as it is on the pin. A date goes in as a timestamp, and a zoned moment on
     /// either side makes the list zoned.
     Ranged,
-    /// A list and the same two strings, answering with the places `list_sort` would put each
-    /// element at rather than the elements. `list_grade_up`.
-    Graded,
 }
 
 /// How a shape names the argument whose type the call decides, and the result that follows it.
@@ -369,7 +257,6 @@ impl Spelled {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fixed {
     Boolean,
-    Integer,
     UInteger,
     BigInt,
     UBigInt,
@@ -381,16 +268,13 @@ enum Fixed {
     Type,
     /// The type of a bare `NULL`, which is what `setseed` answers.
     /// `VARCHAR[]`, which is what the splits answer.
-    VarcharList,
     Blob,
-    Variant,
 }
 
 impl Fixed {
     fn ty(self) -> LogicalType {
         match self {
             Self::Boolean => LogicalType::Boolean,
-            Self::Integer => LogicalType::Integer,
             Self::UInteger => LogicalType::UInteger,
             Self::BigInt => LogicalType::BigInt,
             Self::UBigInt => LogicalType::UBigInt,
@@ -399,9 +283,7 @@ impl Fixed {
             Self::Varchar => LogicalType::Varchar,
             Self::TimeTz => LogicalType::TimeTz,
             Self::Type => LogicalType::Type,
-            Self::VarcharList => LogicalType::list(LogicalType::Varchar),
             Self::Blob => LogicalType::Blob,
-            Self::Variant => LogicalType::Variant,
         }
     }
 }
@@ -482,127 +364,6 @@ struct Entry {
 /// has exactly one shape, and a second row for a name would need a rule for which one wins that is
 /// worth writing when there is a name that needs it.
 const TABLE: &[Entry] = &[
-    // Arithmetic. The result is what the operands promote to, so `INTEGER + BIGINT` is a `BIGINT`
-    // and the executor never has to widen mid expression. `+` and `-` take one argument as well as
-    // two, because the unary forms are the same function and DuckDB names them the same way, and
-    // they are the two that carry: a sum of two decimals needs a digit the operands do not have.
-    // `/` is the exception and it is DuckDB's exception too: `7 / 2` is 3.5 and not 3, so the
-    // result is a double whatever went in, and `//` is the operator that keeps the integer.
-    // Math. Everything over a double is declared over a double alone, so a whole number or a
-    // decimal is cast on the way in, and none of these raises on a value outside its domain: the
-    // pin answers `sqrt(-1)` with a NaN and `ln(0)` with minus infinity, and so does this.
-    // Volatile, so neither is folded, and the executor hands `random` the row count it cannot
-    // take from an argument. `setseed('a')` is the cast refusing a string, which is why it is not
-    // limited to numbers.
-
-    // The UUID makers are volatile like `random` and are handed the row count the same way. The
-    // two readers take a UUID and nothing a cast would have to reach.
-
-    // `binom` and `factorial` are declared over INTEGER alone and the pin refuses a BIGINT or a
-    // decimal rather than narrowing it, so these widen and do not cast.
-    // The bitwise operators and `xor`, over the integer types only and answering the type the
-    // arguments meet at, which is the same rule the `bit_and` aggregate follows.
-    // Strings.
-    // `||` takes anything and turns it into a string, which is why everything under it is a `Text`
-    // and this is not. `1 || 'a'` is `1a` upstream, and two lists are the second reading of the same
-    // operator, which is what [`Shape::Concatenated`] is for.
-    Entry {
-        name: "||",
-        kind: FunctionKind::Scalar,
-        arity: Arity::exactly(2),
-        shape: Shape::Concatenated,
-        numeric_only: false,
-    },
-    // `error` fails with its argument as the message, and a NULL message is a NULL answer.
-    Entry {
-        name: "length",
-        kind: FunctionKind::Scalar,
-        arity: Arity::exactly(1),
-        shape: Shape::Counted,
-        numeric_only: false,
-    },
-    Entry {
-        name: "array_length",
-        kind: FunctionKind::Scalar,
-        arity: Arity::between(1, 2),
-        shape: Shape::ListCounted,
-        numeric_only: false,
-    },
-    // `strlen` is bytes where `length` is characters, and it is a separate row rather than an alias
-    // for that reason. `strlen('héllo')` is 6 upstream and `length('héllo')` is 5. It is here
-    // because DuckDB's own ClickBench entry writes `AVG(STRLEN(URL))` in query 28, so a brew
-    // that has only `length` cannot run that board at all without the SQL being changed, and the
-    // whole point of the comparison is that it is not changed.
-
-    // The four SQL string functions that have a grammar rule of their own, plus the aliases upstream
-    // answers the same call with. Each alias is a row rather than a pointer at one, because the
-    // column a query gets back is named after the name that was written: `substr('abcdef', 2)` comes
-    // back as `substr('abcdef', 2)` upstream and not as a substring of anything.
-
-    // `left` and `right` count characters and clamp, and a negative count is a count from the other
-    // end rather than an error, so `left('abc', -1)` is `ab`. Both are declared
-    // `(VARCHAR, BIGINT)` upstream and neither casts its count, which is what
-    // [`Shape::TextThenIndex`] already says.
-
-    // `chr` is a code point and not a byte, so `chr(233)` is one character and not two bytes of
-    // something else. Its one overload upstream takes an INTEGER and it narrows nothing to reach
-    // it: `chr(65::BIGINT)` and `chr(65.9)` are both binder errors there.
-
-    // `concat` takes anything, joins it and drops the nulls instead of propagating them, so
-    // `concat('a', 1, NULL)` is `a1`. That last part is what makes it a third exception to the null
-    // in null out rule, next to `coalesce` and `nullif`, and it is the only one of the three that is
-    // an ordinary function rather than sugar for something else.
-
-    // `contains` is also the list search when its first argument is a list, and [`resolve`] sends
-    // it to `list_contains` in that case. This row is the string overload.
-    text("contains", Arity::exactly(2), Fixed::Boolean),
-    // The prefix and suffix tests. `^@` is the operator the transformer writes for `starts_with`, and
-    // each spelling is a row because upstream names the one written in its errors.
-
-    // The string distances, which count bytes and not characters the way upstream does.
-
-    // The path functions. `parse_filename` reads its second argument as the separator or as
-    // `trim_extension` by its type, so its arguments are read off by [`filename`] rather than by
-    // the shape.
-
-    // A count of bytes as a person writes one, and back. The two ClickHouse spellings are rows of
-    // their own because the pin names them in their errors, in the case they are written in here.
-
-    // The formatters, whose arguments after the format are cast by [`printed`] to the kinds the
-    // formatting library tells apart.
-
-    // The functions that build a string out of pieces or rewrite one a character at a time. Each
-    // declares a list of parameter types that differs from one position to the next, so their
-    // arguments are read off by [`rewritten`] rather than by the shape.
-    text("repeat", Arity::exactly(2), Fixed::Varchar),
-    Entry {
-        name: "variant_typeof",
-        kind: FunctionKind::Scalar,
-        arity: Arity::exactly(1),
-        shape: Shape::Exact(Fixed::Variant, Fixed::Varchar),
-        numeric_only: false,
-    },
-    Entry {
-        name: "variant_extract",
-        kind: FunctionKind::Scalar,
-        arity: Arity::exactly(2),
-        shape: Shape::LeadingFixedTo(1, Fixed::Variant, Fixed::Variant),
-        numeric_only: false,
-    },
-    Entry {
-        name: "variant_comparator",
-        kind: FunctionKind::Scalar,
-        arity: Arity::exactly(1),
-        shape: Shape::Exact(Fixed::Variant, Fixed::Blob),
-        numeric_only: false,
-    },
-    variant("variant_keys", Arity::between(1, 2), Fixed::VarcharList),
-    variant("variant_type", Arity::between(1, 2), Fixed::Varchar),
-    variant("variant_exists", Arity::exactly(2), Fixed::Boolean),
-    variant("variant_array_length", Arity::between(1, 2), Fixed::UBigInt),
-    variant("variant_extract_string", Arity::exactly(2), Fixed::Varchar),
-    variant("variant_contains", Arity::exactly(2), Fixed::Boolean),
-    variant("variant_normalize", Arity::exactly(1), Fixed::Variant),
     // The digests and the functions that write bytes or numbers as text and read them back. Each
     // has overloads over types other than strings, so these are read off by [`rewritten`] too, and
     // every spelling has a row of its own so a refusal names the one that was written.
@@ -662,210 +423,6 @@ const TABLE: &[Entry] = &[
         shape: Shape::PromotedToFirst,
         numeric_only: false,
     },
-    // Dates and times. `EXTRACT(minute FROM x)` is spelled `date_part('minute', x)` by the time it
-    // gets here, because that is what DuckDB's own parser does with it, so there is one entry for
-    // the two spellings. The part is a string and the thing it is a part of is left alone, which is
-    // what the two leading shapes are for: there is nothing to promote a timestamp towards.
-    // The answer is a double here and a bigint by the time the binder is finished with it, for
-    // every part but the two that carry a fraction. See `narrowed_part` in `brew-bind`, which is
-    // where the value of the first argument gets to decide the type of the call.
-
-    // The gap between two moments counted in calendar fields. Upstream has a one argument form as
-    // well, which measures from today, and it is not here because there is no clock in the engine
-    // yet and a function that invents one would be worse than a function that is missing.
-    //
-    // Widening rather than casting is the whole overload: a DATE widens to a TIMESTAMP and upstream
-    // accepts `age(DATE, DATE)`, while a TIME and an INTERVAL do not widen anywhere and upstream
-    // refuses both of those with a binder error rather than reading them as moments.
-
-    // The two that turn a number into a date and a timestamp, which is how every ClickBench entry
-    // on the board reads that data: the Parquet stores four of its columns as integers and every
-    // query in the set treats them as dates and times. DuckDB's own entry wraps them in exactly
-    // these two calls, so these are what let that entry run here unmodified.
-    //
-    // One argument is days since the epoch and three are a year, a month and a day. Upstream reads
-    // the single one as an INTEGER and the triple as three BIGINTs, and both are INTEGER here,
-    // because the column this is called on is an INTEGER and a widening pass over a hundred million
-    // values to reach a function that immediately narrows again is a pass nobody asked for. The
-    // difference shows on a year that does not fit in an INTEGER, where upstream converts and then
-    // complains about the destination and this complains about the cast.
-
-    // Milliseconds since the epoch. Upstream also has seven overloads that read a date or a time
-    // and give the milliseconds back, which this table has no way to say yet because it is one row
-    // per name and those pick by argument type. `epoch_ms` of a timestamp is the missing half.
-
-    // A date or a timestamp written out in a format, which comes second or first.
-
-    // A moment rounded down to the start of its bucket, from the default origin, an origin of the
-    // caller's or an offset.
-
-    // A moment read in a zone the call names: the wall clock an instant shows there, or the instant
-    // a wall clock there names. `timezone` of one moment is its offset, which is `date_part`.
-
-    // A time or a timestamp built out of its fields, or a timestamp out of a count since 1970.
-
-    // An instant out of the fields of a wall clock in the session zone or a zone named last, or out
-    // of a count of microseconds since 1970.
-
-    // An instant out of a count of seconds since 1970, which PostgreSQL spells this way.
-
-    // An interval with its microseconds carried into days and its days into months.
-
-    // A part counted between two moments, as the boundaries crossed or as the whole parts that fit.
-    // The aliases are entries of their own because upstream names the one written in its errors,
-    // and `date_sub` has one overload fewer than `date_diff` to list.
-
-    // A timestamp read out of text in a format, or in the first of a list of formats that fits.
-
-    // The seven that read a name, a day or a count off a date, a timestamp, a time or an interval.
-    // Every one of them is answered by the `temporal` hook, and what it does not answer is refused.
-
-    // The thirteen ways to build an interval out of a count of one unit, which is what
-    // `INTERVAL 1 DAY` is once the transformer has rewritten it, and `to_days(1)` written out by
-    // hand is the same call. Eleven of them count whole units and the two that can carry a fraction
-    // take a DOUBLE, so `INTERVAL 2.7 SECOND` is two and seven tenths of a second while
-    // `INTERVAL 1.5 DAY` is one day.
-    //
-    // Upstream declares the eight that land in months or days twice, once over an INTEGER and once
-    // over a BIGINT, and only the first is here, for the reason the head of this table gives: one
-    // row per name, and a second row needs a rule for which one wins. The rewrite always casts to
-    // the width the row below wants, so the literal is unaffected and what is missing is a
-    // handwritten `to_days(3::BIGINT)`, which is refused here and answered there. The three that
-    // land in microseconds have the BIGINT overload and no INTEGER one, so those rows are exact.
-
-    // `trunc` is here because the interval rewrite writes it, and it is an ordinary function anybody
-    // can write as well. Upstream has twenty six overloads and every one of them gives back the type
-    // it was handed, which is what `Shape::Promoted` says over one argument. The exception is the
-    // decimal, where upstream drops the scale and gives `DECIMAL(2,0)` for `trunc(1.7)` and this
-    // keeps `DECIMAL(2,1)` holding 1.0, since no shape in this table drops a scale.
-    // Regular expressions. The pattern is a string like the text is, so three of the four are the
-    // plain string shape. `regexp_extract` is not, because its third argument is the group number
-    // and casting that to a string and reading it back would be a way to accept `'two'`.
-
-    // The splits, under every name the pin answers to. A null separator is not a null answer, which
-    // is in `brew_kernels::split`.
-
-    // Every match rather than the first. The third argument is a group number or a list of names,
-    // and the two are overloads with different answers, so the types are decided in `every_match`
-    // and the shape here is only the row the catalog lists.
-
-    // The `JSON` functions. A document comes in as a string or a `JSON`, and the overloads differ
-    // in what a list of paths answers, so the types are decided in `jsoned` and the rows that
-    // `duckdb_functions()` lists are read off their candidates.
-
-    // The builders, which take anything and whose refusals are the binder's, and the functions
-    // that read whole documents.
-
-    // Subscripting. A bracket is one of these two calls by the time the transformer is done with it,
-    // `x[2]` being `array_extract(x, 2)` and `x[1:2]` being `array_slice(x, 1, 2)`, which is what
-    // DuckDB's own transformer writes as well. Both take a string or a list and give back a piece of
-    // the same thing, so neither one can name its return type here: it is read off the argument.
-    Entry {
-        name: "array_extract",
-        kind: FunctionKind::Scalar,
-        arity: Arity::exactly(2),
-        shape: Shape::Extracted,
-        numeric_only: false,
-    },
-    // Three arguments is a range and four is a range with a step. There is no two argument form,
-    // which is why a slice cannot share the row above: `array_slice([1, 2, 3], 1)` is an arity error
-    // upstream rather than the whole list from the first element on.
-    Entry {
-        name: "array_slice",
-        kind: FunctionKind::Scalar,
-        arity: Arity::between(3, 4),
-        shape: Shape::Sliced,
-        numeric_only: false,
-    },
-    // Building a list. `[a, b]` is `list_value(a, b)` by the time the binder is done with it, which
-    // is what DuckDB's own transformer writes as well, so this is the row behind the bracket as much
-    // as behind the written name. `list_pack` is the same function under another name and is an
-    // alias below, which is what the pin's `alias_of` column says about it.
-    Entry {
-        name: "list_value",
-        kind: FunctionKind::Scalar,
-        arity: Arity::at_least(0),
-        shape: Shape::Listed,
-        numeric_only: false,
-    },
-    // Building an array, which is building a list whose length goes into its type.
-    Entry {
-        name: "array_value",
-        kind: FunctionKind::Scalar,
-        arity: Arity::at_least(0),
-        shape: Shape::Arrayed,
-        numeric_only: false,
-    },
-    // Joining lists end to end. The pin prints one overload, `list_concat([ANY[]...]) -> ANY[]`,
-    // and answers to four names for it, three of which are aliases below. It is the named form of
-    // `||` over two lists and is not quite the same function, because a null argument is skipped
-    // here and answers null there.
-    //
-    // It starts at one argument and not at none, which is a divergence and a deliberate one. The pin
-    // answers `list_concat()` with the empty string, of type VARCHAR, from a function that declares
-    // it returns `ANY[]`. That is historical DuckDB report #11 and this refuses the call rather than copying it.
-    Entry {
-        name: "list_concat",
-        kind: FunctionKind::Scalar,
-        arity: Arity::at_least(1),
-        shape: Shape::ListConcatenated,
-        numeric_only: false,
-    },
-    // Looking inside a list. Every row here is one overload on the pin, and all but `list_unique`,
-    // `list_resize` and `flatten` are declared over `T`, which is what makes a list of numbers and a
-    // string needle a binder error rather than a comparison that is never true.
-    list_row("list_position", 2, Shape::ListSearched(Fixed::Integer)),
-    list_row("list_contains", 2, Shape::ListSearched(Fixed::Boolean)),
-    list_row("list_has_any", 2, Shape::ListsMet(Some(Fixed::Boolean))),
-    list_row("list_has_all", 2, Shape::ListsMet(Some(Fixed::Boolean))),
-    list_row("list_intersect", 2, Shape::ListsMet(None)),
-    list_row("list_distinct", 1, Shape::ListKept),
-    list_row("list_reverse", 1, Shape::ListKept),
-    list_row("list_unique", 1, Shape::ListTo(Fixed::UBigInt)),
-    list_row("list_where", 2, Shape::ListPicked(Fixed::Boolean)),
-    list_row("list_select", 2, Shape::ListPicked(Fixed::BigInt)),
-    list_row("flatten", 1, Shape::Flattened),
-    // The folds of two lists into a number. The aliases are rows of their own because the pin
-    // writes the name that was called in every error, and `<->` and `<=>` are only reachable as
-    // quoted names, since the pin's parser has no operator for them.
-    list_row("list_distance", 2, Shape::Folded),
-    list_row("<->", 2, Shape::Folded),
-    list_row("list_inner_product", 2, Shape::Folded),
-    list_row("list_dot_product", 2, Shape::Folded),
-    list_row("list_negative_inner_product", 2, Shape::Folded),
-    list_row("list_negative_dot_product", 2, Shape::Folded),
-    list_row("list_cosine_similarity", 2, Shape::Folded),
-    list_row("list_cosine_distance", 2, Shape::Folded),
-    list_row("<=>", 2, Shape::Folded),
-    list_row("array_distance", 2, Shape::ArrayFolded),
-    list_row("array_inner_product", 2, Shape::ArrayFolded),
-    list_row("array_dot_product", 2, Shape::ArrayFolded),
-    list_row("array_negative_inner_product", 2, Shape::ArrayFolded),
-    list_row("array_negative_dot_product", 2, Shape::ArrayFolded),
-    list_row("array_cosine_similarity", 2, Shape::ArrayFolded),
-    list_row("array_cosine_distance", 2, Shape::ArrayFolded),
-    list_row("array_cross_product", 2, Shape::Crossed),
-    Entry {
-        name: "list_sort",
-        kind: FunctionKind::Scalar,
-        arity: Arity::between(1, 3),
-        shape: Shape::Sorted,
-        numeric_only: false,
-    },
-    Entry {
-        name: "list_reverse_sort",
-        kind: FunctionKind::Scalar,
-        arity: Arity::between(1, 2),
-        shape: Shape::Sorted,
-        numeric_only: false,
-    },
-    Entry {
-        name: "list_grade_up",
-        kind: FunctionKind::Scalar,
-        arity: Arity::between(1, 3),
-        shape: Shape::Graded,
-        numeric_only: false,
-    },
     // `range` and `generate_series` as scalars, which answer with the whole series as one list.
     // The table functions of the same names are a different table and are not affected.
     Entry {
@@ -880,13 +437,6 @@ const TABLE: &[Entry] = &[
         kind: FunctionKind::Scalar,
         arity: Arity::between(1, 3),
         shape: Shape::Ranged,
-        numeric_only: false,
-    },
-    Entry {
-        name: "list_resize",
-        kind: FunctionKind::Scalar,
-        arity: Arity::between(2, 3),
-        shape: Shape::Resized,
         numeric_only: false,
     },
     // The type of an expression, as a string. Nothing is cast and nothing runs: the binder folds
@@ -1187,40 +737,6 @@ fn bitstring(name: &str, arguments: &[LogicalType]) -> Option<(Vec<LogicalType>,
     brew_functions_scalar::signature::bitstring(name, arguments)
 }
 
-/// A function over a variant, whose arguments [`rewritten`] reads, since a path can be one key or a
-/// list of them and the answer is a list when it is a list.
-const fn variant(name: &'static str, arity: Arity, returns: Fixed) -> Entry {
-    Entry {
-        name,
-        kind: FunctionKind::Scalar,
-        arity,
-        shape: Shape::LeadingFixedTo(1, Fixed::Variant, returns),
-        numeric_only: false,
-    }
-}
-
-/// A scalar that takes strings and returns `returns`.
-const fn text(name: &'static str, arity: Arity, returns: Fixed) -> Entry {
-    Entry {
-        name,
-        kind: FunctionKind::Scalar,
-        arity,
-        shape: Shape::Exact(Fixed::Varchar, returns),
-        numeric_only: false,
-    }
-}
-
-/// A scalar over lists that takes exactly `count` arguments.
-const fn list_row(name: &'static str, count: usize, shape: Shape) -> Entry {
-    Entry {
-        name,
-        kind: FunctionKind::Scalar,
-        arity: Arity::exactly(count),
-        shape,
-        numeric_only: false,
-    }
-}
-
 const fn aggregate(name: &'static str, arity: Arity, shape: Shape, numeric_only: bool) -> Entry {
     Entry { name, kind: FunctionKind::Aggregate, arity, shape, numeric_only }
 }
@@ -1313,20 +829,19 @@ fn unvaried(name: &str, arguments: &[LogicalType]) -> Option<Result<Resolved>> {
     }
     let entry = find(name)?;
     let computed = entry.kind == FunctionKind::Scalar
-        && !matches!(entry.shape,Shape::Migrated(at) if !brew_functions_scalar::signature::definitions()[at].computes_variant())
-        && !matches!(entry.shape,Shape::Family(at) if !brew_functions_scalar::family_signature::definitions()[at].computes_variant())
-        && matches!(
-            entry.shape,
-            Shape::Migrated(_)
-                | Shape::Family(_)
-                | Shape::Promoted
-                | Shape::Counted
-                | Shape::Extracted
-                | Shape::Exact(..)
-                | Shape::FixedTo(..)
-                | Shape::Widened(..)
-                | Shape::Bitwise
-        );
+        && match entry.shape {
+            Shape::Migrated(at) => {
+                brew_functions_scalar::signature::definitions()[at].computes_variant()
+            }
+            Shape::Family(at) => {
+                brew_functions_scalar::family_signature::definitions()[at].computes_variant()
+            }
+            Shape::Nested(at) => {
+                brew_functions_nested::signature::definitions()[at].computes_variant()
+            }
+            Shape::Promoted | Shape::FixedTo(..) | Shape::Widened(..) | Shape::Bitwise => true,
+            _ => false,
+        };
     // An aggregate that reads a number reads a variant as one, so `sum` of variants is a `HUGEINT`.
     let counted = entry.kind == FunctionKind::Aggregate
         && matches!(entry.shape, Shape::Accumulated | Shape::PromotedTo(_));
@@ -1367,6 +882,23 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
     })?;
     if !entry.arity.accepts(arguments.len()) {
         return Err(no_match(entry.name, arguments));
+    }
+    if let Shape::Nested(at) = entry.shape {
+        if let Some((arguments, returns)) = bitstring(entry.name, arguments) {
+            return Ok(Resolved { name: entry.name, kind: entry.kind, arguments, returns });
+        }
+        if entry.name == "contains"
+            && matches!(arguments.first(), Some(LogicalType::List(_) | LogicalType::Array(..)))
+        {
+            return resolve("list_contains", arguments);
+        }
+        let signature = brew_functions_nested::signature::resolve(at, arguments)?;
+        return Ok(Resolved {
+            name: entry.name,
+            kind: entry.kind,
+            arguments: signature.arguments,
+            returns: signature.returns,
+        });
     }
     if entry.name == "contains"
         && matches!(arguments.first(), Some(LogicalType::List(_) | LogicalType::Array(..)))
@@ -1461,7 +993,9 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
         }
     }
     let (cast_to, returns) = match entry.shape {
-        Shape::Family(_) | Shape::Migrated(_) => unreachable!("migrated family resolved above"),
+        Shape::Nested(_) | Shape::Family(_) | Shape::Migrated(_) => {
+            unreachable!("migrated family resolved above")
+        }
         Shape::Promoted => {
             let common = promote_all(name, arguments)?;
             (vec![common.clone(); arguments.len()], common)
@@ -1473,18 +1007,6 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
         }
         Shape::FixedTo(argument, result) => (vec![argument.ty(); arguments.len()], result.ty()),
 
-        Shape::Exact(argument, result) => {
-            let wanted = argument.ty();
-            for ty in arguments {
-                // An untyped null is accepted the way it is everywhere else here. DuckDB answers
-                // `length(NULL)` with NULL rather than refusing it, because a null has no type to
-                // pick an overload with and every overload would return null anyway.
-                if *ty != wanted && *ty != LogicalType::Null {
-                    return Err(no_match(entry.name, arguments));
-                }
-            }
-            (vec![wanted; arguments.len()], result.ty())
-        }
         Shape::Widened(argument, result) => {
             let wanted = argument.ty();
             for ty in arguments {
@@ -1591,141 +1113,6 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
             let element = list_element(arguments)?;
             (vec![element.clone(); arguments.len()], LogicalType::list(element))
         }
-        Shape::Arrayed => {
-            let size =
-                u32::try_from(arguments.len()).ok().filter(|&size| size > 0).ok_or_else(|| {
-                    Error::invalid_input("array_value requires at least one argument")
-                })?;
-            let element = list_element(arguments)?;
-            (vec![element.clone(); arguments.len()], LogicalType::array(element, size))
-        }
-        Shape::Concatenated => {
-            // An array is joined as the list it is held as, so what comes out has no fixed length.
-            let listed = |ty: &LogicalType| match ty {
-                LogicalType::Array(element, _) => LogicalType::List(element.clone()),
-                other => other.clone(),
-            };
-            let (left, right) = (&listed(&arguments[0]), &listed(&arguments[1]));
-            match (left, right) {
-                (LogicalType::List(_), _) | (_, LogicalType::List(_)) => {
-                    // A null on one side is not a list and is not the string reading either, so it
-                    // takes the reading the other side is already in and the answer is a null of
-                    // that side's type.
-                    let wanted = match (left, right) {
-                        (LogicalType::Null, ty) | (ty, LogicalType::Null) => ty.clone(),
-                        (LogicalType::List(_), LogicalType::List(_)) => {
-                            left.promote(right).ok_or_else(|| {
-                                Error::binder(format!(
-                                    "Cannot concatenate lists of types {left} and {right} - an explicit cast is required"
-                                ))
-                            })?
-                        }
-                        _ => {
-                            return Err(Error::binder(format!(
-                                "Cannot concatenate types {left} and {right} - an explicit cast is required"
-                            )));
-                        }
-                    };
-                    (vec![wanted.clone(), wanted.clone()], wanted)
-                }
-                // Two blobs are joined as bytes and give a blob, and a null takes the other side.
-                (LogicalType::Blob, LogicalType::Blob | LogicalType::Null)
-                | (LogicalType::Null, LogicalType::Blob) => {
-                    (vec![LogicalType::Blob; 2], LogicalType::Blob)
-                }
-                _ => (vec![LogicalType::Varchar; 2], LogicalType::Varchar),
-            }
-        }
-        Shape::ListConcatenated => {
-            let mut wanted = LogicalType::Null;
-            for ty in arguments {
-                // A null is every type's, so it is left out of the meeting rather than dragging the
-                // answer down to the untyped null, and the cast below turns it into a null list of
-                // whatever the rest of them settled on.
-                if *ty == LogicalType::Null {
-                    continue;
-                }
-                // An array is joined as the list it is held as, the way `||` joins one.
-                let ty = &match ty {
-                    LogicalType::List(_) => ty.clone(),
-                    LogicalType::Array(element, _) => LogicalType::List(element.clone()),
-                    _ => return Err(no_match(entry.name, arguments)),
-                };
-                // An argument of the wrong shape is the candidate block above and an argument whose
-                // elements will not meet the rest is the operator's sentence, which is the pin's
-                // split too: `list_concat([1], 2)` is a candidate block and
-                // `list_concat([1], ['a'])` is the sentence.
-                let met = wanted.promote(ty).ok_or_else(|| {
-                    Error::binder(format!(
-                        "Cannot concatenate lists of types {wanted} and {ty} - an explicit cast is required"
-                    ))
-                })?;
-                wanted = met;
-            }
-            if wanted == LogicalType::Null {
-                wanted = LogicalType::list(LogicalType::Null);
-            }
-            (vec![wanted.clone(); arguments.len()], wanted)
-        }
-        Shape::Counted => {
-            // A null goes to the string overload, which is the one the pin lists first, and it is
-            // a null answer whichever overload it went to.
-            let taken = match &arguments[0] {
-                LogicalType::Varchar | LogicalType::Null => LogicalType::Varchar,
-                list @ (LogicalType::List(_) | LogicalType::Array(_, _)) => list.clone(),
-                _ => return Err(no_match(entry.name, arguments)),
-            };
-            (vec![taken], LogicalType::BigInt)
-        }
-        Shape::ListCounted => {
-            let target = &arguments[0];
-            if !matches!(
-                target,
-                LogicalType::List(_) | LogicalType::Array(_, _) | LogicalType::Null
-            ) {
-                return Err(no_match(entry.name, arguments));
-            }
-            if let Some(dimension) = arguments.get(1)
-                && !dimension.is_integer()
-                && *dimension != LogicalType::Null
-            {
-                return Err(no_match(entry.name, arguments));
-            }
-            let mut cast_to = vec![LogicalType::BigInt; arguments.len()];
-            cast_to[0] = target.clone();
-            (cast_to, LogicalType::BigInt)
-        }
-        Shape::Extracted => {
-            let target = &arguments[0];
-            let index = &arguments[1];
-            let Some(element) = element_of(target) else {
-                return Err(no_match(entry.name, arguments));
-            };
-            if !index.is_integer() && *index != LogicalType::Null {
-                return Err(no_match(entry.name, arguments));
-            }
-            (vec![target.clone(), LogicalType::BigInt], element)
-        }
-        Shape::Sliced => {
-            let target = &arguments[0];
-            if element_of(target).is_none() {
-                // Upstream's own sentence, shouted, and it is the same sentence whichever of the two
-                // spellings the call was written with.
-                return Err(Error::binder("ARRAY_SLICE can only operate on LISTs and VARCHARs"));
-            }
-            // A step is declared BIGINT and so it is not cast to one either, while the two bounds
-            // are declared ANY and are: `array_slice([1, 2, 3], 1.5, 2)` is `[2]` upstream, rounded,
-            // and `array_slice([1, 2, 3], 1, 2, 1.5)` is a binder error.
-            if let Some(step) = arguments.get(3)
-                && !step.is_integer()
-                && *step != LogicalType::Null
-            {
-                return Err(no_match(entry.name, arguments));
-            }
-            let mut cast_to = vec![LogicalType::BigInt; arguments.len()];
-            cast_to[0] = target.clone();
-            (cast_to, target.clone())
-        }
         Shape::ValueThenCountThenValue(_) => {
             let first = arguments[0].clone();
             let mut cast_to = vec![first.clone(); arguments.len()];
@@ -1747,106 +1134,6 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
         }
         // Reaching here means the binder could not fold the call, and the only reason it cannot is
         // an argument that is not a constant. The pin says exactly this and names the parameter.
-        Shape::ListSearched(to) => {
-            let Some(element) = element_of_list(&arguments[0]) else {
-                return Err(no_match(entry.name, arguments));
-            };
-            let element = deduce(entry, &element, &arguments[1])?;
-            (vec![LogicalType::list(element.clone()), element], to.ty())
-        }
-        Shape::Folded => folded(entry.name, arguments)?,
-        Shape::ArrayFolded => array_folded(entry.name, arguments)?,
-        Shape::Crossed => crossed(entry.name, arguments)?,
-        Shape::ListsMet(to) => {
-            let (Some(left), Some(right)) =
-                (element_of_list(&arguments[0]), element_of_list(&arguments[1]))
-            else {
-                return Err(no_match(entry.name, arguments));
-            };
-            let list = LogicalType::list(deduce(entry, &left, &right)?);
-            let returns = to.map_or_else(|| list.clone(), Fixed::ty);
-            (vec![list.clone(), list], returns)
-        }
-        Shape::ListKept => {
-            let Some(element) = element_of_list(&arguments[0]) else {
-                // `list_reverse` is a macro over a slice on the pin, so what it says about a value
-                // that is not a list is what the slice says.
-                if entry.name == "list_reverse" {
-                    return Err(match arguments[0] {
-                        LogicalType::Varchar => Error::not_implemented(STEPPED_STRING),
-                        _ => Error::binder("ARRAY_SLICE can only operate on LISTs and VARCHARs"),
-                    });
-                }
-                return Err(no_match(entry.name, arguments));
-            };
-            listed_or_null(&arguments[0], element, Vec::new())
-        }
-        Shape::ListTo(to) => {
-            let Some(element) = element_of_list(&arguments[0]) else {
-                return Err(no_match(entry.name, arguments));
-            };
-            let taken = match arguments[0] {
-                LogicalType::Null => LogicalType::Null,
-                _ => LogicalType::list(element),
-            };
-            (vec![taken], to.ty())
-        }
-        Shape::ListPicked(by) => {
-            let picks = match &arguments[1] {
-                LogicalType::Null => true,
-                LogicalType::List(inner) => match by {
-                    Fixed::Boolean => matches!(**inner, LogicalType::Boolean | LogicalType::Null),
-                    _ => inner.is_integer() || **inner == LogicalType::Null,
-                },
-                _ => false,
-            };
-            let Some(element) = element_of_list(&arguments[0]).filter(|_| picks) else {
-                return Err(no_match(entry.name, arguments));
-            };
-            listed_or_null(&arguments[0], element, vec![LogicalType::list(by.ty())])
-        }
-        Shape::Flattened => {
-            let element = match &arguments[0] {
-                LogicalType::Null => None,
-                LogicalType::List(inner) | LogicalType::Array(inner, _) => match &**inner {
-                    LogicalType::Null => Some(LogicalType::Null),
-                    LogicalType::List(element) | LogicalType::Array(element, _) => {
-                        Some((**element).clone())
-                    }
-                    _ => return Err(no_match(entry.name, arguments)),
-                },
-                _ => return Err(no_match(entry.name, arguments)),
-            };
-            match element {
-                None => (vec![LogicalType::Null], LogicalType::Null),
-                Some(element) => {
-                    let list = LogicalType::list(element.clone());
-                    (vec![LogicalType::list(list.clone())], list)
-                }
-            }
-        }
-        Shape::Resized => {
-            let Some(element) = element_of_list(&arguments[0]) else {
-                return Err(no_match(entry.name, arguments));
-            };
-            let mut rest = vec![LogicalType::UBigInt];
-            if arguments.len() == 3 {
-                rest.push(match element {
-                    LogicalType::Null => arguments[2].clone(),
-                    ref element => element.clone(),
-                });
-            }
-            listed_or_null(&arguments[0], element, rest)
-        }
-        Shape::Sorted => {
-            let spelled = arguments[1..]
-                .iter()
-                .all(|ty| matches!(ty, LogicalType::Varchar | LogicalType::Null));
-            let Some(element) = element_of_list(&arguments[0]).filter(|_| spelled) else {
-                return Err(no_match(entry.name, arguments));
-            };
-            listed_or_null(&arguments[0], element, arguments[1..].to_vec())
-        }
         Shape::Ranged => {
             let moment = |ty: &LogicalType| {
                 matches!(
@@ -1886,21 +1173,6 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
                 ),
                 _ => return Err(no_match(entry.name, arguments)),
             }
-        }
-        Shape::Graded => {
-            let spelled = arguments[1..]
-                .iter()
-                .all(|ty| matches!(ty, LogicalType::Varchar | LogicalType::Null));
-            let Some(element) = element_of_list(&arguments[0]).filter(|_| spelled) else {
-                return Err(no_match(entry.name, arguments));
-            };
-            let (cast_to, returns) =
-                listed_or_null(&arguments[0], element, arguments[1..].to_vec());
-            let returns = match returns {
-                LogicalType::Null => LogicalType::Null,
-                _ => LogicalType::list(LogicalType::BigInt),
-            };
-            (cast_to, returns)
         }
     };
     Ok(Resolved { name: entry.name, kind: entry.kind, arguments: cast_to, returns })
@@ -2126,115 +1398,6 @@ fn fractioned(fraction: &LogicalType, answer: LogicalType) -> LogicalType {
     if matches!(fraction, LogicalType::List(_)) { LogicalType::list(answer) } else { answer }
 }
 
-/// The types a fold over two lists reads them as, and the type of its answer.
-///
-/// The pin has a FLOAT overload and a DOUBLE one and takes the one that costs less to cast both
-/// arguments to, adding up its implicit cast costs. A list that already has the element type costs
-/// nothing, any other number and the null type cost 110 to become a FLOAT and 104 to become a
-/// DOUBLE, and a DOUBLE never becomes a FLOAT. So two lists of integers are DOUBLE, a BIGINT list
-/// against a FLOAT list is FLOAT, and a bare null costs the same either way, which makes two of
-/// them the pin's ambiguity error with the DOUBLE overload listed first.
-///
-/// A string is refused. The pin casts a string literal to whichever list the other side picks,
-/// which a signature that only sees types cannot tell from a VARCHAR column, and a column is the
-/// pin's refusal.
-fn folded(name: &str, arguments: &[LogicalType]) -> Result<(Vec<LogicalType>, LogicalType)> {
-    use LogicalType::{Array, Double, Float, List, Null};
-    let (mut to_float, mut to_double, mut floats) = (0, 0, true);
-    for ty in arguments {
-        let element = match ty {
-            Null => continue,
-            List(element) | Array(element, _) => &**element,
-            _ => return Err(no_match(name, arguments)),
-        };
-        match element {
-            Float => to_double += 104,
-            Double => floats = false,
-            Null => (to_float, to_double) = (to_float + 110, to_double + 104),
-            other if other.is_numeric() => {
-                (to_float, to_double) = (to_float + 110, to_double + 104);
-            }
-            _ => return Err(no_match(name, arguments)),
-        }
-    }
-    if floats && to_float == to_double {
-        let spelled = arguments.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
-        let mut message = format!(
-            "Could not choose a best candidate function for the function call \"{name}({spelled})\". In order to select one, please add explicit type casts.\n\tCandidate functions:"
-        );
-        let overloads = CANDIDATES.iter().find(|(entry, _)| *entry == name).map(|(_, rows)| *rows);
-        for overload in overloads.unwrap_or_default().iter().rev() {
-            message.push_str("\n\t");
-            message.push_str(overload);
-        }
-        message.push('\n');
-        return Err(Error::binder(message));
-    }
-    let element = if floats && to_float < to_double { Float } else { Double };
-    Ok((vec![LogicalType::list(element.clone()); arguments.len()], element))
-}
-
-/// The array folds, which the pin declares over `FLOAT[ANY]` and `DOUBLE[ANY]` and so only takes
-/// arrays and nulls, a list having no size to cast to. A null takes the type of the other side,
-/// and then the two sizes have to agree and the two element types meet at FLOAT or DOUBLE, so
-/// two arrays of integers are refused where an array of integers and one of doubles is not.
-fn array_folded(name: &str, arguments: &[LogicalType]) -> Result<(Vec<LogicalType>, LogicalType)> {
-    use LogicalType::{Array, Double, Float, Null};
-    if arguments.iter().any(|ty| !matches!(ty, Null | Array(..))) {
-        return Err(no_match(name, arguments));
-    }
-    let (_, returns) = folded(name, arguments)?;
-    let [left, right] = arguments else {
-        return Err(no_match(name, arguments));
-    };
-    let (left, right) = match (left, right) {
-        (Null, other) | (other, Null) => (other, other),
-        sides => sides,
-    };
-    let (Array(left, size), Array(right, other)) = (left, right) else {
-        return Err(no_match(name, arguments));
-    };
-    if size != other {
-        return Err(Error::binder(format!(
-            "{}: Array arguments must be of the same size",
-            identifier(name)
-        )));
-    }
-    let common = left.promote(right).ok_or_else(|| {
-        Error::binder(format!(
-            "{}: Cannot infer common element type (left = '{left}', right = '{right}')",
-            identifier(name)
-        ))
-    })?;
-    if !matches!(common, Float | Double) {
-        return Err(Error::binder(format!(
-            "{}: Arguments must be arrays of FLOAT or DOUBLE",
-            identifier(name)
-        )));
-    }
-    Ok((vec![LogicalType::array(common, *size); 2], returns))
-}
-
-/// `array_cross_product`, which the pin declares over `FLOAT[3]` and `DOUBLE[3]` with no bind of
-/// its own, so a list casts to the array and an array of another size matches neither.
-fn crossed(name: &str, arguments: &[LogicalType]) -> Result<(Vec<LogicalType>, LogicalType)> {
-    use LogicalType::{Array, List, Null};
-    if arguments.iter().any(|ty| !matches!(ty, Null | List(_) | Array(_, 3))) {
-        return Err(no_match(name, arguments));
-    }
-    let (_, element) = folded(name, arguments)?;
-    let array = LogicalType::array(element, 3);
-    Ok((vec![array.clone(); arguments.len()], array))
-}
-
-/// A function name the way the pin's `SQLIdentifier` writes it in a message, quoted when it is
-/// not a plain lower case word.
-fn identifier(name: &str) -> String {
-    let plain = name.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-        && !name.starts_with('_');
-    if plain { name.to_string() } else { format!("\"{}\"", name.replace('"', "\"\"")) }
-}
-
 fn no_match(name: &str, arguments: &[LogicalType]) -> Error {
     let types = arguments.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
     no_match_spelled(name, &types)
@@ -2250,7 +1413,8 @@ fn no_match_spelled(name: &str, types: &str) -> Error {
         .chain(SETTLED)
         .chain(JSONED)
         .chain(brew_functions_scalar::signature::candidates())
-        .chain(brew_functions_scalar::family_signature::CANDIDATES);
+        .chain(brew_functions_scalar::family_signature::CANDIDATES)
+        .chain(brew_functions_nested::signature::CANDIDATES);
     if let Some((_, overloads)) = known.find(|(entry, _)| *entry == name) {
         message.push_str("\n\tCandidate functions:");
         for overload in *overloads {
@@ -2378,46 +1542,6 @@ fn rewritten(
 /// outside the string family does today.
 const CANDIDATES: &[(&str, &[&str])] = &[
     (
-        "length",
-        &[
-            "length(col0 VARCHAR) -> BIGINT",
-            "length(col0 BIT) -> BIGINT",
-            "length(col0 ANY[]) -> BIGINT",
-        ],
-    ),
-    (
-        "array_length",
-        &["array_length(col0 ANY[]) -> BIGINT", "array_length(col0 ANY[], col1 BIGINT) -> BIGINT"],
-    ),
-    // The other variadic, and the one the pin prints with no leading parameter at all, which is why
-    // the zero argument call binds there. See the entry in [`TABLE`].
-    ("list_concat", &["list_concat([ANY[]...]) -> ANY[]"]),
-    ("list_position", &["list_position(col0 T[], col1 T) -> INTEGER"]),
-    ("list_contains", &["list_contains(col0 T[], col1 T) -> BOOLEAN"]),
-    ("list_has_any", &["list_has_any(col0 T[], col1 T[]) -> BOOLEAN"]),
-    ("list_has_all", &["list_has_all(col0 T[], col1 T[]) -> BOOLEAN"]),
-    ("list_intersect", &["list_intersect(col0 T[], col1 T[]) -> T[]"]),
-    ("list_distinct", &["list_distinct(col0 T[]) -> T[]"]),
-    ("list_unique", &["list_unique(col0 ANY[]) -> UBIGINT"]),
-    ("list_where", &["list_where(col0 T[], col1 BOOLEAN[]) -> T[]"]),
-    ("list_select", &["list_select(col0 T[], col1 BIGINT[]) -> T[]"]),
-    ("flatten", &["flatten(col0 T[][]) -> T[]"]),
-    (
-        "list_sort",
-        &[
-            "list_sort(list ANY[]) -> ANY[]",
-            "list_sort(list ANY[], sort_order VARCHAR) -> ANY[]",
-            "list_sort(list ANY[], sort_order VARCHAR, null_order VARCHAR) -> ANY[]",
-        ],
-    ),
-    (
-        "list_reverse_sort",
-        &[
-            "list_reverse_sort(list ANY[]) -> ANY[]",
-            "list_reverse_sort(list ANY[], null_order VARCHAR) -> ANY[]",
-        ],
-    ),
-    (
         "range",
         &[
             "\"range\"(col0 BIGINT) -> BIGINT[]",
@@ -2437,216 +1561,6 @@ const CANDIDATES: &[(&str, &[&str])] = &[
             "generate_series(col0 TIMESTAMP, col1 TIMESTAMP, col2 INTERVAL) -> TIMESTAMP[]",
             "generate_series(col0 TIMESTAMP WITH TIME ZONE, col1 TIMESTAMP WITH TIME ZONE, \
              col2 INTERVAL) -> TIMESTAMP WITH TIME ZONE[]",
-        ],
-    ),
-    (
-        "list_grade_up",
-        &[
-            "list_grade_up(list ANY[]) -> ANY[]",
-            "list_grade_up(list ANY[], sort_order VARCHAR) -> ANY[]",
-            "list_grade_up(list ANY[], sort_order VARCHAR, null_order VARCHAR) -> ANY[]",
-        ],
-    ),
-    (
-        "list_resize",
-        &[
-            "list_resize(col0 ANY[], col1 ANY) -> ANY[]",
-            "list_resize(col0 ANY[], col1 ANY, col2 ANY) -> ANY[]",
-        ],
-    ),
-    (
-        "contains",
-        &[
-            "contains(col0 VARCHAR, col1 VARCHAR) -> BOOLEAN",
-            "contains(col0 T[], col1 T) -> BOOLEAN",
-            "contains(col0 MAP(K, V), col1 K) -> BOOLEAN",
-            "contains(col0 TUPLE, col1 ANY) -> BOOLEAN",
-        ],
-    ),
-    (
-        "list_distance",
-        &[
-            "list_distance(col0 FLOAT[], col1 FLOAT[]) -> FLOAT",
-            "list_distance(col0 DOUBLE[], col1 DOUBLE[]) -> DOUBLE",
-        ],
-    ),
-    (
-        "<->",
-        &[
-            "\"<->\"(col0 FLOAT[], col1 FLOAT[]) -> FLOAT",
-            "\"<->\"(col0 DOUBLE[], col1 DOUBLE[]) -> DOUBLE",
-        ],
-    ),
-    (
-        "list_inner_product",
-        &[
-            "list_inner_product(col0 FLOAT[], col1 FLOAT[]) -> FLOAT",
-            "list_inner_product(col0 DOUBLE[], col1 DOUBLE[]) -> DOUBLE",
-        ],
-    ),
-    (
-        "list_dot_product",
-        &[
-            "list_dot_product(col0 FLOAT[], col1 FLOAT[]) -> FLOAT",
-            "list_dot_product(col0 DOUBLE[], col1 DOUBLE[]) -> DOUBLE",
-        ],
-    ),
-    (
-        "list_negative_inner_product",
-        &[
-            "list_negative_inner_product(col0 FLOAT[], col1 FLOAT[]) -> FLOAT",
-            "list_negative_inner_product(col0 DOUBLE[], col1 DOUBLE[]) -> DOUBLE",
-        ],
-    ),
-    (
-        "list_negative_dot_product",
-        &[
-            "list_negative_dot_product(col0 FLOAT[], col1 FLOAT[]) -> FLOAT",
-            "list_negative_dot_product(col0 DOUBLE[], col1 DOUBLE[]) -> DOUBLE",
-        ],
-    ),
-    (
-        "list_cosine_similarity",
-        &[
-            "list_cosine_similarity(col0 FLOAT[], col1 FLOAT[]) -> FLOAT",
-            "list_cosine_similarity(col0 DOUBLE[], col1 DOUBLE[]) -> DOUBLE",
-        ],
-    ),
-    (
-        "list_cosine_distance",
-        &[
-            "list_cosine_distance(col0 FLOAT[], col1 FLOAT[]) -> FLOAT",
-            "list_cosine_distance(col0 DOUBLE[], col1 DOUBLE[]) -> DOUBLE",
-        ],
-    ),
-    (
-        "<=>",
-        &[
-            "\"<=>\"(col0 FLOAT[], col1 FLOAT[]) -> FLOAT",
-            "\"<=>\"(col0 DOUBLE[], col1 DOUBLE[]) -> DOUBLE",
-        ],
-    ),
-    (
-        "array_distance",
-        &[
-            "array_distance(col0 FLOAT[ANY], col1 FLOAT[ANY]) -> FLOAT",
-            "array_distance(col0 DOUBLE[ANY], col1 DOUBLE[ANY]) -> DOUBLE",
-        ],
-    ),
-    (
-        "array_inner_product",
-        &[
-            "array_inner_product(col0 FLOAT[ANY], col1 FLOAT[ANY]) -> FLOAT",
-            "array_inner_product(col0 DOUBLE[ANY], col1 DOUBLE[ANY]) -> DOUBLE",
-        ],
-    ),
-    (
-        "array_dot_product",
-        &[
-            "array_dot_product(col0 FLOAT[ANY], col1 FLOAT[ANY]) -> FLOAT",
-            "array_dot_product(col0 DOUBLE[ANY], col1 DOUBLE[ANY]) -> DOUBLE",
-        ],
-    ),
-    (
-        "array_negative_inner_product",
-        &[
-            "array_negative_inner_product(col0 FLOAT[ANY], col1 FLOAT[ANY]) -> FLOAT",
-            "array_negative_inner_product(col0 DOUBLE[ANY], col1 DOUBLE[ANY]) -> DOUBLE",
-        ],
-    ),
-    (
-        "array_negative_dot_product",
-        &[
-            "array_negative_dot_product(col0 FLOAT[ANY], col1 FLOAT[ANY]) -> FLOAT",
-            "array_negative_dot_product(col0 DOUBLE[ANY], col1 DOUBLE[ANY]) -> DOUBLE",
-        ],
-    ),
-    (
-        "array_cosine_similarity",
-        &[
-            "array_cosine_similarity(col0 FLOAT[ANY], col1 FLOAT[ANY]) -> FLOAT",
-            "array_cosine_similarity(col0 DOUBLE[ANY], col1 DOUBLE[ANY]) -> DOUBLE",
-        ],
-    ),
-    (
-        "array_cosine_distance",
-        &[
-            "array_cosine_distance(col0 FLOAT[ANY], col1 FLOAT[ANY]) -> FLOAT",
-            "array_cosine_distance(col0 DOUBLE[ANY], col1 DOUBLE[ANY]) -> DOUBLE",
-        ],
-    ),
-    (
-        "array_cross_product",
-        &[
-            "array_cross_product(col0 FLOAT[3], col1 FLOAT[3]) -> FLOAT[3]",
-            "array_cross_product(col0 DOUBLE[3], col1 DOUBLE[3]) -> DOUBLE[3]",
-        ],
-    ),
-    ("variant_typeof", &["variant_typeof(col0 VARIANT) -> VARCHAR"]),
-    ("variant_comparator", &["variant_comparator(col0 VARIANT) -> BLOB"]),
-    (
-        "variant_keys",
-        &[
-            "variant_keys(input_variant VARIANT) -> VARCHAR[]",
-            "variant_keys(input_variant VARIANT, path VARCHAR) -> VARCHAR[]",
-            "variant_keys(input_variant VARIANT, path VARCHAR[]) -> VARCHAR[][]",
-        ],
-    ),
-    (
-        "variant_type",
-        &[
-            "variant_type(input_variant VARIANT) -> VARCHAR",
-            "variant_type(input_variant VARIANT, path VARCHAR) -> VARCHAR",
-            "variant_type(input_variant VARIANT, path VARCHAR[]) -> VARCHAR[]",
-        ],
-    ),
-    (
-        "variant_exists",
-        &[
-            "variant_exists(input_variant VARIANT, path VARCHAR) -> BOOLEAN",
-            "variant_exists(input_variant VARIANT, path VARCHAR[]) -> BOOLEAN[]",
-        ],
-    ),
-    (
-        "variant_array_length",
-        &[
-            "variant_array_length(input_variant VARIANT) -> UBIGINT",
-            "variant_array_length(input_variant VARIANT, path VARCHAR) -> UBIGINT",
-            "variant_array_length(input_variant VARIANT, path VARCHAR[]) -> UBIGINT[]",
-        ],
-    ),
-    (
-        "variant_extract_string",
-        &[
-            "variant_extract_string(input_variant VARIANT, path VARCHAR) -> VARCHAR",
-            "variant_extract_string(input_variant VARIANT, path VARCHAR[]) -> VARCHAR[]",
-        ],
-    ),
-    ("variant_contains", &["variant_contains(col0 VARIANT, col1 VARIANT) -> BOOLEAN"]),
-    ("variant_normalize", &["variant_normalize(col0 VARIANT) -> VARIANT"]),
-    (
-        "variant_extract",
-        &[
-            "variant_extract(input_variant VARIANT, path VARCHAR) -> VARIANT",
-            "variant_extract(input_variant VARIANT, path UINTEGER) -> VARIANT",
-        ],
-    ),
-    // Four overloads of which this engine has two. The STRUCT one is `x.y`, which the transformer
-    // writes as `struct_extract`, and a TUPLE is the positional half of the same idea.
-    (
-        "array_extract",
-        &[
-            "array_extract(\"array\" T[], \"index\" BIGINT) -> T",
-            "array_extract(col0 VARCHAR, col1 BIGINT) -> VARCHAR",
-            "array_extract(\"struct\" STRUCT, \"key\" VARCHAR) -> ANY",
-            "array_extract(\"tuple\" TUPLE, \"index\" BIGINT) -> ANY",
-        ],
-    ),
-    (
-        "array_slice",
-        &[
-            "array_slice(col0 ANY, col1 ANY, col2 ANY) -> ANY",
-            "array_slice(col0 ANY, col1 ANY, col2 ANY, col3 BIGINT) -> ANY",
         ],
     ),
     ("typeof", &["typeof(col0 ANY) -> VARCHAR"]),
@@ -2669,74 +1583,6 @@ const CANDIDATES: &[(&str, &[&str])] = &[
     ("replace_type", &["replace_type(col0 ANY, col1 ANY, col2 ANY) -> ANY"]),
     ("timetz_byte_comparable", &["timetz_byte_comparable(col0 TIME WITH TIME ZONE) -> UBIGINT"]),
 ];
-
-/// What one element of a subscripted value is, or `None` for a value that cannot be subscripted.
-///
-/// A string is subscripted by character and a character is a string, so `'abcdef'[2]` is a VARCHAR
-/// and not a type of its own. An untyped null takes the VARCHAR overload, which was measured:
-/// `typeof(array_extract(NULL, 1))` is VARCHAR on the pinned binary while
-/// `typeof(array_slice(NULL, 1, 2))` is NULL, so the null goes here and the slice keeps the type it
-/// was handed.
-///
-/// A STRUCT is subscripted by name rather than by position and is not one of these. `x.y` is
-/// `struct_extract(x, 'y')` by the time it leaves the transformer, which is a function this table
-/// does not have yet, so that call fails with the name of the function it is missing.
-/// What the pin says about a slice with a step over a string, which is what `list_reverse` is on the
-/// pin, unbalanced parenthesis and all.
-const STEPPED_STRING: &str = "Slice with steps has not been implemented for string types, you can \
-     consider rewriting your query as follows:\n SELECT array_to_string((str_split(string, \
-     '')[begin:end:step], '');";
-
-/// The element type of a list argument, or of an array, which is cast to a list, or the untyped
-/// null for a null argument, and `None` for anything else.
-fn element_of_list(ty: &LogicalType) -> Option<LogicalType> {
-    match ty {
-        LogicalType::Null => Some(LogicalType::Null),
-        LogicalType::List(element) | LogicalType::Array(element, _) => Some((**element).clone()),
-        _ => None,
-    }
-}
-
-/// The one type two readings of `T` meet at, or the pin's sentence for two that do not. Only the
-/// two argument shapes ask this.
-fn deduce(entry: &Entry, first: &LogicalType, second: &LogicalType) -> Result<LogicalType> {
-    first.promote(second).ok_or_else(|| {
-        let (arguments, returns) = entry.shape.declared(2);
-        Error::binder(format!(
-            "Cannot deduce template type 'T' in function: '{}({}) -> {returns}'\nType 'T' was \
-             inferred to be:\n - '{first}', from first occurrence\n - '{second}', which is \
-             incompatible with previously inferred type!",
-            entry.name,
-            arguments.join(", ")
-        ))
-    })
-}
-
-/// The cast list and result for a function that answers in the type of its list argument: a list
-/// of `element` when the argument is one, and the untyped null when the argument is a null.
-fn listed_or_null(
-    first: &LogicalType,
-    element: LogicalType,
-    mut rest: Vec<LogicalType>,
-) -> (Vec<LogicalType>, LogicalType) {
-    let (taken, returns) = match first {
-        LogicalType::Null => (LogicalType::Null, LogicalType::Null),
-        _ => {
-            let list = LogicalType::list(element);
-            (list.clone(), list)
-        }
-    };
-    rest.insert(0, taken);
-    (rest, returns)
-}
-
-fn element_of(ty: &LogicalType) -> Option<LogicalType> {
-    match ty {
-        LogicalType::Varchar | LogicalType::Null => Some(LogicalType::Varchar),
-        LogicalType::List(element) | LogicalType::Array(element, _) => Some((**element).clone()),
-        _ => None,
-    }
-}
 
 /// The cast list for a shape that fixes the leading arguments and leaves the others as they are.
 fn leading(count: usize, first: Fixed, arguments: &[LogicalType]) -> Vec<LogicalType> {
@@ -2807,6 +1653,7 @@ fn list_element(arguments: &[LogicalType]) -> Result<LogicalType> {
 
 fn entries() -> impl Iterator<Item = &'static Entry> {
     static MIGRATED: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
+    static NESTED: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
     static FAMILY: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
     TABLE
         .iter()
@@ -2848,6 +1695,33 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
                                 }
                             },
                             shape: Shape::Family(at),
+                            numeric_only: d.numeric_only,
+                        })
+                        .collect()
+                })
+                .iter(),
+        )
+        .chain(
+            NESTED
+                .get_or_init(|| {
+                    brew_functions_nested::signature::definitions()
+                        .iter()
+                        .enumerate()
+                        .map(|(at, d)| Entry {
+                            name: d.name,
+                            kind: FunctionKind::Scalar,
+                            arity: match d.arity {
+                                brew_functions_nested::signature::Arity::Exactly(n) => {
+                                    Arity::Exactly(n)
+                                }
+                                brew_functions_nested::signature::Arity::Between(a, b) => {
+                                    Arity::Between(a, b)
+                                }
+                                brew_functions_nested::signature::Arity::OneOf(ns) => {
+                                    Arity::OneOf(ns)
+                                }
+                            },
+                            shape: Shape::Nested(at),
                             numeric_only: d.numeric_only,
                         })
                         .collect()
@@ -2927,6 +1801,7 @@ pub fn function_rows() -> Vec<FunctionRow> {
         .iter()
         .chain(brew_functions_scalar::signature::aliases())
         .chain(brew_functions_scalar::family_signature::ALIASES)
+        .chain(brew_functions_nested::signature::ALIASES)
     {
         let mut aliased: Vec<FunctionRow> = rows
             .iter()
@@ -3002,7 +1877,6 @@ impl Fixed {
     const fn name(self) -> &'static str {
         match self {
             Self::Boolean => "BOOLEAN",
-            Self::Integer => "INTEGER",
             Self::UInteger => "UINTEGER",
             Self::BigInt => "BIGINT",
             Self::UBigInt => "UBIGINT",
@@ -3011,9 +1885,7 @@ impl Fixed {
             Self::Varchar => "VARCHAR",
             Self::TimeTz => "TIME WITH TIME ZONE",
             Self::Type => "TYPE",
-            Self::VarcharList => "VARCHAR[]",
             Self::Blob => "BLOB",
-            Self::Variant => "VARIANT",
         }
     }
 }
@@ -3047,6 +1919,7 @@ impl Shape {
             (0..count).map(|at| if at < taken { first } else { rest }).collect::<Vec<_>>()
         };
         match self {
+            Self::Nested(at) => brew_functions_nested::signature::definitions()[at].declared(count),
             Self::Family(at) => {
                 brew_functions_scalar::family_signature::definitions()[at].declared(count)
             }
@@ -3062,21 +1935,13 @@ impl Shape {
             Self::PromotedTo(fixed) => (all(SAME), fixed.name()),
             // The floor is what a shape that widens is declared as, which is the overload upstream
             // lists first and the one a call with nothing to say about its arguments lands on.
-            Self::FixedTo(from, to) | Self::Exact(from, to) | Self::Widened(from, to) => {
-                (all(from.name()), to.name())
-            }
+            Self::FixedTo(from, to) | Self::Widened(from, to) => (all(from.name()), to.name()),
             Self::AnyTo(fixed) => (all(ANY), fixed.name()),
             Self::LeadingFixedTo(taken, first, to) => {
                 (leading(taken, first.name(), ANY), to.name())
             }
             // A subscript takes a string or a list and a whole number, and the whole number is not
             // cast to one, which is why it is spelled out rather than left as `ANY`.
-            Self::Extracted => (leading(1, SAME, "BIGINT"), ANY),
-            Self::Sliced => (leading(1, SAME, "BIGINT"), SAME),
-            // The value, then a row count, then another value of the first one's type. The third
-            // one is `ANY` and not the spelling of the first, which is the pin's row for `lag` and
-            // is where the declaration stops being the rule: the binder casts the default to the
-            // column's type whatever the table says here.
             Self::ValueThenCountThenValue(spelled) => {
                 let names = (0..count)
                     .map(|at| match at {
@@ -3097,38 +1962,6 @@ impl Shape {
             // name and nothing in between.
             Self::Listed => (all(SAME), if count == 0 { NULL_LIST } else { SAME_LIST }),
             // The pin's one row, whose length is not in the name any more than a width is.
-            Self::Arrayed => (all(ANY), "ARRAY"),
-            // The string reading's row, which is the one the pin lists first for this name. The list
-            // reading gets no row of its own because an entry here is a name and an argument count,
-            // and this name at two arguments is already spoken for.
-            Self::Concatenated => (all(Fixed::Varchar.name()), Fixed::Varchar.name()),
-            // The pin's row, which is one variadic overload over lists of anything. The element type
-            // is not `T` because the arguments do not have to agree on it, they promote to it.
-            Self::ListConcatenated => (all(ANY_LIST), ANY_LIST),
-            // The string row, which is the one the pin lists first for `length`. The list row is
-            // the same name at the same count and an entry here has only one row per count.
-            Self::Counted => (all(Fixed::Varchar.name()), Fixed::BigInt.name()),
-            // Both of the pin's rows, the list alone and the list with a dimension.
-            Self::ListCounted => (leading(1, ANY_LIST, "BIGINT"), Fixed::BigInt.name()),
-            // No arguments, so `all` is empty whatever it is handed and only the result is named.
-            Self::ListSearched(to) => (leading(1, SAME_LIST, SAME), to.name()),
-            Self::ListsMet(to) => (all(SAME_LIST), to.map_or(SAME_LIST, Fixed::name)),
-            Self::ListKept => (all(SAME_LIST), SAME_LIST),
-            Self::ListTo(to) => (all(ANY_LIST), to.name()),
-            Self::ListPicked(by) => {
-                let picks = match by {
-                    Fixed::Boolean => "BOOLEAN[]",
-                    _ => "BIGINT[]",
-                };
-                (leading(1, SAME_LIST, picks), SAME_LIST)
-            }
-            Self::Flattened => (all("T[][]"), SAME_LIST),
-            Self::Folded => (all(SAME_LIST), SAME),
-            Self::ArrayFolded => (all("T[ANY]"), SAME),
-            Self::Crossed => (all("T[3]"), "T[3]"),
-            Self::Resized => (leading(1, ANY_LIST, ANY), ANY_LIST),
-            Self::Sorted => (leading(1, ANY_LIST, Fixed::Varchar.name()), ANY_LIST),
-            Self::Graded => (leading(1, ANY_LIST, Fixed::Varchar.name()), ANY_LIST),
             Self::Ranged => (all("BIGINT"), "BIGINT[]"),
             // The pin has a row per value type, each with a DOUBLE fraction and a DOUBLE[] twin, and
             // one row here stands for all of them.
@@ -3164,6 +1997,7 @@ fn canonical(name: &str) -> &str {
         .iter()
         .chain(brew_functions_scalar::signature::aliases())
         .chain(brew_functions_scalar::family_signature::ALIASES)
+        .chain(brew_functions_nested::signature::ALIASES)
         .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
         .map_or(name, |(_, real)| *real)
 }
@@ -3183,9 +2017,6 @@ fn canonical(name: &str) -> &str {
 /// and not the written one, so `list_slice(1, 2, 3)` says `array_slice` here where upstream says
 /// `list_slice`, exactly as `len(1)` says `length`.
 const ALIASES: &[(&str, &str)] = &[
-    ("len", "length"),
-    ("char_length", "length"),
-    ("character_length", "length"),
     ("mean", "avg"),
     ("array_agg", "list"),
     ("arbitrary", "first"),
@@ -3201,38 +2032,67 @@ const ALIASES: &[(&str, &str)] = &[
     ("argmax", "arg_max"),
     ("max_by", "arg_max"),
     ("listagg", "string_agg"),
-    ("list_extract", "array_extract"),
-    ("list_element", "array_extract"),
-    ("list_slice", "array_slice"),
-    ("list_pack", "list_value"),
-    ("list_cat", "list_concat"),
-    ("array_concat", "list_concat"),
-    ("array_cat", "list_concat"),
-    ("list_indexof", "list_position"),
-    ("array_position", "list_position"),
-    ("array_indexof", "list_position"),
-    ("list_has", "list_contains"),
-    ("array_contains", "list_contains"),
-    ("array_has", "list_contains"),
-    ("array_has_any", "list_has_any"),
-    ("array_has_all", "list_has_all"),
-    ("array_intersect", "list_intersect"),
-    ("array_distinct", "list_distinct"),
-    ("array_reverse", "list_reverse"),
-    ("array_unique", "list_unique"),
-    ("array_where", "list_where"),
-    ("array_select", "list_select"),
-    ("array_resize", "list_resize"),
-    ("array_sort", "list_sort"),
-    ("array_reverse_sort", "list_reverse_sort"),
-    ("array_grade_up", "list_grade_up"),
-    ("grade_up", "list_grade_up"),
     ("rank_dense", "dense_rank"),
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Exercise every migrated definition at every accepted arity through the real facade resolver.
+    fn nested_arguments(
+        definition: &brew_functions_nested::signature::Definition,
+        count: usize,
+    ) -> Vec<LogicalType> {
+        use brew_functions_nested::signature::Shape as Nested;
+        let strings = || LogicalType::list(LogicalType::Varchar);
+        let mut args = match definition.shape {
+            Nested::Exact(argument, _) => vec![argument.ty(); count],
+            Nested::LeadingFixedTo(_, first, _) => vec![first.ty(); count],
+            Nested::ListConcatenated
+            | Nested::ListsMet(_)
+            | Nested::ListKept
+            | Nested::ListTo(_) => vec![strings(); count],
+            Nested::ListCounted => {
+                let mut args = vec![LogicalType::BigInt; count];
+                args[0] = strings();
+                args
+            }
+            Nested::ListSearched(_) => vec![strings(), LogicalType::Varchar],
+            Nested::ListPicked(by) => vec![strings(), LogicalType::list(by.ty())],
+            Nested::Flattened => vec![LogicalType::list(strings())],
+            Nested::Folded => vec![LogicalType::list(LogicalType::Double); count],
+            Nested::ArrayFolded | Nested::Crossed => {
+                vec![LogicalType::array(LogicalType::Double, 3); count]
+            }
+            Nested::Resized => {
+                let mut args = vec![LogicalType::Varchar; count];
+                args[0] = strings();
+                args[1] = LogicalType::BigInt;
+                args
+            }
+            Nested::Sorted | Nested::Graded => {
+                let mut args = vec![LogicalType::Varchar; count];
+                args[0] = strings();
+                args
+            }
+            Nested::Extracted | Nested::Sliced => {
+                let mut args = vec![LogicalType::BigInt; count];
+                args[0] = LogicalType::Varchar;
+                args
+            }
+            _ => vec![LogicalType::Varchar; count],
+        };
+        if definition.name == "repeat" {
+            args[1] = LogicalType::BigInt;
+        }
+        if definition.name.starts_with("variant_") {
+            args = vec![LogicalType::Variant; count];
+            if count == 2 && definition.name != "variant_contains" {
+                args[1] = LogicalType::Varchar;
+            }
+        }
+        args
+    }
 
     #[test]
     fn migrated_shapes_keep_variant_coercion_eligibility() {
@@ -3391,6 +2251,7 @@ mod tests {
             .iter()
             .chain(brew_functions_scalar::signature::aliases())
             .chain(brew_functions_scalar::family_signature::ALIASES)
+            .chain(brew_functions_nested::signature::ALIASES)
         {
             assert_eq!(canonical(alias), *real);
             assert_eq!(canonical(&alias.to_uppercase()), *real);
@@ -3408,6 +2269,7 @@ mod tests {
             .iter()
             .chain(brew_functions_scalar::signature::aliases())
             .chain(brew_functions_scalar::family_signature::ALIASES)
+            .chain(brew_functions_nested::signature::ALIASES)
         {
             assert!(
                 entries().any(|entry| entry.name == *real),
@@ -3663,7 +2525,7 @@ mod tests {
             for count in entry.arity.counts() {
                 // `array_value()` is accepted by the table so that the pin's own error answers it,
                 // which `tests/arrays.rs` holds it to, rather than a list of candidates.
-                if entry.shape == Shape::Arrayed && count == 0 {
+                if entry.name == "array_value" && count == 0 {
                     continue;
                 }
                 // A shape that names the type it wants is asked for it, since `chr` wants an
@@ -3679,22 +2541,23 @@ mod tests {
                             _ => LogicalType::Varchar,
                         }
                     }
-                    (_, Shape::Exact(argument, _) | Shape::Widened(argument, _)) => argument.ty(),
+                    (_, Shape::Widened(argument, _)) => argument.ty(),
                     // Only lists go in, so it is asked with a list of the same string the rest are.
-                    (_, Shape::ListConcatenated | Shape::ListCounted) => {
-                        LogicalType::list(LogicalType::Varchar)
-                    }
-                    // The bit aggregates take whole numbers and nothing else.
                     (true, _) | (_, Shape::Bitwise) => LogicalType::Integer,
                     (false, _) => LogicalType::Varchar,
                 };
-                let mut arguments = vec![ty; count];
+                let mut arguments = match entry.shape {
+                    Shape::Nested(at) => nested_arguments(
+                        &brew_functions_nested::signature::definitions()[at],
+                        count,
+                    ),
+                    _ => vec![ty; count],
+                };
                 // A subscript and a substring are the shapes whose arguments are not all alike. The
                 // leading ones are the string or the list and everything after them is a whole
                 // number, so a row of strings is not a call either one accepts and not a call worth
                 // asserting it accepts.
                 let leading = match entry.shape {
-                    Shape::Extracted | Shape::Sliced | Shape::ListCounted | Shape::Resized => 1,
                     Shape::Family(at) => {
                         use brew_functions_scalar::family_signature::Shape as Family;
                         match brew_functions_scalar::family_signature::definitions()[at].shape {
@@ -3711,21 +2574,6 @@ mod tests {
                 // The list functions each want their own mix of lists and values.
                 let strings = || LogicalType::list(LogicalType::Varchar);
                 match entry.shape {
-                    Shape::ListSearched(_) => arguments = vec![strings(), LogicalType::Varchar],
-                    Shape::ListsMet(_) | Shape::ListKept | Shape::ListTo(_) => {
-                        arguments = vec![strings(); count];
-                    }
-                    Shape::ListPicked(by) => {
-                        arguments = vec![strings(), LogicalType::list(by.ty())]
-                    }
-                    Shape::Flattened => arguments = vec![LogicalType::list(strings())],
-                    Shape::Folded => {
-                        arguments = vec![LogicalType::list(LogicalType::Double); count]
-                    }
-                    Shape::ArrayFolded | Shape::Crossed => {
-                        arguments = vec![LogicalType::array(LogicalType::Double, 3); count]
-                    }
-                    Shape::Resized => arguments[0] = strings(),
                     Shape::Ranged => arguments = vec![LogicalType::BigInt; count],
                     Shape::Continuous | Shape::Deviation => {
                         arguments = vec![LogicalType::Double; count];
@@ -3749,10 +2597,6 @@ mod tests {
                         if count == 3 {
                             arguments[2] = LogicalType::Integer;
                         }
-                    }
-                    Shape::Sorted | Shape::Graded => {
-                        arguments = vec![LogicalType::Varchar; count];
-                        arguments[0] = strings();
                     }
                     Shape::Migrated(at)
                         if brew_functions_scalar::signature::definitions()[at].bit_string() =>
