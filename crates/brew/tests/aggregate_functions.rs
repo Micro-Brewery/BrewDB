@@ -3,8 +3,8 @@ use brew::{Database, Value};
 
 #[test]
 fn a_standalone_scalar_only_registry_keeps_builtin_aggregates() {
-    let functions = brew::functions::FunctionRegistry::default();
-    let parameters = brew_bind::Parameters::new().with_functions(functions.view());
+    let parameters =
+        brew_bind::Parameters::new().with_functions(brew::functions::FunctionView::default());
     let ast = brew_parser::parse_ast("SELECT sum(i) FROM range(3) t(i)").unwrap();
     let plan = brew_bind::bind_with(
         &ast,
