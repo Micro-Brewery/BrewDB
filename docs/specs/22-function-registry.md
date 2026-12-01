@@ -4,11 +4,11 @@ The engine owns an instance function registry. Binding selects a versioned imple
 
 ## Ownership and dependencies
 
-`brew-expr` owns function identity, signatures, semantic descriptors, scalar/aggregate/window contracts, reusable registration and immutable views. Its dependencies are `brew-common` and `brew-vector`. It does not import a concrete function family, binder, plan, physical backend or engine.
+`brew-expr` owns function identity, signatures, semantic descriptors, scalar/aggregate/window contracts, reusable registration and immutable views. Its dependencies are `brew-common` and `brew-vector`. Public contracts are under `brew_expr::function`; the crate root only declares the module. It does not import a concrete function family, binder, plan, physical backend or engine.
 
-`brew-functions-common` contains shared computation without SQL name registration. `brew-functions-scalar` registers numeric, text, temporal, JSON and scoped service families through `register_all`. Engine creates and owns an instance registry, installs this default set, and accepts user scalar implementations through `Database::register_scalar`. The embedding crate reexports the public contracts and Vector under `brew::functions`.
+`brew-functions-common` contains shared computation without SQL name registration. `brew-functions-scalar` registers numeric, text, temporal, JSON and scoped service families. `brew-functions-nested` registers native collection/VARIANT and PostgreSQL array definitions. Engine composes shared textual overloads and supplies the aggregate capability before publishing the registry. Engine creates and owns an instance registry, installs this default set, and accepts user scalar implementations through `Database::register_scalar`. The embedding crate reexports the public contracts and Vector under `brew::functions`.
 
-The registered builtin families own their polymorphic signatures, aliases, error candidates and actual computation. [Scalar numeric functions](24-scalar-numeric-functions.md) and [text, temporal, JSON and scoped scalars](25-scalar-context-functions.md) specify their boundaries. Unmigrated families retain existing signatures and kernels.
+The registered builtin families own their polymorphic signatures, aliases, error candidates and actual computation. [Scalar numeric functions](24-scalar-numeric-functions.md) and [text, temporal, JSON and scoped scalars](25-scalar-context-functions.md) specify their boundaries. [Nested-type functions](26-nested-functions.md) specify collection ownership, higher-order batches and explicit array resources. Unmigrated families retain existing signatures and kernels.
 
 ## Registration and resolution
 
