@@ -1,6 +1,6 @@
 //! Context scalars with no catalog/plan dependency; stable session reads stay folded by the binder.
 use brew_common::{Error, LogicalType, Result, Value};
-use brew_expr::{
+use brew_expr::function::{
     FunctionDescriptor, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Signature,
 };
 use brew_vector::Vector;
@@ -22,11 +22,11 @@ impl ContextDefinition {
             signature.returns.clone(),
         );
         if self.name == "sleep_ms" {
-            descriptor.volatility = brew_expr::Volatility::Volatile;
+            descriptor.volatility = brew_expr::function::Volatility::Volatile;
             descriptor.side_effects = true;
             descriptor.parallel_safe = false;
             descriptor.retry_safe = false;
-            descriptor.errors = brew_expr::ErrorBehavior::ExecutionOnly;
+            descriptor.errors = brew_expr::function::ErrorBehavior::ExecutionOnly;
         }
         ScalarFunctionBinding {
             descriptor,
@@ -44,7 +44,7 @@ impl ScalarFunctionFactory for ContextDefinition {
     fn bind_scoped(
         &self,
         signature: &Signature,
-        _context: brew_expr::ScalarBindContext<'_>,
+        _context: brew_expr::function::ScalarBindContext<'_>,
     ) -> Result<Option<ScalarFunctionBinding>> {
         Ok((self.name == "sleep_ms").then(|| self.selected(signature)))
     }

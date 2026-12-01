@@ -1,7 +1,7 @@
 //! Definitions and overload rules owned by collection and nested-type implementations.
 use crate::subscript::STEPPED_STRING;
 use brew_common::{Error, LogicalType, Result};
-use brew_expr::Signature;
+use brew_expr::function::Signature;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fixed {
     Boolean,

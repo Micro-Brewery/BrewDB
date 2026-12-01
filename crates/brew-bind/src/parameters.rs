@@ -30,18 +30,18 @@ pub struct Parameters {
     /// `EXECUTE`, which the null itself does not carry.
     nulls: Vec<(String, LogicalType)>,
     kept: Option<Kept>,
-    functions: Option<brew_expr::FunctionView>,
+    functions: Option<brew_expr::function::FunctionView>,
 }
 
 /// A statement's borrowed parameters and the immutable function environment selected by its owner.
 pub(crate) struct BindingContext<'a> {
     pub(crate) parameters: &'a Parameters,
-    pub(crate) functions: brew_expr::FunctionView,
+    pub(crate) functions: brew_expr::function::FunctionView,
 }
 impl<'a> BindingContext<'a> {
     pub(crate) fn new(
         parameters: &'a Parameters,
-        functions: impl Into<brew_expr::FunctionView>,
+        functions: impl Into<brew_expr::function::FunctionView>,
     ) -> Self {
         Self { parameters, functions: functions.into() }
     }
@@ -218,13 +218,16 @@ pub struct Written {
 impl Parameters {
     /// Bind against this immutable function environment, including nested statement binders.
     #[must_use]
-    pub fn with_functions(mut self, functions: impl Into<brew_expr::FunctionView>) -> Self {
+    pub fn with_functions(
+        mut self,
+        functions: impl Into<brew_expr::function::FunctionView>,
+    ) -> Self {
         self.functions = Some(functions.into());
         self
     }
     /// The single registry snapshot used throughout binding.
     #[must_use]
-    pub fn functions(&self) -> Option<&brew_expr::FunctionView> {
+    pub fn functions(&self) -> Option<&brew_expr::function::FunctionView> {
         self.functions.as_ref()
     }
 

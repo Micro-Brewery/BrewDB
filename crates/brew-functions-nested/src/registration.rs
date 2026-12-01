@@ -1,7 +1,7 @@
 //! Instance assembly of nested definitions, with explicit capabilities supplied by their owners.
 use crate::aggregate::ListAggregate;
 use brew_common::Result;
-use brew_expr::{FunctionRegistry, ScalarFunctionFactory};
+use brew_expr::function::{FunctionRegistry, ScalarFunctionFactory};
 use std::sync::Arc;
 /// Whether a textual overload should be composed with a nested definition at assembly time.
 pub fn takes_text_overload(name: &str) -> bool {

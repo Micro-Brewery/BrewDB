@@ -1,6 +1,6 @@
 //! Collection semantics of transform/filter/reduce/invoke over a prepared batch body.
 use brew_common::{Error, LogicalType, Result, Value};
-use brew_expr::LambdaFunction;
+use brew_expr::function::LambdaFunction;
 use brew_functions_common::{cast, is_true};
 use brew_vector::{Buffer, Chunk, Data, VECTOR_SIZE, Validity, Vector};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -673,7 +673,7 @@ pub fn bind_statement_functions(
     catalog: &Catalog,
     parameters: &Parameters,
     session: &Session,
-    functions: brew_expr::FunctionView,
+    functions: brew_expr::function::FunctionView,
     outlined: bool,
 ) -> Result<Bound> {
     let context = BindingContext::new(parameters, functions);

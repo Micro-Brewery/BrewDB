@@ -1,6 +1,6 @@
 //! Bound numeric SQL functions; one callback per batch over existing specialized loops.
 use brew_common::{LogicalType, Result};
-use brew_expr::{
+use brew_expr::function::{
     FunctionDescriptor, NullBehavior, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory,
     Signature, Written,
 };

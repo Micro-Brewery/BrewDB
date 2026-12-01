@@ -2,7 +2,7 @@
 //! Collection computation belongs to brew-functions-nested; this adapter owns expression bindings.
 use crate::schema::Schema;
 use brew_common::{Error, Field, LogicalType, Result};
-use brew_expr::LambdaFunction;
+use brew_expr::function::LambdaFunction;
 use brew_functions_nested::lambda::Kind;
 use brew_plan::{ColumnBinding, Expr, ExprRef, Plan, Slice};
 use brew_vector::{Chunk, Vector};

@@ -1,7 +1,7 @@
 //! Numeric SQL adapters and their statically specialized physical loops.
 use crate::{bits, bitstring, math, pgmath};
 use brew_common::{Error, LogicalType, Result, SqlState, Value, bignum};
-use brew_expr::Written;
+use brew_expr::function::Written;
 use brew_functions_common::{
     batch::{blank, finish, over_valid},
     by_form, cast,

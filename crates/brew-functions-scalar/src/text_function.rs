@@ -1,7 +1,7 @@
 //! SQL text definitions select their batch evaluator and literal preparation together.
 use crate::prepare::Recipe;
 use brew_common::{LogicalType, Result, Value};
-use brew_expr::{
+use brew_expr::function::{
     FunctionDescriptor, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Signature,
 };
 use brew_vector::Vector;
@@ -44,8 +44,8 @@ impl ScalarFunctionFactory for TextDefinition {
             .map(|(alias, _)| (*alias).to_owned())
             .collect();
         if self.name == "error" {
-            descriptor.volatility = brew_expr::Volatility::Volatile;
-            descriptor.errors = brew_expr::ErrorBehavior::ExecutionOnly;
+            descriptor.volatility = brew_expr::function::Volatility::Volatile;
+            descriptor.errors = brew_expr::function::ErrorBehavior::ExecutionOnly;
         }
         if !crate::path::is_path(self.name)
             && !self.name.starts_with("__brew_pg_")
@@ -62,7 +62,7 @@ impl ScalarFunctionFactory for TextDefinition {
                     | "regexp_split_to_array"
             )
         {
-            descriptor.null_behavior = brew_expr::NullBehavior::Strict;
+            descriptor.null_behavior = brew_expr::function::NullBehavior::Strict;
         }
         Ok(Some(ScalarFunctionBinding {
             descriptor,

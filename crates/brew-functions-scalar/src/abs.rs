@@ -3,7 +3,7 @@ mod tests {
     use crate::register_all;
     use brew_common::LogicalType;
     use brew_common::Value;
-    use brew_expr::FunctionRegistry;
+    use brew_expr::function::FunctionRegistry;
     use brew_vector::Vector;
     use brew_vector::{Data, Validity};
     #[test]
@@ -23,7 +23,10 @@ mod tests {
                 .view()
                 .bind_scalar(
                     "abs",
-                    &brew_expr::Signature { arguments: vec![ty.clone()], returns: ty.clone() },
+                    &brew_expr::function::Signature {
+                        arguments: vec![ty.clone()],
+                        returns: ty.clone(),
+                    },
                 )
                 .unwrap()
                 .unwrap();
@@ -49,7 +52,7 @@ mod tests {
             .view()
             .bind_scalar(
                 "abs",
-                &brew_expr::Signature {
+                &brew_expr::function::Signature {
                     arguments: vec![LogicalType::Integer],
                     returns: LogicalType::Integer,
                 },

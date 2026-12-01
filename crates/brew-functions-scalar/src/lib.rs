@@ -103,7 +103,7 @@ pub use registration::{context_functions, register_all, register_with_text};
 #[cfg(test)]
 mod abs;
 
-pub use brew_expr::Written;
+pub use brew_expr::function::Written;
 
 #[cfg(test)]
 mod context_tests;

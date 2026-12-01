@@ -50,7 +50,7 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn function_view(&self) -> brew_expr::FunctionView {
+    pub(crate) fn function_view(&self) -> brew_expr::function::FunctionView {
         self.inner.functions.lock().unwrap_or_else(PoisonError::into_inner).view()
     }
     pub(crate) fn bind_statement(
@@ -105,7 +105,7 @@ impl Shared {
 
 #[derive(Debug)]
 pub(crate) struct Inner {
-    pub(crate) functions: Mutex<brew_expr::FunctionRegistry>,
+    pub(crate) functions: Mutex<brew_expr::function::FunctionRegistry>,
     /// What every statement reads, under a lock whose readers write no line another thread does,
     /// see [`ReadMostly`].
     pub(crate) catalog: ReadMostly<Catalog>,
@@ -242,9 +242,9 @@ impl Database {
     /// new bindings and cached descriptions observe the new registry version.
     pub fn register_scalar(
         &self,
-        descriptor: brew_expr::FunctionDescriptor,
-        function: Arc<dyn brew_expr::ScalarFunction>,
-    ) -> Result<brew_expr::FunctionId> {
+        descriptor: brew_expr::function::FunctionDescriptor,
+        function: Arc<dyn brew_expr::function::ScalarFunction>,
+    ) -> Result<brew_expr::function::FunctionId> {
         let catalog = self.shared.read();
         if brew_bind::registration_name_conflict(&descriptor.name, &catalog)
             || descriptor.aliases.iter().any(|a| brew_bind::registration_name_conflict(a, &catalog))
@@ -261,7 +261,7 @@ impl Database {
     }
     /// Capture a read-only function registry view.
     #[must_use]
-    pub fn functions(&self) -> brew_expr::FunctionView {
+    pub fn functions(&self) -> brew_expr::function::FunctionView {
         self.shared.function_view()
     }
 

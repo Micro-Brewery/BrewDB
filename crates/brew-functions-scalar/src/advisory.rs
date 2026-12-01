@@ -1,7 +1,7 @@
 //! PostgreSQL advisory functions bound to one explicit server/session lock scope.
 use brew_common::advisory::{Key, Level, Locks, Mode, Request};
 use brew_common::{LogicalType, Result, Value};
-use brew_expr::{
+use brew_expr::function::{
     ErrorBehavior, FunctionDescriptor, FunctionRegistry, NullBehavior, ScalarBindContext,
     ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Signature, Volatility,
 };

@@ -133,7 +133,7 @@ pub use brew_common::{
 pub use brew_vector::{Chunk, VECTOR_SIZE};
 /// Contracts for user-defined functions registered on a database instance.
 pub mod functions {
-    pub use brew_expr::{
+    pub use brew_expr::function::{
         ErrorBehavior, FunctionDescriptor, FunctionId, FunctionView, NullBehavior, ScalarFunction,
         Volatility,
     };

@@ -2,7 +2,7 @@
 use crate::datetime::{self, Count, Part};
 use crate::execution::divided_by_zero;
 use brew_common::{Error, LogicalType, Result, Value, civil_from_days, days_from_civil};
-use brew_expr::Written;
+use brew_expr::function::Written;
 use brew_functions_common::batch::{finish, over_valid};
 use brew_functions_common::number::{approximate, integral, pow10};
 use brew_functions_common::shape::{first, identity, nulls_of, single};

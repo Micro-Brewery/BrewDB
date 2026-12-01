@@ -1747,7 +1747,7 @@ impl Gen<'_> {
         name: &str,
         args: &[Expr],
         e: &Expr,
-        function: Option<brew_expr::BoundFunction>,
+        function: Option<brew_expr::function::BoundFunction>,
     ) -> Result<Pair> {
         let refuse = |why: &str| {
             let types = args.iter().map(|a| a.ty.to_string()).collect::<Vec<_>>().join(", ");

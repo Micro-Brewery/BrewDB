@@ -15,12 +15,14 @@ impl Binder<'_> {
             Some(functions) => functions.clone(),
             None => brew_functions_scalar::context_functions()?,
         };
-        let signature = brew_expr::Signature {
+        let signature = brew_expr::function::Signature {
             arguments: arguments.iter().map(|&arg| self.plan().expr_type(arg).clone()).collect(),
             returns: returns.clone(),
         };
-        let context =
-            brew_expr::ScalarBindContext { session: self.session, sequence: sequence.as_ref() };
+        let context = brew_expr::function::ScalarBindContext {
+            session: self.session,
+            sequence: sequence.as_ref(),
+        };
         let selected = functions
             .bind_scoped_scalar(name, &signature, context)?
             .ok_or_else(|| Error::internal(format!("no scoped implementation for {name}")))?;

@@ -120,18 +120,18 @@ struct BoundRandom {
     operation: Operation,
     source: std::sync::Arc<Generator>,
 }
-impl brew_expr::ScalarFunctionFactory for Factory {
+impl brew_expr::function::ScalarFunctionFactory for Factory {
     fn bind(
         &self,
-        _signature: &brew_expr::Signature,
-    ) -> Result<Option<brew_expr::ScalarFunctionBinding>> {
+        _signature: &brew_expr::function::Signature,
+    ) -> Result<Option<brew_expr::function::ScalarFunctionBinding>> {
         Ok(None)
     }
     fn bind_scoped(
         &self,
-        signature: &brew_expr::Signature,
-        context: brew_expr::ScalarBindContext<'_>,
-    ) -> Result<Option<brew_expr::ScalarFunctionBinding>> {
+        signature: &brew_expr::function::Signature,
+        context: brew_expr::function::ScalarBindContext<'_>,
+    ) -> Result<Option<brew_expr::function::ScalarFunctionBinding>> {
         let (arguments, returns) = match self.operation {
             Operation::Random => (vec![], LogicalType::Double),
             Operation::Uuid4 | Operation::Uuid7 => (vec![], LogicalType::Uuid),
@@ -141,13 +141,14 @@ impl brew_expr::ScalarFunctionFactory for Factory {
         if signature.arguments != arguments || signature.returns != returns {
             return Ok(None);
         }
-        let mut descriptor = brew_expr::FunctionDescriptor::scalar(self.name, arguments, returns);
-        descriptor.volatility = brew_expr::Volatility::Volatile;
+        let mut descriptor =
+            brew_expr::function::FunctionDescriptor::scalar(self.name, arguments, returns);
+        descriptor.volatility = brew_expr::function::Volatility::Volatile;
         descriptor.side_effects = !matches!(self.operation, Operation::Clock);
         descriptor.parallel_safe = false;
         descriptor.retry_safe = false;
-        descriptor.errors = brew_expr::ErrorBehavior::ExecutionOnly;
-        let implementation: std::sync::Arc<dyn brew_expr::ScalarFunction> =
+        descriptor.errors = brew_expr::function::ErrorBehavior::ExecutionOnly;
+        let implementation: std::sync::Arc<dyn brew_expr::function::ScalarFunction> =
             if matches!(self.operation, Operation::Clock) {
                 std::sync::Arc::new(Clock)
             } else {
@@ -159,18 +160,18 @@ impl brew_expr::ScalarFunctionFactory for Factory {
                     })?,
                 })
             };
-        Ok(Some(brew_expr::ScalarFunctionBinding { descriptor, implementation }))
+        Ok(Some(brew_expr::function::ScalarFunctionBinding { descriptor, implementation }))
     }
 }
 #[derive(Debug)]
 struct Clock;
-impl brew_expr::ScalarFunction for Clock {
+impl brew_expr::function::ScalarFunction for Clock {
     fn evaluate(&self, _arguments: &[&Vector], rows: usize) -> Result<Vector> {
         let values: Vec<i64> = (0..rows).map(|_| micros_now()).collect();
         Vector::flat(LogicalType::TimestampTz, Data::Int64(values.into()))
     }
 }
-impl brew_expr::ScalarFunction for BoundRandom {
+impl brew_expr::function::ScalarFunction for BoundRandom {
     fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector> {
         if matches!(self.operation, Operation::Seed) {
             let constant = arguments[0].form() == brew_vector::Form::Constant;
@@ -196,7 +197,7 @@ impl brew_expr::ScalarFunction for BoundRandom {
         drawn(&self.source, self.name, rows)
     }
 }
-pub(crate) fn register_all(registry: &mut brew_expr::FunctionRegistry) -> Result<()> {
+pub(crate) fn register_all(registry: &mut brew_expr::function::FunctionRegistry) -> Result<()> {
     use Operation::{Clock, Random, Seed, Uuid4, Uuid7};
     for (name, operation) in [
         ("random", Random),

@@ -1,7 +1,7 @@
 //! A complete nested definition selects its signature, semantic contract and batch implementation.
 use crate::aggregate::ListAggregate;
 use brew_common::{LogicalType, Result};
-use brew_expr::{
+use brew_expr::function::{
     FunctionDescriptor, NullBehavior, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory,
     Signature,
 };

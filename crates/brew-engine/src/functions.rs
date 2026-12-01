@@ -1,6 +1,6 @@
 //! Instance assembly selects function-family ownership and supplies aggregate capabilities.
 use brew_common::Result;
-use brew_expr::FunctionRegistry;
+use brew_expr::function::FunctionRegistry;
 use std::sync::Arc;
 pub(crate) fn builtins() -> Result<FunctionRegistry> {
     let mut registry = FunctionRegistry::default();

@@ -1,7 +1,7 @@
 //! Assembly of canonical scalar families and their aliases.
 use crate::scalar::Factory;
 use brew_common::Result;
-use brew_expr::FunctionRegistry;
+use brew_expr::function::FunctionRegistry;
 use std::sync::Arc;
 
 /// Assemble builtin scalar families; each definition owns its signature and batch implementation.
@@ -13,8 +13,8 @@ pub fn register_with_text(
     registry: &mut FunctionRegistry,
     mut text: impl FnMut(
         &'static str,
-        Arc<dyn brew_expr::ScalarFunctionFactory>,
-    ) -> Option<Arc<dyn brew_expr::ScalarFunctionFactory>>,
+        Arc<dyn brew_expr::function::ScalarFunctionFactory>,
+    ) -> Option<Arc<dyn brew_expr::function::ScalarFunctionFactory>>,
 ) -> Result<()> {
     crate::advisory::register_all(registry)?;
     crate::sleep::register_all(registry)?;
@@ -30,7 +30,7 @@ pub fn register_with_text(
             )
             .collect();
         let numeric = Factory { name: Arc::from(definition.name) };
-        let implementation: Arc<dyn brew_expr::ScalarFunctionFactory> =
+        let implementation: Arc<dyn brew_expr::function::ScalarFunctionFactory> =
             if matches!(definition.name, "+" | "-" | "*" | "/" | "isinf" | "isfinite") {
                 Arc::new(crate::overload::NumericOrTemporal {
                     numeric,
@@ -176,7 +176,7 @@ pub fn register_with_text(
 }
 
 /// A local binding environment for callers using the standalone binder without engine assembly.
-pub fn context_functions() -> Result<brew_expr::FunctionView> {
+pub fn context_functions() -> Result<brew_expr::function::FunctionView> {
     let mut registry = FunctionRegistry::default();
     crate::advisory::register_all(&mut registry)?;
     crate::sleep::register_all(&mut registry)?;
@@ -188,7 +188,7 @@ pub fn context_functions() -> Result<brew_expr::FunctionView> {
 fn register_definition(
     registry: &mut FunctionRegistry,
     name: &str,
-    implementation: Arc<dyn brew_expr::ScalarFunctionFactory>,
+    implementation: Arc<dyn brew_expr::function::ScalarFunctionFactory>,
 ) -> Result<()> {
     let names = std::iter::once(name)
         .chain(

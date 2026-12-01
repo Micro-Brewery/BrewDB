@@ -3440,10 +3440,10 @@ impl Binder<'_> {
                 .transpose()?
                 .flatten()
             {
-                if function.descriptor().kind != brew_expr::FunctionKind::Scalar
+                if function.descriptor().kind != brew_expr::function::FunctionKind::Scalar
                     || !matches!(
                         function.implementation(),
-                        brew_expr::FunctionImplementation::Scalar(_)
+                        brew_expr::function::FunctionImplementation::Scalar(_)
                     )
                 {
                     return Err(Error::binder(
@@ -3605,7 +3605,7 @@ impl Binder<'_> {
         args: brew_plan::Slice,
         returns: LogicalType,
     ) -> Result<ExprRef> {
-        let signature = brew_expr::Signature {
+        let signature = brew_expr::function::Signature {
             arguments: self
                 .plan()
                 .expr_list(args)
@@ -3621,7 +3621,10 @@ impl Binder<'_> {
                 functions.bind_scoped_scalar(
                     name,
                     &signature,
-                    brew_expr::ScalarBindContext { session: self.session, sequence: None },
+                    brew_expr::function::ScalarBindContext {
+                        session: self.session,
+                        sequence: None,
+                    },
                 )
             })
             .transpose()?

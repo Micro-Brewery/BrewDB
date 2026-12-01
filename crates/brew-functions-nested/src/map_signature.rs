@@ -1,6 +1,6 @@
 //! Map type templates owned beside their implementations; AST and cast construction stay in the binder.
 use brew_common::{Error, Field, LogicalType, Result};
-use brew_expr::Signature;
+use brew_expr::function::Signature;
 /// The key and value types of a map, when `ty` is one. A null is a map of nulls to nulls, which is
 /// what `map_keys(NULL)` reads it as on the pin.
 pub fn parts(ty: &LogicalType) -> Option<(LogicalType, LogicalType)> {

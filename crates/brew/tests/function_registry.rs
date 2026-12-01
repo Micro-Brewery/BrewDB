@@ -268,7 +268,7 @@ fn syntax_and_existing_function_names_are_atomic_registration_conflicts() {
 fn unsupported_or_mismatched_execution_families_fail_during_binding() {
     #[derive(Debug)]
     struct Window;
-    impl brew_expr::WindowFunction for Window {
+    impl brew_expr::function::WindowFunction for Window {
         fn evaluate_frame(&self, _: &[&Vector], _: usize, _: usize) -> Result<Value> {
             panic!("an unsupported execution family must not execute");
         }
@@ -277,8 +277,8 @@ fn unsupported_or_mismatched_execution_families_fail_during_binding() {
     let catalog = brew_catalog::Catalog::new();
     let mut descriptor =
         FunctionDescriptor::scalar("not_a_scalar", vec![LogicalType::BigInt], LogicalType::BigInt);
-    descriptor.kind = brew_expr::FunctionKind::Window;
-    let mut functions = brew_expr::FunctionRegistry::default();
+    descriptor.kind = brew_expr::function::FunctionKind::Window;
+    let mut functions = brew_expr::function::FunctionRegistry::default();
     functions.register_window(descriptor.clone(), Arc::new(Window)).unwrap();
     let parameters = brew_bind::Parameters::new().with_functions(functions.view());
     let error = brew_bind::bind_with(&ast, &catalog, &parameters, &brew_common::Session::new())
@@ -287,10 +287,10 @@ fn unsupported_or_mismatched_execution_families_fail_during_binding() {
     assert!(error.message().contains("execution family"));
     // A higher-layer generic registry may hold arbitrary factory payloads. The binder still
     // checks the actual implementation family rather than trusting a mismatched descriptor.
-    descriptor.kind = brew_expr::FunctionKind::Scalar;
-    let mut generic = brew_expr::Registry::default();
+    descriptor.kind = brew_expr::function::FunctionKind::Scalar;
+    let mut generic = brew_expr::function::Registry::default();
     generic
-        .register(descriptor, brew_expr::FunctionImplementation::Window(Arc::new(Window)))
+        .register(descriptor, brew_expr::function::FunctionImplementation::Window(Arc::new(Window)))
         .unwrap();
     let parameters = brew_bind::Parameters::new().with_functions(generic.view());
     let error = brew_bind::bind_with(&ast, &catalog, &parameters, &brew_common::Session::new())
@@ -311,7 +311,7 @@ fn builtin_factories_keep_typed_leases_aliases_and_literal_dependent_returns() {
         view.resolve("power", &[LogicalType::Double, LogicalType::Double]).unwrap().unwrap();
     assert_eq!(power.descriptor().name, "pow");
     assert!(power.descriptor().aliases.iter().any(|alias| alias == "power"));
-    let signature = brew_expr::Signature {
+    let signature = brew_expr::function::Signature {
         arguments: vec![LogicalType::Decimal { width: 5, scale: 2 }, LogicalType::Integer],
         returns: LogicalType::Decimal { width: 5, scale: 1 },
     };

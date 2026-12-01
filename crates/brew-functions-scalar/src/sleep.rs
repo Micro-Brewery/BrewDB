@@ -1,6 +1,6 @@
 //! PostgreSQL sleep captures an explicit session cancellation capability.
 use brew_common::{LogicalType, Result, Value};
-use brew_expr::{
+use brew_expr::function::{
     ErrorBehavior, FunctionDescriptor, FunctionRegistry, ScalarBindContext, ScalarFunction,
     ScalarFunctionBinding, ScalarFunctionFactory, Signature, Volatility,
 };

@@ -422,7 +422,7 @@ pub(crate) struct Binder<'a> {
     catalog: &'a Catalog,
     /// What the parameters were given, empty for a statement that is not prepared.
     pub(crate) parameters: &'a Parameters,
-    pub(crate) functions: Option<brew_expr::FunctionView>,
+    pub(crate) functions: Option<brew_expr::function::FunctionView>,
     /// What the settings are now, which is what `current_setting()` folds to.
     pub(crate) session: &'a Session,
     /// Meaning-changing choices copied once and resolved into the plan above execution.

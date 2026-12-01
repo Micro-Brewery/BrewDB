@@ -1,6 +1,6 @@
 //! Signatures owned by text, temporal, JSON and scoped scalar definitions.
 use brew_common::{Error, Field, LogicalType, Result};
-use brew_expr::Signature;
+use brew_expr::function::Signature;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fixed {
     Boolean,

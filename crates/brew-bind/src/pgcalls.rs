@@ -872,7 +872,7 @@ impl Binder<'_> {
         returns: LogicalType,
     ) -> Result<ExprRef> {
         let spelling = format!("{}{src}", brew_kernels::pgproc::PREFIX);
-        let signature = brew_expr::Signature {
+        let signature = brew_expr::function::Signature {
             arguments: args.iter().map(|&arg| self.plan().expr_type(arg).clone()).collect(),
             returns: returns.clone(),
         };
@@ -883,7 +883,10 @@ impl Binder<'_> {
                 functions.bind_scoped_scalar(
                     &spelling,
                     &signature,
-                    brew_expr::ScalarBindContext { session: self.session, sequence: None },
+                    brew_expr::function::ScalarBindContext {
+                        session: self.session,
+                        sequence: None,
+                    },
                 )
             })
             .transpose()?
