@@ -2,7 +2,7 @@
 //!
 //! Numeric, text, temporal, JSON and context definitions are owned by brew-functions-scalar.
 //! Nested and aggregate definitions are owned by their respective function crates.
-//! Dedicated window definitions migrate in R10.
+//! Dedicated window definitions and computation are owned by brew-functions-window.
 //! SQL-specific literal typing stays with the binder; no computation depends on this facade.
 
 #[cfg(test)]
@@ -50,10 +50,7 @@ pub struct Resolved {
 /// How the argument types decide the return type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shape {
-    /// lag/lead(value[, offset[, default]]) and nth_value(value, position).
-    /// The result keeps the value type; offset/position becomes BIGINT and default becomes value.
-    /// Catalog spelling of that type (T or ANY) is independent of argument coercion.
-    PositionalWindowValue(WindowTypeDisplay),
+    Window(usize),
     /// Compatibility indexes delegate metadata and resolution to the owning function family.
     Migrated(usize),
     Family(usize),
@@ -71,34 +68,12 @@ enum Shape {
     LeadingFixedTo(usize, Fixed, Fixed),
     /// nullif compares promoted operands but returns the original first-argument type.
     PromotedToFirst,
-    /// fill preserves its input value type; interpolation constraints belong to the binder.
-    AsGiven,
     /// cast_to_type takes its result type from the second argument.
     Retyped,
     /// range/generate_series select integer or temporal overloads and return a list.
     Ranged,
     /// equi_width_bins reconciles numeric/temporal bounds, count and rounding flag.
     Binned,
-}
-
-/// Catalog spelling of a positional window function's input and output type.
-///
-/// `T` says the two are the same type and `ANY` says the name does not commit to one. They mean the
-/// same thing to the binder, since both resolve from what was passed, and they are different words
-/// in the table `duckdb_functions()` prints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WindowTypeDisplay {
-    Same,
-    Any,
-}
-
-impl WindowTypeDisplay {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Same => SAME,
-            Self::Any => ANY,
-        }
-    }
 }
 
 /// The return types a signature can name outright.
@@ -108,9 +83,7 @@ impl WindowTypeDisplay {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fixed {
     Boolean,
-    BigInt,
     UBigInt,
-    Double,
     Varchar,
     TimeTz,
     /// `TYPE`, a type as a value.
@@ -124,9 +97,7 @@ impl Fixed {
     fn ty(self) -> LogicalType {
         match self {
             Self::Boolean => LogicalType::Boolean,
-            Self::BigInt => LogicalType::BigInt,
             Self::UBigInt => LogicalType::UBigInt,
-            Self::Double => LogicalType::Double,
             Self::Varchar => LogicalType::Varchar,
             Self::TimeTz => LogicalType::TimeTz,
             Self::Type => LogicalType::Type,
@@ -387,36 +358,6 @@ const TABLE: &[Entry] = &[
         shape: Shape::AnyTo(Fixed::Boolean),
         numeric_only: false,
     },
-    // The ranking windows, which answer from where the row sits in its partition rather than from
-    // anything in it. Six names and seven rows, since `rank_dense` is an alias upstream reports
-    // with `dense_rank` in its `alias_of`. The three that count rows are BIGINT and the two that
-    // divide one count by another are DOUBLE, which was read off the pin with `typeof` rather than
-    // assumed, and `ntile` takes the one argument the family has and takes it as a BIGINT.
-    ranking("cume_dist", Arity::exactly(0), Shape::AnyTo(Fixed::Double)),
-    ranking("dense_rank", Arity::exactly(0), Shape::AnyTo(Fixed::BigInt)),
-    ranking("ntile", Arity::exactly(1), Shape::FixedTo(Fixed::BigInt, Fixed::BigInt)),
-    ranking("percent_rank", Arity::exactly(0), Shape::AnyTo(Fixed::Double)),
-    ranking("rank", Arity::exactly(0), Shape::AnyTo(Fixed::BigInt)),
-    ranking("row_number", Arity::exactly(0), Shape::AnyTo(Fixed::BigInt)),
-    // The windows that read a row rather than count one. Five names, one shape, and the answer is
-    // the first argument's own type in every case, which was read off the pin with `typeof` the way
-    // the ranking types were. `lag` and `lead` take an optional count and an optional default, and
-    // `nth_value` takes a count it requires.
-    value_window("first_value", Arity::exactly(1), WindowTypeDisplay::Any),
-    value_window("lag", Arity::between(1, 3), WindowTypeDisplay::Same),
-    value_window("last_value", Arity::exactly(1), WindowTypeDisplay::Any),
-    value_window("lead", Arity::between(1, 3), WindowTypeDisplay::Same),
-    value_window("nth_value", Arity::exactly(2), WindowTypeDisplay::Any),
-    // The thirteenth window name, which reads neither a position nor a row. It fills the gaps in a
-    // column by interpolating between the values on either side of each one, so the answer is the
-    // argument's own type and there is nothing else to declare.
-    Entry {
-        name: "fill",
-        kind: FunctionKind::Window,
-        arity: Arity::exactly(1),
-        shape: Shape::AsGiven,
-        numeric_only: false,
-    },
 ];
 
 /// The arguments and the answer of a call that takes bit strings, or `None` when it is not one.
@@ -427,22 +368,6 @@ const TABLE: &[Entry] = &[
 /// whole numbers to the rule they already have.
 fn bitstring(name: &str, arguments: &[LogicalType]) -> Option<(Vec<LogicalType>, LogicalType)> {
     brew_functions_scalar::signature::bitstring(name, arguments)
-}
-
-/// A window that reads where the row sits rather than what is in it.
-const fn ranking(name: &'static str, arity: Arity, shape: Shape) -> Entry {
-    Entry { name, kind: FunctionKind::Window, arity, shape, numeric_only: false }
-}
-
-/// A window that reads a row of the partition rather than aggregating one.
-const fn value_window(name: &'static str, arity: Arity, spelled: WindowTypeDisplay) -> Entry {
-    Entry {
-        name,
-        kind: FunctionKind::Window,
-        arity,
-        shape: Shape::PositionalWindowValue(spelled),
-        numeric_only: false,
-    }
 }
 
 /// Whether a name is a function at all, and which kind.
@@ -571,6 +496,15 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
     if !entry.arity.accepts(arguments.len()) {
         return Err(no_match(entry.name, arguments));
     }
+    if let Shape::Window(at) = entry.shape {
+        let signature = brew_functions_window::signature::definitions()[at].resolve(arguments)?;
+        return Ok(Resolved {
+            name: entry.name,
+            kind: entry.kind,
+            arguments: signature.arguments,
+            returns: signature.returns,
+        });
+    }
     if let Shape::Aggregate(at) = entry.shape {
         let signature = brew_functions_aggregate::signature::resolve(at, arguments)?;
         return Ok(Resolved {
@@ -675,15 +609,11 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
         }
     }
     let (cast_to, returns) = match entry.shape {
-        Shape::PositionalWindowValue(_) => {
-            let first = arguments[0].clone();
-            let mut cast_to = vec![first.clone(); arguments.len()];
-            if let Some(count) = cast_to.get_mut(1) {
-                *count = LogicalType::BigInt;
-            }
-            (cast_to, first)
-        }
-        Shape::Aggregate(_) | Shape::Nested(_) | Shape::Family(_) | Shape::Migrated(_) => {
+        Shape::Window(_)
+        | Shape::Aggregate(_)
+        | Shape::Nested(_)
+        | Shape::Family(_)
+        | Shape::Migrated(_) => {
             unreachable!("migrated family resolved above")
         }
         Shape::Promoted => {
@@ -709,7 +639,6 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
             (leading(count, first, arguments), result.ty())
         }
         Shape::Binned => binned(arguments).ok_or_else(|| no_match(entry.name, arguments))??,
-        Shape::AsGiven => (vec![arguments[0].clone()], arguments[0].clone()),
         Shape::Retyped => (arguments.to_vec(), arguments[1].clone()),
         Shape::PromotedToFirst => {
             let common = promote_all(name, arguments)?;
@@ -1055,12 +984,34 @@ fn promote_all(name: &str, arguments: &[LogicalType]) -> Result<LogicalType> {
 }
 
 fn entries() -> impl Iterator<Item = &'static Entry> {
+    static WINDOW: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
     static MIGRATED: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
     static AGGREGATE: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
     static NESTED: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
     static FAMILY: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
     TABLE
         .iter()
+        .chain(
+            WINDOW
+                .get_or_init(|| {
+                    brew_functions_window::signature::definitions()
+                        .iter()
+                        .enumerate()
+                        .map(|(at, definition)| Entry {
+                            name: definition.name,
+                            kind: FunctionKind::Window,
+                            arity: if definition.least == definition.most {
+                                Arity::Exactly(definition.least)
+                            } else {
+                                Arity::Between(definition.least, Some(definition.most))
+                            },
+                            shape: Shape::Window(at),
+                            numeric_only: false,
+                        })
+                        .collect()
+                })
+                .iter(),
+        )
         .chain(
             MIGRATED
                 .get_or_init(|| {
@@ -1309,9 +1260,7 @@ impl Fixed {
     const fn name(self) -> &'static str {
         match self {
             Self::Boolean => "BOOLEAN",
-            Self::BigInt => "BIGINT",
             Self::UBigInt => "UBIGINT",
-            Self::Double => "DOUBLE",
             Self::Varchar => "VARCHAR",
             Self::TimeTz => "TIME WITH TIME ZONE",
             Self::Type => "TYPE",
@@ -1343,16 +1292,7 @@ impl Shape {
             (0..count).map(|at| if at < taken { first } else { rest }).collect::<Vec<_>>()
         };
         match self {
-            Self::PositionalWindowValue(spelled) => {
-                let names = (0..count)
-                    .map(|at| match at {
-                        0 => spelled.name(),
-                        1 => "BIGINT",
-                        _ => ANY,
-                    })
-                    .collect();
-                (names, spelled.name())
-            }
+            Self::Window(at) => brew_functions_window::signature::definitions()[at].declared(count),
             Self::Promoted | Self::PromotedToFirst => (all(SAME), SAME),
             Self::Aggregate(at) => {
                 brew_functions_aggregate::signature::definitions()[at].declared(count)
@@ -1372,7 +1312,7 @@ impl Shape {
             }
             // A subscript takes a string or a list and a whole number, and the whole number is not
             // cast to one, which is why it is spelled out rather than left as `ANY`.
-            Self::AsGiven | Self::Retyped => (all(ANY), ANY),
+            Self::Retyped => (all(ANY), ANY),
             // One overload with an `ANY` return, which is the pin's row for it. The name decides
             // the type and a name is not something a signature can hold.
             // A list of what the arguments meet at, and a list of the null type when there are no
@@ -1422,7 +1362,7 @@ fn canonical(name: &str) -> &str {
 /// What that costs is the same thing every row below costs: the message names the canonical spelling
 /// and not the written one, so `list_slice(1, 2, 3)` says `array_slice` here where upstream says
 /// `list_slice`, exactly as `len(1)` says `length`.
-const ALIASES: &[(&str, &str)] = &[("rank_dense", "dense_rank")];
+const ALIASES: &[(&str, &str)] = brew_functions_window::signature::ALIASES;
 
 #[cfg(test)]
 mod tests {

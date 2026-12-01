@@ -22,6 +22,9 @@ pub use registry::{
 pub use scalar::{
     ScalarBindContext, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Written,
 };
-pub use window::WindowFunction;
+pub use window::{
+    WindowContext, WindowFrame, WindowFunction, WindowFunctionBinding, WindowFunctionFactory,
+    WindowPosition,
+};
 
 pub use list_aggregate::ListAggregate;

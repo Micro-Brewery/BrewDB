@@ -54,7 +54,7 @@ Compiled lowering carries a dedicated Registered physical expression containing 
 
 Unparameterized Prepared statements can use this compiled path. Parameterized Prepared statements use vectorized routing. Configuration alone is not evidence of actual compiled execution.
 
-AggregateFunctionFactory binds final SQL types and the complete native call spelling, including ordering and state export, to one descriptor and AggregateFunction. Its real AggregateState supports batch update, checked merge, finalize and inspection. Grouped SQL calls and ordinary aggregates inside OVER retain the selected lease; native backends use the trusted aggregate lowering and preserve their inline Accumulator and batch loops. Arbitrary external aggregate executor admission remains separate; registration alone does not grant builtin lowering. WindowFunction describes dedicated local frame evaluation; its implementation migration remains separate. These are local contracts, with no distributed executor.
+AggregateFunctionFactory binds final SQL types and the complete native call spelling, including ordering and state export, to one descriptor and AggregateFunction. Its real AggregateState supports batch update, checked merge, finalize and inspection. Grouped SQL calls and ordinary aggregates inside OVER retain the selected lease; native backends use the trusted aggregate lowering and preserve their inline Accumulator and batch loops. Arbitrary external aggregate executor admission remains separate; registration alone does not grant builtin lowering. WindowFunctionFactory binds dedicated window signatures and retains WindowFunction implementations. WindowContext supplies caller-selected row/frame/peer positions; partition-wide fill is evaluated once. Native calls lower the retained builtin to typed computation without per-row registry access, while sorting and frame scheduling stay in the backend. Arbitrary window extension execution remains separate. These are local contracts, with no distributed executor.
 
 ## Module organization
 
@@ -67,3 +67,5 @@ The brew-expr crate root only declares function; public contracts are reexported
 [Registry performance evidence](perf/189-function-registry.md) records the original measured overloads and actual plans. [Scalar context migration measurements](perf/192-scalar-context.md) record the full default/compiled comparison, survivor-filter regression and repair, source/binary identities and diagnostic limitations.
 
 [Aggregate ownership](27-aggregate-functions.md) specifies native state and signature boundaries. [Aggregate migration evidence](perf/194-aggregate-functions.md) records the full local gate and benchmark comparison.
+
+[Dedicated window ownership](28-window-functions.md) specifies function computation, retained leases and existing backend fallback.

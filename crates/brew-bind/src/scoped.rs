@@ -32,6 +32,29 @@ impl Binder<'_> {
         };
         Ok(self.plan_mut().bind_function(selected))
     }
+    /// Select the dedicated window implementation after dialect typing and final casts.
+    pub(crate) fn window_name(
+        &mut self,
+        name: &str,
+        arguments: &[ExprRef],
+        returns: &LogicalType,
+    ) -> Result<brew_plan::StrRef> {
+        let functions = match &self.functions {
+            Some(view) => view.clone(),
+            None => brew_functions_window::builtin_functions()?,
+        };
+        let signature = brew_expr::function::Signature {
+            arguments: arguments.iter().map(|&a| self.plan().expr_type(a).clone()).collect(),
+            returns: returns.clone(),
+        };
+        let selected = match functions.bind_window(name, &signature)? {
+            Some(selected) => selected,
+            None => brew_functions_window::builtin_functions()?
+                .bind_window(name, &signature)?
+                .ok_or_else(|| Error::internal(format!("no window implementation for {name}")))?,
+        };
+        Ok(self.plan_mut().bind_function(selected))
+    }
     pub(crate) fn scoped_scalar(
         &mut self,
         name: &str,

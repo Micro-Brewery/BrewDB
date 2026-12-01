@@ -75,6 +75,21 @@ impl FunctionDescriptor {
             ErrorBehavior::ExecutionOnly,
         )
     }
+    /// A dedicated window; its errors belong to execution after row description.
+    #[must_use]
+    pub fn window(
+        name: impl Into<String>,
+        arguments: Vec<LogicalType>,
+        returns: LogicalType,
+    ) -> Self {
+        Self::immutable(
+            name,
+            arguments,
+            returns,
+            FunctionKind::Window,
+            ErrorBehavior::ExecutionOnly,
+        )
+    }
     fn immutable(
         name: impl Into<String>,
         arguments: Vec<LogicalType>,
