@@ -1,11 +1,21 @@
 //! Assembly of canonical scalar families and their aliases.
 use crate::scalar::Factory;
 use brew_common::Result;
-use brew_expr::FunctionRegistry;
+use brew_expr::function::FunctionRegistry;
 use std::sync::Arc;
 
 /// Assemble builtin scalar families; each definition owns its signature and batch implementation.
 pub fn register_all(registry: &mut FunctionRegistry) -> Result<()> {
+    register_with_text(registry, |_, factory| Some(factory))
+}
+/// Let instance assembly select ownership of shared textual overloads before registration.
+pub fn register_with_text(
+    registry: &mut FunctionRegistry,
+    mut text: impl FnMut(
+        &'static str,
+        Arc<dyn brew_expr::function::ScalarFunctionFactory>,
+    ) -> Option<Arc<dyn brew_expr::function::ScalarFunctionFactory>>,
+) -> Result<()> {
     crate::advisory::register_all(registry)?;
     crate::sleep::register_all(registry)?;
     crate::sequence::register_all(registry)?;
@@ -20,7 +30,7 @@ pub fn register_all(registry: &mut FunctionRegistry) -> Result<()> {
             )
             .collect();
         let numeric = Factory { name: Arc::from(definition.name) };
-        let implementation: Arc<dyn brew_expr::ScalarFunctionFactory> =
+        let implementation: Arc<dyn brew_expr::function::ScalarFunctionFactory> =
             if matches!(definition.name, "+" | "-" | "*" | "/" | "isinf" | "isfinite") {
                 Arc::new(crate::overload::NumericOrTemporal {
                     numeric,
@@ -67,11 +77,11 @@ pub fn register_all(registry: &mut FunctionRegistry) -> Result<()> {
     }
     // Family modules own their names and evaluator; assembly only installs them.
     for &name in crate::text_function::NAMES {
-        register_definition(
-            registry,
-            name,
-            Arc::new(crate::text_function::TextDefinition { name }),
-        )?;
+        if let Some(definition) =
+            text(name, Arc::new(crate::text_function::TextDefinition { name }))
+        {
+            register_definition(registry, name, definition)?;
+        }
     }
     for &name in crate::json_function::NAMES {
         register_definition(
@@ -166,7 +176,7 @@ pub fn register_all(registry: &mut FunctionRegistry) -> Result<()> {
 }
 
 /// A local binding environment for callers using the standalone binder without engine assembly.
-pub fn context_functions() -> Result<brew_expr::FunctionView> {
+pub fn context_functions() -> Result<brew_expr::function::FunctionView> {
     let mut registry = FunctionRegistry::default();
     crate::advisory::register_all(&mut registry)?;
     crate::sleep::register_all(&mut registry)?;
@@ -178,7 +188,7 @@ pub fn context_functions() -> Result<brew_expr::FunctionView> {
 fn register_definition(
     registry: &mut FunctionRegistry,
     name: &str,
-    implementation: Arc<dyn brew_expr::ScalarFunctionFactory>,
+    implementation: Arc<dyn brew_expr::function::ScalarFunctionFactory>,
 ) -> Result<()> {
     let names = std::iter::once(name)
         .chain(

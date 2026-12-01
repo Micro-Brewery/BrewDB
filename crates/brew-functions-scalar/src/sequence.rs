@@ -1,7 +1,7 @@
 //! Sequence functions retain their catalog counter directly after binding.
 use brew_common::sequence::Counter;
 use brew_common::{LogicalType, Result, Value};
-use brew_expr::{
+use brew_expr::function::{
     ErrorBehavior, FunctionDescriptor, FunctionRegistry, NullBehavior, ScalarBindContext,
     ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Signature, Volatility,
 };

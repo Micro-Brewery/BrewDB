@@ -41,13 +41,13 @@ ScalarBindContext is a narrow binding view over the existing Session and an opti
 
 Advisory/cancellation state no longer uses a process-global backend-number map. Separate scopes can reuse a backend number without releasing or cancelling each other's work. Dropping or switching a PostgreSQL session releases its prior scope. Sequence execution and the direct INSERT-default path retain their counter directly; the global weak counter registry is removed.
 
-PCG32/UUID algorithms and the existing per-batch seed acquisition remain unchanged. Reseeding one connection does not move another connection's generator. COPY UUID file names borrow that same connection source and retain their seed-consumption order. Legacy constant-batch behavior for setseed/sleep_ms and per-row counter/lock effects is retained. The separate unseeded PostgreSQL array generator remains for the nested-function migration.
+PCG32/UUID algorithms and the existing per-batch seed acquisition remain unchanged. Reseeding one connection does not move another connection's generator. COPY UUID file names borrow that same connection source and retain their seed-consumption order. Legacy constant-batch behavior for setseed/sleep_ms and per-row counter/lock effects is retained. PostgreSQL array sampling now uses the connection Generator through a separate stream unaffected by setseed; [nested functions](26-nested-functions.md) own that binding.
 
 Volatility, effect and retry properties travel with the selected service implementation. Service callbacks do not opt into compiled vcall or builtin lowering; admission chooses the vector path before effects, and execution is not replayed after a failed compilation attempt. Existing prepared Session/catalog validation handles settings changes, sequence dependencies and retained implementation lifetimes.
 
 ## Remaining boundaries
 
-Mixed string/list overload resolution retains a narrow legacy facade until the nested migration. Nested, aggregate, window and table-expansion implementations retain their scheduled owners. Common folding/catalog-property unification belongs to the public-evaluation stage; removal of legacy packages and name dispatch belongs to the final compatibility cleanup. This change adds no distributed execution, session crate or RuntimeEnv container.
+Shared string/list overloads compose with the [nested implementation](26-nested-functions.md) during instance assembly. Aggregate, window and table-expansion implementations retain their scheduled owners. Common folding/catalog-property unification belongs to the public-evaluation stage; removal of legacy packages and name dispatch belongs to the final compatibility cleanup. This change adds no distributed execution, session crate or RuntimeEnv container.
 
 ## Verification
 

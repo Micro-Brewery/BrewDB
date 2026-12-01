@@ -183,7 +183,12 @@ enum Step {
         len: usize,
     },
     /// A scalar function over a run of [`Prepared::operands`].
-    Registered { function: brew_expr::BoundFunction, written: String, start: usize, len: usize },
+    Registered {
+        function: brew_expr::function::BoundFunction,
+        written: String,
+        start: usize,
+        len: usize,
+    },
     Function {
         /// The call, with the name resolved and whatever the kernel could work out from the
         /// arguments that were literals already worked out.
@@ -2967,7 +2972,7 @@ mod tests {
 
     #[test]
     fn registered_builtin_like_reads_only_survivors_and_untagged_calls_stay_opaque() {
-        use brew_expr::{FunctionDescriptor, FunctionRegistry, ScalarFunction};
+        use brew_expr::function::{FunctionDescriptor, FunctionRegistry, ScalarFunction};
         use brew_plan::{ConjunctionOp, Expr};
         use std::sync::{
             Arc,

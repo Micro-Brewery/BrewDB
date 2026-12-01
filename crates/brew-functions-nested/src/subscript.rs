@@ -21,19 +21,19 @@
 //! Everything here is one value at a time and there is no vectorized loop above it. That is the
 //! rule in this crate's own documentation rather than an omission: a kernel gets a loop when a
 //! profile asks for one, and nothing on the ClickBench board or in the TPC queries subscripts a
-//! column, so a call over a column counts itself in [`crate::fallback`] and the report says how
+//! column, so a call over a column counts itself in [`brew_functions_common::fallback`] and the report says how
 //! often it happened.
 
 use brew_common::{Error, Result, Value};
 
 /// What upstream says about a step on a string, including the unbalanced parenthesis in the rewrite
 /// it suggests, which is upstream's and not a typo here.
-const STEPPED_STRING: &str = "Slice with steps has not been implemented for string types, you can \
+pub(crate) const STEPPED_STRING: &str = "Slice with steps has not been implemented for string types, you can \
      consider rewriting your query as follows:\n SELECT array_to_string((str_split(string, \
      '')[begin:end:step], '');";
 
 /// `array_extract(target, index)` on one row.
-pub(crate) fn extract(target: &Value, index: &Value) -> Result<Value> {
+pub fn extract(target: &Value, index: &Value) -> Result<Value> {
     let index = whole(index)?;
     match target {
         Value::Varchar(text) => {
@@ -60,12 +60,7 @@ pub(crate) fn extract(target: &Value, index: &Value) -> Result<Value> {
 }
 
 /// `array_slice(target, begin, end)` and `array_slice(target, begin, end, step)` on one row.
-pub(crate) fn slice(
-    target: &Value,
-    begin: &Value,
-    end: &Value,
-    step: Option<&Value>,
-) -> Result<Value> {
+pub fn slice(target: &Value, begin: &Value, end: &Value, step: Option<&Value>) -> Result<Value> {
     let step = match step {
         Some(written) => Some(whole(written)?),
         None => None,

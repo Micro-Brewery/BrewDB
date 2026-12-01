@@ -18,7 +18,7 @@ pub(crate) fn planned(
     catalog: &Catalog,
     context: &brew_optimizer::pass::Context,
     session: &Session,
-    functions: brew_expr::FunctionView,
+    functions: brew_expr::function::FunctionView,
 ) -> Result<Plan> {
     let ast = brew_parser::parse_ast_with_case(sql, session.semantics().identifier_case())?;
     let parameters = brew_bind::Parameters::new().with_functions(functions);

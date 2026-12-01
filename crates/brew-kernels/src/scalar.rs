@@ -11,22 +11,17 @@ use brew_functions_scalar::temporal::{
 };
 use brew_vector::{Data, Form, NO_ROW, Validity, Vector, picked};
 
-use crate::aggregate::{Accumulator, divide_mean, exactly};
+use crate::aggregate::{divide_mean, exactly};
 use crate::cast;
 use crate::compare::{self, Comparison};
 use crate::datetime;
 use crate::fallback::{self, Kernel};
-use crate::folds;
 use crate::hash;
 use crate::histogram;
-use crate::lists;
-use crate::maps;
 use crate::prepare::{Hoisted, Recipe};
 use crate::regexp;
 use crate::shape::{identity, nulls_of};
 use crate::split;
-use crate::structs;
-use crate::subscript;
 use crate::text;
 pub(crate) use brew_functions_common::batch::{finish, over_valid};
 use brew_functions_scalar::compat as numeric;
@@ -103,6 +98,15 @@ fn run<V: AsRef<Vector>>(
         }
     }
 
+    if brew_functions_nested::batch::owns_vectors(name, args) {
+        return brew_functions_nested::batch::call(
+            name,
+            args,
+            returns,
+            rows,
+            Some(&crate::list_aggregate::CollectionAggregate),
+        );
+    }
     // A batch of no rows has the same answer whichever function this is and whichever form the
     // arguments came in, so there is nothing here to dispatch on. This is the same empty vector the
     // row at a time path at the end builds out of no values, and it used to be built there: an
@@ -214,15 +218,11 @@ fn specialized<V: AsRef<Vector>>(
     if name == "coalesce" {
         return coalesced(args, returns, rows);
     }
-    if let Some(vector) = folds::vectorized(name, args, returns, rows)? {
+
+    if let Some(vector) = crate::series::vectorized(name, args, returns, rows)? {
         return Ok(Some(vector));
     }
-    if let Some(vector) = lists::vectorized(name, args, returns, rows)? {
-        return Ok(Some(vector));
-    }
-    if let Some(vector) = structs::vectorized(name, args, returns)? {
-        return Ok(Some(vector));
-    }
+
     if let Some(vector) = numeric::specialized(name, args, returns, rows, written)? {
         return Ok(Some(vector));
     }
@@ -774,6 +774,14 @@ pub fn call_values(
     returns: &LogicalType,
     written: Written<'_>,
 ) -> Result<Value> {
+    if brew_functions_nested::batch::owns_values(name, args, returns) {
+        return brew_functions_nested::batch::value(
+            name,
+            args,
+            returns,
+            Some(&crate::list_aggregate::CollectionAggregate),
+        );
+    }
     if let Some(value) = crate::pgproc::call(name, args, returns)? {
         return Ok(value);
     }
@@ -812,18 +820,14 @@ pub fn call_values(
     if let Some(value) = crate::pgregexp::call(name, args)? {
         return Ok(value);
     }
-    if let Some(value) = crate::pgarray::call(name, args, returns)? {
-        return Ok(value);
-    }
+
     // The binder folds only the calls that read no `timestamptz`, which read no zone.
     if let Some(value) =
         crate::pgformat::call_value(name, args, brew_common::SessionTimeZone::default())?
     {
         return Ok(value);
     }
-    if let Some(value) = crate::variant::call(name, args)? {
-        return Ok(value);
-    }
+
     if let (LIMIT_ROWS | OFFSET_ROWS, [value]) = (name, args) {
         return cast::bound_rows(value, if name == LIMIT_ROWS { "LIMIT" } else { "OFFSET" });
     }
@@ -882,15 +886,7 @@ pub fn call_values(
     // family of types exists to keep.
     // A struct holds a null field as a field, and a field of a null struct is null, so both of
     // these answer before the null rule does.
-    if let Some(value) = structs::value(name, args, returns)? {
-        return Ok(value);
-    }
-    if name == "list_value" || name == "array_value" {
-        let (LogicalType::List(element) | LogicalType::Array(element, _)) = returns else {
-            return Err(Error::internal(format!("{name} returning {returns}")));
-        };
-        return Ok(Value::List { element: (**element).clone(), values: args.to_vec() });
-    }
+
     // `nullif` is above the null rule for the same reason `coalesce` is. It is
     // `CASE WHEN a = b THEN NULL ELSE a END`, and `a = NULL` is null rather than true, so a null on
     // the right hands back the left value instead of blanking it: `nullif(1, NULL)` is 1 upstream.
@@ -922,36 +918,10 @@ pub fn call_values(
     // the operator's. A null argument is a list with nothing in it here, so `list_concat([1], NULL)`
     // is `[1]` upstream while `[1] || NULL` is null, and the two spellings are not the same function
     // even though they answer the same thing whenever no argument is null.
-    if name == "list_concat" {
-        let LogicalType::List(element) = returns else {
-            return Err(Error::internal(format!("list_concat returning {returns}")));
-        };
-        // Every argument was cast to the answer's type by the signature, so an element reaching here
-        // is already the element type and nothing is cast a second time.
-        let mut values = Vec::new();
-        let mut seen = false;
-        for value in args {
-            let Value::List { values: held, .. } = value else {
-                continue;
-            };
-            seen = true;
-            values.extend(held.iter().cloned());
-        }
-        // Every argument was null, which is a null answer and not an empty list. `list_concat(NULL,
-        // NULL)` is NULL upstream where `list_concat([], [])` is `[]`.
-        if !seen {
-            return Ok(Value::Null);
-        }
-        return Ok(Value::List { element: (**element).clone(), values });
-    }
+
     // `list_position` and `list_resize` are the last two above the null rule. A null needle finds
     // the first null element and a null size is the empty list, and both are answers the pin gives.
-    if let Some(answer) = lists::before_nulls(name, args, returns) {
-        return answer;
-    }
-    if let Some(answer) = maps::before_nulls(name, args, returns) {
-        return answer;
-    }
+
     // The splits answer a null separator with the whole string, and refuse a null option string.
     if let Some(answer) = split::before_nulls(name, args) {
         return answer;
@@ -984,13 +954,8 @@ pub fn call_values(
     if let Some(answer) = crate::binning::value(name, args, returns) {
         return answer;
     }
-    if let Some(answer) = lists::value(name, args, returns) {
-        return answer;
-    }
-    if let Some(answer) = folds::value(name, args) {
-        return answer;
-    }
-    if let Some(answer) = maps::value(name, args, returns) {
+
+    if let Some(answer) = crate::series::value(name, args, returns) {
         return answer;
     }
     if let Some(answer) = numeric::value(name, args, returns, written) {
@@ -999,22 +964,7 @@ pub fn call_values(
     // `list_aggr` over one list. The binder resolved the aggregate and put its name second, and
     // cast the list to the element type it takes, so this is the accumulator a `GROUP BY` would use
     // with the elements as its rows, and an empty list answers what an empty group does.
-    if let ("list_aggr", [Value::List { values, .. }, Value::Varchar(aggregate), extra @ ..]) =
-        (name, args)
-    {
-        let mut accumulator = Accumulator::new(aggregate, returns)?;
-        let mut row = Vec::with_capacity(1 + extra.len());
-        for value in values {
-            row.clear();
-            row.push(value.clone());
-            row.extend(extra.iter().cloned());
-            accumulator.update(&row)?;
-        }
-        return accumulator.finish();
-    }
-    if let ("repeat", [held @ Value::List { .. }, count]) = (name, args) {
-        return brew_functions_scalar::strings::repeat(held, count, returns);
-    }
+
     if brew_functions_scalar::string::owns(name, args) {
         return brew_functions_scalar::string::value(name, args, returns);
     }
@@ -1028,37 +978,11 @@ pub fn call_values(
         // Two lists joined end to end, which is the reading of this operator the arguments picked.
         // It is below the null rule and the named form is above it, which is the whole of the
         // difference between the two: `[1] || NULL` is null and `list_concat([1], NULL)` is `[1]`.
-        ("||", [Value::List { values: left, .. }, Value::List { values: right, .. }]) => {
-            let LogicalType::List(element) = returns else {
-                return Err(Error::internal(format!("|| returning {returns}")));
-            };
-            let mut values = left.clone();
-            values.extend(right.iter().cloned());
-            Ok(Value::List { element: (**element).clone(), values })
-        }
         ("not", [only]) => match only.as_bool() {
             Some(held) => Ok(Value::Boolean(!held)),
             None => Err(Error::internal(format!("not of a {}", only.logical_type()))),
         },
         // A list is counted at its top level, and a null element is an element.
-        ("length" | "array_length", [Value::List { values, .. }]) => {
-            Ok(Value::BigInt(elements(values)))
-        }
-        ("array_length", [Value::List { values, .. }, dimension]) => {
-            // The signature cast the dimension to a BIGINT, so anything but 1 here is a number the
-            // pin has no answer for either, and this is its sentence for it.
-            if dimension.as_i64() != Some(1) {
-                return Err(Error::not_implemented(
-                    "array_length for lists with dimensions other than 1 not implemented",
-                ));
-            }
-            Ok(Value::BigInt(elements(values)))
-        }
-        ("array_extract", [target, index]) => subscript::extract(target, index),
-        ("array_slice", [target, begin, end]) => subscript::slice(target, begin, end, None),
-        ("array_slice", [target, begin, end, step]) => {
-            subscript::slice(target, begin, end, Some(step))
-        }
         (_, [_, _, ..]) if regexp::is_regexp(name) => regexp::value(name, args),
         _ => Err(Error::not_implemented(format!(
             "the {name} function with {} arguments",
@@ -1071,9 +995,6 @@ pub fn call_values(
 // way DuckDB names it.
 //
 // How many elements a list holds, as the BIGINT `length` answers with.
-fn elements(values: &[Value]) -> i64 {
-    i64::try_from(values.len()).unwrap_or(i64::MAX)
-}
 
 // `strlen`, which counts bytes rather than characters, the way DuckDB does.
 

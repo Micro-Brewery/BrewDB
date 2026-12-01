@@ -13,7 +13,7 @@
 
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_functions::{FunctionKind, kind_of, resolve};
-use brew_plan::{Expr, ExprRef};
+use brew_plan::ExprRef;
 
 use crate::binder::Binder;
 use crate::fold;
@@ -140,8 +140,7 @@ impl Binder<'_> {
             args.push(self.checked_cast_to(extra, wanted, false)?);
         }
         let args = self.plan_mut().add_expr_list(&args);
-        let recorded = self.plan_mut().intern(LIST_AGGR);
-        Ok(Some(self.add_expr(Expr::Function { name: recorded, args }, resolved.returns)))
+        self.selected_args(LIST_AGGR, args, resolved.returns).map(Some)
     }
 }
 

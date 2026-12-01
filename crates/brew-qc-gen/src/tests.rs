@@ -326,7 +326,7 @@ fn a_join_builds_its_table_and_probes_it_once_per_match() {
 
 #[derive(Debug)]
 struct RangeTag(Option<&'static str>);
-impl brew_expr::ScalarFunction for RangeTag {
+impl brew_expr::function::ScalarFunction for RangeTag {
     fn evaluate(
         &self,
         _arguments: &[&brew_vector::Vector],
@@ -339,7 +339,7 @@ impl brew_expr::ScalarFunction for RangeTag {
     }
 }
 
-fn register_range_calls(expr: &mut Expr, registry: &mut brew_expr::FunctionRegistry) {
+fn register_range_calls(expr: &mut Expr, registry: &mut brew_expr::function::FunctionRegistry) {
     let Kind::Function { name, args } = &mut expr.kind else { return };
     for arg in args.iter_mut() {
         register_range_calls(arg, registry);
@@ -350,7 +350,7 @@ fn register_range_calls(expr: &mut Expr, registry: &mut brew_expr::FunctionRegis
         "*" => "*",
         _ => panic!("test expects arithmetic"),
     };
-    let descriptor = brew_expr::FunctionDescriptor::scalar(
+    let descriptor = brew_expr::function::FunctionDescriptor::scalar(
         name.clone(),
         args.iter().map(|e| e.ty.clone()).collect(),
         expr.ty.clone(),
@@ -370,7 +370,7 @@ fn registered_builtin_arithmetic_keeps_decimal_range_guards_and_generated_code()
     let mut registered = graph(text);
     let Stage::Pipeline(p) = &mut registered.stages[0] else { panic!("pipeline") };
     let Sink::Result { exprs, .. } = &mut p.sink else { panic!("result") };
-    let mut registry = brew_expr::FunctionRegistry::default();
+    let mut registry = brew_expr::function::FunctionRegistry::default();
     for expr in exprs {
         register_range_calls(expr, &mut registry);
     }
@@ -389,9 +389,12 @@ fn registered_builtin_arithmetic_keeps_decimal_range_guards_and_generated_code()
 #[test]
 fn range_analysis_does_not_trust_an_extension_named_like_an_arithmetic_operator() {
     let ty = LogicalType::Decimal { width: 18, scale: 0 };
-    let mut registry = brew_expr::FunctionRegistry::default();
-    let descriptor =
-        brew_expr::FunctionDescriptor::scalar("+", vec![ty.clone(), ty.clone()], ty.clone());
+    let mut registry = brew_expr::function::FunctionRegistry::default();
+    let descriptor = brew_expr::function::FunctionDescriptor::scalar(
+        "+",
+        vec![ty.clone(), ty.clone()],
+        ty.clone(),
+    );
     let function =
         registry.register_scalar(descriptor, std::sync::Arc::new(RangeTag(None))).unwrap();
     let expr = Expr {
@@ -423,10 +426,10 @@ fn registered_like_retains_dictionary_predicate_column_reads() {
     let legacy = make();
     let mut registered = make();
     let Kind::Function { args, .. } = &mut registered.kind else { unreachable!() };
-    let mut registry = brew_expr::FunctionRegistry::default();
+    let mut registry = brew_expr::function::FunctionRegistry::default();
     let function = registry
         .register_scalar(
-            brew_expr::FunctionDescriptor::scalar(
+            brew_expr::function::FunctionDescriptor::scalar(
                 "~~",
                 vec![LogicalType::Varchar; 2],
                 LogicalType::Boolean,
@@ -459,10 +462,10 @@ fn registered_builtin_like_keeps_the_same_generated_body() {
     let Sink::Result { exprs, .. } = &mut p.sink else { panic!("result") };
     let expr = &mut exprs[0];
     let Kind::Function { name, args } = &mut expr.kind else { panic!("function") };
-    let mut registry = brew_expr::FunctionRegistry::default();
+    let mut registry = brew_expr::function::FunctionRegistry::default();
     let function = registry
         .register_scalar(
-            brew_expr::FunctionDescriptor::scalar(
+            brew_expr::function::FunctionDescriptor::scalar(
                 name.clone(),
                 vec![LogicalType::Varchar; 2],
                 LogicalType::Boolean,

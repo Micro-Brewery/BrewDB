@@ -1,6 +1,6 @@
 //! JSON definitions preserve type-aware builders and the session's rendering zone.
 use brew_common::{Error, LogicalType, Result, SessionTimeZone, Value};
-use brew_expr::{
+use brew_expr::function::{
     FunctionDescriptor, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Signature,
 };
 use brew_vector::{Form, Vector};
@@ -32,7 +32,7 @@ impl JsonDefinition {
             .iter()
             .any(|ty| brew_functions_common::cast::reads_time_zone(ty, &LogicalType::Varchar))
         {
-            descriptor.volatility = brew_expr::Volatility::Stable;
+            descriptor.volatility = brew_expr::function::Volatility::Stable;
         }
         ScalarFunctionBinding {
             descriptor,
@@ -58,7 +58,7 @@ impl ScalarFunctionFactory for JsonDefinition {
     fn bind_scoped(
         &self,
         signature: &Signature,
-        context: brew_expr::ScalarBindContext<'_>,
+        context: brew_expr::function::ScalarBindContext<'_>,
     ) -> Result<Option<ScalarFunctionBinding>> {
         // UTC is a value-only specialization and may share the signature cache.
         if context.session.session_time_zone().is_utc()

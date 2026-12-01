@@ -27,7 +27,7 @@ use brew_vector::{Buffer, Data, StringColumn, Validity, Vector};
 /// One call site's function, with the per query work done.
 pub(crate) struct Call {
     recipe: Recipe,
-    function: Option<brew_expr::BoundFunction>,
+    function: Option<brew_expr::function::BoundFunction>,
     args: Vec<LogicalType>,
     returns: LogicalType,
     /// How the call is written, for the division by zero message that quotes it.
@@ -73,7 +73,7 @@ impl Call {
         }
     }
 
-    pub(crate) fn bind(&mut self, function: Option<brew_expr::BoundFunction>) {
+    pub(crate) fn bind(&mut self, function: Option<brew_expr::function::BoundFunction>) {
         self.function = function;
     }
     /// Runs the function over the `n` rows in `buffers`.

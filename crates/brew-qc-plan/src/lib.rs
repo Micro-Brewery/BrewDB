@@ -93,7 +93,7 @@ pub enum Kind {
     /// `OR` of the children, with SQL's three valued logic.
     Or(Vec<Expr>),
     /// A scalar function by the name the binder gave it.
-    Registered { function: brew_expr::BoundFunction, args: Vec<Expr> },
+    Registered { function: brew_expr::function::BoundFunction, args: Vec<Expr> },
     Function {
         /// The name, such as `+`, `~~` or `regexp_replace`.
         name: String,

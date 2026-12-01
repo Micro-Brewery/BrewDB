@@ -218,7 +218,7 @@ impl Binder<'_> {
             // A JSON set function names its column, and the alias does not rename it.
             let json = JsonSet::of(name).and_then(JsonSet::column);
             match (ty, json) {
-                (LogicalType::Struct(fields), _) => exprs.extend(self.struct_fields(read, fields)),
+                (LogicalType::Struct(fields), _) => exprs.extend(self.struct_fields(read, fields)?),
                 (_, Some(column)) => exprs.push((read, column.to_owned())),
                 // One call that gives a value names its column for the alias of the source.
                 _ if values.len() == 1 && alias != NONE => exprs.push((read, label.clone())),

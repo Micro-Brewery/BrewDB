@@ -22,36 +22,8 @@ use brew_plan::{ColumnBinding, Expr, ExprRef};
 use crate::binder::Binder;
 use crate::scope::Scope;
 
-/// Every name a function that takes a lambda answers to, with the name the plan records.
-///
-/// The recorded name is the one the executor dispatches on and the one a wrong call is reported
-/// under, which is how the aliases work everywhere else in the catalog.
-const LAMBDA_FUNCTIONS: &[(&str, &str)] = &[
-    ("list_transform", TRANSFORM),
-    ("list_apply", TRANSFORM),
-    ("apply", TRANSFORM),
-    ("array_transform", TRANSFORM),
-    ("array_apply", TRANSFORM),
-    ("list_filter", FILTER),
-    ("filter", FILTER),
-    ("array_filter", FILTER),
-    ("list_reduce", REDUCE),
-    ("array_reduce", REDUCE),
-    ("reduce", REDUCE),
-    ("invoke", INVOKE),
-];
-
-/// Every element through the body, in order.
-pub(crate) const TRANSFORM: &str = "list_transform";
-
-/// The elements the body holds for, in order.
-pub(crate) const FILTER: &str = "list_filter";
-
-/// Every element folded into one value, left to right.
-pub(crate) const REDUCE: &str = "list_reduce";
-
-/// The body run once per row, over the arguments that follow it.
-pub(crate) const INVOKE: &str = "invoke";
+use brew_functions_nested::lambda::LAMBDA_FUNCTIONS;
+pub(crate) use brew_functions_nested::lambda::{FILTER, INVOKE, REDUCE, TRANSFORM};
 
 /// The name the plan records for a name written in a call, if it is a function that takes a lambda.
 pub(crate) fn lambda_function(written: &str) -> Option<&'static str> {

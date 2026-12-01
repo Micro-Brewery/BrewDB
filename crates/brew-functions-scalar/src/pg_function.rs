@@ -1,6 +1,6 @@
 //! PostgreSQL prosrc definitions retain their owning component's null and error semantics.
 use brew_common::{Error, LogicalType, Result, SessionTimeZone, Value};
-use brew_expr::{
+use brew_expr::function::{
     FunctionDescriptor, NullBehavior, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory,
     Signature,
 };
@@ -13,7 +13,7 @@ pub(crate) struct PgDefinition {
     pub source: &'static str,
     pub strict: bool,
     pub evaluate: Evaluate,
-    pub volatility: brew_expr::Volatility,
+    pub volatility: brew_expr::function::Volatility,
 }
 #[derive(Debug)]
 struct PgFunction {
@@ -33,9 +33,9 @@ impl PgDefinition {
         );
         descriptor.volatility = self.volatility;
         if crate::pgdatetime::ZONED.contains(&self.source)
-            && descriptor.volatility == brew_expr::Volatility::Immutable
+            && descriptor.volatility == brew_expr::function::Volatility::Immutable
         {
-            descriptor.volatility = brew_expr::Volatility::Stable;
+            descriptor.volatility = brew_expr::function::Volatility::Stable;
         }
         descriptor.null_behavior =
             if self.strict { NullBehavior::Strict } else { NullBehavior::CalledOnNull };
@@ -59,7 +59,7 @@ impl ScalarFunctionFactory for PgDefinition {
     fn bind_scoped(
         &self,
         signature: &Signature,
-        context: brew_expr::ScalarBindContext<'_>,
+        context: brew_expr::function::ScalarBindContext<'_>,
     ) -> Result<Option<ScalarFunctionBinding>> {
         // UTC is a value-only specialization and may share the signature cache.
         if context.session.session_time_zone().is_utc()
@@ -128,33 +128,10 @@ impl ScalarFunction for PgFunction {
 
 /// Immutable source properties come from the same pinned PostgreSQL declarations as SQL binding.
 /// Caching these declarations shares no session or execution state between engine instances.
-pub(crate) fn volatility(source: &str) -> brew_expr::Volatility {
-    use brew_expr::Volatility;
-    static SOURCES: std::sync::OnceLock<std::collections::HashMap<&'static str, Volatility>> =
-        std::sync::OnceLock::new();
-    SOURCES
-        .get_or_init(|| {
-            let mut sources = std::collections::HashMap::new();
-            for procedure in brew_pgtypes::builtin_procs().iter().filter(|p| p.kind == b'f') {
-                let value = match procedure.volatility {
-                    b's' => Volatility::Stable,
-                    b'v' => Volatility::Volatile,
-                    _ => Volatility::Immutable,
-                };
-                sources
-                    .entry(procedure.src)
-                    .and_modify(|previous| {
-                        if value == Volatility::Volatile
-                            || (*previous == Volatility::Immutable && value == Volatility::Stable)
-                        {
-                            *previous = value;
-                        }
-                    })
-                    .or_insert(value);
-            }
-            sources
-        })
-        .get(source)
-        .copied()
-        .unwrap_or(Volatility::Immutable)
+pub(crate) fn volatility(source: &str) -> brew_expr::function::Volatility {
+    match brew_pgtypes::source_volatility(source) {
+        b'v' => brew_expr::function::Volatility::Volatile,
+        b's' => brew_expr::function::Volatility::Stable,
+        _ => brew_expr::function::Volatility::Immutable,
+    }
 }

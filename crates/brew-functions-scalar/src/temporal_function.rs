@@ -1,6 +1,6 @@
 //! Temporal definitions bind the session zone without retaining a planner or engine.
 use brew_common::{LogicalType, Result, SessionTimeZone};
-use brew_expr::{
+use brew_expr::function::{
     FunctionDescriptor, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Signature,
     Written,
 };
@@ -46,14 +46,14 @@ impl TemporalDefinition {
             .filter(|(_, name)| *name == self.name)
             .map(|(alias, _)| (*alias).to_owned())
             .collect();
-        descriptor.null_behavior = brew_expr::NullBehavior::Strict;
+        descriptor.null_behavior = brew_expr::function::NullBehavior::Strict;
         let lowering = zone.is_utc();
         if !lowering
             || self.name == "timezone"
             || signature.returns == LogicalType::TimestampTz
             || signature.arguments.contains(&LogicalType::TimestampTz)
         {
-            descriptor.volatility = brew_expr::Volatility::Stable;
+            descriptor.volatility = brew_expr::function::Volatility::Stable;
         }
         Some(ScalarFunctionBinding {
             descriptor,
@@ -84,7 +84,7 @@ impl ScalarFunctionFactory for TemporalDefinition {
     fn bind_scoped(
         &self,
         signature: &Signature,
-        context: brew_expr::ScalarBindContext<'_>,
+        context: brew_expr::function::ScalarBindContext<'_>,
     ) -> Result<Option<ScalarFunctionBinding>> {
         // UTC is a value-only specialization and may share the signature cache.
         if context.session.session_time_zone().is_utc() {

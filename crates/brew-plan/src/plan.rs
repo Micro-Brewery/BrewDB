@@ -41,7 +41,7 @@ pub struct Plan {
     types: Vec<LogicalType>,
     values: Vec<Value>,
     strings: Vec<String>,
-    functions: BTreeMap<StrRef, brew_expr::BoundFunction>,
+    functions: BTreeMap<StrRef, brew_expr::function::BoundFunction>,
     function_version: Option<u64>,
     expr_lists: Vec<ExprRef>,
     name_lists: Vec<StrRef>,
@@ -209,14 +209,14 @@ impl Plan {
         self.function_version = Some(version);
     }
     /// Attach an already selected implementation to an arena-local identity token.
-    pub fn bind_function(&mut self, function: brew_expr::BoundFunction) -> StrRef {
+    pub fn bind_function(&mut self, function: brew_expr::function::BoundFunction) -> StrRef {
         let name = self.intern(&function.id().execution_key());
         self.functions.insert(name, function);
         name
     }
     /// Read a bound implementation by its arena identity; never resolves a SQL name.
     #[must_use]
-    pub fn function(&self, name: StrRef) -> Option<&brew_expr::BoundFunction> {
+    pub fn function(&self, name: StrRef) -> Option<&brew_expr::function::BoundFunction> {
         self.functions.get(&name)
     }
     /// SQL display spelling for a function token; identity stays in the bound lease.
@@ -228,7 +228,7 @@ impl Plan {
     #[must_use]
     pub fn function_volatile(&self, name: StrRef) -> bool {
         self.function(name).is_some_and(|f| {
-            f.descriptor().volatility != brew_expr::Volatility::Immutable
+            f.descriptor().volatility != brew_expr::function::Volatility::Immutable
                 || f.descriptor().side_effects
         })
     }

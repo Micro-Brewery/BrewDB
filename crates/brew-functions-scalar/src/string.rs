@@ -1828,7 +1828,7 @@ pub fn like(text: &[char], pattern: &[char]) -> bool {
     }
     against == pattern.len()
 }
-pub fn value(name: &str, args: &[Value], returns: &LogicalType) -> Result<Value> {
+pub fn value(name: &str, args: &[Value], _returns: &LogicalType) -> Result<Value> {
     if let Some(value) = text::postgres(name, args)? {
         return Ok(value);
     }
@@ -1887,7 +1887,7 @@ pub fn value(name: &str, args: &[Value], returns: &LogicalType) -> Result<Value>
         ("format", [Value::Varchar(pattern), rest @ ..]) => crate::printf::format(pattern, rest),
         ("printf", [Value::Varchar(pattern), rest @ ..]) => crate::printf::printf(pattern, rest),
         // The signature cast every argument of these to the type the pin declares for it.
-        ("repeat", [held, count]) => crate::strings::repeat(held, count, returns),
+        ("repeat", [held, count]) => crate::strings::repeat(held, count),
         ("lpad" | "rpad", [Value::Varchar(text), Value::Integer(length), Value::Varchar(pad)]) => {
             crate::strings::pad(name, text, *length, pad)
         }

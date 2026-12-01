@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use brew_common::{Error, LogicalType, Result, SqlState, Value};
 use brew_pgtypes::{ArrayDim, MAXDIM};
 
-use crate::compare::order;
+use brew_functions_common::compare::order;
 
 /// `array_fill(value, dimensions [, lower_bounds])`, an array of `value` with the lengths of
 /// `dimensions`. The value can be null, and the two arrays cannot.
@@ -25,7 +25,7 @@ pub const ARRAY_SUBSCRIPT: &str = "__brew_pg_array_subscript";
 pub const ARRAY_SLICE: &str = "__brew_pg_array_slice";
 
 /// The value of a call of a kernel of this module, or `None` for any other name.
-pub(crate) fn call(name: &str, args: &[Value], returns: &LogicalType) -> Result<Option<Value>> {
+pub fn call(name: &str, args: &[Value], returns: &LogicalType) -> Result<Option<Value>> {
     match (name, args) {
         (ARRAY_SUBSCRIPT, [array, index]) => return subscript(array, index).map(Some),
         (ARRAY_SLICE, [array, lower, upper]) => return slice(array, lower, upper).map(Some),
@@ -150,7 +150,7 @@ fn unsupported(message: &str) -> Error {
 }
 
 /// The C functions of this module, sorted.
-pub(crate) const SOURCES: &[&str] = &[
+pub const SOURCES: &[&str] = &[
     "array_append",
     "array_cat",
     "array_dims",
@@ -176,7 +176,7 @@ pub(crate) const SOURCES: &[&str] = &[
 ];
 
 /// The C functions of this module that are not strict: they see a null argument.
-pub(crate) const NULLS: &[&str] = &[
+pub const NULLS: &[&str] = &[
     "array_append",
     "array_cat",
     "array_position",
@@ -190,15 +190,24 @@ pub(crate) const NULLS: &[&str] = &[
 
 /// The C functions of this module that write the elements of their array, which they take as
 /// text, by the output function of the type of the elements.
-pub(crate) const OUTPUTS: &[&str] = &["array_to_text", "array_to_text_null"];
+pub const OUTPUTS: &[&str] = &["array_to_text", "array_to_text_null"];
 
 /// The C functions of this module that are volatile, whose value is not decided by their
 /// arguments.
-pub(crate) const VOLATILE: &[&str] = &["array_sample", "array_shuffle"];
+pub const VOLATILE: &[&str] = &["array_sample", "array_shuffle"];
 
 /// The value of the C function `src` of `pg_proc` over `args`, or `None` for another function.
 /// `returns` is the type of the value.
-pub(crate) fn proc_call(src: &str, args: &[Value], returns: &LogicalType) -> Result<Option<Value>> {
+pub fn proc_call(src: &str, args: &[Value], returns: &LogicalType) -> Result<Option<Value>> {
+    proc_with_source(src, args, returns, None)
+}
+/// The source is explicitly captured at function binding for shuffle/sample.
+pub fn proc_with_source(
+    src: &str,
+    args: &[Value],
+    returns: &LogicalType,
+    source: Option<&brew_common::random::Generator>,
+) -> Result<Option<Value>> {
     use Value::{Boolean, Integer, Null, Varchar};
     if !SOURCES.contains(&src) {
         return Ok(None);
@@ -279,7 +288,7 @@ pub(crate) fn proc_call(src: &str, args: &[Value], returns: &LogicalType) -> Res
         ("array_sort_order_nulls_first", [Boolean(descending), Boolean(nulls_first)]) => {
             list(sorted(values, *descending, *nulls_first)?)
         }
-        ("array_shuffle", []) => list(shuffled(values, values.len())),
+        ("array_shuffle", []) => list(shuffled(values, values.len(), source)?),
         ("array_sample", [Integer(count)]) => {
             let Some(count) = usize::try_from(*count).ok().filter(|&count| count <= values.len())
             else {
@@ -290,7 +299,7 @@ pub(crate) fn proc_call(src: &str, args: &[Value], returns: &LogicalType) -> Res
                 .state(SqlState::INVALID_PARAMETER_VALUE)
                 .unplaced());
             };
-            list(shuffled(values, count))
+            list(shuffled(values, count, source)?)
         }
         _ => return Ok(None),
     };
@@ -548,16 +557,28 @@ fn sorted(values: &[Value], descending: bool, nulls_first: bool) -> Result<Vec<V
 }
 
 /// `array_shuffle_n`: the first `count` elements of the shuffle of Fisher and Yates from the front.
-fn shuffled(values: &[Value], count: usize) -> Vec<Value> {
+fn shuffled(
+    values: &[Value],
+    count: usize,
+    source: Option<&brew_common::random::Generator>,
+) -> Result<Vec<Value>> {
     let mut out = values.to_vec();
     let last = out.len().saturating_sub(1);
     for at in 0..count.min(last) {
         let span = (last - at) as u64;
-        let other = at + usize::try_from(crate::random::unseeded_up_to(span)).unwrap_or(0);
+        let other = at
+            + usize::try_from(
+                source
+                    .ok_or_else(|| {
+                        Error::internal("array shuffle requires its bound random source")
+                    })?
+                    .unseeded_up_to(span),
+            )
+            .unwrap_or(0);
         out.swap(at, other);
     }
     out.truncate(count);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -613,7 +634,9 @@ mod tests {
 
     fn run(src: &str, args: &[Value]) -> Value {
         let returns = LogicalType::List(Box::new(LogicalType::Integer));
-        proc_call(src, args, &returns).unwrap().unwrap()
+        proc_with_source(src, args, &returns, Some(&brew_common::random::Generator::default()))
+            .unwrap()
+            .unwrap()
     }
 
     #[test]

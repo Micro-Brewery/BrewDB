@@ -46,16 +46,71 @@ pub fn entropy() -> u64 {
     hasher.finish()
 }
 #[derive(Debug, Default)]
-pub struct Generator(Mutex<Option<Pcg32>>);
+pub struct Generator {
+    seeded: Mutex<Option<Pcg32>>,
+    unseeded: Mutex<Option<Pcg32>>,
+}
 impl Generator {
     pub fn next64(&self) -> u64 {
-        self.0
+        self.seeded
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get_or_insert_with(|| Pcg32::seeded(entropy()))
             .next64()
     }
     pub fn seed(&self, seed: u64) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Pcg32::seeded(seed));
+        *self.seeded.lock().unwrap_or_else(PoisonError::into_inner) = Some(Pcg32::seeded(seed));
+    }
+    /// Uniform modulo draw from the stream unaffected by seed(), retained for array sampling.
+    pub fn unseeded_up_to(&self, bound: u64) -> u64 {
+        let drawn = self
+            .unseeded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(|| Pcg32::seeded(entropy()))
+            .next64();
+        match bound.checked_add(1) {
+            Some(span) => drawn % span,
+            None => drawn,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn source() -> Generator {
+        Generator {
+            seeded: Mutex::new(Some(Pcg32::seeded(7))),
+            unseeded: Mutex::new(Some(Pcg32::seeded(11))),
+        }
+    }
+    #[test]
+    fn reseeding_and_sampling_do_not_advance_each_others_stream() {
+        let first = source();
+        let control = source();
+        for seed in 0..20 {
+            first.seed(seed);
+            first.next64();
+            assert_eq!(first.unseeded_up_to(100), control.unseeded_up_to(100));
+        }
+        first.seed(7);
+        control.seed(7);
+        for _ in 0..20 {
+            first.unseeded_up_to(u64::MAX);
+            assert_eq!(first.next64(), control.next64());
+        }
+    }
+    #[test]
+    fn sampling_in_one_owner_does_not_move_another_owner() {
+        let first = source();
+        let second = source();
+        let control = source();
+        for _ in 0..10 {
+            first.unseeded_up_to(100);
+        }
+        for _ in 0..20 {
+            assert_eq!(second.unseeded_up_to(u64::MAX), control.unseeded_up_to(u64::MAX));
+        }
     }
 }

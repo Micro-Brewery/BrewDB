@@ -52,6 +52,7 @@ brew-expr = 2
 # Function implementations depend on it and expr; common never imports either family or registry.
 brew-functions-common = 3
 brew-functions-scalar = 4
+brew-functions-nested = 4
 # Legacy families forward migrated numeric calls to scalar at rank 4.
 brew-kernels = 5
 brew-qc-interp = 3
