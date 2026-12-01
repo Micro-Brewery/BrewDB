@@ -971,6 +971,7 @@ pub fn call<V: AsRef<Vector>>(
     );
     let mut output = Vec::with_capacity(rows);
     let mut row = Vec::with_capacity(args.len());
+    // row at a time: this is the original counted value fallback for unspecialized layouts.
     for at in 0..rows {
         row.clear();
         for arg in args {

@@ -51,7 +51,21 @@ impl ScalarFunctionFactory for ContextDefinition {
 }
 impl ScalarFunction for ContextFunction {
     fn evaluate(&self, args: &[&Vector], rows: usize) -> Result<Vector> {
+        if rows == 0 {
+            return Vector::from_values(self.returns.clone(), &[]);
+        }
+        if args[0].form() == brew_vector::Form::Constant {
+            let answer = value(self.name, &[args[0].try_value_at(0)?])?
+                .ok_or_else(|| Error::internal("incorrect context scalar arguments"))?;
+            return Ok(Vector::constant(self.returns.clone(), answer, rows));
+        }
+        brew_functions_common::fallback::record(
+            brew_functions_common::fallback::Kernel::Scalar,
+            args[0].form(),
+            args[0].form(),
+        );
         let mut values = Vec::with_capacity(rows);
+        // row at a time: preserve the original counted value fallback and effect order.
         for row in 0..rows {
             let value = args[0].try_value_at(row)?;
             values.push(

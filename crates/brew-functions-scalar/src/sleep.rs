@@ -50,6 +50,7 @@ impl ScalarFunctionFactory for Sleep {
 impl ScalarFunction for Wait {
     fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector> {
         let cancel = self.locks.cancel_of(self.owner);
+        // row at a time: each input duration waits with the currently captured cancellation scope.
         for row in 0..rows {
             let Value::Double(seconds) = arguments[0].try_value_at(row)? else { continue };
             let Ok(wait) = Duration::try_from_secs_f64(seconds) else { continue };

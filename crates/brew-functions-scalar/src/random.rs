@@ -188,8 +188,22 @@ impl brew_expr::ScalarFunction for Clock {
 impl brew_expr::ScalarFunction for BoundRandom {
     fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector> {
         if matches!(self.operation, Operation::Seed) {
-            // Called once for each actual input row, including constant batches.
-            for row in 0..rows {
+            let constant = arguments[0].form() == brew_vector::Form::Constant;
+            if !constant && rows > 0 {
+                brew_functions_common::fallback::record(
+                    brew_functions_common::fallback::Kernel::Scalar,
+                    arguments[0].form(),
+                    arguments[0].form(),
+                );
+            }
+            // row at a time: retain legacy reseeding once for a constant batch, otherwise in row order.
+            for row in 0..if rows == 0 {
+                0
+            } else if constant {
+                1
+            } else {
+                rows
+            } {
                 setseed(&self.source, &arguments[0].try_value_at(row)?)?;
             }
             return Ok(Vector::constant(LogicalType::Null, Value::Null, rows));

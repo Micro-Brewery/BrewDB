@@ -33,9 +33,6 @@ impl ScalarFunctionFactory for TextDefinition {
         {
             return Ok(None);
         }
-        if self.name == "getenv" {
-            return Ok(None);
-        }
         let mut descriptor = FunctionDescriptor::scalar(
             self.name,
             signature.arguments.clone(),
@@ -70,24 +67,6 @@ impl ScalarFunctionFactory for TextDefinition {
             }),
         }))
     }
-    fn bind_scoped(
-        &self,
-        signature: &Signature,
-        _context: brew_expr::ScalarBindContext<'_>,
-    ) -> Result<Option<ScalarFunctionBinding>> {
-        if self.name != "getenv" {
-            return Ok(None);
-        }
-        let mut descriptor = FunctionDescriptor::scalar(
-            self.name,
-            signature.arguments.clone(),
-            signature.returns.clone(),
-        );
-        descriptor.volatility = brew_expr::Volatility::Volatile;
-        descriptor.retry_safe = false;
-        descriptor.errors = brew_expr::ErrorBehavior::ExecutionOnly;
-        Ok(Some(ScalarFunctionBinding { descriptor, implementation: Arc::new(Environment) }))
-    }
 }
 impl ScalarFunction for TextFunction {
     fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector> {
@@ -109,23 +88,6 @@ impl ScalarFunction for TextFunction {
         Some(self.recipe.name())
     }
 }
-#[derive(Debug)]
-struct Environment;
-impl ScalarFunction for Environment {
-    fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector> {
-        let values = (0..rows)
-            .map(|row| {
-                crate::string::value(
-                    "getenv",
-                    &[arguments[0].try_value_at(row)?],
-                    &LogicalType::Varchar,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Vector::from_values(LogicalType::Varchar, &values)
-    }
-}
-
 pub(crate) const NAMES: &[&str] = &[
     "!~~",
     "!~~*",

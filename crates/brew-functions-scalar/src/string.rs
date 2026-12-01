@@ -2007,6 +2007,7 @@ pub fn call<V: AsRef<Vector>>(
     fallback::record(Kernel::Scalar, left, args.get(1).map_or(left, |a| a.as_ref().form()));
     let mut values = Vec::with_capacity(rows);
     let mut operands = Vec::with_capacity(args.len());
+    // row at a time: unspecialized layouts use the original counted value fallback.
     for row in 0..rows {
         operands.clear();
         for a in args {

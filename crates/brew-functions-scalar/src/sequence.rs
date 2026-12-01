@@ -79,6 +79,7 @@ impl ScalarFunction for BoundSequence {
     }
     fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector> {
         let mut values = Vec::with_capacity(rows);
+        // row at a time: each row performs the existing ordered counter effect, including constant SQL names.
         for row in 0..rows {
             if arguments[0].is_null_at(row) {
                 values.push(Value::Null);

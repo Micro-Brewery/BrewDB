@@ -89,11 +89,25 @@ impl ScalarFunction for JsonFunction {
             return Vector::from_values(self.returns.clone(), &[]);
         }
         if let Some(answer) = crate::json::build_vectors(self.name, args, Some(self.zone)) {
-            return answer;
+            let answer = answer?;
+            return if args.is_empty() {
+                Ok(Vector::constant(self.returns.clone(), answer.try_value_at(0)?, rows))
+            } else {
+                Ok(answer)
+            };
         }
         let constant = args.iter().all(|a| a.form() == Form::Constant);
+        if !constant {
+            let left = args.first().map_or(Form::Flat, |a| a.form());
+            brew_functions_common::fallback::record(
+                brew_functions_common::fallback::Kernel::Scalar,
+                left,
+                args.get(1).map_or(left, |a| a.form()),
+            );
+        }
         let mut values = Vec::with_capacity(if constant { 1 } else { rows });
         let mut operands = Vec::with_capacity(args.len());
+        // row at a time: preserve the counted value fallback for unspecialized layouts.
         for row in 0..if constant { 1 } else { rows } {
             operands.clear();
             for a in args {

@@ -141,3 +141,21 @@ fn scoped_factories_refuse_incorrect_final_signatures() {
         .is_none()
     );
 }
+
+#[test]
+fn a_registered_zero_argument_json_builder_obeys_the_batch_row_count() {
+    let mut registry = brew_expr::FunctionRegistry::default();
+    crate::register_all(&mut registry).unwrap();
+    let function = registry
+        .view()
+        .bind_scalar("json_array", &Signature { arguments: vec![], returns: LogicalType::Json })
+        .unwrap()
+        .unwrap();
+    assert_eq!(function.evaluate(&[], 0).unwrap().len(), 0);
+    let answer = function.evaluate(&[], 4).unwrap();
+    assert_eq!(answer.len(), 4);
+    // row at a time: validate every row of this four-row public batch contract test.
+    for row in 0..4 {
+        assert_eq!(answer.value_at(row), Value::Varchar("[]".into()));
+    }
+}
