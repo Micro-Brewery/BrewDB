@@ -9,6 +9,7 @@ pub fn counted_as(held: usize) -> Result<Value> {
         .map_err(|_| Error::internal("a partition longer than a BIGINT"))
 }
 /// Positions are one-based except for the partition length. peer_end is exclusive.
+#[inline]
 pub fn ranked(
     ranking: Ranking,
     position: WindowPosition,

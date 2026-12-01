@@ -56,6 +56,7 @@ pub fn picked<V: std::borrow::Borrow<Value>, I: DoubleEndedIterator<Item = V>>(
     Ok(Value::Null)
 }
 /// Read an offset on the current row. A null offset produces a null, independently of default.
+#[inline]
 pub fn offset(name: &str, written: Option<&Value>) -> Result<Option<i64>> {
     match written {
         None => Ok(Some(1)),
@@ -103,6 +104,7 @@ pub fn shifted_row(
     Some(row)
 }
 /// Count from a backend-selected position for a call with its own order keys.
+#[inline]
 pub fn shifted_target(look: Looks, from: i64, offset: i64) -> Result<i64> {
     match look {
         Looks::Forward => from.checked_add(offset).ok_or_else(|| {
