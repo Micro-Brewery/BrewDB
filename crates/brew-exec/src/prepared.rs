@@ -2981,7 +2981,7 @@ mod tests {
         impl ScalarFunction for ObservedLike {
             fn evaluate(&self, arguments: &[&Vector], rows: usize) -> brew_common::Result<Vector> {
                 self.rows.fetch_add(rows, Ordering::Relaxed);
-                brew_kernels::call("~~", arguments, &LogicalType::Boolean)
+                brew_kernels::call("~~", arguments, &LogicalType::Boolean, None)
             }
             fn handles_strict_nulls(&self) -> bool {
                 true
