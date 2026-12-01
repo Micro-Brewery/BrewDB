@@ -439,6 +439,11 @@ pub fn resolve(at: usize, arguments: &[LogicalType]) -> Result<Signature> {
     if !entry.arity.accepts(arguments.len()) {
         return Err(no_match(name, arguments));
     }
+    if name == "avg"
+        && let Some(signature) = temporal_average(arguments)
+    {
+        return Ok(signature);
+    }
     if entry.computes_variant() && arguments.contains(&LogicalType::Variant) {
         let beside = arguments
             .iter()
@@ -606,6 +611,21 @@ pub fn resolve(at: usize, arguments: &[LogicalType]) -> Result<Signature> {
         Shape::AsGiven => (vec![arguments[0].clone()], arguments[0].clone()),
     };
     Ok(Signature { arguments: cast_to, returns })
+}
+
+/// Temporal avg preserves microsecond time/timestamp or interval values. A DATE and timestamps
+/// with another precision first cast to TIMESTAMP, matching the native temporal accumulator.
+fn temporal_average(arguments: &[LogicalType]) -> Option<Signature> {
+    use LogicalType::{
+        Date, Interval, Time, TimeTz, Timestamp, TimestampMs, TimestampNs, TimestampS, TimestampTz,
+    };
+    let [argument] = arguments else { return None };
+    let ty = match argument {
+        Interval | Time | TimeTz | Timestamp | TimestampTz => argument.clone(),
+        Date | TimestampS | TimestampMs | TimestampNs => Timestamp,
+        _ => return None,
+    };
+    Some(Signature { arguments: vec![ty.clone()], returns: ty })
 }
 impl Definition {
     pub fn computes_variant(&self) -> bool {

@@ -5,7 +5,7 @@
 //! function families reuse those algorithms while their implementations and preparation move.
 //! SQL name dispatch and family state stay here; common has no registry or family dependency.
 //!
-//! Rank 4 in `xtask/layers.toml`; shared computation is rank 3.
+//! Rank 5 in `xtask/layers.toml`; function families are rank 4 and shared computation is rank 3.
 
 #![forbid(unsafe_code)]
 
