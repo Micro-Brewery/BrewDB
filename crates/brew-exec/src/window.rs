@@ -1224,11 +1224,15 @@ impl Window {
         frame: std::ops::Range<usize>,
     ) -> Result<Value> {
         let count = (pick == Picks::Nth).then(|| &rows[at].0[call.args_at + 1]);
-        brew_functions_window::value::picked(pick, count, self.functions, call.ignore_nulls, || {
-            Ok(reading(call, rows, frame)?
-                .filter(|&row| !self.excluded(peers, at, row))
-                .map(|row| &rows[row].0[call.args_at]))
-        })
+        brew_functions_window::value::picked(
+            pick,
+            count,
+            self.functions,
+            call.ignore_nulls,
+            || reading(call, rows, frame),
+            |row| self.excluded(peers, at, row),
+            |row| &rows[row].0[call.args_at],
+        )
     }
 
     /// One `fill` call's whole column for one partition.
@@ -1315,7 +1319,11 @@ fn ranked(
         peer_end: last_of(peers, peers[at]) + 1,
         length: rows.len(),
     };
-    brew_functions_window::ranking::ranked(ranking, position, rows[at].0.get(call.args_at))
+    let argument = match ranking {
+        Ranking::Ntile => Some(&rows[at].0[call.args_at]),
+        _ => None,
+    };
+    brew_functions_window::ranking::ranked(ranking, position, argument)
 }
 
 fn placed(

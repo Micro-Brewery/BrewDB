@@ -2,12 +2,14 @@
 use crate::kind::{Looks, Picks};
 use brew_common::{Error, FunctionRules, Result, SqlState, Value};
 
-pub fn picked<V: std::borrow::Borrow<Value>, I: DoubleEndedIterator<Item = V>>(
+pub fn picked<V: std::borrow::Borrow<Value>, I: DoubleEndedIterator<Item = usize>>(
     pick: Picks,
     count: Option<&Value>,
     rules: FunctionRules,
     ignore_nulls: bool,
-    values: impl FnOnce() -> Result<I>,
+    rows: impl FnOnce() -> Result<I>,
+    excluded: impl Fn(usize) -> bool,
+    value: impl Fn(usize) -> V,
 ) -> Result<Value> {
     let wanted = match pick {
         Picks::First => Some(1),
@@ -35,15 +37,27 @@ pub fn picked<V: std::borrow::Borrow<Value>, I: DoubleEndedIterator<Item = V>>(
         }
     };
     // Count/null validation precedes frame ordering and its possible errors.
-    let mut values = values()?;
+    let rows = rows()?;
     if wanted.is_none() {
-        return Ok(values
-            .rfind(|value| !ignore_nulls || !value.borrow().is_null())
-            .map(|value| value.borrow().clone())
-            .unwrap_or(Value::Null));
+        for row in rows.rev() {
+            if excluded(row) {
+                continue;
+            }
+            let value = value(row);
+            let value = value.borrow();
+            if ignore_nulls && value.is_null() {
+                continue;
+            }
+            return Ok(value.clone());
+        }
+        return Ok(Value::Null);
     }
     let mut seen = 0;
-    for value in values {
+    for row in rows {
+        if excluded(row) {
+            continue;
+        }
+        let value = value(row);
         let value = value.borrow();
         if ignore_nulls && value.is_null() {
             continue;

@@ -85,7 +85,9 @@ impl WindowFunction for Function {
                     count.as_ref(),
                     context.rules,
                     context.ignore_nulls,
-                    || Ok(context.frame.rows().map(|row| arguments[0].value_at(row))),
+                    || Ok(context.frame.rows()),
+                    |_| false,
+                    |row| arguments[0].value_at(row),
                 )
             }
             Kind::Shifted(look) => {

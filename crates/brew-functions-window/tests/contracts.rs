@@ -149,17 +149,34 @@ fn partition_fill_retains_typed_interpolation_and_empty_partitions() {
 #[test]
 fn a_null_or_invalid_nth_count_is_answered_before_frame_ordering() {
     use brew_functions_window::{kind::Picks, value::picked};
-    let order = || -> brew_common::Result<std::iter::Empty<&Value>> {
+    let order = || -> brew_common::Result<std::iter::Empty<usize>> {
         Err(brew_common::Error::internal("frame ordering must remain unevaluated"))
     };
     assert_eq!(
-        picked(Picks::Nth, Some(&Value::Null), FunctionRules::Postgres, false, order).unwrap(),
+        picked(
+            Picks::Nth,
+            Some(&Value::Null),
+            FunctionRules::Postgres,
+            false,
+            order,
+            |_| false,
+            |_| Value::Null,
+        )
+        .unwrap(),
         Value::Null
     );
     assert_eq!(
-        picked(Picks::Nth, Some(&Value::BigInt(0)), FunctionRules::Postgres, false, order)
-            .unwrap_err()
-            .message(),
+        picked(
+            Picks::Nth,
+            Some(&Value::BigInt(0)),
+            FunctionRules::Postgres,
+            false,
+            order,
+            |_| false,
+            |_| Value::Null,
+        )
+        .unwrap_err()
+        .message(),
         "argument of nth_value must be greater than zero"
     );
 }
