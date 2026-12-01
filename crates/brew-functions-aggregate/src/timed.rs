@@ -14,7 +14,8 @@
 use brew_common::{Error, LogicalType, Result, Value, time_tz};
 
 use crate::aggregate::export::{counted, member, packed, shape, whole};
-use crate::datetime::{MICROS_PER_DAY, combine};
+use brew_functions_common::interval::combine;
+use brew_functions_common::temporal::MICROS_PER_DAY;
 
 /// The days a month counts as when the months left over are pushed down into days.
 const DAYS_PER_MONTH: i64 = 30;

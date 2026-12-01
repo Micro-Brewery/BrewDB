@@ -4,6 +4,34 @@ use brew_common::{Error, LogicalType, Result};
 use brew_plan::{Expr, ExprRef};
 use std::sync::Arc;
 impl Binder<'_> {
+    /// Bind the aggregate owner after SQL casts, literal typing and ordering/export decoration.
+    pub(crate) fn aggregate_name(
+        &mut self,
+        name: &str,
+        arguments: &[ExprRef],
+        returns: &LogicalType,
+    ) -> Result<brew_plan::StrRef> {
+        let functions = match &self.functions {
+            Some(view) => view.clone(),
+            None => brew_functions_aggregate::builtin_functions()?,
+        };
+        let signature = brew_expr::function::Signature {
+            arguments: arguments.iter().map(|&a| self.plan().expr_type(a).clone()).collect(),
+            returns: returns.clone(),
+        };
+        let base = brew_functions_aggregate::registration::base_name(name);
+        // A standalone caller may provide only extension/scalar registrations. Preserve its
+        // access to builtin aggregates while still retaining the aggregate owner's typed lease.
+        let selected = match functions.bind_aggregate(base, &signature, name)? {
+            Some(selected) => selected,
+            None => brew_functions_aggregate::builtin_functions()?
+                .bind_aggregate(base, &signature, name)?
+                .ok_or_else(|| {
+                    Error::internal(format!("no aggregate implementation for {name}"))
+                })?,
+        };
+        Ok(self.plan_mut().bind_function(selected))
+    }
     pub(crate) fn scoped_scalar(
         &mut self,
         name: &str,

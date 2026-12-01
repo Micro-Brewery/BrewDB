@@ -11,6 +11,8 @@ The crate depends on `brew-common`, `brew-vector`, `brew-encoding` and `brew-pgt
 | membership | Prepared literal sets and their batch and selection operations |
 | prepare, peel | Held comparison literals and dictionary lookup/memo state |
 | sortkey | Typed sort/index bytes and the scalar payload shared with top-k |
+| arithmetic, interval | Shared overflow diagnostics and interval field arithmetic/scaling |
+| formatting | Floating digit generation and rendering shared by scalar formatting and aggregate diagnostics |
 | json, variant | Parsing, serialization and typed conversion shared by casts and function families |
 | map, temporal, nested_text, number, shape | Map key validation, calendar bounds, nested text reading and common numeric/vector operations |
 
@@ -27,3 +29,5 @@ Vectorized evaluation, filtering, sorting and prepared expressions call common d
 `brew-kernels` retains transitional aliases for the builtin families that have not moved. They reference the common implementation rather than duplicate it. Consumers of shared computation depend directly on common; kernels is not its implementation dependency or a permanent facade.
 
 The batch module owns validity-aware output construction and null-slot clearing shared by function implementations. The form module exports the existing static binary form-pairing macro. Numeric SQL adapters and their typed arithmetic loops live in brew-functions-scalar; these shared helpers carry no SQL registration or function identity.
+
+Aggregate implementations use the common interval and floating rendering algorithms directly. SQL printf/format parsing, definitions and registration remain in the scalar family; common contains no SQL name dispatch. [Aggregate ownership](27-aggregate-functions.md) specifies the migrated native state boundary.

@@ -12,8 +12,8 @@ use std::collections::HashMap;
 
 use brew_common::{Result, Value};
 
-use crate::compare::order;
 use crate::quantile::{Column, Whole};
+use brew_functions_common::compare::order;
 
 /// How many unsorted values [`Tally::Values`] lets build up before it sorts them into its counts.
 const PENDING: usize = 4096;

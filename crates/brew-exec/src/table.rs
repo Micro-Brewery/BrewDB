@@ -32,7 +32,7 @@
 
 use brew_common::bounds::Bound;
 use brew_common::{Error, Result, Value, interval_micros};
-use brew_kernels::NOWHERE;
+use brew_functions_aggregate::NOWHERE;
 use brew_vector::{Data, Packed, Vector};
 use std::sync::Arc;
 
@@ -2172,7 +2172,7 @@ enum StoredData {
     /// and a `HUGEINT` are integers that can want all 128 bits. Every one of them is stored as a
     /// signed integer in the column it came from and compares the way that integer does, which is
     /// the same grouping [`brew_vector::Vector::signed_at`] already makes and the same one
-    /// `brew_kernels::aggregate` makes for a grouped `min`. Without this arm they went to
+    /// `brew_functions_aggregate::aggregate` makes for a grouped `min`. Without this arm they went to
     /// [`StoredData::Other`], and the comparison that runs once per input row per probe step built
     /// a tagged value on each side of it. Over a packed column that is worse than it sounds: a
     /// packed row has no value to hand over, so building one allocates. See

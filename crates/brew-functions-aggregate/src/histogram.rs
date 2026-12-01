@@ -11,8 +11,8 @@ use std::cmp::Ordering;
 
 use brew_common::{Error, LogicalType, Result, Value};
 
-use crate::compare::order;
 use crate::quantile::{Column, Whole};
+use brew_functions_common::compare::order;
 
 /// A group of a binned histogram.
 #[derive(Debug, Clone)]
@@ -207,7 +207,7 @@ fn lower_bound(bins: &[Value], value: &Value) -> Result<usize> {
 ///
 /// The largest value of a whole number or a time, infinity for a date, a timestamp or a float, the
 /// empty string or blob, an empty list, and a struct whose fields are all null.
-pub(crate) fn other_bin(key: &LogicalType) -> Option<Value> {
+pub fn other_bin(key: &LogicalType) -> Option<Value> {
     Some(match key {
         LogicalType::TinyInt => Value::TinyInt(i8::MAX),
         LogicalType::SmallInt => Value::SmallInt(i16::MAX),

@@ -78,6 +78,7 @@ brew-expr = { version = "=0.10.16", path = "crates/brew-expr" }
 brew-functions-common = { version = "=0.10.16", path = "crates/brew-functions-common" }
 brew-functions-scalar = { version = "=0.10.16", path = "crates/brew-functions-scalar" }
 brew-functions-nested = { version = "=0.10.16", path = "crates/brew-functions-nested" }
+brew-functions-aggregate = { version = "=0.10.16", path = "crates/brew-functions-aggregate" }
 brew-functions = { version = "=0.10.16", path = "crates/brew-functions" }
 brew-graph = { version = "=0.10.16", path = "crates/brew-graph" }
 brew-index = { version = "=0.10.16", path = "crates/brew-index" }

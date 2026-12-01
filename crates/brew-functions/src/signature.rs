@@ -1,10 +1,13 @@
 //! Compatibility catalog and overload facade for the migrating function families.
 //!
 //! Numeric, text, temporal, JSON and context definitions are owned by brew-functions-scalar.
-//! The remaining nested, aggregate and window definitions migrate in their respective tasks.
+//! Nested and aggregate definitions are owned by their respective function crates.
+//! Dedicated window definitions migrate in R10.
 //! SQL-specific literal typing stays with the binder; no computation depends on this facade.
 
-use brew_common::{Error, Field, LogicalType, MAX_DECIMAL_WIDTH, Result};
+#[cfg(test)]
+use brew_common::MAX_DECIMAL_WIDTH;
+use brew_common::{Error, LogicalType, Result};
 pub use brew_functions_scalar::family_signature::json_text_at;
 use brew_functions_scalar::family_signature::{
     JSON_NAMES, JSONED, READ_OFF, every_match, filename, jsoned, printed, temporal,
@@ -47,201 +50,49 @@ pub struct Resolved {
 /// How the argument types decide the return type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shape {
+    /// lag/lead(value[, offset[, default]]) and nth_value(value, position).
+    /// The result keeps the value type; offset/position becomes BIGINT and default becomes value.
+    /// Catalog spelling of that type (T or ANY) is independent of argument coercion.
+    PositionalWindowValue(WindowTypeDisplay),
+    /// Compatibility indexes delegate metadata and resolution to the owning function family.
     Migrated(usize),
     Family(usize),
     Nested(usize),
-    /// Every argument promotes to one type and the result is that type. `*` and `min`.
+    Aggregate(usize),
+    /// All operands meet at one type; the result has that same type (for example comparisons).
     Promoted,
-    /// Every argument promotes to one type and the result is fixed. `=` over anything is boolean.
-    PromotedTo(Fixed),
-    /// Every argument is cast to one fixed type and the result is another. `||` over strings.
+    /// Cast every argument to the first fixed type and return the second type.
     FixedTo(Fixed, Fixed),
-    /// Every argument has to be that type already and the result is fixed. `lower`, `length`,
-    /// `LIKE`, `chr`.
-    ///
-    /// The difference from [`Shape::FixedTo`] is the word already. DuckDB refuses `lower(123)`,
-    /// `length(DATE '2020-01-01')` and `123 LIKE '1%'` with a binder error naming the overloads it
-    /// does have, and it refuses a BLOB as well, so the rule is VARCHAR rather than anything a cast
-    /// can reach. `||` is the one string function that really does take anything, since `1 || 'a'`
-    /// is `1a` upstream, and it keeps [`Shape::FixedTo`] for that reason.
-    ///
-    /// The argument type is part of the shape because the same rule holds away from strings.
-    /// `chr(col0 INTEGER)` is the only overload upstream has and it refuses `chr(65.9)` and
-    /// `chr(65::BIGINT)` rather than narrowing either of them.
-    /// Every argument has to reach that type by widening and the result is fixed. `to_days`.
-    ///
-    /// Between [`Shape::Exact`] and [`Shape::FixedTo`], and it is where the interval constructors
-    /// sit. `to_hours(25)` is an INTEGER reaching a BIGINT and upstream answers it, `to_seconds(1.5)`
-    /// is a DECIMAL reaching a DOUBLE and upstream answers that too, and `to_days(1.7)` is a
-    /// DECIMAL that would have to lose its fraction to reach an INTEGER, which upstream refuses with
-    /// a binder error naming both overloads. So the question is whether promotion gets there and not
-    /// whether the type is already right, and not whether a cast exists, since a cast exists for
-    /// every one of the three.
+    /// Accept only arguments that widen to the first fixed type; return the second type.
     Widened(Fixed, Fixed),
-    /// Every argument widens to the one type they all reach, no narrower than a floor, and the
-    /// result is fixed. `age(x, y)`.
-    ///
-    /// The difference from [`Shape::Widened`] is which way the arguments are allowed to pull. There
-    /// the floor is the answer and an argument wider than it is refused, which is right for a name
-    /// whose one overload reads a fixed type. Here the arguments meet each other first, so
-    /// `age(DATE, DATE)` reads two timestamps because the floor says so and `age(now(), now())`
-    /// reads two zoned ones because the arguments say so. Upstream has a row per combination and
-    /// this is the one rule they follow.
-    /// The arguments are whatever they are and the result is fixed. `count(x)` over anything.
+    /// Preserve argument types and return a fixed type (for example ranking windows).
     AnyTo(Fixed),
-    /// The first `n` arguments are cast to one fixed type, the rest are left alone, and the result
-    /// is fixed. `date_part('minute', x)` reads a part of whatever `x` is, and
-    /// `regexp_extract(s, p, 2)` takes two strings and then a number that has to stay one.
+    /// Cast the first N arguments, preserve the rest, and return a fixed type.
     LeadingFixedTo(usize, Fixed, Fixed),
-    /// The first argument is cast to one fixed type, the rest are left alone, and the result is the
-    /// last argument's own type. `date_trunc('month', x)` gives back whatever kind of date `x` was.
-    /// Every argument promotes and an integer result widens to the accumulator. `sum`.
-    Accumulated,
-    /// Every argument promotes to one integer type and the result is that type. `bit_and`.
-    ///
-    /// [`Shape::Promoted`] with everything but the integers taken away, which is the pin's list of
-    /// overloads: `bit_and(1.5)` and `bit_and(true)` are refused there rather than cast. A null
-    /// argument is a BIGINT, since that is the type the pin answers `bit_or(NULL)` with.
-    Bitwise,
-    /// The first `n` arguments have to be strings already, the rest are indexes, and the result is
-    /// fixed. `substring(s, a, b)` and `overlay(s, r, a, b)`.
-    ///
-    /// An index is a BIGINT and nothing is cast to one, which is the same rule
-    /// [`Shape::Extracted`] follows and is upstream's: `substring('abcdef', 2.5, 3)` is a binder
-    /// error there listing the two overloads rather than a substring from the second character.
-    /// Two strings that have to be strings already, then an optional cutoff that is cast to a
-    /// DOUBLE, and a DOUBLE back. `jaro_similarity(a, b, 0.9)`.
-    ///
-    /// The cutoff is the one argument a cast reaches. Upstream answers
-    /// `jaro_similarity('a', 'b', '0.5')` by reading the string as a number, while
-    /// `jaro_similarity(1, 'b')` is a binder error listing both overloads.
-    /// Every argument promotes, and the result is the first argument's own type. `nullif`.
-    ///
-    /// The promotion is for the comparison and not for the answer, which is what makes this its own
-    /// shape: `typeof(nullif(1, 2.5))` is INTEGER upstream and the comparison behind it is still
-    /// `1 = 2.5`, so the two arguments have to meet somewhere and the answer has to come back from
-    /// where it started. Comparing at the first argument's type instead would round the second one
-    /// and answer `nullif(2, 2.5)` with null.
+    /// nullif compares promoted operands but returns the original first-argument type.
     PromotedToFirst,
-    /// One string naming a setting, and the result is whatever type that setting holds.
-    ///
-    /// `current_setting` and nothing else. It is a shape rather than a fixed pair because the pin
-    /// declares the return as `ANY` and then works it out from the name that was passed, which is
-    /// why `typeof(current_setting('threads'))` is BIGINT there and
-    /// `typeof(current_setting('memory_limit'))` is VARCHAR. Both come from one overload.
-    ///
-    /// Resolving this is an error and that is the point of it. The binder folds the call to the
-    /// setting's value before it asks this table anything, so the only way a call arrives here is
-    /// the way the fold cannot happen, which is an argument that is not a constant, and that is the
-    /// case the pin refuses in the same words.
-    /// The first argument is the value and its type is the answer, the second is a row count, and
-    /// the third is another value of the first's type. The five windows that read a row rather than
-    /// aggregate one.
-    ///
-    /// The pin prints the widest of them as `lag(col T, "offset" BIGINT := 1, "default" ANY := NULL)
-    /// -> T`, and `nth_value(col0 ANY, col1 BIGINT) -> ANY` and `first_value(col0 ANY) -> ANY` are
-    /// that rule with the tail cut off, so one shape covers all five. The count is a BIGINT and the
-    /// default is cast to the column's type rather than left alone, which is why `lag(i, 1, 0.5)`
-    /// over an INTEGER column answers 1 and `lag(k, 1, 'z')` over one raises a conversion error at
-    /// run time rather than a binder error at bind time. The cast is legal and it is the value that
-    /// will not go through it.
-    ///
-    /// The spelling is carried because the pin does not use one for all five. `duckdb_functions()`
-    /// there says `[T, BIGINT, ANY] -> T` for `lag` and `lead` and `[ANY] -> ANY` for the other
-    /// three, which is the same rule written two ways, and a table that prints what the pin prints
-    /// has to know which way each row goes.
-    ValueThenCountThenValue(Spelled),
-    /// One argument, nothing is cast, and the result is that argument's own type. `fill`.
-    ///
-    /// The pin prints it as `fill(col0 ANY) -> ANY` and `typeof(fill(x) OVER (ORDER BY k))` there
-    /// gives back whatever `x` was, INTEGER for an INTEGER column and DECIMAL(10,2) for a decimal
-    /// one, so the declaration says nothing and the argument says everything. The rule that the
-    /// argument has to be a type arithmetic can reach is the binder's rather than this table's,
-    /// since it is the sort key and not just the argument that has to satisfy it.
+    /// fill preserves its input value type; interpolation constraints belong to the binder.
     AsGiven,
-    /// Two arguments, and the first is cast to the type of the second. `cast_to_type`.
-    ///
-    /// The binder turns the call into the cast before it asks this table anything, since the type
-    /// is all it wants from the second argument and its value is never read. The row is here for
-    /// the arity error and for `duckdb_functions()`, which the pin fills with `ANY` all the way
-    /// through.
+    /// cast_to_type takes its result type from the second argument.
     Retyped,
-    /// Every argument promotes to one type and the result is a list of that type. `list_value`.
-    ///
-    /// The one shape whose result is not a type any of the arguments had, which is why it cannot be
-    /// [`Shape::Promoted`] with a wrapper bolted on at the call site. A list literal is a call to
-    /// this by the time the binder is done with it, so the rule that decides what `[a, b]` holds is
-    /// the rule that decides what `list_value(a, b)` holds, written once.
-    ///
-    /// No arguments at all is `"NULL"[]`, which is the pin's answer for `[]` and is a list whose
-    /// element type is the untyped null rather than a guess at what somebody meant to put in it.
-    Listed,
-    /// `quantile_disc(x, q)`, which answers with one of its values, so in the type it was given,
-    /// and with a list of them when `q` is a list of fractions.
-    Discrete,
-    /// `quantile_cont(x, q)`, which answers between two of its values. The value is cast to the
-    /// type the answer is in before it is held, which is a DOUBLE for any integer and a TIMESTAMP
-    /// for a DATE, and a list of fractions answers a list.
-    Continuous,
-    /// `reservoir_quantile(x, q[, size])`, which answers with one of its values like
-    /// [`Shape::Discrete`] but only takes numbers, an unsigned one widened to the signed type the
-    /// pin widens it to, and a sample size that fits an INTEGER.
-    Sampled,
-    /// `approx_quantile(x, q)`, which answers from a t-digest. A fraction has to cast to a FLOAT
-    /// without a DOUBLE in the way, and the types held are the pin's: one fraction casts a DECIMAL
-    /// to the integer it is stored as and widens a TINYINT or a FLOAT, while a list of fractions
-    /// keeps both.
-    Digested,
-    /// `approx_top_k(x, k)`, a list of values of any type with a count that has to cast to a
-    /// BIGINT without a DECIMAL, a DOUBLE or a wider integer in the way.
-    Topped,
-    /// `lttb(x, y, n)`, a list of `(x, y)` points. The x axis is a FLOAT, a DOUBLE or a timestamp,
-    /// with any other number read as a DOUBLE and a DATE as a TIMESTAMP_NS, the y axis a FLOAT or a
-    /// DOUBLE, and the count is taken the way [`Shape::Topped`] takes it.
-    Plotted,
-    /// `equi_width_bins(min, max, bin_count, nice_rounding)`, worked out over a BIGINT, a DOUBLE
-    /// or a TIMESTAMP by what the two ends are, and a list of the type of `max`, with a decimal
-    /// read as a double. Any other type is refused with the pin's sentence for it.
-    Binned,
-    /// `median(x)`, which is [`Shape::Continuous`] over anything that interpolates, an INTERVAL
-    /// included, and a value as given over anything else.
-    Median,
-    /// `mad(x)`, the median distance from the median, which is an INTERVAL for anything that is a
-    /// time and the continuous type for anything that is a number.
-    Deviation,
-    /// `min(x)`, which is [`Shape::Promoted`] over one argument, and `min(x, n)`, which answers the
-    /// `n` least values as a list with `n` taken as a BIGINT.
-    Extreme,
-    /// `arg_min(arg, by)`, which answers one of its `arg` values in the type it was given, and
-    /// `arg_min(arg, by, n)`, which answers a list of them with `n` taken as a BIGINT.
-    Picked,
-    /// `histogram(x)`, a map from each value to how often it came up, and `histogram(x, bins)`,
-    /// whose bins are cast to the type of `x`. A decimal is counted as a double when there are bins,
-    /// because the pin has no binned histogram over decimals and casts them.
-    Histogram,
-    /// A function over bit strings, whose arguments [`bitstring`] works out by name.
-    Bits,
-    /// A start, a stop and a step, all BIGINT, or two moments and an INTERVAL, answering with the
-    /// list of values from the start toward the stop. `range` and `generate_series`.
-    ///
-    /// Only the integer types that widen to BIGINT without loss are taken, so a HUGEINT or a
-    /// decimal is refused as it is on the pin. A date goes in as a timestamp, and a zoned moment on
-    /// either side makes the list zoned.
+    /// range/generate_series select integer or temporal overloads and return a list.
     Ranged,
+    /// equi_width_bins reconciles numeric/temporal bounds, count and rounding flag.
+    Binned,
 }
 
-/// How a shape names the argument whose type the call decides, and the result that follows it.
+/// Catalog spelling of a positional window function's input and output type.
 ///
 /// `T` says the two are the same type and `ANY` says the name does not commit to one. They mean the
 /// same thing to the binder, since both resolve from what was passed, and they are different words
 /// in the table `duckdb_functions()` prints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Spelled {
+enum WindowTypeDisplay {
     Same,
     Any,
 }
 
-impl Spelled {
+impl WindowTypeDisplay {
     const fn name(self) -> &'static str {
         match self {
             Self::Same => SAME,
@@ -257,10 +108,8 @@ impl Spelled {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fixed {
     Boolean,
-    UInteger,
     BigInt,
     UBigInt,
-    HugeInt,
     Double,
     Varchar,
     TimeTz,
@@ -275,10 +124,8 @@ impl Fixed {
     fn ty(self) -> LogicalType {
         match self {
             Self::Boolean => LogicalType::Boolean,
-            Self::UInteger => LogicalType::UInteger,
             Self::BigInt => LogicalType::BigInt,
             Self::UBigInt => LogicalType::UBigInt,
-            Self::HugeInt => LogicalType::HugeInt,
             Self::Double => LogicalType::Double,
             Self::Varchar => LogicalType::Varchar,
             Self::TimeTz => LogicalType::TimeTz,
@@ -314,10 +161,6 @@ impl Arity {
 
     const fn at_least(least: usize) -> Self {
         Self::Between(least, None)
-    }
-
-    const fn one_of(counts: &'static [usize]) -> Self {
-        Self::OneOf(counts)
     }
 
     fn accepts(self, count: usize) -> bool {
@@ -544,132 +387,6 @@ const TABLE: &[Entry] = &[
         shape: Shape::AnyTo(Fixed::Boolean),
         numeric_only: false,
     },
-    // The value of a setting, as a value rather than as a row of `duckdb_settings()`. This is the
-    // second function the binder folds and it folds for the same reason `typeof` does: the answer
-    // is settled once the name is known and nothing about it changes per row. Upstream folds it too
-    // and an `EXPLAIN` of a query that calls it shows the literal, which is what makes an `ANY`
-    // return type resolve to something a plan can carry.
-
-    // The value of a variable `SET VARIABLE` left, which the binder folds for the reason it folds
-    // `current_setting`, and which reaches the table only when the name is not a constant.
-
-    // Whether a schema is on the search path. The binder answers it from the catalog, and the row
-    // is here for the argument types and the arity error.
-
-    // An environment variable of the process, the empty string for one that is not set.
-
-    // The sequence functions. The binder checks the name is a constant and turns it into the
-    // sequence's counter before the kernel sees it, so these rows are here for the argument types
-    // and the arity errors.
-
-    // Session context. Fourteen names for eight answers, which is the SQL standard's spellings and
-    // Postgres's spellings and DuckDB's own sitting on top of each other. The binder folds every one
-    // of them, so these rows exist to be listed by `duckdb_settings()`'s neighbour
-    // `duckdb_functions()` and to give `now(1)` the arity error the pin gives it.
-    //
-    // Four of these are macro rows upstream rather than scalar rows, which is `current_user`,
-    // `session_user`, `user` and `current_catalog`, and this table has no macros so they are scalars
-    // here. The difference shows up in the `function_type` column of `duckdb_functions()` and
-    // nowhere else, since the parenthesized call binds on both engines and answers the same.
-
-    // Folded by the binder too, for the same reason: the text of the statement, the number of the
-    // transaction and the version are settled before the first row is read.
-
-    // Volatile like `random`, so it is not folded and it sleeps once for every row it is called
-    // on, as it does on the pin.
-
-    // Aggregates.
-    aggregate("count_star", Arity::exactly(0), Shape::AnyTo(Fixed::BigInt), false),
-    aggregate("count", Arity::exactly(1), Shape::AnyTo(Fixed::BigInt), false),
-    aggregate("sum", Arity::exactly(1), Shape::Accumulated, true),
-    aggregate("avg", Arity::exactly(1), Shape::PromotedTo(Fixed::Double), true),
-    aggregate("min", Arity::between(1, 2), Shape::Extreme, false),
-    aggregate("max", Arity::between(1, 2), Shape::Extreme, false),
-    aggregate("list", Arity::exactly(1), Shape::Listed, false),
-    aggregate("first", Arity::exactly(1), Shape::AsGiven, false),
-    aggregate("last", Arity::exactly(1), Shape::AsGiven, false),
-    aggregate("any_value", Arity::exactly(1), Shape::AsGiven, false),
-    aggregate("bool_and", Arity::exactly(1), Shape::Widened(Fixed::Boolean, Fixed::Boolean), false),
-    aggregate("bool_or", Arity::exactly(1), Shape::Widened(Fixed::Boolean, Fixed::Boolean), false),
-    aggregate("bit_and", Arity::exactly(1), Shape::Bitwise, false),
-    aggregate("bit_or", Arity::exactly(1), Shape::Bitwise, false),
-    aggregate("bit_xor", Arity::exactly(1), Shape::Bitwise, false),
-    // The pin declares these over DOUBLE alone, so a string or a boolean is refused rather than
-    // read as a number.
-    aggregate("product", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("var_samp", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("var_pop", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("stddev_samp", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("stddev_pop", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("sem", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("fsum", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("favg", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("count_if", Arity::exactly(1), Shape::Widened(Fixed::Boolean, Fixed::HugeInt), false),
-    aggregate("entropy", Arity::exactly(1), Shape::AnyTo(Fixed::Double), false),
-    aggregate("approx_count_distinct", Arity::exactly(1), Shape::AnyTo(Fixed::BigInt), false),
-    aggregate("histogram", Arity::between(1, 2), Shape::Histogram, false),
-    aggregate("histogram_exact", Arity::exactly(2), Shape::Histogram, false),
-    // A bit per value from the smallest to the largest, set for the values that came up.
-    aggregate("bitstring_agg", Arity::one_of(&[1, 3]), Shape::Bits, false),
-    aggregate("skewness", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("kurtosis", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate(
-        "kurtosis_pop",
-        Arity::exactly(1),
-        Shape::FixedTo(Fixed::Double, Fixed::Double),
-        true,
-    ),
-    // The pairs, each `(y, x)` in that order.
-    aggregate("corr", Arity::exactly(2), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("covar_pop", Arity::exactly(2), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("covar_samp", Arity::exactly(2), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("regr_avgx", Arity::exactly(2), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("regr_avgy", Arity::exactly(2), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate(
-        "regr_count",
-        Arity::exactly(2),
-        Shape::FixedTo(Fixed::Double, Fixed::UInteger),
-        true,
-    ),
-    aggregate(
-        "regr_intercept",
-        Arity::exactly(2),
-        Shape::FixedTo(Fixed::Double, Fixed::Double),
-        true,
-    ),
-    aggregate("regr_r2", Arity::exactly(2), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("regr_slope", Arity::exactly(2), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("regr_sxx", Arity::exactly(2), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("regr_sxy", Arity::exactly(2), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate("regr_syy", Arity::exactly(2), Shape::FixedTo(Fixed::Double, Fixed::Double), true),
-    aggregate(
-        "string_agg",
-        Arity::between(1, 2),
-        Shape::FixedTo(Fixed::Varchar, Fixed::Varchar),
-        false,
-    ),
-    aggregate("quantile_cont", Arity::exactly(2), Shape::Continuous, false),
-    aggregate("quantile_disc", Arity::exactly(2), Shape::Discrete, false),
-    aggregate("reservoir_quantile", Arity::between(2, 3), Shape::Sampled, false),
-    aggregate("approx_quantile", Arity::exactly(2), Shape::Digested, false),
-    aggregate("approx_top_k", Arity::exactly(2), Shape::Topped, false),
-    // A state and how many times to fold it in, which the pin declares the way it declares `lag`.
-    aggregate(
-        "combine_aggr",
-        Arity::between(1, 2),
-        Shape::ValueThenCountThenValue(Spelled::Any),
-        false,
-    ),
-    aggregate("lttb", Arity::exactly(3), Shape::Plotted, false),
-    aggregate("median", Arity::exactly(1), Shape::Median, false),
-    aggregate("mad", Arity::exactly(1), Shape::Deviation, false),
-    aggregate("mode", Arity::exactly(1), Shape::AsGiven, false),
-    aggregate("arg_min", Arity::between(2, 3), Shape::Picked, false),
-    aggregate("arg_max", Arity::between(2, 3), Shape::Picked, false),
-    aggregate("arg_min_null", Arity::exactly(2), Shape::Picked, false),
-    aggregate("arg_max_null", Arity::exactly(2), Shape::Picked, false),
-    aggregate("arg_min_nulls_last", Arity::between(2, 3), Shape::Picked, false),
-    aggregate("arg_max_nulls_last", Arity::between(2, 3), Shape::Picked, false),
     // The ranking windows, which answer from where the row sits in its partition rather than from
     // anything in it. Six names and seven rows, since `rank_dense` is an alias upstream reports
     // with `dense_rank` in its `alias_of`. The three that count rows are BIGINT and the two that
@@ -685,11 +402,11 @@ const TABLE: &[Entry] = &[
     // the first argument's own type in every case, which was read off the pin with `typeof` the way
     // the ranking types were. `lag` and `lead` take an optional count and an optional default, and
     // `nth_value` takes a count it requires.
-    value_window("first_value", Arity::exactly(1), Spelled::Any),
-    value_window("lag", Arity::between(1, 3), Spelled::Same),
-    value_window("last_value", Arity::exactly(1), Spelled::Any),
-    value_window("lead", Arity::between(1, 3), Spelled::Same),
-    value_window("nth_value", Arity::exactly(2), Spelled::Any),
+    value_window("first_value", Arity::exactly(1), WindowTypeDisplay::Any),
+    value_window("lag", Arity::between(1, 3), WindowTypeDisplay::Same),
+    value_window("last_value", Arity::exactly(1), WindowTypeDisplay::Any),
+    value_window("lead", Arity::between(1, 3), WindowTypeDisplay::Same),
+    value_window("nth_value", Arity::exactly(2), WindowTypeDisplay::Any),
     // The thirteenth window name, which reads neither a position nor a row. It fills the gaps in a
     // column by interpolating between the values on either side of each one, so the answer is the
     // argument's own type and there is nothing else to declare.
@@ -702,20 +419,6 @@ const TABLE: &[Entry] = &[
     },
 ];
 
-/// The arguments and the answer of the calls the pin keeps a `BIGNUM` for, which are adding,
-/// subtracting, negating and summing, or `None` for any other call.
-///
-/// An integer, a `FLOAT` or a null next to one goes into a `BIGNUM` too. A `DOUBLE` or a decimal
-/// does not, and that call is left to go through a double.
-fn bignummed(name: &str, arguments: &[LogicalType]) -> Option<(Vec<LogicalType>, LogicalType)> {
-    (name == "sum" && arguments == [LogicalType::BigNum])
-        .then(|| (vec![LogicalType::BigNum], LogicalType::BigNum))
-}
-fn numericked(name: &str, arguments: &[LogicalType]) -> Option<(Vec<LogicalType>, LogicalType)> {
-    (matches!(name, "sum" | "avg") && arguments == [LogicalType::Numeric])
-        .then(|| (vec![LogicalType::Numeric], LogicalType::Numeric))
-}
-
 /// The arguments and the answer of a call that takes bit strings, or `None` when it is not one.
 ///
 /// A string or a null stands in for a bit string, which is how a literal reaches one, and a count
@@ -723,22 +426,7 @@ fn numericked(name: &str, arguments: &[LogicalType]) -> Option<(Vec<LogicalType>
 /// aggregates only take this reading when a bit string is among their arguments, and leave the
 /// whole numbers to the rule they already have.
 fn bitstring(name: &str, arguments: &[LogicalType]) -> Option<(Vec<LogicalType>, LogicalType)> {
-    use LogicalType::{Bit, Null};
-    if matches!(name, "bit_and" | "bit_or" | "bit_xor") && arguments == [Bit] {
-        return Some((vec![Bit], Bit));
-    }
-    if name == "bitstring_agg"
-        && !arguments.is_empty()
-        && arguments[0].is_integer()
-        && arguments[1..].iter().all(|ty| ty.is_integer() || *ty == Null)
-    {
-        return Some((vec![arguments[0].clone(); arguments.len()], Bit));
-    }
     brew_functions_scalar::signature::bitstring(name, arguments)
-}
-
-const fn aggregate(name: &'static str, arity: Arity, shape: Shape, numeric_only: bool) -> Entry {
-    Entry { name, kind: FunctionKind::Aggregate, arity, shape, numeric_only }
 }
 
 /// A window that reads where the row sits rather than what is in it.
@@ -747,12 +435,12 @@ const fn ranking(name: &'static str, arity: Arity, shape: Shape) -> Entry {
 }
 
 /// A window that reads a row of the partition rather than aggregating one.
-const fn value_window(name: &'static str, arity: Arity, spelled: Spelled) -> Entry {
+const fn value_window(name: &'static str, arity: Arity, spelled: WindowTypeDisplay) -> Entry {
     Entry {
         name,
         kind: FunctionKind::Window,
         arity,
-        shape: Shape::ValueThenCountThenValue(spelled),
+        shape: Shape::PositionalWindowValue(spelled),
         numeric_only: false,
     }
 }
@@ -839,12 +527,12 @@ fn unvaried(name: &str, arguments: &[LogicalType]) -> Option<Result<Resolved>> {
             Shape::Nested(at) => {
                 brew_functions_nested::signature::definitions()[at].computes_variant()
             }
-            Shape::Promoted | Shape::FixedTo(..) | Shape::Widened(..) | Shape::Bitwise => true,
+            Shape::Promoted | Shape::FixedTo(..) | Shape::Widened(..) => true,
             _ => false,
         };
     // An aggregate that reads a number reads a variant as one, so `sum` of variants is a `HUGEINT`.
     let counted = entry.kind == FunctionKind::Aggregate
-        && matches!(entry.shape, Shape::Accumulated | Shape::PromotedTo(_));
+        && matches!(entry.shape,Shape::Aggregate(at) if brew_functions_aggregate::signature::definitions()[at].computes_variant());
     // The ones that pick an argument rather than compute from it keep the variant, since the
     // common type of a variant and anything else is a variant.
     let picks = matches!(entry.name, "coalesce" | "greatest" | "least");
@@ -882,6 +570,15 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
     })?;
     if !entry.arity.accepts(arguments.len()) {
         return Err(no_match(entry.name, arguments));
+    }
+    if let Shape::Aggregate(at) = entry.shape {
+        let signature = brew_functions_aggregate::signature::resolve(at, arguments)?;
+        return Ok(Resolved {
+            name: entry.name,
+            kind: entry.kind,
+            arguments: signature.arguments,
+            returns: signature.returns,
+        });
     }
     if let Shape::Nested(at) = entry.shape {
         if let Some((arguments, returns)) = bitstring(entry.name, arguments) {
@@ -939,16 +636,6 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
     if let Some((cast_to, returns)) = bitstring(entry.name, arguments) {
         return Ok(Resolved { name: entry.name, kind: entry.kind, arguments: cast_to, returns });
     }
-    // The pin keeps one sum over BOOLEAN, which counts the true values into a HUGEINT, and no
-    // other numeric aggregate takes a boolean.
-    if entry.name == "sum" && arguments == [LogicalType::Boolean] {
-        return Ok(Resolved {
-            name: entry.name,
-            kind: entry.kind,
-            arguments: vec![LogicalType::Integer],
-            returns: LogicalType::HugeInt,
-        });
-    }
     if let Shape::Family(at) = entry.shape {
         let signature = brew_functions_scalar::family_signature::resolve(at, arguments)?;
         return Ok(Resolved {
@@ -967,12 +654,7 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
             returns: signature.returns,
         });
     }
-    if let Some((cast_to, returns)) = bignummed(entry.name, arguments) {
-        return Ok(Resolved { name: entry.name, kind: entry.kind, arguments: cast_to, returns });
-    }
-    if let Some((cast_to, returns)) = numericked(entry.name, arguments) {
-        return Ok(Resolved { name: entry.name, kind: entry.kind, arguments: cast_to, returns });
-    }
+
     // Anything else numeric over a number of any size goes through a double, which is the one
     // implicit cast the pin has out of one, so `big * 2` and `abs(big)` answer a double.
     let wide = |ty: &LogicalType| matches!(ty, LogicalType::BigNum | LogicalType::Numeric);
@@ -993,7 +675,15 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
         }
     }
     let (cast_to, returns) = match entry.shape {
-        Shape::Nested(_) | Shape::Family(_) | Shape::Migrated(_) => {
+        Shape::PositionalWindowValue(_) => {
+            let first = arguments[0].clone();
+            let mut cast_to = vec![first.clone(); arguments.len()];
+            if let Some(count) = cast_to.get_mut(1) {
+                *count = LogicalType::BigInt;
+            }
+            (cast_to, first)
+        }
+        Shape::Aggregate(_) | Shape::Nested(_) | Shape::Family(_) | Shape::Migrated(_) => {
             unreachable!("migrated family resolved above")
         }
         Shape::Promoted => {
@@ -1001,10 +691,6 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
             (vec![common.clone(); arguments.len()], common)
         }
 
-        Shape::PromotedTo(fixed) => {
-            let common = promote_all(name, arguments)?;
-            (vec![common; arguments.len()], fixed.ty())
-        }
         Shape::FixedTo(argument, result) => (vec![argument.ty(); arguments.len()], result.ty()),
 
         Shape::Widened(argument, result) => {
@@ -1022,105 +708,7 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
         Shape::LeadingFixedTo(count, first, result) => {
             (leading(count, first, arguments), result.ty())
         }
-        Shape::Accumulated => {
-            let common = promote_all(name, arguments)?;
-            let returns = accumulator(&common);
-            (vec![common; arguments.len()], returns)
-        }
-        Shape::Bitwise => {
-            // A null literal promotes to INTEGER on its own, and the pin's answer is BIGINT.
-            let common = if arguments.iter().all(|ty| *ty == LogicalType::Null) {
-                LogicalType::BigInt
-            } else {
-                promote_all(name, arguments)?
-            };
-            if !common.is_integer() {
-                return Err(no_match(entry.name, arguments));
-            }
-            (vec![common.clone(); arguments.len()], common)
-        }
-        Shape::Discrete => {
-            let (value, fraction) = (&arguments[0], &arguments[1]);
-            (vec![value.clone(), fraction.clone()], fractioned(fraction, value.clone()))
-        }
-        Shape::Continuous => {
-            let (value, fraction) = (&arguments[0], &arguments[1]);
-            let held = interpolated(value).ok_or_else(|| no_match(entry.name, arguments))?;
-            (vec![held.clone(), fraction.clone()], fractioned(fraction, held))
-        }
-        Shape::Sampled => sampled(arguments).ok_or_else(|| no_match(entry.name, arguments))?,
-        Shape::Digested => digested(arguments).ok_or_else(|| no_match(entry.name, arguments))?,
-        Shape::Topped if counted(&arguments[1]) => (
-            vec![arguments[0].clone(), LogicalType::BigInt],
-            LogicalType::list(arguments[0].clone()),
-        ),
-        Shape::Plotted => plotted(arguments).ok_or_else(|| no_match(entry.name, arguments))?,
         Shape::Binned => binned(arguments).ok_or_else(|| no_match(entry.name, arguments))??,
-        Shape::Topped => return Err(no_match(entry.name, arguments)),
-        Shape::Extreme => match arguments {
-            [_] => {
-                let common = promote_all(name, arguments)?;
-                (vec![common.clone()], common)
-            }
-            [value, n] if counted(n) => {
-                (vec![value.clone(), LogicalType::BigInt], LogicalType::list(value.clone()))
-            }
-            _ => return Err(no_match(entry.name, arguments)),
-        },
-        Shape::Picked => match arguments {
-            [arg, by] => (vec![arg.clone(), by.clone()], arg.clone()),
-            [arg, by, n] if counted(n) => {
-                (vec![arg.clone(), by.clone(), LogicalType::BigInt], LogicalType::list(arg.clone()))
-            }
-            _ => return Err(no_match(entry.name, arguments)),
-        },
-        Shape::Histogram => match arguments {
-            [value] => (vec![value.clone()], LogicalType::map(value.clone(), LogicalType::UBigInt)),
-            [value, LogicalType::List(_) | LogicalType::Null] => {
-                let key = match value {
-                    LogicalType::Decimal { .. } => LogicalType::Double,
-                    _ => value.clone(),
-                };
-                let returns = LogicalType::map(key.clone(), LogicalType::UBigInt);
-                (vec![key.clone(), LogicalType::list(key)], returns)
-            }
-            _ => return Err(no_match(entry.name, arguments)),
-        },
-        Shape::Bits => {
-            bitstring(entry.name, arguments).ok_or_else(|| no_match(entry.name, arguments))?
-        }
-        Shape::Median => {
-            let value = &arguments[0];
-            let held = match value {
-                LogicalType::Interval => Some(LogicalType::Interval),
-                _ => interpolated(value),
-            };
-            let held = held.unwrap_or_else(|| value.clone());
-            (vec![held.clone()], held)
-        }
-        Shape::Deviation => {
-            let held =
-                interpolated(&arguments[0]).ok_or_else(|| no_match(entry.name, arguments))?;
-            let returns = match held {
-                LogicalType::Timestamp | LogicalType::TimestampTz | LogicalType::Time => {
-                    LogicalType::Interval
-                }
-                ref number => number.clone(),
-            };
-            (vec![held], returns)
-        }
-        Shape::Listed => {
-            let element = list_element(arguments)?;
-            (vec![element.clone(); arguments.len()], LogicalType::list(element))
-        }
-        Shape::ValueThenCountThenValue(_) => {
-            let first = arguments[0].clone();
-            let mut cast_to = vec![first.clone(); arguments.len()];
-            if let Some(count) = cast_to.get_mut(1) {
-                *count = LogicalType::BigInt;
-            }
-            (cast_to, first)
-        }
         Shape::AsGiven => (vec![arguments[0].clone()], arguments[0].clone()),
         Shape::Retyped => (arguments.to_vec(), arguments[1].clone()),
         Shape::PromotedToFirst => {
@@ -1176,79 +764,6 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
         }
     };
     Ok(Resolved { name: entry.name, kind: entry.kind, arguments: cast_to, returns })
-}
-
-/// The error for a call that names a real function and does not fit any of its overloads.
-///
-/// The sentence is DuckDB's, and so is the block under it when there is one. A message that says a
-/// call does not match without saying what would match is a message that sends somebody to the
-/// documentation, and the whole argument for copying the reference's errors is that a program
-/// written against one engine should not have to be debugged differently against the other.
-///
-/// The trailing newline is the reference's too. Its message ends after the last candidate with a
-/// line break, which is visible as the second blank line before the shell prints the offending SQL.
-/// The type a continuous quantile holds its values in and answers in, or `None` for a type that
-/// cannot be interpolated.
-fn interpolated(value: &LogicalType) -> Option<LogicalType> {
-    Some(match value {
-        LogicalType::Null | LogicalType::Double => LogicalType::Double,
-        LogicalType::Float => LogicalType::Float,
-        LogicalType::Decimal { .. } => value.clone(),
-        integer if integer.is_integer() => LogicalType::Double,
-        LogicalType::Date
-        | LogicalType::Timestamp
-        | LogicalType::TimestampS
-        | LogicalType::TimestampMs
-        | LogicalType::TimestampNs => LogicalType::Timestamp,
-        LogicalType::TimestampTz => LogicalType::TimestampTz,
-        LogicalType::Time => LogicalType::Time,
-        _ => return None,
-    })
-}
-
-/// The argument types and answer of `reservoir_quantile`, or `None` when the pin has no overload
-/// for the call.
-fn sampled(arguments: &[LogicalType]) -> Option<(Vec<LogicalType>, LogicalType)> {
-    let held = match &arguments[0] {
-        LogicalType::UTinyInt
-        | LogicalType::USmallInt
-        | LogicalType::UInteger
-        | LogicalType::Null => LogicalType::BigInt,
-        LogicalType::UBigInt => LogicalType::HugeInt,
-        LogicalType::UHugeInt => LogicalType::Double,
-        ty @ (LogicalType::TinyInt
-        | LogicalType::SmallInt
-        | LogicalType::Integer
-        | LogicalType::BigInt
-        | LogicalType::HugeInt
-        | LogicalType::Float
-        | LogicalType::Double
-        | LogicalType::Decimal { .. }) => ty.clone(),
-        _ => return None,
-    };
-    let number = |ty: &LogicalType| ty.is_numeric() || *ty == LogicalType::Null;
-    let fraction = match &arguments[1] {
-        LogicalType::List(element) if number(element) => LogicalType::list(LogicalType::Double),
-        ty if number(ty) => LogicalType::Double,
-        _ => return None,
-    };
-    let mut wanted = vec![held.clone(), fraction.clone()];
-    if let Some(size) = arguments.get(2) {
-        let fits = matches!(
-            size,
-            LogicalType::TinyInt
-                | LogicalType::SmallInt
-                | LogicalType::Integer
-                | LogicalType::UTinyInt
-                | LogicalType::USmallInt
-                | LogicalType::Null
-        );
-        if !fits {
-            return None;
-        }
-        wanted.push(LogicalType::Integer);
-    }
-    Some((wanted, fractioned(&fraction, held)))
 }
 
 /// Whether a count of `approx_top_k`, `lttb`, `max` or `arg_max` casts to the BIGINT the pin wants
@@ -1318,86 +833,6 @@ fn binned(arguments: &[LogicalType]) -> Option<Result<(Vec<LogicalType>, Logical
     Some(Ok((cast_to, returns)))
 }
 
-/// The argument types and answer of `lttb`, or `None` when the pin has no overload for the call.
-fn plotted(arguments: &[LogicalType]) -> Option<(Vec<LogicalType>, LogicalType)> {
-    let real = |ty: &LogicalType| match ty {
-        LogicalType::Float => Some(LogicalType::Float),
-        LogicalType::Double | LogicalType::Decimal { .. } | LogicalType::Null => {
-            Some(LogicalType::Double)
-        }
-        ty if ty.is_integer() => Some(LogicalType::Double),
-        _ => None,
-    };
-    let x = match &arguments[0] {
-        LogicalType::Date => LogicalType::TimestampNs,
-        ty @ (LogicalType::Timestamp
-        | LogicalType::TimestampS
-        | LogicalType::TimestampMs
-        | LogicalType::TimestampNs
-        | LogicalType::TimestampTz) => ty.clone(),
-        ty => real(ty)?,
-    };
-    let y = real(&arguments[1])?;
-    if !counted(&arguments[2]) {
-        return None;
-    }
-    let point = LogicalType::Struct(vec![Field::new("x", x.clone()), Field::new("y", y.clone())]);
-    Some((vec![x, y, LogicalType::BigInt], LogicalType::list(point)))
-}
-
-/// The argument types and answer of `approx_quantile`, or `None` when the pin has no overload for
-/// the call.
-fn digested(arguments: &[LogicalType]) -> Option<(Vec<LogicalType>, LogicalType)> {
-    let floats = |ty: &LogicalType| {
-        matches!(ty, LogicalType::Float | LogicalType::Decimal { .. } | LogicalType::Null)
-            || ty.is_integer()
-    };
-    let (fraction, listed) = match &arguments[1] {
-        LogicalType::List(element) if floats(element) => {
-            (LogicalType::list(LogicalType::Float), true)
-        }
-        ty if floats(ty) => (LogicalType::Float, false),
-        _ => return None,
-    };
-    let held = match &arguments[0] {
-        LogicalType::TinyInt if listed => LogicalType::TinyInt,
-        LogicalType::Float if listed => LogicalType::Float,
-        ty @ LogicalType::Decimal { .. } if listed => ty.clone(),
-        LogicalType::Decimal { width, .. } => match width {
-            ..=4 => LogicalType::SmallInt,
-            5..=9 => LogicalType::Integer,
-            10..=18 => LogicalType::BigInt,
-            _ => LogicalType::HugeInt,
-        },
-        LogicalType::TinyInt
-        | LogicalType::UTinyInt
-        | LogicalType::USmallInt
-        | LogicalType::UInteger
-        | LogicalType::Null => LogicalType::BigInt,
-        LogicalType::UBigInt => LogicalType::HugeInt,
-        LogicalType::UHugeInt | LogicalType::Float => LogicalType::Double,
-        LogicalType::TimestampS | LogicalType::TimestampMs | LogicalType::TimestampNs => {
-            LogicalType::Timestamp
-        }
-        ty @ (LogicalType::SmallInt
-        | LogicalType::Integer
-        | LogicalType::BigInt
-        | LogicalType::HugeInt
-        | LogicalType::Double
-        | LogicalType::Date
-        | LogicalType::Time
-        | LogicalType::Timestamp
-        | LogicalType::TimestampTz) => ty.clone(),
-        _ => return None,
-    };
-    Some((vec![held.clone(), fraction.clone()], fractioned(&fraction, held)))
-}
-
-/// A quantile's answer, which is a list of them when the fractions are a list.
-fn fractioned(fraction: &LogicalType, answer: LogicalType) -> LogicalType {
-    if matches!(fraction, LogicalType::List(_)) { LogicalType::list(answer) } else { answer }
-}
-
 fn no_match(name: &str, arguments: &[LogicalType]) -> Error {
     let types = arguments.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
     no_match_spelled(name, &types)
@@ -1414,7 +849,8 @@ fn no_match_spelled(name: &str, types: &str) -> Error {
         .chain(JSONED)
         .chain(brew_functions_scalar::signature::candidates())
         .chain(brew_functions_scalar::family_signature::CANDIDATES)
-        .chain(brew_functions_nested::signature::CANDIDATES);
+        .chain(brew_functions_nested::signature::CANDIDATES)
+        .chain(brew_functions_aggregate::signature::CANDIDATES);
     if let Some((_, overloads)) = known.find(|(entry, _)| *entry == name) {
         message.push_str("\n\tCandidate functions:");
         for overload in *overloads {
@@ -1593,17 +1029,6 @@ fn leading(count: usize, first: Fixed, arguments: &[LogicalType]) -> Vec<Logical
     cast_to
 }
 
-fn accumulator(ty: &LogicalType) -> LogicalType {
-    match ty {
-        _ if ty.is_integer() => LogicalType::HugeInt,
-        LogicalType::Float => LogicalType::Double,
-        LogicalType::Decimal { scale, .. } => {
-            LogicalType::Decimal { width: MAX_DECIMAL_WIDTH, scale: *scale }
-        }
-        _ => ty.clone(),
-    }
-}
-
 fn promote_all(name: &str, arguments: &[LogicalType]) -> Result<LogicalType> {
     // Only reachable for a signature whose arity allows no arguments and whose shape promotes,
     // which is a combination the table does not contain and which the test below holds it to.
@@ -1629,30 +1054,9 @@ fn promote_all(name: &str, arguments: &[LogicalType]) -> Result<LogicalType> {
     Ok(common)
 }
 
-/// What the elements of a list written out in a query meet at.
-///
-/// Promotion is the same rule [`promote_all`] uses and the two differences are both about the
-/// untyped null. A list of nothing but nulls stays a list of the null type, because `typeof([NULL])`
-/// on the pin is `"NULL"[]` rather than `INTEGER[]`, and a list of no items at all is the same thing
-/// for the same reason. Everywhere else an untyped null has to land on a type the executor can hold
-/// a vector of, and here the vector is the list rather than the element.
-///
-/// The message is the one the binder printed for a list that would not reconcile before a list was a
-/// call, so the bracket and the written name say the same sentence. It is not the pin's sentence:
-/// the pin reports a template type it could not deduce and names the literal types it inferred along
-/// the way, which needs a notion of a literal type that brew does not have. See #1338.
-fn list_element(arguments: &[LogicalType]) -> Result<LogicalType> {
-    let mut element = LogicalType::Null;
-    for ty in arguments {
-        element = element.promote(ty).ok_or_else(|| {
-            Error::binder(format!("Cannot mix values of type {element} and type {ty} in a list"))
-        })?;
-    }
-    Ok(element)
-}
-
 fn entries() -> impl Iterator<Item = &'static Entry> {
     static MIGRATED: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
+    static AGGREGATE: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
     static NESTED: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
     static FAMILY: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
     TABLE
@@ -1722,6 +1126,33 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
                                 }
                             },
                             shape: Shape::Nested(at),
+                            numeric_only: d.numeric_only,
+                        })
+                        .collect()
+                })
+                .iter(),
+        )
+        .chain(
+            AGGREGATE
+                .get_or_init(|| {
+                    brew_functions_aggregate::signature::definitions()
+                        .iter()
+                        .enumerate()
+                        .map(|(at, d)| Entry {
+                            name: d.name,
+                            kind: FunctionKind::Aggregate,
+                            arity: match d.arity {
+                                brew_functions_aggregate::signature::Arity::Exactly(n) => {
+                                    Arity::Exactly(n)
+                                }
+                                brew_functions_aggregate::signature::Arity::Between(a, b) => {
+                                    Arity::Between(a, b)
+                                }
+                                brew_functions_aggregate::signature::Arity::OneOf(ns) => {
+                                    Arity::OneOf(ns)
+                                }
+                            },
+                            shape: Shape::Aggregate(at),
                             numeric_only: d.numeric_only,
                         })
                         .collect()
@@ -1802,6 +1233,7 @@ pub fn function_rows() -> Vec<FunctionRow> {
         .chain(brew_functions_scalar::signature::aliases())
         .chain(brew_functions_scalar::family_signature::ALIASES)
         .chain(brew_functions_nested::signature::ALIASES)
+        .chain(brew_functions_aggregate::signature::ALIASES)
     {
         let mut aliased: Vec<FunctionRow> = rows
             .iter()
@@ -1877,10 +1309,8 @@ impl Fixed {
     const fn name(self) -> &'static str {
         match self {
             Self::Boolean => "BOOLEAN",
-            Self::UInteger => "UINTEGER",
             Self::BigInt => "BIGINT",
             Self::UBigInt => "UBIGINT",
-            Self::HugeInt => "HUGEINT",
             Self::Double => "DOUBLE",
             Self::Varchar => "VARCHAR",
             Self::TimeTz => "TIME WITH TIME ZONE",
@@ -1898,12 +1328,6 @@ const SAME: &str = "T";
 /// arguments decide in a way no name can say.
 const ANY: &str = "ANY";
 
-/// A list of the type variable, which is what a list constructor gives back.
-const SAME_LIST: &str = "T[]";
-
-/// A list of the untyped null, which is what a list constructor with nothing in it gives back.
-const NULL_LIST: &str = "\"NULL\"[]";
-
 /// A list whose element type the call decides and that is not tied to the other arguments.
 const ANY_LIST: &str = "ANY[]";
 
@@ -1919,30 +1343,7 @@ impl Shape {
             (0..count).map(|at| if at < taken { first } else { rest }).collect::<Vec<_>>()
         };
         match self {
-            Self::Nested(at) => brew_functions_nested::signature::definitions()[at].declared(count),
-            Self::Family(at) => {
-                brew_functions_scalar::family_signature::definitions()[at].declared(count)
-            }
-            Self::Migrated(at) => {
-                brew_functions_scalar::signature::definitions()[at].declared(count)
-            }
-            // Promoting says `T` and the result is that same `T`, exactly.
-            Self::Promoted | Self::PromotedToFirst | Self::Bitwise => (all(SAME), SAME),
-            // Promoting and then moving: a decimal product is as wide as both operands, a decimal
-            // quotient is a double, a decimal sum gains a carry digit and an integer sum widens to
-            // the accumulator. The arguments still meet at one type and the result is no longer it.
-            Self::Accumulated => (all(SAME), ANY),
-            Self::PromotedTo(fixed) => (all(SAME), fixed.name()),
-            // The floor is what a shape that widens is declared as, which is the overload upstream
-            // lists first and the one a call with nothing to say about its arguments lands on.
-            Self::FixedTo(from, to) | Self::Widened(from, to) => (all(from.name()), to.name()),
-            Self::AnyTo(fixed) => (all(ANY), fixed.name()),
-            Self::LeadingFixedTo(taken, first, to) => {
-                (leading(taken, first.name(), ANY), to.name())
-            }
-            // A subscript takes a string or a list and a whole number, and the whole number is not
-            // cast to one, which is why it is spelled out rather than left as `ANY`.
-            Self::ValueThenCountThenValue(spelled) => {
+            Self::PositionalWindowValue(spelled) => {
                 let names = (0..count)
                     .map(|at| match at {
                         0 => spelled.name(),
@@ -1952,31 +1353,35 @@ impl Shape {
                     .collect();
                 (names, spelled.name())
             }
-            // One `ANY` in and one `ANY` out, which is the pin's row for `fill` and is the whole of
-            // what it declares.
+            Self::Promoted | Self::PromotedToFirst => (all(SAME), SAME),
+            Self::Aggregate(at) => {
+                brew_functions_aggregate::signature::definitions()[at].declared(count)
+            }
+            Self::Nested(at) => brew_functions_nested::signature::definitions()[at].declared(count),
+            Self::Family(at) => {
+                brew_functions_scalar::family_signature::definitions()[at].declared(count)
+            }
+            Self::Migrated(at) => {
+                brew_functions_scalar::signature::definitions()[at].declared(count)
+            }
+            // Promoting says `T` and the result is that same `T`, exactly.
+            Self::FixedTo(from, to) | Self::Widened(from, to) => (all(from.name()), to.name()),
+            Self::AnyTo(fixed) => (all(ANY), fixed.name()),
+            Self::LeadingFixedTo(taken, first, to) => {
+                (leading(taken, first.name(), ANY), to.name())
+            }
+            // A subscript takes a string or a list and a whole number, and the whole number is not
+            // cast to one, which is why it is spelled out rather than left as `ANY`.
             Self::AsGiven | Self::Retyped => (all(ANY), ANY),
             // One overload with an `ANY` return, which is the pin's row for it. The name decides
             // the type and a name is not something a signature can hold.
             // A list of what the arguments meet at, and a list of the null type when there are no
             // arguments to meet. Both rows are the pin's, which carries the two of them for this
             // name and nothing in between.
-            Self::Listed => (all(SAME), if count == 0 { NULL_LIST } else { SAME_LIST }),
-            // The pin's one row, whose length is not in the name any more than a width is.
             Self::Ranged => (all("BIGINT"), "BIGINT[]"),
             // The pin has a row per value type, each with a DOUBLE fraction and a DOUBLE[] twin, and
             // one row here stands for all of them.
-            Self::Discrete | Self::Continuous => (leading(1, ANY, "DOUBLE"), ANY),
-            Self::Sampled => ([ANY, "DOUBLE", "INTEGER"][..count.min(3)].to_vec(), ANY),
-            Self::Digested => (vec![ANY, "FLOAT"], ANY),
-            Self::Topped => (vec![ANY, "BIGINT"], ANY_LIST),
-            Self::Plotted => (vec!["DOUBLE", "DOUBLE", "BIGINT"], ANY_LIST),
             Self::Binned => (vec!["BIGINT", "BIGINT", "BIGINT", "BOOLEAN"], ANY_LIST),
-            Self::Median | Self::Deviation => (all(ANY), ANY),
-            Self::Picked => (leading(2, ANY, "BIGINT"), ANY),
-            Self::Extreme if count == 2 => (vec![ANY, "BIGINT"], ANY_LIST),
-            Self::Extreme => (all(SAME), SAME),
-            Self::Histogram => (leading(1, ANY, ANY_LIST), "MAP"),
-            Self::Bits => (all(ANY), "BIT"),
         }
     }
 }
@@ -1998,6 +1403,7 @@ fn canonical(name: &str) -> &str {
         .chain(brew_functions_scalar::signature::aliases())
         .chain(brew_functions_scalar::family_signature::ALIASES)
         .chain(brew_functions_nested::signature::ALIASES)
+        .chain(brew_functions_aggregate::signature::ALIASES)
         .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
         .map_or(name, |(_, real)| *real)
 }
@@ -2016,24 +1422,7 @@ fn canonical(name: &str) -> &str {
 /// What that costs is the same thing every row below costs: the message names the canonical spelling
 /// and not the written one, so `list_slice(1, 2, 3)` says `array_slice` here where upstream says
 /// `list_slice`, exactly as `len(1)` says `length`.
-const ALIASES: &[(&str, &str)] = &[
-    ("mean", "avg"),
-    ("array_agg", "list"),
-    ("arbitrary", "first"),
-    ("stddev", "stddev_samp"),
-    ("variance", "var_samp"),
-    ("group_concat", "string_agg"),
-    ("quantile", "quantile_disc"),
-    ("argmin", "arg_min"),
-    ("countif", "count_if"),
-    ("kahan_sum", "fsum"),
-    ("sumkahan", "fsum"),
-    ("min_by", "arg_min"),
-    ("argmax", "arg_max"),
-    ("max_by", "arg_max"),
-    ("listagg", "string_agg"),
-    ("rank_dense", "dense_rank"),
-];
+const ALIASES: &[(&str, &str)] = &[("rank_dense", "dense_rank")];
 
 #[cfg(test)]
 mod tests {
@@ -2252,6 +1641,7 @@ mod tests {
             .chain(brew_functions_scalar::signature::aliases())
             .chain(brew_functions_scalar::family_signature::ALIASES)
             .chain(brew_functions_nested::signature::ALIASES)
+            .chain(brew_functions_aggregate::signature::ALIASES)
         {
             assert_eq!(canonical(alias), *real);
             assert_eq!(canonical(&alias.to_uppercase()), *real);
@@ -2270,6 +1660,7 @@ mod tests {
             .chain(brew_functions_scalar::signature::aliases())
             .chain(brew_functions_scalar::family_signature::ALIASES)
             .chain(brew_functions_nested::signature::ALIASES)
+            .chain(brew_functions_aggregate::signature::ALIASES)
         {
             assert!(
                 entries().any(|entry| entry.name == *real),
@@ -2541,9 +1932,18 @@ mod tests {
                             _ => LogicalType::Varchar,
                         }
                     }
+                    (_, Shape::Aggregate(at)) => {
+                        use brew_functions_aggregate::signature::Shape as A;
+                        match brew_functions_aggregate::signature::definitions()[at].shape {
+                            A::Widened(t, _) => t.ty(),
+                            A::Bitwise => LogicalType::Integer,
+                            _ if entry.numeric_only => LogicalType::Integer,
+                            _ => LogicalType::Varchar,
+                        }
+                    }
                     (_, Shape::Widened(argument, _)) => argument.ty(),
                     // Only lists go in, so it is asked with a list of the same string the rest are.
-                    (true, _) | (_, Shape::Bitwise) => LogicalType::Integer,
+                    (true, _) => LogicalType::Integer,
                     (false, _) => LogicalType::Varchar,
                 };
                 let mut arguments = match entry.shape {
@@ -2575,12 +1975,37 @@ mod tests {
                 let strings = || LogicalType::list(LogicalType::Varchar);
                 match entry.shape {
                     Shape::Ranged => arguments = vec![LogicalType::BigInt; count],
-                    Shape::Continuous | Shape::Deviation => {
+                    Shape::Aggregate(at)
+                        if matches!(
+                            brew_functions_aggregate::signature::definitions()[at].shape,
+                            brew_functions_aggregate::signature::Shape::Continuous
+                                | brew_functions_aggregate::signature::Shape::Deviation
+                        ) =>
+                    {
                         arguments = vec![LogicalType::Double; count];
                     }
-                    Shape::Digested => arguments = vec![LogicalType::Double, LogicalType::Float],
-                    Shape::Topped => arguments = vec![LogicalType::Double, LogicalType::BigInt],
-                    Shape::Plotted => {
+                    Shape::Aggregate(at)
+                        if matches!(
+                            brew_functions_aggregate::signature::definitions()[at].shape,
+                            brew_functions_aggregate::signature::Shape::Digested
+                        ) =>
+                    {
+                        arguments = vec![LogicalType::Double, LogicalType::Float]
+                    }
+                    Shape::Aggregate(at)
+                        if matches!(
+                            brew_functions_aggregate::signature::definitions()[at].shape,
+                            brew_functions_aggregate::signature::Shape::Topped
+                        ) =>
+                    {
+                        arguments = vec![LogicalType::Double, LogicalType::BigInt]
+                    }
+                    Shape::Aggregate(at)
+                        if matches!(
+                            brew_functions_aggregate::signature::definitions()[at].shape,
+                            brew_functions_aggregate::signature::Shape::Plotted
+                        ) =>
+                    {
                         arguments =
                             vec![LogicalType::Double, LogicalType::Double, LogicalType::BigInt];
                     }
@@ -2592,7 +2017,12 @@ mod tests {
                             LogicalType::Boolean,
                         ];
                     }
-                    Shape::Sampled => {
+                    Shape::Aggregate(at)
+                        if matches!(
+                            brew_functions_aggregate::signature::definitions()[at].shape,
+                            brew_functions_aggregate::signature::Shape::Sampled
+                        ) =>
+                    {
                         arguments = vec![LogicalType::Double; count];
                         if count == 3 {
                             arguments[2] = LogicalType::Integer;
@@ -2654,8 +2084,20 @@ mod tests {
                     _ if entry.name == "timezone" && count == 2 => {
                         arguments[1] = LogicalType::Timestamp;
                     }
-                    Shape::Histogram if count == 2 => arguments[1] = strings(),
-                    Shape::Bits => {
+                    Shape::Aggregate(at)
+                        if matches!(
+                            brew_functions_aggregate::signature::definitions()[at].shape,
+                            brew_functions_aggregate::signature::Shape::Histogram
+                        ) && count == 2 =>
+                    {
+                        arguments[1] = strings()
+                    }
+                    Shape::Aggregate(at)
+                        if matches!(
+                            brew_functions_aggregate::signature::definitions()[at].shape,
+                            brew_functions_aggregate::signature::Shape::Bits
+                        ) =>
+                    {
                         arguments = match entry.name {
                             "bitstring_agg" => vec![LogicalType::Integer; count],
                             "bit_position" => vec![LogicalType::Bit; count],
@@ -2712,8 +2154,8 @@ mod tests {
     #[test]
     fn nothing_that_promotes_accepts_no_arguments() {
         for entry in entries() {
-            let promotes =
-                matches!(entry.shape, Shape::Promoted | Shape::PromotedTo(_) | Shape::Accumulated);
+            let promotes = matches!(entry.shape, Shape::Promoted)
+                || matches!(entry.shape, Shape::Aggregate(at) if brew_functions_aggregate::signature::definitions()[at].computes_variant());
             assert!(
                 !(promotes && entry.arity.least() == 0),
                 "{} promotes over its arguments and takes none",

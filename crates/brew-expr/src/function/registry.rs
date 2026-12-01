@@ -1,8 +1,8 @@
 //! Function identities, registration leases and immutable registry views.
 
 use super::{
-    AggregateFunction, FunctionDescriptor, FunctionKind, NullBehavior, ScalarFunction,
-    ScalarFunctionFactory, Signature, WindowFunction, Written,
+    AggregateFunction, AggregateFunctionFactory, FunctionDescriptor, FunctionKind, NullBehavior,
+    ScalarFunction, ScalarFunctionFactory, Signature, WindowFunction, Written,
 };
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::Vector;
@@ -71,6 +71,13 @@ impl Registration<FunctionImplementation> {
         match &self.implementation {
             FunctionImplementation::Scalar(f) => Ok(f.as_ref()),
             _ => Err(Error::internal("non-scalar registration used as a scalar")),
+        }
+    }
+    /// The selected aggregate contract, retained independently of registry changes.
+    pub fn aggregate(&self) -> Result<&dyn AggregateFunction> {
+        match &self.implementation {
+            FunctionImplementation::Aggregate(f) => Ok(f.as_ref()),
+            _ => Err(Error::internal("non-aggregate registration used as an aggregate")),
         }
     }
     /// Retain identity and semantic metadata while preparing query-local implementation state.
@@ -295,6 +302,7 @@ impl<T> Registry<T> {
 pub struct FunctionRegistry {
     exact: Registry<FunctionImplementation>,
     factories: Arc<BTreeMap<String, Arc<Factory>>>,
+    aggregates: Arc<BTreeMap<String, Arc<AggregateFactory>>>,
     version: u64,
 }
 #[derive(Debug)]
@@ -303,11 +311,18 @@ struct Factory {
     implementation: Arc<dyn ScalarFunctionFactory>,
     bound: std::sync::Mutex<Vec<BoundFunction>>,
 }
+#[derive(Debug)]
+struct AggregateFactory {
+    version: u64,
+    implementation: Arc<dyn AggregateFunctionFactory>,
+    bound: std::sync::Mutex<Vec<(String, BoundFunction)>>,
+}
 /// Snapshot of exact overloads and final-signature factories. Binding is never a row operation.
 #[derive(Debug, Clone, Default)]
 pub struct FunctionView {
     exact: RegistryView<FunctionImplementation>,
     factories: Arc<BTreeMap<String, Arc<Factory>>>,
+    aggregates: Arc<BTreeMap<String, Arc<AggregateFactory>>>,
     version: u64,
 }
 impl PartialEq for FunctionView {
@@ -315,6 +330,7 @@ impl PartialEq for FunctionView {
         self.version == other.version
             && self.exact == other.exact
             && Arc::ptr_eq(&self.factories, &other.factories)
+            && Arc::ptr_eq(&self.aggregates, &other.aggregates)
     }
 }
 impl FunctionView {
@@ -324,7 +340,9 @@ impl FunctionView {
     }
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
-        self.exact.contains(name) || self.factories.contains_key(normalized_name(name).as_ref())
+        self.exact.contains(name)
+            || self.factories.contains_key(normalized_name(name).as_ref())
+            || self.aggregates.contains_key(normalized_name(name).as_ref())
     }
     /// A concrete registered overload name, before builtin SQL/context binding rules run.
     #[must_use]
@@ -386,6 +404,52 @@ impl FunctionView {
         })))
     }
 
+    /// Bind final aggregate types once. Ordering/export spellings are part of the cache key.
+    pub fn bind_aggregate(
+        &self,
+        name: &str,
+        signature: &Signature,
+        execution_name: &str,
+    ) -> Result<Option<BoundFunction>> {
+        let Some(factory) = self.aggregates.get(normalized_name(name).as_ref()) else {
+            return Ok(None);
+        };
+        let mut cache = factory
+            .bound
+            .lock()
+            .map_err(|_| Error::internal("aggregate factory cache poisoned"))?;
+        if let Some((_, bound)) =
+            cache.iter().find(|(n, b)| n == execution_name && b.descriptor.signature == *signature)
+        {
+            return Ok(Some(bound.clone()));
+        }
+        let Some(binding) = factory.implementation.bind(signature, execution_name)? else {
+            return Ok(None);
+        };
+        if binding.descriptor.kind != FunctionKind::Aggregate
+            || binding.descriptor.signature != *signature
+        {
+            return Err(Error::internal(
+                "aggregate factory returned an incorrect signature or kind",
+            ));
+        }
+        if !binding.descriptor.parallel_safe
+            || !binding.descriptor.retry_safe
+            || binding.descriptor.side_effects
+        {
+            return Err(Error::binder(
+                "aggregate execution requires parallel-safe, retry-safe functions without side effects",
+            ));
+        }
+        let bound = Arc::new(Registration {
+            id: next_id()?,
+            version: factory.version,
+            descriptor: binding.descriptor,
+            implementation: FunctionImplementation::Aggregate(binding.implementation),
+        });
+        cache.push((execution_name.to_owned(), bound.clone()));
+        Ok(Some(bound))
+    }
     /// Specialize a registered factory once, after all signature-dependent binder adjustments.
     pub fn bind_scalar(&self, name: &str, signature: &Signature) -> Result<Option<BoundFunction>> {
         let Some(factory) = self.factories.get(normalized_name(name).as_ref()) else {
@@ -425,7 +489,7 @@ impl FunctionView {
 impl From<RegistryView<FunctionImplementation>> for FunctionView {
     fn from(exact: RegistryView<FunctionImplementation>) -> Self {
         let version = exact.version();
-        Self { exact, factories: Arc::default(), version }
+        Self { exact, factories: Arc::default(), aggregates: Arc::default(), version }
     }
 }
 fn next_id() -> Result<FunctionId> {
@@ -444,10 +508,10 @@ impl FunctionRegistry {
         Ok(())
     }
     fn check_factory_conflicts(&self, descriptor: &FunctionDescriptor) -> Result<()> {
-        if std::iter::once(&descriptor.name)
-            .chain(&descriptor.aliases)
-            .any(|name| self.factories.contains_key(normalized_name(name).as_ref()))
-        {
+        if std::iter::once(&descriptor.name).chain(&descriptor.aliases).any(|name| {
+            self.factories.contains_key(normalized_name(name).as_ref())
+                || self.aggregates.contains_key(normalized_name(name).as_ref())
+        }) {
             return Err(Error::binder("function registration conflicts with a builtin family"));
         }
         Ok(())
@@ -483,15 +547,44 @@ impl FunctionRegistry {
         Ok(())
     }
 
+    /// Register a family-owned final-signature aggregate factory and its SQL aliases atomically.
+    pub fn register_aggregate_factory(
+        &mut self,
+        names: &[&str],
+        implementation: Arc<dyn AggregateFunctionFactory>,
+    ) -> Result<()> {
+        let normalized: BTreeSet<_> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+        if normalized.is_empty()
+            || normalized.len() != names.len()
+            || normalized.iter().any(|n| {
+                n.is_empty() || n.starts_with("__brew_registered_") || self.view().contains(n)
+            })
+        {
+            return Err(Error::binder(
+                "empty, repeated, reserved or conflicting aggregate factory name",
+            ));
+        }
+        self.advance()?;
+        let factory = Arc::new(AggregateFactory {
+            version: self.version,
+            implementation,
+            bound: std::sync::Mutex::new(Vec::new()),
+        });
+        for name in normalized {
+            Arc::make_mut(&mut self.aggregates).insert(name, factory.clone());
+        }
+        Ok(())
+    }
     #[must_use]
     pub fn view(&self) -> FunctionView {
         FunctionView {
             exact: self.exact.view(),
             factories: self.factories.clone(),
+            aggregates: self.aggregates.clone(),
             version: self.version,
         }
     }
-    /// Register a local aggregate contract. Executable aggregate migration is owned by R09.
+    /// Register an exact local aggregate contract. Extension executor admission is separate.
     pub fn register_aggregate(
         &mut self,
         descriptor: FunctionDescriptor,

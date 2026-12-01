@@ -1701,10 +1701,6 @@ pub fn temporal(name: &str, arguments: &[LogicalType]) -> Option<(Vec<LogicalTyp
         ) => kept(BigInt),
         // A date or a timestamp can be one of the two infinities, so these read it as it is.
         ("isinf" | "isfinite", [Date | Timestamp | TimestampTz]) => kept(LogicalType::Boolean),
-        // The pin averages these in their own type, and a date through a timestamp, which is the
-        // overload it casts a date to.
-        ("avg", [Interval | Time | TimeTz | Timestamp | TimestampTz]) => kept(arguments[0].clone()),
-        ("avg", [Date]) => Some((vec![Timestamp], Timestamp)),
         ("+" | "-", [Date | Timestamp, Interval]) | ("+", [Interval, Date | Timestamp]) => {
             kept(Timestamp)
         }

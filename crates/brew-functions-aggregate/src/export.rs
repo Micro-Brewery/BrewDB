@@ -15,8 +15,8 @@ use brew_common::{Error, Field, LogicalType, Result, StateType, Value};
 
 use super::{Accumulator, State, exactly, mean_bits, mean_real, ordered_name};
 use crate::general::General;
-use crate::number::{approximate, integral};
 use crate::statistics::{Moment, Paired, Pairing, Powers};
+use brew_functions_common::number::{approximate, integral};
 
 /// What an aggregate's name ends with when its call exports its state.
 pub const EXPORTED: &str = " EXPORT_STATE";
@@ -238,11 +238,7 @@ impl Merge {
 }
 
 /// `finalize` or `combine` on one row, or `None` for any other name.
-pub(crate) fn state_call(
-    name: &str,
-    args: &[Value],
-    returns: &LogicalType,
-) -> Result<Option<Value>> {
+pub fn state_call(name: &str, args: &[Value], returns: &LogicalType) -> Result<Option<Value>> {
     if let Some(rest) = name.strip_prefix(FINALIZE) {
         let words = rest.trim_start().split_once(' ');
         let (Some((scale, function)), [value, constants @ ..]) = (words, args) else {

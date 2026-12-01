@@ -6970,18 +6970,19 @@ impl<'a> Binder<'a> {
             let arguments = columns[..given].to_vec();
             // An ordered call keeps its rows until the end whatever the aggregate is, so its state
             // is those rows, though the aggregate still has to be one that has a state at all.
-            let mut layout = brew_kernels::state_layout(resolved.name, &arguments, &ty)?;
+            let mut layout =
+                brew_functions_aggregate::state_layout(resolved.name, &arguments, &ty)?;
             if !order.is_empty() {
-                layout = brew_kernels::ordered_layout(&columns);
+                layout = brew_functions_aggregate::ordered_layout(&columns);
             }
             columns.truncate(given);
-            let from = brew_kernels::state_constants(resolved.name);
+            let from = brew_functions_aggregate::state_constants(resolved.name);
             let mut constants = Vec::with_capacity(given);
             for (at, &arg) in cast[..given].iter().enumerate() {
                 constants.push(if at >= from { fold::value_of(&self.plan, arg)? } else { None });
             }
             ty = LogicalType::aggregate_state(resolved.name, columns, ty, layout, constants, order);
-            name.push_str(brew_kernels::EXPORTED);
+            name.push_str(brew_functions_aggregate::EXPORTED);
         }
         // PostgreSQL takes the mean of an integer or a decimal as a `numeric`: `int8_avg` and
         // `numeric_avg` divide the exact sum by the count with `numeric_div`. The sum and the count
@@ -7115,8 +7116,8 @@ impl<'a> Binder<'a> {
         filter: Option<ExprRef>,
         ty: LogicalType,
     ) -> Result<ExprRef> {
+        let name = self.aggregate_name(name, args, &ty)?;
         let args = self.plan.add_expr_list(args);
-        let name = self.plan.intern(name);
         let call = self.plan.add_expr(Expr::Aggregate { name, args, distinct, filter }, ty.clone());
         let existing = self.aggregation.as_ref().map(|held| held.aggregates.clone());
         let existing = existing.unwrap_or_default();
@@ -7362,7 +7363,7 @@ impl<'a> Binder<'a> {
         if order.is_empty() {
             return (name.to_string(), Vec::new());
         }
-        (brew_kernels::ordered_name(name, given, &order), order)
+        (brew_functions_aggregate::ordered_name(name, given, &order), order)
     }
 
     // ----------------------------------------------------------------- windows
@@ -7595,17 +7596,19 @@ impl<'a> Binder<'a> {
             let argument = self.checked_cast_to(argument, &summed.arguments[0], false)?;
             let args = self.plan.add_expr_list(&[argument]);
             let order = self.plan.add_sort_keys(&[]);
-            let mut columns =
+            let columns =
                 [("sum", summed.returns), ("count", LogicalType::BigInt)].map(|(name, ty)| {
-                    let name = self.plan.intern(name);
+                    let name = self.aggregate_name(name, &[argument], &ty)?;
                     let window = Expr::Window { name, args, distinct, filter, ignore_nulls, order };
                     let call = self.plan.add_expr(window, ty.clone());
                     let keys = (parts.partition.clone(), parts.order.clone(), parts.frame);
                     let at = self.window_run(ast, spec, keys, call);
                     let index = self.windows.last().expect("the run was just filed").index;
                     let column = self.column(index, at, ty);
-                    self.cast_to(column, &LogicalType::Numeric)
+                    Ok::<_, Error>(self.cast_to(column, &LogicalType::Numeric))
                 });
+            let [left, right] = columns;
+            let mut columns = [left?, right?];
             // A frame with no values has a null sum and a count of zero, and its mean is null.
             columns[1] = self.zero_to_null(columns[1]);
             return self.call("/", columns.to_vec());
@@ -7619,10 +7622,14 @@ impl<'a> Binder<'a> {
             self.lttb_points(cast[2])?;
         }
         let name = top_values(resolved.name, &mut cast);
+        let ty = resolved.returns;
+        let name = if resolved.kind == FunctionKind::Aggregate {
+            self.aggregate_name(name, &cast, &ty)?
+        } else {
+            self.plan.intern(name)
+        };
         let args = self.plan.add_expr_list(&cast);
         let order = self.plan.add_sort_keys(&parts.inner);
-        let name = self.plan.intern(name);
-        let ty = resolved.returns;
         let call = self.plan.add_expr(
             Expr::Window { name, args, distinct, filter, ignore_nulls, order },
             ty.clone(),

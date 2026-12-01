@@ -18,7 +18,7 @@ Map lookups still insert casts in the binder, including the existing asymmetric 
 
 ## Collection aggregates and lambdas
 
-list_aggr owns the collection definition in nested and receives a narrow ListAggregate capability during instance assembly. The provider owns aggregate state, update_runs/update_scattered and finalization. One capability call processes a batch; it does not introduce virtual dispatch per child element. Until aggregate migration, the existing provider is in brew-kernels/list_aggregate.rs. The aggregate stage can replace that assembly without making nested depend on kernels.
+list_aggr owns the collection definition in nested and receives a narrow ListAggregate capability during instance assembly. The provider owns aggregate state, update_runs/update_scattered and finalization. One capability call processes a batch; it does not introduce virtual dispatch per child element. The capability contract lives in brew-expr/function/list_aggregate.rs. Engine supplies the brew-functions-aggregate provider; nested depends on the shared contract and has no implementation dependency on aggregate.
 
 LambdaFunction receives typed argument vectors, an input Chunk and a prepared body callback. Nested owns transform/filter batching, child gathering, element positions, reduction order and invocation semantics. brew-exec retains body/schema preparation and capture bindings; binder retains SQL syntax, parameter types and error placement. Canonical higher-order names and aliases live with nested computation. This contract does not add a user-defined higher-order function registry; common bound-expression and semantic catalog consolidation remains separate work.
 
@@ -32,7 +32,7 @@ Random array callbacks retain the existing single evaluation for a constant batc
 
 JSON document functions remain in the scalar JSON modules. VARCHAR or JSON inputs are parsed as JSON documents; to_json/from_json are serialization and conversion even when a native collection participates. Native VARIANT operations belong to nested. JSON table expansion remains a table-function responsibility.
 
-Scalar/table range and generate_series share a separate temporary series module with the existing calendar-step capability. Their generator ownership moves with table functions, independently of collection operators. Aggregate/window migration, common expression semantics and final removal of compatibility packages retain their scheduled stages. This change adds no distributed executor, runtime container or session crate.
+Scalar/table range and generate_series share a separate temporary series module with the existing calendar-step capability. Their generator ownership moves with table functions, independently of collection operators. Dedicated window migration, common expression semantics and final removal of compatibility packages retain their scheduled stages. This change adds no distributed executor, runtime container or session crate.
 
 ## Verification
 

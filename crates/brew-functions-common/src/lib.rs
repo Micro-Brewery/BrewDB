@@ -45,3 +45,7 @@ mod form;
 pub mod series;
 
 pub mod hash;
+
+pub mod arithmetic;
+pub mod formatting;
+pub mod interval;

@@ -41,7 +41,7 @@ use brew_common::{
     SqlState, TieOrder, Value,
 };
 use brew_functions::resolve;
-use brew_kernels::Accumulator;
+use brew_functions_aggregate::Accumulator;
 use brew_pipeline::{Lease, Progress, Sink};
 use brew_plan::{
     ColumnBinding, Expr, ExprRef, Plan, Slice, SortKey, WindowBound, WindowExclude, WindowFrame,

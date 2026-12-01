@@ -22,11 +22,11 @@ use std::cmp::Ordering;
 
 use brew_common::{Error, LogicalType, Result, SqlState, StateKey, Value};
 
-use crate::compare::{float_order, order, order_with_nulls};
-use crate::datetime::{combine, scaled};
-use crate::number::approximate;
-use crate::printf::printf;
 use crate::quantile::Held;
+use brew_functions_common::compare::{float_order, order, order_with_nulls};
+use brew_functions_common::formatting::general as general_float;
+use brew_functions_common::interval::{combine, scaled};
+use brew_functions_common::number::approximate;
 
 /// What a PostgreSQL ordered-set call answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,11 +304,10 @@ fn share(fraction: &Value) -> Result<f64> {
         return Ok(share);
     }
     // PostgreSQL's own `%g` spells the values that are not numbers as words.
-    let written = match printf("%g", &[Value::Double(share)])? {
+    let written = match share {
         _ if share.is_nan() => "NaN".to_string(),
         _ if share.is_infinite() => if share > 0.0 { "Infinity" } else { "-Infinity" }.to_string(),
-        Value::Varchar(text) => text.to_string(),
-        other => other.to_string(),
+        _ => general_float(share, 6),
     };
     Err(Error::out_of_range(format!("percentile value {written} is not between 0 and 1"))
         .state(SqlState::NUMERIC_VALUE_OUT_OF_RANGE))

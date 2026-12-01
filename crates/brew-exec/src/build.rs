@@ -49,7 +49,7 @@ use std::sync::Arc;
 use brew_catalog::{Catalog, CodedRows, Parent, QualifiedName, Table};
 use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result, Rule, Session, Value};
 use brew_functions::TableFunction;
-use brew_kernels::Accumulator;
+use brew_functions_aggregate::Accumulator;
 use brew_metrics::{Counters, Driver, Report};
 use brew_parquet::{Bound, Op};
 use brew_pipeline::{

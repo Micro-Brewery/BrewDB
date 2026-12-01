@@ -5,7 +5,7 @@
 //! far had the same one. `float8_regr_accum` updates them in the steps of Youngs and Cramer, and it
 //! leaves a sum of squares at an exact zero while its side stays the same, so that `corr` of a
 //! constant column is null rather than a quotient of rounding errors. The pin keeps the states of
-//! [`crate::statistics`] and answers NaN there. The binder gives a PostgreSQL session the names of
+//! `statistics` and answers NaN there. The binder gives a PostgreSQL session the names of
 //! these states, which are the names of PostgreSQL's final functions.
 //!
 //! A query can call `float8_regr_accum` and `float8_regr_combine` on a state written as a
@@ -13,16 +13,16 @@
 
 use brew_common::{Error, Result, Value};
 
-use crate::pgmath::overflow;
 use crate::pgvariance::{transition, transition_of};
+use brew_functions_common::arithmetic::pg_overflow as overflow;
 
 /// The C functions of this module that a call reaches, sorted.
-pub(crate) const SOURCES: &[&str] = &["float8_regr_accum", "float8_regr_combine"];
+pub const SOURCES: &[&str] = &["float8_regr_accum", "float8_regr_combine"];
 
 /// The value of a call of `float8_regr_accum` or `float8_regr_combine` outside an aggregate, or
 /// `None` for another C function. A finite sum that overflows is an error here and not at an
 /// answer.
-pub(crate) fn call(src: &str, args: &[Value]) -> Result<Option<Value>> {
+pub fn call(src: &str, args: &[Value]) -> Result<Option<Value>> {
     let state = match (src, args) {
         ("float8_regr_accum", [state, Value::Double(y), Value::Double(x)]) => {
             let mut state = FloatPairs::read(state, src)?;

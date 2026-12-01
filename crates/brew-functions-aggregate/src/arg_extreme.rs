@@ -23,9 +23,9 @@
 
 use brew_common::{Error, LogicalType, Result, Value};
 
-use crate::compare::{extreme_order, float_order};
-use crate::number::integral;
 use crate::quantile::{Column, Whole};
+use brew_functions_common::compare::{extreme_order, float_order};
+use brew_functions_common::number::integral;
 
 /// The largest `n` the pin takes.
 const MOST: i64 = 1_000_000;
