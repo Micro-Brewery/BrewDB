@@ -1,7 +1,7 @@
 //! The advisory locks of PostgreSQL, which `pg_advisory_lock` and the functions with it take and
 //! release.
 //!
-//! The table is one for the process, as the lock table of PostgreSQL is one for the server. A
+//! Each server or embedding scope owns a Locks instance. A
 //! session is known by its backend number, which the server gives to the engine in
 //! [`crate::session::Postgres`] and the binder gives to the kernel as an argument. A kernel knows
 //! nothing about sessions, so this is the place where both of them can see the locks, for the
@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::{Cancel, Error, ErrorCode, Result, SqlState};
@@ -111,7 +111,7 @@ struct Hold {
     transaction: u32,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct Table {
     held: HashMap<Key, Vec<Hold>>,
     /// The request that each waiting session waits for.
@@ -157,7 +157,6 @@ impl Table {
             Level::Session => holds[at].session += 1,
             Level::Transaction => {
                 holds[at].transaction += 1;
-                TRANSACTION_HOLDS.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -207,89 +206,191 @@ impl Table {
     }
 }
 
-struct Locks {
+/// Advisory locks and cancellation registrations owned by one server or embedding scope.
+/// Equal backend numbers in different scopes never refer to the same session.
+#[derive(Debug, Default)]
+pub struct Locks {
     table: Mutex<Table>,
-    /// Signaled when a lock is released.
     freed: Condvar,
+    transaction_holds: AtomicUsize,
+    warnings: AtomicUsize,
 }
 
-/// How many locks of the transaction level all the sessions hold, and how many warnings wait for
-/// the server. The server looks at both after each statement, and with no such lock and no such
-/// warning it does not take the mutex of the table.
-static TRANSACTION_HOLDS: AtomicUsize = AtomicUsize::new(0);
-static WARNINGS: AtomicUsize = AtomicUsize::new(0);
+impl Locks {
+    fn table(&self) -> MutexGuard<'_, Table> {
+        self.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
-static LOCKS: LazyLock<Locks> =
-    LazyLock::new(|| Locks { table: Mutex::new(Table::default()), freed: Condvar::new() });
+    /// Gives the cancel flag of a session, which stops the wait of `pg_advisory_lock` as it stops a
+    /// statement.
+    pub fn register(&self, owner: i32, cancel: Cancel) {
+        self.table().cancels.insert(owner, cancel);
+    }
 
-fn table() -> MutexGuard<'static, Table> {
-    LOCKS.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+    /// The cancel flag of a session, which [`Self::register`] gave, for another wait that has to stop with
+    /// the statement, such as `pg_sleep`.
+    #[must_use]
+    pub fn cancel_of(&self, owner: i32) -> Option<Cancel> {
+        self.table().cancels.get(&owner).cloned()
+    }
 
-/// Gives the cancel flag of a session, which stops the wait of `pg_advisory_lock` as it stops a
-/// statement.
-pub fn register(owner: i32, cancel: Cancel) {
-    table().cancels.insert(owner, cancel);
-}
-
-/// The cancel flag of a session, which [`register`] gave, for another wait that has to stop with
-/// the statement, such as `pg_sleep`.
-#[must_use]
-pub fn cancel_of(owner: i32) -> Option<Cancel> {
-    table().cancels.get(&owner).cloned()
-}
-
-/// Takes a lock, and waits until no other session blocks it.
-///
-/// # Errors
-///
-/// `55P03` when the wait is longer than `timeout`, `40P01` when the wait is part of a deadlock,
-/// and the interrupt error when the statement is cancelled.
-pub fn lock(request: &Request, timeout: Option<Duration>) -> Result<()> {
-    let started = Instant::now();
-    let mut table = table();
-    let mut looked = false;
-    loop {
-        if table.blockers(&request.key, request.owner, request.mode).is_empty() {
-            table.waiting.remove(&request.owner);
-            table.grant(request);
-            return Ok(());
-        }
-        table.waiting.insert(request.owner, (request.key, request.mode));
-        let stop = |table: &mut Table, error: Error| {
-            table.waiting.remove(&request.owner);
-            Err(error)
-        };
-        if let Some(cancel) = table.cancels.get(&request.owner)
-            && let Err(error) = cancel.check()
-        {
-            return stop(&mut table, error);
-        }
-        let waited = started.elapsed();
-        if timeout.is_some_and(|timeout| waited >= timeout) {
-            let error =
-                Error::new(ErrorCode::Transaction, "canceling statement due to lock timeout")
-                    .state(SqlState::LOCK_NOT_AVAILABLE);
-            return stop(&mut table, error);
-        }
-        if !looked && waited >= DEADLOCK_TIMEOUT {
-            looked = true;
-            if let Some(path) = table.deadlock(request.owner) {
-                return stop(&mut table, deadlock(&path));
+    /// Takes a lock, and waits until no other session blocks it.
+    ///
+    /// # Errors
+    ///
+    /// `55P03` when the wait is longer than `timeout`, `40P01` when the wait is part of a deadlock,
+    /// and the interrupt error when the statement is cancelled.
+    pub fn lock(&self, request: &Request, timeout: Option<Duration>) -> Result<()> {
+        let started = Instant::now();
+        let mut table = self.table();
+        let mut looked = false;
+        loop {
+            if table.blockers(&request.key, request.owner, request.mode).is_empty() {
+                table.waiting.remove(&request.owner);
+                table.grant(request);
+                if request.level == Level::Transaction {
+                    self.transaction_holds.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(());
             }
+            table.waiting.insert(request.owner, (request.key, request.mode));
+            let stop = |table: &mut Table, error: Error| {
+                table.waiting.remove(&request.owner);
+                Err(error)
+            };
+            if let Some(cancel) = table.cancels.get(&request.owner)
+                && let Err(error) = cancel.check()
+            {
+                return stop(&mut table, error);
+            }
+            let waited = started.elapsed();
+            if timeout.is_some_and(|timeout| waited >= timeout) {
+                let error =
+                    Error::new(ErrorCode::Transaction, "canceling statement due to lock timeout")
+                        .state(SqlState::LOCK_NOT_AVAILABLE);
+                return stop(&mut table, error);
+            }
+            if !looked && waited >= DEADLOCK_TIMEOUT {
+                looked = true;
+                if let Some(path) = table.deadlock(request.owner) {
+                    return stop(&mut table, deadlock(&path));
+                }
+            }
+            let mut wait = POLL;
+            if let Some(timeout) = timeout {
+                wait = wait.min(timeout.saturating_sub(waited));
+            }
+            table = match self.freed.wait_timeout(table, wait) {
+                Ok((table, _)) => table,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
         }
-        let mut wait = POLL;
-        if let Some(timeout) = timeout {
-            wait = wait.min(timeout.saturating_sub(waited));
+    }
+
+    /// Takes a lock when no other session blocks it, and gives whether it did.
+    pub fn try_lock(&self, request: &Request) -> bool {
+        let mut table = self.table();
+        if !table.blockers(&request.key, request.owner, request.mode).is_empty() {
+            return false;
         }
-        table = match LOCKS.freed.wait_timeout(table, wait) {
-            Ok((table, _)) => table,
-            Err(poisoned) => poisoned.into_inner().0,
+        table.grant(request);
+        if request.level == Level::Transaction {
+            self.transaction_holds.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Releases a lock that the session holds at the session level once, and gives whether it held
+    /// one. A session that does not hold the lock gets the warning of PostgreSQL.
+    pub fn unlock(&self, owner: i32, key: &Key, mode: Mode) -> bool {
+        let mut table = self.table();
+        let held = table.held.get_mut(key).and_then(|holds| {
+            holds
+                .iter_mut()
+                .find(|hold| hold.owner == owner && hold.mode == mode && hold.session > 0)
+        });
+        let Some(hold) = held else {
+            let warning = format!("you don't own a lock of type {}", mode.name());
+            table.warnings.entry(owner).or_default().push(warning);
+            self.warnings.fetch_add(1, Ordering::Relaxed);
+            return false;
         };
+        hold.session -= 1;
+        if hold.session == 0 && hold.transaction == 0 {
+            table.release(|hold| hold.session > 0 || hold.transaction > 0);
+            self.freed.notify_all();
+        }
+        true
+    }
+
+    /// Releases the locks that the session holds at the session level, as `pg_advisory_unlock_all`.
+    pub fn unlock_all(&self, owner: i32) {
+        let mut table = self.table();
+        let freed = table.release(|hold| {
+            if hold.owner == owner {
+                hold.session = 0;
+            }
+            hold.session > 0 || hold.transaction > 0
+        });
+        if freed {
+            self.freed.notify_all();
+        }
+    }
+
+    /// Releases the locks that the session holds at the transaction level, at the end of its
+    /// transaction.
+    pub fn end_transaction(&self, owner: i32) {
+        if self.transaction_holds.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut table = self.table();
+        let mut released = 0;
+        let freed = table.release(|hold| {
+            if hold.owner == owner {
+                released += hold.transaction as usize;
+                hold.transaction = 0;
+            }
+            hold.session > 0 || hold.transaction > 0
+        });
+        self.transaction_holds.fetch_sub(released, Ordering::Relaxed);
+        if freed {
+            self.freed.notify_all();
+        }
+    }
+
+    /// Releases every lock of the session and forgets it, at the end of the session.
+    pub fn end_session(&self, owner: i32) {
+        let mut table = self.table();
+        let mut released = 0;
+        let freed = table.release(|hold| {
+            if hold.owner == owner {
+                released += hold.transaction as usize;
+            }
+            hold.owner != owner
+        });
+        self.transaction_holds.fetch_sub(released, Ordering::Relaxed);
+        table.waiting.remove(&owner);
+        if let Some(warnings) = table.warnings.remove(&owner) {
+            self.warnings.fetch_sub(warnings.len(), Ordering::Relaxed);
+        }
+        table.cancels.remove(&owner);
+        if freed {
+            self.freed.notify_all();
+        }
+    }
+
+    /// Takes the warnings of the session that the server did not send yet.
+    #[must_use]
+    pub fn warnings(&self, owner: i32) -> Vec<String> {
+        if self.warnings.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        let warnings = self.table().warnings.remove(&owner).unwrap_or_default();
+        self.warnings.fetch_sub(warnings.len(), Ordering::Relaxed);
+        warnings
     }
 }
 
-/// The error of a deadlock, with the waits in the detail as PostgreSQL writes them.
 fn deadlock(path: &[(i32, Key, Mode, i32)]) -> Error {
     let detail = path
         .iter()
@@ -308,195 +409,111 @@ fn deadlock(path: &[(i32, Key, Mode, i32)]) -> Error {
         .hint("See server log for query details.")
 }
 
-/// Takes a lock when no other session blocks it, and gives whether it did.
-pub fn try_lock(request: &Request) -> bool {
-    let mut table = table();
-    if !table.blockers(&request.key, request.owner, request.mode).is_empty() {
-        return false;
-    }
-    table.grant(request);
-    true
-}
-
-/// Releases a lock that the session holds at the session level once, and gives whether it held
-/// one. A session that does not hold the lock gets the warning of PostgreSQL.
-pub fn unlock(owner: i32, key: &Key, mode: Mode) -> bool {
-    let mut table = table();
-    let held = table.held.get_mut(key).and_then(|holds| {
-        holds.iter_mut().find(|hold| hold.owner == owner && hold.mode == mode && hold.session > 0)
-    });
-    let Some(hold) = held else {
-        let warning = format!("you don't own a lock of type {}", mode.name());
-        table.warnings.entry(owner).or_default().push(warning);
-        WARNINGS.fetch_add(1, Ordering::Relaxed);
-        return false;
-    };
-    hold.session -= 1;
-    if hold.session == 0 && hold.transaction == 0 {
-        table.release(|hold| hold.session > 0 || hold.transaction > 0);
-        LOCKS.freed.notify_all();
-    }
-    true
-}
-
-/// Releases the locks that the session holds at the session level, as `pg_advisory_unlock_all`.
-pub fn unlock_all(owner: i32) {
-    let mut table = table();
-    let freed = table.release(|hold| {
-        if hold.owner == owner {
-            hold.session = 0;
-        }
-        hold.session > 0 || hold.transaction > 0
-    });
-    if freed {
-        LOCKS.freed.notify_all();
-    }
-}
-
-/// Releases the locks that the session holds at the transaction level, at the end of its
-/// transaction.
-pub fn end_transaction(owner: i32) {
-    if TRANSACTION_HOLDS.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let mut table = table();
-    let mut released = 0;
-    let freed = table.release(|hold| {
-        if hold.owner == owner {
-            released += hold.transaction as usize;
-            hold.transaction = 0;
-        }
-        hold.session > 0 || hold.transaction > 0
-    });
-    TRANSACTION_HOLDS.fetch_sub(released, Ordering::Relaxed);
-    if freed {
-        LOCKS.freed.notify_all();
-    }
-}
-
-/// Releases every lock of the session and forgets it, at the end of the session.
-pub fn end_session(owner: i32) {
-    let mut table = table();
-    let mut released = 0;
-    let freed = table.release(|hold| {
-        if hold.owner == owner {
-            released += hold.transaction as usize;
-        }
-        hold.owner != owner
-    });
-    TRANSACTION_HOLDS.fetch_sub(released, Ordering::Relaxed);
-    table.waiting.remove(&owner);
-    if let Some(warnings) = table.warnings.remove(&owner) {
-        WARNINGS.fetch_sub(warnings.len(), Ordering::Relaxed);
-    }
-    table.cancels.remove(&owner);
-    if freed {
-        LOCKS.freed.notify_all();
-    }
-}
-
-/// Takes the warnings of the session that the server did not send yet.
-#[must_use]
-pub fn warnings(owner: i32) -> Vec<String> {
-    if WARNINGS.load(Ordering::Relaxed) == 0 {
-        return Vec::new();
-    }
-    let warnings = table().warnings.remove(&owner).unwrap_or_default();
-    WARNINGS.fetch_sub(warnings.len(), Ordering::Relaxed);
-    warnings
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
-    // The backend numbers of the tests are their own, because the table is one for the process.
     fn request(owner: i32, key: i64, mode: Mode, level: Level) -> Request {
         Request { owner, key: Key::single(1, key), mode, level }
     }
 
     #[test]
     fn a_lock_blocks_another_session_and_not_its_own() {
+        let locks = Arc::new(Locks::default());
         let a = request(-10, 7, Mode::Exclusive, Level::Session);
         let b = Request { owner: -11, ..a };
-        assert!(try_lock(&a));
-        assert!(try_lock(&a));
-        assert!(!try_lock(&b));
-        assert!(unlock(-10, &a.key, Mode::Exclusive));
-        assert!(!try_lock(&b));
-        assert!(unlock(-10, &a.key, Mode::Exclusive));
-        assert!(try_lock(&b));
-        assert!(!unlock(-10, &a.key, Mode::Exclusive));
-        assert_eq!(warnings(-10), ["you don't own a lock of type ExclusiveLock"]);
-        end_session(-11);
-        assert!(try_lock(&a));
-        end_session(-10);
+        assert!(locks.try_lock(&a));
+        assert!(locks.try_lock(&a));
+        assert!(!locks.try_lock(&b));
+        assert!(locks.unlock(-10, &a.key, Mode::Exclusive));
+        assert!(!locks.try_lock(&b));
+        assert!(locks.unlock(-10, &a.key, Mode::Exclusive));
+        assert!(locks.try_lock(&b));
+        assert!(!locks.unlock(-10, &a.key, Mode::Exclusive));
+        assert_eq!(locks.warnings(-10), ["you don't own a lock of type ExclusiveLock"]);
+        locks.end_session(-11);
+        assert!(locks.try_lock(&a));
+        locks.end_session(-10);
     }
 
     #[test]
     fn share_locks_go_together_and_block_an_exclusive_lock() {
+        let locks = Arc::new(Locks::default());
         let a = request(-20, 8, Mode::Share, Level::Session);
         let b = Request { owner: -21, ..a };
         let c = Request { owner: -22, mode: Mode::Exclusive, ..a };
-        assert!(try_lock(&a));
-        assert!(try_lock(&b));
-        assert!(!try_lock(&c));
-        unlock_all(-20);
-        unlock_all(-21);
-        assert!(try_lock(&c));
-        end_session(-22);
+        assert!(locks.try_lock(&a));
+        assert!(locks.try_lock(&b));
+        assert!(!locks.try_lock(&c));
+        locks.unlock_all(-20);
+        locks.unlock_all(-21);
+        assert!(locks.try_lock(&c));
+        locks.end_session(-22);
     }
 
     #[test]
     fn the_two_forms_of_the_key_are_two_locks() {
+        let locks = Arc::new(Locks::default());
         let single =
             Request { key: Key::single(1, 1), ..request(-30, 0, Mode::Exclusive, Level::Session) };
         let pair = Request { owner: -31, key: Key::pair(1, 0, 1), ..single };
         let other = Request { owner: -31, key: Key::single(2, 1), ..single };
-        assert!(try_lock(&single));
-        assert!(try_lock(&pair));
-        assert!(try_lock(&other));
-        end_session(-30);
-        end_session(-31);
+        assert!(locks.try_lock(&single));
+        assert!(locks.try_lock(&pair));
+        assert!(locks.try_lock(&other));
+        locks.end_session(-30);
+        locks.end_session(-31);
     }
 
     #[test]
     fn a_transaction_lock_goes_at_the_end_of_the_transaction() {
+        let locks = Arc::new(Locks::default());
         let a = request(-40, 9, Mode::Exclusive, Level::Transaction);
         let b = Request { owner: -41, level: Level::Session, ..a };
-        assert!(try_lock(&a));
-        assert!(!unlock(-40, &a.key, Mode::Exclusive));
-        assert!(!try_lock(&b));
-        end_transaction(-40);
-        assert!(try_lock(&b));
-        end_session(-40);
-        end_session(-41);
+        assert!(locks.try_lock(&a));
+        assert!(!locks.unlock(-40, &a.key, Mode::Exclusive));
+        assert!(!locks.try_lock(&b));
+        locks.end_transaction(-40);
+        assert!(locks.try_lock(&b));
+        locks.end_session(-40);
+        locks.end_session(-41);
     }
 
     #[test]
     fn a_wait_ends_at_the_release_at_the_timeout_and_at_a_deadlock() {
+        let locks = Arc::new(Locks::default());
         let a = request(-50, 10, Mode::Exclusive, Level::Session);
         let b = Request { owner: -51, ..a };
-        assert!(try_lock(&a));
-        let error = lock(&b, Some(Duration::from_millis(30))).unwrap_err();
+        assert!(locks.try_lock(&a));
+        let error = locks.lock(&b, Some(Duration::from_millis(30))).unwrap_err();
         assert_eq!(error.sqlstate(), Some(SqlState::LOCK_NOT_AVAILABLE));
-        let waiter = std::thread::spawn(move || lock(&b, None));
+        let waiter = std::thread::spawn({
+            let locks = locks.clone();
+            move || locks.lock(&b, None)
+        });
         std::thread::sleep(Duration::from_millis(50));
-        unlock_all(-50);
+        locks.unlock_all(-50);
         waiter.join().unwrap().unwrap();
         // -51 holds 10 and -50 holds 11, and each one waits for the lock of the other. The session
         // that waits first looks for a deadlock first, and it gets the error.
         let c = request(-50, 11, Mode::Exclusive, Level::Session);
-        assert!(try_lock(&c));
+        assert!(locks.try_lock(&c));
         let d = Request { owner: -51, ..c };
-        let first = std::thread::spawn(move || lock(&d, None));
+        let first = std::thread::spawn({
+            let locks = locks.clone();
+            move || locks.lock(&d, None)
+        });
         std::thread::sleep(Duration::from_millis(50));
-        let second = std::thread::spawn(move || lock(&a, None));
+        let second = std::thread::spawn({
+            let locks = locks.clone();
+            move || locks.lock(&a, None)
+        });
         let error = first.join().unwrap().unwrap_err();
         assert_eq!(error.sqlstate(), Some(SqlState::T_R_DEADLOCK_DETECTED));
-        end_session(-51);
+        locks.end_session(-51);
         second.join().unwrap().unwrap();
-        end_session(-50);
-        end_session(-51);
+        locks.end_session(-50);
+        locks.end_session(-51);
     }
 }

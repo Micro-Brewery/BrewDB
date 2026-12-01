@@ -28,6 +28,7 @@ use crate::database::*;
 /// What one connection holds apart from the others. See [`crate::txn`].
 #[derive(Debug)]
 pub(crate) struct Conn {
+    random: Arc<brew_common::random::Generator>,
     /// The transaction a `BEGIN` opened, until a `COMMIT` or a `ROLLBACK` closes it.
     pub(crate) open: Mutex<Option<Open>>,
     /// The transaction's own catalog once it has touched the database, and an empty one otherwise.
@@ -125,6 +126,7 @@ impl Conn {
     pub(crate) fn new(inner: &Arc<Inner>, worker: usize) -> Self {
         let registry = Arc::clone(&inner.registry);
         Self {
+            random: Arc::default(),
             open: Mutex::default(),
             // Only the thread of the connection reads it, so one reader slot is enough.
             catalog: ReadMostly::narrow(Catalog::bare()),
@@ -214,6 +216,11 @@ impl Drop for Conn {
         if let Some(snapshot) = open.and_then(|open| open.snapshot) {
             self.registry.end(snapshot.id, false);
         }
+        if let Some(postgres) =
+            self.postgres.get_mut().unwrap_or_else(PoisonError::into_inner).as_ref()
+        {
+            postgres.advisory.end_session(postgres.backend);
+        }
         self.drop_temporary();
     }
 }
@@ -231,6 +238,7 @@ impl Shared {
         let local = self.conn.local.lock().unwrap_or_else(PoisonError::into_inner);
         let mut session = self.inner.settings.session_for(local.as_deref());
         drop(local);
+        session.set_random(self.conn.random.clone());
         let postgres = self.conn.postgres.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if postgres.is_some() {
             session.set_postgres(postgres);
@@ -299,7 +307,14 @@ impl Shared {
 
 impl Shared {
     pub(crate) fn set_postgres(&self, postgres: Arc<Postgres>) {
-        *self.conn.postgres.lock().unwrap_or_else(PoisonError::into_inner) = Some(postgres);
+        let mut current = self.conn.postgres.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(previous) = current.as_ref()
+            && (previous.backend != postgres.backend
+                || !Arc::ptr_eq(&previous.advisory, &postgres.advisory))
+        {
+            previous.advisory.end_session(previous.backend);
+        }
+        *current = Some(postgres);
     }
 }
 
@@ -333,7 +348,7 @@ impl Shared {
                     .from_statement_timeout(),
                 false => self.restart_engine(cancel),
             };
-            brew_common::advisory::register(postgres.backend, token.clone());
+            postgres.advisory.register(postgres.backend, token.clone());
             return token;
         }
         self.restart_engine(cancel)

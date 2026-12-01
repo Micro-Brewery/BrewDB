@@ -190,6 +190,7 @@ mod execution_tests {
         db.execute("CREATE TABLE stream_scope AS SELECT i FROM range(60000) r(i)").expect("table");
         let on = db.connect();
         on.set_postgres(Arc::new(Postgres {
+            advisory: Arc::default(),
             settings: brew_common::guc::Settings::new(true),
             version: "scope test".into(),
             input: None,

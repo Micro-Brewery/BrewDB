@@ -13213,6 +13213,7 @@ fn a_postgres_session_answers_current_setting_version_and_the_user() {
     settings.set("work_mem", Some("64MB"), Action::Set, Origin::Statement).expect("a parameter");
     let version = "PostgreSQL 19.0 (brew test)".to_owned();
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings,
         version,
         input: None,
@@ -13243,6 +13244,7 @@ fn a_postgres_session_finds_the_sequence_of_a_serial_column() {
     let db = Database::new();
     let connection = db.connect();
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -13293,6 +13295,7 @@ fn a_postgres_session_makes_identity_columns() {
     let db = Database::new();
     let connection = db.connect();
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -13359,6 +13362,7 @@ fn a_postgres_session_truncates_with_options() {
     let db = Database::new();
     let connection = db.connect();
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -13396,6 +13400,7 @@ fn a_postgres_session_names_columns_the_way_postgres_does() {
     let names = |sql: &str| connection.query(sql).expect("runs").names().to_vec();
     assert_eq!(names("SELECT 1, lower('A')"), ["1", "lower('A')"]);
     let postgres = Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -13429,6 +13434,7 @@ fn a_postgres_session_reads_the_types_of_the_sql_syntax() {
     let db = Database::new();
     let connection = db.connect();
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -13472,6 +13478,7 @@ fn a_postgres_session_writes_rows() {
     let db = Database::new();
     let connection = db.connect();
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -13534,6 +13541,7 @@ fn a_postgres_session_inserts_fewer_values_than_columns() {
 
     let connection = db.connect();
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -13592,6 +13600,7 @@ fn a_postgres_session_compares_identifiers_by_their_bytes() {
     let db = Database::new();
     let connection = db.connect();
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -13677,6 +13686,7 @@ fn a_postgres_session_names_columns_in_ddl_and_joins_by_their_bytes() {
     let db = Database::new();
     let connection = db.connect();
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -13784,6 +13794,7 @@ fn a_join_puts_its_merged_columns_where_each_dialect_does() {
     let db = Database::new();
     let connection = db.connect();
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -13871,6 +13882,7 @@ fn each_dialect_types_sum_and_avg_and_names_the_columns_of_values() {
     let names = connection.execute("SELECT * FROM (VALUES (1, 2))").expect("values");
     assert_eq!(names.names(), ["col0", "col1"]);
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -13909,6 +13921,7 @@ fn each_dialect_names_columns_and_types_literals_and_character_types() {
     connection.execute("CREATE TABLE c (v varchar(2))").expect("creates");
     connection.execute("INSERT INTO c VALUES ('abc')").expect("no length");
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -13952,6 +13965,7 @@ fn each_dialect_types_unknown_values_and_operators() {
     let min = (vec![Some(LogicalType::Integer)], vec![LogicalType::Integer]);
     assert_eq!(described(&connection, "SELECT min($1)"), min);
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -14006,6 +14020,7 @@ fn each_dialect_has_its_functions_errors_and_sequence_owners() {
     let db = Database::new();
     let connection = db.connect();
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -14035,6 +14050,7 @@ fn a_postgres_session_hints_the_nearest_column_names() {
     let db = Database::new();
     let connection = db.connect();
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -14077,6 +14093,7 @@ fn a_postgres_session_gives_the_notices_of_the_parse_once() {
     connection.query(&sql).expect("duckdb");
     assert!(connection.notices().is_empty());
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -14109,6 +14126,7 @@ fn a_postgres_session_words_binder_errors_as_postgres() {
     let db = Database::new();
     let connection = db.connect();
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -14198,6 +14216,7 @@ fn a_postgres_session_words_operator_errors_as_postgres() {
     let db = Database::new();
     let connection = db.connect();
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,
@@ -14878,6 +14897,7 @@ fn postgres_explain_connection() -> crate::Connection {
 
     let connection = Database::new().connect();
     connection.set_postgres(Arc::new(Postgres {
+        advisory: Arc::default(),
         settings: Settings::new(true),
         version: String::new(),
         input: None,

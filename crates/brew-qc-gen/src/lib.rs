@@ -556,7 +556,8 @@ fn scale_of(ty: &LogicalType) -> Option<u8> {
 fn read_by(e: &Expr, sources: usize, likes: &[Matched], reads: &mut Vec<usize>) {
     match &e.kind {
         Kind::Column(c) if *c < sources && !reads.contains(c) => reads.push(*c),
-        Kind::Function { .. } | Kind::Compare { .. } if answered(e, likes).is_some() => {}
+        Kind::Function { .. } | Kind::Registered { .. } | Kind::Compare { .. }
+            if answered(e, likes).is_some() => {}
         _ => e.children(|c| read_by(c, sources, likes, reads)),
     }
 }
@@ -567,6 +568,18 @@ fn answered(e: &Expr, likes: &[Matched]) -> Option<usize> {
     likes.iter().position(|m| {
         (m.column, m.pattern.as_str(), m.fold, m.order) == (column, text, fold, order)
     })
+}
+
+fn asked_like<'a>(
+    name: &str,
+    args: &'a [Expr],
+    text: impl Fn(&Expr) -> Option<usize>,
+    constant: impl Fn(&'a Expr) -> Option<&'a str>,
+) -> Option<(usize, &'a str, bool, Option<[bool; 3]>)> {
+    let ("~~" | "!~~" | "~~*" | "!~~*", [s, pattern]) = (name, args) else {
+        return None;
+    };
+    Some((text(s)?, constant(pattern)?, name.contains('*'), None))
 }
 
 /// The column, the constant, whether it is `ILIKE` and for a comparison the orders that make it
@@ -589,12 +602,9 @@ fn asked(e: &Expr) -> Option<(usize, &str, bool, Option<[bool; 3]>)> {
         }
     }
     match &e.kind {
-        Kind::Function { name, args } => {
-            let ("~~" | "!~~" | "~~*" | "!~~*", [s, pattern]) = (name.as_str(), args.as_slice())
-            else {
-                return None;
-            };
-            Some((text(s)?, constant(pattern)?, name.contains('*'), None))
+        Kind::Function { name, args } => asked_like(name, args, text, constant),
+        Kind::Registered { function, args } => {
+            asked_like(function.scalar().ok()?.builtin_lowering()?, args, text, constant)
         }
         Kind::Compare { op, left, right } => {
             let keep = match op {

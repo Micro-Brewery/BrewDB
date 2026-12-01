@@ -2095,7 +2095,7 @@ impl Binder<'_> {
             return self.bind_try(ast, only, scope);
         }
         let modified = distinct || filter != NONE || !sorted.is_empty();
-        if self.functions.as_ref().is_some_and(|f| f.contains(&written))
+        if self.functions.as_ref().is_some_and(|f| f.contains_exact(&written))
             && kind_of(&written).is_none()
         {
             if modified {
@@ -3595,7 +3595,13 @@ impl Binder<'_> {
         let function = self
             .functions
             .as_ref()
-            .map(|functions| functions.bind_scalar(implementation_name, &signature))
+            .map(|functions| {
+                functions.bind_scoped_scalar(
+                    implementation_name,
+                    &signature,
+                    brew_expr::ScalarBindContext { session: self.session, sequence: None },
+                )
+            })
             .transpose()?
             .flatten();
         let name = match function {
@@ -4000,8 +4006,8 @@ impl Binder<'_> {
     /// `nextval`, `currval` and `setval`, with the sequence they name looked up here.
     ///
     /// The name has to be a constant, which is the pin's rule too, and it is read as a qualified
-    /// name the way the pin reads it. What the kernel gets in its place is the number of the
-    /// sequence's counter, so a kernel that knows nothing about catalogs can move it. A null name
+    /// name the way the pin reads it. The bound function retains the counter directly, while the
+    /// SQL name stays an ordinary operand for NULL handling and diagnostics. A null name
     /// is a null answer without a sequence to look for. The sequence is also recorded, which is
     /// what makes a table whose default calls `nextval` depend on it.
     fn sequence_call(&mut self, written: &str, bound: &[ExprRef]) -> Result<Option<ExprRef>> {
@@ -4035,19 +4041,16 @@ impl Binder<'_> {
         let parts = qualified_parts(&text)?;
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         let resolved = self.catalog().resolve_sequence(&parts)?;
-        let id = self.catalog().sequence(&resolved)?.counter().id();
+        let counter = self.catalog().sequence(&resolved)?.counter().clone();
         if !self.sequences.contains(&resolved) {
             self.sequences.push(resolved);
         }
-        args[0] = self.add_constant(Value::BigInt(id as i64));
         for (arg, wanted) in
             args.iter_mut().skip(1).zip([LogicalType::BigInt, LogicalType::Boolean])
         {
             *arg = self.checked_cast_to(*arg, &wanted, false)?;
         }
-        let args = self.plan_mut().add_expr_list(&args);
-        let name = self.plan_mut().intern(name);
-        Ok(Some(self.add_expr(Expr::Function { name, args }, LogicalType::BigInt)))
+        self.scoped_scalar(name, &args, LogicalType::BigInt, Some(counter)).map(Some)
     }
 
     /// Refuses a `setval` whose value or flag no implicit cast reaches, the way the pin's overload

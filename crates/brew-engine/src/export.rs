@@ -61,6 +61,13 @@ pub(crate) struct Wrote {
     pub(crate) partition: Option<Vec<(String, Value)>>,
 }
 
+/// File-name inputs borrow the connection's generator; writing never creates a SQL RNG of its own.
+#[derive(Debug, Clone, Copy)]
+struct FileNames<'a> {
+    zone: SessionTimeZone,
+    random: &'a brew_common::random::Generator,
+}
+
 /// Writes the rows of `result` the way `copy` asks, to the one file or to a directory of them,
 /// and answers how many there were and the files, in the order they were written.
 pub(crate) fn write(
@@ -68,7 +75,9 @@ pub(crate) fn write(
     result: &QueryResult,
     zone: SessionTimeZone,
     threads: usize,
+    random: &brew_common::random::Generator,
 ) -> Result<(usize, Vec<Wrote>)> {
+    let file_names = FileNames { zone, random };
     let split = &copy.partitioned;
     let mut files = Vec::new();
     if split.skip_empty && result.is_empty() {
@@ -90,9 +99,9 @@ pub(crate) fn write(
     }
     make_directory(root)?;
     let rows = if split.columns.is_empty() {
-        write_files(copy, root, 0, result, zone, threads, &mut files)?
+        write_files(copy, root, 0, result, file_names, threads, &mut files)?
     } else {
-        write_partitioned(copy, root, result, zone, &mut files)?
+        write_partitioned(copy, root, result, file_names, &mut files)?
     };
     Ok((rows, files))
 }
@@ -292,13 +301,15 @@ fn write_files(
     directory: &Path,
     first: usize,
     result: &QueryResult,
-    zone: SessionTimeZone,
+    file_names: FileNames<'_>,
     threads: usize,
     files: &mut Vec<Wrote>,
 ) -> Result<usize> {
+    let zone = file_names.zone;
     let split = &copy.partitioned;
     let path = |number: usize| -> Result<String> {
-        let name = format!("{}.{}", file_name(&split.pattern, number, zone)?, split.extension);
+        let name =
+            format!("{}.{}", file_name(&split.pattern, number, file_names)?, split.extension);
         Ok(directory.join(name).to_string_lossy().into_owned())
     };
     if split.per_thread && !split.rotates() {
@@ -408,9 +419,10 @@ fn write_partitioned(
     copy: &CopyTo,
     root: &Path,
     result: &QueryResult,
-    zone: SessionTimeZone,
+    file_names: FileNames<'_>,
     files: &mut Vec<Wrote>,
 ) -> Result<usize> {
+    let zone = file_names.zone;
     let split = &copy.partitioned;
     let names = result.names();
     let chunks = result.chunks();
@@ -497,7 +509,7 @@ fn write_partitioned(
             if split.flat { (root.to_path_buf(), next) } else { (root.join(directory), 0) };
         make_directory(&place)?;
         let before = files.len();
-        rows += write_files(copy, &place, first, &part, zone, 1, files)?;
+        rows += write_files(copy, &place, first, &part, file_names, 1, files)?;
         next += files.len() - before;
         let keys = split.columns.iter().map(|&column| names[column].clone());
         let keys = keys.zip(texts.iter().cloned()).collect::<Vec<_>>();
@@ -557,7 +569,8 @@ fn encode_value(out: &mut String, text: &str) {
 }
 
 /// The name of a file before its extension, from the pieces of a `FILENAME_PATTERN`.
-fn file_name(pattern: &[NamePiece], number: usize, zone: SessionTimeZone) -> Result<String> {
+fn file_name(pattern: &[NamePiece], number: usize, context: FileNames<'_>) -> Result<String> {
+    let zone = context.zone;
     let mut out = String::new();
     for piece in pattern {
         match piece {
@@ -565,7 +578,7 @@ fn file_name(pattern: &[NamePiece], number: usize, zone: SessionTimeZone) -> Res
             NamePiece::Offset => out.push_str(&number.to_string()),
             NamePiece::Uuid | NamePiece::Uuid7 => {
                 let kind = if *piece == NamePiece::Uuid { "uuidv4" } else { "uuidv7" };
-                let drawn = brew_kernels::drawn(kind, 1)?;
+                let drawn = brew_kernels::drawn(context.random, kind, 1)?;
                 let value = drawn.try_value_at(0)?;
                 out.push_str(&text(&value, &LogicalType::Uuid, zone)?.unwrap_or_default());
             }

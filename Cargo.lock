@@ -97,6 +97,7 @@ dependencies = [
  "brew-expr",
  "brew-functions",
  "brew-functions-common",
+ "brew-functions-scalar",
  "brew-kernels",
  "brew-parquet",
  "brew-parser",
@@ -302,11 +303,14 @@ name = "brew-functions-scalar"
 version = "0.10.16"
 dependencies = [
  "brew-common",
+ "brew-encoding",
  "brew-expr",
  "brew-functions-common",
  "brew-pgtypes",
+ "brew-regex",
  "brew-vector",
  "libm",
+ "memchr",
 ]
 
 [[package]]

@@ -73,6 +73,23 @@ impl Registration<FunctionImplementation> {
             _ => Err(Error::internal("non-scalar registration used as a scalar")),
         }
     }
+    /// Retain identity and semantic metadata while preparing query-local implementation state.
+    pub fn prepared(self: &Arc<Self>, literals: &[Option<Value>]) -> Result<BoundFunction> {
+        let Some(implementation) = self.scalar()?.prepare(literals) else {
+            return Ok(self.clone());
+        };
+        if implementation.supports_compiled_vcall() != self.scalar()?.supports_compiled_vcall()
+            || implementation.builtin_lowering() != self.scalar()?.builtin_lowering()
+        {
+            return Err(Error::internal("preparation changed the execution admission contract"));
+        }
+        Ok(Arc::new(Self {
+            id: self.id,
+            version: self.version,
+            descriptor: self.descriptor.clone(),
+            implementation: FunctionImplementation::Scalar(implementation),
+        }))
+    }
     /// Execute and check the public batch result boundary before either backend consumes it.
     pub fn evaluate(&self, args: &[&Vector], rows: usize) -> Result<Vector> {
         self.evaluate_written(args, rows, None)
@@ -309,6 +326,12 @@ impl FunctionView {
     pub fn contains(&self, name: &str) -> bool {
         self.exact.contains(name) || self.factories.contains_key(normalized_name(name).as_ref())
     }
+    /// A concrete registered overload name, before builtin SQL/context binding rules run.
+    #[must_use]
+    pub fn contains_exact(&self, name: &str) -> bool {
+        self.exact.contains(name)
+    }
+
     /// Resolve extension overloads or family-owned builtin shapes, retaining one typed lease.
     pub fn resolve(&self, name: &str, arguments: &[LogicalType]) -> Result<Option<BoundFunction>> {
         if let Some(bound) = self.resolve_exact(name, arguments)? {
@@ -328,6 +351,41 @@ impl FunctionView {
     ) -> Result<Option<BoundFunction>> {
         self.exact.resolve(name, arguments)
     }
+    /// Select a call-scoped implementation. Resource captures never enter the type-only cache.
+    /// The caller and backends must honor the returned volatility, effects and admission contract.
+    pub fn bind_scoped_scalar(
+        &self,
+        name: &str,
+        signature: &Signature,
+        context: super::ScalarBindContext<'_>,
+    ) -> Result<Option<BoundFunction>> {
+        let Some(factory) = self.factories.get(normalized_name(name).as_ref()) else {
+            return Ok(None);
+        };
+        let Some(binding) = factory.implementation.bind_scoped(signature, context)? else {
+            return self.bind_scalar(name, signature);
+        };
+        if binding.descriptor.signature != *signature
+            || binding.descriptor.kind != FunctionKind::Scalar
+        {
+            return Err(Error::internal("scoped factory returned an incorrect signature or kind"));
+        }
+        if binding.descriptor.side_effects
+            && (binding.implementation.supports_compiled_vcall()
+                || binding.implementation.builtin_lowering().is_some())
+        {
+            return Err(Error::binder(
+                "effectful scoped functions require admission before execution",
+            ));
+        }
+        Ok(Some(Arc::new(Registration {
+            id: next_id()?,
+            version: factory.version,
+            descriptor: binding.descriptor,
+            implementation: FunctionImplementation::Scalar(binding.implementation),
+        })))
+    }
+
     /// Specialize a registered factory once, after all signature-dependent binder adjustments.
     pub fn bind_scalar(&self, name: &str, signature: &Signature) -> Result<Option<BoundFunction>> {
         let Some(factory) = self.factories.get(normalized_name(name).as_ref()) else {

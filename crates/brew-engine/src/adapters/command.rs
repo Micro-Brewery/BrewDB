@@ -776,7 +776,10 @@ impl Shared {
                     .inspect_err(|_| crate::export::query_failed(&copy))?;
                 let zone = session.session_time_zone();
                 let threads = self.inner.pool.threads();
-                let (rows, files) = crate::export::write(&copy, &result, zone, threads)?;
+                let random = session
+                    .random()
+                    .ok_or_else(|| Error::internal("COPY requires its connection random source"))?;
+                let (rows, files) = crate::export::write(&copy, &result, zone, threads, random)?;
                 match copy.partitioned.returns {
                     Returns::Count => QueryResult::changed(rows),
                     Returns::Files => QueryResult::copied_files(

@@ -26,7 +26,7 @@ const PROPERTIES: [(&str, &str); 5] = [
     ("unicode_white_space", "WHITE_SPACE"),
 ];
 
-/// Renders the tables of `brew_kernels::pgunicode` from the text of `unicode_case_table.h`,
+/// Renders the tables of `brew_functions_scalar::pgunicode` from the text of `unicode_case_table.h`,
 /// `unicode_category_table.h` and `unicode_category.h`.
 pub(super) fn tables(texts: &[String]) -> Result<String, String> {
     let (cases, categories, names) = (&texts[0], &texts[1], &texts[2]);

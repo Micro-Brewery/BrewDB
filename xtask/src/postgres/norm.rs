@@ -21,7 +21,7 @@ struct Entry {
 const FLAGS: [(&str, u8); 3] =
     [("DECOMP_NO_COMPOSE", 0x80), ("DECOMP_INLINE", 0x40), ("DECOMP_COMPAT", 0x20)];
 
-/// Renders the tables of `brew_kernels::pgnormalize` from the text of `unicode_norm_table.h`.
+/// Renders the tables of `brew_functions_scalar::pgnormalize` from the text of `unicode_norm_table.h`.
 pub(super) fn tables(texts: &[String]) -> Result<String, String> {
     let text = &texts[0];
     for (name, value) in FLAGS {

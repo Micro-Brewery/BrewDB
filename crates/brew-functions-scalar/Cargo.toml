@@ -13,6 +13,9 @@ categories.workspace = true
 readme.workspace = true
 
 [dependencies]
+memchr.workspace = true
+brew-regex.workspace = true
+brew-encoding.workspace = true
 libm.workspace = true
 brew-pgtypes.workspace = true
 brew-common.workspace = true

@@ -51,6 +51,7 @@ pub(super) struct Streamed {
     zone_name: String,
     least: Severity,
     pid: i32,
+    advisory: Arc<brew_common::advisory::Locks>,
     /// The text of the message and the offset of the statement in it, for the position of a
     /// notice.
     text: Arc<str>,
@@ -123,6 +124,7 @@ impl Runner {
             zone_name: self.zone_name.clone(),
             least: self.least,
             pid: self.pid,
+            advisory: self.shared.advisory.clone(),
             text: Arc::clone(text),
             offset,
             encoder: RowEncoder::default(),
@@ -178,10 +180,10 @@ impl Streamed {
     /// Writes the warnings of the advisory lock functions that the rows so far raised.
     fn warnings(&mut self) {
         if Severity::Warning < self.least {
-            drop(brew_common::advisory::warnings(self.pid));
+            drop(self.advisory.warnings(self.pid));
             return;
         }
-        for warning in brew_common::advisory::warnings(self.pid) {
+        for warning in self.advisory.warnings(self.pid) {
             self.out.notice_response(&[
                 (b'S', Severity::Warning.word()),
                 (b'V', Severity::Warning.word()),

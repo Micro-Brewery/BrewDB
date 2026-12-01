@@ -1278,27 +1278,43 @@ impl Prepared {
         // Gather its arguments, not the whole chunk, while preserving the stable
         // dictionary behind a gathered string column. The ordinary full-vector
         // path remains cheaper when most rows are still live.
-        if let (Some(live), Step::Function { recipe, written, start, len }) =
-            (live, &self.steps[index])
-            && matches!(recipe.name(), "~~" | "!~~" | "~~*" | "!~~*")
+        if let Some(live) = live
             && live.len().saturating_mul(4) <= chunk.len()
         {
-            let flags = self
-                .with_operands(*start, *len, chunk, &scratch.slots, |args| {
-                    let gathered = args
-                        .iter()
-                        .map(|arg| arg.gather(live.indices()))
-                        .collect::<Result<Vec<_>>>()?;
-                    let narrowed = gathered.iter().collect::<Vec<_>>();
-                    brew_kernels::call_prepared(
-                        recipe,
-                        &narrowed,
-                        &self.types[index],
-                        Some(&|| written.clone()),
-                    )
-                })
-                .map_err(|error| error.with_fallback_span(self.spans[index]))?;
-            return Ok(selection(&flags, live.len()).compose(live));
+            // Only a trusted builtin tag permits this LIKE optimization; SQL spelling alone
+            // must not change the batch contract of an extension with the same name.
+            let call = match &self.steps[index] {
+                Step::Registered { function, start, len, .. } => {
+                    Some((function.scalar()?.builtin_lowering(), *start, *len))
+                }
+                Step::Function { recipe, start, len, .. } => {
+                    Some((Some(recipe.name()), *start, *len))
+                }
+                _ => None,
+            };
+            if let Some((Some("~~" | "!~~" | "~~*" | "!~~*"), start, len)) = call {
+                let flags = self
+                    .with_operands(start, len, chunk, &scratch.slots, |args| {
+                        let gathered = args
+                            .iter()
+                            .map(|arg| arg.gather(live.indices()))
+                            .collect::<Result<Vec<_>>>()?;
+                        let narrowed = gathered.iter().collect::<Vec<_>>();
+                        match &self.steps[index] {
+                            Step::Registered { function, written, .. } => function
+                                .evaluate_written(&narrowed, live.len(), Some(&|| written.clone())),
+                            Step::Function { recipe, written, .. } => brew_kernels::call_prepared(
+                                recipe,
+                                &narrowed,
+                                &self.types[index],
+                                Some(&|| written.clone()),
+                            ),
+                            _ => Err(Error::internal("a narrowed LIKE lost its function")),
+                        }
+                    })
+                    .map_err(|error| error.with_fallback_span(self.spans[index]))?;
+                return Ok(selection(&flags, live.len()).compose(live));
+            }
         }
         self.run_step(index, chunk, scratch)?;
         let flags = self.operand(index, chunk, &scratch.slots)?;
@@ -1711,8 +1727,9 @@ impl Prepared {
                 Step::Generated { inner: Box::new(Self::one(plan, only, schema)?), column }
             }
             Expr::Function { name, args } if plan.function(name).is_some() => {
-                let function = plan.function(name).expect("registered function").clone();
+                let function = plan.function(name).expect("registered function");
                 let (start, len) = self.push_list(plan, plan.expr_list(args), schema)?;
+                let function = function.prepared(&self.literals(start, len))?;
                 Step::Registered { function, written: written(plan, expr, schema), start, len }
             }
             Expr::Function { name, args } => {
@@ -2946,6 +2963,74 @@ mod tests {
             "((#0.0::INTEGER > 2::INTEGER)::BOOLEAN AND \
              \"!~~\"(#0.1::VARCHAR, '%a%'::VARCHAR)::BOOLEAN)::BOOLEAN",
         );
+    }
+
+    #[test]
+    fn registered_builtin_like_reads_only_survivors_and_untagged_calls_stay_opaque() {
+        use brew_expr::{FunctionDescriptor, FunctionRegistry, ScalarFunction};
+        use brew_plan::{ConjunctionOp, Expr};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        #[derive(Debug)]
+        struct ObservedLike {
+            tag: Option<&'static str>,
+            rows: Arc<AtomicUsize>,
+        }
+        impl ScalarFunction for ObservedLike {
+            fn evaluate(&self, arguments: &[&Vector], rows: usize) -> brew_common::Result<Vector> {
+                self.rows.fetch_add(rows, Ordering::Relaxed);
+                brew_kernels::call("~~", arguments, &LogicalType::Boolean, None)
+            }
+            fn handles_strict_nulls(&self) -> bool {
+                true
+            }
+            fn supports_compiled_vcall(&self) -> bool {
+                true
+            }
+            fn builtin_lowering(&self) -> Option<&str> {
+                self.tag
+            }
+        }
+        for (tag, expected_rows) in [(Some("~~"), 1), (None, 4)] {
+            let (schema, chunk) = input();
+            let (mut plan, list) = projection(
+                "(#0.0::INTEGER > 2::INTEGER)::BOOLEAN AS keep, \
+                 \"~~\"(#0.1::VARCHAR, '%a%'::VARCHAR)::BOOLEAN AS pattern",
+            );
+            let Expr::Function { args, .. } = *plan.expr(list[1]) else {
+                panic!("a LIKE call");
+            };
+            let rows = Arc::new(AtomicUsize::new(0));
+            let mut registry = FunctionRegistry::default();
+            registry
+                .register_scalar(
+                    FunctionDescriptor::scalar(
+                        "~~",
+                        vec![LogicalType::Varchar, LogicalType::Varchar],
+                        LogicalType::Boolean,
+                    ),
+                    Arc::new(ObservedLike { tag, rows: rows.clone() }),
+                )
+                .unwrap();
+            let function = registry
+                .view()
+                .resolve("~~", &[LogicalType::Varchar, LogicalType::Varchar])
+                .unwrap()
+                .unwrap();
+            let name = plan.bind_function(function);
+            let like = plan.add_expr(Expr::Function { name, args }, LogicalType::Boolean);
+            let children = plan.add_expr_list(&[list[0], like]);
+            let root = plan.add_expr(
+                Expr::Conjunction { op: ConjunctionOp::And, children },
+                LogicalType::Boolean,
+            );
+            let prepared = Prepared::one(&plan, root, &schema).unwrap();
+            let kept = prepared.evaluate_filter(&chunk, &mut prepared.scratch()).unwrap();
+            assert_eq!(kept.indices(), &[0]);
+            assert_eq!(rows.load(Ordering::Relaxed), expected_rows);
+        }
     }
 
     /// An `OR` at the top threads the complement: the second branch only sees the rows the first

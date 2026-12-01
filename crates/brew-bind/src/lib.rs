@@ -47,6 +47,7 @@ mod pivot;
 mod query_text;
 mod registry;
 mod scope;
+mod scoped;
 mod searchcycle;
 mod state;
 mod statement;

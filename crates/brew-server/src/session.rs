@@ -273,7 +273,7 @@ struct Registered<'a> {
 impl Drop for Registered<'_> {
     fn drop(&mut self) {
         self.shared.unregister(self.pid);
-        brew_common::advisory::end_session(self.pid);
+        self.shared.advisory.end_session(self.pid);
     }
 }
 
@@ -698,7 +698,7 @@ fn serve(
         committed: false,
         load: None,
     };
-    brew_common::advisory::register(pid, runner.connection.cancel_flag());
+    shared.advisory.register(pid, runner.connection.cancel_flag());
     runner.refresh();
     session.set_utf8(runner.utf8);
     let mut extended = Extended::default();
@@ -1267,6 +1267,7 @@ impl Runner {
             stack_depth: self.format.stack_depth,
         };
         let postgres = Postgres {
+            advisory: self.shared.advisory.clone(),
             settings: self.guc.clone(),
             version: VERSION.to_owned(),
             input: Some(Arc::new(input)),
@@ -1303,7 +1304,7 @@ impl Runner {
             self.committed = commit;
             self.guc.end(commit);
             self.refresh();
-            brew_common::advisory::end_transaction(self.pid);
+            self.shared.advisory.end_transaction(self.pid);
         }
     }
 
@@ -1577,7 +1578,7 @@ impl Runner {
     /// Writes the warnings of the advisory lock functions, such as for the release of a lock that
     /// the session does not hold.
     fn advisory_warnings(&self, out: &mut OutBuf) {
-        for warning in brew_common::advisory::warnings(self.pid) {
+        for warning in self.shared.advisory.warnings(self.pid) {
             self.notice(out, Severity::Warning, "01000", &warning);
         }
     }

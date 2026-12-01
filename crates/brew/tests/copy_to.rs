@@ -1659,3 +1659,23 @@ fn a_copy_that_fails_leaves_no_file_it_made_and_keeps_the_one_it_would_replace()
     assert_eq!(std::fs::read_to_string(&old).expect("is still there"), "");
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[test]
+fn uuid_file_names_draw_from_the_copy_connections_seeded_source() {
+    let root = file("connection-rng");
+    let _ = std::fs::remove_dir_all(&root);
+    let db = Database::new();
+    let connection = db.connect();
+    connection.value("SELECT setseed(0.5)").unwrap();
+    connection.execute(&format!("COPY (SELECT 1 AS n) TO '{}' (FORMAT csv, FILE_SIZE_BYTES '1mb', FILENAME_PATTERN '{{uuid}}')",root.display())).unwrap();
+    let files = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(files, ["4e8de2d9-2ca9-4c5a-8baa-9a9005b24344.csv"]);
+    assert_eq!(
+        connection.value("SELECT random()").unwrap(),
+        brew_common::Value::Double(0.002_978_387_269_385_594)
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}

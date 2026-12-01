@@ -41,3 +41,7 @@ pub use select::{refine as refine_flags, selection};
 pub use unary::{checked_signed_unary, checked_unary};
 
 mod form;
+
+pub mod series;
+
+pub mod hash;
