@@ -35,7 +35,7 @@ impl WindowFrame<'_> {
             Self::Range(range) => range.len(),
             Self::Selected(rows) => rows.len(),
         };
-        (0..len).map(|at| match self {
+        (0..len).map(move |at| match self {
             Self::Range(range) => range.start + at,
             Self::Selected(rows) => rows[at],
         })
