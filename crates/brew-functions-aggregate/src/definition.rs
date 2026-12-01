@@ -3,7 +3,7 @@ use crate::Accumulator;
 use brew_common::{Error, Result};
 use brew_expr::function::{
     AggregateFunction, AggregateFunctionBinding, AggregateFunctionFactory, AggregateState,
-    FunctionDescriptor, FunctionKind, Signature,
+    FunctionDescriptor, Signature,
 };
 use brew_vector::Vector;
 use std::sync::Arc;
@@ -34,12 +34,11 @@ impl AggregateFunctionFactory for Definition {
             return Ok(None);
         }
         let template = Accumulator::new(execution_name, &signature.returns)?;
-        let mut descriptor = FunctionDescriptor::scalar(
+        let mut descriptor = FunctionDescriptor::aggregate(
             execution_name,
             signature.arguments.clone(),
             signature.returns.clone(),
         );
-        descriptor.kind = FunctionKind::Aggregate;
         descriptor.aliases = crate::signature::ALIASES
             .iter()
             .filter(|(_, canonical)| *canonical == self.name)

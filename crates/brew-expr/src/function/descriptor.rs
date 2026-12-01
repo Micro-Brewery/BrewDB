@@ -57,16 +57,41 @@ impl FunctionDescriptor {
         arguments: Vec<LogicalType>,
         returns: LogicalType,
     ) -> Self {
+        Self::immutable(name, arguments, returns, FunctionKind::Scalar, ErrorBehavior::Foldable)
+    }
+    /// A local aggregate overload. Its state is evaluated by an aggregate operator, rather than
+    /// constant scalar folding, and its update/finalize errors belong to execution.
+    #[must_use]
+    pub fn aggregate(
+        name: impl Into<String>,
+        arguments: Vec<LogicalType>,
+        returns: LogicalType,
+    ) -> Self {
+        Self::immutable(
+            name,
+            arguments,
+            returns,
+            FunctionKind::Aggregate,
+            ErrorBehavior::ExecutionOnly,
+        )
+    }
+    fn immutable(
+        name: impl Into<String>,
+        arguments: Vec<LogicalType>,
+        returns: LogicalType,
+        kind: FunctionKind,
+        errors: ErrorBehavior,
+    ) -> Self {
         Self {
             name: name.into(),
             aliases: Vec::new(),
             signature: Signature { arguments, returns },
-            kind: FunctionKind::Scalar,
+            kind,
             implementation_version: 1,
             volatility: Volatility::Immutable,
             side_effects: false,
             null_behavior: NullBehavior::CalledOnNull,
-            errors: ErrorBehavior::Foldable,
+            errors,
             parallel_safe: true,
             retry_safe: true,
         }
