@@ -56,7 +56,7 @@ pub fn picked<V: std::borrow::Borrow<Value>, I: DoubleEndedIterator<Item = V>>(
     Ok(Value::Null)
 }
 /// Read an offset on the current row. A null offset produces a null, independently of default.
-#[inline]
+#[inline(always)]
 pub fn offset(name: &str, written: Option<&Value>) -> Result<Option<i64>> {
     match written {
         None => Ok(Some(1)),

@@ -53,7 +53,7 @@ pub fn fill<V: std::borrow::Borrow<Value>>(
 /// the scale cancels, so nothing is lost by it and the arithmetic stays where upstream puts it. A
 /// null is not an anchor and neither is a NaN or an infinity, since a line through one of those
 /// leads nowhere.
-#[inline]
+#[inline(always)]
 pub fn placement(value: &Value) -> Option<f64> {
     let number = match *value {
         Value::TinyInt(held) => f64::from(held),
