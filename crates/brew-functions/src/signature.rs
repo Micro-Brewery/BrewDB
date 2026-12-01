@@ -55,49 +55,13 @@ pub struct Resolved {
 /// How the argument types decide the return type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shape {
+    Migrated(usize),
     /// Every argument promotes to one type and the result is that type. `*` and `min`.
     Promoted,
-    /// Two arguments, and a decimal product is as wide as both operands together. `*`.
-    Multiplied,
-    /// Every argument promotes to one type, and a decimal promotion becomes a double instead. `//`.
-    ///
-    /// `//` is integer division only when there are integers on both sides of it. Upstream answers
-    /// `7.5 // 2.5` with the DOUBLE 3.0 and `7.9 // 1.0` with 7.9, so it does not truncate what it
-    /// divides once a side is not an integer, and it is `/` under another spelling there. The one
-    /// thing it does not do is go to a double the way `/` does whatever it was given, since
-    /// `7 // 2` is 3 and an INTEGER on both engines, so it cannot share `/`'s shape. A FLOAT stays
-    /// a FLOAT, which was measured, so this is a rule about decimals rather than about width.
-    Divided,
-    /// Slash promotes integers and decimals to double but preserves two floats as float.
-    Slashed,
-    /// Every argument promotes and a decimal result gains a digit for the carry. `+` and `-`.
-    ///
-    /// Adding two `DECIMAL(18,0)` produces nineteen digits, so a rule that gives the sum eighteen
-    /// of them is a rule that raises an overflow on the largest inputs it accepts. Only a decimal
-    /// moves: an integer result is the promoted type, since promotion already went to a type that
-    /// holds both, and the unary forms of the two operators do not widen because negating a number
-    /// cannot carry.
-    PromotedWithCarry,
     /// Every argument promotes to one type and the result is fixed. `=` over anything is boolean.
     PromotedTo(Fixed),
     /// Every argument is cast to one fixed type and the result is another. `||` over strings.
     FixedTo(Fixed, Fixed),
-    /// `floor` and `ceil`, which DuckDB declares over decimals and floats only. A whole number is
-    /// cast to a double on the way in, which is why `floor(5)` is `5.0`, and a decimal keeps its
-    /// width and loses its scale, which is why `floor(5.25)` is a `DECIMAL(3,0)`.
-    Floored,
-    /// `round` and `trunc`, which keep every numeric type as it is. A decimal loses its scale with
-    /// one argument, and with a second one the binder narrows the scale when the count is a literal,
-    /// since that is the one place a call's type comes from an argument's value.
-    Rounded,
-    /// `gcd` and `lcm`, which are declared over `BIGINT` and `HUGEINT` and nothing else.
-    Whole,
-    /// `bit_count`, declared over the five signed integer types and always answering a `TINYINT`.
-    ///
-    /// An unsigned argument goes to the narrowest signed type that holds it, since that is the
-    /// overload the pin's implicit casts reach, so `bit_count(255::UTINYINT)` counts a `SMALLINT`
-    /// and is 8. A `UHUGEINT` reaches none of them and is refused.
-    BitCounted,
     /// Every argument has to be that type already and the result is fixed. `lower`, `length`,
     /// `LIKE`, `chr`.
     ///
@@ -418,7 +382,6 @@ impl Spelled {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fixed {
     Boolean,
-    TinyInt,
     Integer,
     UInteger,
     BigInt,
@@ -447,7 +410,6 @@ impl Fixed {
     fn ty(self) -> LogicalType {
         match self {
             Self::Boolean => LogicalType::Boolean,
-            Self::TinyInt => LogicalType::TinyInt,
             Self::Integer => LogicalType::Integer,
             Self::UInteger => LogicalType::UInteger,
             Self::BigInt => LogicalType::BigInt,
@@ -531,6 +493,7 @@ impl Arity {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
 struct Entry {
     name: &'static str,
     kind: FunctionKind,
@@ -550,47 +513,11 @@ const TABLE: &[Entry] = &[
     // and the executor never has to widen mid expression. `+` and `-` take one argument as well as
     // two, because the unary forms are the same function and DuckDB names them the same way, and
     // they are the two that carry: a sum of two decimals needs a digit the operands do not have.
-    number("+", Arity::between(1, 2), Shape::PromotedWithCarry),
-    number("-", Arity::between(1, 2), Shape::PromotedWithCarry),
-    number("*", Arity::exactly(2), Shape::Multiplied),
-    number("%", Arity::exactly(2), Shape::Promoted),
     // `/` is the exception and it is DuckDB's exception too: `7 / 2` is 3.5 and not 3, so the
     // result is a double whatever went in, and `//` is the operator that keeps the integer.
-    number("/", Arity::exactly(2), Shape::Slashed),
-    number("//", Arity::exactly(2), Shape::Divided),
-    number("abs", Arity::exactly(1), Shape::Promoted),
     // Math. Everything over a double is declared over a double alone, so a whole number or a
     // decimal is cast on the way in, and none of these raises on a value outside its domain: the
     // pin answers `sqrt(-1)` with a NaN and `ln(0)` with minus infinity, and so does this.
-    number("sqrt", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("cbrt", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("exp", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("ln", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("log", Arity::between(1, 2), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("log10", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("log2", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("sin", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("cos", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("tan", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("cot", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("asin", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("acos", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("atan", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("atan2", Arity::exactly(2), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("sinh", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("cosh", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("tanh", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("asinh", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("acosh", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("atanh", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("degrees", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("radians", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("even", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("gamma", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("lgamma", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("pow", Arity::exactly(2), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("nextafter", Arity::exactly(2), Shape::FixedTo(Fixed::Double, Fixed::Double)),
-    number("pi", Arity::exactly(0), Shape::Constant(Fixed::Double)),
     // Volatile, so neither is folded, and the executor hands `random` the row count it cannot
     // take from an argument. `setseed('a')` is the cast refusing a string, which is why it is not
     // limited to numbers.
@@ -622,30 +549,10 @@ const TABLE: &[Entry] = &[
         shape: Shape::Exact(Fixed::Uuid, Fixed::TimestampTz),
         numeric_only: false,
     },
-    number("floor", Arity::exactly(1), Shape::Floored),
-    number("ceil", Arity::exactly(1), Shape::Floored),
-    number("round", Arity::between(1, 2), Shape::Rounded),
-    number("round_even", Arity::exactly(2), Shape::Rounded),
-    number("sign", Arity::exactly(1), Shape::PromotedTo(Fixed::TinyInt)),
-    number("signbit", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Boolean)),
-    number("isnan", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Boolean)),
-    number("isinf", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Boolean)),
-    number("isfinite", Arity::exactly(1), Shape::FixedTo(Fixed::Double, Fixed::Boolean)),
-    number("gcd", Arity::exactly(2), Shape::Whole),
-    number("lcm", Arity::exactly(2), Shape::Whole),
     // `binom` and `factorial` are declared over INTEGER alone and the pin refuses a BIGINT or a
     // decimal rather than narrowing it, so these widen and do not cast.
-    number("factorial", Arity::exactly(1), Shape::Widened(Fixed::Integer, Fixed::HugeInt)),
-    number("binom", Arity::exactly(2), Shape::Widened(Fixed::Integer, Fixed::HugeInt)),
-    number("bit_count", Arity::exactly(1), Shape::BitCounted),
     // The bitwise operators and `xor`, over the integer types only and answering the type the
     // arguments meet at, which is the same rule the `bit_and` aggregate follows.
-    number("&", Arity::exactly(2), Shape::Bitwise),
-    number("|", Arity::exactly(2), Shape::Bitwise),
-    number("<<", Arity::exactly(2), Shape::Bitwise),
-    number(">>", Arity::exactly(2), Shape::Bitwise),
-    number("~", Arity::exactly(1), Shape::Bitwise),
-    number("xor", Arity::exactly(2), Shape::Bitwise),
     // Strings.
     // `||` takes anything and turns it into a string, which is why everything under it is a `Text`
     // and this is not. `1 || 'a'` is `1a` upstream, and two lists are the second reading of the same
@@ -861,27 +768,9 @@ const TABLE: &[Entry] = &[
     variant("variant_contains", Arity::exactly(2), Fixed::Boolean),
     variant("variant_normalize", Arity::exactly(1), Fixed::Variant),
     text("bar", Arity::between(3, 4), Fixed::Varchar),
-    text("to_base", Arity::between(2, 3), Fixed::Varchar),
     // The digests and the functions that write bytes or numbers as text and read them back. Each
     // has overloads over types other than strings, so these are read off by [`rewritten`] too, and
     // every spelling has a row of its own so a refusal names the one that was written.
-    text("md5", Arity::exactly(1), Fixed::Varchar),
-    text("md5_number", Arity::exactly(1), Fixed::Varchar),
-    text("sha1", Arity::exactly(1), Fixed::Varchar),
-    text("sha256", Arity::exactly(1), Fixed::Varchar),
-    text("hex", Arity::exactly(1), Fixed::Varchar),
-    text("to_hex", Arity::exactly(1), Fixed::Varchar),
-    text("bin", Arity::exactly(1), Fixed::Varchar),
-    text("to_binary", Arity::exactly(1), Fixed::Varchar),
-    text("unhex", Arity::exactly(1), Fixed::Varchar),
-    text("from_hex", Arity::exactly(1), Fixed::Varchar),
-    text("unbin", Arity::exactly(1), Fixed::Varchar),
-    text("from_binary", Arity::exactly(1), Fixed::Varchar),
-    text("encode", Arity::exactly(1), Fixed::Varchar),
-    text("decode", Arity::between(1, 2), Fixed::Varchar),
-    text("base64", Arity::exactly(1), Fixed::Varchar),
-    text("to_base64", Arity::exactly(1), Fixed::Varchar),
-    text("from_base64", Arity::exactly(1), Fixed::Varchar),
     // The functions that count a grapheme cluster as one character, and `reverse`, which reverses
     // clusters rather than code points. The counts are BIGINT parameters that take nothing wider.
     text("length_grapheme", Arity::exactly(1), Fixed::BigInt),
@@ -1215,7 +1104,6 @@ const TABLE: &[Entry] = &[
     // it was handed, which is what `Shape::Promoted` says over one argument. The exception is the
     // decimal, where upstream drops the scale and gives `DECIMAL(2,0)` for `trunc(1.7)` and this
     // keeps `DECIMAL(2,1)` holding 1.0, since no shape in this table drops a scale.
-    number("trunc", Arity::between(1, 2), Shape::Rounded),
     // Regular expressions. The pattern is a string like the text is, so three of the four are the
     // plain string shape. `regexp_extract` is not, because its third argument is the group number
     // and casting that to a string and reading it back would be a way to accept `'two'`.
@@ -1652,12 +1540,6 @@ const TABLE: &[Entry] = &[
     },
     // Bit strings. The operators, `bit_count`, `length` and the bit aggregates take them too,
     // through the same [`bitstring`] rule.
-    bits("get_bit", Arity::exactly(2)),
-    bits("set_bit", Arity::exactly(3)),
-    bits("bit_position", Arity::exactly(2)),
-    bits("bitstring", Arity::exactly(2)),
-    bits("bit_length", Arity::exactly(1)),
-    bits("octet_length", Arity::exactly(1)),
     // The pin's hash of its arguments, which a null goes into like any other value.
     Entry {
         name: "hash",
@@ -1962,59 +1844,12 @@ const fn made(name: &'static str) -> Entry {
 /// An integer, a `FLOAT` or a null next to one goes into a `BIGNUM` too. A `DOUBLE` or a decimal
 /// does not, and that call is left to go through a double.
 fn bignummed(name: &str, arguments: &[LogicalType]) -> Option<(Vec<LogicalType>, LogicalType)> {
-    use LogicalType::{BigNum, Float, Null};
-    if !arguments.contains(&BigNum) {
-        return None;
-    }
-    let fits = |ty: &LogicalType| ty.is_integer() || matches!(ty, BigNum | Float | Null);
-    match (name, arguments) {
-        ("+" | "-", [_, _]) if arguments.iter().all(fits) => Some((vec![BigNum, BigNum], BigNum)),
-        ("-" | "sum", [BigNum]) => Some((vec![BigNum], BigNum)),
-        _ => None,
-    }
+    (name == "sum" && arguments == [LogicalType::BigNum])
+        .then(|| (vec![LogicalType::BigNum], LogicalType::BigNum))
 }
-
-/// The arguments and the answer of the arithmetic over the `numeric` of PostgreSQL, or `None`
-/// for any other call. An integer, a decimal or a null next to one goes into a `numeric` too, and
-/// a call with a double is left to go through a double.
 fn numericked(name: &str, arguments: &[LogicalType]) -> Option<(Vec<LogicalType>, LogicalType)> {
-    use LogicalType::{Decimal, Null, Numeric};
-    if !arguments.contains(&Numeric) {
-        return None;
-    }
-    let exact = |ty: &LogicalType| ty.is_integer() || matches!(ty, Numeric | Decimal { .. } | Null);
-    match (name, arguments) {
-        (
-            "+"
-            | "-"
-            | "*"
-            | "/"
-            | "//"
-            | "%"
-            | "__brew_checked_slash"
-            | "__brew_checked_remainder"
-            | "__brew_divide"
-            | "__brew_mod",
-            [_, _],
-        ) if arguments.iter().all(exact) => Some((vec![Numeric, Numeric], Numeric)),
-        ("-", [Numeric]) => Some((vec![Numeric], Numeric)),
-        // PostgreSQL sums a `numeric` and takes its mean as a `numeric`, with all the digits.
-        ("sum" | "avg", [Numeric]) => Some((vec![Numeric], Numeric)),
-        // The roundings of a `numeric` keep it a `numeric`, as they do in PostgreSQL, rather than
-        // going through a double and losing the digits past the sixteenth.
-        ("round" | "trunc" | "abs" | "ceil" | "ceiling" | "floor", [Numeric]) => {
-            Some((vec![Numeric], Numeric))
-        }
-        ("round" | "trunc", [Numeric, digits]) if digits.is_integer() || *digits == Null => {
-            Some((vec![Numeric, LogicalType::Integer], Numeric))
-        }
-        _ => None,
-    }
-}
-
-/// A scalar over bit strings.
-const fn bits(name: &'static str, arity: Arity) -> Entry {
-    Entry { name, kind: FunctionKind::Scalar, arity, shape: Shape::Bits, numeric_only: false }
+    (matches!(name, "sum" | "avg") && arguments == [LogicalType::Numeric])
+        .then(|| (vec![LogicalType::Numeric], LogicalType::Numeric))
 }
 
 /// The arguments and the answer of a call that takes bit strings, or `None` when it is not one.
@@ -2024,35 +1859,18 @@ const fn bits(name: &'static str, arity: Arity) -> Entry {
 /// aggregates only take this reading when a bit string is among their arguments, and leave the
 /// whole numbers to the rule they already have.
 fn bitstring(name: &str, arguments: &[LogicalType]) -> Option<(Vec<LogicalType>, LogicalType)> {
-    use LogicalType::{BigInt, Bit, Blob, Integer, Null, Varchar};
-    let bitish = |ty: &LogicalType| matches!(ty, Bit | Varchar | Null);
-    let whole = |ty: &LogicalType| ty.is_integer() || *ty == Null;
-    let some_bit = arguments.contains(&Bit);
-    Some(match (name, arguments) {
-        ("&" | "|" | "xor", [left, right]) if some_bit && bitish(left) && bitish(right) => {
-            (vec![Bit, Bit], Bit)
-        }
-        ("~" | "bit_and" | "bit_or" | "bit_xor", [Bit]) => (vec![Bit], Bit),
-        ("<<" | ">>", [Bit, shift]) if whole(shift) => (vec![Bit, Integer], Bit),
-        ("bit_count" | "length" | "bit_length" | "octet_length", [Bit]) => (vec![Bit], BigInt),
-        ("bit_length", [Varchar | Null]) => (vec![Varchar], BigInt),
-        ("octet_length", [Blob | Null]) => (vec![Blob], BigInt),
-        ("get_bit", [bits, at]) if bitish(bits) && whole(at) => (vec![Bit, Integer], Integer),
-        ("set_bit", [bits, at, to]) if bitish(bits) && whole(at) && whole(to) => {
-            (vec![Bit, Integer, Integer], Bit)
-        }
-        ("bit_position", [needle, bits]) if bitish(needle) && bitish(bits) => {
-            (vec![Bit, Bit], Integer)
-        }
-        ("bitstring", [Bit, len]) if whole(len) => (vec![Bit, Integer], Bit),
-        ("bitstring", [Varchar | Null, len]) if whole(len) => (vec![Varchar, Integer], Bit),
-        ("bitstring_agg", [value, bounds @ ..])
-            if value.is_integer() && bounds.iter().all(whole) =>
-        {
-            (vec![value.clone(); arguments.len()], Bit)
-        }
-        _ => return None,
-    })
+    use LogicalType::{Bit, Null};
+    if matches!(name, "bit_and" | "bit_or" | "bit_xor") && arguments == [Bit] {
+        return Some((vec![Bit], Bit));
+    }
+    if name == "bitstring_agg"
+        && !arguments.is_empty()
+        && arguments[0].is_integer()
+        && arguments[1..].iter().all(|ty| ty.is_integer() || *ty == Null)
+    {
+        return Some((vec![arguments[0].clone(); arguments.len()], Bit));
+    }
+    brew_functions_scalar::signature::bitstring(name, arguments)
 }
 
 /// A function over a variant, whose arguments [`rewritten`] reads, since a path can be one key or a
@@ -2203,17 +2021,11 @@ fn unvaried(name: &str, arguments: &[LogicalType]) -> Option<Result<Resolved>> {
     }
     let entry = find(name)?;
     let computed = entry.kind == FunctionKind::Scalar
+        && !matches!(entry.shape,Shape::Migrated(at) if !brew_functions_scalar::signature::definitions()[at].computes_variant())
         && matches!(
             entry.shape,
-            Shape::Promoted
-                | Shape::Multiplied
-                | Shape::Divided
-                | Shape::Slashed
-                | Shape::PromotedWithCarry
-                | Shape::Floored
-                | Shape::Rounded
-                | Shape::Whole
-                | Shape::BitCounted
+            Shape::Migrated(_)
+                | Shape::Promoted
                 | Shape::Counted
                 | Shape::Extracted
                 | Shape::Exact(..)
@@ -2312,6 +2124,15 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
             returns: LogicalType::HugeInt,
         });
     }
+    if let Shape::Migrated(at) = entry.shape {
+        let signature = brew_functions_scalar::signature::resolve(at, arguments)?;
+        return Ok(Resolved {
+            name: entry.name,
+            kind: entry.kind,
+            arguments: signature.arguments,
+            returns: signature.returns,
+        });
+    }
     if let Some((cast_to, returns)) = bignummed(entry.name, arguments) {
         return Ok(Resolved { name: entry.name, kind: entry.kind, arguments: cast_to, returns });
     }
@@ -2338,118 +2159,18 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
         }
     }
     let (cast_to, returns) = match entry.shape {
+        Shape::Migrated(_) => unreachable!("migrated family resolved above"),
         Shape::Promoted => {
             let common = promote_all(name, arguments)?;
             (vec![common.clone(); arguments.len()], common)
         }
-        Shape::Multiplied => {
-            let common = promote_all(name, arguments)?;
-            match product(arguments)? {
-                // Each side keeps its own scale and takes the answer's width, so the two runs are
-                // the same physical type and the unscaled values multiply into the answer with no
-                // rescaling anywhere. That is what the decimal loop in brew-kernels expects.
-                Some(LogicalType::Decimal { width, scale }) => {
-                    let cast_to = arguments
-                        .iter()
-                        .map(|ty| match ty.decimal_shape() {
-                            Some((_, held)) => LogicalType::Decimal { width, scale: held },
-                            None => ty.clone(),
-                        })
-                        .collect();
-                    (cast_to, LogicalType::Decimal { width, scale })
-                }
-                _ => (vec![common.clone(); arguments.len()], common),
-            }
-        }
-        Shape::Divided => {
-            let common = promote_all(name, arguments)?;
-            // The cast goes with the answer rather than being left where promotion put it, because
-            // a decimal run divided as a decimal and then widened to a double is not the same
-            // number as the same pair of values divided as doubles.
-            let returns = match common {
-                LogicalType::Decimal { .. } => LogicalType::Double,
-                other => other,
-            };
-            (vec![returns.clone(); arguments.len()], returns)
-        }
-        Shape::Slashed => {
-            let common = promote_all(name, arguments)?;
-            let returns =
-                if common == LogicalType::Float { LogicalType::Float } else { LogicalType::Double };
-            (vec![returns.clone(); arguments.len()], returns)
-        }
-        Shape::PromotedWithCarry => {
-            let common = promote_all(name, arguments)?;
-            // One argument is a negation or a unary plus, and neither one can carry. Negating the
-            // smallest value of a type is the exception and it is not a signature's to take, since
-            // the type of the answer depends on the value: the constant folder widens that one
-            // value by a step, per #264, and the signature says the same thing here as upstream's
-            // does.
-            let returns = if arguments.len() > 1 { carrying(common) } else { common };
-            (vec![returns.clone(); arguments.len()], returns)
-        }
+
         Shape::PromotedTo(fixed) => {
             let common = promote_all(name, arguments)?;
             (vec![common; arguments.len()], fixed.ty())
         }
         Shape::FixedTo(argument, result) => (vec![argument.ty(); arguments.len()], result.ty()),
-        Shape::Floored => {
-            let held = arguments.first().cloned().unwrap_or(LogicalType::Null);
-            match held {
-                LogicalType::Float => (vec![LogicalType::Float], LogicalType::Float),
-                LogicalType::Decimal { width, .. } => {
-                    (vec![held], LogicalType::Decimal { width, scale: 0 })
-                }
-                _ => (vec![LogicalType::Double], LogicalType::Double),
-            }
-        }
-        Shape::Rounded => {
-            let held = arguments.first().cloned().unwrap_or(LogicalType::Null);
-            // An untyped null is a `BIGINT` here, which is what the pin's first overload is.
-            let held = if held == LogicalType::Null { LogicalType::BigInt } else { held };
-            let returns = match held {
-                LogicalType::Decimal { width, .. } if arguments.len() == 1 => {
-                    LogicalType::Decimal { width, scale: 0 }
-                }
-                ref other => other.clone(),
-            };
-            let mut cast_to = vec![held];
-            cast_to.extend(arguments.iter().skip(1).map(|_| LogicalType::Integer));
-            (cast_to, returns)
-        }
-        Shape::Whole => {
-            if arguments.iter().any(|ty| !ty.is_integer() && *ty != LogicalType::Null) {
-                return Err(no_match(entry.name, arguments));
-            }
-            let common = promote_all(name, arguments)?;
-            let returns = if matches!(
-                common,
-                LogicalType::HugeInt | LogicalType::UHugeInt | LogicalType::UBigInt
-            ) {
-                LogicalType::HugeInt
-            } else {
-                LogicalType::BigInt
-            };
-            (vec![returns.clone(); arguments.len()], returns)
-        }
-        Shape::BitCounted => {
-            let mut wanted = Vec::with_capacity(arguments.len());
-            for ty in arguments {
-                wanted.push(match ty {
-                    LogicalType::Null | LogicalType::UBigInt => LogicalType::HugeInt,
-                    LogicalType::UTinyInt => LogicalType::SmallInt,
-                    LogicalType::USmallInt => LogicalType::Integer,
-                    LogicalType::UInteger => LogicalType::BigInt,
-                    LogicalType::TinyInt
-                    | LogicalType::SmallInt
-                    | LogicalType::Integer
-                    | LogicalType::BigInt
-                    | LogicalType::HugeInt => ty.clone(),
-                    _ => return Err(no_match(entry.name, arguments)),
-                });
-            }
-            (wanted, LogicalType::TinyInt)
-        }
+
         Shape::Exact(argument, result) => {
             let wanted = argument.ty();
             for ty in arguments {
@@ -3600,7 +3321,11 @@ fn no_match_spelled(name: &str, types: &str) -> Error {
     let mut message = format!(
         "No function matches the given name and argument types '{name}({types})'. You might need to add explicit type casts."
     );
-    let mut known = CANDIDATES.iter().chain(SETTLED).chain(JSONED);
+    let mut known = CANDIDATES
+        .iter()
+        .chain(SETTLED)
+        .chain(JSONED)
+        .chain(brew_functions_scalar::signature::candidates());
     if let Some((_, overloads)) = known.find(|(entry, _)| *entry == name) {
         message.push_str("\n\tCandidate functions:");
         for overload in *overloads {
@@ -4065,8 +3790,8 @@ fn rewritten(
     arguments: &[LogicalType],
 ) -> Option<Result<(Vec<LogicalType>, LogicalType)>> {
     use LogicalType::{
-        Array, BigInt, Blob, Double, Float, HugeInt, Integer, List, Null, SmallInt, TinyInt,
-        UBigInt, UHugeInt, UInteger, USmallInt, UTinyInt, Varchar,
+        Array, BigInt, Blob, Double, Integer, List, Null, SmallInt, TinyInt, UBigInt, UInteger,
+        USmallInt, UTinyInt, Varchar,
     };
     let text = |ty: &LogicalType| matches!(ty, Varchar | Null);
     let reaches = |ty: &LogicalType, wanted: &LogicalType| match wanted {
@@ -4139,11 +3864,6 @@ fn rewritten(
         }),
         "url_encode" | "url_decode" => declared(vec![Varchar], Varchar),
         "bar" => declared(vec![Double; arguments.len()], Varchar),
-        "to_base" => {
-            let mut wanted = vec![BigInt, Integer];
-            wanted.extend(arguments.iter().skip(2).map(|_| Integer));
-            declared(wanted, Varchar)
-        }
         "repeat" => {
             let held = match arguments.first() {
                 Some(Varchar) => Varchar,
@@ -4153,30 +3873,6 @@ fn rewritten(
             };
             declared(vec![held.clone(), BigInt], held)
         }
-        "md5" | "md5_number" | "sha1" | "sha256" => {
-            let returns = if name == "md5_number" { UHugeInt } else { Varchar };
-            let takes = if arguments == [Blob] { Blob } else { Varchar };
-            declared(vec![takes], returns)
-        }
-        "hex" | "to_hex" | "bin" | "to_binary" => {
-            let takes = match arguments {
-                [Varchar | Null] => Varchar,
-                [Blob] if matches!(name, "hex" | "to_hex") => Blob,
-                [ty @ (Float | Double | UBigInt | HugeInt | UHugeInt)] => ty.clone(),
-                [TinyInt | SmallInt | Integer | BigInt | UTinyInt | USmallInt | UInteger] => BigInt,
-                _ => return Some(Err(no_match(name, arguments))),
-            };
-            declared(vec![takes], Varchar)
-        }
-        "unhex" | "from_hex" | "unbin" | "from_binary" | "from_base64" | "encode" => {
-            declared(vec![Varchar], Blob)
-        }
-        "decode" => {
-            let mut wanted = vec![Blob];
-            wanted.extend(arguments.iter().skip(1).map(|_| Varchar));
-            declared(wanted, Varchar)
-        }
-        "base64" | "to_base64" => declared(vec![Blob], Varchar),
         "reverse" | "regexp_escape" | "nfc_normalize" | "strip_accents" | "getenv" => {
             declared(vec![Varchar], Varchar)
         }
@@ -4456,41 +4152,6 @@ const CANDIDATES: &[(&str, &[&str])] = &[
         ],
     ),
     // The math family, word for word the pin's lists.
-    ("sqrt", &["sqrt(col0 DOUBLE) -> DOUBLE"]),
-    ("cbrt", &["cbrt(col0 DOUBLE) -> DOUBLE"]),
-    ("exp", &["exp(col0 DOUBLE) -> DOUBLE"]),
-    ("ln", &["ln(col0 DOUBLE) -> DOUBLE"]),
-    ("log", &["log(col0 DOUBLE) -> DOUBLE", "log(col0 DOUBLE, col1 DOUBLE) -> DOUBLE"]),
-    ("log10", &["log10(col0 DOUBLE) -> DOUBLE"]),
-    ("log2", &["log2(col0 DOUBLE) -> DOUBLE"]),
-    ("sin", &["sin(col0 DOUBLE) -> DOUBLE"]),
-    ("cos", &["cos(col0 DOUBLE) -> DOUBLE"]),
-    ("tan", &["tan(col0 DOUBLE) -> DOUBLE"]),
-    ("cot", &["cot(col0 DOUBLE) -> DOUBLE"]),
-    ("asin", &["asin(col0 DOUBLE) -> DOUBLE"]),
-    ("acos", &["acos(col0 DOUBLE) -> DOUBLE"]),
-    ("atan", &["atan(col0 DOUBLE) -> DOUBLE"]),
-    ("atan2", &["atan2(col0 DOUBLE, col1 DOUBLE) -> DOUBLE"]),
-    ("sinh", &["sinh(col0 DOUBLE) -> DOUBLE"]),
-    ("cosh", &["cosh(col0 DOUBLE) -> DOUBLE"]),
-    ("tanh", &["tanh(col0 DOUBLE) -> DOUBLE"]),
-    ("asinh", &["asinh(col0 DOUBLE) -> DOUBLE"]),
-    ("acosh", &["acosh(col0 DOUBLE) -> DOUBLE"]),
-    ("atanh", &["atanh(col0 DOUBLE) -> DOUBLE"]),
-    ("degrees", &["degrees(col0 DOUBLE) -> DOUBLE"]),
-    ("radians", &["radians(col0 DOUBLE) -> DOUBLE"]),
-    ("even", &["even(col0 DOUBLE) -> DOUBLE"]),
-    ("gamma", &["gamma(col0 DOUBLE) -> DOUBLE"]),
-    ("lgamma", &["lgamma(col0 DOUBLE) -> DOUBLE"]),
-    ("pow", &["pow(col0 DOUBLE, col1 DOUBLE) -> DOUBLE"]),
-    (
-        "nextafter",
-        &[
-            "nextafter(col0 DOUBLE, col1 DOUBLE) -> DOUBLE",
-            "nextafter(col0 FLOAT, col1 FLOAT) -> FLOAT",
-        ],
-    ),
-    ("pi", &["pi() -> DOUBLE"]),
     ("random", &["random() -> DOUBLE"]),
     ("setseed", &["setseed(col0 DOUBLE) -> \"NULL\""]),
     ("gen_random_uuid", &["gen_random_uuid() -> UUID"]),
@@ -4499,244 +4160,7 @@ const CANDIDATES: &[(&str, &[&str])] = &[
     ("uuidv7", &["uuidv7() -> UUID"]),
     ("uuid_extract_version", &["uuid_extract_version(col0 UUID) -> UINTEGER"]),
     ("uuid_extract_timestamp", &["uuid_extract_timestamp(col0 UUID) -> TIMESTAMP WITH TIME ZONE"]),
-    (
-        "floor",
-        &[
-            "floor(col0 FLOAT) -> FLOAT",
-            "floor(col0 DOUBLE) -> DOUBLE",
-            "floor(col0 DECIMAL) -> DECIMAL",
-        ],
-    ),
-    (
-        "ceil",
-        &[
-            "ceil(col0 FLOAT) -> FLOAT",
-            "ceil(col0 DOUBLE) -> DOUBLE",
-            "ceil(col0 DECIMAL) -> DECIMAL",
-        ],
-    ),
-    (
-        "round",
-        &[
-            "round(x TINYINT) -> TINYINT",
-            "round(x TINYINT, \"precision\" INTEGER) -> TINYINT",
-            "round(x SMALLINT) -> SMALLINT",
-            "round(x SMALLINT, \"precision\" INTEGER) -> SMALLINT",
-            "round(x INTEGER) -> INTEGER",
-            "round(x INTEGER, \"precision\" INTEGER) -> INTEGER",
-            "round(x BIGINT) -> BIGINT",
-            "round(x BIGINT, \"precision\" INTEGER) -> BIGINT",
-            "round(x HUGEINT) -> HUGEINT",
-            "round(x HUGEINT, \"precision\" INTEGER) -> HUGEINT",
-            "round(x FLOAT) -> FLOAT",
-            "round(x FLOAT, \"precision\" INTEGER) -> FLOAT",
-            "round(x DOUBLE) -> DOUBLE",
-            "round(x DOUBLE, \"precision\" INTEGER) -> DOUBLE",
-            "round(x DECIMAL) -> DECIMAL",
-            "round(x DECIMAL, \"precision\" INTEGER) -> DECIMAL",
-        ],
-    ),
-    (
-        "round_even",
-        &[
-            "round_even(x TINYINT, \"precision\" INTEGER) -> TINYINT",
-            "round_even(x SMALLINT, \"precision\" INTEGER) -> SMALLINT",
-            "round_even(x INTEGER, \"precision\" INTEGER) -> INTEGER",
-            "round_even(x BIGINT, \"precision\" INTEGER) -> BIGINT",
-            "round_even(x HUGEINT, \"precision\" INTEGER) -> HUGEINT",
-            "round_even(x FLOAT, \"precision\" INTEGER) -> FLOAT",
-            "round_even(x DOUBLE, \"precision\" INTEGER) -> DOUBLE",
-            "round_even(x DECIMAL, \"precision\" INTEGER) -> DECIMAL",
-        ],
-    ),
-    (
-        "trunc",
-        &[
-            "trunc(col0 TINYINT) -> TINYINT",
-            "trunc(col0 TINYINT, col1 INTEGER) -> TINYINT",
-            "trunc(col0 SMALLINT) -> SMALLINT",
-            "trunc(col0 SMALLINT, col1 INTEGER) -> SMALLINT",
-            "trunc(col0 INTEGER) -> INTEGER",
-            "trunc(col0 INTEGER, col1 INTEGER) -> INTEGER",
-            "trunc(col0 BIGINT) -> BIGINT",
-            "trunc(col0 BIGINT, col1 INTEGER) -> BIGINT",
-            "trunc(col0 HUGEINT) -> HUGEINT",
-            "trunc(col0 HUGEINT, col1 INTEGER) -> HUGEINT",
-            "trunc(col0 FLOAT) -> FLOAT",
-            "trunc(col0 FLOAT, col1 INTEGER) -> FLOAT",
-            "trunc(col0 DOUBLE) -> DOUBLE",
-            "trunc(col0 DOUBLE, col1 INTEGER) -> DOUBLE",
-            "trunc(col0 DECIMAL) -> DECIMAL",
-            "trunc(col0 DECIMAL, col1 INTEGER) -> DECIMAL",
-            "trunc(col0 UTINYINT) -> UTINYINT",
-            "trunc(col0 UTINYINT, col1 INTEGER) -> UTINYINT",
-            "trunc(col0 USMALLINT) -> USMALLINT",
-            "trunc(col0 USMALLINT, col1 INTEGER) -> USMALLINT",
-            "trunc(col0 UINTEGER) -> UINTEGER",
-            "trunc(col0 UINTEGER, col1 INTEGER) -> UINTEGER",
-            "trunc(col0 UBIGINT) -> UBIGINT",
-            "trunc(col0 UBIGINT, col1 INTEGER) -> UBIGINT",
-            "trunc(col0 UHUGEINT) -> UHUGEINT",
-            "trunc(col0 UHUGEINT, col1 INTEGER) -> UHUGEINT",
-        ],
-    ),
-    (
-        "sign",
-        &[
-            "sign(col0 TINYINT) -> TINYINT",
-            "sign(col0 SMALLINT) -> TINYINT",
-            "sign(col0 INTEGER) -> TINYINT",
-            "sign(col0 BIGINT) -> TINYINT",
-            "sign(col0 HUGEINT) -> TINYINT",
-            "sign(col0 FLOAT) -> TINYINT",
-            "sign(col0 DOUBLE) -> TINYINT",
-            "sign(col0 UTINYINT) -> TINYINT",
-            "sign(col0 USMALLINT) -> TINYINT",
-            "sign(col0 UINTEGER) -> TINYINT",
-            "sign(col0 UBIGINT) -> TINYINT",
-            "sign(col0 UHUGEINT) -> TINYINT",
-        ],
-    ),
-    ("signbit", &["signbit(col0 FLOAT) -> BOOLEAN", "signbit(col0 DOUBLE) -> BOOLEAN"]),
-    ("isnan", &["isnan(col0 FLOAT) -> BOOLEAN", "isnan(col0 DOUBLE) -> BOOLEAN"]),
-    (
-        "isinf",
-        &[
-            "isinf(col0 FLOAT) -> BOOLEAN",
-            "isinf(col0 DOUBLE) -> BOOLEAN",
-            "isinf(col0 DATE) -> BOOLEAN",
-            "isinf(col0 TIMESTAMP) -> BOOLEAN",
-            "isinf(col0 TIMESTAMP WITH TIME ZONE) -> BOOLEAN",
-        ],
-    ),
-    (
-        "isfinite",
-        &[
-            "isfinite(col0 FLOAT) -> BOOLEAN",
-            "isfinite(col0 DOUBLE) -> BOOLEAN",
-            "isfinite(col0 DATE) -> BOOLEAN",
-            "isfinite(col0 TIMESTAMP) -> BOOLEAN",
-            "isfinite(col0 TIMESTAMP WITH TIME ZONE) -> BOOLEAN",
-        ],
-    ),
-    (
-        "gcd",
-        &["gcd(col0 BIGINT, col1 BIGINT) -> BIGINT", "gcd(col0 HUGEINT, col1 HUGEINT) -> HUGEINT"],
-    ),
-    (
-        "lcm",
-        &["lcm(col0 BIGINT, col1 BIGINT) -> BIGINT", "lcm(col0 HUGEINT, col1 HUGEINT) -> HUGEINT"],
-    ),
-    ("factorial", &["factorial(col0 INTEGER) -> HUGEINT"]),
     // The bitwise family, word for word the pin's lists.
-    (
-        "&",
-        &[
-            "\"&\"(col0 TINYINT, col1 TINYINT) -> TINYINT",
-            "\"&\"(col0 SMALLINT, col1 SMALLINT) -> SMALLINT",
-            "\"&\"(col0 INTEGER, col1 INTEGER) -> INTEGER",
-            "\"&\"(col0 BIGINT, col1 BIGINT) -> BIGINT",
-            "\"&\"(col0 HUGEINT, col1 HUGEINT) -> HUGEINT",
-            "\"&\"(col0 UTINYINT, col1 UTINYINT) -> UTINYINT",
-            "\"&\"(col0 USMALLINT, col1 USMALLINT) -> USMALLINT",
-            "\"&\"(col0 UINTEGER, col1 UINTEGER) -> UINTEGER",
-            "\"&\"(col0 UBIGINT, col1 UBIGINT) -> UBIGINT",
-            "\"&\"(col0 UHUGEINT, col1 UHUGEINT) -> UHUGEINT",
-            "\"&\"(col0 BIT, col1 BIT) -> BIT",
-        ],
-    ),
-    (
-        "|",
-        &[
-            "\"|\"(col0 TINYINT, col1 TINYINT) -> TINYINT",
-            "\"|\"(col0 SMALLINT, col1 SMALLINT) -> SMALLINT",
-            "\"|\"(col0 INTEGER, col1 INTEGER) -> INTEGER",
-            "\"|\"(col0 BIGINT, col1 BIGINT) -> BIGINT",
-            "\"|\"(col0 HUGEINT, col1 HUGEINT) -> HUGEINT",
-            "\"|\"(col0 UTINYINT, col1 UTINYINT) -> UTINYINT",
-            "\"|\"(col0 USMALLINT, col1 USMALLINT) -> USMALLINT",
-            "\"|\"(col0 UINTEGER, col1 UINTEGER) -> UINTEGER",
-            "\"|\"(col0 UBIGINT, col1 UBIGINT) -> UBIGINT",
-            "\"|\"(col0 UHUGEINT, col1 UHUGEINT) -> UHUGEINT",
-            "\"|\"(col0 BIT, col1 BIT) -> BIT",
-        ],
-    ),
-    (
-        "~",
-        &[
-            "\"~\"(col0 TINYINT) -> TINYINT",
-            "\"~\"(col0 SMALLINT) -> SMALLINT",
-            "\"~\"(col0 INTEGER) -> INTEGER",
-            "\"~\"(col0 BIGINT) -> BIGINT",
-            "\"~\"(col0 HUGEINT) -> HUGEINT",
-            "\"~\"(col0 UTINYINT) -> UTINYINT",
-            "\"~\"(col0 USMALLINT) -> USMALLINT",
-            "\"~\"(col0 UINTEGER) -> UINTEGER",
-            "\"~\"(col0 UBIGINT) -> UBIGINT",
-            "\"~\"(col0 UHUGEINT) -> UHUGEINT",
-            "\"~\"(col0 BIT) -> BIT",
-        ],
-    ),
-    (
-        "xor",
-        &[
-            "xor(col0 TINYINT, col1 TINYINT) -> TINYINT",
-            "xor(col0 SMALLINT, col1 SMALLINT) -> SMALLINT",
-            "xor(col0 INTEGER, col1 INTEGER) -> INTEGER",
-            "xor(col0 BIGINT, col1 BIGINT) -> BIGINT",
-            "xor(col0 HUGEINT, col1 HUGEINT) -> HUGEINT",
-            "xor(col0 UTINYINT, col1 UTINYINT) -> UTINYINT",
-            "xor(col0 USMALLINT, col1 USMALLINT) -> USMALLINT",
-            "xor(col0 UINTEGER, col1 UINTEGER) -> UINTEGER",
-            "xor(col0 UBIGINT, col1 UBIGINT) -> UBIGINT",
-            "xor(col0 UHUGEINT, col1 UHUGEINT) -> UHUGEINT",
-            "xor(col0 BIT, col1 BIT) -> BIT",
-        ],
-    ),
-    (
-        "<<",
-        &[
-            "\"<<\"(col0 TINYINT, col1 TINYINT) -> TINYINT",
-            "\"<<\"(col0 SMALLINT, col1 SMALLINT) -> SMALLINT",
-            "\"<<\"(col0 INTEGER, col1 INTEGER) -> INTEGER",
-            "\"<<\"(col0 BIGINT, col1 BIGINT) -> BIGINT",
-            "\"<<\"(col0 HUGEINT, col1 HUGEINT) -> HUGEINT",
-            "\"<<\"(col0 UTINYINT, col1 UTINYINT) -> UTINYINT",
-            "\"<<\"(col0 USMALLINT, col1 USMALLINT) -> USMALLINT",
-            "\"<<\"(col0 UINTEGER, col1 UINTEGER) -> UINTEGER",
-            "\"<<\"(col0 UBIGINT, col1 UBIGINT) -> UBIGINT",
-            "\"<<\"(col0 UHUGEINT, col1 UHUGEINT) -> UHUGEINT",
-            "\"<<\"(col0 BIT, col1 INTEGER) -> BIT",
-        ],
-    ),
-    (
-        ">>",
-        &[
-            "\">>\"(col0 TINYINT, col1 TINYINT) -> TINYINT",
-            "\">>\"(col0 SMALLINT, col1 SMALLINT) -> SMALLINT",
-            "\">>\"(col0 INTEGER, col1 INTEGER) -> INTEGER",
-            "\">>\"(col0 BIGINT, col1 BIGINT) -> BIGINT",
-            "\">>\"(col0 HUGEINT, col1 HUGEINT) -> HUGEINT",
-            "\">>\"(col0 UTINYINT, col1 UTINYINT) -> UTINYINT",
-            "\">>\"(col0 USMALLINT, col1 USMALLINT) -> USMALLINT",
-            "\">>\"(col0 UINTEGER, col1 UINTEGER) -> UINTEGER",
-            "\">>\"(col0 UBIGINT, col1 UBIGINT) -> UBIGINT",
-            "\">>\"(col0 UHUGEINT, col1 UHUGEINT) -> UHUGEINT",
-            "\">>\"(col0 BIT, col1 INTEGER) -> BIT",
-        ],
-    ),
-    (
-        "bit_count",
-        &[
-            "bit_count(col0 TINYINT) -> TINYINT",
-            "bit_count(col0 SMALLINT) -> TINYINT",
-            "bit_count(col0 INTEGER) -> TINYINT",
-            "bit_count(col0 BIGINT) -> TINYINT",
-            "bit_count(col0 HUGEINT) -> TINYINT",
-            "bit_count(col0 BIT) -> BIGINT",
-        ],
-    ),
-    ("binom", &["binom(col0 INTEGER, col1 INTEGER) -> HUGEINT"]),
     // The session context functions, which all print the same way because they all take nothing.
     // The four spelled as macros upstream are not here on purpose: the pin answers those with
     // "Macro current_user() does not support the supplied arguments" and a `Candidate macros:` block
@@ -4950,65 +4374,6 @@ const CANDIDATES: &[(&str, &[&str])] = &[
         ],
     ),
     ("path_join", &["path_join(col0 VARCHAR, [VARCHAR...]) -> VARCHAR"]),
-    ("md5", &["md5(col0 VARCHAR) -> VARCHAR", "md5(col0 BLOB) -> VARCHAR"]),
-    ("sha1", &["sha1(col0 VARCHAR) -> VARCHAR", "sha1(col0 BLOB) -> VARCHAR"]),
-    ("sha256", &["sha256(col0 VARCHAR) -> VARCHAR", "sha256(col0 BLOB) -> VARCHAR"]),
-    ("md5_number", &["md5_number(col0 VARCHAR) -> UHUGEINT", "md5_number(col0 BLOB) -> UHUGEINT"]),
-    (
-        "hex",
-        &[
-            "hex(col0 VARCHAR) -> VARCHAR",
-            "hex(col0 BIGNUM) -> VARCHAR",
-            "hex(col0 BLOB) -> VARCHAR",
-            "hex(col0 BIGINT) -> VARCHAR",
-            "hex(col0 UBIGINT) -> VARCHAR",
-            "hex(col0 HUGEINT) -> VARCHAR",
-            "hex(col0 UHUGEINT) -> VARCHAR",
-        ],
-    ),
-    (
-        "to_hex",
-        &[
-            "to_hex(col0 VARCHAR) -> VARCHAR",
-            "to_hex(col0 BIGNUM) -> VARCHAR",
-            "to_hex(col0 BLOB) -> VARCHAR",
-            "to_hex(col0 BIGINT) -> VARCHAR",
-            "to_hex(col0 UBIGINT) -> VARCHAR",
-            "to_hex(col0 HUGEINT) -> VARCHAR",
-            "to_hex(col0 UHUGEINT) -> VARCHAR",
-        ],
-    ),
-    (
-        "bin",
-        &[
-            "bin(col0 VARCHAR) -> VARCHAR",
-            "bin(col0 BIGNUM) -> VARCHAR",
-            "bin(col0 UBIGINT) -> VARCHAR",
-            "bin(col0 BIGINT) -> VARCHAR",
-            "bin(col0 HUGEINT) -> VARCHAR",
-            "bin(col0 UHUGEINT) -> VARCHAR",
-        ],
-    ),
-    (
-        "to_binary",
-        &[
-            "to_binary(col0 VARCHAR) -> VARCHAR",
-            "to_binary(col0 BIGNUM) -> VARCHAR",
-            "to_binary(col0 UBIGINT) -> VARCHAR",
-            "to_binary(col0 BIGINT) -> VARCHAR",
-            "to_binary(col0 HUGEINT) -> VARCHAR",
-            "to_binary(col0 UHUGEINT) -> VARCHAR",
-        ],
-    ),
-    ("unhex", &["unhex(col0 VARCHAR) -> BLOB"]),
-    ("from_hex", &["from_hex(col0 VARCHAR) -> BLOB"]),
-    ("unbin", &["unbin(col0 VARCHAR) -> BLOB"]),
-    ("from_binary", &["from_binary(col0 VARCHAR) -> BLOB"]),
-    ("encode", &["encode(col0 VARCHAR) -> BLOB"]),
-    ("from_base64", &["from_base64(col0 VARCHAR) -> BLOB"]),
-    ("decode", &["decode(col0 BLOB) -> VARCHAR", "decode(col0 BLOB, col1 VARCHAR) -> VARCHAR"]),
-    ("base64", &["base64(col0 BLOB) -> VARCHAR"]),
-    ("to_base64", &["to_base64(col0 BLOB) -> VARCHAR"]),
     (
         "list_distance",
         &[
@@ -5214,13 +4579,6 @@ const CANDIDATES: &[(&str, &[&str])] = &[
         &[
             "bar(col0 DOUBLE, col1 DOUBLE, col2 DOUBLE, col3 DOUBLE) -> VARCHAR",
             "bar(col0 DOUBLE, col1 DOUBLE, col2 DOUBLE) -> VARCHAR",
-        ],
-    ),
-    (
-        "to_base",
-        &[
-            "to_base(col0 BIGINT, col1 INTEGER) -> VARCHAR",
-            "to_base(col0 BIGINT, col1 INTEGER, col2 INTEGER) -> VARCHAR",
         ],
     ),
     ("printf", &["printf(col0 VARCHAR, [ANY...]) -> VARCHAR"]),
@@ -5439,86 +4797,6 @@ fn leading(count: usize, first: Fixed, arguments: &[LogicalType]) -> Vec<Logical
     cast_to
 }
 
-/// The type of a decimal product, or `None` when no decimal is involved and promotion decides.
-///
-/// A product of `DECIMAL(a,b)` and `DECIMAL(c,d)` needs `a + c` digits with `b + d` after the
-/// point, because the largest pair of inputs multiplies to exactly that, and an integer counts as
-/// the decimal that holds it. The rest is where upstream stops widening, and both of the places it
-/// stops were read off `v2.0.0-dev84237` across a grid of seventy two pairs rather than reasoned
-/// about:
-///
-/// A product of two operands that each fit in sixty four bits is kept there when it can be. So
-/// `DECIMAL(10,0) * DECIMAL(10,0)` is `DECIMAL(18,0)` rather than `DECIMAL(20,0)`, which is a type
-/// that cannot hold every product of its own inputs and raises an overflow on the ones it cannot,
-/// and `DECIMAL(18,17) * DECIMAL(10,0)` is `DECIMAL(18,17)`. It is kept there only while a digit is
-/// left in front of the point, which is why `DECIMAL(10,9) * DECIMAL(10,9)` is `DECIMAL(20,18)` and
-/// not `DECIMAL(18,18)`: at eighteen decimal places there is no room for the integer part, so the
-/// answer moves to the wider representation instead.
-///
-/// Past that, the width stops at the widest decimal there is and the scale does not, because a
-/// scale that had to shrink would be an answer with digits missing from the end of it rather than a
-/// narrower one. A scale of more than thirty eight is refused at bind time with upstream's own
-/// sentence, since there is no type to put the answer in.
-fn product(arguments: &[LogicalType]) -> Result<Option<LogicalType>> {
-    let mut decimals = false;
-    let (mut width, mut scale, mut widest) = (0u8, 0u8, 0u8);
-    for ty in arguments {
-        decimals |= matches!(ty, LogicalType::Decimal { .. });
-        let Some((one, held)) = ty.decimal_shape() else { return Ok(None) };
-        width = width.saturating_add(one);
-        scale = scale.saturating_add(held);
-        widest = widest.max(one);
-    }
-    if !decimals {
-        return Ok(None);
-    }
-    if scale > MAX_DECIMAL_WIDTH {
-        return Err(Error::out_of_range(format!(
-            "Needed scale {scale} to accurately represent the multiplication result, but this is out of range of the DECIMAL type. Max scale is {MAX_DECIMAL_WIDTH}; could not perform an accurate multiplication. Either add a cast to DOUBLE, or add an explicit cast to a decimal with a lower scale."
-        )));
-    }
-    if widest <= WIDEST_SIXTY_FOUR_BIT
-        && width > WIDEST_SIXTY_FOUR_BIT
-        && scale < WIDEST_SIXTY_FOUR_BIT
-    {
-        width = WIDEST_SIXTY_FOUR_BIT;
-    }
-    Ok(Some(LogicalType::Decimal { width: width.min(MAX_DECIMAL_WIDTH), scale }))
-}
-
-/// The widest decimal that is still eight bytes a value, which is where a product stops widening.
-const WIDEST_SIXTY_FOUR_BIT: u8 = 18;
-
-/// The type an addition or a subtraction produces from what its operands promote to.
-///
-/// A decimal gains the one digit an addition can carry into and everything else is unchanged. At
-/// the maximum width there is nowhere left to widen into, so the type stays where it is and the
-/// overflow is raised on the row that overflows rather than on every query that could.
-///
-/// Measured on `v2.0.0-dev84237`, which is where each of these numbers comes from:
-/// `DECIMAL(18,0) + DECIMAL(18,0)` is `DECIMAL(19,0)`, `DECIMAL(38,0) + DECIMAL(38,0)` is
-/// `DECIMAL(38,0)`, `2.0 + 1::INTEGER` is `DECIMAL(12,1)` and `DECIMAL(18,0) - DECIMAL(4,2)` is
-/// `DECIMAL(21,2)`. A modulo, a negation and `abs` do not widen and keep [`Shape::Promoted`] for
-/// that reason, and a product widens by a rule of its own, which is [`product`].
-fn carrying(common: LogicalType) -> LogicalType {
-    match common {
-        LogicalType::Decimal { width, scale } if width < MAX_DECIMAL_WIDTH => {
-            LogicalType::Decimal { width: width + 1, scale }
-        }
-        other => other,
-    }
-}
-
-/// What a sum of this type accumulates into.
-///
-/// Summing a column of `INTEGER` overflows an `INTEGER` after 2^31 of them and there is no useful
-/// error to raise at that point, so the accumulator is the widest integer there is and the answer
-/// is right. A float sums into a double for the same reason and a double stays a double, since
-/// there is nothing wider to go to.
-///
-/// A decimal keeps its scale and takes the widest width, for the integer's reason: a column of
-/// `DECIMAL(3,1)` that holds 99.9 a hundred times sums to 9990.0, which does not fit in three
-/// digits, and the pin answers `DECIMAL(38,1)` whatever the column's width was.
 fn accumulator(ty: &LogicalType) -> LogicalType {
     match ty {
         _ if ty.is_integer() => LogicalType::HugeInt,
@@ -5577,9 +4855,29 @@ fn list_element(arguments: &[LogicalType]) -> Result<LogicalType> {
     Ok(element)
 }
 
+fn entries() -> impl Iterator<Item = &'static Entry> {
+    static MIGRATED: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
+    TABLE.iter().chain(
+        MIGRATED
+            .get_or_init(|| {
+                brew_functions_scalar::signature::definitions()
+                    .iter()
+                    .enumerate()
+                    .map(|(at, d)| Entry {
+                        name: d.name,
+                        kind: FunctionKind::Scalar,
+                        arity: Arity::between(d.min, d.max),
+                        shape: Shape::Migrated(at),
+                        numeric_only: d.numeric_only,
+                    })
+                    .collect()
+            })
+            .iter(),
+    )
+}
 fn find(name: &str) -> Option<&'static Entry> {
     let name = canonical(name);
-    TABLE.iter().find(|entry| entry.name.eq_ignore_ascii_case(name))
+    entries().find(|entry| entry.name.eq_ignore_ascii_case(name))
 }
 
 /// One overload of one function, as `duckdb_functions()` reports it.
@@ -5624,7 +4922,7 @@ pub struct FunctionRow {
 #[must_use]
 pub fn function_rows() -> Vec<FunctionRow> {
     let mut rows = Vec::new();
-    for entry in TABLE {
+    for entry in entries() {
         if JSON_NAMES.contains(&entry.name) {
             rows.extend(json_rows(entry));
             continue;
@@ -5644,7 +4942,7 @@ pub fn function_rows() -> Vec<FunctionRow> {
     // An alias is a row of its own with the same shape, because a client reading this table to find
     // out whether `len` works wants a row for `len`. Upstream does the same and fills `alias_of`
     // with the name it resolves to, which is how this crate's list was read off in the first place.
-    for (alias, real) in ALIASES {
+    for (alias, real) in ALIASES.iter().chain(brew_functions_scalar::signature::aliases()) {
         let mut aliased: Vec<FunctionRow> = rows
             .iter()
             .filter(|row| row.name == *real)
@@ -5719,7 +5017,6 @@ impl Fixed {
     const fn name(self) -> &'static str {
         match self {
             Self::Boolean => "BOOLEAN",
-            Self::TinyInt => "TINYINT",
             Self::Integer => "INTEGER",
             Self::UInteger => "UINTEGER",
             Self::BigInt => "BIGINT",
@@ -5772,21 +5069,16 @@ impl Shape {
             (0..count).map(|at| if at < taken { first } else { rest }).collect::<Vec<_>>()
         };
         match self {
+            Self::Migrated(at) => {
+                brew_functions_scalar::signature::definitions()[at].declared(count)
+            }
             // Promoting says `T` and the result is that same `T`, exactly.
             Self::Promoted | Self::PromotedToFirst | Self::Bitwise => (all(SAME), SAME),
             // Promoting and then moving: a decimal product is as wide as both operands, a decimal
             // quotient is a double, a decimal sum gains a carry digit and an integer sum widens to
             // the accumulator. The arguments still meet at one type and the result is no longer it.
-            Self::Multiplied
-            | Self::Divided
-            | Self::Slashed
-            | Self::PromotedWithCarry
-            | Self::Accumulated => (all(SAME), ANY),
+            Self::Accumulated => (all(SAME), ANY),
             Self::PromotedTo(fixed) => (all(SAME), fixed.name()),
-            Self::Floored => (all("DECIMAL"), "DECIMAL"),
-            Self::Rounded => (leading(1, SAME, "INTEGER"), SAME),
-            Self::Whole => (all("BIGINT"), "BIGINT"),
-            Self::BitCounted => (all("TINYINT"), "TINYINT"),
             // The floor is what a shape that widens is declared as, which is the overload upstream
             // lists first and the one a call with nothing to say about its arguments lands on.
             Self::FixedTo(from, to)
@@ -5897,6 +5189,7 @@ impl Shape {
 fn canonical(name: &str) -> &str {
     ALIASES
         .iter()
+        .chain(brew_functions_scalar::signature::aliases())
         .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
         .map_or(name, |(_, real)| *real)
 }
@@ -5916,21 +5209,9 @@ fn canonical(name: &str) -> &str {
 /// and not the written one, so `list_slice(1, 2, 3)` says `array_slice` here where upstream says
 /// `list_slice`, exactly as `len(1)` says `length`.
 const ALIASES: &[(&str, &str)] = &[
-    ("ceiling", "ceil"),
     ("pg_size_pretty", "format_bytes"),
     ("datepart", "date_part"),
     ("datetrunc", "date_trunc"),
-    ("power", "pow"),
-    ("**", "pow"),
-    ("^", "pow"),
-    ("roundbankers", "round_even"),
-    ("greatest_common_divisor", "gcd"),
-    ("least_common_multiple", "lcm"),
-    ("mod", "%"),
-    ("add", "+"),
-    ("subtract", "-"),
-    ("multiply", "*"),
-    ("divide", "//"),
     ("len", "length"),
     ("char_length", "length"),
     ("character_length", "length"),
@@ -5983,6 +5264,17 @@ const ALIASES: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrated_shapes_keep_variant_coercion_eligibility() {
+        assert_eq!(
+            resolve("abs", &[LogicalType::Variant]).unwrap().arguments,
+            vec![LogicalType::BigInt]
+        );
+        for name in ["sign", "bit_length", "octet_length"] {
+            assert!(resolve(name, &[LogicalType::Variant]).is_err(), "{name}");
+        }
+    }
 
     #[test]
     fn arithmetic_returns_what_its_operands_promote_to() {
@@ -6126,7 +5418,7 @@ mod tests {
     /// shouted spelling has to land in the same place.
     #[test]
     fn an_alias_resolves_to_the_function_it_is_an_alias_of() {
-        for (alias, real) in ALIASES {
+        for (alias, real) in ALIASES.iter().chain(brew_functions_scalar::signature::aliases()) {
             assert_eq!(canonical(alias), *real);
             assert_eq!(canonical(&alias.to_uppercase()), *real);
         }
@@ -6139,9 +5431,9 @@ mod tests {
     /// missing function to a missing function under another name, which is worse.
     #[test]
     fn every_alias_points_at_a_real_function() {
-        for (alias, real) in ALIASES {
+        for (alias, real) in ALIASES.iter().chain(brew_functions_scalar::signature::aliases()) {
             assert!(
-                TABLE.iter().any(|entry| entry.name == *real),
+                entries().any(|entry| entry.name == *real),
                 "{alias} points at {real}, which is not in the table"
             );
         }
@@ -6374,7 +5666,7 @@ mod tests {
     /// so the table having none is worth asserting rather than remembering.
     #[test]
     fn no_name_appears_twice() {
-        let mut names: Vec<&str> = TABLE.iter().map(|entry| entry.name).collect();
+        let mut names: Vec<&str> = entries().map(|entry| entry.name).collect();
         let count = names.len();
         names.sort_unstable();
         names.dedup();
@@ -6383,7 +5675,7 @@ mod tests {
 
     #[test]
     fn every_entry_resolves_at_every_count_it_accepts() {
-        for entry in TABLE {
+        for entry in entries() {
             // The one row that is meant not to resolve, because the binder answers the call before
             // it gets here and the only way here is the case upstream refuses. It has a test of its
             // own below rather than an exception with nothing behind it.
@@ -6472,6 +5764,18 @@ mod tests {
                     Shape::Sorted | Shape::Graded => {
                         arguments = vec![LogicalType::Varchar; count];
                         arguments[0] = strings();
+                    }
+                    Shape::Migrated(at)
+                        if brew_functions_scalar::signature::definitions()[at].bit_string() =>
+                    {
+                        arguments = match entry.name {
+                            "bit_position" => vec![LogicalType::Bit; count],
+                            _ => {
+                                let mut bits = vec![LogicalType::Integer; count];
+                                bits[0] = LogicalType::Bit;
+                                bits
+                            }
+                        };
                     }
                     _ if entry.name == "strftime" => arguments[1] = LogicalType::Varchar,
                     _ if entry.name == "regexp_extract_all" && count > 2 => {
@@ -6574,7 +5878,7 @@ mod tests {
     /// internal error in `promote_all`, which is a message no user should ever see.
     #[test]
     fn nothing_that_promotes_accepts_no_arguments() {
-        for entry in TABLE {
+        for entry in entries() {
             let promotes =
                 matches!(entry.shape, Shape::Promoted | Shape::PromotedTo(_) | Shape::Accumulated);
             assert!(

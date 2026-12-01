@@ -8,7 +8,7 @@ use brew_common::{Error, Result, SqlState, Value};
 use brew_pgtypes::Numeric;
 
 /// The C functions of this module, sorted.
-pub(crate) const SOURCES: &[&str] = &[
+pub const SOURCES: &[&str] = &[
     "dacos",
     "dacosd",
     "dacosh",
@@ -100,12 +100,11 @@ pub(crate) const SOURCES: &[&str] = &[
 /// operator is the kernel too. The shifts of `int.c` and `int8.c` shift as C does: the count is
 /// taken modulo the width of the type that C shifts, which is `int` for an `int2`, and the bits
 /// that go past the top are lost.
-pub(crate) const OPERATORS: &[&str] =
-    &["int2shl", "int2shr", "int4shl", "int4shr", "int8shl", "int8shr"];
+pub const OPERATORS: &[&str] = &["int2shl", "int2shr", "int4shl", "int4shr", "int8shl", "int8shr"];
 
 /// The value of the C function `src` for the arguments, or `None` when the arguments are not of
 /// the types of the function.
-pub(crate) fn call(src: &str, args: &[Value]) -> Result<Option<Value>> {
+pub fn call(src: &str, args: &[Value]) -> Result<Option<Value>> {
     if let Some(body) = float_unary(src) {
         return match args {
             [Value::Double(x)] => body(*x).map(|x| Some(Value::Double(x))),
@@ -255,7 +254,7 @@ fn numeric(answer: std::result::Result<Numeric, brew_pgtypes::TypeError>) -> Res
 }
 
 /// The function of one `float8` that `src` names, or `None`.
-pub(crate) fn float_unary(src: &str) -> Option<fn(f64) -> Result<f64>> {
+pub fn float_unary(src: &str) -> Option<fn(f64) -> Result<f64>> {
     Some(match src {
         "float8abs" => |x: f64| Ok(x.abs()),
         "dceil" => |x: f64| Ok(x.ceil()),
@@ -320,7 +319,7 @@ pub(crate) fn float_unary(src: &str) -> Option<fn(f64) -> Result<f64>> {
 const RADIANS_PER_DEGREE: f64 = 0.017_453_292_519_943_295;
 
 /// `float_overflow_error`.
-pub(crate) fn overflow() -> Error {
+pub fn overflow() -> Error {
     Error::out_of_range("value out of range: overflow")
         .state(SqlState::NUMERIC_VALUE_OUT_OF_RANGE)
         .unplaced()

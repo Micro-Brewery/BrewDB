@@ -8,9 +8,9 @@
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::{Data, Form, Validity, Vector};
 
-use crate::number::{approximate, fit, integral, pow10};
-use crate::scalar::{finish, over_valid};
-use crate::shape::nulls_of;
+use brew_functions_common::batch::{finish, over_valid};
+use brew_functions_common::number::{approximate, fit, integral, pow10};
+use brew_functions_common::shape::nulls_of;
 
 /// Whether `name` is one of the functions from a double to a double this file has a loop for.
 fn over_double(name: &str) -> Option<fn(f64) -> f64> {
@@ -60,7 +60,7 @@ fn even(x: f64) -> f64 {
 ///
 /// These are the functions a query runs over every row of a table, `sqrt(x)` or `ln(price)`, and
 /// the row at a time path pays for a `Value` per row for what is a single instruction.
-pub(crate) fn vectorized<A: Fn(usize) -> usize>(
+pub fn vectorized<A: Fn(usize) -> usize>(
     name: &str,
     data: &Data,
     at: A,
@@ -87,7 +87,7 @@ pub(crate) fn vectorized<A: Fn(usize) -> usize>(
 }
 
 /// A column of doubles through a function that can fail, such as a kernel of `pg_proc`.
-pub(crate) fn over_float<A: Fn(usize) -> usize>(
+pub fn over_float<A: Fn(usize) -> usize>(
     body: fn(f64) -> Result<f64>,
     data: &Data,
     at: A,
@@ -108,7 +108,7 @@ pub(crate) fn over_float<A: Fn(usize) -> usize>(
 
 /// A column of doubles rounded to a count of digits that is the same for every row, which is how
 /// `round(x, 2)` is always written.
-pub(crate) fn rounded_column(
+pub fn rounded_column(
     name: &str,
     value: &Vector,
     digits: &Vector,
@@ -136,7 +136,7 @@ pub(crate) fn rounded_column(
 }
 
 /// The math calls on one row, once no argument is null, or `None` for any other name.
-pub(crate) fn value(name: &str, args: &[Value], returns: &LogicalType) -> Option<Result<Value>> {
+pub fn value(name: &str, args: &[Value], returns: &LogicalType) -> Option<Result<Value>> {
     if let Some(name) = name.strip_prefix("__brew_strict_") {
         return Some(checked(name, args).and_then(|()| {
             value(name, args, returns)
@@ -148,27 +148,12 @@ pub(crate) fn value(name: &str, args: &[Value], returns: &LogicalType) -> Option
     }
     let answer = match (name, args) {
         ("pi", []) => Ok(Value::Double(std::f64::consts::PI)),
-        ("setseed", [seed]) => crate::random::setseed(seed),
-        ("sleep_ms", [milliseconds]) => {
-            // A wait of no time or less than none is no wait, which is what the pin does with it.
-            if let Some(milliseconds) = milliseconds.as_i64().and_then(|ms| u64::try_from(ms).ok())
-            {
-                std::thread::sleep(std::time::Duration::from_millis(milliseconds));
-            }
-            Ok(Value::Null)
-        }
         ("log", [base, x]) => two(base, x, |base, x| x.log10() / base.log10()),
         ("pow", [x, y]) => two(x, y, f64::powf),
         ("atan2", [y, x]) => two(y, x, f64::atan2),
         ("nextafter", [from, to]) => two(from, to, next_after),
         ("signbit", [only]) => double(only).map(|x| Value::Boolean(x.is_sign_negative())),
         ("isnan", [only]) => double(only).map(|x| Value::Boolean(x.is_nan())),
-        ("isinf" | "isfinite", [Value::Date(day)]) => {
-            Ok(Value::Boolean(crate::datetime::infinite_day(*day) == (name == "isinf")))
-        }
-        ("isinf" | "isfinite", [Value::Timestamp(stamp) | Value::TimestampTz(stamp)]) => {
-            Ok(Value::Boolean(crate::datetime::infinite_stamp(*stamp) == (name == "isinf")))
-        }
         ("isinf", [only]) => double(only).map(|x| Value::Boolean(x.is_infinite())),
         ("isfinite", [only]) => double(only).map(|x| Value::Boolean(x.is_finite())),
         ("sign", [only]) => Ok(Value::TinyInt(sign(only))),

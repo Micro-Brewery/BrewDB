@@ -17,8 +17,9 @@ use crate::{
 pub const PREFIX: &str = "__brew_pgproc_";
 
 /// The C functions of each module of kernels, sorted.
-const SOURCES: [&[&str]; 13] = [
+const SOURCES: [&[&str]; 14] = [
     pgmath::SOURCES,
+    brew_functions_scalar::pgcodec::SOURCES,
     pgvariance::SOURCES,
     pgregression::SOURCES,
     pgdatetime::SOURCES,
@@ -118,6 +119,9 @@ fn kernel(src: &str, args: &[Value], returns: &LogicalType) -> Result<Option<Val
     if let Some(value) = pgmath::call(src, args)? {
         return Ok(Some(value));
     }
+    if let Some(value) = brew_functions_scalar::pgcodec::call(src, args)? {
+        return Ok(Some(value));
+    }
     if let Some(value) = pgdatetime::call(src, args)? {
         return Ok(Some(value));
     }
@@ -152,11 +156,6 @@ fn kernel(src: &str, args: &[Value], returns: &LogicalType) -> Result<Option<Val
         return Ok(Some(value));
     }
     pgarray::proc_call(src, args, returns)
-}
-
-/// The function of one `float8` of the kernel `name`, for the loop over a column.
-pub(crate) fn float_unary(name: &str) -> Option<fn(f64) -> Result<f64>> {
-    pgmath::float_unary(name.strip_prefix(PREFIX)?)
 }
 
 #[cfg(test)]

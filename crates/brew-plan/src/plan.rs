@@ -1027,6 +1027,12 @@ impl Plan {
     /// If the reference is not in the arena.
     #[must_use]
     pub fn string(&self, reference: StrRef) -> &str {
+        if let Some(function) = self.functions.get(&reference)
+            && let Ok(scalar) = function.scalar()
+            && let Some(lowering) = scalar.builtin_lowering()
+        {
+            return lowering;
+        }
         &self.strings[reference as usize]
     }
 

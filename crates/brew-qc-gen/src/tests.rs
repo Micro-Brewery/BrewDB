@@ -323,3 +323,84 @@ fn a_join_builds_its_table_and_probes_it_once_per_match() {
     let want: Vec<_> = want.iter().map(|(a, b, c, d)| (*a, *b, *c, (*d).to_owned())).collect();
     assert_eq!(rows, want);
 }
+
+#[derive(Debug)]
+struct RangeTag(Option<&'static str>);
+impl brew_expr::ScalarFunction for RangeTag {
+    fn evaluate(
+        &self,
+        _arguments: &[&brew_vector::Vector],
+        _rows: usize,
+    ) -> brew_common::Result<brew_vector::Vector> {
+        Err(brew_common::Error::internal("range analysis must not execute a callback"))
+    }
+    fn builtin_lowering(&self) -> Option<&str> {
+        self.0
+    }
+}
+
+fn register_range_calls(expr: &mut Expr, registry: &mut brew_expr::FunctionRegistry) {
+    let Kind::Function { name, args } = &mut expr.kind else { return };
+    for arg in args.iter_mut() {
+        register_range_calls(arg, registry);
+    }
+    let tag = match name.as_str() {
+        "+" => "+",
+        "-" => "-",
+        "*" => "*",
+        _ => panic!("test expects arithmetic"),
+    };
+    let descriptor = brew_expr::FunctionDescriptor::scalar(
+        name.clone(),
+        args.iter().map(|e| e.ty.clone()).collect(),
+        expr.ty.clone(),
+    );
+    let function =
+        registry.register_scalar(descriptor, std::sync::Arc::new(RangeTag(Some(tag)))).unwrap();
+    expr.kind = Kind::Registered { function, args: std::mem::take(args) };
+}
+
+#[test]
+fn registered_builtin_arithmetic_keeps_decimal_range_guards_and_generated_code() {
+    let text = concat!(
+        "Project #1 [\"*\"(#0.0::DECIMAL(18,0), \"-\"(100::DECIMAL(18,0), #0.1::DECIMAL(18,0))::DECIMAL(18,0))::DECIMAL(18,0) AS n]\n",
+        "  Get memory.main.a AS a #0 [x::DECIMAL(18,0), y::DECIMAL(18,0)]\n",
+    );
+    let legacy = graph(text);
+    let mut registered = graph(text);
+    let Stage::Pipeline(p) = &mut registered.stages[0] else { panic!("pipeline") };
+    let Sink::Result { exprs, .. } = &mut p.sink else { panic!("result") };
+    let mut registry = brew_expr::FunctionRegistry::default();
+    for expr in exprs {
+        register_range_calls(expr, &mut registry);
+    }
+    drop(registry);
+    let known = vec![vec![
+        Known { bits: Some(7), ..Known::default() },
+        Known { bits: Some(5), ..Known::default() },
+    ]];
+    let before = generate_with(&legacy, &mut Rt::new(Cancel::new()), &known).unwrap();
+    let after = generate_with(&registered, &mut Rt::new(Cancel::new()), &known).unwrap();
+    assert_eq!(before.bodies[0].as_ref().unwrap().ranged, vec![(1, 5), (0, 7)]);
+    assert_eq!(before.bodies, after.bodies);
+    assert_eq!(format!("{:?}", before.module), format!("{:?}", after.module));
+}
+
+#[test]
+fn range_analysis_does_not_trust_an_extension_named_like_an_arithmetic_operator() {
+    let ty = LogicalType::Decimal { width: 18, scale: 0 };
+    let mut registry = brew_expr::FunctionRegistry::default();
+    let descriptor =
+        brew_expr::FunctionDescriptor::scalar("+", vec![ty.clone(), ty.clone()], ty.clone());
+    let function =
+        registry.register_scalar(descriptor, std::sync::Arc::new(RangeTag(None))).unwrap();
+    let expr = Expr {
+        kind: Kind::Registered {
+            function,
+            args: vec![Expr::column(0, ty.clone()), Expr::column(1, ty.clone())],
+        },
+        ty,
+    };
+    let known = vec![Known { bits: Some(7), ..Known::default() }; 2];
+    assert_eq!(range::reach(&expr, &known, &mut Vec::new()), None);
+}

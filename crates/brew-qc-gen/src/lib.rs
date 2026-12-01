@@ -43,6 +43,8 @@
 //! inputs gives a harmless output. That is what lets a trapping add run on a null without a branch
 //! around it, and it is why this generator never records a validity for rule V12 to check.
 
+mod range;
+
 use std::collections::HashMap;
 
 use brew_common::{LogicalType, PhysicalType, Value};
@@ -1415,7 +1417,7 @@ impl Gen<'_> {
         // run out of digits, which is most of the arithmetic of a report over stored decimals.
         let mut used = Vec::new();
         if self.nonull
-            && let Some(most) = self.reach(e, &mut used)
+            && let Some(most) = range::reach(e, self.known, &mut used)
             && most < pow10(u32::from(width)).unsigned_abs()
         {
             let plain = match name {
@@ -1438,44 +1440,6 @@ impl Gen<'_> {
         }
         let valid = self.b.bin(Op::And, va, vb);
         Ok(Some((v, valid)))
-    }
-
-    /// The most the unscaled integer of `e` can be either way when the source columns it reads are
-    /// in the ranges the statistics give, with those columns added to `used`. `None` when some
-    /// part of `e` is not arithmetic this follows.
-    fn reach(&self, e: &Expr, used: &mut Vec<(usize, u32)>) -> Option<u128> {
-        match &e.kind {
-            Kind::Column(c) => {
-                let k = self.known.get(*c)?.bits?;
-                if !used.iter().any(|&(u, _)| u == *c) {
-                    used.push((*c, k));
-                }
-                1u128.checked_shl(k)
-            }
-            Kind::Constant(v) => match *v {
-                Value::Decimal { unscaled, .. } | Value::HugeInt(unscaled) => {
-                    Some(unscaled.unsigned_abs())
-                }
-                Value::BigInt(x) => Some(u128::from(x.unsigned_abs())),
-                Value::Integer(x) => Some(u128::from(x.unsigned_abs())),
-                Value::SmallInt(x) => Some(u128::from(x.unsigned_abs())),
-                Value::TinyInt(x) => Some(u128::from(x.unsigned_abs())),
-                _ => None,
-            },
-            // A cast between integers and decimals that adds digits after the point multiplies.
-            Kind::Cast { input, .. } => {
-                let (from, to) = (scale_of(&input.ty)?, scale_of(&e.ty)?);
-                let up = u32::from(to.checked_sub(from)?);
-                self.reach(input, used)?.checked_mul(pow10(up).unsigned_abs())
-            }
-            Kind::Function { name, args } => match (name.as_str(), args.as_slice()) {
-                ("+" | "-", [l, r]) => self.reach(l, used)?.checked_add(self.reach(r, used)?),
-                ("*", [l, r]) => self.reach(l, used)?.checked_mul(self.reach(r, used)?),
-                ("-", [x]) => self.reach(x, used),
-                _ => None,
-            },
-            _ => None,
-        }
     }
 
     /// Traps with `err` unless `v`, a decimal's unscaled integer in `ty`, is under ten to `width`

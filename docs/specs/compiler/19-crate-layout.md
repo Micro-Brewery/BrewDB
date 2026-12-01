@@ -4,7 +4,7 @@ The compiled engine is eleven crates named `brew-qc` or `brew-qc-*`, one of them
 
 Two facts about the tree as it stands at `97a146a2` shape everything below.
 
-**The layer rule is numeric and strict.** `xtask/layers.toml` gives every crate a rank, and a crate may depend only on crates of strictly lower rank. Today `brew-plan` is 9, `brew-bind` 10, `brew-optimizer` 11, `brew-exec` 12 and `brew` 13. Section 18.2 of `docs/specs/18-package-layout.md` adds that nothing depends on `brew-exec` except `brew` and the tools.
+**The layer rule is numeric and strict.** xtask/layers.toml is the authoritative current rank table. Numeric implementations are in brew-functions-scalar at rank 4. Transitional brew-kernels forwarding is at rank 5 and CSV's legacy date readers put brew-csv at rank 6; no other existing rank needs to move. brew-plan remains 9, brew-bind 10, brew-optimizer 11, brew-exec and brew-qc-plan 12, brew-qc-pipe 13, brew-qc-gen 14, brew-qc 15, brew-engine 16 and brew 17. Database routing belongs to brew-engine; brew is the embedding facade. The compiler design table below retains the original proposed decomposition and is not a replacement for the enforced dependency graph.
 
 **The engine does not depend on outside crates for anything it could write** (`docs/specs/18-package-layout.md` section 18.5). The only exception is the allocator, and only in the shell. Cranelift is an outside crate, and so is LLVM. Section 19.4 is how the design survives that.
 

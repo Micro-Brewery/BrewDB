@@ -279,6 +279,7 @@ dependencies = [
  "brew-compress",
  "brew-csv",
  "brew-functions-common",
+ "brew-functions-scalar",
  "brew-io",
  "brew-kernels",
  "brew-parquet",
@@ -303,7 +304,9 @@ dependencies = [
  "brew-common",
  "brew-expr",
  "brew-functions-common",
+ "brew-pgtypes",
  "brew-vector",
+ "libm",
 ]
 
 [[package]]
@@ -354,6 +357,7 @@ dependencies = [
  "brew-common",
  "brew-encoding",
  "brew-functions-common",
+ "brew-functions-scalar",
  "brew-pgtypes",
  "brew-regex",
  "brew-vector",

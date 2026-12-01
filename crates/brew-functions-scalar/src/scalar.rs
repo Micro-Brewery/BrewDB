@@ -1,0 +1,84 @@
+//! Bound numeric SQL functions; one callback per batch over existing specialized loops.
+use brew_common::{LogicalType, Result};
+use brew_expr::{
+    FunctionDescriptor, NullBehavior, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory,
+    Signature, Written,
+};
+use brew_vector::Vector;
+use std::sync::Arc;
+
+#[derive(Debug)]
+pub(crate) struct Factory {
+    pub name: Arc<str>,
+}
+#[derive(Debug)]
+struct Scalar {
+    name: Arc<str>,
+    returns: LogicalType,
+}
+impl ScalarFunctionFactory for Factory {
+    fn resolve(&self, arguments: &[LogicalType]) -> Result<Option<Signature>> {
+        let Some(at) =
+            crate::signature::definitions().iter().position(|d| d.name == self.name.as_ref())
+        else {
+            return Ok(None);
+        };
+        crate::signature::resolve(at, arguments).map(Some)
+    }
+    fn bind(&self, signature: &Signature) -> Result<Option<ScalarFunctionBinding>> {
+        // Temporal overloads share SQL operators; their implementation remains with R07.
+        let numeric = signature
+            .arguments
+            .iter()
+            .all(|ty| crate::execution::is_number(ty) || *ty == LogicalType::Null);
+        let bits = signature.arguments.contains(&LogicalType::Bit);
+        let encoding = crate::signature::definitions()
+            .iter()
+            .find(|d| d.name == self.name.as_ref())
+            .is_some_and(|d| !d.numeric_only);
+        let pg = self.name.starts_with("__brew_pgproc_");
+        if !(numeric || bits || encoding || pg) {
+            return Ok(None);
+        }
+        let mut descriptor = FunctionDescriptor::scalar(
+            self.name.as_ref(),
+            signature.arguments.clone(),
+            signature.returns.clone(),
+        );
+        descriptor.null_behavior = NullBehavior::Strict;
+        descriptor.aliases = crate::signature::aliases()
+            .iter()
+            .filter(|(_, name)| *name == self.name.as_ref())
+            .map(|(alias, _)| (*alias).to_owned())
+            .collect();
+        Ok(Some(ScalarFunctionBinding {
+            descriptor,
+            implementation: Arc::new(Scalar {
+                name: self.name.clone(),
+                returns: signature.returns.clone(),
+            }),
+        }))
+    }
+}
+impl ScalarFunction for Scalar {
+    fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector> {
+        self.evaluate_written(arguments, rows, None)
+    }
+    fn evaluate_written(
+        &self,
+        arguments: &[&Vector],
+        rows: usize,
+        written: Written<'_>,
+    ) -> Result<Vector> {
+        crate::execution::call(&self.name, arguments, &self.returns, rows, written)
+    }
+    fn handles_strict_nulls(&self) -> bool {
+        true
+    }
+    fn supports_compiled_vcall(&self) -> bool {
+        true
+    }
+    fn builtin_lowering(&self) -> Option<&str> {
+        Some(&self.name)
+    }
+}

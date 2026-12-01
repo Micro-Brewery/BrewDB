@@ -52,7 +52,8 @@ brew-expr = 2
 # Function implementations depend on it and expr; common never imports either family or registry.
 brew-functions-common = 3
 brew-functions-scalar = 4
-brew-kernels = 4
+# Legacy families forward migrated numeric calls to scalar at rank 4.
+brew-kernels = 5
 brew-qc-interp = 3
 # The query compiler's second tier, which lowers QIR through Cranelift. Rank 3, beside the
 # interpreter, because it reads the IR and writes bytes and relocations and nothing else: the code
@@ -94,7 +95,8 @@ brew-stats = 5
 brew-index = 5
 brew-native = 6
 brew-arrow = 5
-brew-csv = 5
+# CSV still uses legacy date parsing, so it must remain above kernels.
+brew-csv = 6
 brew-json = 5
 brew-parquet = 5
 brew-duckdb-format = 5

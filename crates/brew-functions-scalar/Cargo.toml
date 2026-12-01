@@ -13,6 +13,8 @@ categories.workspace = true
 readme.workspace = true
 
 [dependencies]
+libm.workspace = true
+brew-pgtypes.workspace = true
 brew-common.workspace = true
 brew-vector.workspace = true
 brew-expr.workspace = true

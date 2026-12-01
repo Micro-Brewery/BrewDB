@@ -1,47 +1,10 @@
-//! Checked INTEGER and BIGINT absolute-value implementations.
-
-use brew_common::{Error, Result, SqlState, Value};
-use brew_expr::ScalarFunction;
-use brew_vector::Vector;
-
-#[derive(Debug)]
-pub(super) struct Abs;
-impl ScalarFunction for Abs {
-    fn evaluate(&self, arguments: &[&Vector], _rows: usize) -> Result<Vector> {
-        let [input] = arguments else { return Err(Error::internal("abs expects one argument")) };
-        brew_functions_common::checked_signed_unary(
-            input,
-            i32::checked_abs,
-            i64::checked_abs,
-            |value| {
-                let pg = if matches!(value, Value::Integer(_)) {
-                    "integer out of range"
-                } else {
-                    "bigint out of range"
-                };
-                Error::out_of_range(format!("Overflow on abs({value})"))
-                    .state(SqlState::NUMERIC_VALUE_OUT_OF_RANGE)
-                    .pg(pg)
-                    .unplaced()
-            },
-        )
-    }
-    fn handles_strict_nulls(&self) -> bool {
-        true
-    }
-    fn builtin_lowering(&self) -> Option<&'static str> {
-        Some("abs")
-    }
-    fn supports_compiled_vcall(&self) -> bool {
-        true
-    }
-}
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::register_all;
     use brew_common::LogicalType;
+    use brew_common::Value;
     use brew_expr::FunctionRegistry;
+    use brew_vector::Vector;
     use brew_vector::{Data, Validity};
     #[test]
     fn abs_preserves_constants_flat_selection_dictionary_nulls_and_errors() {
@@ -56,7 +19,14 @@ mod tests {
             let dictionary = Vector::dictionary(vec![2, 0, 1, 0], flat.clone()).unwrap();
             let selected = flat.gather(&[1, 0, 2]).unwrap();
             let constant = Vector::constant(ty.clone(), value(-7), 1024);
-            let bound = registry.view().resolve("abs", std::slice::from_ref(&ty)).unwrap().unwrap();
+            let bound = registry
+                .view()
+                .bind_scalar(
+                    "abs",
+                    &brew_expr::Signature { arguments: vec![ty.clone()], returns: ty.clone() },
+                )
+                .unwrap()
+                .unwrap();
             for input in [flat, dictionary, selected, constant] {
                 let result = bound.evaluate(&[&input], input.len()).unwrap();
                 for row in 0..input.len() {
@@ -75,7 +45,17 @@ mod tests {
         let input = Vector::flat(LogicalType::Integer, Data::Int32(vec![i32::MIN, -7].into()))
             .unwrap()
             .with_validity(Validity::from_run(&[false, true]));
-        let function = registry.view().resolve("abs", &[LogicalType::Integer]).unwrap().unwrap();
+        let function = registry
+            .view()
+            .bind_scalar(
+                "abs",
+                &brew_expr::Signature {
+                    arguments: vec![LogicalType::Integer],
+                    returns: LogicalType::Integer,
+                },
+            )
+            .unwrap()
+            .unwrap();
         let answer = function.evaluate(&[&input], 2).unwrap();
         assert_eq!(answer.value_at(0), Value::Null);
         assert_eq!(answer.value_at(1), Value::Integer(7));

@@ -2,7 +2,7 @@
 
 use super::{
     AggregateFunction, FunctionDescriptor, FunctionKind, NullBehavior, ScalarFunction,
-    WindowFunction,
+    ScalarFunctionFactory, Signature, WindowFunction, Written,
 };
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::Vector;
@@ -75,6 +75,15 @@ impl Registration<FunctionImplementation> {
     }
     /// Execute and check the public batch result boundary before either backend consumes it.
     pub fn evaluate(&self, args: &[&Vector], rows: usize) -> Result<Vector> {
+        self.evaluate_written(args, rows, None)
+    }
+    /// Preserve lazy expression diagnostics without adding planner types to the function API.
+    pub fn evaluate_written(
+        &self,
+        args: &[&Vector],
+        rows: usize,
+        written: Written<'_>,
+    ) -> Result<Vector> {
         if args.len() != self.descriptor.signature.arguments.len()
             || args
                 .iter()
@@ -105,7 +114,7 @@ impl Registration<FunctionImplementation> {
                 }
                 let vectors = args.iter().map(|a| a.gather(&live)).collect::<Result<Vec<_>>>()?;
                 let refs: Vec<_> = vectors.iter().collect();
-                let answer = self.evaluate(&refs, live.len())?;
+                let answer = self.evaluate_written(&refs, live.len(), written)?;
                 let mut restore = vec![brew_vector::NO_ROW; rows];
                 for (at, row) in live.into_iter().enumerate() {
                     restore[row as usize] = u32::try_from(at)
@@ -114,7 +123,7 @@ impl Registration<FunctionImplementation> {
                 return answer.gather(&restore);
             }
         }
-        let answer = self.scalar()?.evaluate(args, rows)?;
+        let answer = self.scalar()?.evaluate_written(args, rows, written)?;
         if answer.len() != rows || answer.logical_type() != &self.descriptor.signature.returns {
             return Err(Error::internal(
                 "registered function returned an incorrect batch shape or type",
@@ -217,6 +226,19 @@ impl<T> Registry<T> {
         descriptor: FunctionDescriptor,
         implementation: T,
     ) -> Result<Arc<Registration<T>>> {
+        let version = self
+            .view
+            .version()
+            .checked_add(1)
+            .ok_or_else(|| Error::internal("registry version exhausted"))?;
+        self.register_version(descriptor, implementation, version)
+    }
+    fn register_version(
+        &mut self,
+        descriptor: FunctionDescriptor,
+        implementation: T,
+        version: u64,
+    ) -> Result<Arc<Registration<T>>> {
         if !descriptor.parallel_safe || !descriptor.retry_safe || descriptor.side_effects {
             return Err(Error::binder(
                 "this registry currently requires parallel-safe, retry-safe functions without side effects",
@@ -240,17 +262,8 @@ impl<T> Registry<T> {
                 return Err(Error::binder(format!("function registration conflict for {name}")));
             }
         }
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let version = self
-            .view
-            .version()
-            .checked_add(1)
-            .ok_or_else(|| Error::internal("registry version exhausted"))?;
-        let id = FunctionId(
-            NEXT_ID
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .map_err(|_| Error::internal("function identities exhausted"))?,
-        );
+
+        let id = next_id()?;
         let entry = Arc::new(Registration { id, version, descriptor, implementation });
         let mut state = State { version, names: self.view.0.names.clone() };
         for name in names {
@@ -262,12 +275,163 @@ impl<T> Registry<T> {
 }
 /// Engine-owned function registry and binder-visible read-only view.
 #[derive(Debug, Default)]
-pub struct FunctionRegistry(Registry<FunctionImplementation>);
-pub type FunctionView = RegistryView<FunctionImplementation>;
+pub struct FunctionRegistry {
+    exact: Registry<FunctionImplementation>,
+    factories: Arc<BTreeMap<String, Arc<Factory>>>,
+    version: u64,
+}
+#[derive(Debug)]
+struct Factory {
+    version: u64,
+    implementation: Arc<dyn ScalarFunctionFactory>,
+    bound: std::sync::Mutex<Vec<BoundFunction>>,
+}
+/// Snapshot of exact overloads and final-signature factories. Binding is never a row operation.
+#[derive(Debug, Clone, Default)]
+pub struct FunctionView {
+    exact: RegistryView<FunctionImplementation>,
+    factories: Arc<BTreeMap<String, Arc<Factory>>>,
+    version: u64,
+}
+impl PartialEq for FunctionView {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.exact == other.exact
+            && Arc::ptr_eq(&self.factories, &other.factories)
+    }
+}
+impl FunctionView {
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.exact.contains(name) || self.factories.contains_key(normalized_name(name).as_ref())
+    }
+    /// Resolve extension overloads or family-owned builtin shapes, retaining one typed lease.
+    pub fn resolve(&self, name: &str, arguments: &[LogicalType]) -> Result<Option<BoundFunction>> {
+        if let Some(bound) = self.resolve_exact(name, arguments)? {
+            return Ok(Some(bound));
+        }
+        let Some(factory) = self.factories.get(normalized_name(name).as_ref()) else {
+            return Ok(None);
+        };
+        let Some(signature) = factory.implementation.resolve(arguments)? else { return Ok(None) };
+        self.bind_scalar(name, &signature)
+    }
+    /// Exact extension overloads, before a builtin binder applies dialect/literal rules.
+    pub fn resolve_exact(
+        &self,
+        name: &str,
+        arguments: &[LogicalType],
+    ) -> Result<Option<BoundFunction>> {
+        self.exact.resolve(name, arguments)
+    }
+    /// Specialize a registered factory once, after all signature-dependent binder adjustments.
+    pub fn bind_scalar(&self, name: &str, signature: &Signature) -> Result<Option<BoundFunction>> {
+        let Some(factory) = self.factories.get(normalized_name(name).as_ref()) else {
+            return Ok(None);
+        };
+        let mut cache =
+            factory.bound.lock().map_err(|_| Error::internal("function factory cache poisoned"))?;
+        if let Some(bound) = cache.iter().find(|bound| &bound.descriptor.signature == signature) {
+            return Ok(Some(bound.clone()));
+        }
+        let Some(binding) = factory.implementation.bind(signature)? else { return Ok(None) };
+        if !binding.descriptor.parallel_safe
+            || !binding.descriptor.retry_safe
+            || binding.descriptor.side_effects
+        {
+            return Err(Error::binder(
+                "this registry currently requires parallel-safe, retry-safe functions without side effects",
+            ));
+        }
+        if binding.descriptor.signature != *signature
+            || binding.descriptor.kind != FunctionKind::Scalar
+        {
+            return Err(Error::internal(
+                "factory returned an incorrect signature or execution kind",
+            ));
+        }
+        let bound = Arc::new(Registration {
+            id: next_id()?,
+            version: factory.version,
+            descriptor: binding.descriptor,
+            implementation: FunctionImplementation::Scalar(binding.implementation),
+        });
+        cache.push(bound.clone());
+        Ok(Some(bound))
+    }
+}
+impl From<RegistryView<FunctionImplementation>> for FunctionView {
+    fn from(exact: RegistryView<FunctionImplementation>) -> Self {
+        let version = exact.version();
+        Self { exact, factories: Arc::default(), version }
+    }
+}
+fn next_id() -> Result<FunctionId> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map(FunctionId)
+        .map_err(|_| Error::internal("function identities exhausted"))
+}
 impl FunctionRegistry {
+    fn advance(&mut self) -> Result<()> {
+        self.version = self
+            .version
+            .checked_add(1)
+            .ok_or_else(|| Error::internal("registry version exhausted"))?;
+        Ok(())
+    }
+    fn check_factory_conflicts(&self, descriptor: &FunctionDescriptor) -> Result<()> {
+        if std::iter::once(&descriptor.name)
+            .chain(&descriptor.aliases)
+            .any(|name| self.factories.contains_key(normalized_name(name).as_ref()))
+        {
+            return Err(Error::binder("function registration conflicts with a builtin family"));
+        }
+        Ok(())
+    }
+    /// Atomically register canonical spelling and aliases for one final-signature factory.
+    pub fn register_scalar_factory(
+        &mut self,
+        names: &[&str],
+        implementation: Arc<dyn ScalarFunctionFactory>,
+    ) -> Result<()> {
+        let normalized: BTreeSet<_> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+        if normalized.len() != names.len()
+            || normalized.is_empty()
+            || normalized.iter().any(|name| {
+                name.is_empty()
+                    || name.starts_with("__brew_registered_")
+                    || self.view().contains(name)
+            })
+        {
+            return Err(Error::binder(
+                "empty, repeated, reserved or conflicting function factory name",
+            ));
+        }
+        self.advance()?;
+        let factory = Arc::new(Factory {
+            version: self.version,
+            implementation,
+            bound: std::sync::Mutex::new(Vec::new()),
+        });
+        for name in normalized {
+            Arc::make_mut(&mut self.factories).insert(name, factory.clone());
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn view(&self) -> FunctionView {
-        self.0.view()
+        FunctionView {
+            exact: self.exact.view(),
+            factories: self.factories.clone(),
+            version: self.version,
+        }
     }
     /// Register a local aggregate contract. Executable aggregate migration is owned by R09.
     pub fn register_aggregate(
@@ -278,7 +442,18 @@ impl FunctionRegistry {
         if descriptor.kind != FunctionKind::Aggregate {
             return Err(Error::binder("aggregate registration has an incorrect descriptor kind"));
         }
-        self.0.register(descriptor, FunctionImplementation::Aggregate(function))
+        self.check_factory_conflicts(&descriptor)?;
+        let version = self
+            .version
+            .checked_add(1)
+            .ok_or_else(|| Error::internal("registry version exhausted"))?;
+        let answer = self.exact.register_version(
+            descriptor,
+            FunctionImplementation::Aggregate(function),
+            version,
+        )?;
+        self.version = version;
+        Ok(answer)
     }
     /// Register a dedicated window contract. Executable window migration is owned by R10.
     pub fn register_window(
@@ -289,7 +464,18 @@ impl FunctionRegistry {
         if descriptor.kind != FunctionKind::Window {
             return Err(Error::binder("window registration has an incorrect descriptor kind"));
         }
-        self.0.register(descriptor, FunctionImplementation::Window(function))
+        self.check_factory_conflicts(&descriptor)?;
+        let version = self
+            .version
+            .checked_add(1)
+            .ok_or_else(|| Error::internal("registry version exhausted"))?;
+        let answer = self.exact.register_version(
+            descriptor,
+            FunctionImplementation::Window(function),
+            version,
+        )?;
+        self.version = version;
+        Ok(answer)
     }
     /// Register a scalar object together with its semantic contract.
     pub fn register_scalar(
@@ -300,7 +486,18 @@ impl FunctionRegistry {
         if descriptor.kind != FunctionKind::Scalar {
             return Err(Error::binder("scalar registration has a non-scalar descriptor"));
         }
-        self.0.register(descriptor, FunctionImplementation::Scalar(function))
+        self.check_factory_conflicts(&descriptor)?;
+        let version = self
+            .version
+            .checked_add(1)
+            .ok_or_else(|| Error::internal("registry version exhausted"))?;
+        let answer = self.exact.register_version(
+            descriptor,
+            FunctionImplementation::Scalar(function),
+            version,
+        )?;
+        self.version = version;
+        Ok(answer)
     }
 }
 impl FunctionId {

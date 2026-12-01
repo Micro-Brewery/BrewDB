@@ -1,12 +1,44 @@
 //! The batch execution contract for scalar implementations.
 
+use super::{FunctionDescriptor, Signature};
 use brew_common::Result;
 use brew_vector::Vector;
 use std::fmt::Debug;
+use std::sync::Arc;
+
+/// Error context is rendered only when a numeric operation needs it.
+pub type Written<'a> = Option<&'a dyn Fn() -> String>;
+
+/// A factory consumes the final signature after casts and literal-dependent return typing.
+/// Resolving SQL overloads stays with the implementation package; this contract has no planner.
+pub trait ScalarFunctionFactory: Debug + Send + Sync {
+    /// Resolve family-owned overload rules. None leaves selection to an external catalog.
+    fn resolve(&self, _arguments: &[brew_common::LogicalType]) -> Result<Option<Signature>> {
+        Ok(None)
+    }
+    /// Select the final signature, or return None for an overload owned by another family.
+    fn bind(&self, signature: &Signature) -> Result<Option<ScalarFunctionBinding>>;
+}
+
+/// Semantic contract and batch implementation selected together by a factory.
+#[derive(Debug)]
+pub struct ScalarFunctionBinding {
+    pub descriptor: FunctionDescriptor,
+    pub implementation: Arc<dyn ScalarFunction>,
+}
 
 /// A scalar implementation is called once per batch, including constant batches.
 pub trait ScalarFunction: Debug + Send + Sync {
     fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector>;
+    /// Optional lazy diagnostics; existing extension implementations retain evaluate unchanged.
+    fn evaluate_written(
+        &self,
+        arguments: &[&Vector],
+        rows: usize,
+        _written: Written<'_>,
+    ) -> Result<Vector> {
+        self.evaluate(arguments, rows)
+    }
     /// Implementations with native validity loops may enforce Strict themselves. The default
     /// filters null rows before calling the batch callback. Claiming this is a promise to skip
     /// masked inputs and produce nulls without evaluating their underlying values.
@@ -19,7 +51,7 @@ pub trait ScalarFunction: Debug + Send + Sync {
         false
     }
     /// A compiler-owned builtin lowering tag; extensions use the batch/vcall contract instead.
-    fn builtin_lowering(&self) -> Option<&'static str> {
+    fn builtin_lowering(&self) -> Option<&str> {
         None
     }
 }

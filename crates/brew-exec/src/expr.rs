@@ -105,7 +105,11 @@ pub(crate) fn evaluate_in_time_zone(
                     time_zone,
                 )?;
                 let refs: Vec<_> = vectors.iter().collect();
-                return function.evaluate(&refs, chunk.len());
+                return function.evaluate_written(
+                    &refs,
+                    chunk.len(),
+                    Some(&|| written(plan, expr, schema)),
+                );
             }
             if let ("try", [only]) = (plan.string(name), plan.expr_list(args)) {
                 let only = *only;
