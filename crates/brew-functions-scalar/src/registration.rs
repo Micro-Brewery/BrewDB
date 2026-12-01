@@ -157,6 +157,7 @@ pub fn register_all(registry: &mut FunctionRegistry) -> Result<()> {
                     source,
                     strict: !nulls.contains(&source),
                     evaluate,
+                    volatility: crate::pg_function::volatility(source),
                 }),
             )?;
         }
