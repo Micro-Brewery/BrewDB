@@ -5,7 +5,7 @@
 //! far had the same one. `float8_regr_accum` updates them in the steps of Youngs and Cramer, and it
 //! leaves a sum of squares at an exact zero while its side stays the same, so that `corr` of a
 //! constant column is null rather than a quotient of rounding errors. The pin keeps the states of
-//! [`crate::statistics`] and answers NaN there. The binder gives a PostgreSQL session the names of
+//! `statistics` and answers NaN there. The binder gives a PostgreSQL session the names of
 //! these states, which are the names of PostgreSQL's final functions.
 //!
 //! A query can call `float8_regr_accum` and `float8_regr_combine` on a state written as a

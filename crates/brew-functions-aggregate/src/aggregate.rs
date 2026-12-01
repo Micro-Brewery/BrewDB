@@ -657,7 +657,7 @@ impl Accumulator {
     /// every other aggregate here takes exactly one vector.
     ///
     /// A shape the one pass form does not cover falls through to [`Accumulator::update`] per row and
-    /// records itself in [`crate::fallback`], so this always reaches the answer the row at a time
+    /// records itself in [`brew_functions_common::fallback`], so this always reaches the answer the row at a time
     /// loop reaches and never a different one. That is not a slogan about floating point: the
     /// running total below is carried into the vector loop rather than restarted at zero, precisely
     /// so that the additions happen in the same order and round the same way.
@@ -1454,7 +1454,7 @@ fn narrow(answers: &[i128], valid: &[bool], ty: &LogicalType) -> Result<Data> {
 /// operator has in hand. A slot of [`NOWHERE`] is a row that contributes to nothing.
 ///
 /// A shape the one pass form does not cover falls through to [`Accumulator::update`] per row and
-/// records itself in [`crate::fallback`], exactly as [`Accumulator::update_run`] does, so this
+/// records itself in [`brew_functions_common::fallback`], exactly as [`Accumulator::update_run`] does, so this
 /// always reaches the answer the row at a time loop reaches. The rows are walked in order in every
 /// path, which is what keeps a floating point total inside one group adding in the same order and
 /// rounding the same way.
