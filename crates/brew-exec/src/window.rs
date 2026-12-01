@@ -1380,6 +1380,10 @@ impl Window {
         let begin = frame.start.min(rows.len());
         let end = frame.end.clamp(begin, rows.len());
         let position = FramePosition { start: begin, end, row: at, prefix: call.leads };
+        let argument = match ranking {
+            Ranking::Ntile => Some(&rows[at].0[call.args_at]),
+            _ => None,
+        };
         brew_functions_window::ordered::ranked(
             ranking,
             position,
@@ -1387,7 +1391,7 @@ impl Window {
             || first_of(peers, peers[at]),
             || last_of(peers, peers[at]) + 1,
             || placed(call, rows, at, begin..end),
-            rows[at].0.get(call.args_at),
+            argument,
         )
     }
 }

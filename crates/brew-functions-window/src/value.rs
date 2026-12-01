@@ -2,6 +2,8 @@
 use crate::kind::{Looks, Picks};
 use brew_common::{Error, FunctionRules, Result, SqlState, Value};
 
+/// Traverse row identities directly. The backend supplies exclusions and borrowed value access;
+/// frame construction stays lazy so nth_value validates its count before any ordering work.
 pub fn picked<V: std::borrow::Borrow<Value>, I: DoubleEndedIterator<Item = usize>>(
     pick: Picks,
     count: Option<&Value>,
