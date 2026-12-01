@@ -3053,7 +3053,7 @@ impl Binder<'_> {
             let connective = if all { ConjunctionOp::And } else { ConjunctionOp::Or };
             return Ok(self.conjunction(connective, tests));
         }
-        Ok(self.quantified_list(subject, list, common, comparison, all))
+        self.quantified_list(subject, list, common, comparison, all)
     }
 
     /// `subject op ANY (list)`, or `ALL` when `all` is set, for a list of `element` values that is
@@ -3066,7 +3066,7 @@ impl Binder<'_> {
         element: LogicalType,
         comparison: CompareOp,
         all: bool,
-    ) -> ExprRef {
+    ) -> Result<ExprRef> {
         let table = self.fresh_index();
         let name = self.plan_mut().intern("x");
         let params = self.plan_mut().add_name_list(&[name]);
@@ -3084,9 +3084,7 @@ impl Binder<'_> {
             LogicalType::List(Box::new(LogicalType::Boolean)),
         );
         let fold = if all { "pg_quantified_all" } else { "pg_quantified_any" };
-        let fold = self.plan_mut().intern(fold);
-        let args = self.plan_mut().add_expr_list(&[answers]);
-        self.add_expr(Expr::Function { name: fold, args }, LogicalType::Boolean)
+        self.selected_call(fold, &[answers], LogicalType::Boolean)
     }
 
     /// The values of a row written before `IN`, `ANY` or `ALL`, such as `(a, b)` or `row(a)`.
@@ -3099,7 +3097,7 @@ impl Binder<'_> {
         }
         match self.plan().expr(subject) {
             Expr::Function { name, args }
-                if self.plan().string(*name) == crate::structs::STRUCT_PACK
+                if self.plan().function_name(*name) == crate::structs::STRUCT_PACK
                     && !self.plan().expr_list(*args).is_empty() =>
             {
                 self.plan().expr_list(*args).to_vec()
@@ -4896,7 +4894,7 @@ impl Binder<'_> {
             match plan.expr(expr) {
                 Expr::Cast { input, .. } if casts > 0 => pending.push((*input, ty, casts - 1)),
                 Expr::Function { name, args }
-                    if plan.string(*name) == crate::structs::STRUCT_PACK
+                    if plan.function_name(*name) == crate::structs::STRUCT_PACK
                         && matches!(ty, LogicalType::Struct(_)) =>
                 {
                     if let LogicalType::Struct(fields) = &ty {

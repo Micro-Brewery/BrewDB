@@ -309,7 +309,7 @@ impl Binder<'_> {
                     let row = self.row_of(over, positions)?;
                     let element = self.plan().expr_type(row).clone();
                     let when =
-                        self.quantified_list(row, read[at + 1], element, CompareOp::Equal, false);
+                        self.quantified_list(row, read[at + 1], element, CompareOp::Equal, false)?;
                     let then = constant(self, &mark.value);
                     let arms = self.plan_mut().add_arms(&[Arm { when, then }]);
                     let otherwise = Some(constant(self, &mark.default));

@@ -62,3 +62,14 @@ fn shared_text_and_nested_overloads_run_in_both_backends_and_prepared_statements
         assert_eq!(rows.value_at(2049, 3), Value::BigInt(2049));
     }
 }
+
+#[test]
+fn prepared_row_placeholders_keep_inferred_field_types() {
+    let database = Database::new();
+    let statement = database.prepare("SELECT (?::INTEGER, ?::VARCHAR) = (1, 'x')").unwrap();
+    assert_eq!(
+        statement.execute(&[Value::Integer(1), Value::Varchar("x".into())]).unwrap().value_at(0, 0),
+        Value::Boolean(true)
+    );
+    assert_eq!(database.value("SELECT (1, 'x') IN (SELECT 1, 'x')").unwrap(), Value::Boolean(true));
+}
