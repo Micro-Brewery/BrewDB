@@ -1253,6 +1253,14 @@ pub const CANDIDATES: &[(&str, &[&str])] = &[
             "setval(sequence_name VARCHAR, new_value BIGINT, is_called BOOLEAN) -> BIGINT",
         ],
     ),
+    (
+        "repeat",
+        &[
+            "repeat(col0 VARCHAR, col1 BIGINT) -> VARCHAR",
+            "repeat(col0 BLOB, col1 BIGINT) -> BLOB",
+            "repeat(col0 T[], col1 BIGINT) -> T[]",
+        ],
+    ),
 ];
 
 pub const ALIASES: &[(&str, &str)] = &[

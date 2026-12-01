@@ -159,3 +159,42 @@ fn a_registered_zero_argument_json_builder_obeys_the_batch_row_count() {
         assert_eq!(answer.value_at(row), Value::Varchar("[]".into()));
     }
 }
+
+#[test]
+fn pure_postgres_and_json_builtins_retain_the_original_compiled_entry() {
+    let mut registry = brew_expr::FunctionRegistry::default();
+    crate::register_all(&mut registry).unwrap();
+    let postgres = registry
+        .view()
+        .bind_scalar(
+            "__brew_pgproc_quote_literal",
+            &Signature { arguments: vec![LogicalType::Varchar], returns: LogicalType::Varchar },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(postgres.scalar().unwrap().builtin_lowering(), Some("__brew_pgproc_quote_literal"));
+    let text =
+        Vector::from_values(LogicalType::Varchar, &[Value::Varchar("a'b".into()), Value::Null])
+            .unwrap();
+    let answer = postgres.evaluate(&[&text], 2).unwrap();
+    assert_eq!(answer.value_at(0), Value::Varchar("'a''b'".into()));
+    assert_eq!(answer.value_at(1), Value::Null);
+    let json = registry
+        .view()
+        .bind_scalar(
+            "json_valid",
+            &Signature { arguments: vec![LogicalType::Varchar], returns: LogicalType::Boolean },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(json.scalar().unwrap().builtin_lowering(), Some("json_valid"));
+    let texts = Vector::from_values(
+        LogicalType::Varchar,
+        &[Value::Varchar("{}".into()), Value::Varchar("oops".into()), Value::Null],
+    )
+    .unwrap();
+    let answer = json.evaluate(&[&texts], 3).unwrap();
+    assert_eq!(answer.value_at(0), Value::Boolean(true));
+    assert_eq!(answer.value_at(1), Value::Boolean(false));
+    assert_eq!(answer.value_at(2), Value::Null);
+}

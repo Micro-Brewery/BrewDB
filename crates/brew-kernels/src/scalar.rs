@@ -1012,6 +1012,9 @@ pub fn call_values(
         }
         return accumulator.finish();
     }
+    if let ("repeat", [held @ Value::List { .. }, count]) = (name, args) {
+        return brew_functions_scalar::strings::repeat(held, count, returns);
+    }
     if brew_functions_scalar::string::owns(name, args) {
         return brew_functions_scalar::string::value(name, args, returns);
     }

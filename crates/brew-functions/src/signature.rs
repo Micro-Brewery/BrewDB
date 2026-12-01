@@ -2582,14 +2582,6 @@ const CANDIDATES: &[(&str, &[&str])] = &[
             "array_cross_product(col0 DOUBLE[3], col1 DOUBLE[3]) -> DOUBLE[3]",
         ],
     ),
-    (
-        "repeat",
-        &[
-            "repeat(col0 VARCHAR, col1 BIGINT) -> VARCHAR",
-            "repeat(col0 BLOB, col1 BIGINT) -> BLOB",
-            "repeat(col0 T[], col1 BIGINT) -> T[]",
-        ],
-    ),
     ("variant_typeof", &["variant_typeof(col0 VARIANT) -> VARCHAR"]),
     ("variant_comparator", &["variant_comparator(col0 VARIANT) -> BLOB"]),
     (

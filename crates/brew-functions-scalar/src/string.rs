@@ -1845,9 +1845,11 @@ pub fn value(name: &str, args: &[Value], returns: &LogicalType) -> Result<Value>
         return value;
     }
     if name == "concat" {
-        return Ok(Value::Varchar(
-            args.iter().filter(|v| !v.is_null()).map(ToString::to_string).collect(),
-        ));
+        let mut out = String::new();
+        for value in args.iter().filter(|value| !value.is_null()) {
+            out.push_str(&value.to_string());
+        }
+        return Ok(Value::Varchar(out));
     }
     if name == "concat_ws" {
         return crate::strings::concat_ws(args);

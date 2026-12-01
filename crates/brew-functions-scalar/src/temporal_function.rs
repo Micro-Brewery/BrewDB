@@ -41,6 +41,11 @@ impl TemporalDefinition {
             signature.arguments.clone(),
             signature.returns.clone(),
         );
+        descriptor.aliases = crate::family_signature::ALIASES
+            .iter()
+            .filter(|(_, name)| *name == self.name)
+            .map(|(alias, _)| (*alias).to_owned())
+            .collect();
         descriptor.null_behavior = brew_expr::NullBehavior::Strict;
         let lowering = zone.is_utc();
         if !lowering

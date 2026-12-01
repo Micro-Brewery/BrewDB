@@ -22,6 +22,11 @@ impl JsonDefinition {
             signature.arguments.clone(),
             signature.returns.clone(),
         );
+        descriptor.aliases = crate::family_signature::ALIASES
+            .iter()
+            .filter(|(_, name)| *name == self.name)
+            .map(|(alias, _)| (*alias).to_owned())
+            .collect();
         if signature
             .arguments
             .iter()
@@ -56,7 +61,10 @@ impl ScalarFunctionFactory for JsonDefinition {
         context: brew_expr::ScalarBindContext<'_>,
     ) -> Result<Option<ScalarFunctionBinding>> {
         // UTC is a value-only specialization and may share the signature cache.
-        if context.session.session_time_zone().is_utc() {
+        if context.session.session_time_zone().is_utc()
+            || (!crate::json::BUILDERS.contains(&self.name)
+                && self.name != crate::pgjsonbuild::TIME)
+        {
             return Ok(None);
         }
 
@@ -123,6 +131,10 @@ impl ScalarFunction for JsonFunction {
     }
     fn handles_strict_nulls(&self) -> bool {
         true
+    }
+    fn builtin_lowering(&self) -> Option<&str> {
+        (!crate::json::BUILDERS.contains(&self.name) && self.name != crate::pgjsonbuild::TIME)
+            .then_some(self.name)
     }
     fn supports_compiled_vcall(&self) -> bool {
         true

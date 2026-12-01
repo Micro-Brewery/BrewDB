@@ -38,6 +38,11 @@ impl ScalarFunctionFactory for TextDefinition {
             signature.arguments.clone(),
             signature.returns.clone(),
         );
+        descriptor.aliases = crate::family_signature::ALIASES
+            .iter()
+            .filter(|(_, name)| *name == self.name)
+            .map(|(alias, _)| (*alias).to_owned())
+            .collect();
         if self.name == "error" {
             descriptor.volatility = brew_expr::Volatility::Volatile;
             descriptor.errors = brew_expr::ErrorBehavior::ExecutionOnly;

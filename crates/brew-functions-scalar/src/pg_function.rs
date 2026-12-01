@@ -58,7 +58,9 @@ impl ScalarFunctionFactory for PgDefinition {
         context: brew_expr::ScalarBindContext<'_>,
     ) -> Result<Option<ScalarFunctionBinding>> {
         // UTC is a value-only specialization and may share the signature cache.
-        if context.session.session_time_zone().is_utc() {
+        if context.session.session_time_zone().is_utc()
+            || !crate::pgdatetime::ZONED.contains(&self.source)
+        {
             return Ok(None);
         }
 
@@ -110,6 +112,10 @@ impl ScalarFunction for PgFunction {
     }
     fn handles_strict_nulls(&self) -> bool {
         true
+    }
+    fn builtin_lowering(&self) -> Option<&str> {
+        (self.zone.is_utc() || !crate::pgdatetime::ZONED.contains(&self.source))
+            .then_some(self.name.as_ref())
     }
     fn supports_compiled_vcall(&self) -> bool {
         true

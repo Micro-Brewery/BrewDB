@@ -150,3 +150,14 @@ fn postgres_clock_timestamp_uses_the_bound_zero_argument_batch_contract() {
         assert!(rows.iter().all(|row| matches!(row.as_slice(),[Value::TimestampTz(v)] if *v>0)));
     }
 }
+
+#[test]
+fn a_prepared_sequence_call_rebinds_after_drop_and_recreation() {
+    let db = Database::new();
+    db.execute("CREATE SEQUENCE s START 1").unwrap();
+    let prepared = db.prepare("SELECT nextval('s')").unwrap();
+    assert_eq!(prepared.execute(&[]).unwrap().value_at(0, 0), Value::BigInt(1));
+    db.execute("DROP SEQUENCE s").unwrap();
+    db.execute("CREATE SEQUENCE s START 100").unwrap();
+    assert_eq!(prepared.execute(&[]).unwrap().value_at(0, 0), Value::BigInt(100));
+}
