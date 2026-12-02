@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use brew_common::bounds::{Frequencies, Zones};
 use brew_common::{ColumnFacts, Error, Field, LogicalType, Origin, Result, Span, Stat, Value};
 
-use crate::expr::{Arm, ColumnBinding, Expr, SortKey};
 use crate::node::{Bound, JoinKind, Node, WindowBound};
 use crate::reducer::Reducer;
 use crate::{ExprRef, NodeRef, Slice, StrRef, ValueRef};
+use brew_expr::{Arm, ColumnBinding, Expr, SortKey};
 
 /// A bound logical plan.
 ///
-/// Ten flat pools and a root. Everything refers to everything else by `u32` index, and the one
+/// Flat relational pools, one expression arena and a root. Everything refers to everything else by `u32` index, and the one
 /// structural rule is that **a reference always points backwards**: a node's children have smaller
 /// indices than the node, and an expression's operands have smaller indices than the expression.
 /// Building bottom up gives that for free, it makes a cycle impossible rather than merely unlikely,
@@ -34,20 +34,9 @@ pub struct Plan {
     nodes: Vec<Node>,
     /// Source ranges parallel to `nodes`.
     node_spans: Vec<Span>,
-    exprs: Vec<Expr>,
-    /// Source ranges parallel to `exprs`.
-    expr_spans: Vec<Span>,
-    /// The type of `exprs[i]`, parallel and always the same length.
-    types: Vec<LogicalType>,
-    values: Vec<Value>,
-    strings: Vec<String>,
-    functions: BTreeMap<StrRef, brew_expr::function::BoundFunction>,
-    function_version: Option<u64>,
-    expr_lists: Vec<ExprRef>,
-    name_lists: Vec<StrRef>,
+    /// One expression owner; relational nodes share its names, lists and ordering keys.
+    expressions: brew_expr::ExprArena,
     fields: Vec<Field>,
-    sort_keys: Vec<SortKey>,
-    arms: Vec<Arm>,
     rows: Vec<Slice>,
     /// Column positions, which is what a recursive definition's key is.
     positions: Vec<u32>,
@@ -202,164 +191,37 @@ impl Plan {
     /// Registry version selected before binding, including calls later folded to constants.
     #[must_use]
     pub fn function_version(&self) -> Option<u64> {
-        self.function_version
+        self.expressions.function_version()
     }
     /// Attach the binding environment's version before building expressions.
     pub fn set_function_version(&mut self, version: u64) {
-        self.function_version = Some(version);
+        self.expressions.set_function_version(version)
     }
     /// Attach an already selected implementation to an arena-local identity token.
     pub fn bind_function(&mut self, function: brew_expr::function::BoundFunction) -> StrRef {
-        let name = self.intern(&function.id().execution_key());
-        self.functions.insert(name, function);
-        name
+        self.expressions.bind_function(function)
     }
     /// Read a bound implementation by its arena identity; never resolves a SQL name.
     #[must_use]
     pub fn function(&self, name: StrRef) -> Option<&brew_expr::function::BoundFunction> {
-        self.functions.get(&name)
+        self.expressions.function(name)
     }
     /// SQL display spelling for a function token; identity stays in the bound lease.
     #[must_use]
     pub fn function_name(&self, name: StrRef) -> &str {
-        self.function(name).map_or_else(|| self.string(name), |f| f.descriptor().name.as_str())
+        self.expressions.function_name(name)
     }
     /// Whether a bound call has effects or cannot be treated as immutable.
     #[must_use]
     pub fn function_volatile(&self, name: StrRef) -> bool {
-        self.function(name).is_some_and(|f| {
-            f.descriptor().volatility != brew_expr::function::Volatility::Immutable
-                || f.descriptor().side_effects
-        })
+        self.expressions.function_volatile(name)
     }
 
     /// Whether two expressions of this plan are the same expression, by shape rather than by
     /// reference.
     #[must_use]
     pub fn same_expr(&self, left: ExprRef, right: ExprRef) -> bool {
-        if left == right {
-            return true;
-        }
-        if self.expr_type(left) != self.expr_type(right) {
-            return false;
-        }
-        let lists = |left, right| {
-            let left: &[ExprRef] = self.expr_list(left);
-            let right: &[ExprRef] = self.expr_list(right);
-            left.len() == right.len()
-                && left.iter().zip(right).all(|(&left, &right)| self.same_expr(left, right))
-        };
-        match (self.expr(left), self.expr(right)) {
-            (Expr::Column(left), Expr::Column(right)) => left == right,
-            (Expr::Constant(left), Expr::Constant(right)) => {
-                self.value(*left).identical(self.value(*right))
-            }
-            (
-                Expr::Cast { input: left, try_cast: left_try },
-                Expr::Cast { input: right, try_cast: right_try },
-            ) => left_try == right_try && self.same_expr(*left, *right),
-            (
-                Expr::Compare { op: left_op, left: left_a, right: left_b },
-                Expr::Compare { op: right_op, left: right_a, right: right_b },
-            ) => {
-                left_op == right_op
-                    && self.same_expr(*left_a, *right_a)
-                    && self.same_expr(*left_b, *right_b)
-            }
-            (
-                Expr::Conjunction { op: left_op, children: left_children },
-                Expr::Conjunction { op: right_op, children: right_children },
-            ) => left_op == right_op && lists(*left_children, *right_children),
-            (
-                Expr::Function { name: left_name, args: left_args },
-                Expr::Function { name: right_name, args: right_args },
-            ) => {
-                self.string(*left_name) == self.string(*right_name)
-                    && lists(*left_args, *right_args)
-            }
-            (
-                Expr::Aggregate {
-                    name: left_name,
-                    args: left_args,
-                    distinct: left_distinct,
-                    filter: left_filter,
-                },
-                Expr::Aggregate {
-                    name: right_name,
-                    args: right_args,
-                    distinct: right_distinct,
-                    filter: right_filter,
-                },
-            ) => {
-                self.string(*left_name) == self.string(*right_name)
-                    && left_distinct == right_distinct
-                    && match (left_filter, right_filter) {
-                        (None, None) => true,
-                        (Some(left), Some(right)) => self.same_expr(*left, *right),
-                        _ => false,
-                    }
-                    && lists(*left_args, *right_args)
-            }
-            // The partition, the order and the frame are not compared here and do not need to be.
-            // Two window calls are only ever asked about when they are already in the same run,
-            // which is what agreeing on all three means.
-            (
-                Expr::Window {
-                    name: left_name,
-                    args: left_args,
-                    distinct: left_distinct,
-                    filter: left_filter,
-                    ignore_nulls: left_nulls,
-                    order: left_order,
-                },
-                Expr::Window {
-                    name: right_name,
-                    args: right_args,
-                    distinct: right_distinct,
-                    filter: right_filter,
-                    ignore_nulls: right_nulls,
-                    order: right_order,
-                },
-            ) => {
-                // The keys inside the brackets are compared, unlike the ones in the `OVER`, because
-                // two calls in the same run can still read their frame in different orders.
-                let left_keys = self.sort_key_list(*left_order);
-                let right_keys = self.sort_key_list(*right_order);
-                self.string(*left_name) == self.string(*right_name)
-                    && left_distinct == right_distinct
-                    && left_nulls == right_nulls
-                    && left_keys.len() == right_keys.len()
-                    && left_keys.iter().zip(right_keys).all(|(left, right)| {
-                        left.descending == right.descending
-                            && left.nulls_first == right.nulls_first
-                            && self.same_expr(left.expr, right.expr)
-                    })
-                    && match (left_filter, right_filter) {
-                        (None, None) => true,
-                        (Some(left), Some(right)) => self.same_expr(*left, *right),
-                        _ => false,
-                    }
-                    && lists(*left_args, *right_args)
-            }
-            (
-                Expr::Case { arms: left_arms, otherwise: left_otherwise },
-                Expr::Case { arms: right_arms, otherwise: right_otherwise },
-            ) => {
-                let left_arms = self.arm_list(*left_arms);
-                let right_arms = self.arm_list(*right_arms);
-                left_arms.len() == right_arms.len()
-                    && left_arms.iter().zip(right_arms).all(|(left, right)| {
-                        self.same_expr(left.when, right.when)
-                            && self.same_expr(left.then, right.then)
-                    })
-                    && match (left_otherwise, right_otherwise) {
-                        (None, None) => true,
-                        (Some(left), Some(right)) => self.same_expr(*left, *right),
-                        _ => false,
-                    }
-            }
-            _ => false,
-        }
+        brew_expr::ExprAccess::same_expr(self, left, right)
     }
 
     /// An empty plan, which is one row and no columns.
@@ -379,18 +241,8 @@ impl Plan {
         Self {
             nodes: Vec::new(),
             node_spans: Vec::new(),
-            exprs: Vec::new(),
-            expr_spans: Vec::new(),
-            types: Vec::new(),
-            values: Vec::new(),
-            strings: Vec::new(),
-            functions: BTreeMap::new(),
-            function_version: None,
-            expr_lists: Vec::new(),
-            name_lists: Vec::new(),
+            expressions: brew_expr::ExprArena::default(),
             fields: Vec::new(),
-            sort_keys: Vec::new(),
-            arms: Vec::new(),
             rows: Vec::new(),
             positions: Vec::new(),
             root: 0,
@@ -482,7 +334,7 @@ impl Plan {
     ///
     /// If the reference is not in the arena.
     pub fn set_value(&mut self, reference: ValueRef, value: Value) {
-        self.values[reference as usize] = value;
+        self.expressions.set_value(reference, value)
     }
 
     /// Forgets every fact recorded about the table bound at `index`, so that they can be read again
@@ -799,7 +651,7 @@ impl Plan {
     /// How many expressions are in the arena, reachable or not.
     #[must_use]
     pub fn expr_count(&self) -> usize {
-        self.exprs.len()
+        self.expressions.expr_count()
     }
 
     // Builders. Each one appends and hands back the index, which is why building bottom up gives
@@ -824,75 +676,17 @@ impl Plan {
 
     /// Appends an expression and the type it evaluates to.
     pub fn add_expr(&mut self, expr: Expr, ty: LogicalType) -> ExprRef {
-        let span = self.inferred_expr_span(&expr);
-        self.add_expr_at(expr, ty, span)
+        self.expressions.add_expr(expr, ty)
     }
 
     /// Appends an expression and its type with the source range that produced it.
     pub fn add_expr_at(&mut self, expr: Expr, ty: LogicalType, span: Span) -> ExprRef {
-        self.types.push(ty);
-        self.expr_spans.push(span);
-        push(&mut self.exprs, expr)
-    }
-
-    fn inferred_expr_span(&self, expr: &Expr) -> Span {
-        let mut span = Span::new(0, 0);
-        let mut include = |reference: ExprRef| {
-            span = merge_span(span, self.expr_span(reference));
-        };
-        match *expr {
-            Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => {}
-            Expr::Cast { input, .. } => include(input),
-            Expr::Lambda { body, .. } => include(body),
-            Expr::Compare { left, right, .. } => {
-                include(left);
-                include(right);
-            }
-            Expr::Conjunction { children, .. } => {
-                for &child in self.expr_list(children) {
-                    include(child);
-                }
-            }
-            Expr::Function { args, .. } => {
-                for &arg in self.expr_list(args) {
-                    include(arg);
-                }
-            }
-            Expr::Aggregate { args, filter, .. } => {
-                for &arg in self.expr_list(args) {
-                    include(arg);
-                }
-                if let Some(filter) = filter {
-                    include(filter);
-                }
-            }
-            Expr::Window { args, filter, order, .. } => {
-                for &arg in self.expr_list(args) {
-                    include(arg);
-                }
-                if let Some(filter) = filter {
-                    include(filter);
-                }
-                for key in self.sort_key_list(order) {
-                    include(key.expr);
-                }
-            }
-            Expr::Case { arms, otherwise } => {
-                for arm in self.arm_list(arms) {
-                    include(arm.when);
-                    include(arm.then);
-                }
-                if let Some(otherwise) = otherwise {
-                    include(otherwise);
-                }
-            }
-        }
-        span
+        self.expressions.add_expr_at(expr, ty, span)
     }
 
     /// Appends a constant.
     pub fn add_value(&mut self, value: Value) -> ValueRef {
-        push(&mut self.values, value)
+        self.expressions.add_value(value)
     }
 
     /// Appends a constant expression, taking its type from the value.
@@ -901,9 +695,7 @@ impl Plan {
     /// [`Expr::Constant`] instead, since a `NULL` literal knows its type from context and not from
     /// itself.
     pub fn add_constant(&mut self, value: Value) -> ExprRef {
-        let ty = value.logical_type();
-        let reference = self.add_value(value);
-        self.add_expr(Expr::Constant(reference), ty)
+        self.expressions.add_constant(value)
     }
 
     /// Interns a string, returning an existing entry if there is one.
@@ -918,20 +710,17 @@ impl Plan {
     /// a `u32` and the reference type says so, so a plan that large is not a plan this type can
     /// hold and there is nothing sensible to return instead.
     pub fn intern(&mut self, text: &str) -> StrRef {
-        if let Some(found) = self.strings.iter().position(|held| held == text) {
-            return u32::try_from(found).expect("a string table this large cannot be built");
-        }
-        push(&mut self.strings, text.to_string())
+        self.expressions.intern(text)
     }
 
     /// Appends a run to the expression list pool.
     pub fn add_expr_list(&mut self, exprs: &[ExprRef]) -> Slice {
-        extend(&mut self.expr_lists, exprs.iter().copied())
+        self.expressions.add_expr_list(exprs)
     }
 
     /// Appends a run to the name list pool.
     pub fn add_name_list(&mut self, names: &[StrRef]) -> Slice {
-        extend(&mut self.name_lists, names.iter().copied())
+        self.expressions.add_name_list(names)
     }
 
     /// Appends a run to the field pool, which is what a scan's or a `VALUES`' output schema is.
@@ -941,12 +730,12 @@ impl Plan {
 
     /// Appends a run to the sort key pool.
     pub fn add_sort_keys(&mut self, keys: &[SortKey]) -> Slice {
-        extend(&mut self.sort_keys, keys.iter().copied())
+        self.expressions.add_sort_keys(keys)
     }
 
     /// Appends a run to the `CASE` arm pool.
     pub fn add_arms(&mut self, arms: &[Arm]) -> Slice {
-        extend(&mut self.arms, arms.iter().copied())
+        self.expressions.add_arms(arms)
     }
 
     /// Appends a run to the row pool, each element itself a run of the expression list pool.
@@ -980,7 +769,7 @@ impl Plan {
     /// If the reference is not in the arena.
     #[must_use]
     pub fn expr(&self, reference: ExprRef) -> &Expr {
-        &self.exprs[reference as usize]
+        self.expressions.expr(reference)
     }
 
     /// The type the expression at `reference` evaluates to.
@@ -990,7 +779,7 @@ impl Plan {
     /// If the reference is not in the arena.
     #[must_use]
     pub fn expr_type(&self, reference: ExprRef) -> &LogicalType {
-        &self.types[reference as usize]
+        self.expressions.expr_type(reference)
     }
 
     /// The source range carried by a node.
@@ -1002,7 +791,7 @@ impl Plan {
     /// The source range carried by an expression.
     #[must_use]
     pub fn expr_span(&self, reference: ExprRef) -> Span {
-        self.expr_spans[reference as usize]
+        self.expressions.expr_span(reference)
     }
 
     /// The constant at `reference`.
@@ -1017,7 +806,7 @@ impl Plan {
         {
             watch.read.store(true, Ordering::Relaxed);
         }
-        &self.values[reference as usize]
+        self.expressions.value(reference)
     }
 
     /// The string at `reference`.
@@ -1027,18 +816,7 @@ impl Plan {
     /// If the reference is not in the arena.
     #[must_use]
     pub fn string(&self, reference: StrRef) -> &str {
-        if let Some(function) = self.functions.get(&reference) {
-            use brew_expr::function::FunctionImplementation;
-            let lowering = match function.implementation() {
-                FunctionImplementation::Scalar(scalar) => scalar.builtin_lowering(),
-                FunctionImplementation::Aggregate(aggregate) => aggregate.builtin_lowering(),
-                FunctionImplementation::Window(window) => window.builtin_lowering(),
-            };
-            if let Some(lowering) = lowering {
-                return lowering;
-            }
-        }
-        &self.strings[reference as usize]
+        self.expressions.string(reference)
     }
 
     /// The expression run at `slice`.
@@ -1048,7 +826,7 @@ impl Plan {
     /// If the run is not in the pool.
     #[must_use]
     pub fn expr_list(&self, slice: Slice) -> &[ExprRef] {
-        &self.expr_lists[slice.range()]
+        self.expressions.expr_list(slice)
     }
 
     /// The name run at `slice`.
@@ -1058,7 +836,7 @@ impl Plan {
     /// If the run is not in the pool.
     #[must_use]
     pub fn name_list(&self, slice: Slice) -> &[StrRef] {
-        &self.name_lists[slice.range()]
+        self.expressions.name_list(slice)
     }
 
     /// The field run at `slice`.
@@ -1078,7 +856,7 @@ impl Plan {
     /// If the run is not in the pool.
     #[must_use]
     pub fn sort_key_list(&self, slice: Slice) -> &[SortKey] {
-        &self.sort_keys[slice.range()]
+        self.expressions.sort_key_list(slice)
     }
 
     /// The `CASE` arm run at `slice`.
@@ -1088,7 +866,7 @@ impl Plan {
     /// If the run is not in the pool.
     #[must_use]
     pub fn arm_list(&self, slice: Slice) -> &[Arm] {
-        &self.arms[slice.range()]
+        self.expressions.arm_list(slice)
     }
 
     /// The row run at `slice`.
@@ -1127,10 +905,7 @@ impl Plan {
     /// If the reference is not in the arena, or if it is not a column reference, both of which are
     /// bugs in the pass rather than anything a plan can be.
     pub fn rebind(&mut self, reference: ExprRef, binding: ColumnBinding) {
-        match &mut self.exprs[reference as usize] {
-            Expr::Column(held) => *held = binding,
-            other => panic!("expression {reference} is {other:?}, not a column"),
-        }
+        self.expressions.rebind(reference, binding)
     }
 
     /// Calls `found` for every lambda parameter one expression reads.
@@ -1143,10 +918,7 @@ impl Plan {
     ///
     /// If the reference is not in the arena.
     pub fn read_parameters(&self, reference: ExprRef, found: &mut impl FnMut(ColumnBinding)) {
-        if let Expr::LambdaParam(binding) = *self.expr(reference) {
-            found(binding);
-        }
-        self.for_each_operand(reference, &mut |operand| self.read_parameters(operand, found));
+        brew_expr::ExprAccess::read_parameters(self, reference, found)
     }
 
     /// Calls `visit` with every expression one expression is made of, one level down.
@@ -1155,47 +927,7 @@ impl Plan {
     ///
     /// If the reference is not in the arena.
     pub fn for_each_operand(&self, reference: ExprRef, visit: &mut impl FnMut(ExprRef)) {
-        match *self.expr(reference) {
-            Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => {}
-            Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => visit(input),
-            Expr::Compare { left, right, .. } => {
-                visit(left);
-                visit(right);
-            }
-            Expr::Conjunction { children, .. } | Expr::Function { args: children, .. } => {
-                for &child in self.expr_list(children) {
-                    visit(child);
-                }
-            }
-            Expr::Aggregate { args, filter, .. } => {
-                for &arg in self.expr_list(args) {
-                    visit(arg);
-                }
-                if let Some(inner) = filter {
-                    visit(inner);
-                }
-            }
-            Expr::Window { args, filter, order, .. } => {
-                for &arg in self.expr_list(args) {
-                    visit(arg);
-                }
-                if let Some(inner) = filter {
-                    visit(inner);
-                }
-                for key in self.sort_key_list(order) {
-                    visit(key.expr);
-                }
-            }
-            Expr::Case { arms, otherwise } => {
-                for arm in self.arm_list(arms) {
-                    visit(arm.when);
-                    visit(arm.then);
-                }
-                if let Some(inner) = otherwise {
-                    visit(inner);
-                }
-            }
-        }
+        brew_expr::ExprAccess::for_each_operand(self, reference, visit)
     }
 
     /// Calls `found` for every column one expression reads, with the reference that reads it.
@@ -1212,55 +944,7 @@ impl Plan {
     ///
     /// If the reference is not in the arena.
     pub fn read_columns(&self, reference: ExprRef, found: &mut impl FnMut(ExprRef, ColumnBinding)) {
-        match *self.expr(reference) {
-            Expr::Column(binding) => found(reference, binding),
-            // A parameter is not a column any operator produces, so nothing below has to keep one.
-            Expr::Constant(_) | Expr::LambdaParam(_) => {}
-            Expr::Cast { input, .. } => self.read_columns(input, found),
-            // The body is read for every element of the list, and what it reads besides its own
-            // parameters are columns of the row the list is in, which the operator has to keep.
-            Expr::Lambda { body, .. } => self.read_columns(body, found),
-            Expr::Compare { left, right, .. } => {
-                self.read_columns(left, found);
-                self.read_columns(right, found);
-            }
-            Expr::Conjunction { children, .. } | Expr::Function { args: children, .. } => {
-                for &child in self.expr_list(children) {
-                    self.read_columns(child, found);
-                }
-            }
-            Expr::Aggregate { args, filter, .. } => {
-                for &arg in self.expr_list(args) {
-                    self.read_columns(arg, found);
-                }
-                if let Some(inner) = filter {
-                    self.read_columns(inner, found);
-                }
-            }
-            // The keys a window call reads its frame in are operands like the arguments are, so a
-            // caller that walks the children and does not reach them goes on to prune a column the
-            // call still needs.
-            Expr::Window { args, filter, order, .. } => {
-                for &arg in self.expr_list(args) {
-                    self.read_columns(arg, found);
-                }
-                if let Some(inner) = filter {
-                    self.read_columns(inner, found);
-                }
-                for key in self.sort_key_list(order) {
-                    self.read_columns(key.expr, found);
-                }
-            }
-            Expr::Case { arms, otherwise } => {
-                for arm in self.arm_list(arms) {
-                    self.read_columns(arm.when, found);
-                    self.read_columns(arm.then, found);
-                }
-                if let Some(inner) = otherwise {
-                    self.read_columns(inner, found);
-                }
-            }
-        }
+        brew_expr::ExprAccess::read_columns(self, reference, found)
     }
 
     /// Calls `found` for every column one node reads, not counting the nodes under it.
@@ -1457,20 +1141,7 @@ impl Plan {
                 self.node_spans.len()
             )));
         }
-        if self.exprs.len() != self.expr_spans.len() {
-            return Err(Error::internal(format!(
-                "the plan has {} expressions and {} expression spans",
-                self.exprs.len(),
-                self.expr_spans.len()
-            )));
-        }
-        if self.exprs.len() != self.types.len() {
-            return Err(Error::internal(format!(
-                "the plan has {} expressions and {} types",
-                self.exprs.len(),
-                self.types.len()
-            )));
-        }
+        self.expressions.validate()?;
         if self.root as usize >= self.nodes.len() {
             return Err(Error::internal(format!(
                 "the plan is rooted at node {} and has {} nodes",
@@ -1478,111 +1149,8 @@ impl Plan {
                 self.nodes.len()
             )));
         }
-        for index in 0..self.exprs.len() {
-            self.validate_expr(u32::try_from(index).expect("index came from a length"))?;
-        }
         for index in 0..self.nodes.len() {
             self.validate_node(u32::try_from(index).expect("index came from a length"))?;
-        }
-        Ok(())
-    }
-
-    fn validate_expr(&self, reference: ExprRef) -> Result<()> {
-        let fail = |what: &str| Err(Error::internal(format!("expression {reference} {what}")));
-        let backwards = |operand: ExprRef| -> Result<()> {
-            if operand < reference {
-                Ok(())
-            } else {
-                Err(Error::internal(format!(
-                    "expression {reference} refers to expression {operand}, which is not behind it"
-                )))
-            }
-        };
-        match *self.expr(reference) {
-            Expr::Column(_) | Expr::LambdaParam(_) => {}
-            Expr::Lambda { body, .. } => backwards(body)?,
-            Expr::Constant(value) => {
-                if value as usize >= self.values.len() {
-                    return fail("names a constant that is not in the value table");
-                }
-                // A null literal takes its type from context, so it is the one case where the
-                // stored type is allowed to disagree with the value. A `TYPE`, a `JSON` and a
-                // `JSONB` are held as their text, which is a string. Read past `value`, since
-                // checking a parameter's type is not reading the value a kept plan would have to
-                // bind again.
-                let held = &self.values[value as usize];
-                let ty = self.expr_type(reference);
-                let text = matches!(ty, LogicalType::Type | LogicalType::Json | LogicalType::Jsonb)
-                    && matches!(held, Value::Varchar(_));
-                if !held.is_null() && !text && held.logical_type() != *ty {
-                    return fail("is a constant whose type disagrees with the value it holds");
-                }
-            }
-            Expr::Cast { input, .. } => backwards(input)?,
-            Expr::Compare { left, right, .. } => {
-                backwards(left)?;
-                backwards(right)?;
-                if *self.expr_type(reference) != LogicalType::Boolean {
-                    return fail("is a comparison that does not produce BOOLEAN");
-                }
-            }
-            Expr::Conjunction { children, .. } => {
-                if children.len < 2 {
-                    return fail("is a conjunction with fewer than two operands");
-                }
-                for &child in self.checked_expr_list(children, reference)? {
-                    backwards(child)?;
-                }
-                if *self.expr_type(reference) != LogicalType::Boolean {
-                    return fail("is a conjunction that does not produce BOOLEAN");
-                }
-            }
-            Expr::Function { name, args }
-            | Expr::Aggregate { name, args, .. }
-            | Expr::Window { name, args, .. } => {
-                if name as usize >= self.strings.len() {
-                    return fail("names a function that is not in the string table");
-                }
-                for &arg in self.checked_expr_list(args, reference)? {
-                    backwards(arg)?;
-                }
-                if let Expr::Aggregate { filter: Some(filter), .. }
-                | Expr::Window { filter: Some(filter), .. } = *self.expr(reference)
-                {
-                    backwards(filter)?;
-                    if *self.expr_type(filter) != LogicalType::Boolean {
-                        return fail("has a FILTER that is not BOOLEAN");
-                    }
-                }
-                if let Expr::Window { order, .. } = *self.expr(reference) {
-                    let end = order.start as usize + order.len as usize;
-                    if end > self.sort_keys.len() {
-                        return fail("names an argument order run that is not in the pool");
-                    }
-                    for key in self.sort_key_list(order) {
-                        backwards(key.expr)?;
-                    }
-                }
-            }
-            Expr::Case { arms, otherwise } => {
-                if arms.is_empty() {
-                    return fail("is a CASE with no arms");
-                }
-                let end = arms.start as usize + arms.len as usize;
-                if end > self.arms.len() {
-                    return fail("names an arm run that is not in the pool");
-                }
-                for arm in self.arm_list(arms) {
-                    backwards(arm.when)?;
-                    backwards(arm.then)?;
-                    if *self.expr_type(arm.when) != LogicalType::Boolean {
-                        return fail("has a WHEN that is not BOOLEAN");
-                    }
-                }
-                if let Some(otherwise) = otherwise {
-                    backwards(otherwise)?;
-                }
-            }
         }
         Ok(())
     }
@@ -1603,7 +1171,7 @@ impl Plan {
             Node::Dummy | Node::CrossProduct { .. } => {}
             Node::Get { catalog, schema, table, alias, columns, .. } => {
                 for name in [catalog, schema, table, alias] {
-                    if name as usize >= self.strings.len() {
+                    if name as usize >= self.expressions.string_count() {
                         return fail("names a string that is not in the table");
                     }
                 }
@@ -1623,7 +1191,7 @@ impl Plan {
             }
             Node::TableFunction { function, args, options, settings, columns, .. }
             | Node::LateralFunction { function, args, options, settings, columns, .. } => {
-                if function as usize >= self.strings.len() {
+                if function as usize >= self.expressions.string_count() {
                     return fail("names a string that is not in the table");
                 }
                 self.checked_field_list(columns, reference)?;
@@ -1632,11 +1200,11 @@ impl Plan {
                     return fail("has a named parameter with no value or a value with no name");
                 }
                 let end = options.start as usize + options.len as usize;
-                if end > self.name_lists.len() {
+                if end > self.expressions.name_count() {
                     return fail("names a name run that is not in the pool");
                 }
                 for &name in self.name_list(options) {
-                    if name as usize >= self.strings.len() {
+                    if name as usize >= self.expressions.string_count() {
                         return fail("names a parameter that is not in the string table");
                     }
                 }
@@ -1653,7 +1221,7 @@ impl Plan {
             }
             Node::TableFetch { catalog, schema, table, columns, row, .. } => {
                 for name in [catalog, schema, table] {
-                    if name as usize >= self.strings.len() {
+                    if name as usize >= self.expressions.string_count() {
                         return fail("names a string that is not in the table");
                     }
                 }
@@ -1672,14 +1240,14 @@ impl Plan {
             Node::Project { exprs, names, .. } => {
                 let count = self.checked_expr_list(exprs, reference)?.len();
                 let end = names.start as usize + names.len as usize;
-                if end > self.name_lists.len() {
+                if end > self.expressions.name_count() {
                     return fail("names a name run that is not in the pool");
                 }
                 if self.name_list(names).len() != count {
                     return fail("has a different number of names and expressions");
                 }
                 for &name in self.name_list(names) {
-                    if name as usize >= self.strings.len() {
+                    if name as usize >= self.expressions.string_count() {
                         return fail("names an output name that is not in the string table");
                     }
                 }
@@ -1701,7 +1269,7 @@ impl Plan {
             Node::Window { partition, order, frame, expressions, .. } => {
                 self.checked_expr_list(partition, reference)?;
                 let end = order.start as usize + order.len as usize;
-                if end > self.sort_keys.len() {
+                if end > self.expressions.sort_key_count() {
                     return fail("names a window order run that is not in the pool");
                 }
                 for key in self.sort_key_list(order) {
@@ -1736,7 +1304,7 @@ impl Plan {
             }
             Node::Sort { keys, .. } | Node::TopN { keys, .. } => {
                 let end = keys.start as usize + keys.len as usize;
-                if end > self.sort_keys.len() {
+                if end > self.expressions.sort_key_count() {
                     return fail("names a sort key run that is not in the pool");
                 }
                 if keys.is_empty() {
@@ -1760,7 +1328,7 @@ impl Plan {
             }
             Node::LimitTies { keys, count, offset, .. } => {
                 let end = keys.start as usize + keys.len as usize;
-                if end > self.sort_keys.len() {
+                if end > self.expressions.sort_key_count() {
                     return fail("names a sort key run that is not in the pool");
                 }
                 for key in self.sort_key_list(keys) {
@@ -1833,19 +1401,19 @@ impl Plan {
                 }
             }
             Node::MaterializedCte { name, columns, .. } => {
-                if name as usize >= self.strings.len() {
+                if name as usize >= self.expressions.string_count() {
                     return fail("names a string that is not in the table");
                 }
                 self.checked_field_list(columns, reference)?;
             }
             Node::CteScan { name, columns, .. } => {
-                if name as usize >= self.strings.len() {
+                if name as usize >= self.expressions.string_count() {
                     return fail("names a string that is not in the table");
                 }
                 self.checked_field_list(columns, reference)?;
             }
             Node::RecursiveCte { name, columns, key, aggregates, folds, .. } => {
-                if name as usize >= self.strings.len() {
+                if name as usize >= self.expressions.string_count() {
                     return fail("names a string that is not in the table");
                 }
                 let width = self.checked_field_list(columns, reference)?.len();
@@ -1883,7 +1451,7 @@ impl Plan {
                     .extremes
                     .iter()
                     .filter_map(|extreme| extreme.fetch)
-                    .any(|name| name as usize >= self.strings.len())
+                    .any(|name| name as usize >= self.expressions.string_count())
                 {
                     return fail("fetches a column whose name is not in the table");
                 }
@@ -2067,7 +1635,7 @@ impl Plan {
     }
 
     fn checked_expr(&self, reference: ExprRef, node: NodeRef) -> Result<()> {
-        if reference as usize >= self.exprs.len() {
+        if reference as usize >= self.expressions.expr_count() {
             return Err(Error::internal(format!(
                 "node {node} names expression {reference}, which is not in the arena"
             )));
@@ -2076,21 +1644,7 @@ impl Plan {
     }
 
     fn checked_expr_list(&self, slice: Slice, owner: u32) -> Result<&[ExprRef]> {
-        let end = slice.start as usize + slice.len as usize;
-        if end > self.expr_lists.len() {
-            return Err(Error::internal(format!(
-                "{owner} names an expression run that is not in the pool"
-            )));
-        }
-        let list = self.expr_list(slice);
-        for &reference in list {
-            if reference as usize >= self.exprs.len() {
-                return Err(Error::internal(format!(
-                    "{owner} names expression {reference}, which is not in the arena"
-                )));
-            }
-        }
-        Ok(list)
+        self.expressions.checked_expr_list(slice, owner)
     }
 
     fn checked_field_list(&self, slice: Slice, owner: u32) -> Result<&[Field]> {
@@ -2137,10 +1691,46 @@ fn extend<T>(pool: &mut Vec<T>, items: impl Iterator<Item = T>) -> Slice {
     Slice { start, len }
 }
 
+impl brew_expr::ExprAccess for Plan {
+    fn expr(&self, reference: ExprRef) -> &Expr {
+        self.expr(reference)
+    }
+    fn expr_type(&self, reference: ExprRef) -> &LogicalType {
+        self.expr_type(reference)
+    }
+    fn expr_span(&self, reference: ExprRef) -> Span {
+        self.expr_span(reference)
+    }
+    fn value(&self, reference: ValueRef) -> &Value {
+        self.value(reference)
+    }
+    fn string(&self, reference: StrRef) -> &str {
+        self.string(reference)
+    }
+    fn expr_list(&self, slice: Slice) -> &[ExprRef] {
+        self.expr_list(slice)
+    }
+    fn name_list(&self, slice: Slice) -> &[StrRef] {
+        self.name_list(slice)
+    }
+    fn sort_key_list(&self, slice: Slice) -> &[SortKey] {
+        self.sort_key_list(slice)
+    }
+    fn arm_list(&self, slice: Slice) -> &[Arm] {
+        self.arm_list(slice)
+    }
+    fn function(&self, name: StrRef) -> Option<&brew_expr::function::BoundFunction> {
+        self.function(name)
+    }
+    fn function_version(&self) -> Option<u64> {
+        self.function_version()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::expr::{ColumnBinding, CompareOp};
+    use brew_expr::{ColumnBinding, CompareOp};
 
     #[test]
     fn a_fresh_plan_is_a_valid_plan() {
@@ -2165,7 +1755,7 @@ mod tests {
         assert_eq!(plan.expr_span(expr), Span::new(7, 12));
         assert_eq!(plan.node_span(node), Span::new(0, 18));
         assert_eq!(plan.node_spans.len(), plan.nodes.len());
-        assert_eq!(plan.expr_spans.len(), plan.exprs.len());
+        plan.expressions.validate().expect("expression pools remain aligned");
     }
 
     #[test]
@@ -2369,12 +1959,12 @@ mod tests {
     fn an_expression_that_refers_forwards_is_caught() {
         let mut plan = Plan::new();
         let left = plan.add_constant(Value::Integer(1));
-        let compare = plan.add_expr(
-            Expr::Compare { op: CompareOp::Equal, left, right: left },
+        let forward = u32::try_from(plan.expr_count()).unwrap() + 1;
+        plan.add_expr_at(
+            Expr::Compare { op: CompareOp::Equal, left, right: forward },
             LogicalType::Boolean,
+            Span::new(0, 0),
         );
-        plan.exprs[compare as usize] =
-            Expr::Compare { op: CompareOp::Equal, left, right: compare + 1 };
         plan.add_constant(Value::Integer(2));
         let message = plan.validate().unwrap_err().to_string();
         assert!(message.contains("not behind it"), "unhelpful message: {message}");

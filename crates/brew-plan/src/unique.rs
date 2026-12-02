@@ -45,10 +45,10 @@
 
 use std::collections::BTreeSet;
 
-use crate::expr::{ColumnBinding, CompareOp, ConjunctionOp, Expr};
 use crate::node::{Bound, JoinKind, Node};
 use crate::plan::Plan;
 use crate::{ExprRef, NodeRef, Slice};
+use brew_expr::{ColumnBinding, CompareOp, ConjunctionOp, Expr};
 
 /// What is known about telling one node's rows apart.
 ///
@@ -497,9 +497,9 @@ mod tests {
     use brew_common::{Field, LogicalType, Value};
 
     use super::{Keys, keys_of};
-    use crate::expr::{ColumnBinding, CompareOp, Expr};
     use crate::node::{Bound, JoinKind, Node};
     use crate::plan::Plan;
+    use brew_expr::{ColumnBinding, CompareOp, Expr};
 
     /// A scan of two integer columns bound against `index`.
     fn scan(plan: &mut Plan, index: u32) -> u32 {
@@ -657,7 +657,7 @@ mod tests {
         }
         let children = plan.add_expr_list(&arms);
         let predicate = plan.add_expr(
-            Expr::Conjunction { op: crate::expr::ConjunctionOp::Or, children },
+            Expr::Conjunction { op: crate::ConjunctionOp::Or, children },
             LogicalType::Boolean,
         );
         let filter = plan.add_node(Node::Filter { input: agg, predicate });

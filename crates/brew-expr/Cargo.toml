@@ -1,6 +1,6 @@
 [package]
 name = "brew-expr"
-description = "Function contracts, identities and versioned registries."
+description = "Bound expression arenas, function contracts and versioned registries."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

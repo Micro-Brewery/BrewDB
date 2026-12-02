@@ -8,7 +8,7 @@
 //! function called `=`. Arithmetic is a function, because nothing in the optimizer treats `+`
 //! differently from `abs`.
 
-use crate::{ExprRef, Slice, StrRef, ValueRef};
+use super::{ExprRef, Slice, StrRef, ValueRef};
 
 /// Which column, by identity rather than by name.
 ///
@@ -33,12 +33,11 @@ impl ColumnBinding {
 
 /// One bound expression.
 ///
-/// The type of an expression is not in here. It lives in a parallel vector in [`Plan`], indexed by
-/// the same [`ExprRef`], because a [`LogicalType`] owns a `Vec` for its nested cases and putting
+/// The type of an expression lives in a parallel vector in [`ExprArena`](super::ExprArena),
+/// indexed by the same [`ExprRef`], because a [`LogicalType`] owns a `Vec` for its nested cases and putting
 /// one inside every variant would make the common variants three times larger for the benefit of
 /// the rare ones.
 ///
-/// [`Plan`]: crate::Plan
 /// [`LogicalType`]: brew_common::LogicalType
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
@@ -87,14 +86,12 @@ pub enum Expr {
     },
     /// An aggregate function.
     ///
-    /// An aggregate appears only as a direct element of [`Node::Aggregate`]'s aggregate list.
+    /// An aggregate appears only in its enclosing relational aggregate operator's aggregate list.
     /// Anything downstream that wants the result refers to it with a [`ColumnBinding`] into the
-    /// aggregate's table index, which is why that node has one. [`Plan::validate`] checks this,
+    /// aggregate's table index, which is why that node has one. The owning plan checks this,
     /// and the textual form relies on it: an aggregate and a scalar function print the same way,
     /// and it is the slot they are printed in that says which is which.
     ///
-    /// [`Node::Aggregate`]: crate::Node::Aggregate
-    /// [`Plan::validate`]: crate::Plan::validate
     Aggregate {
         /// The resolved aggregate name.
         name: StrRef,
@@ -105,7 +102,7 @@ pub enum Expr {
         /// The `FILTER (WHERE ...)` predicate, if there is one.
         filter: Option<ExprRef>,
     },
-    /// A window function, evaluated by the [`Node::Window`](crate::Node::Window) that lists it.
+    /// A window function, evaluated by the relational window operator that lists it.
     Window {
         /// The resolved scalar, aggregate, or dedicated window function name.
         name: StrRef,
@@ -170,7 +167,7 @@ pub struct Arm {
     pub then: ExprRef,
 }
 
-/// One key of a [`Node::Sort`](crate::Node::Sort).
+/// One resolved ordering key, used by expressions and relational sort operators.
 ///
 /// Both flags are always set to something concrete. SQL's defaults are a parser concern, and a
 /// bound plan that still says "unstated" is a plan whose output order depends on who reads it.
@@ -226,7 +223,7 @@ impl CompareOp {
     /// A spelling that is a prefix of another has to come after it, or `<` matches the front of
     /// `<=` and the reader produces the wrong operator on text that was perfectly well formed.
     /// There is a test below that holds this list to that.
-    pub(crate) const SPELLINGS: [Self; 8] = [
+    pub const SPELLINGS: [Self; 8] = [
         Self::NotDistinctFrom,
         Self::DistinctFrom,
         Self::NotEqual,
