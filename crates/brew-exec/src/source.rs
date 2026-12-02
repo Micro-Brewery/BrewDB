@@ -750,6 +750,8 @@ pub(crate) struct Pushdown {
     /// function counts the passes above.
     pub(crate) node: NodeRef,
     pub(crate) predicate: ExprRef,
+    /// Slot bindings chosen by common planning; None only on named legacy adapters.
+    pub(crate) inputs: Option<brew_physical_plan::InputBindings>,
     /// The conjuncts, read as tests, in the numbering of what the scan produces.
     pub(crate) tests: Vec<(usize, Op, Bound)>,
     /// Whether those tests are the whole predicate, which is what makes the zone shortcut sound.
@@ -1057,7 +1059,13 @@ impl Valued {
 }
 
 /// The conjuncts of `predicate` that read exactly one text column of the scan, grouped by column.
-fn valued(plan: &Plan, schema: &Schema, predicate: ExprRef, session: &Session) -> Vec<Valued> {
+fn valued(
+    plan: &Plan,
+    schema: &Schema,
+    predicate: ExprRef,
+    session: &Session,
+    bindings: Option<&brew_physical_plan::InputBindings>,
+) -> Vec<Valued> {
     let conjuncts = match *plan.expr(predicate) {
         Expr::Conjunction { op: ConjunctionOp::And, children } => plan.expr_list(children).to_vec(),
         _ => vec![predicate],
@@ -1076,7 +1084,11 @@ fn valued(plan: &Plan, schema: &Schema, predicate: ExprRef, session: &Session) -
         if unknown || types[input] != LogicalType::Varchar {
             continue;
         }
-        let Ok(test) = Prepared::one(plan, conjunct, schema) else { continue };
+        let prepared = match bindings {
+            Some(bindings) => Prepared::one(&bindings.expressions(plan), conjunct, schema),
+            None => Prepared::one(plan, conjunct, schema),
+        };
+        let Ok(test) = prepared else { continue };
         let test = test.in_session(session);
         match out.iter_mut().find(|one| one.input == input) {
             Some(one) => one.tests.push(test),
@@ -1324,7 +1336,11 @@ impl Pushed {
                 Some(onto(columns, tests)).filter(|probes| probes.len() == wanted)
             })
             .collect();
-        let predicate = Prepared::one(plan, pushdown.predicate, schema)?.in_session(session);
+        let prepare = |expr| match &pushdown.inputs {
+            Some(inputs) => Prepared::one(&inputs.expressions(plan), expr, schema),
+            None => Prepared::one(plan, expr, schema),
+        };
+        let predicate = prepare(pushdown.predicate)?.in_session(session);
         let settles = (predicate.conjuncts() == Some(settles.len())
             && settles.iter().any(Option::is_some))
         .then_some(settles);
@@ -1333,7 +1349,7 @@ impl Pushed {
                 .map(|(input, expr)| {
                     Ok::<_, Error>(Late {
                         input,
-                        predicate: Prepared::one(plan, expr, schema)?.in_session(session),
+                        predicate: prepare(expr)?.in_session(session),
                         seen: AtomicUsize::new(0),
                         kept: AtomicUsize::new(0),
                     })
@@ -1343,7 +1359,7 @@ impl Pushed {
             None
         };
         let stored = stored_like(plan, schema, pushdown.predicate);
-        let valued = valued(plan, schema, pushdown.predicate, session);
+        let valued = valued(plan, schema, pushdown.predicate, session, pushdown.inputs.as_ref());
         Ok(Self {
             predicate,
             late,
@@ -1397,6 +1413,31 @@ struct Spread {
     handout: Handout,
 }
 
+/// Stored projection selected once, then shared by both physical and legacy preparation.
+struct ProjectedScan {
+    index: u32,
+    schema: Schema,
+    columns: Vec<Option<usize>>,
+}
+
+pub(crate) fn scan_columns(table: &Table, fields: &[Field]) -> Result<Vec<Option<usize>>> {
+    fields
+        .iter()
+        .map(|field| {
+            if field.name == FILE_ROW_NUMBER {
+                return Ok(None);
+            }
+            table.column_index(&field.name).map(Some).ok_or_else(|| {
+                Error::catalog(format!(
+                    "Table \"{}\" does not have a column named \"{}\"",
+                    table.name().table,
+                    field.name
+                ))
+            })
+        })
+        .collect()
+}
+
 impl<'a> Scan<'a> {
     /// A scan of `table` producing the plan's projected columns.
     ///
@@ -1413,29 +1454,57 @@ impl<'a> Scan<'a> {
         seams: &Settings,
         session: &Session,
     ) -> Result<Self> {
-        let Filters { pruning, needles, pushed: pushdown, sideways, also, cutoff } = filters;
         let fields = plan.field_list(projection).to_vec();
-        let mut columns = Vec::with_capacity(fields.len());
-        for field in &fields {
-            if field.name == FILE_ROW_NUMBER {
-                columns.push(None);
-                continue;
-            }
-            let position = table.column_index(&field.name).ok_or_else(|| {
-                Error::catalog(format!(
-                    "Table \"{}\" does not have a column named \"{}\"",
-                    table.name().table,
-                    field.name
-                ))
-            })?;
-            columns.push(Some(position));
-        }
+        let columns = scan_columns(table, &fields)?;
+        Self::with_projection(
+            plan,
+            table,
+            ProjectedScan { index, schema: Schema::numbered(fields, index), columns },
+            filters,
+            seams,
+            session,
+        )
+    }
+
+    /// Lower a resolved physical scan without resolving the table name or stored columns again.
+    pub(crate) fn physical(
+        plan: &Plan,
+        table: &'a Table,
+        scan: &brew_physical_plan::Scan,
+        schema: &Schema,
+        filters: Filters<'a>,
+        seams: &Settings,
+        session: &Session,
+    ) -> Result<Self> {
+        Self::with_projection(
+            plan,
+            table,
+            ProjectedScan {
+                index: scan.index,
+                schema: schema.clone(),
+                columns: scan.binding.columns.clone(),
+            },
+            filters,
+            seams,
+            session,
+        )
+    }
+
+    fn with_projection(
+        plan: &Plan,
+        table: &'a Table,
+        projection: ProjectedScan,
+        filters: Filters<'a>,
+        seams: &Settings,
+        session: &Session,
+    ) -> Result<Self> {
+        let ProjectedScan { index, schema, columns } = projection;
+        let Filters { pruning, needles, pushed: pushdown, sideways, also, cutoff } = filters;
         let probes = onto(&columns, pruning);
         let needles = needles
             .into_iter()
             .filter_map(|(at, needle)| Some((columns.get(at).copied().flatten()?, needle)))
             .collect();
-        let schema = Schema::numbered(fields, index);
         let chunks = Handout::new(table.rows().chunk_count());
         let mut next = 0_i64;
         let mut offsets = Vec::with_capacity(table.rows().chunk_count());
@@ -5616,6 +5685,7 @@ mod tests {
             .expect("a filter over a stored table");
         let pruning = brew_optimizer::bounds::of(&plan, input, predicate);
         let pushdown = Pushdown {
+            inputs: None,
             node: plan.root(),
             predicate,
             tests: moved.tests,
@@ -5661,6 +5731,7 @@ mod tests {
             let moved = brew_optimizer::bounds::into_scan(&plan, plan.root())
                 .expect("a filter over a stored table");
             let pushdown = Pushdown {
+                inputs: None,
                 node: plan.root(),
                 predicate,
                 tests: moved.tests,
@@ -5739,6 +5810,7 @@ mod tests {
         let moved = brew_optimizer::bounds::into_scan(&plan, plan.root())
             .expect("a filter over a stored table");
         let pushdown = Pushdown {
+            inputs: None,
             node: plan.root(),
             predicate,
             tests: moved.tests,

@@ -179,6 +179,7 @@ fn modelled(conjuncts: &[Conjunct]) -> f64 {
 /// decide an order are the big ones.
 fn cost(plan: &Plan, expr: ExprRef) -> f64 {
     match *plan.expr(expr) {
+        Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
         // Read straight out of the chunk at the point it is wanted, so there is nothing to run.
         Expr::Column(_) => 0.0,
         // One vector built per chunk, however many rows the chunk has.

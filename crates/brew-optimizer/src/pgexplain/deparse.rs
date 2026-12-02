@@ -233,6 +233,9 @@ impl Deparse<'_> {
     pub(super) fn expr(&self, at: ExprRef) -> String {
         let plan = self.plan;
         match plan.expr(at) {
+            Expr::Input(_) => {
+                unreachable!("physical input slots cannot enter logical optimization")
+            }
             Expr::Column(binding) | Expr::LambdaParam(binding) => self.column(*binding),
             Expr::Constant(value) => self.constant(plan.value(*value), plan.expr_type(at)),
             Expr::Cast { input, .. } => self.cast(*input, plan.expr_type(at)),

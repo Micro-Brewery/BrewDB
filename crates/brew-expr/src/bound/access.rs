@@ -82,6 +82,12 @@ pub trait ExprAccess {
     #[must_use]
     fn function(&self, name: StrRef) -> Option<&crate::function::BoundFunction>;
 
+    /// SQL spelling of a bound function token, preserving its selected implementation identity.
+    #[must_use]
+    fn function_name(&self, name: StrRef) -> &str {
+        self.function(name).map_or_else(|| self.string(name), |f| f.descriptor().name.as_str())
+    }
+
     /// Registry version selected before binding, including calls later folded to constants.
     #[must_use]
     fn function_version(&self) -> Option<u64>;
@@ -104,6 +110,7 @@ pub trait ExprAccess {
         };
         match (self.expr(left), self.expr(right)) {
             (Expr::Column(left), Expr::Column(right)) => left == right,
+            (Expr::Input(left), Expr::Input(right)) => left == right,
             (Expr::Constant(left), Expr::Constant(right)) => {
                 self.value(*left).identical(self.value(*right))
             }
@@ -222,7 +229,7 @@ pub trait ExprAccess {
     /// If the reference is not in the arena.
     fn for_each_operand(&self, reference: ExprRef, visit: &mut impl FnMut(ExprRef)) {
         match *self.expr(reference) {
-            Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => {}
+            Expr::Column(_) | Expr::Input(_) | Expr::Constant(_) | Expr::LambdaParam(_) => {}
             Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => visit(input),
             Expr::Compare { left, right, .. } => {
                 visit(left);
@@ -281,7 +288,7 @@ pub trait ExprAccess {
         match *self.expr(reference) {
             Expr::Column(binding) => found(reference, binding),
             // A parameter is not a column any operator produces, so nothing below has to keep one.
-            Expr::Constant(_) | Expr::LambdaParam(_) => {}
+            Expr::Input(_) | Expr::Constant(_) | Expr::LambdaParam(_) => {}
             Expr::Cast { input, .. } => self.read_columns(input, found),
             // The body is read for every element of the list, and what it reads besides its own
             // parameters are columns of the row the list is in, which the operator has to keep.

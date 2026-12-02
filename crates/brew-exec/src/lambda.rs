@@ -1,12 +1,16 @@
 //! Plan/schema preparation and body evaluation for higher-order collection calls.
 //! Collection computation belongs to brew-functions-nested; this adapter owns expression bindings.
+
 use crate::schema::Schema;
 use brew_common::{Error, Field, LogicalType, Result};
 use brew_expr::function::LambdaFunction;
 use brew_functions_nested::lambda::Kind;
-use brew_plan::{ColumnBinding, Expr, ExprRef, Plan, Slice};
+use brew_plan::{ColumnBinding, Expr, ExprRef, Slice};
 use brew_vector::{Chunk, Vector};
-pub(crate) fn lambda_call(plan: &Plan, args: Slice) -> Option<(ExprRef, Vec<ExprRef>)> {
+pub(crate) fn lambda_call(
+    plan: &impl brew_expr::ExprAccess,
+    args: Slice,
+) -> Option<(ExprRef, Vec<ExprRef>)> {
     let is_lambda = |lambda: ExprRef| matches!(plan.expr(lambda), Expr::Lambda { .. });
     let args = plan.expr_list(args);
     match args {
@@ -24,7 +28,7 @@ pub(crate) struct Lambda {
 }
 impl Lambda {
     pub(crate) fn new(
-        plan: &Plan,
+        plan: &impl brew_expr::ExprAccess,
         name: &str,
         lambda: ExprRef,
         inputs: &[ExprRef],
@@ -89,7 +93,12 @@ impl Lambda {
         self.implementation.evaluate(inputs, chunk, body)
     }
 }
-fn read_types(plan: &Plan, expr: ExprRef, table: u32, types: &mut [LogicalType]) {
+fn read_types(
+    plan: &impl brew_expr::ExprAccess,
+    expr: ExprRef,
+    table: u32,
+    types: &mut [LogicalType],
+) {
     if let Expr::LambdaParam(binding) = *plan.expr(expr)
         && binding.table == table
         && let Some(slot) = types.get_mut(binding.column as usize)

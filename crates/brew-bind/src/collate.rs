@@ -363,6 +363,7 @@ impl Binder<'_> {
         }
         let plan = self.plan();
         let inputs: Vec<ExprRef> = match plan.expr(expr) {
+            Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
             Expr::Column(binding) => {
                 let binding = *binding;
                 let span = plan.expr_span(expr);
@@ -405,6 +406,7 @@ impl Binder<'_> {
         if unresolved {
             let plan = self.plan();
             let what = match plan.expr(expr) {
+                Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
                 Expr::Compare { left, .. } if collatable(plan.expr_type(*left)) => {
                     Some("string comparison")
                 }

@@ -87,15 +87,21 @@ impl Filter {
         input: &Schema,
         seams: &Settings,
     ) -> Result<Self> {
+        Self::prepared(plan, node, Prepared::one(plan, predicate, input)?, input, seams)
+    }
+
+    /// Prepare runtime policy around a predicate already bound by physical planning.
+    pub(crate) fn prepared(
+        plan: &Plan,
+        node: NodeRef,
+        predicate: Prepared,
+        input: &Schema,
+        seams: &Settings,
+    ) -> Result<Self> {
         let types = input.types();
         let context = Context::new(SeamId::ChunkCompaction, seams).with_types(&types);
         let compaction = compaction().choose(&context)?.strategy();
-        Ok(Self {
-            predicate: Prepared::one(plan, predicate, input)?,
-            compaction,
-            passes: later_passes(plan, node),
-            marks: false,
-        })
+        Ok(Self { predicate, compaction, passes: later_passes(plan, node), marks: false })
     }
 }
 
@@ -269,6 +275,11 @@ impl Project {
             .collect();
         let exprs = Prepared::new(plan, &exprs, input)?;
         Ok(Self { exprs, schema: Schema::numbered(fields, index), before: false })
+    }
+
+    /// Construct the original streaming operator from selected physical expressions and layout.
+    pub(crate) fn prepared(exprs: Prepared, schema: Schema) -> Self {
+        Self { exprs, schema, before: false }
     }
 
     /// The columns this projection produces.

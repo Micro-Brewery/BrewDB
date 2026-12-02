@@ -1,6 +1,6 @@
 //! Operators, morsels, the scheduler, hash tables, sorting and spilling.
 //!
-//! Rank 12 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
+//! Rank 13 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
 //!
 //! This is tier 0 of `docs/specs/08-codegen.md` section 8.1: one implementation of each logical operator
 //! the binder can produce, every one of them written the simplest way that is correct. Tier 0 is
@@ -150,7 +150,8 @@ mod tests;
 
 pub use build::{
     Handoff, TopCut, build, build_cut_into, build_execution, build_handed_into, build_measured,
-    build_measured_into, build_pruned_into, build_with, sibling_reads, summarized, walks_siblings,
+    build_measured_into, build_pruned_into, build_with, physical_explain, sibling_reads,
+    summarized, walks_siblings,
 };
 pub use expr::{evaluate, evaluate_all};
 pub use links::{declared, known};

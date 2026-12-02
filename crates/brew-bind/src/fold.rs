@@ -37,6 +37,7 @@ pub fn planned(plan: &Plan) -> Result<()> {
         };
         for (expr, _, _) in plan.top_level_exprs(held) {
             match *plan.expr(expr) {
+                Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
                 Expr::Function { args, .. } if sets.contains(&expr) => {
                     for &arg in plan.expr_list(args) {
                         constant_parts(plan, arg)?;
@@ -55,6 +56,7 @@ fn constant_parts(plan: &Plan, expr: ExprRef) -> Result<()> {
     // The value of an `AND`, an `OR` or a `COALESCE` reads every operand, and the operands after
     // the one that decides it are not folded.
     let stops = match *plan.expr(expr) {
+        Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
         Expr::Conjunction { .. } => true,
         Expr::Function { name, .. } => plan.string(name) == "coalesce",
         _ => false,
@@ -63,6 +65,7 @@ fn constant_parts(plan: &Plan, expr: ExprRef) -> Result<()> {
         return Ok(());
     }
     match *plan.expr(expr) {
+        Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
         Expr::Column(_) | Expr::Constant(_) | Expr::Lambda { .. } | Expr::LambdaParam(_) => Ok(()),
         Expr::Cast { input, .. } => constant_parts(plan, input),
         Expr::Compare { left, right, .. } => {

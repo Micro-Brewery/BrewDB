@@ -42,6 +42,10 @@
 //! they were written and disagree some time after. What this module does is ask which operator a
 //! node is and wrap it.
 
+mod physical;
+
+pub use physical::explain as physical_explain;
+
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
@@ -2784,6 +2788,13 @@ impl<'a> Building<'a, '_> {
     /// It reads the node again rather than being handed the five fields, for the reason
     /// [`Self::table_function`] does.
     fn join(&mut self, reference: NodeRef) -> Result<Segment<'a>> {
+        if matches!(
+            self.plan.node(reference),
+            Node::Get { .. } | Node::Filter { .. } | Node::Project { .. }
+        ) && let Some(segment) = self.physical_fragment(reference)?
+        {
+            return Ok(segment);
+        }
         let plan = self.plan;
         let memory = self.memory;
         let id = self.shape.operator(reference);
@@ -3641,6 +3652,7 @@ impl<'a> Building<'a, '_> {
                     brew_optimizer::bounds::into_scan(plan, reference).map(|moved| Pushdown {
                         node: reference,
                         predicate,
+                        inputs: None,
                         tests: moved.tests,
                         whole: moved.whole,
                         conjuncts: moved.conjuncts,

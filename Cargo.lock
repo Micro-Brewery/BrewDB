@@ -257,6 +257,8 @@ dependencies = [
  "brew-optimizer",
  "brew-parquet",
  "brew-parser",
+ "brew-physical-plan",
+ "brew-physical-planner",
  "brew-pipeline",
  "brew-plan",
  "brew-seam",
@@ -495,6 +497,26 @@ dependencies = [
 [[package]]
 name = "brew-pgwire"
 version = "0.10.16"
+
+[[package]]
+name = "brew-physical-plan"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
+ "brew-expr",
+ "brew-plan",
+]
+
+[[package]]
+name = "brew-physical-planner"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
+ "brew-expr",
+ "brew-optimizer",
+ "brew-physical-plan",
+ "brew-plan",
+]
 
 [[package]]
 name = "brew-pipeline"

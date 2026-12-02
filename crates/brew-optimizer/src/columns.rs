@@ -323,6 +323,9 @@ pub fn forward(plan: &mut Plan) {
             .expr_list(exprs)
             .iter()
             .map(|&expr| match *plan.expr(expr) {
+                Expr::Input(_) => {
+                    unreachable!("physical input slots cannot enter logical optimization")
+                }
                 Expr::Column(binding) => Some(binding),
                 _ => None,
             })
@@ -556,6 +559,7 @@ fn walk(plan: &Plan, expr: ExprRef, found: &mut Found) {
     }
     found.order.push(expr);
     match *plan.expr(expr) {
+        Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
         Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => {}
         // A body reads the columns it captures once per element, and they are read all the same.
         Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => walk(plan, input, found),

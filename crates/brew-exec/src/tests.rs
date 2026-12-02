@@ -1311,3 +1311,37 @@ fn the_ids_the_builder_tags_its_counters_with_are_the_ones_the_plan_says() {
         document.operators.iter().find(|operator| operator.kind == "Gather").expect("a gather");
     assert_eq!(gather.id, shape.gathered(plan.root()).expect("two inputs, two operators"));
 }
+
+#[test]
+fn physical_fragment_reuses_the_logical_plan_across_runs_and_reordered_inputs() {
+    let plan = Plan::parse("Project #2 [#1.1::INTEGER AS n, #1.0::VARCHAR AS s, #1.1::INTEGER AS again]\n  Filter (#1.1::INTEGER > 1::INTEGER)::BOOLEAN\n    Project #1 [#0.1::VARCHAR AS s, #0.0::INTEGER AS n]\n      Get memory.main.t AS t #0 [x::INTEGER, s::VARCHAR]").expect("logical plan");
+    let catalog = catalog();
+    let original = plan.to_string();
+    let explained = crate::physical_explain(&plan, &catalog).expect("physical description");
+    assert!(!explained.contains("Legacy"), "{explained}");
+    assert!(explained.contains("Filter [fragment=3, physical=2, logical=2"), "{explained}");
+    for _ in 0..2 {
+        let query = build(&plan, &catalog).expect("physical preparation");
+        let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("execution");
+        assert_eq!(
+            rows_of(&chunks),
+            vec![
+                vec![Value::Integer(3), Value::Varchar("a".into()), Value::Integer(3)],
+                vec![Value::Integer(2), Value::Varchar("c".into()), Value::Integer(2)],
+            ]
+        );
+        assert_eq!(plan.to_string(), original);
+    }
+    plan.validate().expect("logical plan preserved");
+}
+
+#[test]
+fn physical_empty_projection_preserves_cardinality_and_source_identity() {
+    let plan = Plan::parse("Project #1 []\n  Get memory.main.t AS t #0 []").expect("zero columns");
+    let catalog = catalog();
+    assert!(!crate::physical_explain(&plan, &catalog).expect("physical plan").contains("Legacy"));
+    let query = build(&plan, &catalog).expect("physical preparation");
+    let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("execution");
+    assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), 4);
+    assert!(chunks.iter().all(|c| c.columns().is_empty()));
+}

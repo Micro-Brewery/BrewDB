@@ -16,13 +16,13 @@
 use std::fmt::{self, Write};
 
 use brew_common::{Field, LogicalType, Value};
-use brew_plan::{ColumnBinding, Expr, ExprRef, Plan};
+use brew_plan::{ColumnBinding, Expr, ExprRef};
 
 use crate::schema::Schema;
 
 /// How this bound expression is written in an error message.
 #[must_use]
-pub fn written(plan: &Plan, expr: ExprRef, schema: &Schema) -> String {
+pub fn written(plan: &impl brew_expr::ExprAccess, expr: ExprRef, schema: &Schema) -> String {
     let mut out = String::new();
     // A `String` is not a writer that can fail, so the result of writing into one says nothing.
     // Dropped rather than unwrapped, because the caller is an error message and an error message is
@@ -31,8 +31,17 @@ pub fn written(plan: &Plan, expr: ExprRef, schema: &Schema) -> String {
     out
 }
 
-fn form<W: Write>(plan: &Plan, out: &mut W, expr: ExprRef, schema: &Schema) -> fmt::Result {
+fn form<W: Write>(
+    plan: &impl brew_expr::ExprAccess,
+    out: &mut W,
+    expr: ExprRef,
+    schema: &Schema,
+) -> fmt::Result {
     match *plan.expr(expr) {
+        Expr::Input(position) => match schema.fields().get(position as usize) {
+            Some(field) => out.write_str(&field.name),
+            None => write!(out, "$input.{position}"),
+        },
         Expr::Column(binding) => match schema.position_of(binding) {
             Some(position) => out.write_str(&schema.fields()[position].name),
             // Unreachable from a message, since an expression over a column the schema does not
@@ -128,7 +137,7 @@ fn form<W: Write>(plan: &Plan, out: &mut W, expr: ExprRef, schema: &Schema) -> f
 /// comes out as `(a // 0)` and unary minus comes out as `-(a)`, brackets and all, the same as a call
 /// to a function whose name happens to be a dash.
 fn call<W: Write>(
-    plan: &Plan,
+    plan: &impl brew_expr::ExprAccess,
     out: &mut W,
     name: &str,
     args: brew_plan::Slice,
