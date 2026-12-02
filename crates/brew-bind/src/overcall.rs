@@ -23,9 +23,6 @@ use brew_parser::ast::{self, Ast};
 use crate::orderedset::undefined;
 use crate::pgcalls::operand_oids;
 
-/// The window functions that take `RESPECT NULLS` and `IGNORE NULLS`.
-const TREATS_NULLS: [&str; 5] = ["lag", "lead", "first_value", "last_value", "nth_value"];
-
 /// PostgreSQL's error for `written(arguments) OVER (...)` when `error` is what the pin says: the
 /// name is not an aggregate or a window function, or no form of it takes these arguments.
 ///
@@ -63,7 +60,13 @@ pub(crate) fn treated_window(written: &str) -> Option<Error> {
 /// reads no values. See the module documentation.
 pub(crate) fn refuses_treatment(written: &str) -> bool {
     kind_of(written) == Some(FunctionKind::Window)
-        && !TREATS_NULLS.iter().any(|name| brew_catalog::same_name(name, written))
+        && !matches!(
+            brew_functions_window::kind::Kind::of(written),
+            Some(
+                brew_functions_window::kind::Kind::Picked(_)
+                    | brew_functions_window::kind::Kind::Shifted(_)
+            )
+        )
 }
 
 /// PostgreSQL's error for a null treatment on a call with no `OVER` that is found. A window

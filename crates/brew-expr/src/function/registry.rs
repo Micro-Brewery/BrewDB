@@ -2,7 +2,8 @@
 
 use super::{
     AggregateFunction, AggregateFunctionFactory, FunctionDescriptor, FunctionKind, NullBehavior,
-    ScalarFunction, ScalarFunctionFactory, Signature, WindowFunction, Written,
+    ScalarFunction, ScalarFunctionFactory, Signature, WindowFunction, WindowFunctionFactory,
+    Written,
 };
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::Vector;
@@ -78,6 +79,13 @@ impl Registration<FunctionImplementation> {
         match &self.implementation {
             FunctionImplementation::Aggregate(f) => Ok(f.as_ref()),
             _ => Err(Error::internal("non-aggregate registration used as an aggregate")),
+        }
+    }
+    /// The selected dedicated window contract.
+    pub fn window(&self) -> Result<&dyn WindowFunction> {
+        match &self.implementation {
+            FunctionImplementation::Window(f) => Ok(f.as_ref()),
+            _ => Err(Error::internal("non-window registration used as a window")),
         }
     }
     /// Retain identity and semantic metadata while preparing query-local implementation state.
@@ -303,6 +311,7 @@ pub struct FunctionRegistry {
     exact: Registry<FunctionImplementation>,
     factories: Arc<BTreeMap<String, Arc<Factory>>>,
     aggregates: Arc<BTreeMap<String, Arc<AggregateFactory>>>,
+    windows: Arc<BTreeMap<String, Arc<WindowFactory>>>,
     version: u64,
 }
 #[derive(Debug)]
@@ -317,12 +326,19 @@ struct AggregateFactory {
     implementation: Arc<dyn AggregateFunctionFactory>,
     bound: std::sync::Mutex<Vec<(String, BoundFunction)>>,
 }
+#[derive(Debug)]
+struct WindowFactory {
+    version: u64,
+    implementation: Arc<dyn WindowFunctionFactory>,
+    bound: std::sync::Mutex<Vec<BoundFunction>>,
+}
 /// Snapshot of exact overloads and final-signature factories. Binding is never a row operation.
 #[derive(Debug, Clone, Default)]
 pub struct FunctionView {
     exact: RegistryView<FunctionImplementation>,
     factories: Arc<BTreeMap<String, Arc<Factory>>>,
     aggregates: Arc<BTreeMap<String, Arc<AggregateFactory>>>,
+    windows: Arc<BTreeMap<String, Arc<WindowFactory>>>,
     version: u64,
 }
 impl PartialEq for FunctionView {
@@ -331,6 +347,7 @@ impl PartialEq for FunctionView {
             && self.exact == other.exact
             && Arc::ptr_eq(&self.factories, &other.factories)
             && Arc::ptr_eq(&self.aggregates, &other.aggregates)
+            && Arc::ptr_eq(&self.windows, &other.windows)
     }
 }
 impl FunctionView {
@@ -343,6 +360,7 @@ impl FunctionView {
         self.exact.contains(name)
             || self.factories.contains_key(normalized_name(name).as_ref())
             || self.aggregates.contains_key(normalized_name(name).as_ref())
+            || self.windows.contains_key(normalized_name(name).as_ref())
     }
     /// A concrete registered overload name, before builtin SQL/context binding rules run.
     #[must_use]
@@ -450,6 +468,41 @@ impl FunctionView {
         cache.push((execution_name.to_owned(), bound.clone()));
         Ok(Some(bound))
     }
+    /// Specialize a dedicated window once, after all signature-dependent binder adjustments.
+    pub fn bind_window(&self, name: &str, signature: &Signature) -> Result<Option<BoundFunction>> {
+        let Some(factory) = self.windows.get(normalized_name(name).as_ref()) else {
+            return Ok(None);
+        };
+        let mut cache =
+            factory.bound.lock().map_err(|_| Error::internal("function factory cache poisoned"))?;
+        if let Some(bound) = cache.iter().find(|bound| &bound.descriptor.signature == signature) {
+            return Ok(Some(bound.clone()));
+        }
+        let Some(binding) = factory.implementation.bind(signature)? else { return Ok(None) };
+        if !binding.descriptor.parallel_safe
+            || !binding.descriptor.retry_safe
+            || binding.descriptor.side_effects
+        {
+            return Err(Error::binder(
+                "this registry currently requires parallel-safe, retry-safe functions without side effects",
+            ));
+        }
+        if binding.descriptor.signature != *signature
+            || binding.descriptor.kind != FunctionKind::Window
+        {
+            return Err(Error::internal(
+                "factory returned an incorrect signature or execution kind",
+            ));
+        }
+        let bound = Arc::new(Registration {
+            id: next_id()?,
+            version: factory.version,
+            descriptor: binding.descriptor,
+            implementation: FunctionImplementation::Window(binding.implementation),
+        });
+        cache.push(bound.clone());
+        Ok(Some(bound))
+    }
     /// Specialize a registered factory once, after all signature-dependent binder adjustments.
     pub fn bind_scalar(&self, name: &str, signature: &Signature) -> Result<Option<BoundFunction>> {
         let Some(factory) = self.factories.get(normalized_name(name).as_ref()) else {
@@ -489,7 +542,13 @@ impl FunctionView {
 impl From<RegistryView<FunctionImplementation>> for FunctionView {
     fn from(exact: RegistryView<FunctionImplementation>) -> Self {
         let version = exact.version();
-        Self { exact, factories: Arc::default(), aggregates: Arc::default(), version }
+        Self {
+            exact,
+            factories: Arc::default(),
+            aggregates: Arc::default(),
+            windows: Arc::default(),
+            version,
+        }
     }
 }
 fn next_id() -> Result<FunctionId> {
@@ -511,11 +570,43 @@ impl FunctionRegistry {
         if std::iter::once(&descriptor.name).chain(&descriptor.aliases).any(|name| {
             self.factories.contains_key(normalized_name(name).as_ref())
                 || self.aggregates.contains_key(normalized_name(name).as_ref())
+                || self.windows.contains_key(normalized_name(name).as_ref())
         }) {
             return Err(Error::binder("function registration conflicts with a builtin family"));
         }
         Ok(())
     }
+    /// Atomically register canonical spelling and aliases for one dedicated window factory.
+    pub fn register_window_factory(
+        &mut self,
+        names: &[&str],
+        implementation: Arc<dyn WindowFunctionFactory>,
+    ) -> Result<()> {
+        let normalized: BTreeSet<_> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+        if normalized.len() != names.len()
+            || normalized.is_empty()
+            || normalized.iter().any(|name| {
+                name.is_empty()
+                    || name.starts_with("__brew_registered_")
+                    || self.view().contains(name)
+            })
+        {
+            return Err(Error::binder(
+                "empty, repeated, reserved or conflicting function factory name",
+            ));
+        }
+        self.advance()?;
+        let factory = Arc::new(WindowFactory {
+            version: self.version,
+            implementation,
+            bound: std::sync::Mutex::new(Vec::new()),
+        });
+        for name in normalized {
+            Arc::make_mut(&mut self.windows).insert(name, factory.clone());
+        }
+        Ok(())
+    }
+
     /// Atomically register canonical spelling and aliases for one final-signature factory.
     pub fn register_scalar_factory(
         &mut self,
@@ -581,6 +672,7 @@ impl FunctionRegistry {
             exact: self.exact.view(),
             factories: self.factories.clone(),
             aggregates: self.aggregates.clone(),
+            windows: self.windows.clone(),
             version: self.version,
         }
     }
@@ -606,7 +698,7 @@ impl FunctionRegistry {
         self.version = version;
         Ok(answer)
     }
-    /// Register a dedicated window contract. Executable window migration is owned by R10.
+    /// Register an exact dedicated window contract. Extension executor admission is separate.
     pub fn register_window(
         &mut self,
         descriptor: FunctionDescriptor,

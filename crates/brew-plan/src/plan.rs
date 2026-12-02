@@ -1032,7 +1032,7 @@ impl Plan {
             let lowering = match function.implementation() {
                 FunctionImplementation::Scalar(scalar) => scalar.builtin_lowering(),
                 FunctionImplementation::Aggregate(aggregate) => aggregate.builtin_lowering(),
-                FunctionImplementation::Window(_) => None,
+                FunctionImplementation::Window(window) => window.builtin_lowering(),
             };
             if let Some(lowering) = lowering {
                 return lowering;

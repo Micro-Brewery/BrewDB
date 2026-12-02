@@ -100,6 +100,7 @@ dependencies = [
  "brew-functions-common",
  "brew-functions-nested",
  "brew-functions-scalar",
+ "brew-functions-window",
  "brew-kernels",
  "brew-parquet",
  "brew-parser",
@@ -213,6 +214,7 @@ dependencies = [
  "brew-functions-common",
  "brew-functions-nested",
  "brew-functions-scalar",
+ "brew-functions-window",
  "brew-graph",
  "brew-io",
  "brew-kernels",
@@ -246,6 +248,7 @@ dependencies = [
  "brew-functions-aggregate",
  "brew-functions-common",
  "brew-functions-nested",
+ "brew-functions-window",
  "brew-graph",
  "brew-io",
  "brew-kernels",
@@ -289,6 +292,7 @@ dependencies = [
  "brew-functions-common",
  "brew-functions-nested",
  "brew-functions-scalar",
+ "brew-functions-window",
  "brew-io",
  "brew-kernels",
  "brew-parquet",
@@ -346,6 +350,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "brew-functions-window"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
+ "brew-expr",
+ "brew-vector",
+]
+
+[[package]]
 name = "brew-graph"
 version = "0.10.16"
 dependencies = [
@@ -396,6 +409,7 @@ dependencies = [
  "brew-functions-common",
  "brew-functions-nested",
  "brew-functions-scalar",
+ "brew-functions-window",
  "brew-pgtypes",
  "brew-regex",
  "brew-vector",

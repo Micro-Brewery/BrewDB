@@ -269,7 +269,11 @@ fn unsupported_or_mismatched_execution_families_fail_during_binding() {
     #[derive(Debug)]
     struct Window;
     impl brew_expr::function::WindowFunction for Window {
-        fn evaluate_frame(&self, _: &[&Vector], _: usize, _: usize) -> Result<Value> {
+        fn evaluate_frame(
+            &self,
+            _: &[&Vector],
+            _: &brew_expr::function::WindowContext<'_>,
+        ) -> Result<Value> {
             panic!("an unsupported execution family must not execute");
         }
     }

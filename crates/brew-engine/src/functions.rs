@@ -5,6 +5,7 @@ use std::sync::Arc;
 pub(crate) fn builtins() -> Result<FunctionRegistry> {
     let mut registry = FunctionRegistry::default();
     brew_functions_aggregate::register_all(&mut registry)?;
+    brew_functions_window::register_all(&mut registry)?;
     let mut text = Vec::new();
     brew_functions_scalar::register_with_text(&mut registry, |name, factory| {
         if brew_functions_nested::takes_text_overload(name) {

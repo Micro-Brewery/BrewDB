@@ -40,8 +40,13 @@ use brew_common::{
     Error, Field, FrameOffsets, FunctionRules, LogicalType, Memory, Reservation, Result, Session,
     SqlState, TieOrder, Value,
 };
+use brew_expr::function::{BoundFunction, WindowPosition};
 use brew_functions::resolve;
 use brew_functions_aggregate::Accumulator;
+use brew_functions_window::{
+    kind::{Kind, Looks, Picks, Ranking},
+    ordered::{FramePosition, Placement, ShiftTarget},
+};
 use brew_pipeline::{Lease, Progress, Sink};
 use brew_plan::{
     ColumnBinding, Expr, ExprRef, Plan, Slice, SortKey, WindowBound, WindowExclude, WindowFrame,
@@ -76,74 +81,23 @@ enum Reads {
 }
 
 impl Reads {
-    /// What a name reads, which is the name and nothing else. Anything unrecognised is an
-    /// aggregate, since the binder has already refused every name that is neither.
+    /// The function owner classifies dedicated calls; aggregates use the existing frame path.
     fn of(name: &str) -> Self {
-        if let Some(ranking) = Ranking::of(name) {
-            return Self::Position(ranking);
+        match Kind::of(name) {
+            Some(Kind::Position(ranking)) => Self::Position(ranking),
+            Some(Kind::Picked(pick)) => Self::Picked(pick),
+            Some(Kind::Shifted(look)) => Self::Shifted(look),
+            Some(Kind::Filled) => Self::Filled,
+            None => Self::Frame,
         }
-        match name {
-            "first_value" => Self::Picked(Picks::First),
-            "last_value" => Self::Picked(Picks::Last),
-            "nth_value" => Self::Picked(Picks::Nth),
-            "lag" => Self::Shifted(Looks::Back),
-            "lead" => Self::Shifted(Looks::Forward),
-            "fill" => Self::Filled,
-            _ => Self::Frame,
-        }
-    }
-}
-
-/// Which row of the frame a picking window answers with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Picks {
-    First,
-    Last,
-    /// The one the second argument counts to, one-based and read off the current row.
-    Nth,
-}
-
-/// Which way a shifting window counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Looks {
-    Back,
-    Forward,
-}
-
-/// The ranking windows, which count rather than aggregate.
-///
-/// Peer groups decide all of them. `row_number` is the only one that separates tied rows, `rank`
-/// gives every row of a group the position of the group's first row, and `dense_rank` gives it the
-/// number of the group. The two that divide are built out of those, and `ntile` is the one that
-/// reads an argument, which is how many buckets to cut the partition into.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ranking {
-    RowNumber,
-    Rank,
-    DenseRank,
-    PercentRank,
-    CumeDist,
-    Ntile,
-}
-
-impl Ranking {
-    /// The ranking a name stands for, or `None` for a name that is an aggregate.
-    fn of(name: &str) -> Option<Self> {
-        Some(match name {
-            "row_number" => Self::RowNumber,
-            "rank" => Self::Rank,
-            "dense_rank" | "rank_dense" => Self::DenseRank,
-            "percent_rank" => Self::PercentRank,
-            "cume_dist" => Self::CumeDist,
-            "ntile" => Self::Ntile,
-            _ => return None,
-        })
     }
 }
 
 /// One window call, resolved against the input.
 #[derive(Debug)]
 struct Call {
+    /// Retain the selected registration while prepared execution outlives its registry view.
+    _function: Option<BoundFunction>,
     /// The resolved function name, which the accumulator is built from.
     name: String,
     /// Whether it reads the frame or the row's position.
@@ -429,8 +383,32 @@ impl Window {
                         && plan.same_expr(inside.expr, over.expr)
                 });
             let written = plan.string(*name);
+            let reads = Reads::of(written);
+            let mut function = plan.function(*name).cloned();
+            if reads != Reads::Frame {
+                if function.is_none() {
+                    let signature = brew_expr::function::Signature {
+                        arguments: arguments
+                            .iter()
+                            .map(|&arg| plan.expr_type(arg).clone())
+                            .collect(),
+                        returns: plan.expr_type(expr).clone(),
+                    };
+                    function = brew_functions_window::builtin_functions()?
+                        .bind_window(written, &signature)?;
+                }
+                let selected = function
+                    .as_ref()
+                    .ok_or_else(|| Error::internal("window has no selected implementation"))?;
+                if selected.window()?.builtin_lowering().and_then(Kind::of) != Kind::of(written) {
+                    return Err(Error::not_implemented(
+                        "window implementation requires executor admission",
+                    ));
+                }
+            }
             calls.push(Call {
-                reads: Reads::of(written),
+                _function: function,
+                reads,
                 name: written.to_string(),
                 returns: plan.expr_type(expr).clone(),
                 args_at,
@@ -1245,62 +1223,16 @@ impl Window {
         at: usize,
         frame: std::ops::Range<usize>,
     ) -> Result<Value> {
-        // The count is read off the current row rather than once for the partition, because
-        // upstream reads it there: `nth_value(k, k)` gives each row a count of its own.
-        let wanted = match pick {
-            Picks::First => Some(1),
-            Picks::Last => None,
-            Picks::Nth => {
-                let written = &rows[at].0[call.args_at + 1];
-                if written.is_null() {
-                    return Ok(Value::Null);
-                }
-                let count = written.as_i64().ok_or_else(|| {
-                    Error::invalid_input("Argument for nth_value must be a number")
-                })?;
-                if count <= 0 && self.functions == FunctionRules::Postgres {
-                    let message = "argument of nth_value must be greater than zero";
-                    return Err(Error::invalid_input(message)
-                        .state(SqlState::INVALID_ARGUMENT_FOR_NTH_VALUE)
-                        .unplaced());
-                }
-                if count <= 0 {
-                    return Ok(Value::Null);
-                }
-                Some(usize::try_from(count).unwrap_or(usize::MAX))
-            }
-        };
-        // The last row is found from the end of the frame, so a frame that grows with the row, the
-        // default one under an `ORDER BY`, is not walked from its start for every row.
-        if wanted.is_none() {
-            for row in reading(call, rows, frame)?.rev() {
-                if self.excluded(peers, at, row) {
-                    continue;
-                }
-                let value = &rows[row].0[call.args_at];
-                if call.ignore_nulls && value.is_null() {
-                    continue;
-                }
-                return Ok(value.clone());
-            }
-            return Ok(Value::Null);
-        }
-        let mut seen = 0_usize;
-        for row in reading(call, rows, frame)? {
-            if self.excluded(peers, at, row) {
-                continue;
-            }
-            let value = &rows[row].0[call.args_at];
-            if call.ignore_nulls && value.is_null() {
-                continue;
-            }
-            seen += 1;
-            if wanted == Some(seen) {
-                return Ok(value.clone());
-            }
-        }
-        // Reaching the end means the count ran past the frame.
-        Ok(Value::Null)
+        let count = (pick == Picks::Nth).then(|| &rows[at].0[call.args_at + 1]);
+        brew_functions_window::value::picked(
+            pick,
+            count,
+            self.functions,
+            call.ignore_nulls,
+            || reading(call, rows, frame),
+            |row| self.excluded(peers, at, row),
+            |row| &rows[row].0[call.args_at],
+        )
     }
 
     /// One `fill` call's whole column for one partition.
@@ -1320,46 +1252,15 @@ impl Window {
     /// A `fill(v ORDER BY k)` reads the line along `k` instead, with the rows of the partition put
     /// in the order of `k` for it, and answers each row where it sits in the partition.
     fn filling(&self, call: &Call, rows: &[Windowed]) -> Result<Vec<Value>> {
-        let mut out: Vec<Value> = rows.iter().map(|row| row.0[call.args_at].clone()).collect();
-        // The binder has already refused any `fill` that orders by anything but exactly one
-        // expression, so the sort key is its own one key when it has one, and otherwise the one
-        // gathered value that follows the partition keys.
         let sorted = if call.order.is_empty() { self.partitions } else { call.order_at };
         let walk: Vec<usize> = reading(call, rows, 0..rows.len())?.collect();
-        let keys: Vec<Option<f64>> =
-            walk.iter().map(|&row| placement(&rows[row].0[sorted])).collect();
-        let Some(first) = keys.iter().position(Option::is_some) else {
-            return Ok(out);
-        };
-        let last =
-            keys[first..].iter().position(Option::is_none).map_or(keys.len(), |past| first + past);
-        let anchors: Vec<(usize, f64, f64)> = (first..last)
-            .filter_map(|at| Some((at, keys[at]?, placement(&rows[walk[at]].0[call.args_at])?)))
-            .collect();
-        if anchors.is_empty() {
-            return Ok(out);
-        }
-        let mut behind = 0;
-        for at in first..last {
-            while behind < anchors.len() && anchors[behind].0 <= at {
-                behind += 1;
-            }
-            let row = walk[at];
-            if !out[row].is_null() {
-                continue;
-            }
-            // `behind` now counts the anchors before this row, so the pair is the one on each side
-            // when there is one on each side, and the two nearest on the one side when there is not.
-            let (from, to) = match (behind.checked_sub(1), behind < anchors.len()) {
-                (Some(before), true) => (before, behind),
-                (Some(before), false) => (before.saturating_sub(1), before),
-                (None, _) => (0, usize::min(1, anchors.len() - 1)),
-            };
-            let (_, x0, y0) = anchors[from];
-            let (_, x1, y1) = anchors[to];
-            out[row] = blended(y0, y1, gradient(keys[at].unwrap_or(x0), x0, x1), &call.returns);
-        }
-        Ok(out)
+        brew_functions_window::fill::fill(
+            rows.len(),
+            &walk,
+            &call.returns,
+            |row| &rows[row].0[call.args_at],
+            |row| brew_functions_window::fill::placement(&rows[row].0[sorted]),
+        )
     }
 
     /// Whether `row` is left out of the frame around `at` by the frame's exclusion.
@@ -1411,91 +1312,46 @@ fn ranked(
     peers: &[usize],
     at: usize,
 ) -> Result<Value> {
-    let total = rows.len();
-    let first = first_of(peers, peers[at]);
-    let last = last_of(peers, peers[at]);
-    let count = |held: usize| {
-        i64::try_from(held).map_err(|_| Error::internal("a partition longer than a BIGINT"))
+    let position = WindowPosition {
+        row_number: at + 1,
+        rank: first_of(peers, peers[at]) + 1,
+        dense_rank: peers[at] + 1,
+        peer_end: last_of(peers, peers[at]) + 1,
+        length: rows.len(),
     };
-    Ok(match ranking {
-        Ranking::RowNumber => Value::BigInt(count(at + 1)?),
-        // Every row of a peer group gets the position of the group's first row, so a group of two
-        // is followed by a gap and `1, 2, 2, 4` is a rank column and not a mistake.
-        Ranking::Rank => Value::BigInt(count(first + 1)?),
-        Ranking::DenseRank => Value::BigInt(count(peers[at] + 1)?),
-        // The rank of the row over the rank of the last row, which is why it starts at zero and
-        // reaches one. A partition of one row has nothing to divide by and upstream answers zero
-        // there rather than a division by zero or a null.
-        Ranking::PercentRank => {
-            Value::Double(if total <= 1 { 0.0 } else { first as f64 / (total - 1) as f64 })
-        }
-        // How much of the partition is at or before this row, counting the whole peer group, so it
-        // ends at one on every partition and starts above zero.
-        Ranking::CumeDist => Value::Double((last + 1) as f64 / total as f64),
-        Ranking::Ntile => ntile(call, rows, at, at, total)?,
-    })
+    let argument = match ranking {
+        Ranking::Ntile => Some(&rows[at].0[call.args_at]),
+        _ => None,
+    };
+    brew_functions_window::ranking::ranked(ranking, position, argument)
 }
 
-/// Where the current row falls among the rows of a frame, in the order a call's own keys put them.
-///
-/// The row does not have to be in the frame for this to mean something. `ROWS BETWEEN 2 PRECEDING
-/// AND 1 PRECEDING` never holds the current row, and a rank over it is still how many of those two
-/// rows come first.
-#[derive(Debug, Clone, Copy)]
-struct Placed {
-    /// The rows of the frame that sort before the current row.
-    below: usize,
-    /// The rows of the frame that tie with it and come before it in the partition.
-    earlier: usize,
-    /// The rows of the frame that tie with it, which includes the row itself when it is there.
-    tied: usize,
-}
-
-impl Placed {
-    fn of(
-        call: &Call,
-        rows: &[Windowed],
-        at: usize,
-        frame: std::ops::Range<usize>,
-    ) -> Result<Self> {
-        let keys = call.order_at..call.order_at + call.order.len();
-        let own = &rows[at].0[keys.clone()];
-        let mut placed = Self { below: 0, earlier: 0, tied: 0 };
-        let mut failure = None;
-        for row in frame {
-            match compare(&call.order, &rows[row].0[keys.clone()], own, &mut failure) {
-                Ordering::Less => placed.below += 1,
-                Ordering::Equal => {
-                    placed.tied += 1;
-                    if row < at {
-                        placed.earlier += 1;
-                    }
+fn placed(
+    call: &Call,
+    rows: &[Windowed],
+    at: usize,
+    frame: std::ops::Range<usize>,
+) -> Result<Placement> {
+    let keys = call.order_at..call.order_at + call.order.len();
+    let own = &rows[at].0[keys.clone()];
+    let mut placed = Placement { below: 0, earlier: 0, tied: 0 };
+    let mut failure = None;
+    for row in frame {
+        match compare(&call.order, &rows[row].0[keys.clone()], own, &mut failure) {
+            Ordering::Less => placed.below += 1,
+            Ordering::Equal => {
+                placed.tied += 1;
+                if row < at {
+                    placed.earlier += 1;
                 }
-                Ordering::Greater => {}
             }
-        }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(placed),
+            Ordering::Greater => {}
         }
     }
-
-    /// The row's number, which separates the rows that tie by where they are in the partition.
-    fn number(self) -> usize {
-        self.below + self.earlier + 1
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(placed),
     }
-
-    /// The row's rank, which every row that ties with it shares.
-    fn rank(self) -> usize {
-        self.below + 1
-    }
-}
-
-/// A count as the `BIGINT` a ranking window answers with.
-fn counted_as(held: usize) -> Result<Value> {
-    i64::try_from(held)
-        .map(Value::BigInt)
-        .map_err(|_| Error::internal("a partition longer than a BIGINT"))
 }
 
 impl Window {
@@ -1523,90 +1379,21 @@ impl Window {
     ) -> Result<Value> {
         let begin = frame.start.min(rows.len());
         let end = frame.end.clamp(begin, rows.len());
-        let width = end - begin;
-        let whole = call.leads && call.order.len() == self.order.len();
-        let placed = || Placed::of(call, rows, at, begin..end);
-        let rank = || -> Result<usize> {
-            if whole {
-                Ok(first_of(peers, peers[at]).max(begin) - begin + 1)
-            } else {
-                Ok(placed()?.rank())
-            }
+        let position = FramePosition { start: begin, end, row: at, prefix: call.leads };
+        let argument = match ranking {
+            Ranking::Ntile => Some(&rows[at].0[call.args_at]),
+            _ => None,
         };
-        Ok(match ranking {
-            Ranking::RowNumber if call.leads => counted_as(at.clamp(begin, end) - begin + 1)?,
-            Ranking::RowNumber => counted_as(placed()?.number())?,
-            Ranking::Rank => counted_as(rank()?)?,
-            Ranking::PercentRank => Value::Double(if width <= 1 {
-                0.0
-            } else {
-                (rank()? - 1) as f64 / (width - 1) as f64
-            }),
-            Ranking::CumeDist => Value::Double(if width == 0 {
-                0.0
-            } else {
-                let reached = if whole {
-                    (last_of(peers, peers[at]) + 1).min(end).max(begin) - begin
-                } else {
-                    let placed = placed()?;
-                    placed.below + placed.tied
-                };
-                reached as f64 / width as f64
-            }),
-            Ranking::Ntile => {
-                let place = if call.leads {
-                    at.clamp(begin, end.saturating_sub(1).max(begin)) - begin
-                } else {
-                    (placed()?.number() - 1).min(width.saturating_sub(1))
-                };
-                ntile(call, rows, at, place, width)?
-            }
-            Ranking::DenseRank => {
-                return Err(Error::internal("a dense_rank with keys of its own was bound"));
-            }
-        })
+        brew_functions_window::ordered::ranked(
+            ranking,
+            position,
+            call.leads && call.order.len() == self.order.len(),
+            || first_of(peers, peers[at]),
+            || last_of(peers, peers[at]) + 1,
+            || placed(call, rows, at, begin..end),
+            argument,
+        )
     }
-}
-
-/// Which bucket of `buckets` the row at `at` falls in, numbered from one.
-///
-/// The buckets are as equal as they can be and the remainder goes to the front, which is upstream's
-/// arrangement and the standard's: six rows in four buckets are two, two, one and one, and never
-/// one, one, two and two. The count is read off the current row rather than once for the partition
-/// because upstream reads it per row, so `ntile(i)` gives each row a cut of its own.
-///
-/// `place` is where the row is counted from, which is `at` unless the call ranks the rows of its
-/// frame by keys of its own, and `total` is how many rows are being cut, which is none for an
-/// empty frame and answers null then.
-fn ntile(call: &Call, rows: &[Windowed], at: usize, place: usize, total: usize) -> Result<Value> {
-    let written = &rows[at].0[call.args_at];
-    if written.is_null() {
-        return Ok(Value::Null);
-    }
-    let buckets = written
-        .as_i64()
-        .ok_or_else(|| Error::invalid_input("Argument for ntile must be a number"))?;
-    if buckets <= 0 {
-        return Err(Error::invalid_input("Argument for ntile must be greater than zero")
-            .state(SqlState::INVALID_ARGUMENT_FOR_NTILE)
-            .pg("argument of ntile must be greater than zero")
-            .unplaced());
-    }
-    if total == 0 {
-        return Ok(Value::Null);
-    }
-    let buckets = usize::try_from(buckets).unwrap_or(total).min(total.max(1));
-    let each = total / buckets;
-    let wide = total % buckets;
-    // The first `wide` buckets hold one row more than the rest. A row inside that stretch divides
-    // by the wider size and a row past it starts counting again from where the stretch ended.
-    let bucket = if place < wide * (each + 1) {
-        place / (each + 1)
-    } else {
-        wide + (place - wide * (each + 1)) / each.max(1)
-    };
-    let bucket = i64::try_from(bucket + 1).map_err(|_| Error::internal("too many buckets"))?;
-    Ok(Value::BigInt(bucket))
 }
 
 /// The value `lag` or `lead` answers with, which is another row of the partition.
@@ -1624,28 +1411,17 @@ fn ntile(call: &Call, rows: &[Windowed], at: usize, place: usize, total: usize) 
 /// type when the call was bound.
 fn shifted(look: Looks, call: &Call, rows: &[Windowed], at: usize) -> Result<Value> {
     let held = &rows[at].0[call.args_at..call.args_at + call.args];
-    let count = match held.get(1) {
-        None => 1,
-        Some(value) if value.is_null() => return Ok(Value::Null),
-        Some(value) => value.as_i64().ok_or_else(|| {
-            Error::invalid_input(format!("Argument for {} must be a number", call.name))
-        })?,
+    let Some(count) = brew_functions_window::value::offset(&call.name, held.get(1))? else {
+        return Ok(Value::Null);
     };
-    let back = match look {
-        Looks::Back => count >= 0,
-        Looks::Forward => count < 0,
-    };
-    let steps = usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX);
-    let landed = if call.ignore_nulls {
-        // `IGNORE NULLS` counts values rather than rows, so the walk steps over every null it meets
-        // and does not spend a count on it. The current row is passed over whether it is null or
-        // not, since a count of one means the one before this and never this one.
-        away_over_nulls(call, rows, at, back, steps)
-    } else if back {
-        at.checked_sub(steps)
-    } else {
-        at.checked_add(steps).filter(|&row| row < rows.len())
-    };
+    let landed = brew_functions_window::value::shifted_row(
+        look,
+        at,
+        count,
+        rows.len(),
+        call.ignore_nulls,
+        |row| rows[row].0[call.args_at].is_null(),
+    );
     Ok(match landed {
         Some(row) => rows[row].0[call.args_at].clone(),
         None => held.get(2).cloned().unwrap_or(Value::Null),
@@ -1673,227 +1449,23 @@ fn shifted_in_frame(
     frame: std::ops::Range<usize>,
 ) -> Result<Value> {
     let held = &rows[at].0[call.args_at..call.args_at + call.args];
-    let offset = match held.get(1) {
-        None => 1,
-        Some(value) if value.is_null() => return Ok(Value::Null),
-        Some(value) => value.as_i64().ok_or_else(|| {
-            Error::invalid_input(format!("Argument for {} must be a number", call.name))
-        })?,
+    let Some(offset) = brew_functions_window::value::offset(&call.name, held.get(1))? else {
+        return Ok(Value::Null);
     };
     let begin = frame.start.min(rows.len());
     let end = frame.end.clamp(begin, rows.len());
-    let place = |held: usize| i64::try_from(held).unwrap_or(i64::MAX);
-    let from = if call.leads { at } else { Placed::of(call, rows, at, begin..end)?.number() - 1 };
-    let from = place(from);
-    let target = match look {
-        Looks::Forward => from.checked_add(offset).ok_or_else(|| {
-            Error::out_of_range(format!("Overflow in addition of INT64 ({from} + {offset})!"))
-        })?,
-        Looks::Back => from.checked_sub(offset).ok_or_else(|| {
-            Error::out_of_range(format!("Overflow in subtraction of INT64 ({from} - {offset})!"))
-        })?,
-    };
-    let landed = if call.leads {
-        if target < from {
-            (target >= place(begin)).then_some(target)
-        } else if target > from && place(end) <= from {
-            Some(place(end))
-        } else if target > from {
-            (target < place(end)).then_some(target)
-        } else {
-            Some(from)
-        }
-        .and_then(|row| usize::try_from(row).ok())
-    } else {
-        match usize::try_from(target) {
-            Ok(target) if target < end - begin => reading(call, rows, begin..end)?.nth(target),
-            _ => None,
-        }
+    let position = FramePosition { start: begin, end, row: at, prefix: call.leads };
+    let landed = match brew_functions_window::ordered::shifted(look, offset, position, || {
+        placed(call, rows, at, begin..end)
+    })? {
+        ShiftTarget::PartitionRow(row) => Some(row),
+        ShiftTarget::OrderedFrameRow(target) => reading(call, rows, begin..end)?.nth(target),
+        ShiftTarget::Outside => None,
     };
     Ok(match landed {
         Some(row) => rows[row].0[call.args_at].clone(),
         None => held.get(2).cloned().unwrap_or(Value::Null),
     })
-}
-
-/// The row `steps` non-null values away from `at`, or nothing when the partition runs out first.
-fn away_over_nulls(
-    call: &Call,
-    rows: &[Windowed],
-    at: usize,
-    back: bool,
-    steps: usize,
-) -> Option<usize> {
-    let mut left = steps;
-    let mut row = at;
-    while left > 0 {
-        row = if back {
-            row.checked_sub(1)?
-        } else {
-            row.checked_add(1).filter(|&row| row < rows.len())?
-        };
-        if rows[row].0[call.args_at].is_null() {
-            continue;
-        }
-        left -= 1;
-    }
-    Some(row)
-}
-
-/// Where a value sits on the number line that `fill` interpolates over, or nothing when it cannot
-/// be an anchor.
-///
-/// This is the value as it is stored and not as it reads, so a `DECIMAL(10,2)` gives its unscaled
-/// integer and a `DATE` gives its day count. Both sides of the ratio are measured the same way and
-/// the scale cancels, so nothing is lost by it and the arithmetic stays where upstream puts it. A
-/// null is not an anchor and neither is a NaN or an infinity, since a line through one of those
-/// leads nowhere.
-fn placement(value: &Value) -> Option<f64> {
-    let number = match *value {
-        Value::TinyInt(held) => f64::from(held),
-        Value::SmallInt(held) => f64::from(held),
-        Value::Integer(held) => f64::from(held),
-        Value::BigInt(held) => held as f64,
-        Value::HugeInt(held) => held as f64,
-        Value::UTinyInt(held) => f64::from(held),
-        Value::USmallInt(held) => f64::from(held),
-        Value::UInteger(held) => f64::from(held),
-        Value::UBigInt(held) => held as f64,
-        Value::UHugeInt(held) => held as f64,
-        Value::Float(held) => f64::from(held),
-        Value::Double(held) => held,
-        Value::Decimal { unscaled, .. } => unscaled as f64,
-        Value::Date(held) => f64::from(held),
-        Value::Time(held)
-        | Value::TimeTz(held)
-        | Value::Timestamp(held)
-        | Value::TimestampTz(held)
-        | Value::TimestampS(held)
-        | Value::TimestampMs(held)
-        | Value::TimestampNs(held)
-        | Value::TimeNs(held)
-        | Value::TimestampTzNs(held) => held as f64,
-        _ => return None,
-    };
-    number.is_finite().then_some(number)
-}
-
-/// How far along the line from `x0` to `x1` the key `x` sits, which is 0 at the first and 1 at the
-/// second and outside that range on either side of them.
-///
-/// Two keys in the same place have no line between them and answer 0, which makes the first of the
-/// two values the answer. A spread wide enough to overflow a double is measured again with both
-/// ends divided by the larger of them, which upstream does as well and which keeps the ratio when
-/// the difference itself will not fit.
-fn gradient(x: f64, x0: f64, x1: f64) -> f64 {
-    let mut den = x1 - x0;
-    if den == 0.0 {
-        return 0.0;
-    }
-    let mut num = x - x0;
-    if !den.is_finite() {
-        let scale = x0.abs().max(x1.abs());
-        num = x / scale - x0 / scale;
-        den = x1 / scale - x0 / scale;
-    }
-    num / den
-}
-
-/// The point at `d` along the line from `y0` to `y1`, as a value of the type the call returns.
-///
-/// Between the two ends the answer is truncated toward zero and past them it is rounded, which
-/// looks arbitrary and is measured: upstream interpolates with a lossy cast and extrapolates by
-/// casting the distance it travels, and the two casts round differently. A result the type cannot
-/// hold is null rather than an error, which is upstream's answer too.
-///
-/// One deliberate difference from the pinned binary lives here. Upstream extrapolates by putting
-/// the smaller of the two values first and negating the distance with it, comparing the values
-/// rather than the keys they are ordered by, so its line runs the wrong way for any column that
-/// falls as the key rises and for every descending `ORDER BY`. This reads the line in the direction
-/// the keys give it, which agrees with upstream wherever the values rise and disagrees where they
-/// fall. Upstream's own tests cover only the rising case, so nothing in the corpus pins the values
-/// this differs on.
-fn blended(y0: f64, y1: f64, d: f64, returns: &LogicalType) -> Value {
-    if matches!(*returns, LogicalType::Float | LogicalType::Double) {
-        // Written out this way and not as `y0 + (y1 - y0) * d`, which is the same line and not the
-        // same double: upstream weighs the two ends against each other and the last bit of the
-        // answer follows from that, so `fill(1.0 .. 2.0)` a third of the way along is
-        // 1.3333333333333335 there and 1.3333333333333333 the other way.
-        let number = y0 * (1.0 - d) + y1 * d;
-        return match *returns {
-            LogicalType::Float => Value::Float(number as f32),
-            _ => Value::Double(number),
-        };
-    }
-    let delta = y1 - y0;
-    let number = if (0.0..=1.0).contains(&d) {
-        (y0 + delta * d).trunc()
-    } else {
-        let offset = (delta.abs() * d.abs()).round();
-        if (delta >= 0.0) == (d >= 0.0) { y0 + offset } else { y0 - offset }
-    };
-    seated(number, returns)
-}
-
-/// A number the line arrived at, put back into the type it came from, or null when it does not fit.
-fn seated(number: f64, returns: &LogicalType) -> Value {
-    // A double outside this range has no `i128` to round to at all, and the cast below saturates
-    // rather than refusing, so the range is checked before the cast and not after it.
-    if !number.is_finite() || number.abs() >= 1.701_411_834_604_692_3e38 {
-        return Value::Null;
-    }
-    let whole = number as i128;
-    let fits = |low: i128, high: i128| (low..=high).contains(&whole);
-    match *returns {
-        LogicalType::TinyInt if fits(i128::from(i8::MIN), i128::from(i8::MAX)) => {
-            Value::TinyInt(whole as i8)
-        }
-        LogicalType::SmallInt if fits(i128::from(i16::MIN), i128::from(i16::MAX)) => {
-            Value::SmallInt(whole as i16)
-        }
-        LogicalType::Integer if fits(i128::from(i32::MIN), i128::from(i32::MAX)) => {
-            Value::Integer(whole as i32)
-        }
-        LogicalType::BigInt if fits(i128::from(i64::MIN), i128::from(i64::MAX)) => {
-            Value::BigInt(whole as i64)
-        }
-        LogicalType::HugeInt => Value::HugeInt(whole),
-        LogicalType::UTinyInt if fits(0, i128::from(u8::MAX)) => Value::UTinyInt(whole as u8),
-        LogicalType::USmallInt if fits(0, i128::from(u16::MAX)) => Value::USmallInt(whole as u16),
-        LogicalType::UInteger if fits(0, i128::from(u32::MAX)) => Value::UInteger(whole as u32),
-        LogicalType::UBigInt if fits(0, i128::from(u64::MAX)) => Value::UBigInt(whole as u64),
-        LogicalType::UHugeInt if whole >= 0 => Value::UHugeInt(whole as u128),
-        LogicalType::Decimal { width, scale } if digits(whole) <= u32::from(width) => {
-            Value::Decimal { unscaled: whole, width, scale }
-        }
-        LogicalType::Date if fits(i128::from(i32::MIN), i128::from(i32::MAX)) => {
-            Value::Date(whole as i32)
-        }
-        _ if !fits(i128::from(i64::MIN), i128::from(i64::MAX)) => Value::Null,
-        LogicalType::Time => Value::Time(whole as i64),
-        LogicalType::TimeTz => Value::TimeTz(whole as i64),
-        LogicalType::Timestamp => Value::Timestamp(whole as i64),
-        LogicalType::TimestampS => Value::TimestampS(whole as i64),
-        LogicalType::TimestampMs => Value::TimestampMs(whole as i64),
-        LogicalType::TimestampNs => Value::TimestampNs(whole as i64),
-        LogicalType::TimeNs => Value::TimeNs(whole as i64),
-        LogicalType::TimestampTzNs => Value::TimestampTzNs(whole as i64),
-        LogicalType::TimestampTz => Value::TimestampTz(whole as i64),
-        // Every type the binder lets through is above, so this is the overflow arm for the ones
-        // that named a range and missed it.
-        _ => Value::Null,
-    }
-}
-
-/// How many decimal digits an unscaled value takes, which is what a `DECIMAL` width counts.
-fn digits(unscaled: i128) -> u32 {
-    let mut left = unscaled.unsigned_abs();
-    let mut counted = 1;
-    while left >= 10 {
-        left /= 10;
-        counted += 1;
-    }
-    counted
 }
 
 /// The first row of the peer group numbered `group`.

@@ -54,6 +54,7 @@ brew-functions-common = 3
 brew-functions-scalar = 4
 brew-functions-nested = 4
 brew-functions-aggregate = 4
+brew-functions-window = 4
 # Legacy families forward migrated numeric calls to scalar at rank 4.
 brew-kernels = 5
 brew-qc-interp = 3
