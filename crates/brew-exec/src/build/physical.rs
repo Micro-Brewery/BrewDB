@@ -36,7 +36,12 @@ impl<'a> Building<'a, '_> {
         }
         let mut sources = CatalogSources { catalog: self.catalog, tables: Vec::new() };
         match brew_physical_planner::plan_fragment(self.plan, reference, &mut sources)? {
-            PlanAttempt::Planned(physical) => self.lower_fragment(&physical, &sources).map(Some),
+            PlanAttempt::Planned(physical) => {
+                let segment = self.lower_fragment(&physical, &sources)?;
+                #[cfg(test)]
+                tests::record_prepared_fragment(reference);
+                Ok(Some(segment))
+            }
             PlanAttempt::Legacy { root, reason: _ } => {
                 debug_assert_eq!(root, reference);
                 Ok(None)
@@ -201,4 +206,61 @@ pub fn explain(plan: &Plan, catalog: &Catalog) -> Result<String> {
     let mut out = String::from("Vectorized physical fragments\n");
     append(plan, plan.root(), &mut CatalogSources { catalog, tables: Vec::new() }, &mut out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    // Observe successful lowering, rather than EXPLAIN, so a legacy builder returning the same
+    // rows cannot make the dispatch regression pass. Nothing is added to production builds.
+    thread_local! {
+        static PREPARED_FRAGMENTS: RefCell<Vec<NodeRef>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record_prepared_fragment(root: NodeRef) {
+        PREPARED_FRAGMENTS.with_borrow_mut(|roots| roots.push(root));
+    }
+
+    #[test]
+    fn execution_prepares_physical_fragments_for_each_supported_root_and_join_inputs() {
+        let mut catalog = Catalog::new();
+        let name = QualifiedName::new("memory", "main", "t");
+        catalog
+            .create_table(name.clone(), vec![Field::new("x", LogicalType::Integer)])
+            .expect("table");
+        catalog
+            .table_mut(&name)
+            .expect("table")
+            .rows_mut()
+            .append_rows(&[vec![Value::Integer(1)], vec![Value::Integer(2)]])
+            .expect("rows");
+        let scan = "Get memory.main.t AS t #0 [x::INTEGER]";
+        let cases = [
+            (scan.to_owned(), 2),
+            (format!("Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n  {scan}"), 1),
+            (format!("Project #1 [#0.0::INTEGER AS x]\n  {scan}"), 2),
+            (format!("Join INNER on=[]\n  {scan}\n  Get memory.main.t AS t #1 [x::INTEGER]"), 4),
+        ];
+        for (text, expected_rows) in cases {
+            let plan = Plan::parse(&text).expect("logical plan");
+            let expected_roots = if matches!(plan.node(plan.root()), Node::Join { .. }) {
+                plan.node(plan.root()).children().into_iter().flatten().collect::<Vec<_>>()
+            } else {
+                vec![plan.root()]
+            };
+            PREPARED_FRAGMENTS.with_borrow_mut(Vec::clear);
+            let query = build(&plan, &catalog).expect("execution preparation");
+            let mut actual = PREPARED_FRAGMENTS.with_borrow_mut(std::mem::take);
+            let mut expected = expected_roots;
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected, "execution must consume physical planning: {text}");
+            let chunks =
+                query.collect(&Cancel::new(), &brew_pipeline::Pool::default()).expect("execution");
+            assert_eq!(chunks.iter().map(|chunk| chunk.len()).sum::<usize>(), expected_rows);
+        }
+    }
 }
