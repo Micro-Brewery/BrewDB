@@ -23,3 +23,7 @@ The Plan adapter retains prepared parameter read tracking. Reading a parameter c
 `ExprArena::validate` checks parallel pool alignment, constant types, backward expression references and expression-local list/type constraints. A typed NULL may take its type from context. `Plan::validate` invokes that validation and checks relational references, schemas and aggregate/window placement. Text parsing, printing and node traversal remain in `brew-plan`.
 
 A standalone arena can therefore represent and inspect an expression without constructing a relational plan. It does not resolve column scopes or make a window function executable by itself; those decisions require the owning plan and executor.
+
+## Validation evidence
+
+[Ownership measurements](perf/196-bound-expression-ownership.md) record the complete regression, both requested execution modes, original-prefix controls and remaining positive performance residuals.
