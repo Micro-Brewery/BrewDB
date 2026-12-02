@@ -1,6 +1,7 @@
 //! Aggregate definitions, overload rules and diagnostics owned by the aggregate family.
 use brew_common::{Error, Field, LogicalType, MAX_DECIMAL_WIDTH, Result};
-use brew_expr::function::Signature;
+pub use brew_expr::function::Arity;
+use brew_expr::function::{DeclarationRule, Signature, SignatureRule};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fixed {
     Boolean,
@@ -24,37 +25,6 @@ impl Fixed {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Arity {
-    Exactly(usize),
-    Between(usize, Option<usize>),
-    OneOf(&'static [usize]),
-}
-
-impl Arity {
-    const fn exactly(count: usize) -> Self {
-        Self::Exactly(count)
-    }
-
-    const fn between(least: usize, most: usize) -> Self {
-        Self::Between(least, Some(most))
-    }
-
-    const fn one_of(counts: &'static [usize]) -> Self {
-        Self::OneOf(counts)
-    }
-
-    fn accepts(self, count: usize) -> bool {
-        match self {
-            Self::Exactly(wanted) => count == wanted,
-            Self::Between(least, most) => count >= least && most.is_none_or(|most| count <= most),
-            Self::OneOf(counts) => counts.contains(&count),
-        }
-    }
-}
-
-/// Aggregate-specific argument coercion and result typing, selected before execution.
-/// Literal/dialect adjustments remain in the SQL binder; these rules own type-only overloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
     /// sum(value): promote inputs, then widen integers/decimals for the running total.
@@ -101,13 +71,7 @@ pub enum Shape {
     /// Boolean aggregates accept inputs that widen to the first type and return the second type.
     Widened(Fixed, Fixed),
 }
-#[derive(Debug, Clone, Copy)]
-pub struct Definition {
-    pub name: &'static str,
-    pub arity: Arity,
-    pub shape: Shape,
-    pub numeric_only: bool,
-}
+pub type Definition = brew_expr::function::FunctionDefinition<Shape>;
 type Entry = Definition;
 const fn aggregate(name: &'static str, arity: Arity, shape: Shape, numeric_only: bool) -> Entry {
     Entry { name, arity, shape, numeric_only }
@@ -435,10 +399,10 @@ fn no_match_spelled(name: &str, types: &str) -> Error {
 
 pub fn resolve(at: usize, arguments: &[LogicalType]) -> Result<Signature> {
     let entry = &DEFINITIONS[at];
+    entry.resolve(arguments)
+}
+fn resolve_definition(entry: &Definition, arguments: &[LogicalType]) -> Result<Signature> {
     let name = entry.name;
-    if !entry.arity.accepts(arguments.len()) {
-        return Err(no_match(name, arguments));
-    }
     if name == "avg"
         && let Some(signature) = temporal_average(arguments)
     {
@@ -462,7 +426,7 @@ pub fn resolve(at: usize, arguments: &[LogicalType]) -> Result<Signature> {
                 .iter()
                 .map(|t| if *t == LogicalType::Variant { ty.clone() } else { t.clone() })
                 .collect::<Vec<_>>();
-            if let Ok(answer) = resolve(at, &replaced) {
+            if let Ok(answer) = resolve_definition(entry, &replaced) {
                 return Ok(answer);
             }
         }
@@ -486,7 +450,7 @@ pub fn resolve(at: usize, arguments: &[LogicalType]) -> Result<Signature> {
             .iter()
             .map(|ty| if wide(ty) { LogicalType::Double } else { ty.clone() })
             .collect::<Vec<_>>();
-        return resolve(at, &doubles).map_err(|_| no_match(name, arguments));
+        return resolve_definition(entry, &doubles).map_err(|_| no_match(name, arguments));
     }
     if entry.numeric_only && arguments.iter().any(|t| !t.is_numeric() && *t != LogicalType::Null) {
         return Err(no_match(name, arguments));
@@ -627,9 +591,12 @@ fn temporal_average(arguments: &[LogicalType]) -> Option<Signature> {
     };
     Some(Signature { arguments: vec![ty.clone()], returns: ty })
 }
-impl Definition {
-    pub fn computes_variant(&self) -> bool {
-        matches!(self.shape, Shape::Accumulated | Shape::PromotedTo(_))
+impl DeclarationRule for Shape {
+    fn declared(&self, count: usize) -> (Vec<&'static str>, &'static str) {
+        self.catalog_types(count)
+    }
+    fn computes_variant(&self) -> bool {
+        matches!(*self, Shape::Accumulated | Shape::PromotedTo(_))
     }
 }
 const SAME: &str = "T";
@@ -651,13 +618,9 @@ impl Fixed {
         }
     }
 }
-impl Definition {
-    pub fn declared(&self, count: usize) -> (Vec<&'static str>, &'static str) {
-        self.shape.declared(count)
-    }
-}
+
 impl Shape {
-    fn declared(self, count: usize) -> (Vec<&'static str>, &'static str) {
+    fn catalog_types(self, count: usize) -> (Vec<&'static str>, &'static str) {
         let all = |name: &'static str| vec![name; count];
         let leading = |taken: usize, first: &'static str, rest: &'static str| {
             (0..count).map(|at| if at < taken { first } else { rest }).collect::<Vec<_>>()
@@ -710,3 +673,9 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("max_by", "arg_max"),
     ("listagg", "string_agg"),
 ];
+
+impl SignatureRule for Shape {
+    fn resolve(&self, definition: &Definition, arguments: &[LogicalType]) -> Result<Signature> {
+        resolve_definition(definition, arguments)
+    }
+}

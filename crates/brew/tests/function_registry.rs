@@ -14,7 +14,9 @@ struct Add {
     calls: Arc<AtomicUsize>,
 }
 impl ScalarFunction for Add {
-    fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector> {
+    fn evaluate(&self, call: brew::functions::ScalarFunctionArgs<'_>) -> Result<Vector> {
+        let arguments = call.arguments;
+        let rows = call.rows;
         self.calls.fetch_add(1, Ordering::Relaxed);
         let values = (0..rows)
             .map(|r| match arguments[0].value_at(r) {
@@ -171,7 +173,9 @@ fn a_registration_during_constant_folding_cannot_stamp_an_old_plan_as_current() 
         released: Arc<Barrier>,
     }
     impl ScalarFunction for Paused {
-        fn evaluate(&self, args: &[&Vector], rows: usize) -> Result<Vector> {
+        fn evaluate(&self, call: brew::functions::ScalarFunctionArgs<'_>) -> Result<Vector> {
+            let args = call.arguments;
+            let rows = call.rows;
             self.entered.wait();
             self.released.wait();
             Vector::from_values(
@@ -269,11 +273,7 @@ fn unsupported_or_mismatched_execution_families_fail_during_binding() {
     #[derive(Debug)]
     struct Window;
     impl brew_expr::function::WindowFunction for Window {
-        fn evaluate_frame(
-            &self,
-            _: &[&Vector],
-            _: &brew_expr::function::WindowContext<'_>,
-        ) -> Result<Value> {
+        fn evaluate_frame(&self, _: brew_expr::function::WindowFunctionArgs<'_>) -> Result<Value> {
             panic!("an unsupported execution family must not execute");
         }
     }
@@ -405,4 +405,44 @@ fn numeric_factory_renders_division_context_only_on_error() {
     let error = function.evaluate_written(&[&left, &zero], 2, Some(&written)).unwrap_err();
     assert!(error.message().contains("i // j"), "{error}");
     assert_eq!(renders.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn literal_aware_json_typing_uses_the_same_definition_as_sql_binding() {
+    use brew::functions::Nullability;
+    use brew_expr::function::FunctionBindArgs;
+    let db = Database::new();
+    let types = [LogicalType::Varchar, LogicalType::Varchar];
+    let literals = [None, Some(Value::Varchar("$[*]".into()))];
+    let function = db
+        .functions()
+        .resolve_with(
+            "json_extract",
+            FunctionBindArgs {
+                types: &types,
+                literals: &literals,
+                nullability: &[Nullability::Unknown; 2],
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(matches!(function.return_field().logical_type, LogicalType::List(_)));
+    assert_eq!(
+        db.value("SELECT json_extract('[1,2]', '$[*]')").unwrap(),
+        function
+            .evaluate(
+                &[
+                    &Vector::constant(LogicalType::Varchar, Value::Varchar("[1,2]".into()), 1),
+                    &Vector::constant(LogicalType::Varchar, Value::Varchar("$[*]".into()), 1),
+                ],
+                1
+            )
+            .unwrap()
+            .value_at(0)
+    );
+    let entry =
+        brew_functions::function_entries().into_iter().find(|entry| entry.name == "error").unwrap();
+    let error = db.functions().resolve("error", &[LogicalType::Varchar]).unwrap().unwrap();
+    assert_eq!(entry.has_side_effects, Some(error.descriptor().side_effects));
+    assert_eq!(entry.stability, Some("VOLATILE"));
 }

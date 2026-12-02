@@ -288,6 +288,7 @@ dependencies = [
  "brew-common",
  "brew-compress",
  "brew-csv",
+ "brew-expr",
  "brew-functions-aggregate",
  "brew-functions-common",
  "brew-functions-nested",
@@ -297,6 +298,7 @@ dependencies = [
  "brew-kernels",
  "brew-parquet",
  "brew-parser",
+ "brew-pgtypes",
  "brew-vector",
 ]
 

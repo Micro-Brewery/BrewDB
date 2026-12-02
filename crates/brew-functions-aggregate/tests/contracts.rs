@@ -9,7 +9,18 @@ fn bound_states_merge_partial_totals_and_check_argument_types() {
     let view = builtin_functions().unwrap();
     let signature =
         Signature { arguments: vec![LogicalType::Integer], returns: LogicalType::Double };
-    let selected = view.bind_aggregate("avg", &signature, "avg").unwrap().unwrap();
+    let selected = view
+        .bind_aggregate(
+            "avg",
+            &signature,
+            &brew_functions_aggregate::registration::native_options(
+                "avg",
+                signature.arguments.len(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
     let definition = selected.aggregate().unwrap();
     assert_eq!(definition.builtin_lowering(), Some("avg"));
     let mut left = definition.create_state();
@@ -25,7 +36,18 @@ fn bound_states_merge_partial_totals_and_check_argument_types() {
     assert!(left.update(&[&values], 1).is_err());
     let count_signature =
         Signature { arguments: vec![LogicalType::Integer], returns: LogicalType::BigInt };
-    let count = view.bind_aggregate("count", &count_signature, "count").unwrap().unwrap();
+    let count = view
+        .bind_aggregate(
+            "count",
+            &count_signature,
+            &brew_functions_aggregate::registration::native_options(
+                "count",
+                count_signature.arguments.len(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
     let incompatible = count.aggregate().unwrap().create_state();
     assert!(left.merge(incompatible.as_ref()).is_err());
 }
@@ -39,8 +61,30 @@ fn ordered_calls_keep_their_lowering_and_do_not_share_plain_state() {
     };
     let ordered =
         ordered_name("list", 1, &[StateKey { column: 0, descending: true, nulls_first: false }]);
-    let bound = view.bind_aggregate("list", &signature, &ordered).unwrap().unwrap();
-    let plain = view.bind_aggregate("list", &signature, "list").unwrap().unwrap();
+    let bound = view
+        .bind_aggregate(
+            "list",
+            &signature,
+            &brew_functions_aggregate::registration::native_options(
+                &ordered,
+                signature.arguments.len(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    let plain = view
+        .bind_aggregate(
+            "list",
+            &signature,
+            &brew_functions_aggregate::registration::native_options(
+                "list",
+                signature.arguments.len(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
     assert_ne!(bound.id(), plain.id());
     assert_eq!(bound.aggregate().unwrap().builtin_lowering(), Some(ordered.as_str()));
     let mut state = bound.aggregate().unwrap().create_state();
@@ -54,7 +98,18 @@ fn ordered_calls_keep_their_lowering_and_do_not_share_plain_state() {
             values: vec![Value::Integer(3), Value::Integer(1)]
         }
     );
-    assert!(view.bind_aggregate("list", &signature, "count").unwrap().is_none());
+    assert!(
+        view.bind_aggregate(
+            "list",
+            &signature,
+            &brew_expr::function::AggregateOptions {
+                arguments: 99,
+                order: vec![],
+                export_state: false
+            }
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -64,12 +119,45 @@ fn factory_aliases_and_snapshot_conflicts_retain_selected_identity() {
     let view = registry.view();
     let signature =
         Signature { arguments: vec![LogicalType::Integer], returns: LogicalType::Double };
-    let canonical = view.bind_aggregate("avg", &signature, "avg").unwrap().unwrap();
-    let alias = view.bind_aggregate("mean", &signature, "avg").unwrap().unwrap();
+    let canonical = view
+        .bind_aggregate(
+            "avg",
+            &signature,
+            &brew_functions_aggregate::registration::native_options(
+                "avg",
+                signature.arguments.len(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    let alias = view
+        .bind_aggregate(
+            "mean",
+            &signature,
+            &brew_functions_aggregate::registration::native_options(
+                "avg",
+                signature.arguments.len(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
     assert_eq!(canonical.id(), alias.id());
     assert!(brew_functions_aggregate::register_all(&mut registry).is_err());
     assert_eq!(
-        view.bind_aggregate("avg", &signature, "avg").unwrap().unwrap().id(),
+        view.bind_aggregate(
+            "avg",
+            &signature,
+            &brew_functions_aggregate::registration::native_options(
+                "avg",
+                signature.arguments.len()
+            )
+            .unwrap()
+        )
+        .unwrap()
+        .unwrap()
+        .id(),
         canonical.id()
     );
 }
@@ -78,7 +166,18 @@ fn factory_aliases_and_snapshot_conflicts_retain_selected_identity() {
 fn count_star_consumes_rows_without_arguments() {
     let view = builtin_functions().unwrap();
     let signature = Signature { arguments: vec![], returns: LogicalType::BigInt };
-    let bound = view.bind_aggregate("count_star", &signature, "count_star").unwrap().unwrap();
+    let bound = view
+        .bind_aggregate(
+            "count_star",
+            &signature,
+            &brew_functions_aggregate::registration::native_options(
+                "count_star",
+                signature.arguments.len(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
     let mut state = bound.aggregate().unwrap().create_state();
     assert_eq!(state.finalize().unwrap(), Value::BigInt(0));
     state.update(&[], 12).unwrap();

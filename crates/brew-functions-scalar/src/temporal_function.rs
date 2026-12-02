@@ -2,7 +2,6 @@
 use brew_common::{LogicalType, Result, SessionTimeZone};
 use brew_expr::function::{
     FunctionDescriptor, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Signature,
-    Written,
 };
 use brew_vector::Vector;
 use std::sync::Arc;
@@ -36,16 +35,19 @@ impl TemporalDefinition {
         {
             return None;
         }
-        let mut descriptor = FunctionDescriptor::scalar(
-            self.name,
-            signature.arguments.clone(),
-            signature.returns.clone(),
-        );
-        descriptor.aliases = crate::family_signature::ALIASES
-            .iter()
-            .filter(|(_, name)| *name == self.name)
-            .map(|(alias, _)| (*alias).to_owned())
-            .collect();
+        let mut descriptor =
+            match crate::family_signature::definitions().iter().find(|d| d.name == self.name) {
+                Some(definition) => definition.descriptor(
+                    brew_expr::function::FunctionKind::Scalar,
+                    signature,
+                    crate::family_signature::ALIASES,
+                ),
+                None => FunctionDescriptor::scalar(
+                    self.name,
+                    signature.arguments.clone(),
+                    signature.returns.clone(),
+                ),
+            };
         descriptor.null_behavior = brew_expr::function::NullBehavior::Strict;
         let lowering = zone.is_utc();
         if !lowering
@@ -75,7 +77,7 @@ impl ScalarFunctionFactory for TemporalDefinition {
         crate::family_signature::definitions()
             .iter()
             .position(|d| d.name == self.name)
-            .map(|at| crate::family_signature::resolve(at, arguments))
+            .map(|at| crate::family_signature::definitions()[at].resolve(arguments))
             .transpose()
     }
     fn bind(&self, signature: &Signature) -> Result<Option<ScalarFunctionBinding>> {
@@ -95,15 +97,8 @@ impl ScalarFunctionFactory for TemporalDefinition {
     }
 }
 impl ScalarFunction for TemporalFunction {
-    fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector> {
-        self.evaluate_written(arguments, rows, None)
-    }
-    fn evaluate_written(
-        &self,
-        arguments: &[&Vector],
-        rows: usize,
-        written: Written<'_>,
-    ) -> Result<Vector> {
+    fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
+        let brew_expr::function::ScalarFunctionArgs { arguments, rows, written, .. } = call;
         if rows == 0 {
             return Vector::from_values(self.returns.clone(), &[]);
         }

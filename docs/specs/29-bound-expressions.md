@@ -16,7 +16,7 @@ Cloning preserves pool indices and clones the existing bound function leases. Co
 
 The Plan adapter retains prepared parameter read tracking. Reading a parameter constant through `ExprAccess::value`, including during structural comparison, marks the watched plan as dependent on that value. Merely validating the constant's type does not consume its value. Consumers must read constants through their owner rather than bypassing that behavior.
 
-`string` retains the existing builtin lowering spelling where a bound implementation supplies one; `function` retrieves the retained implementation lease. This extraction preserves existing identity and display behavior. Function definition and return-field inference contracts remain a separate change.
+`string` retains the existing builtin lowering spelling where a bound implementation supplies one; `function` retrieves the retained implementation lease. This extraction preserves existing identity and display behavior. Function definition, return-field inference and shared constant/property traversal use this access contract; [shared function contracts](30-function-contracts.md) specify their separate function namespace.
 
 ## Validation and relational boundaries
 

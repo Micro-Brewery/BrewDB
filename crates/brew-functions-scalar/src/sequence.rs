@@ -2,8 +2,8 @@
 use brew_common::sequence::Counter;
 use brew_common::{LogicalType, Result, Value};
 use brew_expr::function::{
-    ErrorBehavior, FunctionDescriptor, FunctionRegistry, NullBehavior, ScalarBindContext,
-    ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Signature, Volatility,
+    FunctionDescriptor, FunctionRegistry, NullBehavior, ScalarBindContext, ScalarFunction,
+    ScalarFunctionBinding, ScalarFunctionFactory, Signature,
 };
 use brew_vector::Vector;
 use std::sync::Arc;
@@ -58,11 +58,7 @@ impl ScalarFunctionFactory for Sequence {
             signature.arguments.clone(),
             signature.returns.clone(),
         );
-        descriptor.volatility = Volatility::Volatile;
-        descriptor.side_effects = !matches!(self.operation, Operation::Current);
-        descriptor.parallel_safe = false;
-        descriptor.retry_safe = false;
-        descriptor.errors = ErrorBehavior::ExecutionOnly;
+        crate::properties::named(self.name).apply(&mut descriptor);
         descriptor.null_behavior = NullBehavior::Strict;
         Ok(Some(ScalarFunctionBinding {
             descriptor,
@@ -77,7 +73,9 @@ impl ScalarFunction for BoundSequence {
     fn handles_strict_nulls(&self) -> bool {
         true
     }
-    fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector> {
+    fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
+        let arguments = call.arguments;
+        let rows = call.rows;
         let mut values = Vec::with_capacity(rows);
         // row at a time: each row performs the existing ordered counter effect, including constant SQL names.
         for row in 0..rows {

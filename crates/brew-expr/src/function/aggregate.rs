@@ -1,18 +1,42 @@
 //! Local aggregate state and implementation contracts.
 
 use super::{FunctionDescriptor, Signature};
-use brew_common::{Result, Value};
+use brew_common::{Result, StateKey, Value};
 use brew_vector::Vector;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-/// Final SQL types and the native call spelling (including ordering or state export).
-/// The implementation package validates the spelling; no planner enters this contract.
+/// Aggregate state preparation options. DISTINCT and FILTER are applied by the operator before
+/// update; ordering and state export determine the accumulator itself and are part of its lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AggregateOptions {
+    /// Value arguments, excluding additional ordering columns.
+    pub arguments: usize,
+    pub order: Vec<StateKey>,
+    pub export_state: bool,
+}
+impl AggregateOptions {
+    pub const fn plain(arguments: usize) -> Self {
+        Self { arguments, order: Vec::new(), export_state: false }
+    }
+    pub fn validate(&self, signature: &Signature) -> Result<()> {
+        if self.arguments > signature.arguments.len()
+            || (self.order.is_empty() && self.arguments != signature.arguments.len())
+            || self.order.iter().any(|key| key.column >= signature.arguments.len())
+        {
+            return Err(brew_common::Error::internal(
+                "aggregate options reference a missing argument",
+            ));
+        }
+        Ok(())
+    }
+}
+/// Final SQL types plus options consumed once during state preparation, never parsed per batch.
 pub trait AggregateFunctionFactory: Debug + Send + Sync {
     fn bind(
         &self,
         signature: &Signature,
-        execution_name: &str,
+        options: &AggregateOptions,
     ) -> Result<Option<AggregateFunctionBinding>>;
 }
 

@@ -4,7 +4,7 @@ brew-functions-nested owns the definitions, overload templates, semantic descrip
 
 ## Contracts and assembly
 
-brew-expr/src/lib.rs only declares the function module. Consumers import contracts through brew_expr::function; the crate root does not reexport function types or traits. Scalar, aggregate, window and higher-order batch contracts live in separate files under src/function/.
+brew-expr/src/lib.rs declares bound expressions and the function module. Consumers import contracts through brew_expr::function; the crate root does not reexport function types or traits. Scalar, aggregate, window and higher-order batch contracts live in separate files under src/function/.
 
 A ScalarFunctionFactory selects the final Signature, FunctionDescriptor and ScalarFunction together. The implementation is retained by the existing function lease and prepared executors. Definitions backed by type-only templates validate the final Signature; the binder supplies literal-dependent field names, constant field positions, aggregate names and lambda body types. signature.rs owns the migrated list/array/VARIANT rules and diagnostic metadata; map_signature.rs owns pure map templates and result types. The legacy signature facade reads these definitions instead of maintaining another copy.
 
@@ -39,3 +39,5 @@ Scalar/table range and generate_series share a separate temporary series module 
 Runtime a8d2f84c054a6c8ff87291f22578c02945772f92 passed the complete cargo xtask ci --full gate: 7,754 tests, zero failures and the original 3 ignored cases. Rust 1.88 MSRV, documentation and external corpus 7/7 ran. Recorded compiler/process evidence verifies all 1,932 tracked exported source files, candidate library and shell, opt-level=2, debug assertions and parser debug=1 in the corpus. Tests cover retained leases and aliases, incorrect final signatures, random stream isolation and capture lifetime, compiled admission, shared overloads, prepared ROW typing and collection/lambda operations across a batch boundary.
 
 The [measurement record](perf/193-nested-functions.md) retains complete default and compiled/direct ClickBench 43-query and TPC-H SF10 22-query comparisons, per-query median/IQR, positive differences, source/binary identities and validation limits. Remote CI is user-waived and unverified.
+
+Nested declarations use expr's shared FunctionDefinition and Arity with their own Shape rule. [Shared function contracts](30-function-contracts.md) specify current inference, registration and borrowed batch arguments.

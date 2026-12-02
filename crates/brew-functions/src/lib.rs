@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod entrycatalog;
+pub mod evaluation;
 pub mod file;
 pub mod functioncatalog;
 pub mod hive;

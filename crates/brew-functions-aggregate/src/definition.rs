@@ -28,22 +28,24 @@ impl AggregateFunctionFactory for Definition {
     fn bind(
         &self,
         signature: &Signature,
-        execution_name: &str,
+        options: &brew_expr::function::AggregateOptions,
     ) -> Result<Option<AggregateFunctionBinding>> {
-        if crate::registration::base_name(execution_name) != self.name {
-            return Ok(None);
-        }
-        let template = Accumulator::new(execution_name, &signature.returns)?;
-        let mut descriptor = FunctionDescriptor::aggregate(
-            execution_name,
-            signature.arguments.clone(),
-            signature.returns.clone(),
-        );
-        descriptor.aliases = crate::signature::ALIASES
-            .iter()
-            .filter(|(_, canonical)| *canonical == self.name)
-            .map(|(alias, _)| (*alias).to_owned())
-            .collect();
+        let execution_name = crate::registration::native_name(self.name, options);
+        let template = Accumulator::new(&execution_name, &signature.returns)?;
+        let mut descriptor =
+            match crate::signature::definitions().iter().find(|d| d.name == self.name) {
+                Some(definition) => definition.descriptor(
+                    brew_expr::function::FunctionKind::Aggregate,
+                    signature,
+                    crate::signature::ALIASES,
+                ),
+                None => FunctionDescriptor::aggregate(
+                    self.name,
+                    signature.arguments.clone(),
+                    signature.returns.clone(),
+                ),
+            };
+        descriptor.name = execution_name.clone();
         Ok(Some(AggregateFunctionBinding {
             descriptor,
             implementation: Arc::new(Function {

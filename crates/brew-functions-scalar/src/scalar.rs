@@ -2,7 +2,7 @@
 use brew_common::{LogicalType, Result};
 use brew_expr::function::{
     FunctionDescriptor, NullBehavior, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory,
-    Signature, Written,
+    Signature,
 };
 use brew_vector::Vector;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ impl ScalarFunctionFactory for Factory {
         else {
             return Ok(None);
         };
-        crate::signature::resolve(at, arguments).map(Some)
+        crate::signature::definitions()[at].resolve(arguments).map(Some)
     }
     fn bind(&self, signature: &Signature) -> Result<Option<ScalarFunctionBinding>> {
         // Temporal overloads share SQL operators; their implementation remains with R07.
@@ -40,17 +40,20 @@ impl ScalarFunctionFactory for Factory {
         if !(numeric || bits || encoding || pg) {
             return Ok(None);
         }
-        let mut descriptor = FunctionDescriptor::scalar(
-            self.name.as_ref(),
-            signature.arguments.clone(),
-            signature.returns.clone(),
-        );
+        let mut descriptor =
+            match crate::signature::definitions().iter().find(|d| d.name == self.name.as_ref()) {
+                Some(definition) => definition.descriptor(
+                    brew_expr::function::FunctionKind::Scalar,
+                    signature,
+                    crate::signature::aliases(),
+                ),
+                None => FunctionDescriptor::scalar(
+                    self.name.as_ref(),
+                    signature.arguments.clone(),
+                    signature.returns.clone(),
+                ),
+            };
         descriptor.null_behavior = NullBehavior::Strict;
-        descriptor.aliases = crate::signature::aliases()
-            .iter()
-            .filter(|(_, name)| *name == self.name.as_ref())
-            .map(|(alias, _)| (*alias).to_owned())
-            .collect();
         Ok(Some(ScalarFunctionBinding {
             descriptor,
             implementation: Arc::new(Scalar {
@@ -61,15 +64,8 @@ impl ScalarFunctionFactory for Factory {
     }
 }
 impl ScalarFunction for Scalar {
-    fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector> {
-        self.evaluate_written(arguments, rows, None)
-    }
-    fn evaluate_written(
-        &self,
-        arguments: &[&Vector],
-        rows: usize,
-        written: Written<'_>,
-    ) -> Result<Vector> {
+    fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
+        let brew_expr::function::ScalarFunctionArgs { arguments, rows, written, .. } = call;
         crate::execution::call(&self.name, arguments, &self.returns, rows, written)
     }
     fn handles_strict_nulls(&self) -> bool {

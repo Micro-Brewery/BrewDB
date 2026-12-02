@@ -21,14 +21,6 @@ pub fn register_with_text(
     crate::sequence::register_all(registry)?;
     crate::random::register_all(registry)?;
     for definition in crate::signature::definitions() {
-        let names: Vec<&str> = std::iter::once(definition.name)
-            .chain(
-                crate::signature::aliases()
-                    .iter()
-                    .filter(|(_, canonical)| *canonical == definition.name)
-                    .map(|(alias, _)| *alias),
-            )
-            .collect();
         let numeric = Factory { name: Arc::from(definition.name) };
         let implementation: Arc<dyn brew_expr::function::ScalarFunctionFactory> =
             if matches!(definition.name, "+" | "-" | "*" | "/" | "isinf" | "isfinite") {
@@ -41,7 +33,11 @@ pub fn register_with_text(
             } else {
                 Arc::new(numeric)
             };
-        registry.register_scalar_factory(&names, implementation)?;
+        registry.register_scalar_definition(
+            definition.name,
+            crate::signature::aliases(),
+            implementation,
+        )?;
     }
     for name in [
         "__brew_widened_add",
@@ -190,13 +186,5 @@ fn register_definition(
     name: &str,
     implementation: Arc<dyn brew_expr::function::ScalarFunctionFactory>,
 ) -> Result<()> {
-    let names = std::iter::once(name)
-        .chain(
-            crate::family_signature::ALIASES
-                .iter()
-                .filter(|(_, canonical)| *canonical == name)
-                .map(|(alias, _)| *alias),
-        )
-        .collect::<Vec<_>>();
-    registry.register_scalar_factory(&names, implementation)
+    registry.register_scalar_definition(name, crate::family_signature::ALIASES, implementation)
 }

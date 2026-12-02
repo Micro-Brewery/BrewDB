@@ -13,6 +13,8 @@ categories.workspace = true
 readme.workspace = true
 
 [dependencies]
+brew-expr.workspace = true
+brew-pgtypes.workspace = true
 brew-functions-window.workspace = true
 brew-functions-aggregate.workspace = true
 brew-functions-nested.workspace = true

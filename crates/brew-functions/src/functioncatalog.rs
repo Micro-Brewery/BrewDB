@@ -39,13 +39,11 @@
 //! attached to its functions, and inventing a sentence per name here would put the documentation
 //! somewhere nobody maintains it.
 //!
-//! # What the table does not have yet
+//! # Properties
 //!
-//! No window functions, because brew has none. No macros, no pragma functions and no table macros,
-//! for the same reason. `has_side_effects` is false and `stability` is `CONSISTENT` on every scalar
-//! and aggregate row except the sequence functions, `random`, `setseed`, `sleep_ms` and
-//! `current_query`, which are `VOLATILE` with side effects as they are on the pin. There is no
-//! `now` yet, which would be the first `CONSISTENT_WITHIN_QUERY` row.
+//! Scalar, aggregate and dedicated window rows read the properties of their declarations.
+//! A volatile read can have no side effects, such as `currval`; `error` defers its failure without
+//! mutating state. Table functions retain the catalog's NULL property columns.
 
 use brew_common::{Field, LogicalType};
 use brew_kernels::json::scan;
@@ -88,22 +86,6 @@ pub const CONSISTENT: &str = "CONSISTENT";
 
 /// The stability of a function that can answer differently for the same arguments.
 pub const VOLATILE: &str = "VOLATILE";
-
-/// The functions the pin reports as volatile with side effects, of the ones brew has.
-const MOVING: &[&str] = &[
-    "current_query",
-    "currval",
-    "error",
-    "gen_random_uuid",
-    "nextval",
-    "random",
-    "setseed",
-    "setval",
-    "sleep_ms",
-    "uuid",
-    "uuidv4",
-    "uuidv7",
-];
 
 /// The columns `duckdb_functions()` produces, which is DuckDB's twenty one.
 #[must_use]
@@ -155,6 +137,7 @@ pub fn function_entries() -> Vec<FunctionEntry> {
 
 /// One scalar or aggregate overload, as a row.
 fn scalar(row: FunctionRow) -> FunctionEntry {
+    let properties = row.properties;
     FunctionEntry {
         name: row.name,
         function_type: match row.kind {
@@ -170,8 +153,12 @@ fn scalar(row: FunctionRow) -> FunctionEntry {
             None => row.types.iter().map(|name| (*name).to_string()).collect(),
         },
         varargs: row.varargs,
-        has_side_effects: Some(MOVING.contains(&row.name)),
-        stability: Some(if MOVING.contains(&row.name) { VOLATILE } else { CONSISTENT }),
+        has_side_effects: Some(properties.side_effects),
+        stability: Some(match properties.volatility {
+            brew_expr::function::Volatility::Immutable => CONSISTENT,
+            brew_expr::function::Volatility::Stable => "CONSISTENT_WITHIN_QUERY",
+            brew_expr::function::Volatility::Volatile => VOLATILE,
+        }),
     }
 }
 
@@ -652,10 +639,12 @@ mod tests {
         // A function that lands here volatile has to be added to the list on purpose, so this fails
         // for one that arrives without anybody deciding what the column says for it.
         for entry in function_entries().iter().filter(|entry| entry.function_type != "table") {
-            let moving = super::MOVING.contains(&entry.name);
+            let properties =
+                brew_functions_scalar::properties::named(entry.alias_of.unwrap_or(entry.name));
+            let moving = properties.volatility == brew_expr::function::Volatility::Volatile;
             let stability = if moving { super::VOLATILE } else { CONSISTENT };
             assert_eq!(entry.stability, Some(stability), "{}", entry.name);
-            assert_eq!(entry.has_side_effects, Some(moving), "{}", entry.name);
+            assert_eq!(entry.has_side_effects, Some(properties.side_effects), "{}", entry.name);
         }
     }
 }

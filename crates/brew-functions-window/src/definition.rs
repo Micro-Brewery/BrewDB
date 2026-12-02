@@ -2,8 +2,7 @@
 use crate::kind::Kind;
 use brew_common::{Error, Result, Value};
 use brew_expr::function::{
-    FunctionDescriptor, Signature, WindowContext, WindowFrame, WindowFunction,
-    WindowFunctionBinding, WindowFunctionFactory,
+    Signature, WindowFrame, WindowFunction, WindowFunctionBinding, WindowFunctionFactory,
 };
 use brew_vector::Vector;
 use std::sync::Arc;
@@ -22,16 +21,11 @@ impl WindowFunctionFactory for Definition {
         if self.definition.resolve(&signature.arguments)? != *signature {
             return Ok(None);
         }
-        let mut descriptor = FunctionDescriptor::window(
-            self.definition.name,
-            signature.arguments.clone(),
-            signature.returns.clone(),
+        let descriptor = self.definition.descriptor(
+            brew_expr::function::FunctionKind::Window,
+            signature,
+            crate::signature::ALIASES,
         );
-        descriptor.aliases = crate::signature::ALIASES
-            .iter()
-            .filter(|(_, name)| *name == self.definition.name)
-            .map(|(alias, _)| (*alias).to_owned())
-            .collect();
         Ok(Some(WindowFunctionBinding {
             descriptor,
             implementation: Arc::new(Function {
@@ -59,21 +53,30 @@ impl WindowFunction for Function {
     fn builtin_lowering(&self) -> Option<&str> {
         Some(self.definition.name)
     }
-    fn evaluate_frame(&self, arguments: &[&Vector], context: &WindowContext<'_>) -> Result<Value> {
+    fn evaluate_frame(&self, call: brew_expr::function::WindowFunctionArgs<'_>) -> Result<Value> {
+        let arguments = call.arguments;
+        let context = call.context;
+        if call.return_field.logical_type != &self.signature.returns {
+            return Err(Error::internal("window return field does not match its signature"));
+        }
         let rows = self.validate(arguments)?;
-        if (!arguments.is_empty()
-            && (context.row >= rows
-                || match &context.frame {
-                    WindowFrame::Range(range) => range.start > range.end || range.end > rows,
-                    WindowFrame::Selected(selected) => selected.iter().any(|&row| row >= rows),
-                }))
+        if context.row >= call.rows
+            || (!arguments.is_empty()
+                && (context.row >= rows
+                    || match &context.frame {
+                        WindowFrame::Range(range) => range.start > range.end || range.end > rows,
+                        WindowFrame::Selected(selected) => selected.iter().any(|&row| row >= rows),
+                    }))
             || context.position.row_number == 0
             || context.position.rank == 0
             || context.position.dense_rank == 0
         {
             return Err(Error::internal("window position is outside its input"));
         }
-        match self.definition.kind {
+        if !arguments.is_empty() && rows != call.rows {
+            return Err(Error::internal("window logical row count does not match its input"));
+        }
+        match self.definition.shape {
             Kind::Position(ranking) => {
                 let argument = arguments.first().map(|argument| argument.value_at(context.row));
                 crate::ranking::ranked(ranking, context.position, argument.as_ref())
@@ -114,8 +117,16 @@ impl WindowFunction for Function {
             Kind::Filled => Err(Error::internal("fill is answered a partition at a time")),
         }
     }
-    fn evaluate_partition(&self, arguments: &[&Vector], order: &Vector) -> Result<Option<Vector>> {
-        if self.definition.kind != Kind::Filled {
+    fn evaluate_partition(
+        &self,
+        call: brew_expr::function::WindowPartitionArgs<'_>,
+    ) -> Result<Option<Vector>> {
+        let arguments = call.arguments;
+        let order = call.order;
+        if call.return_field.logical_type != &self.signature.returns || call.rows != order.len() {
+            return Err(Error::internal("window partition metadata does not match its signature"));
+        }
+        if self.definition.shape != Kind::Filled {
             return Ok(None);
         }
         let rows = self.validate(arguments)?;

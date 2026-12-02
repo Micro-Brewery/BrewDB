@@ -1,25 +1,12 @@
 //! Dedicated window overloads, aliases and catalog spelling, owned with their computation.
 use crate::kind::{Kind, Looks, Picks, Ranking};
 use brew_common::{Error, LogicalType, Result};
-use brew_expr::function::Signature;
+use brew_expr::function::{Arity, DeclarationRule, Signature, SignatureRule};
 
-#[derive(Debug)]
-pub struct Definition {
-    pub name: &'static str,
-    pub kind: Kind,
-    pub least: usize,
-    pub most: usize,
-}
-impl Definition {
-    pub fn resolve(&self, arguments: &[LogicalType]) -> Result<Signature> {
-        if !(self.least..=self.most).contains(&arguments.len()) {
-            let types = arguments.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
-            return Err(Error::binder(format!(
-                "No function matches the given name and argument types '{}({types})'. You might need to add explicit type casts.",
-                self.name
-            )));
-        }
-        let (arguments, returns) = match self.kind {
+pub type Definition = brew_expr::function::FunctionDefinition<Kind>;
+impl SignatureRule for Kind {
+    fn resolve(&self, _definition: &Definition, arguments: &[LogicalType]) -> Result<Signature> {
+        let (arguments, returns) = match *self {
             Kind::Position(Ranking::Ntile) => (vec![LogicalType::BigInt], LogicalType::BigInt),
             Kind::Position(Ranking::PercentRank | Ranking::CumeDist) => {
                 (vec![], LogicalType::Double)
@@ -37,13 +24,15 @@ impl Definition {
         };
         Ok(Signature { arguments, returns })
     }
-    pub fn declared(&self, count: usize) -> (Vec<&'static str>, &'static str) {
-        match self.kind {
+}
+impl DeclarationRule for Kind {
+    fn declared(&self, count: usize) -> (Vec<&'static str>, &'static str) {
+        match *self {
             Kind::Position(Ranking::Ntile) => (vec!["BIGINT"], "BIGINT"),
             Kind::Position(Ranking::PercentRank | Ranking::CumeDist) => (vec![], "DOUBLE"),
             Kind::Position(_) => (vec![], "BIGINT"),
             Kind::Picked(_) | Kind::Shifted(_) => {
-                let value = if matches!(self.kind, Kind::Shifted(_)) { "T" } else { "ANY" };
+                let value = if matches!(*self, Kind::Shifted(_)) { "T" } else { "ANY" };
                 (
                     (0..count)
                         .map(|at| match at {
@@ -60,23 +49,78 @@ impl Definition {
     }
 }
 const DEFINITIONS: &[Definition] = &[
-    Definition { name: "cume_dist", kind: Kind::Position(Ranking::CumeDist), least: 0, most: 0 },
-    Definition { name: "dense_rank", kind: Kind::Position(Ranking::DenseRank), least: 0, most: 0 },
-    Definition { name: "ntile", kind: Kind::Position(Ranking::Ntile), least: 1, most: 1 },
+    Definition {
+        name: "cume_dist",
+        shape: Kind::Position(Ranking::CumeDist),
+        arity: Arity::between(0, 0),
+        numeric_only: false,
+    },
+    Definition {
+        name: "dense_rank",
+        shape: Kind::Position(Ranking::DenseRank),
+        arity: Arity::between(0, 0),
+        numeric_only: false,
+    },
+    Definition {
+        name: "ntile",
+        shape: Kind::Position(Ranking::Ntile),
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+    },
     Definition {
         name: "percent_rank",
-        kind: Kind::Position(Ranking::PercentRank),
-        least: 0,
-        most: 0,
+        shape: Kind::Position(Ranking::PercentRank),
+        arity: Arity::between(0, 0),
+        numeric_only: false,
     },
-    Definition { name: "rank", kind: Kind::Position(Ranking::Rank), least: 0, most: 0 },
-    Definition { name: "row_number", kind: Kind::Position(Ranking::RowNumber), least: 0, most: 0 },
-    Definition { name: "first_value", kind: Kind::Picked(Picks::First), least: 1, most: 1 },
-    Definition { name: "lag", kind: Kind::Shifted(Looks::Back), least: 1, most: 3 },
-    Definition { name: "last_value", kind: Kind::Picked(Picks::Last), least: 1, most: 1 },
-    Definition { name: "lead", kind: Kind::Shifted(Looks::Forward), least: 1, most: 3 },
-    Definition { name: "nth_value", kind: Kind::Picked(Picks::Nth), least: 2, most: 2 },
-    Definition { name: "fill", kind: Kind::Filled, least: 1, most: 1 },
+    Definition {
+        name: "rank",
+        shape: Kind::Position(Ranking::Rank),
+        arity: Arity::between(0, 0),
+        numeric_only: false,
+    },
+    Definition {
+        name: "row_number",
+        shape: Kind::Position(Ranking::RowNumber),
+        arity: Arity::between(0, 0),
+        numeric_only: false,
+    },
+    Definition {
+        name: "first_value",
+        shape: Kind::Picked(Picks::First),
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+    },
+    Definition {
+        name: "lag",
+        shape: Kind::Shifted(Looks::Back),
+        arity: Arity::between(1, 3),
+        numeric_only: false,
+    },
+    Definition {
+        name: "last_value",
+        shape: Kind::Picked(Picks::Last),
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+    },
+    Definition {
+        name: "lead",
+        shape: Kind::Shifted(Looks::Forward),
+        arity: Arity::between(1, 3),
+        numeric_only: false,
+    },
+    Definition {
+        name: "nth_value",
+        shape: Kind::Picked(Picks::Nth),
+        arity: Arity::between(2, 2),
+        numeric_only: false,
+    },
+    Definition {
+        name: "fill",
+        shape: Kind::Filled,
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+    },
 ];
 pub fn definitions() -> &'static [Definition] {
     DEFINITIONS

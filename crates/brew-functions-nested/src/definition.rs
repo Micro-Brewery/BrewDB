@@ -26,7 +26,7 @@ pub(crate) fn shared_text(name: &str) -> bool {
 impl ScalarFunctionFactory for Definition {
     fn resolve(&self, arguments: &[LogicalType]) -> Result<Option<Signature>> {
         match self.signature {
-            Some(at) => crate::signature::resolve(at, arguments).map(Some),
+            Some(at) => crate::signature::definitions()[at].resolve(arguments).map(Some),
             None => crate::map_signature::resolve(self.name, arguments),
         }
     }
@@ -39,7 +39,8 @@ impl ScalarFunctionFactory for Definition {
         {
             let mut selected = self.text.as_ref().map_or(Ok(None), |text| text.bind(signature))?;
             if let Some(binding) = &mut selected {
-                binding.descriptor.aliases = aliases(self.name);
+                binding.descriptor.aliases =
+                    brew_expr::function::function_aliases(self.name, crate::signature::ALIASES);
             }
             return Ok(selected);
         }
@@ -55,12 +56,18 @@ impl ScalarFunctionFactory for Definition {
         {
             return Ok(None);
         }
-        let mut descriptor = FunctionDescriptor::scalar(
-            self.name,
-            signature.arguments.clone(),
-            signature.returns.clone(),
-        );
-        descriptor.aliases = aliases(self.name);
+        let mut descriptor = match self.signature {
+            Some(at) => crate::signature::definitions()[at].descriptor(
+                brew_expr::function::FunctionKind::Scalar,
+                signature,
+                crate::signature::ALIASES,
+            ),
+            None => FunctionDescriptor::scalar(
+                self.name,
+                signature.arguments.clone(),
+                signature.returns.clone(),
+            ),
+        };
         if !matches!(
             self.name,
             "list_value"
@@ -94,7 +101,9 @@ impl ScalarFunctionFactory for Definition {
     }
 }
 impl ScalarFunction for Function {
-    fn evaluate(&self, args: &[&Vector], rows: usize) -> Result<Vector> {
+    fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
+        let args = call.arguments;
+        let rows = call.rows;
         crate::batch::call(self.name, args, &self.returns, rows, self.aggregate.as_deref())
     }
     fn handles_strict_nulls(&self) -> bool {
@@ -106,12 +115,4 @@ impl ScalarFunction for Function {
     fn builtin_lowering(&self) -> Option<&str> {
         Some(self.name)
     }
-}
-
-fn aliases(name: &str) -> Vec<String> {
-    crate::signature::ALIASES
-        .iter()
-        .filter(|(_, canonical)| *canonical == name)
-        .map(|(alias, _)| (*alias).to_owned())
-        .collect()
 }

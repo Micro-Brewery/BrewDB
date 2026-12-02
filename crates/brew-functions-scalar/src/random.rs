@@ -143,11 +143,7 @@ impl brew_expr::function::ScalarFunctionFactory for Factory {
         }
         let mut descriptor =
             brew_expr::function::FunctionDescriptor::scalar(self.name, arguments, returns);
-        descriptor.volatility = brew_expr::function::Volatility::Volatile;
-        descriptor.side_effects = !matches!(self.operation, Operation::Clock);
-        descriptor.parallel_safe = false;
-        descriptor.retry_safe = false;
-        descriptor.errors = brew_expr::function::ErrorBehavior::ExecutionOnly;
+        crate::properties::named(self.name).apply(&mut descriptor);
         let implementation: std::sync::Arc<dyn brew_expr::function::ScalarFunction> =
             if matches!(self.operation, Operation::Clock) {
                 std::sync::Arc::new(Clock)
@@ -166,13 +162,17 @@ impl brew_expr::function::ScalarFunctionFactory for Factory {
 #[derive(Debug)]
 struct Clock;
 impl brew_expr::function::ScalarFunction for Clock {
-    fn evaluate(&self, _arguments: &[&Vector], rows: usize) -> Result<Vector> {
+    fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
+        let _arguments = call.arguments;
+        let rows = call.rows;
         let values: Vec<i64> = (0..rows).map(|_| micros_now()).collect();
         Vector::flat(LogicalType::TimestampTz, Data::Int64(values.into()))
     }
 }
 impl brew_expr::function::ScalarFunction for BoundRandom {
-    fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector> {
+    fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
+        let arguments = call.arguments;
+        let rows = call.rows;
         if matches!(self.operation, Operation::Seed) {
             let constant = arguments[0].form() == brew_vector::Form::Constant;
             if !constant && rows > 0 {

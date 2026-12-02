@@ -64,11 +64,13 @@ pub mod pgunicode;
 pub mod prepare;
 #[doc(hidden)]
 pub mod printf;
+pub mod properties;
 #[doc(hidden)]
 pub mod random;
 #[doc(hidden)]
 pub mod regexp;
 mod registration;
+pub mod return_type;
 mod scalar;
 mod sequence;
 #[doc(hidden)]

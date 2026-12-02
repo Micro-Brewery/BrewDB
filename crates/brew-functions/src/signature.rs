@@ -13,23 +13,7 @@ use brew_functions_scalar::family_signature::{
     JSON_NAMES, JSONED, READ_OFF, every_match, filename, jsoned, printed, temporal,
 };
 
-/// Whether a name is a scalar function, an aggregate or a window.
-///
-/// The binder needs to ask before it knows which slot the call goes in, since an aggregate is only
-/// legal in an aggregate list and the error for one in the wrong place should say so.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FunctionKind {
-    /// One row in, one row out.
-    Scalar,
-    /// Many rows in, one row out.
-    Aggregate,
-    /// Many rows in, one row out per row, and the answer comes from where the row sits.
-    ///
-    /// Every aggregate is also usable as a window, so this is not the kind of everything that can
-    /// go inside an `OVER`. It is the kind of the names that can go nowhere else, which is why a
-    /// call to one without an `OVER` is an error rather than a call.
-    Window,
-}
+pub use brew_expr::function::FunctionKind;
 
 /// A resolved call.
 ///
@@ -114,53 +98,7 @@ impl Fixed {
 ///
 /// `OneOf` is the range with a hole in it. `make_date` takes one argument or three and not two, and
 /// a range that accepted two would bind a call DuckDB refuses and then have nothing to compute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Arity {
-    Exactly(usize),
-    Between(usize, Option<usize>),
-    OneOf(&'static [usize]),
-}
-
-impl Arity {
-    const fn exactly(count: usize) -> Self {
-        Self::Exactly(count)
-    }
-
-    const fn between(least: usize, most: usize) -> Self {
-        Self::Between(least, Some(most))
-    }
-
-    const fn at_least(least: usize) -> Self {
-        Self::Between(least, None)
-    }
-
-    fn accepts(self, count: usize) -> bool {
-        match self {
-            Self::Exactly(wanted) => count == wanted,
-            Self::Between(least, most) => count >= least && most.is_none_or(|most| count <= most),
-            Self::OneOf(counts) => counts.contains(&count),
-        }
-    }
-
-    /// Every count this accepts, with an open end stopped one past where it starts, for the tests
-    /// that hold each row of the table to its own shape at each count it claims to take.
-    #[cfg(test)]
-    fn counts(self) -> Vec<usize> {
-        match self {
-            Self::Exactly(count) => vec![count],
-            Self::Between(least, most) => (least..=most.unwrap_or(least + 1)).collect(),
-            Self::OneOf(counts) => counts.to_vec(),
-        }
-    }
-
-    #[cfg(test)]
-    fn least(self) -> usize {
-        match self {
-            Self::Exactly(count) | Self::Between(count, _) => count,
-            Self::OneOf(counts) => counts.iter().copied().min().unwrap_or(0),
-        }
-    }
-}
+use brew_expr::function::Arity;
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
@@ -1000,11 +938,7 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
                         .map(|(at, definition)| Entry {
                             name: definition.name,
                             kind: FunctionKind::Window,
-                            arity: if definition.least == definition.most {
-                                Arity::Exactly(definition.least)
-                            } else {
-                                Arity::Between(definition.least, Some(definition.most))
-                            },
+                            arity: definition.arity,
                             shape: Shape::Window(at),
                             numeric_only: false,
                         })
@@ -1021,7 +955,7 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
                         .map(|(at, d)| Entry {
                             name: d.name,
                             kind: FunctionKind::Scalar,
-                            arity: Arity::between(d.min, d.max),
+                            arity: d.arity,
                             shape: Shape::Migrated(at),
                             numeric_only: d.numeric_only,
                         })
@@ -1038,17 +972,7 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
                         .map(|(at, d)| Entry {
                             name: d.name,
                             kind: FunctionKind::Scalar,
-                            arity: match d.arity {
-                                brew_functions_scalar::family_signature::Arity::Exactly(n) => {
-                                    Arity::Exactly(n)
-                                }
-                                brew_functions_scalar::family_signature::Arity::Between(a, b) => {
-                                    Arity::Between(a, b)
-                                }
-                                brew_functions_scalar::family_signature::Arity::OneOf(ns) => {
-                                    Arity::OneOf(ns)
-                                }
-                            },
+                            arity: d.arity,
                             shape: Shape::Family(at),
                             numeric_only: d.numeric_only,
                         })
@@ -1065,17 +989,7 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
                         .map(|(at, d)| Entry {
                             name: d.name,
                             kind: FunctionKind::Scalar,
-                            arity: match d.arity {
-                                brew_functions_nested::signature::Arity::Exactly(n) => {
-                                    Arity::Exactly(n)
-                                }
-                                brew_functions_nested::signature::Arity::Between(a, b) => {
-                                    Arity::Between(a, b)
-                                }
-                                brew_functions_nested::signature::Arity::OneOf(ns) => {
-                                    Arity::OneOf(ns)
-                                }
-                            },
+                            arity: d.arity,
                             shape: Shape::Nested(at),
                             numeric_only: d.numeric_only,
                         })
@@ -1092,17 +1006,7 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
                         .map(|(at, d)| Entry {
                             name: d.name,
                             kind: FunctionKind::Aggregate,
-                            arity: match d.arity {
-                                brew_functions_aggregate::signature::Arity::Exactly(n) => {
-                                    Arity::Exactly(n)
-                                }
-                                brew_functions_aggregate::signature::Arity::Between(a, b) => {
-                                    Arity::Between(a, b)
-                                }
-                                brew_functions_aggregate::signature::Arity::OneOf(ns) => {
-                                    Arity::OneOf(ns)
-                                }
-                            },
+                            arity: d.arity,
                             shape: Shape::Aggregate(at),
                             numeric_only: d.numeric_only,
                         })
@@ -1124,6 +1028,7 @@ fn find(name: &str) -> Option<&'static Entry> {
 /// 44 rows for `+`, and `types` is where the difference shows up. See [`function_rows`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionRow {
+    pub properties: brew_expr::function::FunctionProperties,
     /// The name as it was written, which is the alias for an alias.
     pub name: &'static str,
     /// Scalar or aggregate.
@@ -1167,6 +1072,7 @@ pub fn function_rows() -> Vec<FunctionRow> {
         for count in entry.arity.every_count() {
             let (types, returns) = entry.shape.declared(count);
             rows.push(FunctionRow {
+                properties: entry.properties(),
                 name: entry.name,
                 kind: entry.kind,
                 alias_of: None,
@@ -1185,6 +1091,7 @@ pub fn function_rows() -> Vec<FunctionRow> {
         .chain(brew_functions_scalar::family_signature::ALIASES)
         .chain(brew_functions_nested::signature::ALIASES)
         .chain(brew_functions_aggregate::signature::ALIASES)
+        .chain(brew_functions_window::signature::ALIASES)
     {
         let mut aliased: Vec<FunctionRow> = rows
             .iter()
@@ -1218,6 +1125,7 @@ fn json_rows(entry: &Entry) -> Vec<FunctionRow> {
                 .split(", ")
                 .find_map(|argument| argument.strip_prefix('[')?.strip_suffix("...]"));
             Some(FunctionRow {
+                properties: entry.properties(),
                 name: entry.name,
                 kind: entry.kind,
                 alias_of: None,
@@ -1227,32 +1135,6 @@ fn json_rows(entry: &Entry) -> Vec<FunctionRow> {
             })
         })
         .collect()
-}
-
-impl Arity {
-    /// Every argument count this accepts, with an open end reported as its shortest form.
-    ///
-    /// An open end is `concat` and friends, which take any number, and the row for one says so in
-    /// `varargs` rather than by having a row per count up to some number nobody picked.
-    ///
-    /// An open end that starts at nothing is two rows rather than one, which is the pin's row set
-    /// for `list_value` and is not an exception to the rule above. A row of no arguments names no
-    /// type, so it cannot say what the result is made of, and the second row is where the type
-    /// variable is introduced. `concat` starts at one and needs no such row.
-    fn every_count(self) -> Vec<usize> {
-        match self {
-            Self::Exactly(count) => vec![count],
-            Self::Between(least, Some(most)) => (least..=most).collect(),
-            Self::Between(0, None) => vec![0, 1],
-            Self::Between(least, None) => vec![least],
-            Self::OneOf(counts) => counts.to_vec(),
-        }
-    }
-
-    /// Whether the count has no upper end.
-    const fn open(self) -> bool {
-        matches!(self, Self::Between(_, None))
-    }
 }
 
 impl Fixed {
@@ -1344,6 +1226,7 @@ fn canonical(name: &str) -> &str {
         .chain(brew_functions_scalar::family_signature::ALIASES)
         .chain(brew_functions_nested::signature::ALIASES)
         .chain(brew_functions_aggregate::signature::ALIASES)
+        .chain(brew_functions_window::signature::ALIASES)
         .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
         .map_or(name, |(_, real)| *real)
 }
@@ -1363,6 +1246,27 @@ fn canonical(name: &str) -> &str {
 /// and not the written one, so `list_slice(1, 2, 3)` says `array_slice` here where upstream says
 /// `list_slice`, exactly as `len(1)` says `length`.
 const ALIASES: &[(&str, &str)] = brew_functions_window::signature::ALIASES;
+
+impl Entry {
+    fn properties(&self) -> brew_expr::function::FunctionProperties {
+        let mut properties = match self.shape {
+            Shape::Migrated(at) => brew_functions_scalar::signature::definitions()[at].properties(),
+            Shape::Family(at) => {
+                brew_functions_scalar::family_signature::definitions()[at].properties()
+            }
+            Shape::Nested(at) => brew_functions_nested::signature::definitions()[at].properties(),
+            Shape::Aggregate(at) => {
+                brew_functions_aggregate::signature::definitions()[at].properties()
+            }
+            Shape::Window(at) => brew_functions_window::signature::definitions()[at].properties(),
+            _ => brew_functions_scalar::properties::named(self.name),
+        };
+        if self.kind != FunctionKind::Scalar {
+            properties.errors = brew_expr::function::ErrorBehavior::ExecutionOnly;
+        }
+        properties
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1582,6 +1486,7 @@ mod tests {
             .chain(brew_functions_scalar::family_signature::ALIASES)
             .chain(brew_functions_nested::signature::ALIASES)
             .chain(brew_functions_aggregate::signature::ALIASES)
+            .chain(brew_functions_window::signature::ALIASES)
         {
             assert_eq!(canonical(alias), *real);
             assert_eq!(canonical(&alias.to_uppercase()), *real);
@@ -1601,6 +1506,7 @@ mod tests {
             .chain(brew_functions_scalar::family_signature::ALIASES)
             .chain(brew_functions_nested::signature::ALIASES)
             .chain(brew_functions_aggregate::signature::ALIASES)
+            .chain(brew_functions_window::signature::ALIASES)
         {
             assert!(
                 entries().any(|entry| entry.name == *real),
@@ -1969,7 +1875,9 @@ mod tests {
                         }
                     }
                     Shape::Migrated(at)
-                        if brew_functions_scalar::signature::definitions()[at].bit_string() =>
+                        if brew_functions_scalar::signature::definitions()[at]
+                            .shape
+                            .bit_string() =>
                     {
                         arguments = match entry.name {
                             "bit_position" => vec![LogicalType::Bit; count],

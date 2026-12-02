@@ -4,7 +4,7 @@ The scalar implementation package owns text/regex, temporal/time-zone, JSON and 
 
 ## Ownership
 
-family_signature.rs owns 188 migrated signature definitions, arities, aliases, declared catalog shapes, overload rules and mismatch candidates. The legacy brew-functions facade reads that metadata for the existing binder and duckdb_functions consumers. PostgreSQL SQL overloads still resolve through pg_proc; implementation components own prosrc computations, strictness and error behavior. Definitions derive source volatility from the pinned PostgreSQL declarations, preserving the execution-stage errors of stable builders and formatters.
+family_signature.rs supplies the 188 migrated declarations and their family rules through expr's shared FunctionDefinition/Arity mechanism, along with aliases, declared catalog shapes and mismatch candidates. The legacy brew-functions facade reads that metadata for the existing binder and duckdb_functions consumers. PostgreSQL SQL overloads still resolve through pg_proc; implementation components own prosrc computations, strictness and error behavior. Definitions derive source volatility from the pinned PostgreSQL declarations, preserving the execution-stage errors of stable builders and formatters.
 
 TextDefinition, TemporalDefinition and JsonDefinition select the final cast argument/result types and their ScalarFunction implementation. PostgreSQL definitions select the component callback and its NULL rules at binding. Numeric/temporal operator assembly chooses the appropriate owner before execution. A function callback runs once per batch; it performs no registry or catalog lookup inside the row loop.
 
@@ -21,7 +21,7 @@ Value hashing is shared common computation; aggregate Sketch state remains with 
 
 ## Preparation and physical execution
 
-Recipe belongs to scalar implementations. ScalarFunction.prepare receives literal operands once when the vector evaluator is built. Registration::prepared retains identity, version and descriptor, and verifies that preparation preserves compiled admission capabilities. Functions without preparation state retain their original bound implementation.
+Recipe belongs to scalar implementations. ScalarFunction.prepare receives ScalarPrepareArgs with literals, final types and the return field once when the vector evaluator is built. Registration::prepared retains identity, version and descriptor, and verifies that preparation preserves compiled admission capabilities. Functions without preparation state retain their original bound implementation.
 
 LIKE and regex patterns retain executor-local prepared state. Invalid patterns stay unprepared so an unreachable CASE arm does not raise an earlier error. Native string readers, flat and dictionary mappings, validity masks, constant-batch shortcuts, typed date loops and counted value fallbacks retain their existing behavior. Zero-argument JSON builders expand to the explicit batch row count.
 
@@ -56,3 +56,5 @@ The runtime candidate f333b472a01a97b14ea9f88f0803d1458e69e996 passed cargo xtas
 The [measurement record](perf/192-scalar-context.md) contains the complete default and compiled/direct ClickBench 43-query and TPC-H SF10 22-query comparisons, repaired survivor-filter regression, original-prefix controls, paired profiles, binary/source identities and remaining positive per-query differences. Documentation-only delivery changes retain measured release byte identity. Remote CI is user-waived and unverified; performance acceptance remains separate from the passing functional gate.
 
 Interval field arithmetic, floating digit rendering and overflow diagnostics are shared functions-common algorithms. SQL formatting wrappers remain scalar; temporal aggregate signatures and states belong to [aggregate implementations](27-aggregate-functions.md).
+
+[Shared function contracts](30-function-contracts.md) specify common declaration properties, literal-aware JSON path return typing and borrowed ScalarFunctionArgs.

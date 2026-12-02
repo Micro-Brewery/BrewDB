@@ -329,8 +329,7 @@ struct RangeTag(Option<&'static str>);
 impl brew_expr::function::ScalarFunction for RangeTag {
     fn evaluate(
         &self,
-        _arguments: &[&brew_vector::Vector],
-        _rows: usize,
+        _arguments: brew_expr::function::ScalarFunctionArgs<'_>,
     ) -> brew_common::Result<brew_vector::Vector> {
         Err(brew_common::Error::internal("range analysis must not execute a callback"))
     }

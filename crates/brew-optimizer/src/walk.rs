@@ -25,7 +25,7 @@
 use brew_common::LogicalType;
 use brew_plan::{Arm, ColumnBinding, Expr, ExprRef, JoinKind, Node, NodeRef, Plan, Slice, SortKey};
 
-use brew_bind::fold::volatile_function;
+use brew_functions::evaluation::volatile_function;
 
 /// Rebuilds the tree under `at` bottom up, giving `step` the chance to put something above each node.
 ///
@@ -503,36 +503,7 @@ pub(crate) fn node_columns(
 /// Copying is where it matters. A pass that moves an expression somewhere else is fine either way,
 /// and a pass that writes it down twice has turned one call into two.
 pub fn volatile(plan: &Plan, expr: ExprRef) -> bool {
-    match *plan.expr(expr) {
-        Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => false,
-        Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => volatile(plan, input),
-        Expr::Compare { left, right, .. } => volatile(plan, left) || volatile(plan, right),
-        Expr::Conjunction { children, .. } => any_volatile(plan, children),
-        Expr::Function { name, args } => {
-            plan.function_volatile(name)
-                || volatile_function(plan.string(name))
-                || any_volatile(plan, args)
-        }
-        Expr::Aggregate { args, filter, .. } => {
-            any_volatile(plan, args) || filter.is_some_and(|inner| volatile(plan, inner))
-        }
-        Expr::Window { args, filter, order, .. } => {
-            any_volatile(plan, args)
-                || filter.is_some_and(|inner| volatile(plan, inner))
-                || plan.sort_key_list(order).iter().any(|key| volatile(plan, key.expr))
-        }
-        Expr::Case { arms, otherwise } => {
-            plan.arm_list(arms)
-                .iter()
-                .any(|arm| volatile(plan, arm.when) || volatile(plan, arm.then))
-                || otherwise.is_some_and(|inner| volatile(plan, inner))
-        }
-    }
-}
-
-/// Whether any expression in the run is volatile.
-fn any_volatile(plan: &Plan, slice: Slice) -> bool {
-    plan.expr_list(slice).iter().any(|&expr| volatile(plan, expr))
+    brew_functions::evaluation::volatile(plan, expr)
 }
 
 /// Whether the value for a row is decided by that row on its own.

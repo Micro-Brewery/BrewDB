@@ -8,19 +8,44 @@ pub fn base_name(name: &str) -> &str {
     let name = name.strip_suffix(crate::EXPORTED).unwrap_or(name);
     name.split_once(" ORDER BY ").map_or(name, |(base, _)| base)
 }
+/// Decode the native spelling once at the binder boundary. No string options enter expr.
+pub fn native_options(
+    name: &str,
+    argument_count: usize,
+) -> Result<brew_expr::function::AggregateOptions> {
+    let export_state = name.ends_with(crate::EXPORTED);
+    let name = name.strip_suffix(crate::EXPORTED).unwrap_or(name);
+    let (arguments, order) = match crate::aggregate::split_ordered(name) {
+        Some((_, arguments, order)) => (arguments, order),
+        None if name.contains(" ORDER BY ") => {
+            return Err(brew_common::Error::internal("invalid native aggregate ordering"));
+        }
+        None => (argument_count, Vec::new()),
+    };
+    if arguments > argument_count || order.iter().any(|key| key.column >= argument_count) {
+        return Err(brew_common::Error::internal(
+            "aggregate ordering references a missing argument",
+        ));
+    }
+    Ok(brew_expr::function::AggregateOptions { arguments, order, export_state })
+}
+pub(crate) fn native_name(name: &str, options: &brew_expr::function::AggregateOptions) -> String {
+    let mut name = if options.order.is_empty() {
+        name.to_owned()
+    } else {
+        crate::ordered_name(name, options.arguments, &options.order)
+    };
+    if options.export_state {
+        name.push_str(crate::EXPORTED);
+    }
+    name
+}
 /// Install aggregate factories, including dialect/lowering names selected by the binder.
 pub fn register_all(registry: &mut FunctionRegistry) -> Result<()> {
     for definition in crate::signature::definitions() {
-        let names = std::iter::once(definition.name)
-            .chain(
-                crate::signature::ALIASES
-                    .iter()
-                    .filter(|(_, canonical)| *canonical == definition.name)
-                    .map(|(alias, _)| *alias),
-            )
-            .collect::<Vec<_>>();
-        registry.register_aggregate_factory(
-            &names,
+        registry.register_aggregate_definition(
+            definition.name,
+            crate::signature::ALIASES,
             Arc::new(crate::definition::Definition { name: definition.name }),
         )?;
     }
@@ -35,14 +60,7 @@ pub fn register_all(registry: &mut FunctionRegistry) -> Result<()> {
 /// Standalone binder use receives the same definitions as engine assembly, with no engine state.
 pub fn builtin_functions() -> Result<FunctionView> {
     static VIEW: OnceLock<FunctionView> = OnceLock::new();
-    if let Some(view) = VIEW.get() {
-        return Ok(view.clone());
-    }
-    let mut registry = FunctionRegistry::default();
-    register_all(&mut registry)?;
-    let view = registry.view();
-    let _ = VIEW.set(view.clone());
-    Ok(VIEW.get().cloned().unwrap_or(view))
+    FunctionView::builtin(&VIEW, register_all)
 }
 const INTERNAL: &[&str] = &[
     "min_top",
