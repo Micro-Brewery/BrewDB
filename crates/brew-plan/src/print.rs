@@ -18,12 +18,12 @@ use std::fmt::{self, Write};
 use brew_common::LogicalType;
 use brew_common::Value;
 
-use crate::expr::Expr;
 use crate::node::{
     Bound, BuildSide, Node, Share, WindowBound, WindowExclude, WindowFrame, WindowUnit,
 };
 use crate::plan::Plan;
 use crate::{ExprRef, NodeRef, Slice};
+use brew_expr::Expr;
 
 /// Names that mean something in an expression, which a function of the same name has to be quoted
 /// to get past. The reader looks for these unquoted and only unquoted, so `"cast"(x)` is a call to

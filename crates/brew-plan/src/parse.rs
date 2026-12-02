@@ -15,13 +15,13 @@ use std::ops::Range;
 
 use brew_common::{Error, Field, LogicalType, Result, Value};
 
-use crate::expr::{Arm, ColumnBinding, CompareOp, ConjunctionOp, Expr, SortKey};
 use crate::node::{
     Bound, BuildSide, JoinKind, Node, SetOpKind, Share, WindowBound, WindowExclude, WindowFrame,
     WindowUnit,
 };
 use crate::plan::Plan;
 use crate::{ExprRef, NodeRef, Slice};
+use brew_expr::{Arm, ColumnBinding, CompareOp, ConjunctionOp, Expr, SortKey};
 
 impl Plan {
     /// Reads a plan back from its textual form.

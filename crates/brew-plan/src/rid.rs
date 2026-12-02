@@ -254,12 +254,12 @@ mod tests {
 
     use super::{Carried, rids_of};
     use crate::Slice;
-    use crate::expr::{ColumnBinding, Expr};
     use crate::node::{
         Bound, BuildSide, JoinKind, Node, SetOpKind, Share, WindowBound, WindowExclude,
         WindowFrame, WindowUnit,
     };
     use crate::plan::Plan;
+    use brew_expr::{ColumnBinding, Expr};
 
     /// A scan of two integer columns bound against `index`.
     fn scan(plan: &mut Plan, index: u32) -> u32 {
