@@ -46,7 +46,9 @@ The failure mode being avoided is a crate tree that looks modular and is not: fo
 
 **Optimization and planning.**
 
-`brew-plan`, the logical and physical plan representations, their textual forms, and Substrait conversion. The one walk that decides what shape a plan runs as is here too, which is both where it breaks into pipelines and what each operator is numbered, because the executor builds from it and `EXPLAIN` prints it, and a rule with two implementations of it is a printed plan that stops matching the one that ran.
+`brew-plan` owns the bound logical relation tree, its textual form, relational validation and the existing Shape mapping for operator/pipeline identities. It embeds the common expression arena. Physical input slots are rejected at logical optimization entry points.
+
+`brew-physical-plan` owns the shared Schema, Scan/Filter/Project descriptors, operator-scoped expression input bindings, layout validation and physical/logical source mapping at rank 10. `brew-physical-planner` selects this initial family at rank 12 through a narrow source resolver and existing predicate analysis. Both crates remain independent of catalog, native, engine and concrete execution backends. [Physical scan/filter/project planning](31-physical-scan-filter-project.md) specifies implemented coverage and remaining adapters.
 
 `brew-optimizer`, the rewrite passes, cardinality estimation, join ordering, RPT, layout adaptation. Each pass is a module with a uniform interface, which is what makes document 9.1's per-pass disabling and document 14.2's automatic bisection possible.
 
@@ -54,7 +56,7 @@ The failure mode being avoided is a crate tree that looks modular and is not: fo
 
 `brew-pipeline`, the push operator interface, the pipeline, and the single threaded driver. Source, stream and sink, the four reasons an operator can be blocked, the one pull adapter at the root of the query, and the instrumentation shim that wraps an operator of any of the three kinds so that measuring one is not something an operator can forget to do. Rank 4, because it is plumbing over chunks and knows nothing about a schema, a plan or a binding, which is what lets an operator be tested with a source made of two literal chunks and no planner anywhere in the picture. Depends on `brew-common`, `brew-vector` and `brew-metrics`.
 
-`brew-exec`, operators, morsels, the scheduler, hash tables, sorting, spilling. It is also where the shim gets put around every operator, because building the tree is the one walk that sees all of them. The id and the pipeline number an operator reports under are not decided here, they are read off the shape `brew-plan` works out, so that `EXPLAIN` can print an operator's number without building it.
+`brew-exec` owns vectorized operators, preparation, sorting and spilling at rank 13. Stored Scan/Filter/Project fragments consume the common physical choice and input layouts, then prepare the original runtime objects and state. Other families retain their existing builders during migration. The instrumentation shim and operator/pipeline IDs continue to use the Shape mapping from brew-plan. The public brew_exec::Schema path re-exports the shared physical layout.
 
 `brew-qc-ir` and the other `brew-qc-*` crates, the compiled engine of `docs/specs/compiler/`. Their ranks and what each may depend on are in `docs/specs/compiler/19-crate-layout.md`. They replace `brew-ir` and `brew-jit`, which were nine line scaffolds for the four tier design of document 8.
 
