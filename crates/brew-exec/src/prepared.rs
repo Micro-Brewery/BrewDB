@@ -2984,7 +2984,11 @@ mod tests {
             rows: Arc<AtomicUsize>,
         }
         impl ScalarFunction for ObservedLike {
-            fn evaluate(&self, arguments: &[&Vector], rows: usize) -> brew_common::Result<Vector> {
+            fn evaluate(
+                &self,
+                call: brew_expr::function::ScalarFunctionArgs<'_>,
+            ) -> brew_common::Result<Vector> {
+                let brew_expr::function::ScalarFunctionArgs { arguments, rows, .. } = call;
                 self.rows.fetch_add(rows, Ordering::Relaxed);
                 brew_kernels::call("~~", arguments, &LogicalType::Boolean, None)
             }

@@ -2,8 +2,8 @@
 use brew_common::advisory::{Key, Level, Locks, Mode, Request};
 use brew_common::{LogicalType, Result, Value};
 use brew_expr::function::{
-    ErrorBehavior, FunctionDescriptor, FunctionRegistry, NullBehavior, ScalarBindContext,
-    ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Signature, Volatility,
+    FunctionDescriptor, FunctionRegistry, NullBehavior, ScalarBindContext, ScalarFunction,
+    ScalarFunctionBinding, ScalarFunctionFactory, Signature,
 };
 use brew_vector::Vector;
 use std::sync::Arc;
@@ -112,11 +112,7 @@ impl ScalarFunctionFactory for Advisory {
             signature.arguments.clone(),
             signature.returns.clone(),
         );
-        descriptor.volatility = Volatility::Volatile;
-        descriptor.side_effects = true;
-        descriptor.parallel_safe = false;
-        descriptor.retry_safe = false;
-        descriptor.errors = ErrorBehavior::ExecutionOnly;
+        crate::properties::named(self.name).apply(&mut descriptor);
         descriptor.null_behavior = NullBehavior::Strict;
         let timeout = brew_common::guc::find("lock_timeout").map(|p| pg.settings.setting(p));
         let timeout = match timeout {
@@ -141,7 +137,9 @@ impl ScalarFunction for BoundAdvisory {
     fn handles_strict_nulls(&self) -> bool {
         true
     }
-    fn evaluate(&self, keys: &[&Vector], rows: usize) -> Result<Vector> {
+    fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
+        let keys = call.arguments;
+        let rows = call.rows;
         let returns = match self.action {
             Action::Try(..) | Action::Unlock(_) => LogicalType::Boolean,
             Action::Lock(..) | Action::UnlockAll => LogicalType::Varchar,

@@ -96,7 +96,9 @@ impl Function {
     }
 }
 impl ScalarFunction for Function {
-    fn evaluate(&self, args: &[&Vector], rows: usize) -> Result<Vector> {
+    fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
+        let args = call.arguments;
+        let rows = call.rows;
         if rows == 0 {
             return Vector::from_values(self.returns.clone(), &[]);
         }

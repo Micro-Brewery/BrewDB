@@ -22,7 +22,7 @@
 //! the same thing and it is the only safe rule: an optimizer that can turn a query that returns rows
 //! into a query that returns an error is an optimizer that changes answers.
 //!
-//! A volatile function is not folded. There are none in brew yet, so [`VOLATILE`] is a list of names
+//! A volatile function is not folded. [`VOLATILE`] is the shared compatibility list of names
 //! nothing answers to, and that is on purpose. The day `random()` lands, a pass that folded it would
 //! give every row the same number, and the version of that list that grows at the same time as the
 //! function is the version where somebody has to remember. The list lives in `brew-bind` with the
@@ -40,9 +40,9 @@
 
 use std::collections::HashMap;
 
-pub use brew_bind::fold::VOLATILE;
-use brew_bind::fold::value_of;
 use brew_common::{LogicalType, Result, Value};
+pub use brew_functions::evaluation::VOLATILE;
+use brew_functions::evaluation::value_of;
 use brew_plan::{CompareOp, ConjunctionOp, Expr, ExprRef, Node, NodeRef, Plan, Slice, SortKey};
 
 use crate::pass::{Context, Pass, top_down};

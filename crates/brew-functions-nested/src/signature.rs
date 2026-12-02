@@ -1,7 +1,8 @@
 //! Definitions and overload rules owned by collection and nested-type implementations.
 use crate::subscript::STEPPED_STRING;
 use brew_common::{Error, LogicalType, Result};
-use brew_expr::function::Signature;
+pub use brew_expr::function::Arity;
+use brew_expr::function::{DeclarationRule, Signature, SignatureRule};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fixed {
     Boolean,
@@ -20,35 +21,6 @@ pub enum Fixed {
     Blob,
     Variant,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Arity {
-    Exactly(usize),
-    Between(usize, Option<usize>),
-    OneOf(&'static [usize]),
-}
-
-impl Arity {
-    const fn exactly(count: usize) -> Self {
-        Self::Exactly(count)
-    }
-
-    const fn between(least: usize, most: usize) -> Self {
-        Self::Between(least, Some(most))
-    }
-
-    const fn at_least(least: usize) -> Self {
-        Self::Between(least, None)
-    }
-
-    fn accepts(self, count: usize) -> bool {
-        match self {
-            Self::Exactly(wanted) => count == wanted,
-            Self::Between(least, most) => count >= least && most.is_none_or(|most| count <= most),
-            Self::OneOf(counts) => counts.contains(&count),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
     ArrayFolded,
@@ -75,13 +47,7 @@ pub enum Shape {
     Sorted,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Definition {
-    pub name: &'static str,
-    pub arity: Arity,
-    pub shape: Shape,
-    pub numeric_only: bool,
-}
+pub type Definition = brew_expr::function::FunctionDefinition<Shape>;
 type Entry = Definition;
 pub fn definitions() -> &'static [Definition] {
     DEFINITIONS
@@ -947,10 +913,10 @@ const NULL_LIST: &str = "\"NULL\"[]";
 const ANY_LIST: &str = "ANY[]";
 pub fn resolve(at: usize, arguments: &[LogicalType]) -> Result<Signature> {
     let entry = DEFINITIONS.get(at).ok_or_else(|| Error::internal("unknown nested signature"))?;
+    entry.resolve(arguments)
+}
+fn resolve_definition(entry: &Definition, arguments: &[LogicalType]) -> Result<Signature> {
     let name = entry.name;
-    if !entry.arity.accepts(arguments.len()) {
-        return Err(no_match(name, arguments));
-    }
     if name == "contains"
         && matches!(arguments.first(), Some(LogicalType::List(_) | LogicalType::Array(..)))
     {
@@ -1253,31 +1219,17 @@ pub fn resolve(at: usize, arguments: &[LogicalType]) -> Result<Signature> {
     };
     Ok(Signature { arguments: cast_to, returns })
 }
-impl Definition {
-    pub fn counts(&self) -> Vec<usize> {
-        match self.arity {
-            Arity::Exactly(n) => vec![n],
-            Arity::Between(a, Some(b)) => (a..=b).collect(),
-            Arity::Between(0, None) => vec![0, 1],
-            Arity::Between(a, None) => vec![a],
-            Arity::OneOf(ns) => ns.to_vec(),
-        }
+impl DeclarationRule for Shape {
+    fn declared(&self, count: usize) -> (Vec<&'static str>, &'static str) {
+        self.catalog_types(count)
     }
-    pub fn open(&self) -> bool {
-        matches!(self.arity, Arity::Between(_, None))
-    }
-    pub fn computes_variant(&self) -> bool {
-        matches!(self.shape, Shape::Exact(..) | Shape::Counted | Shape::Extracted)
+    fn computes_variant(&self) -> bool {
+        matches!(*self, Shape::Exact(..) | Shape::Counted | Shape::Extracted)
     }
 }
 
-impl Definition {
-    pub fn declared(&self, count: usize) -> (Vec<&'static str>, &'static str) {
-        self.shape.declared(count)
-    }
-}
 impl Shape {
-    fn declared(self, count: usize) -> (Vec<&'static str>, &'static str) {
+    fn catalog_types(self, count: usize) -> (Vec<&'static str>, &'static str) {
         let all = |name: &'static str| vec![name; count];
         let leading = |taken: usize, first: &'static str, rest: &'static str| {
             (0..count).map(|at| if at < taken { first } else { rest }).collect::<Vec<_>>()
@@ -1350,5 +1302,11 @@ impl Fixed {
             Self::Blob => LogicalType::Blob,
             Self::Variant => LogicalType::Variant,
         }
+    }
+}
+
+impl SignatureRule for Shape {
+    fn resolve(&self, definition: &Definition, arguments: &[LogicalType]) -> Result<Signature> {
+        resolve_definition(definition, arguments)
     }
 }

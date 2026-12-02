@@ -44,7 +44,7 @@ fn aliases_share_a_lease_and_old_views_keep_their_own_version() {
     drop(view);
     let mut row = context(2, 4);
     row.position.dense_rank = 2;
-    assert_eq!(canonical.window().unwrap().evaluate_frame(&[], &row).unwrap(), Value::BigInt(2));
+    assert_eq!(canonical.evaluate_window_frame(&[], &row).unwrap(), Value::BigInt(2));
 }
 
 #[test]
@@ -63,27 +63,21 @@ fn value_selection_obeys_the_supplied_order_exclusions_and_null_policy() {
     let counts = Vector::constant(LogicalType::BigInt, Value::BigInt(2), 4);
     let mut row = context(0, 4);
     row.frame = WindowFrame::Selected(&[3, 1, 2]);
-    assert_eq!(
-        function.window().unwrap().evaluate_frame(&[&values, &counts], &row).unwrap(),
-        Value::Null
-    );
+    assert_eq!(function.evaluate_window_frame(&[&values, &counts], &row).unwrap(), Value::Null);
     row.ignore_nulls = true;
     assert_eq!(
-        function.window().unwrap().evaluate_frame(&[&values, &counts], &row).unwrap(),
+        function.evaluate_window_frame(&[&values, &counts], &row).unwrap(),
         Value::BigInt(30)
     );
     let zero = Vector::constant(LogicalType::BigInt, Value::BigInt(0), 4);
-    assert_eq!(
-        function.window().unwrap().evaluate_frame(&[&values, &zero], &row).unwrap(),
-        Value::Null
-    );
+    assert_eq!(function.evaluate_window_frame(&[&values, &zero], &row).unwrap(), Value::Null);
     row.rules = FunctionRules::Postgres;
     assert_eq!(
-        function.window().unwrap().evaluate_frame(&[&values, &zero], &row).unwrap_err().message(),
+        function.evaluate_window_frame(&[&values, &zero], &row).unwrap_err().message(),
         "argument of nth_value must be greater than zero"
     );
     let wrong_type = Vector::constant(LogicalType::Integer, Value::Integer(2), 4);
-    assert!(function.window().unwrap().evaluate_frame(&[&values, &wrong_type], &row).is_err());
+    assert!(function.evaluate_window_frame(&[&values, &wrong_type], &row).is_err());
 }
 
 #[test]
@@ -106,17 +100,17 @@ fn shifts_preserve_null_offsets_defaults_and_extreme_negative_offsets() {
     let mut row = context(0, 3);
     row.ignore_nulls = true;
     assert_eq!(
-        function.window().unwrap().evaluate_frame(&[&values, &offsets, &defaults], &row).unwrap(),
+        function.evaluate_window_frame(&[&values, &offsets, &defaults], &row).unwrap(),
         Value::BigInt(30)
     );
     row.row = 1;
     assert_eq!(
-        function.window().unwrap().evaluate_frame(&[&values, &offsets, &defaults], &row).unwrap(),
+        function.evaluate_window_frame(&[&values, &offsets, &defaults], &row).unwrap(),
         Value::Null
     );
     row.row = 2;
     assert_eq!(
-        function.window().unwrap().evaluate_frame(&[&values, &offsets, &defaults], &row).unwrap(),
+        function.evaluate_window_frame(&[&values, &offsets, &defaults], &row).unwrap(),
         Value::BigInt(-1)
     );
 }
@@ -137,13 +131,10 @@ fn partition_fill_retains_typed_interpolation_and_empty_partitions() {
         &[Value::BigInt(0), Value::BigInt(1), Value::BigInt(2)],
     )
     .unwrap();
-    let result = function.window().unwrap().evaluate_partition(&[&values], &keys).unwrap().unwrap();
+    let result = function.evaluate_window_partition(&[&values], &keys).unwrap().unwrap();
     assert_eq!(result.value_at(1), Value::BigInt(20));
     let empty = Vector::from_values(LogicalType::BigInt, &[]).unwrap();
-    assert_eq!(
-        function.window().unwrap().evaluate_partition(&[&empty], &empty).unwrap().unwrap().len(),
-        0
-    );
+    assert_eq!(function.evaluate_window_partition(&[&empty], &empty).unwrap().unwrap().len(), 0);
 }
 
 #[test]

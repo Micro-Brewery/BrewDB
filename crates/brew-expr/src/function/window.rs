@@ -50,16 +50,26 @@ pub struct WindowContext<'a> {
     pub ignore_nulls: bool,
     pub rules: FunctionRules,
 }
-/// Dedicated window implementation. Native builtins may lower once to their typed computation;
-/// arbitrary extension executor admission is separate from definition/registration.
+/// A selected frame uses the operator's existing peer/rank/null policy context.
+#[derive(Debug)]
+pub struct WindowFunctionArgs<'a> {
+    pub arguments: &'a [&'a Vector],
+    pub rows: usize,
+    pub return_field: super::ReturnField<'a>,
+    pub context: &'a WindowContext<'a>,
+}
+/// A whole partition, such as fill; it does not require a fabricated per-row frame.
+#[derive(Debug)]
+pub struct WindowPartitionArgs<'a> {
+    pub arguments: &'a [&'a Vector],
+    pub rows: usize,
+    pub return_field: super::ReturnField<'a>,
+    pub order: &'a Vector,
+}
+/// Dedicated window implementation. Native builtins may lower once to their typed computation.
 pub trait WindowFunction: Debug + Send + Sync {
-    fn evaluate_frame(&self, arguments: &[&Vector], context: &WindowContext<'_>) -> Result<Value>;
-    /// A partition-wide implementation, such as fill. Called once before per-row evaluation.
-    fn evaluate_partition(
-        &self,
-        _arguments: &[&Vector],
-        _order: &Vector,
-    ) -> Result<Option<Vector>> {
+    fn evaluate_frame(&self, arguments: WindowFunctionArgs<'_>) -> Result<Value>;
+    fn evaluate_partition(&self, _arguments: WindowPartitionArgs<'_>) -> Result<Option<Vector>> {
         Ok(None)
     }
     fn builtin_lowering(&self) -> Option<&str> {

@@ -1,6 +1,9 @@
 //! The batch execution contract for scalar implementations.
 
-use super::{FunctionDescriptor, Signature};
+use super::{
+    FunctionBindArgs, FunctionDescriptor, ResolvedSignature, ScalarFunctionArgs, ScalarPrepareArgs,
+    Signature,
+};
 use brew_common::Result;
 use brew_vector::Vector;
 use std::fmt::Debug;
@@ -23,6 +26,16 @@ pub trait ScalarFunctionFactory: Debug + Send + Sync {
     fn resolve(&self, _arguments: &[brew_common::LogicalType]) -> Result<Option<Signature>> {
         Ok(None)
     }
+    /// Rich return-field inference. Family implementations can inspect literal and null facts.
+    fn resolve_field(&self, arguments: FunctionBindArgs<'_>) -> Result<Option<ResolvedSignature>> {
+        arguments.validate()?;
+        self.resolve(arguments.types).map(|signature| {
+            signature.map(|signature| ResolvedSignature {
+                signature,
+                nullability: super::Nullability::Unknown,
+            })
+        })
+    }
     /// Select the final signature, or return None for an overload owned by another family.
     fn bind(&self, signature: &Signature) -> Result<Option<ScalarFunctionBinding>>;
     /// Bind call/session resources without putting them in the signature cache or SQL arguments.
@@ -44,19 +57,9 @@ pub struct ScalarFunctionBinding {
 
 /// A scalar implementation is called once per batch, including constant batches.
 pub trait ScalarFunction: Debug + Send + Sync {
-    fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector>;
-    /// Optional lazy diagnostics; existing extension implementations retain evaluate unchanged.
-    fn evaluate_written(
-        &self,
-        arguments: &[&Vector],
-        rows: usize,
-        _written: Written<'_>,
-    ) -> Result<Vector> {
-        self.evaluate(arguments, rows)
-    }
-    /// Prepare literal-dependent state once per executor. Invalid literals must remain deferred
-    /// to evaluation so unreachable CASE arms retain their original error stage.
-    fn prepare(&self, _literals: &[Option<brew_common::Value>]) -> Option<Arc<dyn ScalarFunction>> {
+    fn evaluate(&self, arguments: ScalarFunctionArgs<'_>) -> Result<Vector>;
+    /// Prepare literal-dependent state without evaluating unreachable expressions.
+    fn prepare(&self, _arguments: ScalarPrepareArgs<'_>) -> Option<Arc<dyn ScalarFunction>> {
         None
     }
     /// Implementations with native validity loops may enforce Strict themselves. The default

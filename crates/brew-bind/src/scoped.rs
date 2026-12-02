@@ -20,12 +20,14 @@ impl Binder<'_> {
             returns: returns.clone(),
         };
         let base = brew_functions_aggregate::registration::base_name(name);
+        let options =
+            brew_functions_aggregate::registration::native_options(name, arguments.len())?;
         // A standalone caller may provide only extension/scalar registrations. Preserve its
         // access to builtin aggregates while still retaining the aggregate owner's typed lease.
-        let selected = match functions.bind_aggregate(base, &signature, name)? {
+        let selected = match functions.bind_aggregate(base, &signature, &options)? {
             Some(selected) => selected,
             None => brew_functions_aggregate::builtin_functions()?
-                .bind_aggregate(base, &signature, name)?
+                .bind_aggregate(base, &signature, &options)?
                 .ok_or_else(|| {
                     Error::internal(format!("no aggregate implementation for {name}"))
                 })?,

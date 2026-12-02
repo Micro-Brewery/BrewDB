@@ -107,7 +107,7 @@ pub fn ordered_name(inner: &str, arguments: usize, keys: &[StateKey]) -> String 
 
 /// The plain name, the number of arguments and the sort keys of a name [`ordered_name`] made, or
 /// `None` for any other name.
-fn split_ordered(name: &str) -> Option<(&str, usize, Vec<StateKey>)> {
+pub(crate) fn split_ordered(name: &str) -> Option<(&str, usize, Vec<StateKey>)> {
     let (inner, keys) = name.split_once(" ORDER BY ")?;
     let (keys, arguments) = keys.rsplit_once(" AFTER ")?;
     let keys = keys

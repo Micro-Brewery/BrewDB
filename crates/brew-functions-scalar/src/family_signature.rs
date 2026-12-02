@@ -1,6 +1,7 @@
 //! Signatures owned by text, temporal, JSON and scoped scalar definitions.
 use brew_common::{Error, Field, LogicalType, Result};
-use brew_expr::function::Signature;
+pub use brew_expr::function::Arity;
+use brew_expr::function::{DeclarationRule, Signature, SignatureRule};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fixed {
     Boolean,
@@ -83,39 +84,6 @@ impl Fixed {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Arity {
-    Exactly(usize),
-    Between(usize, Option<usize>),
-    OneOf(&'static [usize]),
-}
-
-impl Arity {
-    const fn exactly(count: usize) -> Self {
-        Self::Exactly(count)
-    }
-
-    const fn between(least: usize, most: usize) -> Self {
-        Self::Between(least, Some(most))
-    }
-
-    const fn at_least(least: usize) -> Self {
-        Self::Between(least, None)
-    }
-
-    const fn one_of(counts: &'static [usize]) -> Self {
-        Self::OneOf(counts)
-    }
-
-    fn accepts(self, count: usize) -> bool {
-        match self {
-            Self::Exactly(wanted) => count == wanted,
-            Self::Between(least, most) => count >= least && most.is_none_or(|most| count <= most),
-            Self::OneOf(counts) => counts.contains(&count),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub enum Shape {
     AnyTo(Fixed),
@@ -131,13 +99,7 @@ pub enum Shape {
     WidenedTogether(Fixed, Fixed),
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Definition {
-    pub name: &'static str,
-    pub arity: Arity,
-    pub shape: Shape,
-    pub numeric_only: bool,
-}
+pub type Definition = brew_expr::function::FunctionDefinition<Shape>;
 type Entry = Definition;
 pub fn definitions() -> &'static [Definition] {
     DEFINITIONS
@@ -1995,10 +1957,10 @@ fn leading(count: usize, first: Fixed, arguments: &[LogicalType]) -> Vec<Logical
 
 pub fn resolve(at: usize, arguments: &[LogicalType]) -> Result<Signature> {
     let entry = &DEFINITIONS[at];
+    entry.resolve(arguments)
+}
+fn resolve_definition(entry: &Definition, arguments: &[LogicalType]) -> Result<Signature> {
     let name = entry.name;
-    if !entry.arity.accepts(arguments.len()) {
-        return Err(no_match(name, arguments));
-    }
     if let Some((arguments, returns)) = temporal(name, arguments) {
         return Ok(Signature { arguments, returns });
     }
@@ -2037,7 +1999,7 @@ pub fn resolve(at: usize, arguments: &[LogicalType]) -> Result<Signature> {
             .iter()
             .map(|ty| if wide(ty) { LogicalType::Double } else { ty.clone() })
             .collect::<Vec<_>>();
-        return resolve(at, &doubles).map_err(|_| no_match(name, arguments));
+        return resolve_definition(entry, &doubles).map_err(|_| no_match(name, arguments));
     }
     if entry.numeric_only && arguments.iter().any(|ty| !ty.is_numeric() && *ty != LogicalType::Null)
     {
@@ -2171,22 +2133,13 @@ pub fn resolve(at: usize, arguments: &[LogicalType]) -> Result<Signature> {
     };
     Ok(Signature { arguments: cast_to, returns })
 }
-impl Definition {
-    pub fn counts(&self) -> Vec<usize> {
-        match self.arity {
-            Arity::Exactly(n) => vec![n],
-            Arity::Between(a, Some(b)) => (a..=b).collect(),
-            Arity::Between(0, None) => vec![0, 1],
-            Arity::Between(a, None) => vec![a],
-            Arity::OneOf(ns) => ns.to_vec(),
-        }
+impl DeclarationRule for Shape {
+    fn properties(&self, name: &str) -> brew_expr::function::FunctionProperties {
+        crate::properties::named(name)
     }
-    pub fn open(&self) -> bool {
-        matches!(self.arity, Arity::Between(_, None))
-    }
-    pub fn computes_variant(&self) -> bool {
+    fn computes_variant(&self) -> bool {
         matches!(
-            self.shape,
+            *self,
             Shape::Exact(..)
                 | Shape::FixedTo(..)
                 | Shape::Widened(..)
@@ -2195,10 +2148,10 @@ impl Definition {
                 | Shape::TextThenCutoff
         )
     }
-    pub fn declared(&self, count: usize) -> (Vec<&'static str>, &'static str) {
+    fn declared(&self, count: usize) -> (Vec<&'static str>, &'static str) {
         let all = |t| vec![t; count];
         let leading = |n, t, rest| (0..count).map(|i| if i < n { t } else { rest }).collect();
-        match self.shape {
+        match *self {
             Shape::FixedTo(a, b)
             | Shape::Exact(a, b)
             | Shape::Widened(a, b)
@@ -2211,5 +2164,11 @@ impl Definition {
             Shape::Setting => (all("VARCHAR"), "ANY"),
             Shape::Constant(t) => (vec![], t.name()),
         }
+    }
+}
+
+impl SignatureRule for Shape {
+    fn resolve(&self, definition: &Definition, arguments: &[LogicalType]) -> Result<Signature> {
+        resolve_definition(definition, arguments)
     }
 }

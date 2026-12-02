@@ -1,6 +1,6 @@
 //! SQL text definitions select their batch evaluator and literal preparation together.
 use crate::prepare::Recipe;
-use brew_common::{LogicalType, Result, Value};
+use brew_common::{LogicalType, Result};
 use brew_expr::function::{
     FunctionDescriptor, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Signature,
 };
@@ -20,7 +20,7 @@ impl ScalarFunctionFactory for TextDefinition {
         crate::family_signature::definitions()
             .iter()
             .position(|d| d.name == self.name)
-            .map(|at| crate::family_signature::resolve(at, arguments))
+            .map(|at| crate::family_signature::definitions()[at].resolve(arguments))
             .transpose()
     }
     fn bind(&self, signature: &Signature) -> Result<Option<ScalarFunctionBinding>> {
@@ -33,20 +33,19 @@ impl ScalarFunctionFactory for TextDefinition {
         {
             return Ok(None);
         }
-        let mut descriptor = FunctionDescriptor::scalar(
-            self.name,
-            signature.arguments.clone(),
-            signature.returns.clone(),
-        );
-        descriptor.aliases = crate::family_signature::ALIASES
-            .iter()
-            .filter(|(_, name)| *name == self.name)
-            .map(|(alias, _)| (*alias).to_owned())
-            .collect();
-        if self.name == "error" {
-            descriptor.volatility = brew_expr::function::Volatility::Volatile;
-            descriptor.errors = brew_expr::function::ErrorBehavior::ExecutionOnly;
-        }
+        let mut descriptor =
+            match crate::family_signature::definitions().iter().find(|d| d.name == self.name) {
+                Some(definition) => definition.descriptor(
+                    brew_expr::function::FunctionKind::Scalar,
+                    signature,
+                    crate::family_signature::ALIASES,
+                ),
+                None => FunctionDescriptor::scalar(
+                    self.name,
+                    signature.arguments.clone(),
+                    signature.returns.clone(),
+                ),
+            };
         if !crate::path::is_path(self.name)
             && !self.name.starts_with("__brew_pg_")
             && !matches!(
@@ -74,12 +73,17 @@ impl ScalarFunctionFactory for TextDefinition {
     }
 }
 impl ScalarFunction for TextFunction {
-    fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector> {
+    fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
+        let arguments = call.arguments;
+        let rows = call.rows;
         crate::string::call(&self.recipe, arguments, &self.returns, rows)
     }
-    fn prepare(&self, literals: &[Option<Value>]) -> Option<Arc<dyn ScalarFunction>> {
+    fn prepare(
+        &self,
+        arguments: brew_expr::function::ScalarPrepareArgs<'_>,
+    ) -> Option<Arc<dyn ScalarFunction>> {
         Some(Arc::new(Self {
-            recipe: self.recipe.with_literals(literals)?,
+            recipe: self.recipe.with_literals(arguments.literals)?,
             returns: self.returns.clone(),
         }))
     }

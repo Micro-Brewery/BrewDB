@@ -16,17 +16,21 @@ struct ContextFunction {
 }
 impl ContextDefinition {
     fn selected(&self, signature: &Signature) -> ScalarFunctionBinding {
-        let mut descriptor = FunctionDescriptor::scalar(
-            self.name,
-            signature.arguments.clone(),
-            signature.returns.clone(),
-        );
+        let mut descriptor =
+            match crate::family_signature::definitions().iter().find(|d| d.name == self.name) {
+                Some(definition) => definition.descriptor(
+                    brew_expr::function::FunctionKind::Scalar,
+                    signature,
+                    crate::family_signature::ALIASES,
+                ),
+                None => FunctionDescriptor::scalar(
+                    self.name,
+                    signature.arguments.clone(),
+                    signature.returns.clone(),
+                ),
+            };
         if self.name == "sleep_ms" {
-            descriptor.volatility = brew_expr::function::Volatility::Volatile;
-            descriptor.side_effects = true;
-            descriptor.parallel_safe = false;
-            descriptor.retry_safe = false;
-            descriptor.errors = brew_expr::function::ErrorBehavior::ExecutionOnly;
+            crate::properties::named(self.name).apply(&mut descriptor);
         }
         ScalarFunctionBinding {
             descriptor,
@@ -50,7 +54,9 @@ impl ScalarFunctionFactory for ContextDefinition {
     }
 }
 impl ScalarFunction for ContextFunction {
-    fn evaluate(&self, args: &[&Vector], rows: usize) -> Result<Vector> {
+    fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
+        let args = call.arguments;
+        let rows = call.rows;
         if rows == 0 {
             return Vector::from_values(self.returns.clone(), &[]);
         }

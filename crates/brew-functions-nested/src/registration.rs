@@ -17,17 +17,10 @@ pub fn register_with(
     aggregate: Option<Arc<dyn ListAggregate>>,
 ) -> Result<()> {
     for (at, d) in crate::signature::definitions().iter().enumerate() {
-        let names = std::iter::once(d.name)
-            .chain(
-                crate::signature::ALIASES
-                    .iter()
-                    .filter(|(_, n)| *n == d.name)
-                    .map(|(alias, _)| *alias),
-            )
-            .collect::<Vec<_>>();
         let text = text.iter().find(|(n, _)| *n == d.name).map(|(_, f)| f.clone());
-        registry.register_scalar_factory(
-            &names,
+        registry.register_scalar_definition(
+            d.name,
+            crate::signature::ALIASES,
             Arc::new(crate::definition::Definition {
                 name: d.name,
                 signature: Some(at),

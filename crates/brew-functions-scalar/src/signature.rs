@@ -1,8 +1,8 @@
 //! Numeric signatures, aliases and diagnostic candidates owned by the scalar family.
 use brew_common::{Error, LogicalType, MAX_DECIMAL_WIDTH, Result};
-use brew_expr::function::Signature;
+use brew_expr::function::{Arity, DeclarationRule, Signature, SignatureRule};
 #[derive(Debug, Clone, Copy)]
-enum Fixed {
+pub enum Fixed {
     Double,
     Boolean,
     TinyInt,
@@ -30,7 +30,7 @@ impl Fixed {
     }
 }
 #[derive(Debug, Clone, Copy)]
-enum Rule {
+pub enum Rule {
     Promoted,
     Multiplied,
     Divided,
@@ -49,14 +49,7 @@ enum Rule {
     Bits,
 }
 
-#[derive(Debug)]
-pub struct Definition {
-    pub name: &'static str,
-    pub min: usize,
-    pub max: usize,
-    pub numeric_only: bool,
-    rule: Rule,
-}
+pub type Definition = brew_expr::function::FunctionDefinition<Rule>;
 pub fn definitions() -> &'static [Definition] {
     DEFINITIONS
 }
@@ -81,303 +74,462 @@ const ALIASES: &[(&str, &str)] = &[
     ("divide", "//"),
 ];
 const DEFINITIONS: &[Definition] = &[
-    Definition { name: "+", min: 1, max: 2, numeric_only: true, rule: Rule::PromotedWithCarry },
-    Definition { name: "-", min: 1, max: 2, numeric_only: true, rule: Rule::PromotedWithCarry },
-    Definition { name: "*", min: 2, max: 2, numeric_only: true, rule: Rule::Multiplied },
-    Definition { name: "%", min: 2, max: 2, numeric_only: true, rule: Rule::Promoted },
-    Definition { name: "/", min: 2, max: 2, numeric_only: true, rule: Rule::Slashed },
-    Definition { name: "//", min: 2, max: 2, numeric_only: true, rule: Rule::Divided },
-    Definition { name: "abs", min: 1, max: 1, numeric_only: true, rule: Rule::Promoted },
+    Definition {
+        name: "+",
+        arity: Arity::between(1, 2),
+        numeric_only: true,
+        shape: Rule::PromotedWithCarry,
+    },
+    Definition {
+        name: "-",
+        arity: Arity::between(1, 2),
+        numeric_only: true,
+        shape: Rule::PromotedWithCarry,
+    },
+    Definition {
+        name: "*",
+        arity: Arity::between(2, 2),
+        numeric_only: true,
+        shape: Rule::Multiplied,
+    },
+    Definition {
+        name: "%",
+        arity: Arity::between(2, 2),
+        numeric_only: true,
+        shape: Rule::Promoted,
+    },
+    Definition { name: "/", arity: Arity::between(2, 2), numeric_only: true, shape: Rule::Slashed },
+    Definition {
+        name: "//",
+        arity: Arity::between(2, 2),
+        numeric_only: true,
+        shape: Rule::Divided,
+    },
+    Definition {
+        name: "abs",
+        arity: Arity::between(1, 1),
+        numeric_only: true,
+        shape: Rule::Promoted,
+    },
     Definition {
         name: "sqrt",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "cbrt",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "exp",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "ln",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "log",
-        min: 1,
-        max: 2,
+        arity: Arity::between(1, 2),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "log10",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "log2",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "sin",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "cos",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "tan",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "cot",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "asin",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "acos",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "atan",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "atan2",
-        min: 2,
-        max: 2,
+        arity: Arity::between(2, 2),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "sinh",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "cosh",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "tanh",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "asinh",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "acosh",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "atanh",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "degrees",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "radians",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "even",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "gamma",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "lgamma",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "pow",
-        min: 2,
-        max: 2,
+        arity: Arity::between(2, 2),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "nextafter",
-        min: 2,
-        max: 2,
+        arity: Arity::between(2, 2),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Double),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Double),
     },
     Definition {
         name: "pi",
-        min: 0,
-        max: 0,
+        arity: Arity::between(0, 0),
         numeric_only: true,
-        rule: Rule::Constant(Fixed::Double),
+        shape: Rule::Constant(Fixed::Double),
     },
-    Definition { name: "floor", min: 1, max: 1, numeric_only: true, rule: Rule::Floored },
-    Definition { name: "ceil", min: 1, max: 1, numeric_only: true, rule: Rule::Floored },
-    Definition { name: "round", min: 1, max: 2, numeric_only: true, rule: Rule::Rounded },
-    Definition { name: "round_even", min: 2, max: 2, numeric_only: true, rule: Rule::Rounded },
+    Definition {
+        name: "floor",
+        arity: Arity::between(1, 1),
+        numeric_only: true,
+        shape: Rule::Floored,
+    },
+    Definition {
+        name: "ceil",
+        arity: Arity::between(1, 1),
+        numeric_only: true,
+        shape: Rule::Floored,
+    },
+    Definition {
+        name: "round",
+        arity: Arity::between(1, 2),
+        numeric_only: true,
+        shape: Rule::Rounded,
+    },
+    Definition {
+        name: "round_even",
+        arity: Arity::between(2, 2),
+        numeric_only: true,
+        shape: Rule::Rounded,
+    },
     Definition {
         name: "sign",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::PromotedTo(Fixed::TinyInt),
+        shape: Rule::PromotedTo(Fixed::TinyInt),
     },
     Definition {
         name: "signbit",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Boolean),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Boolean),
     },
     Definition {
         name: "isnan",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Boolean),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Boolean),
     },
     Definition {
         name: "isinf",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Boolean),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Boolean),
     },
     Definition {
         name: "isfinite",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::FixedTo(Fixed::Double, Fixed::Boolean),
+        shape: Rule::FixedTo(Fixed::Double, Fixed::Boolean),
     },
-    Definition { name: "gcd", min: 2, max: 2, numeric_only: true, rule: Rule::Whole },
-    Definition { name: "lcm", min: 2, max: 2, numeric_only: true, rule: Rule::Whole },
+    Definition { name: "gcd", arity: Arity::between(2, 2), numeric_only: true, shape: Rule::Whole },
+    Definition { name: "lcm", arity: Arity::between(2, 2), numeric_only: true, shape: Rule::Whole },
     Definition {
         name: "factorial",
-        min: 1,
-        max: 1,
+        arity: Arity::between(1, 1),
         numeric_only: true,
-        rule: Rule::Widened(Fixed::Integer, Fixed::HugeInt),
+        shape: Rule::Widened(Fixed::Integer, Fixed::HugeInt),
     },
     Definition {
         name: "binom",
-        min: 2,
-        max: 2,
+        arity: Arity::between(2, 2),
         numeric_only: true,
-        rule: Rule::Widened(Fixed::Integer, Fixed::HugeInt),
+        shape: Rule::Widened(Fixed::Integer, Fixed::HugeInt),
     },
-    Definition { name: "bit_count", min: 1, max: 1, numeric_only: true, rule: Rule::BitCounted },
-    Definition { name: "&", min: 2, max: 2, numeric_only: true, rule: Rule::Bitwise },
-    Definition { name: "|", min: 2, max: 2, numeric_only: true, rule: Rule::Bitwise },
-    Definition { name: "<<", min: 2, max: 2, numeric_only: true, rule: Rule::Bitwise },
-    Definition { name: ">>", min: 2, max: 2, numeric_only: true, rule: Rule::Bitwise },
-    Definition { name: "~", min: 1, max: 1, numeric_only: true, rule: Rule::Bitwise },
-    Definition { name: "xor", min: 2, max: 2, numeric_only: true, rule: Rule::Bitwise },
-    Definition { name: "trunc", min: 1, max: 2, numeric_only: true, rule: Rule::Rounded },
-    Definition { name: "md5", min: 1, max: 1, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "md5_number", min: 1, max: 1, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "sha1", min: 1, max: 1, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "sha256", min: 1, max: 1, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "hex", min: 1, max: 1, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "to_hex", min: 1, max: 1, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "bin", min: 1, max: 1, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "to_binary", min: 1, max: 1, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "unhex", min: 1, max: 1, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "from_hex", min: 1, max: 1, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "unbin", min: 1, max: 1, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "from_binary", min: 1, max: 1, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "encode", min: 1, max: 1, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "decode", min: 1, max: 2, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "base64", min: 1, max: 1, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "to_base64", min: 1, max: 1, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "from_base64", min: 1, max: 1, numeric_only: false, rule: Rule::Encoding },
-    Definition { name: "get_bit", min: 2, max: 2, numeric_only: false, rule: Rule::Bits },
-    Definition { name: "set_bit", min: 3, max: 3, numeric_only: false, rule: Rule::Bits },
-    Definition { name: "bit_position", min: 2, max: 2, numeric_only: false, rule: Rule::Bits },
-    Definition { name: "bitstring", min: 2, max: 2, numeric_only: false, rule: Rule::Bits },
-    Definition { name: "bit_length", min: 1, max: 1, numeric_only: false, rule: Rule::Bits },
-    Definition { name: "octet_length", min: 1, max: 1, numeric_only: false, rule: Rule::Bits },
-    Definition { name: "to_base", min: 2, max: 3, numeric_only: false, rule: Rule::Encoding },
+    Definition {
+        name: "bit_count",
+        arity: Arity::between(1, 1),
+        numeric_only: true,
+        shape: Rule::BitCounted,
+    },
+    Definition { name: "&", arity: Arity::between(2, 2), numeric_only: true, shape: Rule::Bitwise },
+    Definition { name: "|", arity: Arity::between(2, 2), numeric_only: true, shape: Rule::Bitwise },
+    Definition {
+        name: "<<",
+        arity: Arity::between(2, 2),
+        numeric_only: true,
+        shape: Rule::Bitwise,
+    },
+    Definition {
+        name: ">>",
+        arity: Arity::between(2, 2),
+        numeric_only: true,
+        shape: Rule::Bitwise,
+    },
+    Definition { name: "~", arity: Arity::between(1, 1), numeric_only: true, shape: Rule::Bitwise },
+    Definition {
+        name: "xor",
+        arity: Arity::between(2, 2),
+        numeric_only: true,
+        shape: Rule::Bitwise,
+    },
+    Definition {
+        name: "trunc",
+        arity: Arity::between(1, 2),
+        numeric_only: true,
+        shape: Rule::Rounded,
+    },
+    Definition {
+        name: "md5",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "md5_number",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "sha1",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "sha256",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "hex",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "to_hex",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "bin",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "to_binary",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "unhex",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "from_hex",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "unbin",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "from_binary",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "encode",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "decode",
+        arity: Arity::between(1, 2),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "base64",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "to_base64",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "from_base64",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
+    Definition {
+        name: "get_bit",
+        arity: Arity::between(2, 2),
+        numeric_only: false,
+        shape: Rule::Bits,
+    },
+    Definition {
+        name: "set_bit",
+        arity: Arity::between(3, 3),
+        numeric_only: false,
+        shape: Rule::Bits,
+    },
+    Definition {
+        name: "bit_position",
+        arity: Arity::between(2, 2),
+        numeric_only: false,
+        shape: Rule::Bits,
+    },
+    Definition {
+        name: "bitstring",
+        arity: Arity::between(2, 2),
+        numeric_only: false,
+        shape: Rule::Bits,
+    },
+    Definition {
+        name: "bit_length",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Bits,
+    },
+    Definition {
+        name: "octet_length",
+        arity: Arity::between(1, 1),
+        numeric_only: false,
+        shape: Rule::Bits,
+    },
+    Definition {
+        name: "to_base",
+        arity: Arity::between(2, 3),
+        numeric_only: false,
+        shape: Rule::Encoding,
+    },
 ];
 const CANDIDATES: &[(&str, &[&str])] = &[
     ("sqrt", &["sqrt(col0 DOUBLE) -> DOUBLE"]),
@@ -719,18 +871,15 @@ const CANDIDATES: &[(&str, &[&str])] = &[
         ],
     ),
 ];
-impl Definition {
+impl DeclarationRule for Rule {
     /// Preserve the old shape's eligibility for implicit VARIANT argument selection.
-    pub fn computes_variant(&self) -> bool {
-        !matches!(self.rule, Rule::PromotedTo(_) | Rule::Constant(_) | Rule::Bits)
+    fn computes_variant(&self) -> bool {
+        !matches!(*self, Rule::PromotedTo(_) | Rule::Constant(_) | Rule::Bits)
     }
 
-    pub fn bit_string(&self) -> bool {
-        matches!(self.rule, Rule::Bits)
-    }
-    pub fn declared(&self, count: usize) -> (Vec<&'static str>, &'static str) {
+    fn declared(&self, count: usize) -> (Vec<&'static str>, &'static str) {
         let all = |ty| vec![ty; count];
-        match self.rule {
+        match *self {
             Rule::Promoted | Rule::Bitwise => (all("T"), "T"),
             Rule::Multiplied | Rule::Divided | Rule::Slashed | Rule::PromotedWithCarry => {
                 (all("T"), "ANY")
@@ -751,10 +900,10 @@ impl Definition {
 }
 pub fn resolve(at: usize, arguments: &[LogicalType]) -> Result<Signature> {
     let entry = &DEFINITIONS[at];
+    entry.resolve(arguments)
+}
+fn resolve_definition(entry: &Definition, arguments: &[LogicalType]) -> Result<Signature> {
     let name = entry.name;
-    if !(entry.min..=entry.max).contains(&arguments.len()) {
-        return Err(no_match(name, arguments));
-    }
     if let Some((cast_to, returns)) =
         bignummed(name, arguments).or_else(|| numericked(name, arguments))
     {
@@ -766,13 +915,13 @@ pub fn resolve(at: usize, arguments: &[LogicalType]) -> Result<Signature> {
             .iter()
             .map(|ty| if wide(ty) { LogicalType::Double } else { ty.clone() })
             .collect::<Vec<_>>();
-        return resolve(at, &doubles).map_err(|_| no_match(name, arguments));
+        return resolve_definition(entry, &doubles).map_err(|_| no_match(name, arguments));
     }
     if entry.numeric_only && arguments.iter().any(|ty| !ty.is_numeric() && *ty != LogicalType::Null)
     {
         return Err(no_match(name, arguments));
     }
-    let (cast_to, returns) = match entry.rule {
+    let (cast_to, returns) = match entry.shape {
         Rule::Promoted => {
             let common = promote_all(name, arguments)?;
             (vec![common.clone(); arguments.len()], common)
@@ -1122,4 +1271,16 @@ pub fn bitstring(name: &str, arguments: &[LogicalType]) -> Option<(Vec<LogicalTy
         ("bitstring", [Varchar | Null, len]) if whole(len) => (vec![Varchar, Integer], Bit),
         _ => return None,
     })
+}
+
+impl SignatureRule for Rule {
+    fn resolve(&self, definition: &Definition, arguments: &[LogicalType]) -> Result<Signature> {
+        resolve_definition(definition, arguments)
+    }
+}
+
+impl Rule {
+    pub fn bit_string(self) -> bool {
+        matches!(self, Self::Bits)
+    }
 }

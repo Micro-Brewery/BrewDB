@@ -17,16 +17,19 @@ struct JsonFunction {
 }
 impl JsonDefinition {
     fn selected(&self, signature: &Signature, zone: SessionTimeZone) -> ScalarFunctionBinding {
-        let mut descriptor = FunctionDescriptor::scalar(
-            self.name,
-            signature.arguments.clone(),
-            signature.returns.clone(),
-        );
-        descriptor.aliases = crate::family_signature::ALIASES
-            .iter()
-            .filter(|(_, name)| *name == self.name)
-            .map(|(alias, _)| (*alias).to_owned())
-            .collect();
+        let mut descriptor =
+            match crate::family_signature::definitions().iter().find(|d| d.name == self.name) {
+                Some(definition) => definition.descriptor(
+                    brew_expr::function::FunctionKind::Scalar,
+                    signature,
+                    crate::family_signature::ALIASES,
+                ),
+                None => FunctionDescriptor::scalar(
+                    self.name,
+                    signature.arguments.clone(),
+                    signature.returns.clone(),
+                ),
+            };
         if signature
             .arguments
             .iter()
@@ -49,8 +52,23 @@ impl ScalarFunctionFactory for JsonDefinition {
         crate::family_signature::definitions()
             .iter()
             .position(|d| d.name == self.name)
-            .map(|at| crate::family_signature::resolve(at, arguments))
+            .map(|at| crate::family_signature::definitions()[at].resolve(arguments))
             .transpose()
+    }
+    fn resolve_field(
+        &self,
+        arguments: brew_expr::function::FunctionBindArgs<'_>,
+    ) -> Result<Option<brew_expr::function::ResolvedSignature>> {
+        arguments.validate()?;
+        let Some(mut signature) = self.resolve(arguments.types)? else { return Ok(None) };
+        if arguments.types.len() == 2 && crate::json::NAMES.contains(&self.name) {
+            signature.returns =
+                crate::return_type::json_path(self.name, arguments, signature.returns)?;
+        }
+        Ok(Some(brew_expr::function::ResolvedSignature {
+            signature,
+            nullability: brew_expr::function::Nullability::Unknown,
+        }))
     }
     fn bind(&self, signature: &Signature) -> Result<Option<ScalarFunctionBinding>> {
         Ok(Some(self.selected(signature, SessionTimeZone::default())))
@@ -92,7 +110,9 @@ impl JsonFunction {
     }
 }
 impl ScalarFunction for JsonFunction {
-    fn evaluate(&self, args: &[&Vector], rows: usize) -> Result<Vector> {
+    fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
+        let args = call.arguments;
+        let rows = call.rows;
         if rows == 0 {
             return Vector::from_values(self.returns.clone(), &[]);
         }

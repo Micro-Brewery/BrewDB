@@ -20,10 +20,12 @@ brew-seam.workspace = true
 brew-plan.workspace = true
 brew-pgtypes.workspace = true
 brew-vector.workspace = true
-brew-bind.workspace = true
 brew-catalog.workspace = true
 brew-functions.workspace = true
 brew-storage.workspace = true
+
+[dev-dependencies]
+brew-bind.workspace = true
 
 [lints]
 workspace = true

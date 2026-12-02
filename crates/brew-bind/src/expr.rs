@@ -3436,11 +3436,38 @@ impl Binder<'_> {
             if let Some(function) = self
                 .functions
                 .as_ref()
-                .map(|f| f.resolve_exact(resolved_name, &types))
+                .map(|f| {
+                    // Exact overloads need no literal reads; retain prepared parameter tracking.
+                    if let Some(function) = f.resolve_exact(resolved_name, &types)? {
+                        return Ok(Some(function));
+                    }
+                    if kind_of(resolved_name).is_some() {
+                        return Ok(None);
+                    }
+                    let literals = args
+                        .iter()
+                        .map(|&arg| match *self.plan().expr(arg) {
+                            Expr::Constant(value) => Some(self.plan().value(value).clone()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    let nullability = args
+                        .iter()
+                        .map(|&arg| brew_expr::function::expression_nullability(self.plan(), arg))
+                        .collect::<Vec<_>>();
+                    f.resolve_with(
+                        resolved_name,
+                        brew_expr::function::FunctionBindArgs {
+                            types: &types,
+                            literals: &literals,
+                            nullability: &nullability,
+                        },
+                    )
+                })
                 .transpose()?
                 .flatten()
             {
-                if function.descriptor().kind != brew_expr::function::FunctionKind::Scalar
+                if function.descriptor().kind != FunctionKind::Scalar
                     || !matches!(
                         function.implementation(),
                         brew_expr::function::FunctionImplementation::Scalar(_)
@@ -3643,33 +3670,17 @@ impl Binder<'_> {
     /// answers a list of every value it picks. A list of paths has to be a constant, has no null in
     /// it and no wildcard, since its answer is one value for each path.
     fn json_path(&self, name: &str, path: ExprRef, returns: LogicalType) -> Result<LogicalType> {
-        let constant = fold::value_of(self.plan(), path).ok().flatten();
-        let listed = matches!(self.plan().expr_type(path), LogicalType::List(_));
-        match constant {
-            Some(Value::List { values, .. }) if listed => {
-                for path in &values {
-                    if path.is_null() {
-                        return Err(Error::binder("JSON path cannot be NULL"));
-                    }
-                    if brew_kernels::json::wild_path(path)? {
-                        return Err(Error::binder(
-                            "Cannot have wildcards in JSON path when supplying multiple paths",
-                        ));
-                    }
-                }
-                Ok(returns)
-            }
-            Some(_) if listed => Ok(returns),
-            None if listed => {
-                let parameter =
-                    if matches!(name, "json_keys" | "json_array_length") { "path" } else { "col1" };
-                Err(Error::binder(format!(
-                    "The \"{parameter}\" argument in function \"{name}\" must be a constant expression"
-                )))
-            }
-            Some(path) if brew_kernels::json::wild_path(&path)? => Ok(LogicalType::list(returns)),
-            _ => Ok(returns),
-        }
+        let types = [LogicalType::Varchar, self.plan().expr_type(path).clone()];
+        let literals = [None, fold::value_of(self.plan(), path).ok().flatten()];
+        brew_functions_scalar::return_type::json_path(
+            name,
+            brew_expr::function::FunctionBindArgs {
+                types: &types,
+                literals: &literals,
+                nullability: &[],
+            },
+            returns,
+        )
     }
 
     /// The type `json_transform` answers, which is the one its structure names, so the structure has
@@ -6233,26 +6244,9 @@ const STRICT_MATH: &[&str] = &[
     "gamma", "lgamma", "pow",
 ];
 
-/// Whether a bound expression calls anything in [`fold::VOLATILE`], anywhere in it.
+/// Whether any operand calls a non-immutable function according to its retained descriptor.
 pub(crate) fn volatile(plan: &Plan, expr: ExprRef) -> bool {
-    let within = |slice| plan.expr_list(slice).iter().any(|&child| volatile(plan, child));
-    match *plan.expr(expr) {
-        Expr::Function { name, args } => {
-            plan.function_volatile(name)
-                || fold::volatile_function(plan.string(name))
-                || within(args)
-        }
-        Expr::Cast { input, .. } => volatile(plan, input),
-        Expr::Compare { left, right, .. } => volatile(plan, left) || volatile(plan, right),
-        Expr::Conjunction { children, .. } => within(children),
-        Expr::Case { arms, otherwise } => {
-            plan.arm_list(arms)
-                .iter()
-                .any(|arm| volatile(plan, arm.when) || volatile(plan, arm.then))
-                || otherwise.is_some_and(|otherwise| volatile(plan, otherwise))
-        }
-        _ => false,
-    }
+    brew_functions::evaluation::volatile(plan, expr)
 }
 
 /// The names that read one part of a date, and the part each one reads.

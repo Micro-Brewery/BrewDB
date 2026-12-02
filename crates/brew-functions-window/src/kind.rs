@@ -15,7 +15,7 @@ impl Kind {
         crate::signature::definitions()
             .iter()
             .find(|definition| definition.name.eq_ignore_ascii_case(name))
-            .map(|definition| definition.kind)
+            .map(|definition| definition.shape)
     }
 }
 /// Which row of the frame a picking window answers with.

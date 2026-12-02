@@ -1,8 +1,8 @@
 //! PostgreSQL sleep captures an explicit session cancellation capability.
 use brew_common::{LogicalType, Result, Value};
 use brew_expr::function::{
-    ErrorBehavior, FunctionDescriptor, FunctionRegistry, ScalarBindContext, ScalarFunction,
-    ScalarFunctionBinding, ScalarFunctionFactory, Signature, Volatility,
+    FunctionDescriptor, FunctionRegistry, ScalarBindContext, ScalarFunction, ScalarFunctionBinding,
+    ScalarFunctionFactory, Signature,
 };
 use brew_vector::Vector;
 use std::sync::Arc;
@@ -36,11 +36,7 @@ impl ScalarFunctionFactory for Sleep {
             signature.arguments.clone(),
             signature.returns.clone(),
         );
-        descriptor.volatility = Volatility::Volatile;
-        descriptor.side_effects = true;
-        descriptor.parallel_safe = false;
-        descriptor.retry_safe = false;
-        descriptor.errors = ErrorBehavior::ExecutionOnly;
+        crate::properties::named("pg_sleep").apply(&mut descriptor);
         Ok(Some(ScalarFunctionBinding {
             descriptor,
             implementation: Arc::new(Wait { locks: pg.advisory.clone(), owner: pg.backend }),
@@ -48,7 +44,9 @@ impl ScalarFunctionFactory for Sleep {
     }
 }
 impl ScalarFunction for Wait {
-    fn evaluate(&self, arguments: &[&Vector], rows: usize) -> Result<Vector> {
+    fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
+        let arguments = call.arguments;
+        let rows = call.rows;
         let cancel = self.locks.cancel_of(self.owner);
         // row at a time: each input duration waits with the currently captured cancellation scope.
         for row in 0..rows {
