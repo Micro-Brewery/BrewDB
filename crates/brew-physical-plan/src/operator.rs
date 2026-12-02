@@ -218,6 +218,9 @@ impl PhysicalPlan {
     }
 
     /// Explain these actual choices and their logical/physical source mapping.
+    ///
+    /// # Panics
+    /// If the internal nonempty-fragment invariant established by construction is broken.
     #[must_use]
     pub fn explain(&self) -> String {
         let mut out = String::new();
