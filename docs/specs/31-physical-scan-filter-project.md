@@ -14,6 +14,8 @@ There is one bound expression vocabulary in `brew-expr`. `Expr::Column(ColumnBin
 
 ## Physical choices and preparation
 
+The query path binds a logical plan, optimizes it, then routes it to an execution backend. In the vectorized backend, `Building::node` tries common physical planning for stored Get/Filter/Project fragments before entering the legacy node dispatch. A successful fragment is lowered immediately; a named Legacy result lets the existing builder handle the node and visit its children. The initial implementation has no separate physical-optimizer pass.
+
 `plan_fragment` produces Scan/Filter/Project operators in child-before-parent order. It selects zone bounds, LIKE needles and filter placement with the existing predicate analysis. A filter immediately above a stored scan remains fused into that scan; a filter above a projection remains a streaming filter. SQL semantics and evaluation order are preserved.
 
 The narrow `SourceResolver` resolves a source and its stored projection once during planning. The temporary `CatalogSources` adapter holds the current catalog/table borrows outside the descriptors. `SourceId` is local to that preparation context; it is not a persistent table or snapshot identity. Provider snapshots have not been introduced by this change.
@@ -32,4 +34,4 @@ The two new crates depend on lower-level expression/plan contracts. They do not 
 
 ## Validation
 
-See [physical framework measurements](perf/198-physical-scan-filter-project.md) for the exact candidate, complete regression and paired performance evidence. Tests cover operator-scoped bindings, stale layouts, incorrect scopes/types, logical-stage rejection, fixed filter placement, repeated preparation, reordered/empty projections and the lambda/scan adapter boundary.
+See [physical framework measurements](perf/198-physical-scan-filter-project.md) for the exact candidate, complete regression and paired performance evidence. Tests cover operator-scoped bindings, stale layouts, incorrect scopes/types, logical-stage rejection, fixed filter placement, repeated preparation, reordered/empty projections and the lambda/scan adapter boundary. A test-only observer records successful lowering through the normal build entry, covering each supported root and stored scans below a legacy join. The regression checks this path separately from EXPLAIN and row counts; returning the same rows through the legacy builder cannot satisfy it. The observer adds no production instrumentation.

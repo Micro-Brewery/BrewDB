@@ -2,102 +2,114 @@
 
 ## The problem
 
-R20A introduces physical planning and executable input-slot views on the stored Scan/Filter/Project path. The risk is additional query preparation work, different predicate placement or loss of a runtime specialization. This note compares the existing algorithms through the old and new planning boundaries; it is not a claim that the remaining relation families have migrated.
+The first R20A candidate, cd1fca5, placed physical_fragment dispatch inside Building::join while matching Get, Filter and Project. Only Join nodes call that method, so normal execution never reached the new planner. EXPLAIN and SQL result parity did not detect the missing integration. Its previous regression and performance measurements describe the legacy execution path and cannot validate the new physical path. They remain historical artifacts under target/r20a-physical-framework/ and target/querybrew/r20a-physical-framework/.
 
-The initial TPC-H q15 result also needs investigation: its median rose from 28.7155 to 36.1000 ms. An original-prefix candidate/baseline/candidate control produced one candidate process at 48.8515 ms and another at 30.0275 ms, so the timing difference is not a stable value even for the same binary. All original samples remain part of the reported result.
+## Analysis and correction
 
-## The change
+The execution call chain identified the unreachable dispatch. A test-only observer records successful physical fragment lowering, separately from EXPLAIN. The regression fails on the previous dispatch with an empty list of prepared fragments for a stored Get root. It passes after moving the dispatch to Building::node. It covers Get, Filter and Project roots and the two stored scan inputs below an unmigrated join, checking both the selected preparation path and executed row counts. The observer is absent from production builds.
 
-Shared physical descriptors, layouts and column-slot views live in brew-physical-plan; brew-physical-planner selects source/projection, zone predicates and filter placement. The vectorized backend prepares the existing operators and expression steps. It retains dictionary evaluation, decimal fusion, runtime filters, cutoff and native scan loops. Function leases, constants and parameter-read tracking still use the original expression owner. No performance-specific runtime change was made during the subsequent controls or profiles.
+The correction lets the common physical planner select stored Scan/Filter/Project fragments before brew-exec prepares the existing operators and expression steps. Remaining relation and lambda scopes retain their named adapters. Compiled lowering still consumes the logical plan until R22; its pruning-only scan handoff remains separate. No runtime scan algorithm or benchmark setting was changed to obtain these measurements.
 
 ## Reproduction and identities
 
-Baseline merge base: `d028fd32cc171cc40c9cfb73d644a1afc78e6f43`. Its release bytes were built from `f852c517807604accb3fe0f682d58a157130007b`; the verified differences to the merge base are nine maintained Markdown files. Candidate runtime: `d8508a6e7359ed696171d5570a8ab7f5d7ddc4fe`. Source is the immutable Git snapshot recorded in target/r20a-physical-framework/candidate-source.json, excluding user documentation edits and ignored development drafts.
+Baseline merge base: `d028fd32cc171cc40c9cfb73d644a1afc78e6f43`. Baseline release bytes were built from `f852c517807604accb3fe0f682d58a157130007b`; the recorded diff to the merge base contains only maintained Markdown. Measured candidate runtime: `b166f2bdb32a6df24911e46bb47408863aa557ef`. The Git archive and every source-file hash are recorded in target/r20a-dispatch-fix/candidate-source.json. User documentation edits and ignored development drafts are excluded.
 
 | Binary | SHA256 | Bytes |
 | --- | --- | ---: |
 | baseline | `9364f6ca708ecae168c5a46218cfb2c4d9978b47a8d9d6a3eae6f62e749edaed` | 38908288 |
-| candidate | `a0be56435d238770978aed0842ab53076bbbe6cece807285d6d5e5720b1c39ea` | 39013048 |
+| candidate | `f28679e373dd5d6dbb044c990e37ee26e1434df7eaf2b1becd4bf4f811eceac1` | 39018680 |
 
-Both builds use the same machine, data and release settings, including configured x86-64-v3 and branch alignment. The existing querybrew conf/clickbench-local.json and conf/tpch-sf10.json workloads retain all 43 ClickBench and 22 SF10 TPC-H queries, 40 worker threads, 3 warmups and 10 repetitions. Derived configurations select BrewDB and explicit binary/output paths. Compiled requests set engine=compiled and qc_tier=direct with existing admission fallback. Builds and benchmark processes run sequentially.
+The full ClickBench 43-query and TPC-H SF10 22-query workloads use the existing querybrew configurations, 40 worker threads, 3 warmups and 10 repetitions. Baseline and candidate processes run sequentially on the same machine and data. Release flags retain x86-64-v3 and branch alignment. Compiled requests use engine=compiled and qc_tier=direct with existing fallback.
 
-Candidate default suites run cargo xtask bench --config <configuration> default; baseline and compiled suites invoke the same benchmark.py runner directly. Exact commands, environments, resolved configs and the candidate wrapper manifest are retained alongside each suite. No source, configuration or query excludes a slow case. Database SHA256 identities were recorded before and after the main comparison.
+Candidate vectorized suites use cargo xtask bench --config <configuration> default. The explicit configurations preserve the clickbench-local.json and tpch-sf10.json workloads; default preserves their configured SF10 rather than replacing it with a subcommand default. Baseline and compiled comparisons use the same benchmark.py runner directly. Exact commands, configurations, binary hashes and before/after database identities are retained in the artifact directory.
 
 ## Results
 
-Values below sum the per-query server-time medians in milliseconds; they are not the runner display's sum of means. All 260 side/mode/query rows succeed, with ten samples each.
+These are sums of per-query server-time medians in milliseconds, not sums of means. All 260 side/mode/query records complete successfully; all 130 paired rows retain ten samples and IQRs.
 
 | Requested mode | Suite | Baseline ms | Candidate ms | Change |
 | --- | --- | ---: | ---: | ---: |
-| default | clickbench | 2830.0265 | 2831.1840 | +0.041% |
-| default | tpch | 776.0475 | 782.6035 | +0.845% |
-| compiled | clickbench | 25989.6155 | 26074.6255 | +0.327% |
-| compiled | tpch | 1865.8800 | 1897.1990 | +1.679% |
+| default | clickbench | 2834.0055 | 2862.7070 | +1.013% |
+| default | tpch | 777.4870 | 775.1990 | -0.294% |
+| compiled | clickbench | 26348.3395 | 26192.1770 | -0.593% |
+| compiled | tpch | 1878.6835 | 1864.2330 | -0.769% |
 
-Positive differences are retained. For example, compiled ClickBench q28 adds 44.5515 ms against IQRs of 113.1635/228.6948 ms, and q32 adds 43.9795 ms against 26.8563/77.9077 ms. These distributions and the q15 process variability require review; aggregate near-equality does not prove every query unchanged.
+Per-query differences are retained below. Performance acceptance remains pending review; suite totals alone do not establish that each query is unchanged.
 
-### q15 original-prefix controls
+### Reverse-order timing controls
 
-The controls retain TPC-H queries 1-15, in their original order and with the same per-query warmups, repetitions and worker count. Each row is a fresh resident process. A/A uses the identical baseline binary in all roles; C/C uses the identical candidate binary in all roles. These are diagnostic controls, not replacements for the full suite.
+All main comparison rows remain unchanged. A subsequent candidate/baseline/candidate control retains all 43 original ClickBench queries for vectorized requests and the original 22-query prefix, 0-21, for compiled requests. Each process retains 40 threads, 3 warmups and 10 repetitions. These diagnostics run after the separate metrics capture, with no runtime changes.
 
-| Condition | Actual binary | q15 median ms | IQR ms |
-| --- | --- | ---: | ---: |
-| Original-prefix C/B/C, process 1 | candidate | 48.8515 | 1.6827 |
-| Original-prefix C/B/C, process 2 | baseline | 28.3985 | 2.5490 |
-| Original-prefix C/B/C, process 3 | candidate | 30.0275 | 2.2165 |
-| Baseline A/A, process 1 | baseline | 28.0175 | 1.4883 |
-| Baseline A/A, process 2 | baseline | 27.7270 | 2.1108 |
-| Baseline A/A, process 3 | baseline | 28.4480 | 0.3277 |
-| Candidate C/C, process 1 | candidate | 28.6330 | 0.8615 |
-| Candidate C/C, process 2 | candidate | 28.5585 | 1.3870 |
-| Candidate C/C, process 3 | candidate | 27.6225 | 1.3695 |
-
-The final candidate C/C medians, 28.6330/28.5585/27.6225 ms, overlap the baseline A/A medians, 28.0175/27.7270/28.4480 ms. No runtime code changed between these runs. The earlier slow candidate process has 18.45 s system time and 2,131,468 minor faults over the prefix, versus 14.08 s and 1,724,375 in its adjacent baseline and 14.27 s and 1,781,937 in the later candidate. This supports a process-state contribution; it does not establish why that state arose or exclude a candidate interaction.
-
-### q15 profiling evidence
-
-The existing perf.py doctor, record and report commands run after ordinary controls and the separate metrics pass. They use the exact release binaries, isolated warm q15, privileged PMU access, 3-second counter windows, a 200-sample minimum and 99 Hz sampling. The profile differs from the ordinary original-prefix benchmark and includes engine work during client gaps. Its wall times are not acceptance measurements. No kernel setting was changed.
-
-| Metric per successful profile execution | Baseline | Candidate | Change |
+| Requested mode / query | Baseline median / IQR ms | First candidate median / IQR ms | Second candidate median / IQR ms |
 | --- | ---: | ---: | ---: |
-| instructions | 769466128.981 | 781572066.962 | +1.57% |
-| cycles | 1309421440.759 | 1322087009.288 | +0.97% |
-| task-clock | 672.662 | 678.458 | +0.86% |
-| cache-misses | 12864733.796 | 12831510.365 | -0.26% |
-| page-faults | 4963.036 | 7383.887 | +48.78% |
+| default / 11.sql | 44.4115 / 1.4815 | 43.9855 / 1.5895 | 43.8560 / 1.3550 |
+| default / 18.sql | 323.9025 / 6.6075 | 319.1470 / 2.6148 | 324.7575 / 4.4215 |
+| default / 21.sql | 153.3060 / 2.7593 | 155.6310 / 5.7860 | 158.4240 / 4.6713 |
+| default / 28.sql | 762.6870 / 9.8982 | 754.3620 / 9.4312 | 755.8525 / 18.6018 |
+| default / 32.sql | 383.3295 / 16.7448 | 377.6120 / 12.5835 | 382.4460 / 26.0980 |
+| compiled / 20.sql | 523.2465 / 3.9790 | 523.5440 / 3.1158 | 522.5255 / 3.6487 |
+| compiled / 21.sql | 729.7635 / 5.0805 | 728.5300 / 9.4775 | 733.2040 / 5.4665 |
 
-Profiles contain 4,086/3,935 CPU samples, both above the minimum. Aggregate::sink and packed-column unpacking remain the leading hotspots; the new planning layer is not a leading sampled hotspot. Normalized instructions rise about 1.57%, cycles 0.97% and task-clock 0.86% in this diagnostic. Cache misses are similar; page faults increase. Kernel/libc unresolved frames and different profile conditions limit attribution. The measurements do not establish a stable 72% increase in execution work, and the slow-process cause remains unproven.
+The original vectorized q11 increase, 42.2685 to 44.5850 ms, does not reproduce: the two later candidates are 0.96% and 1.25% below their adjacent baseline. The original compiled q20 increase, 19.1065 ms, also does not reproduce: the reverse-order differences are +0.057% and -0.138%. Several other positive rows reverse direction. These observations do not erase the original measurements.
 
-### Actual paths and resources
+Vectorized q21 retains a same-direction full-suite signal: +2.3250/+5.1180 ms, or +1.517%/+3.338%, in the controls, following +3.7060 ms in the main comparison. The IQRs and all samples are retained; no arbitrary tolerance is used to declare this signal passed.
 
-The reused CLI --metrics collector runs a separate single-pass, readonly, output-trash traversal of all queries at 40 threads and the runner's memory limit. Its 260 documents are evidence for actual execution choices and resources, not repeated latency samples. There are zero per-query backend/tier changes: compiled requests use direct on 32/43 ClickBench and 6/22 TPC-H queries, with the same fallback queries on both sides. All explicitly vectorized queries remain vectorized.
+### q21 profile and independent latency check
 
-| Requested mode / suite | Side | Peak process RSS MiB | Maximum reported accounted MiB | CPU sum s | Physical/build wall sum ms |
-| --- | --- | ---: | ---: | ---: | ---: |
-| vectorized / clickbench | baseline | 15816.33 | 2589.32 | 90.296 | 33.063 |
-| vectorized / tpch | baseline | 6543.24 | 372.30 | 25.367 | 6.066 |
-| compiled / clickbench | baseline | 26908.89 | 0.02 | 28.738 | 33.883 |
-| compiled / tpch | baseline | 6641.43 | 366.40 | 17.147 | 13.102 |
-| vectorized / clickbench | candidate | 15815.44 | 2588.54 | 91.112 | 43.005 |
-| vectorized / tpch | candidate | 6575.45 | 372.42 | 25.296 | 6.200 |
-| compiled / clickbench | candidate | 26923.46 | 0.02 | 28.544 | 32.150 |
-| compiled / tpch | candidate | 6617.01 | 366.39 | 17.363 | 13.157 |
+The existing perf.py doctor, record and report commands profile the exact release binaries sequentially. They use isolated warm vectorized ClickBench 21, 40 workers, 3-second windows, a 200-sample minimum and 99 Hz sampling. Privileged isolated profiles differ from ordinary full-suite conditions and include engine work during client gaps; their wall times are not benchmark acceptance measurements. No kernel settings changed.
 
-These resource and phase totals have one sample per query and include process/cache-state effects. In particular, vectorized ClickBench physical/build wall sum rises from 33.063 to 43.005 ms in this pass; it is not a repeated estimate of preparation overhead. q15 has identical operator kinds and row counts, reported accounted peak 111,202,176 bytes, and single-pass physical wall 0.1904/0.2124 ms. Read/decode counters are zero in this capture and are not proof of absent I/O or decoding.
+| Counter per successful profile execution | Baseline | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| instructions | 16603708566.812 | 16602213179.562 | -0.009% |
+| cycles | 12963633434.938 | 13041415521.812 | +0.600% |
+| task-clock | 4217.730 | 4235.005 | +0.410% |
+| branch-misses | 93759688.529 | 93940440.059 | +0.193% |
+| cache-misses | 43569865.706 | 43494189.118 | -0.174% |
+| L1-dcache-load-misses | 355798003.353 | 355835860.412 | +0.011% |
+| iTLB-load-misses | 690420.118 | 702555.471 | +1.758% |
+| page-faults | 259.118 | 253.941 | -1.998% |
 
-## Correctness and delivery status
+Both recordings complete without profile errors and contain 8,536/8,873 samples. String replay_literals accounts for 42.43%/42.20%, like_stable for 13.32%/13.69%, and the AVX2 substring searcher for 5.45%/4.91%. Physical planning is not a leading sampled hotspot. Per-execution instructions are nearly equal; cycles rise 0.60% and task-clock 0.41%. Unresolved libc/kernel frames account for 1,936/1,957 samples, limiting attribution. These measurements do not identify additional execution work or establish the cause of the full-suite wall-time residual.
 
-Complete local cargo xtask ci --full passes 7,787 tests, zero failures and 3 existing ignored measurements, including actual Rust1.88 and corpus7/7. Corpus fresh-artifact inventory identifies this candidate's brew, both physical crates and shell. Engine dependencies use opt-level2 with debug assertions and the generated parser uses debug1. An earlier attempt stopped at missing Panics documentation; it was corrected and the full gate rerun. No check was suppressed.
+A separate ordinary-user isolated q21 candidate/baseline/candidate benchmark runs after profiling, retaining the same warmups, repetitions, workers and release binaries. It checks the profiling interpretation under a condition closer to the isolated profile; it does not replace the full-suite comparison.
 
-Performance measurements and diagnostics are complete. Performance acceptance is pending review of the retained positive results and q15 origin uncertainty; this note does not turn unresolved noise into a passed gate or authorize merging. Remote Bitbucket CI remains user-waived and unverified. Development task R20A remains awaiting review, and R20B is not started.
+| Isolated q21 | Median ms | IQR ms |
+| --- | ---: | ---: |
+| First candidate | 148.6015 | 1.9417 |
+| Baseline | 147.7195 | 3.0412 |
+| Second candidate | 146.8515 | 2.6222 |
 
-## Artifacts
+The isolated differences, +0.597%/-0.588%, change direction. The full-suite q21 positive signal remains reported and its cause remains unproven. No performance-specific runtime tweak or exclusion was introduced. Performance acceptance remains pending user review.
 
-- target/r20a-physical-framework/: frozen source hashes, G1 environments/logs/exit codes, corpus library/shell inventory and physical-crate provenance. Completed successful test executables were removed to reclaim 44.84 GiB after recording identities; logs, libraries, shell, corpus and historical benchmark data remain.
-- target/querybrew/r20a-physical-framework/summary.json: all 130 paired per-query medians/IQRs and raw samples; runs.json/configs/results preserve all 260 side/mode/query rows.
-- q15-controls/, q15-baseline-aa/, q15-candidate-cc/: original-prefix ordinary-user controls and process resources.
-- q15-profile/: doctor, raw PMU samples/counters, manifests, per-execution normalization, call stacks and existing HTML report.
-- execution-metrics/: all 260 raw documents, commands, resources, backend/tier comparison and phase summaries.
+### Actual execution and resource diagnostics
+
+A separate single-pass CLI --metrics capture runs all queries at 40 threads with the same memory setting. It records actual backend/tier, CPU, peak accounted memory and preparation phases. It is not a repeated latency measurement. I/O fields that report zero do not prove absence of I/O.
+
+Backend/tier changes between baseline and candidate: 0.
+
+| Requested mode / suite | Side | Actual backends | Peak RSS MiB | Max accounted MiB | CPU sum s | Physical/build wall sum ms |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| vectorized / clickbench | baseline | {'vectorized': 43} | 15827.94 | 2601.86 | 90.9697 | 35.9541 |
+| vectorized / tpch | baseline | {'vectorized': 22} | 6580.16 | 372.41 | 25.4014 | 6.5266 |
+| compiled / clickbench | baseline | {'vectorized': 11, 'compiled': 32} | 26915.77 | 0.02 | 28.9776 | 32.8378 |
+| compiled / tpch | baseline | {'compiled': 6, 'vectorized': 16} | 6618.47 | 367.06 | 17.0549 | 13.1202 |
+| vectorized / clickbench | candidate | {'vectorized': 43} | 15835.60 | 2612.16 | 91.5881 | 42.8708 |
+| vectorized / tpch | candidate | {'vectorized': 22} | 6544.52 | 372.29 | 24.9729 | 7.0563 |
+| compiled / clickbench | candidate | {'vectorized': 11, 'compiled': 32} | 26935.44 | 0.02 | 28.7996 | 58.7556 |
+| compiled / tpch | candidate | {'compiled': 6, 'vectorized': 16} | 6618.14 | 372.45 | 17.2868 | 13.8033 |
+
+## Regression and artifacts
+
+The corrected runtime candidate completes cargo xtask ci --full with 7,788 passed, 0 failed and 3 existing ignored tests. The full gate includes strict Clippy, documentation, Rust 1.88 and the external compatibility corpus. Artifact provenance verifies that the corpus links this candidate and invokes its shell, with opt-level=2 and debug assertions retained. The final maintained documentation is checked separately if added after the measured runtime commit.
+
+Remote CI remains user-waived and unverified. Local validation does not substitute for remote CI or user performance acceptance.
+
+- target/r20a-dispatch-fix/: red/focused regression logs, full gate, Git source archive and per-file manifest, shell/library provenance and protected-input hashes.
+- target/querybrew/r20a-dispatch-fix/: sequential comparison logs, executed configurations, binary/data identities, raw CSV samples and the complete 130-pair summary.
+- execution-metrics/: 260 raw documents, commands, actual backend/tier choices and resource/phase summaries.
+- vectorized-controls/: full vectorized ClickBench and compiled original-prefix C/B/C runs, retaining raw samples and process resources.
+- q21-profile/: doctor, record, report, raw PMU data, normalized counters and hotspot evidence.
+- q21-isolated-controls/: independent ordinary-user isolated warm q21 C/B/C benchmark after profiling.
 
 ## Per-query medians and IQRs
 
@@ -105,149 +117,149 @@ Performance measurements and diagnostics are complete. Performance acceptance is
 
 | Query | Baseline median ms | IQR ms | Candidate median ms | IQR ms | Change |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 0.sql | 0.0185 | 0.0018 | 0.0180 | 0.0008 | -2.70% |
-| 1.sql | 0.1020 | 0.0045 | 0.1055 | 0.0125 | +3.43% |
-| 2.sql | 0.0915 | 0.0065 | 0.0880 | 0.0067 | -3.83% |
-| 3.sql | 0.0660 | 0.0020 | 0.0650 | 0.0020 | -1.52% |
-| 4.sql | 0.1095 | 0.0053 | 0.1065 | 0.0068 | -2.74% |
-| 5.sql | 0.2265 | 0.0068 | 0.2325 | 0.0090 | +2.65% |
-| 6.sql | 0.2585 | 0.0075 | 0.2515 | 0.0160 | -2.71% |
-| 7.sql | 7.7815 | 2.8755 | 7.8295 | 2.8982 | +0.62% |
-| 8.sql | 109.5620 | 0.6600 | 109.5065 | 0.7755 | -0.05% |
-| 9.sql | 136.5280 | 1.1823 | 135.5185 | 1.6160 | -0.74% |
-| 10.sql | 40.0970 | 0.4780 | 40.5210 | 1.5340 | +1.06% |
-| 11.sql | 43.8055 | 1.1835 | 43.7555 | 1.6658 | -0.11% |
-| 12.sql | 26.0870 | 0.6800 | 26.5480 | 5.4850 | +1.77% |
-| 13.sql | 69.6995 | 1.1497 | 69.4535 | 1.1225 | -0.35% |
-| 14.sql | 65.4680 | 2.4967 | 64.0135 | 1.9670 | -2.22% |
-| 15.sql | 1.3115 | 0.6420 | 0.5550 | 0.5368 | -57.68% |
-| 16.sql | 137.6210 | 1.1230 | 136.2175 | 0.8200 | -1.02% |
-| 17.sql | 7.8355 | 0.1813 | 7.9435 | 0.3845 | +1.38% |
-| 18.sql | 320.4430 | 2.3463 | 318.5030 | 4.3478 | -0.61% |
-| 19.sql | 1.6750 | 0.1800 | 1.7325 | 0.0850 | +3.43% |
-| 20.sql | 146.6930 | 5.5410 | 152.3255 | 9.7237 | +3.84% |
-| 21.sql | 151.2690 | 4.6280 | 148.0305 | 1.5422 | -2.14% |
-| 22.sql | 56.9165 | 0.5245 | 57.0525 | 1.1803 | +0.24% |
-| 23.sql | 32.2240 | 2.2520 | 32.0930 | 2.5645 | -0.41% |
-| 24.sql | 10.9435 | 0.8410 | 10.6005 | 0.4780 | -3.13% |
-| 25.sql | 43.9010 | 1.3283 | 44.5760 | 2.4127 | +1.54% |
-| 26.sql | 11.5335 | 0.8808 | 11.6340 | 0.4458 | +0.87% |
-| 27.sql | 26.6575 | 0.0563 | 26.6295 | 0.1408 | -0.11% |
-| 28.sql | 751.9550 | 14.0982 | 751.8000 | 6.0125 | -0.02% |
-| 29.sql | 3.0715 | 0.0558 | 3.0230 | 0.0580 | -1.58% |
-| 30.sql | 69.0615 | 0.8307 | 68.8235 | 0.5800 | -0.34% |
-| 31.sql | 72.0820 | 0.4855 | 72.1165 | 0.6743 | +0.05% |
-| 32.sql | 384.0680 | 17.5108 | 385.0330 | 8.4825 | +0.25% |
-| 33.sql | 0.4945 | 0.0305 | 0.4980 | 0.0272 | +0.71% |
-| 34.sql | 0.5005 | 0.0200 | 0.5105 | 0.0225 | +2.00% |
-| 35.sql | 0.6025 | 0.0208 | 0.6285 | 0.0325 | +4.32% |
-| 36.sql | 13.6520 | 3.2385 | 14.2100 | 4.2350 | +4.09% |
-| 37.sql | 13.9850 | 0.8987 | 14.3100 | 0.7620 | +2.32% |
-| 38.sql | 4.7830 | 0.1612 | 5.1830 | 1.7868 | +8.36% |
-| 39.sql | 29.9320 | 1.3130 | 31.0790 | 2.7080 | +3.83% |
-| 40.sql | 16.8250 | 4.2402 | 18.0935 | 1.9360 | +7.54% |
-| 41.sql | 13.9180 | 0.6145 | 13.6620 | 0.4570 | -1.84% |
-| 42.sql | 6.1710 | 0.4150 | 6.3075 | 0.5262 | +2.21% |
+| 0.sql | 0.0180 | 0.0007 | 0.0190 | 0.0018 | +5.56% |
+| 1.sql | 0.0995 | 0.0107 | 0.1045 | 0.0090 | +5.03% |
+| 2.sql | 0.0845 | 0.0075 | 0.0880 | 0.0097 | +4.14% |
+| 3.sql | 0.0650 | 0.0030 | 0.0675 | 0.0035 | +3.85% |
+| 4.sql | 0.1085 | 0.0030 | 0.1130 | 0.0055 | +4.15% |
+| 5.sql | 0.2210 | 0.0157 | 0.2860 | 0.0018 | +29.41% |
+| 6.sql | 0.2455 | 0.0170 | 0.3775 | 0.0673 | +53.77% |
+| 7.sql | 9.2775 | 2.7860 | 7.9105 | 0.4158 | -14.73% |
+| 8.sql | 108.4990 | 0.7197 | 108.8745 | 0.6605 | +0.35% |
+| 9.sql | 135.2565 | 0.6760 | 135.5675 | 1.3115 | +0.23% |
+| 10.sql | 40.3710 | 0.2380 | 40.4325 | 0.4093 | +0.15% |
+| 11.sql | 42.2685 | 1.8218 | 44.5850 | 1.3885 | +5.48% |
+| 12.sql | 26.4270 | 0.6178 | 26.1225 | 0.6235 | -1.15% |
+| 13.sql | 70.4000 | 1.2653 | 69.5365 | 0.8410 | -1.23% |
+| 14.sql | 64.7380 | 2.4748 | 63.6425 | 2.6875 | -1.69% |
+| 15.sql | 0.5455 | 0.0108 | 0.7000 | 0.8288 | +28.32% |
+| 16.sql | 138.3255 | 2.2230 | 136.3700 | 1.3540 | -1.41% |
+| 17.sql | 8.1500 | 0.5377 | 7.9485 | 0.1615 | -2.47% |
+| 18.sql | 318.2330 | 6.8225 | 323.0765 | 4.6555 | +1.52% |
+| 19.sql | 1.7820 | 0.0470 | 1.7655 | 0.1972 | -0.93% |
+| 20.sql | 147.1625 | 7.0433 | 149.0485 | 4.1575 | +1.28% |
+| 21.sql | 151.4640 | 1.8170 | 155.1700 | 4.5988 | +2.45% |
+| 22.sql | 56.7750 | 0.6440 | 57.0265 | 0.8750 | +0.44% |
+| 23.sql | 33.0330 | 3.1270 | 31.4735 | 2.7515 | -4.72% |
+| 24.sql | 10.7840 | 0.4602 | 11.1250 | 0.3070 | +3.16% |
+| 25.sql | 44.3370 | 2.0215 | 45.0135 | 2.0860 | +1.53% |
+| 26.sql | 11.5535 | 0.6757 | 11.5545 | 0.1557 | +0.01% |
+| 27.sql | 26.5210 | 0.3000 | 26.3990 | 0.4045 | -0.46% |
+| 28.sql | 756.9825 | 18.6050 | 763.7615 | 11.3003 | +0.90% |
+| 29.sql | 3.0270 | 0.0193 | 3.0765 | 0.0253 | +1.64% |
+| 30.sql | 68.5535 | 0.7855 | 69.2365 | 0.9868 | +1.00% |
+| 31.sql | 72.7165 | 1.0020 | 73.2235 | 0.6290 | +0.70% |
+| 32.sql | 381.6810 | 9.7247 | 395.7430 | 26.9800 | +3.68% |
+| 33.sql | 0.4915 | 0.0220 | 0.6980 | 0.0165 | +42.01% |
+| 34.sql | 0.5200 | 0.0363 | 0.5160 | 0.0155 | -0.77% |
+| 35.sql | 0.6020 | 0.0208 | 0.6085 | 0.0188 | +1.08% |
+| 36.sql | 13.1990 | 0.5038 | 13.8915 | 1.3585 | +5.25% |
+| 37.sql | 13.9820 | 0.3062 | 14.1740 | 0.7140 | +1.37% |
+| 38.sql | 5.0460 | 0.4738 | 4.8250 | 0.2108 | -4.38% |
+| 39.sql | 31.5915 | 0.9793 | 30.1905 | 2.1388 | -4.43% |
+| 40.sql | 18.9370 | 2.4485 | 18.4525 | 1.8417 | -2.56% |
+| 41.sql | 14.0625 | 0.5237 | 13.5460 | 0.9058 | -3.67% |
+| 42.sql | 5.8680 | 0.2305 | 6.3660 | 0.7105 | +8.49% |
 
 ### default: tpch
 
 | Query | Baseline median ms | IQR ms | Candidate median ms | IQR ms | Change |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1.sql | 23.9400 | 0.3418 | 23.6995 | 0.4955 | -1.00% |
-| 2.sql | 15.4530 | 0.4650 | 15.6740 | 0.7227 | +1.43% |
-| 3.sql | 45.4115 | 1.5798 | 45.5655 | 0.9495 | +0.34% |
-| 4.sql | 10.0075 | 0.1512 | 9.8375 | 0.0858 | -1.70% |
-| 5.sql | 69.8205 | 1.2317 | 70.3075 | 1.1105 | +0.70% |
-| 6.sql | 9.9680 | 0.1153 | 10.0620 | 0.3620 | +0.94% |
-| 7.sql | 42.5415 | 2.1342 | 41.7990 | 2.2330 | -1.75% |
-| 8.sql | 25.0550 | 0.6170 | 25.6860 | 0.5788 | +2.52% |
-| 9.sql | 108.0650 | 2.5665 | 107.8615 | 5.1453 | -0.19% |
-| 10.sql | 65.6045 | 1.6565 | 65.6825 | 2.0480 | +0.12% |
-| 11.sql | 8.3150 | 0.2790 | 8.2760 | 0.3103 | -0.47% |
-| 12.sql | 15.6180 | 0.1290 | 15.6065 | 0.1417 | -0.07% |
-| 13.sql | 60.0215 | 1.1430 | 60.3610 | 0.9973 | +0.57% |
-| 14.sql | 8.9790 | 0.0665 | 9.1305 | 0.2210 | +1.69% |
-| 15.sql | 28.7155 | 1.8302 | 36.1000 | 9.6260 | +25.72% |
-| 16.sql | 68.4710 | 0.9823 | 67.8850 | 1.9202 | -0.86% |
-| 17.sql | 22.3240 | 0.5595 | 22.0485 | 0.5797 | -1.23% |
-| 18.sql | 42.5130 | 2.3520 | 43.4320 | 1.8300 | +2.16% |
-| 19.sql | 18.4805 | 0.7310 | 17.9390 | 0.4475 | -2.93% |
-| 20.sql | 32.7720 | 0.3953 | 32.3325 | 1.5420 | -1.34% |
-| 21.sql | 44.6655 | 0.5710 | 44.6185 | 0.5635 | -0.11% |
-| 22.sql | 9.3060 | 0.9412 | 8.6990 | 0.5223 | -6.52% |
+| 1.sql | 24.3850 | 0.7200 | 23.9505 | 0.2335 | -1.78% |
+| 2.sql | 15.6340 | 0.6163 | 15.3765 | 0.7133 | -1.65% |
+| 3.sql | 44.9855 | 0.6365 | 45.1835 | 0.7995 | +0.44% |
+| 4.sql | 9.8715 | 0.2150 | 9.7860 | 0.3428 | -0.87% |
+| 5.sql | 70.3410 | 1.1355 | 70.8450 | 0.6825 | +0.72% |
+| 6.sql | 10.1580 | 0.3535 | 10.1600 | 0.3323 | +0.02% |
+| 7.sql | 42.7400 | 2.0573 | 43.0465 | 1.1655 | +0.72% |
+| 8.sql | 25.3170 | 0.3472 | 25.3465 | 0.4325 | +0.12% |
+| 9.sql | 108.3900 | 1.7643 | 107.2675 | 1.6997 | -1.04% |
+| 10.sql | 65.4170 | 0.6040 | 64.3555 | 0.9313 | -1.62% |
+| 11.sql | 8.2415 | 0.1635 | 8.2645 | 0.1520 | +0.28% |
+| 12.sql | 15.7285 | 0.1753 | 15.5485 | 0.1158 | -1.14% |
+| 13.sql | 60.8430 | 0.5245 | 60.4270 | 0.9457 | -0.68% |
+| 14.sql | 9.3575 | 0.3188 | 9.0810 | 0.1378 | -2.95% |
+| 15.sql | 28.1610 | 1.3890 | 29.4665 | 5.2335 | +4.64% |
+| 16.sql | 68.1380 | 1.4737 | 67.8685 | 0.6900 | -0.40% |
+| 17.sql | 22.2480 | 0.5468 | 22.4795 | 0.4067 | +1.04% |
+| 18.sql | 42.5030 | 1.6435 | 42.0045 | 1.6335 | -1.17% |
+| 19.sql | 17.9145 | 0.7150 | 18.2875 | 0.6983 | +2.08% |
+| 20.sql | 32.8435 | 0.8002 | 32.8200 | 0.5568 | -0.07% |
+| 21.sql | 44.5265 | 0.4000 | 44.2060 | 0.4835 | -0.72% |
+| 22.sql | 9.7430 | 0.7552 | 9.4280 | 0.7548 | -3.23% |
 
 ### compiled: clickbench
 
 | Query | Baseline median ms | IQR ms | Candidate median ms | IQR ms | Change |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 0.sql | 0.0185 | 0.0027 | 0.0185 | 0.0010 | +0.00% |
-| 1.sql | 0.0995 | 0.0045 | 0.1135 | 0.0122 | +14.07% |
-| 2.sql | 0.0930 | 0.0110 | 0.1105 | 0.0105 | +18.82% |
-| 3.sql | 0.0675 | 0.0055 | 0.0860 | 0.0112 | +27.41% |
-| 4.sql | 0.1105 | 0.0205 | 0.1690 | 0.0130 | +52.94% |
-| 5.sql | 0.2300 | 0.0185 | 0.2925 | 0.0310 | +27.17% |
-| 6.sql | 0.3175 | 0.0305 | 0.3810 | 0.0755 | +20.00% |
-| 7.sql | 12.8340 | 0.1837 | 13.0410 | 0.2018 | +1.61% |
-| 8.sql | 208.7545 | 0.3148 | 210.1280 | 8.2837 | +0.66% |
-| 9.sql | 219.8015 | 7.5112 | 217.8105 | 6.4520 | -0.91% |
-| 10.sql | 30.1825 | 0.2288 | 30.3650 | 0.3903 | +0.60% |
-| 11.sql | 32.0785 | 0.2533 | 32.1585 | 0.2337 | +0.25% |
-| 12.sql | 436.1275 | 1.7578 | 436.3960 | 4.7845 | +0.06% |
-| 13.sql | 685.1340 | 5.0915 | 682.7895 | 5.1750 | -0.34% |
-| 14.sql | 450.4540 | 5.5045 | 447.9800 | 6.1173 | -0.55% |
-| 15.sql | 0.5275 | 0.0213 | 0.5635 | 0.0107 | +6.82% |
-| 16.sql | 612.3665 | 6.4555 | 618.7605 | 12.4275 | +1.04% |
-| 17.sql | 8.8205 | 1.8060 | 8.0880 | 0.3258 | -8.30% |
-| 18.sql | 968.2460 | 5.7440 | 967.4730 | 15.1877 | -0.08% |
-| 19.sql | 1.4180 | 0.2157 | 1.7255 | 0.2745 | +21.69% |
-| 20.sql | 524.2485 | 3.4832 | 519.6010 | 3.5312 | -0.89% |
-| 21.sql | 738.3960 | 7.3255 | 730.9525 | 8.5177 | -1.01% |
-| 22.sql | 1364.6290 | 8.4768 | 1367.9965 | 6.5188 | +0.25% |
-| 23.sql | 50.8195 | 3.8760 | 49.8100 | 1.9682 | -1.99% |
-| 24.sql | 19.1485 | 0.6527 | 17.4610 | 0.8528 | -8.81% |
-| 25.sql | 217.2065 | 4.8268 | 219.9055 | 2.2703 | +1.24% |
-| 26.sql | 18.5110 | 0.7537 | 17.9415 | 0.5243 | -3.08% |
-| 27.sql | 515.7790 | 3.5308 | 519.1955 | 2.7670 | +0.66% |
-| 28.sql | 17388.4425 | 113.1635 | 17432.9940 | 228.6948 | +0.26% |
-| 29.sql | 3.0675 | 0.0817 | 3.0300 | 0.1010 | -1.22% |
-| 30.sql | 260.5855 | 2.0845 | 261.8935 | 2.0258 | +0.50% |
-| 31.sql | 275.0705 | 2.0435 | 275.6270 | 1.6550 | +0.20% |
-| 32.sql | 819.4680 | 26.8563 | 863.4475 | 77.9077 | +5.37% |
-| 33.sql | 0.4835 | 0.0242 | 0.4825 | 0.0145 | -0.21% |
-| 34.sql | 0.4845 | 0.0132 | 0.5075 | 0.0178 | +4.75% |
-| 35.sql | 0.5855 | 0.0100 | 0.6195 | 0.0145 | +5.81% |
-| 36.sql | 21.7045 | 3.5658 | 20.5820 | 10.4000 | -5.17% |
-| 37.sql | 12.8870 | 1.4407 | 15.2110 | 1.8347 | +18.03% |
-| 38.sql | 14.4310 | 0.8365 | 14.0760 | 0.2745 | -2.46% |
-| 39.sql | 52.8540 | 6.5873 | 51.6515 | 3.8695 | -2.28% |
-| 40.sql | 7.7265 | 0.4372 | 7.3620 | 0.3600 | -4.72% |
-| 41.sql | 7.9540 | 0.4057 | 8.0310 | 0.4178 | +0.97% |
-| 42.sql | 7.4515 | 0.4495 | 7.7970 | 0.8143 | +4.64% |
+| 0.sql | 0.0175 | 0.0010 | 0.0180 | 0.0008 | +2.86% |
+| 1.sql | 0.0990 | 0.0020 | 0.1000 | 0.0035 | +1.01% |
+| 2.sql | 0.0870 | 0.0108 | 0.0905 | 0.0138 | +4.02% |
+| 3.sql | 0.0655 | 0.0053 | 0.0680 | 0.0055 | +3.82% |
+| 4.sql | 0.1075 | 0.0073 | 0.1080 | 0.0050 | +0.47% |
+| 5.sql | 0.2285 | 0.0125 | 0.2280 | 0.0210 | -0.22% |
+| 6.sql | 0.3065 | 0.0115 | 0.3085 | 0.0200 | +0.65% |
+| 7.sql | 12.8460 | 0.0905 | 12.8115 | 0.1345 | -0.27% |
+| 8.sql | 208.1600 | 5.0953 | 211.7050 | 5.2853 | +1.70% |
+| 9.sql | 216.8525 | 6.1338 | 219.9805 | 4.1960 | +1.44% |
+| 10.sql | 30.6540 | 0.6818 | 30.2630 | 0.2865 | -1.28% |
+| 11.sql | 32.6550 | 0.3855 | 32.2440 | 0.2545 | -1.26% |
+| 12.sql | 447.1230 | 2.3255 | 442.8290 | 4.3260 | -0.96% |
+| 13.sql | 699.4505 | 4.5905 | 691.9270 | 8.3920 | -1.08% |
+| 14.sql | 467.6080 | 8.4330 | 452.7370 | 8.6380 | -3.18% |
+| 15.sql | 0.5610 | 0.0485 | 0.5535 | 0.0265 | -1.34% |
+| 16.sql | 619.7140 | 8.6700 | 610.1745 | 8.4692 | -1.54% |
+| 17.sql | 8.1555 | 0.3030 | 7.8315 | 0.2330 | -3.97% |
+| 18.sql | 979.8430 | 13.1915 | 953.9815 | 8.2908 | -2.64% |
+| 19.sql | 1.3970 | 0.3075 | 1.7740 | 0.2058 | +26.99% |
+| 20.sql | 530.2740 | 6.3670 | 549.3805 | 1.5970 | +3.60% |
+| 21.sql | 744.5185 | 4.4065 | 752.6755 | 5.7887 | +1.10% |
+| 22.sql | 1394.8060 | 6.9790 | 1388.1930 | 11.6823 | -0.47% |
+| 23.sql | 50.0450 | 1.6602 | 49.5555 | 1.5920 | -0.98% |
+| 24.sql | 18.1580 | 0.8607 | 18.3025 | 0.8635 | +0.80% |
+| 25.sql | 220.2770 | 2.0642 | 221.3490 | 2.1758 | +0.49% |
+| 26.sql | 18.8360 | 1.2745 | 18.5500 | 0.9078 | -1.52% |
+| 27.sql | 524.8345 | 4.6730 | 519.9845 | 4.1892 | -0.92% |
+| 28.sql | 17608.6140 | 82.0958 | 17476.7125 | 66.2313 | -0.75% |
+| 29.sql | 3.0480 | 0.0292 | 3.0955 | 0.0205 | +1.56% |
+| 30.sql | 261.1040 | 4.0600 | 260.8375 | 1.9920 | -0.10% |
+| 31.sql | 278.3145 | 2.3448 | 276.1355 | 2.3085 | -0.78% |
+| 32.sql | 843.8035 | 28.5168 | 862.6415 | 10.8742 | +2.23% |
+| 33.sql | 0.4825 | 0.0125 | 0.5105 | 0.0375 | +5.80% |
+| 34.sql | 0.4995 | 0.0110 | 0.5235 | 0.0097 | +4.80% |
+| 35.sql | 0.5930 | 0.0085 | 0.6150 | 0.0212 | +3.71% |
+| 36.sql | 20.9420 | 2.5625 | 22.1865 | 3.7510 | +5.94% |
+| 37.sql | 15.1545 | 3.6950 | 13.7010 | 0.9785 | -9.59% |
+| 38.sql | 13.9820 | 0.7310 | 14.5590 | 1.0117 | +4.13% |
+| 39.sql | 50.5600 | 3.1440 | 49.6520 | 4.5785 | -1.80% |
+| 40.sql | 7.6930 | 0.7385 | 7.5435 | 0.7210 | -1.94% |
+| 41.sql | 8.0670 | 0.1125 | 8.3430 | 0.2683 | +3.42% |
+| 42.sql | 7.8020 | 0.4405 | 7.3970 | 0.0857 | -5.19% |
 
 ### compiled: tpch
 
 | Query | Baseline median ms | IQR ms | Candidate median ms | IQR ms | Change |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1.sql | 120.3930 | 1.6157 | 121.4625 | 1.5902 | +0.89% |
-| 2.sql | 15.1825 | 0.6275 | 15.3440 | 0.5713 | +1.06% |
-| 3.sql | 257.0825 | 3.3773 | 257.7480 | 6.0587 | +0.26% |
-| 4.sql | 9.2650 | 0.2155 | 9.3345 | 0.1617 | +0.75% |
-| 5.sql | 576.1230 | 6.3500 | 603.0045 | 35.6305 | +4.67% |
-| 6.sql | 24.1335 | 0.1695 | 24.0945 | 0.1820 | -0.16% |
-| 7.sql | 284.9650 | 2.1760 | 287.8210 | 1.6435 | +1.00% |
-| 8.sql | 24.8135 | 0.5240 | 24.7640 | 0.5885 | -0.20% |
-| 9.sql | 107.3070 | 2.1820 | 105.9330 | 1.2338 | -1.28% |
-| 10.sql | 64.7405 | 2.6465 | 64.0265 | 0.2660 | -1.10% |
-| 11.sql | 8.1425 | 0.2200 | 8.1760 | 0.1478 | +0.41% |
-| 12.sql | 15.5195 | 0.0872 | 15.2730 | 0.0467 | -1.59% |
-| 13.sql | 61.2565 | 1.1803 | 61.2695 | 0.5697 | +0.02% |
-| 14.sql | 8.8730 | 0.1015 | 8.8105 | 0.1685 | -0.70% |
-| 15.sql | 27.0185 | 0.5538 | 28.5310 | 1.9238 | +5.60% |
-| 16.sql | 68.7305 | 1.1822 | 68.2260 | 1.7952 | -0.73% |
-| 17.sql | 22.6880 | 0.4287 | 22.1685 | 0.5405 | -2.29% |
-| 18.sql | 42.5070 | 1.4085 | 43.0940 | 1.7812 | +1.38% |
-| 19.sql | 41.1635 | 0.4710 | 41.6365 | 0.6905 | +1.15% |
-| 20.sql | 32.7370 | 1.0217 | 32.6170 | 0.9060 | -0.37% |
-| 21.sql | 44.2680 | 0.4975 | 44.5345 | 2.2878 | +0.60% |
-| 22.sql | 8.9705 | 0.4883 | 9.3300 | 1.3722 | +4.01% |
+| 1.sql | 120.1360 | 1.1415 | 120.3435 | 1.2608 | +0.17% |
+| 2.sql | 15.4085 | 1.1242 | 15.9765 | 0.9310 | +3.69% |
+| 3.sql | 256.8915 | 1.3628 | 253.8405 | 3.6105 | -1.19% |
+| 4.sql | 9.2620 | 0.1420 | 9.3330 | 0.1625 | +0.77% |
+| 5.sql | 586.8010 | 15.0168 | 590.5280 | 24.4513 | +0.64% |
+| 6.sql | 24.0820 | 0.2005 | 24.1635 | 0.3490 | +0.34% |
+| 7.sql | 288.6800 | 4.9343 | 275.9480 | 4.3183 | -4.41% |
+| 8.sql | 24.9965 | 0.1850 | 24.9355 | 0.3492 | -0.24% |
+| 9.sql | 106.6225 | 1.3245 | 105.0775 | 2.2560 | -1.45% |
+| 10.sql | 64.9070 | 0.5052 | 63.4470 | 2.6773 | -2.25% |
+| 11.sql | 8.2110 | 0.3740 | 8.0790 | 0.3345 | -1.61% |
+| 12.sql | 15.2900 | 0.1683 | 15.3285 | 0.1960 | +0.25% |
+| 13.sql | 61.6185 | 1.1037 | 60.7815 | 1.0093 | -1.36% |
+| 14.sql | 8.8255 | 0.0780 | 8.8995 | 0.0898 | +0.84% |
+| 15.sql | 26.9900 | 1.5285 | 27.0260 | 1.5003 | +0.13% |
+| 16.sql | 68.7005 | 0.7477 | 68.5810 | 1.7755 | -0.17% |
+| 17.sql | 22.4955 | 0.8522 | 22.3740 | 0.4660 | -0.54% |
+| 18.sql | 42.5615 | 1.4043 | 41.6075 | 1.6090 | -2.24% |
+| 19.sql | 40.3255 | 0.9062 | 41.2690 | 0.6850 | +2.34% |
+| 20.sql | 32.7365 | 0.6435 | 32.8130 | 0.9602 | +0.23% |
+| 21.sql | 44.5340 | 0.8105 | 44.1840 | 0.5673 | -0.79% |
+| 22.sql | 8.6080 | 0.9298 | 9.6970 | 0.3043 | +12.65% |
 
