@@ -20,7 +20,7 @@ impl<T: LogicalOperator + Clone> InsertOperator for T {
 }
 impl InsertOperator for Box<dyn LogicalOperator> {
     fn insert(self, plan: &mut Plan, span: Span) -> NodeRef {
-        self.insert_clone(plan, span)
+        self.insert_owned(plan, span)
     }
 }
 

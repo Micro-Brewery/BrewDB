@@ -30,15 +30,15 @@ pub struct ExpressionRoot {
 pub trait CloneOperator {
     /// Clone this concrete value behind an owned trait object.
     fn clone_operator(&self) -> Box<dyn LogicalOperator>;
-    /// Copy the concrete value into the target plan's typed arena.
-    fn insert_clone(&self, plan: &mut Plan, span: Span) -> NodeRef;
+    /// Move an owned snapshot into the target plan's typed arena.
+    fn insert_owned(self: Box<Self>, plan: &mut Plan, span: Span) -> NodeRef;
 }
 impl<T: LogicalOperator + Clone> CloneOperator for T {
     fn clone_operator(&self) -> Box<dyn LogicalOperator> {
         Box::new(self.clone())
     }
-    fn insert_clone(&self, plan: &mut Plan, span: Span) -> NodeRef {
-        plan.insert_operator(self.clone(), span)
+    fn insert_owned(self: Box<Self>, plan: &mut Plan, span: Span) -> NodeRef {
+        plan.insert_operator(*self, span)
     }
 }
 
