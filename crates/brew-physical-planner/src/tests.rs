@@ -3,7 +3,7 @@ use brew_expr::{Expr, ExprAccess};
 use brew_physical_plan::{Filter, FilterMode, Project, SourceBinding, SourceId, TableReference};
 use brew_plan::Plan;
 
-use crate::{LegacyReason, PlanAttempt, SourceResolver, plan_fragment};
+use crate::{LegacyReason, PlanAttempt, SourceResolver, plan as plan_physical};
 
 #[derive(Default)]
 struct Sources {
@@ -22,7 +22,7 @@ fn planned_scan_filter_project_has_one_source_resolution_and_fixed_slots() {
     let before = plan.to_string();
     let mut sources = Sources::default();
     let PlanAttempt::Planned(physical) =
-        plan_fragment(&plan, plan.root(), &mut sources).expect("plan")
+        plan_physical(&plan, plan.root(), &mut sources).expect("plan")
     else {
         panic!("the initial family must use common physical planning");
     };
@@ -47,9 +47,9 @@ fn planned_scan_filter_project_has_one_source_resolution_and_fixed_slots() {
 fn a_filter_above_reordered_projection_stays_a_stream() {
     let plan = Plan::parse("Filter (#1.0::INTEGER > 0::INTEGER)::BOOLEAN\n  Project #1 [#0.1::INTEGER AS b, #0.0::INTEGER AS a]\n    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]").expect("logical plan");
     let PlanAttempt::Planned(physical) =
-        plan_fragment(&plan, plan.root(), &mut Sources::default()).expect("plan")
+        plan_physical(&plan, plan.root(), &mut Sources::default()).expect("plan")
     else {
-        panic!("physical fragment")
+        panic!("physical plan")
     };
     let filter = physical.operators()[2].node.downcast_ref::<Filter>().expect("filter");
     assert_eq!(filter.mode, FilterMode::Stream);
@@ -65,7 +65,7 @@ fn unsupported_relation_is_explicit_and_does_not_open_sources() {
         .expect("logical plan");
     let mut sources = Sources::default();
     assert!(matches!(
-        plan_fragment(&plan, plan.root(), &mut sources).expect("adapter"),
+        plan_physical(&plan, plan.root(), &mut sources).expect("adapter"),
         PlanAttempt::Legacy { reason: LegacyReason::Relation, .. }
     ));
     assert_eq!(sources.calls, 0);
@@ -78,7 +78,7 @@ fn physical_slots_are_rejected_before_logical_optimization_or_source_lookup() {
     assert!(plan.validate().is_err());
     assert!(brew_optimizer::optimize(&mut plan).is_err());
     let mut sources = Sources::default();
-    assert!(plan_fragment(&plan, plan.root(), &mut sources).is_err());
+    assert!(plan_physical(&plan, plan.root(), &mut sources).is_err());
     assert_eq!(sources.calls, 0);
 }
 
@@ -90,7 +90,7 @@ fn rewriting_a_fused_predicate_invalidates_its_old_pruning_proofs() {
     .expect("logical");
     let replacement = plan.add_constant(brew_common::Value::Boolean(false));
     let PlanAttempt::Planned(physical) =
-        plan_fragment(&plan, plan.root(), &mut Sources::default()).expect("physical")
+        plan_physical(&plan, plan.root(), &mut Sources::default()).expect("physical")
     else {
         panic!("physical")
     };

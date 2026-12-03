@@ -33,7 +33,7 @@ impl PhysicalPlan {
     /// If topology, layouts, executable bindings or node-specific invariants are invalid.
     pub fn validate(&self, source: &impl ExprAccess) -> Result<()> {
         if self.operators.is_empty() {
-            return Err(Error::internal("an empty physical fragment"));
+            return Err(Error::internal("an empty physical plan"));
         }
         let expressions = Expressions(source);
         for (at, operator) in self.operators.iter().enumerate() {
@@ -96,7 +96,7 @@ impl PhysicalPlan {
         for (id, operator) in self.operators.iter().enumerate().rev() {
             let _ = writeln!(
                 out,
-                "{} [fragment={}, physical={id}, logical={}, columns={}]",
+                "{} [logical_root={}, physical={id}, logical={}, columns={}]",
                 operator.node.name(),
                 root.logical,
                 operator.logical,

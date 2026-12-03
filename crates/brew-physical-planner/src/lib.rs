@@ -1,10 +1,13 @@
-//! Choose executable scan/filter/project fragments before backend preparation.
+//! Choose executable scan/filter/project plans before backend preparation.
 
 #![forbid(unsafe_code)]
 
-mod fragment;
+mod plan_filter;
+mod plan_get;
+mod plan_project;
+mod planner;
 
-pub use fragment::{LegacyReason, PlanAttempt, SourceResolver, plan_fragment};
+pub use planner::{LegacyReason, PlanAttempt, SourceResolver, plan};
 
 #[cfg(test)]
 mod tests;

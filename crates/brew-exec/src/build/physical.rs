@@ -1,4 +1,4 @@
-//! R20A lowering of selected scan/filter/project fragments.
+//! R20A preparation of selected scan/filter/project plans.
 //!
 //! Catalog resources stay in this temporary resolver, never in the common physical descriptors.
 //! R12 replaces it with provider snapshots; R20B-R20E replace the remaining logical family builder.
@@ -74,18 +74,21 @@ fn take_input<'a>(prepared: &mut [Option<Segment<'a>>], input: usize) -> Result<
 }
 
 impl<'a> Building<'a, '_> {
-    pub(super) fn physical_fragment(&mut self, reference: NodeRef) -> Result<Option<Segment<'a>>> {
+    pub(super) fn try_prepare_physical(
+        &mut self,
+        reference: NodeRef,
+    ) -> Result<Option<Segment<'a>>> {
         // Compiled pruning-only handoffs are an explicit R26A adapter: they intentionally do not
-        // apply the predicate. All ordinary stored Scan/Filter/Project fragments use this planner.
+        // apply the predicate. All ordinary stored Scan/Filter/Project plans use this planner.
         if self.pruning_only.is_some() {
             return Ok(None);
         }
         let mut sources = CatalogSources { catalog: self.catalog, tables: Vec::new() };
-        match brew_physical_planner::plan_fragment(self.plan, reference, &mut sources)? {
+        match brew_physical_planner::plan(self.plan, reference, &mut sources)? {
             PlanAttempt::Planned(physical) => {
-                let segment = self.lower_fragment(&physical, &sources)?;
+                let segment = self.prepare_plan(&physical, &sources)?;
                 #[cfg(test)]
-                tests::record_prepared_fragment(reference);
+                tests::record_prepared_plan(reference);
                 Ok(Some(segment))
             }
             PlanAttempt::Legacy { root, reason: _ } => {
@@ -95,7 +98,7 @@ impl<'a> Building<'a, '_> {
         }
     }
 
-    fn lower_fragment(
+    fn prepare_plan(
         &mut self,
         physical: &PhysicalPlan,
         sources: &CatalogSources<'a>,
@@ -109,7 +112,7 @@ impl<'a> Building<'a, '_> {
         sources: &CatalogSources<'a>,
         registry: &OperatorRegistry<PrepareOperator>,
     ) -> Result<Segment<'a>> {
-        // Admission covers the whole fragment before opening cursors or allocating runtime state.
+        // Admission covers the whole plan before opening cursors or allocating runtime state.
         let mut consumers = vec![0_usize; physical.operators().len()];
         for operator in physical.operators() {
             registry.handler(operator.node.as_ref())?;
@@ -134,7 +137,7 @@ impl<'a> Building<'a, '_> {
         prepared
             .last_mut()
             .and_then(Option::take)
-            .ok_or_else(|| Error::internal("physical fragment produced no source"))
+            .ok_or_else(|| Error::internal("physical plan produced no source"))
     }
 
     fn prepare_scan(
@@ -250,7 +253,7 @@ impl<'a> Building<'a, '_> {
     }
 }
 
-/// Explain the vectorized physical fragments using exactly the planner called by lowering.
+/// Explain the vectorized physical plans using exactly the planner called by lowering.
 ///
 /// # Errors
 /// If a source or executable input layout is invalid; no execution or backend preparation occurs.
@@ -263,7 +266,7 @@ pub fn explain(plan: &Plan, catalog: &Catalog) -> Result<String> {
         out: &mut String,
     ) -> Result<()> {
         use std::fmt::Write as _;
-        match brew_physical_planner::plan_fragment(plan, at, sources)? {
+        match brew_physical_planner::plan(plan, at, sources)? {
             PlanAttempt::Planned(physical) => out.push_str(&physical.explain()),
             PlanAttempt::Legacy { root, reason } => {
                 let _ = writeln!(
@@ -278,7 +281,7 @@ pub fn explain(plan: &Plan, catalog: &Catalog) -> Result<String> {
         }
         Ok(())
     }
-    let mut out = String::from("Vectorized physical fragments\n");
+    let mut out = String::from("Vectorized physical plans\n");
     append(plan, plan.root(), &mut CatalogSources { catalog, tables: Vec::new() }, &mut out)?;
     Ok(out)
 }
@@ -292,15 +295,15 @@ mod tests {
     // Observe successful lowering, rather than EXPLAIN, so a legacy builder returning the same
     // rows cannot make the dispatch regression pass. Nothing is added to production builds.
     thread_local! {
-        static PREPARED_FRAGMENTS: RefCell<Vec<NodeRef>> = const { RefCell::new(Vec::new()) };
+        static PREPARED_PLANS: RefCell<Vec<NodeRef>> = const { RefCell::new(Vec::new()) };
     }
 
-    pub(super) fn record_prepared_fragment(root: NodeRef) {
-        PREPARED_FRAGMENTS.with_borrow_mut(|roots| roots.push(root));
+    pub(super) fn record_prepared_plan(root: NodeRef) {
+        PREPARED_PLANS.with_borrow_mut(|roots| roots.push(root));
     }
 
     #[test]
-    fn execution_prepares_physical_fragments_for_each_supported_root_and_join_inputs() {
+    fn execution_prepares_physical_plans_for_each_supported_root_and_join_inputs() {
         let mut catalog = Catalog::new();
         let name = QualifiedName::new("memory", "main", "t");
         catalog
@@ -326,9 +329,9 @@ mod tests {
             } else {
                 vec![plan.root()]
             };
-            PREPARED_FRAGMENTS.with_borrow_mut(Vec::clear);
+            PREPARED_PLANS.with_borrow_mut(Vec::clear);
             let query = build(&plan, &catalog).expect("execution preparation");
-            let mut actual = PREPARED_FRAGMENTS.with_borrow_mut(std::mem::take);
+            let mut actual = PREPARED_PLANS.with_borrow_mut(std::mem::take);
             let mut expected = expected_roots;
             actual.sort_unstable();
             expected.sort_unstable();
@@ -442,8 +445,7 @@ mod tests {
         let mut sources = CatalogSources { catalog: &catalog, tables: vec![] };
         let input =
             plan.node(plan.root()).children().into_iter().flatten().next().expect("limit input");
-        let PlanAttempt::Planned(scan) =
-            brew_physical_planner::plan_fragment(&plan, input, &mut sources)?
+        let PlanAttempt::Planned(scan) = brew_physical_planner::plan(&plan, input, &mut sources)?
         else {
             panic!("stored scan");
         };
