@@ -14,6 +14,8 @@ There is one bound expression vocabulary in `brew-expr`. `Expr::Column(ColumnBin
 
 ## Physical choices and preparation
 
+Scan, Filter and Project each implement the shared [PhysicalOperator contract](32-physical-operator-contract.md). Validation, rewrites and EXPLAIN consume this contract; vectorized preparation uses a concrete-type handler registry.
+
 The query path binds a logical plan, optimizes it, then routes it to an execution backend. In the vectorized backend, `Building::node` tries common physical planning for stored Get/Filter/Project fragments before entering the legacy node dispatch. A successful fragment is lowered immediately; a named Legacy result lets the existing builder handle the node and visit its children. The initial implementation has no separate physical-optimizer pass.
 
 `plan_fragment` produces Scan/Filter/Project operators in child-before-parent order. It selects zone bounds, LIKE needles and filter placement with the existing predicate analysis. A filter immediately above a stored scan remains fused into that scan; a filter above a projection remains a streaming filter. SQL semantics and evaluation order are preserved.
