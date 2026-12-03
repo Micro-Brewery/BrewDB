@@ -61,7 +61,7 @@
 //! Either way the top node answers under the index the aggregate had and in its order. A second run
 //! finds the top aggregate reading an aggregate, or a projection over one, and leaves it.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_common::rules::Rule;

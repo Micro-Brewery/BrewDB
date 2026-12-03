@@ -8,7 +8,7 @@
 //! shapes that a real query produces, which is where the pieces have to agree with each other.
 
 use brew_common::{Field, LogicalType, Value};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{
     Arm, Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind,
     NodeRef, Plan, SetOpKind, Share, SortKey, StrRef, WindowBound, WindowExclude, WindowFrame,

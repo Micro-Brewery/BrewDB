@@ -3,7 +3,7 @@
 use brew_common::{Field, Result};
 use brew_expr::{Expr, ExprRef};
 use brew_physical_plan::{Operator, PhysicalPlan, SourceBinding, TableReference};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{NodeRef, Plan};
 
 use crate::{plan_filter::plan_filter, plan_get::plan_get, plan_project::plan_project};

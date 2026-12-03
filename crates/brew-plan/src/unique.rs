@@ -40,7 +40,7 @@
 //! nothing from the side that gets padded with nulls. Those are the places to come back to, and the
 //! order to come back to them in is written on P1.
 
-use crate::operators as logical;
+use crate as logical;
 use std::collections::BTreeSet;
 
 use crate::plan::Plan;
@@ -540,7 +540,7 @@ fn at_most_u32(position: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use crate::operators as logical;
+    use crate as logical;
     use brew_common::{Field, LogicalType, Value};
 
     use super::{Keys, keys_of};

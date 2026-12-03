@@ -19,7 +19,7 @@
 //! pin makes `bignum` the largest a `BIGNUM` can hold, which is millions of digits, and that is a
 //! value brew's `BIGNUM` is not built to hold yet.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::sync::{Arc, Mutex};
 
 use brew_common::{Error, IdentifierCase, LogicalType, Result, Value};

@@ -1,8 +1,6 @@
 //! The arena a plan lives in, and the invariant that keeps its indices honest.
 
-mod validate;
-
-use crate::operators as logical;
+use crate as logical;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,7 +22,7 @@ use brew_expr::{Arm, ColumnBinding, Expr, SortKey};
 /// and it means a walk of the whole plan is a loop over a vector in either direction instead of a
 /// recursion with a visited set. [`Plan::validate`] checks it.
 ///
-/// A fresh plan is [`crate::operators::Dummy`] at the root, which is one row and no columns. That is a valid
+/// A fresh plan is [`crate::Dummy`] at the root, which is one row and no columns. That is a valid
 /// plan rather than a placeholder, so there is no state in which a `Plan` exists and cannot be
 /// printed.
 ///
@@ -129,13 +127,13 @@ pub struct Plan {
     /// wish here for the database to act on before it binds the statement again. Document 33 is
     /// what a mirror is and when one is trusted.
     mirrors: Vec<(String, bool, u64)>,
-    /// The join trees of the [`crate::operators::Consistent`] nodes, which each point at one by position.
+    /// The join trees of the [`crate::Consistent`] nodes, which each point at one by position.
     ///
     /// A pool rather than a field of the node, because a node is a fixed size and a join tree over
     /// seventeen relations is not, and every other variable length thing a node holds is a run in a
     /// pool for the same reason.
     reducers: Vec<Reducer>,
-    /// Why an aggregate that looked like one a [`crate::operators::Consistent`] could answer was left alone.
+    /// Why an aggregate that looked like one a [`crate::Consistent`] could answer was left alone.
     ///
     /// Beside the plan rather than in it, because a declined rewrite leaves no node behind to hang
     /// the reason on, and the reason is the one thing a reader of a slow plan wants: an aggregate
@@ -238,7 +236,7 @@ impl Plan {
     /// A plan with nothing in it at all, which is not a state anybody outside this crate can hold.
     ///
     /// The reader needs it: it builds the root from the text and would otherwise start from a
-    /// [`crate::operators::Dummy`] that nothing points at, and an unreachable node in a freshly parsed plan is
+    /// [`crate::Dummy`] that nothing points at, and an unreachable node in a freshly parsed plan is
     /// a difference between a plan and the same plan printed and read back.
     pub(crate) fn without_nodes() -> Self {
         Self {
@@ -1025,7 +1023,7 @@ impl Plan {
         }
     }
 
-    /// Adds a join tree to the pool and hands back its position, for a [`crate::operators::Consistent`].
+    /// Adds a join tree to the pool and hands back its position, for a [`crate::Consistent`].
     ///
     /// # Panics
     ///
@@ -1045,7 +1043,7 @@ impl Plan {
         &self.reducers[reference as usize]
     }
 
-    /// Writes down why a rewrite into a [`crate::operators::Consistent`] was declined, once per reason.
+    /// Writes down why a rewrite into a [`crate::Consistent`] was declined, once per reason.
     ///
     /// Once rather than per call, because the passes run twice in a debug build and a note that was
     /// written again on the second run would say the same thing twice.
@@ -1272,7 +1270,27 @@ impl Plan {
         }
     }
 
-    fn checked_expr(&self, reference: ExprRef, node: NodeRef) -> Result<()> {
+    // Operators validate their own fields without exposing the owning pools.
+    pub(crate) fn string_count(&self) -> usize {
+        self.expressions.string_count()
+    }
+    pub(crate) fn name_count(&self) -> usize {
+        self.expressions.name_count()
+    }
+    pub(crate) fn sort_key_count(&self) -> usize {
+        self.expressions.sort_key_count()
+    }
+    pub(crate) fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+    pub(crate) fn position_count(&self) -> usize {
+        self.positions.len()
+    }
+    pub(crate) fn reducer_count(&self) -> usize {
+        self.reducers.len()
+    }
+
+    pub(crate) fn checked_expr(&self, reference: ExprRef, node: NodeRef) -> Result<()> {
         if reference as usize >= self.expressions.expr_count() {
             return Err(Error::internal(format!(
                 "node {node} names expression {reference}, which is not in the arena"
@@ -1281,11 +1299,11 @@ impl Plan {
         Ok(())
     }
 
-    fn checked_expr_list(&self, slice: Slice, owner: u32) -> Result<&[ExprRef]> {
+    pub(crate) fn checked_expr_list(&self, slice: Slice, owner: u32) -> Result<&[ExprRef]> {
         self.expressions.checked_expr_list(slice, owner)
     }
 
-    fn checked_field_list(&self, slice: Slice, owner: u32) -> Result<&[Field]> {
+    pub(crate) fn checked_field_list(&self, slice: Slice, owner: u32) -> Result<&[Field]> {
         let end = slice.start as usize + slice.len as usize;
         if end > self.fields.len() {
             return Err(Error::internal(format!(
@@ -1361,7 +1379,7 @@ impl brew_expr::ExprAccess for Plan {
 
 #[cfg(test)]
 mod tests {
-    use crate::operators as logical;
+    use crate as logical;
 
     use super::*;
     use brew_expr::{ColumnBinding, CompareOp};

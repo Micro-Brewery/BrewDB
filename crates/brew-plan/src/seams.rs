@@ -25,7 +25,7 @@ pub fn seams_of(node: &dyn crate::LogicalOperator) -> &'static [SeamId] {
 
 #[cfg(test)]
 mod tests {
-    use crate::operators as logical;
+    use crate as logical;
     use brew_seam::SeamId;
 
     use super::seams_of;

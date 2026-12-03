@@ -7,8 +7,8 @@
 //! finally emits one is that all three turn out to be wrong.
 //!
 //! Every operator that introduces new columns carries a table index, which is the left half of a
-//! [`ColumnBinding`](crate::ColumnBinding). [`crate::operators::Filter`], [`crate::operators::Sort`], [`crate::operators::Limit`],
-//! [`crate::operators::TopN`], [`crate::operators::Distinct`] and [`crate::operators::Join`] do not have one, because they pass their
+//! [`ColumnBinding`](crate::ColumnBinding). [`crate::Filter`], [`crate::Sort`], [`crate::Limit`],
+//! [`crate::TopN`], [`crate::Distinct`] and [`crate::Join`] do not have one, because they pass their
 //! input's columns through unchanged and a binding that survives a filter should not have to be
 //! rewritten by it.
 
@@ -50,7 +50,7 @@ pub struct WindowFrame {
     pub exclude: WindowExclude,
 }
 
-/// One end of a [`crate::operators::Limit`], which is a row count or an offset.
+/// One end of a [`crate::Limit`], which is a row count or an offset.
 ///
 /// Nearly every limit written is a number, and a number is what the binder writes down when it can
 /// work one out. What it cannot work out is a subquery, which has to run before there is a value,
@@ -65,7 +65,7 @@ pub struct WindowFrame {
 /// that drops it again.
 ///
 /// A [`Bound::Read`] count is why the rewrites that need a number have to check: a limit over a
-/// sort only becomes a [`crate::operators::TopN`] when the count is known while the plan is built, and a limit
+/// sort only becomes a [`crate::TopN`] when the count is known while the plan is built, and a limit
 /// cannot move below the projection that produces the column it reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bound {
@@ -276,8 +276,8 @@ impl SetOpKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate as logical;
     use crate::Slice;
-    use crate::operators as logical;
 
     /// Every node in one list, so that a variant added without a keyword, without a child slot or
     /// without an entry in the reader's dispatch table fails here rather than at the first dump

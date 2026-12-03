@@ -165,7 +165,7 @@
 //! nothing to do, so the old filter is left in the arena with nothing pointing at it. That costs a
 //! few nodes on a plan and is the reason every pass walks from the root rather than over the arena.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::cmp::Ordering;
 
 use brew_common::bounds::Bound as Edge;

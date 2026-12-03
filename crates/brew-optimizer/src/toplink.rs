@@ -51,7 +51,7 @@
 
 use brew_common::Result;
 use brew_common::rules::Rule;
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{Expr, JoinKind, NodeRef, Plan, SortKey};
 
 use crate::eliminate::{equated_pair, indices, verified};

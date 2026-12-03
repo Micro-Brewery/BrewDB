@@ -72,7 +72,7 @@
 
 use brew_common::{Field, LogicalType, Result};
 use brew_functions::FILE_ROW_NUMBER;
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{
     Carried, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice, rids_of,
 };
@@ -503,7 +503,7 @@ impl std::fmt::Display for Why {
 /// What the planner decided about one join, for whoever asks after the fact.
 ///
 /// `None` for anything that is not a join, which is most of a plan. Read on the finished plan, so a
-/// join that is still a [`brew_plan::operators::Join`] is one this pass declined and a [`brew_plan::operators::LinkJoin`] is one it
+/// join that is still a [`brew_plan::Join`] is one this pass declined and a [`brew_plan::LinkJoin`] is one it
 /// took. Both answers come out of the same code the decision was made with, because two walks that
 /// agreed on the day they were written are two walks that disagree afterwards, and the one that
 /// would be wrong is the one somebody reads when a query is slow.
@@ -1138,7 +1138,7 @@ fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::operators as logical;
+    use brew_plan as logical;
 
     use std::sync::Arc;
 

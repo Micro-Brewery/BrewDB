@@ -11,7 +11,7 @@
 //! `DATE` or the unscaled part of a `DECIMAL(6,2)` depending on what comes after it, and none of
 //! that has to be guessed from the digits.
 
-use crate::operators as logical;
+use crate as logical;
 use std::ops::Range;
 
 use brew_common::{Error, Field, LogicalType, Result, Value};
@@ -1584,7 +1584,7 @@ impl<'a> Cursor<'a> {
 
 #[cfg(test)]
 mod tests {
-    use crate::operators as logical;
+    use crate as logical;
 
     use super::*;
     use crate::print::{RESERVED, is_plain_identifier};

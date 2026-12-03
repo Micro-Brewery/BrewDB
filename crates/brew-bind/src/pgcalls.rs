@@ -21,7 +21,7 @@ use brew_kernels::pgregexp::{self, Function};
 use brew_parser::ast::{BinaryOp, LiteralKind, UnaryOp};
 use brew_parser::{Ast, ast, deparse};
 use brew_pgtypes::keywords::quote_identifier;
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef, WindowBound};
 
 use crate::advisory::{no_such_function, spelled_call};

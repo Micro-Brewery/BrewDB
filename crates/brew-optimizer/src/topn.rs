@@ -28,7 +28,7 @@
 //! no rebuild of the path back to the root.
 
 use brew_common::Result;
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{Bound, Plan};
 
 use crate::pass::{Context, Pass, top_down};

@@ -65,7 +65,7 @@
 
 use brew_common::Result;
 use brew_common::rules::Rule;
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice};

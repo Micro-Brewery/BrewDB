@@ -34,7 +34,7 @@
 //! A null decides which way a span may be carried, and the link's build records both answers, see
 //! `brew_graph::span`.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::BTreeMap;
 
 use brew_common::bounds::{Bound, Op};

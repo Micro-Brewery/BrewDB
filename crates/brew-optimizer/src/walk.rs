@@ -23,7 +23,7 @@
 //! [`Plan::validate`]: brew_plan::Plan::validate
 
 use brew_common::LogicalType;
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{Arm, ColumnBinding, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice, SortKey};
 
 use brew_functions::evaluation::volatile_function;
@@ -517,7 +517,7 @@ pub fn volatile(plan: &Plan, expr: ExprRef) -> bool {
 /// remains here because a pass that treats a window expression as elementwise can push a filter
 /// through it and answer the wrong query.
 ///
-/// [`brew_plan::operators::Aggregate`]: brew_plan::operators::Aggregate
+/// [`brew_plan::Aggregate`]: brew_plan::Aggregate
 pub(crate) fn elementwise(plan: &Plan, expr: ExprRef) -> bool {
     match *plan.expr(expr) {
         Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
@@ -703,7 +703,7 @@ fn same_option(plan: &Plan, one: Option<ExprRef>, other: Option<ExprRef>, map: M
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::operators as logical;
+    use brew_plan as logical;
 
     use brew_plan::{Expr, ExprRef, Plan};
 

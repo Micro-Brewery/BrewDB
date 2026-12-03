@@ -2,7 +2,7 @@
 use brew_common::{Result, Value};
 use brew_functions::evaluation::planned_value;
 pub use brew_functions::evaluation::{value_of, value_with_lambdas};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ConjunctionOp, Expr, ExprRef, Plan};
 
 /// Raises the first error of a part of the plan that PostgreSQL works out when it plans the query.

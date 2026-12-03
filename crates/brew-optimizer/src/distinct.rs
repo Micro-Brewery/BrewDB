@@ -100,7 +100,7 @@
 //! whatever changed, which is what late materialisation does for the same reason.
 
 use brew_common::{LogicalType, Result};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan, Slice};
 
 use crate::pass::{Context, Pass};

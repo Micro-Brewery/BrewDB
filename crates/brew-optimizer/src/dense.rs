@@ -59,7 +59,7 @@
 
 use brew_common::rules::Rule;
 use brew_common::{PhysicalType, Result};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{Expr, Plan};
 
 use crate::estimate::{self, DISTINCT, Facts};

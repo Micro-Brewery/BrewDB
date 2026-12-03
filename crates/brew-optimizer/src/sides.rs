@@ -123,7 +123,7 @@
 //! nested loop runs and wants the larger side, which is what the size rule already says.
 
 use brew_common::PhysicalType;
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{BuildSide, ColumnBinding, Expr, JoinKind, NodeRef, Plan};
 
 use brew_common::Result;
@@ -407,7 +407,7 @@ fn spilled(plan: &Plan, binding: ColumnBinding) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::operators as logical;
+    use brew_plan as logical;
 
     use brew_plan::{BuildSide, JoinKind, Plan};
 

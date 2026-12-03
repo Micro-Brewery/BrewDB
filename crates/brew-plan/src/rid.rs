@@ -28,7 +28,7 @@
 //! preserves it for the side it streams rather than for the side it gathers. Both are statements
 //! about what the executor does today, and the day one of them changes, this changes with it.
 
-use crate::operators as logical;
+use crate as logical;
 use std::collections::BTreeSet;
 
 use crate::NodeRef;
@@ -303,7 +303,7 @@ enum Side {
 
 #[cfg(test)]
 mod tests {
-    use crate::operators as logical;
+    use crate as logical;
     use brew_common::{Field, LogicalType, Value};
 
     use super::{Carried, rids_of};

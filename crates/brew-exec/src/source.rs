@@ -7,7 +7,7 @@
 //! own business, and the four here mean four different things by it, which is why the type carries
 //! numbers and not rows.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -3387,7 +3387,7 @@ pub(crate) struct Values {
 }
 
 impl Values {
-    /// The rows of a [`brew_plan::operators::Values`](brew_plan::operators::Values), already evaluated.
+    /// The rows of a [`brew_plan::Values`](brew_plan::Values), already evaluated.
     ///
     /// # Errors
     ///
@@ -3481,7 +3481,7 @@ pub(crate) struct Series {
 const RUN: u64 = 16 * VECTOR_SIZE as u64;
 
 impl Series {
-    /// The rows of a [`brew_plan::operators::TableFunction`](brew_plan::operators::TableFunction).
+    /// The rows of a [`brew_plan::TableFunction`](brew_plan::TableFunction).
     ///
     /// A null in any argument gives no rows at all, which is DuckDB's answer and is not the same
     /// as an error. The three defaults are the three that make a one argument call mean what
@@ -5101,7 +5101,7 @@ impl Source for Values {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::operators as logical;
+    use brew_plan as logical;
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

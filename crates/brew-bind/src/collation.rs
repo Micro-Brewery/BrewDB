@@ -10,7 +10,7 @@
 //! `lower`, `noaccent` is `strip_accents` and `nfc` is `nfc_normalize`. A statement that meets no
 //! collation pays for none of it.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_common::{Collations, Error, LogicalType, Result, Session};

@@ -35,7 +35,7 @@
 //! written here. A plain `DISTINCT` is distinct on everything its input produces and says so by
 //! naming nothing, which is the same problem in a different shape.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use brew_common::{LogicalType, Result};

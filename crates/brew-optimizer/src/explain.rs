@@ -55,7 +55,7 @@
 //! It is stable enough to commit as a test baseline within a minor version, which is what section
 //! 11.8's plan stability test is going to read.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::fmt::Write as _;
 
 use brew_common::stat::{Class, Classes, Stat, Use};
@@ -831,7 +831,7 @@ fn among(words: &[String], conjunction: &str) -> String {
 
 /// The children of a node, in the order they print.
 ///
-/// The relations a [`brew_plan::operators::Consistent`] reads are not its children as far as the plan is concerned,
+/// The relations a [`brew_plan::Consistent`] reads are not its children as far as the plan is concerned,
 /// because no pass should move them, but they are what it runs and a plan that left them out would
 /// hide every scan and every filter the query does. They print under it in the order they are
 /// scanned, which is children of the join tree before their parents.

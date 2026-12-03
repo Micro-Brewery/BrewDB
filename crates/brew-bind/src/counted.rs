@@ -15,7 +15,7 @@ use brew_catalog::same_name;
 use brew_common::{Error, LogicalType, PaddedRows, Result, SqlState, Value};
 use brew_parser::NONE;
 use brew_parser::ast::{self, Ast};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef};
 
 use crate::binder::{Binder, ROWID};

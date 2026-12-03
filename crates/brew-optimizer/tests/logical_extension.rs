@@ -1,9 +1,9 @@
 //! An extension can use common passes without being added to each pass's type list.
 use brew_common::{Error, Field, LogicalType, Result, Value};
-use brew_plan::operators::{Filter, Get};
 use brew_plan::{
     ColumnBinding, CompareOp, Expr, ExprRef, ExpressionScope, LogicalOperator, NodeRef, Plan,
 };
+use brew_plan::{Filter, Get};
 use std::fmt::{self, Write};
 
 #[derive(Debug, Clone, PartialEq)]

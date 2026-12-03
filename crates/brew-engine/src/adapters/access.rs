@@ -1,6 +1,6 @@
 //! Transitional access implementation; see README.md for removal owners.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 

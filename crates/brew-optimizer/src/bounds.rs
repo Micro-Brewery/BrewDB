@@ -27,7 +27,7 @@
 //! estimator, and neither of those is a wrong answer.
 
 use brew_common::bounds::{Bound, Op};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, Plan};
 
 /// One conjunct read as a test, with the column named the way the plan names it.
@@ -97,7 +97,7 @@ pub struct Moved {
 /// conjunct to read left the whole predicate running above the scan for the sake of a shortcut that
 /// would not have fired on it anyway.
 ///
-/// Only [`brew_plan::operators::Get`]. A `read_parquet` wants the same thing and reads its rows through a different
+/// Only [`brew_plan::Get`]. A `read_parquet` wants the same thing and reads its rows through a different
 /// loop, so it is its own piece of work rather than a second arm here.
 #[must_use]
 pub fn into_scan(plan: &Plan, filter: brew_plan::NodeRef) -> Option<Moved> {
@@ -291,7 +291,7 @@ fn comparison(
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::operators as logical;
+    use brew_plan as logical;
 
     use brew_common::bounds::{Bound, Op};
     use brew_plan::Plan;

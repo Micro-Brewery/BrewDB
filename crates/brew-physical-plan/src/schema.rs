@@ -55,7 +55,7 @@ impl Schema {
         Self { fields, bindings }
     }
 
-    /// A schema with no columns, which is what [`brew_plan::operators::Dummy`](brew_plan::operators::Dummy) produces.
+    /// A schema with no columns, which is what [`brew_plan::Dummy`](brew_plan::Dummy) produces.
     #[must_use]
     pub fn empty() -> Self {
         Self { fields: Vec::new(), bindings: Vec::new() }

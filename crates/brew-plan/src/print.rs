@@ -12,9 +12,6 @@
 //! [`fmt::Write`](std::fmt::Write) it is handed, which for `to_string` is one growing buffer and
 //! for a test comparison can be a sink that never keeps anything.
 
-pub(crate) mod operators;
-
-use crate::operators as logical;
 use std::fmt::{self, Write};
 
 #[cfg(test)]
@@ -63,73 +60,21 @@ fn write_node<W: Write>(plan: &Plan, out: &mut W, node: NodeRef, depth: usize) -
     out.write_str(held.keyword())?;
     held.format_arguments(plan, out)?;
     out.write_char('\n')?;
-    for child in held.inputs() {
-        write_node(plan, out, child, depth + 1)?;
-    }
-    // The relations a consistent node reads are not its children, for the reason on the variant,
-    // and a plan that printed without them would be two plans that print the same.
-    if let Some(logical::Consistent { reducer, .. }) =
-        (held).downcast_ref::<logical::Consistent>().copied()
-    {
-        for leaf in &plan.reducer(reducer).leaves {
-            write_node(plan, out, leaf.input, depth + 1)?;
+    let mut result = Ok(());
+    held.visit_explain_inputs(plan, &mut |child| {
+        if result.is_ok() {
+            result = write_node(plan, out, child, depth + 1);
         }
-    }
-    Ok(())
-}
-
-/// The join tree of a consistent node, on the node's own line.
-///
-/// Three lists, each numbering the relations by the order they are printed underneath. `keys` is
-/// which class each relation's join columns are in, as class at column. `tree` is each relation that
-/// has a parent, the parent and the class they share. `extremes` is where each produced column is
-/// read from, as relation at column, followed by the table column it names when the relation
-/// carries row places there instead.
-fn write_reducer<W: Write + ?Sized>(
-    plan: &Plan,
-    reducer: &crate::Reducer,
-    out: &mut W,
-) -> fmt::Result {
-    out.write_str(" keys=[")?;
-    for (at, leaf) in reducer.leaves.iter().enumerate() {
-        if at > 0 {
-            out.write_char(' ')?;
-        }
-        write!(out, "{at}:")?;
-        for (position, key) in leaf.keys.iter().enumerate() {
-            if position > 0 {
-                out.write_char(',')?;
-            }
-            write!(out, "c{}@{}", key.class, key.column)?;
-        }
-    }
-    out.write_str("] tree=[")?;
-    let mut first = true;
-    for (at, leaf) in reducer.leaves.iter().enumerate() {
-        if let Some(edge) = leaf.parent {
-            if !first {
-                out.write_char(' ')?;
-            }
-            first = false;
-            write!(out, "{at}>{}@c{}", edge.leaf, edge.class)?;
-        }
-    }
-    out.write_str("] extremes=[")?;
-    for (position, extreme) in reducer.extremes.iter().enumerate() {
-        if position > 0 {
-            out.write_str(", ")?;
-        }
-        let name = if extreme.max { "max" } else { "min" };
-        write!(out, "{name} {}@{}", extreme.leaf, extreme.column)?;
-        if let Some(fetched) = extreme.fetch {
-            write!(out, " of {}", plan.string(fetched))?;
-        }
-    }
-    out.write_char(']')
+    });
+    result
 }
 
 /// A named and typed column list, which is what a scan and a `VALUES` produce.
-fn write_schema<W: Write + ?Sized>(plan: &Plan, out: &mut W, columns: Slice) -> fmt::Result {
+pub(crate) fn write_schema<W: Write + ?Sized>(
+    plan: &Plan,
+    out: &mut W,
+    columns: Slice,
+) -> fmt::Result {
     out.write_char('[')?;
     for (position, field) in plan.field_list(columns).iter().enumerate() {
         if position > 0 {
@@ -145,7 +90,11 @@ fn write_schema<W: Write + ?Sized>(plan: &Plan, out: &mut W, columns: Slice) -> 
 ///
 /// The column prints as an expression so that a limit holding one reads back as itself, and there
 /// is no ambiguity with a number because an expression never starts with a digit.
-fn write_bound<W: Write + ?Sized>(plan: &Plan, out: &mut W, bound: Bound) -> fmt::Result {
+pub(crate) fn write_bound<W: Write + ?Sized>(
+    plan: &Plan,
+    out: &mut W,
+    bound: Bound,
+) -> fmt::Result {
     match bound {
         Bound::All => out.write_str("ALL"),
         Bound::Rows(rows) => write!(out, "{rows}"),
@@ -158,7 +107,11 @@ fn write_bound<W: Write + ?Sized>(plan: &Plan, out: &mut W, bound: Bound) -> fmt
 /// The caller writes whatever goes in front, because the two callers want different things there.
 /// A sort node wants a space and a window node wants an equals sign, and having this write a space
 /// of its own gave the window node `order= [` with a gap in the middle of it.
-fn write_sort_keys<W: Write + ?Sized>(plan: &Plan, out: &mut W, keys: Slice) -> fmt::Result {
+pub(crate) fn write_sort_keys<W: Write + ?Sized>(
+    plan: &Plan,
+    out: &mut W,
+    keys: Slice,
+) -> fmt::Result {
     out.write_char('[')?;
     for (position, key) in plan.sort_key_list(keys).iter().enumerate() {
         if position > 0 {
@@ -171,7 +124,11 @@ fn write_sort_keys<W: Write + ?Sized>(plan: &Plan, out: &mut W, keys: Slice) -> 
     out.write_char(']')
 }
 
-fn write_expr_list<W: Write + ?Sized>(plan: &Plan, out: &mut W, list: Slice) -> fmt::Result {
+pub(crate) fn write_expr_list<W: Write + ?Sized>(
+    plan: &Plan,
+    out: &mut W,
+    list: Slice,
+) -> fmt::Result {
     out.write_char('[')?;
     for (position, &expr) in plan.expr_list(list).iter().enumerate() {
         if position > 0 {
@@ -182,7 +139,11 @@ fn write_expr_list<W: Write + ?Sized>(plan: &Plan, out: &mut W, list: Slice) -> 
     out.write_char(']')
 }
 
-fn write_expr<W: Write + ?Sized>(plan: &Plan, out: &mut W, expr: ExprRef) -> fmt::Result {
+pub(crate) fn write_expr<W: Write + ?Sized>(
+    plan: &Plan,
+    out: &mut W,
+    expr: ExprRef,
+) -> fmt::Result {
     write_form(plan, out, expr)?;
     write!(out, "::{}", plan.expr_type(expr))
 }
@@ -304,7 +265,7 @@ fn write_form<W: Write + ?Sized>(plan: &Plan, out: &mut W, expr: ExprRef) -> fmt
     }
 }
 
-fn write_window_frame<W: Write + ?Sized>(
+pub(crate) fn write_window_frame<W: Write + ?Sized>(
     plan: &Plan,
     out: &mut W,
     frame: WindowFrame,
@@ -483,7 +444,7 @@ pub(crate) fn is_plain_identifier(name: &str) -> bool {
 }
 
 /// Writes a name, quoting it if it would not survive being read back unquoted.
-fn write_identifier<W: Write + ?Sized>(out: &mut W, name: &str) -> fmt::Result {
+pub(crate) fn write_identifier<W: Write + ?Sized>(out: &mut W, name: &str) -> fmt::Result {
     if is_plain_identifier(name) {
         return out.write_str(name);
     }

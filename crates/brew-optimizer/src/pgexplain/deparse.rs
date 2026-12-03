@@ -10,7 +10,7 @@
 //! means: a relation with a reference name and column names, the expressions an operator computes,
 //! or the left input a set operation renames.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::{HashMap, HashSet};
 
 use brew_common::{LogicalType, Value};

@@ -8,7 +8,7 @@
 
 use brew_common::{Error, Field, LogicalType, Result};
 use brew_functions::TableFunction;
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ColumnBinding, NodeRef};
 
 use crate::binder::Binder;

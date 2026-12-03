@@ -267,7 +267,7 @@ fn function(plan: &Plan, name: &str, args: Slice, nulled: &TableSet) -> Known {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::operators as logical;
+    use brew_plan as logical;
 
     use brew_plan::{JoinKind, Plan};
 

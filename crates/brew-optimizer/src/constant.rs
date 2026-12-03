@@ -18,7 +18,7 @@
 //! not need to run.
 
 use brew_common::Result;
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan, SortKey};
 
 use crate::pass::{Context, Pass};

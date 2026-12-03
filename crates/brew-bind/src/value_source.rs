@@ -9,7 +9,7 @@ use brew_common::{Error, Field, FromFunctions, LogicalType, Result, SqlState, Va
 use brew_functions::TableFunction;
 use brew_kernels::pgjson::JsonSet;
 use brew_parser::{Ast, NONE, ast};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ColumnBinding, Expr, NodeRef};
 
 use crate::binder::Binder;

@@ -6,7 +6,7 @@
 //! same way: each key is a cell with a null byte after it, and each accumulator is finished into a
 //! cell by the rule its [`AccOp`] names.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::cmp::{Ordering, Reverse};
 
 use brew_catalog::{Catalog, QualifiedName};

@@ -67,7 +67,7 @@
 //! passing one through ends the walk with nothing, because a fact about a value says nothing about
 //! what an expression over it produces.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::sync::{Arc, OnceLock};
 
 use brew_common::bounds::{Bound, Op};

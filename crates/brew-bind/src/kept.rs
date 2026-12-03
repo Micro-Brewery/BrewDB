@@ -15,7 +15,7 @@
 //! the catalog in hand, table by table, as the binder would have. A plan that read anything else,
 //! a file, a table function or the clock, is not kept.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use brew_catalog::{Catalog, MIRROR_CATALOG, QualifiedName};

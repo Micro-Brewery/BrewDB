@@ -1,7 +1,7 @@
 //! The logical contract must also work for a relation outside the built-in type list.
 use brew_common::{Error, LogicalType, Result, Span, Value};
-use brew_plan::operators::{Dummy, Filter};
 use brew_plan::{ColumnBinding, Expr, ExprRef, ExpressionScope, LogicalOperator, NodeRef, Plan};
+use brew_plan::{Dummy, Filter};
 use std::fmt::{self, Write};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -162,8 +162,8 @@ fn extensions_can_have_more_than_two_inputs_in_semantic_order() {
 #[test]
 fn join_schemas_include_exactly_the_columns_the_join_kind_produces() {
     use brew_common::Field;
-    use brew_plan::operators::{Get, Join};
     use brew_plan::{BuildSide, JoinKind, Slice};
+    use brew_plan::{Get, Join};
     let mut plan = Plan::new();
     let catalog = plan.intern("memory");
     let schema = plan.intern("main");

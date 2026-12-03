@@ -94,7 +94,7 @@
 //! a `count(e)` is why `count(e)` is answered here.
 
 use brew_common::{LogicalType, Result, Span, Value};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{Arm, ColumnBinding, CompareOp, Expr, ExprRef, NodeRef, Plan, Slice};
 
 use crate::pass::{Context, Pass};

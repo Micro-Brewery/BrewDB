@@ -38,7 +38,7 @@
 //! next one up rather than raising, so the type of the expression depends on the value and only this
 //! pass can see the value. It is the one place where what comes out is not what the binder typed.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_common::{LogicalType, Result, Value};
@@ -885,7 +885,7 @@ fn null_comparison(
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::operators as logical;
+    use brew_plan as logical;
 
     use super::{ExpressionRewriter, VOLATILE};
     use crate::pass::{Context, Pass};

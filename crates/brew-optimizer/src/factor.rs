@@ -61,7 +61,7 @@
 //! aggregate, a filter included, and a second run finds the top grouping reading a grouping and
 //! leaves it.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_common::{LogicalType, Result, Span};

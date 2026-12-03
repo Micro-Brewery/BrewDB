@@ -23,7 +23,7 @@ use brew_common::{
 };
 use brew_parser::ast::{self, Ast};
 use brew_parser::{NONE, deparse, parse_ast};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{Arm, Expr, ExprRef, Plan, SortKey};
 
 use crate::binder::{Binder, missing_relation};

@@ -60,7 +60,7 @@
 //! Then the children, and for a node with two inputs the side that runs first is walked first, so
 //! the ids go in the order the work happens rather than in the order the tree prints.
 
-use crate::operators as logical;
+use crate as logical;
 use crate::plan::Plan;
 use crate::types::BuildSide;
 use crate::{NodeRef, OperatorRef, PipelineRef};

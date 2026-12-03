@@ -357,7 +357,7 @@ pub(crate) fn producer(plan: &Plan, table: u32) -> Option<NodeRef> {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::operators as logical;
+    use brew_plan as logical;
 
     use super::Context;
 

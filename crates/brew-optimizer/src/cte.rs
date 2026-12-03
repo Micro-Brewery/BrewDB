@@ -17,7 +17,7 @@
 //! then drop `a` on a second run, which is the fixed sequence not settling.
 
 use brew_common::Result;
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{NodeRef, Plan};
 
 use crate::pass::{Context, Pass};

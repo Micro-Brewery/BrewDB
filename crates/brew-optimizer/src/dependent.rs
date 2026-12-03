@@ -10,7 +10,7 @@
 //! where 34 read the counts of the column's values. At least one key stays, since a grouping by
 //! constants alone has no group at all over no rows where a grouping by nothing has one.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_common::Result;

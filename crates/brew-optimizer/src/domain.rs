@@ -30,7 +30,7 @@
 //! and the query is refused, which is the honest end rather than a plan that answers a different
 //! question.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_common::{Field, LogicalType, Span, Value};
@@ -1249,7 +1249,7 @@ fn values(
 /// that says the same thing either, because how many rows a call makes depends on what the arguments
 /// come to.
 ///
-/// So the domain becomes the input and the node becomes a [`brew_plan::operators::LateralFunction`], which is the
+/// So the domain becomes the input and the node becomes a [`brew_plan::LateralFunction`], which is the
 /// same call made once per row of what is underneath it. That is one call per distinct value of the
 /// correlated columns, which is what every other rule here also gives, and not one call per outer
 /// row.

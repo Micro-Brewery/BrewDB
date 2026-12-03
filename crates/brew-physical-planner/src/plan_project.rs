@@ -2,7 +2,7 @@
 
 use brew_common::{Error, Field, Result};
 use brew_physical_plan::{InputBindings, Operator, PhysicalOperator, Project, Schema};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{NodeRef, Plan};
 use std::sync::Arc;
 

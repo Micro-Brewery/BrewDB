@@ -3,7 +3,7 @@ use brew::functions::{
     ErrorBehavior, FunctionDescriptor, NullBehavior, ScalarFunction, Vector, Volatility,
 };
 use brew::{Database, Error, LogicalType, Result, Value};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},

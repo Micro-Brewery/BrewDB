@@ -15,7 +15,7 @@
 use brew_common::{Error, Field, Result, Session, Value};
 use brew_functions_common::row_count;
 use brew_pipeline::{Compaction, Gauge, Progress, Stream, narrow};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ExprRef, NodeRef, Plan, Slice};
 use brew_seam::{Context, SeamId, Settings};
 use brew_vector::{Chunk, Selection};

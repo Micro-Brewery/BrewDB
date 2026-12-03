@@ -12,7 +12,7 @@
 //! the plan as [`Expr::Cast`] nodes, so an executor never has to decide what a comparison between
 //! an `INTEGER` and a `BIGINT` does.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::sync::Arc;
 
 use brew_catalog::{Catalog, DETACHED, Entry, FileStamp, QualifiedName, Table, same_name};
@@ -7422,7 +7422,7 @@ impl<'a> Binder<'a> {
 
     /// Binds a window call, files it under the run it belongs to, and hands back its column.
     ///
-    /// The result is a column of a [`brew_plan::operators::Window`] rather than the call itself, for the reason the
+    /// The result is a column of a [`brew_plan::Window`] rather than the call itself, for the reason the
     /// aggregate path returns a column too: the operator produces the value and everything above it
     /// reads the value, so a target that wraps a window in arithmetic is arithmetic over a column.
     ///

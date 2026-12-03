@@ -53,7 +53,7 @@
 //!
 //! See `docs/specs/perf/49-total-from-groups.md`.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_common::{Field, LogicalType, Result};

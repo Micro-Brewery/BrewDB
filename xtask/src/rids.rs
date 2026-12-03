@@ -5,7 +5,7 @@
 //! layer can produce is a row id used after the operator that invalidated it, so the answer for one
 //! operator being wrong is not a slow query, it is a wrong one.
 //!
-//! Every built-in logical operator exported by `operators/mod.rs` must be handled and tested.
+//! Every built-in logical operator exported by the crate root must be handled and tested.
 //! Extensible logical operators replaced the closed node enum, so this gate checks the built-in
 //! type list directly. A concrete `logical::Type` reference in the analysis and in its tests counts;
 //! a mention in a comment does not.
@@ -17,18 +17,21 @@ use std::path::Path;
 use crate::source::body_ends_at;
 
 /// The operators.
-const NODES: &str = "crates/brew-plan/src/operators/mod.rs";
+const NODES: &str = "crates/brew-plan/src/lib.rs";
 
 /// Where each of them has to be answered for and tested.
 const RIDS: &str = "crates/brew-plan/src/rid.rs";
 
 pub(crate) fn check(root: &Path) -> Result<(), String> {
-    // The analysis is exhaustive by the compiler, and this says so rather than checking it, because
-    // a variant missing from the `match` is a build failure before it is a lint failure.
-
     let nodes = read(root, NODES)?;
     let rids = read(root, RIDS)?;
-    let variants = variants(&nodes);
+    let mut variants = Vec::new();
+    for (module, name) in exports(&nodes) {
+        let implementation = read(root, &format!("crates/brew-plan/src/{module}.rs"))?;
+        if implements_operator(&implementation, &name) {
+            variants.push(name);
+        }
+    }
     if variants.is_empty() {
         return Err(format!("found no logical operator exports in {NODES}"));
     }
@@ -76,20 +79,29 @@ fn read(root: &Path, path: &str) -> Result<String, String> {
     std::fs::read_to_string(root.join(path)).map_err(|e| format!("could not read {path}: {e}"))
 }
 
-/// Concrete built-in types exported by the logical operators module.
-fn variants(text: &str) -> Vec<String> {
+/// Single-type re-exports from the crate root, including non-operator helpers.
+fn exports(text: &str) -> Vec<(String, String)> {
     // `extend` over the option rather than a `let` chain, because a chain in this position is
     // stable well past the version the msrv step still builds the workspace against.
 
     text.lines()
         .filter_map(|line| {
             let export = line.trim().strip_prefix("pub use ")?.strip_suffix(';')?;
-            let (_, name) = export.rsplit_once("::")?;
+            let (module, name) = export.split_once("::")?;
             (name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 && name.starts_with(|c: char| c.is_ascii_uppercase()))
-            .then(|| name.to_owned())
+            .then(|| (module.to_owned(), name.to_owned()))
         })
         .collect()
+}
+
+/// Crate-root exports also contain arena and analysis helpers; only concrete operators need rids.
+fn implements_operator(text: &str, name: &str) -> bool {
+    let lines: Vec<_> = text.lines().collect();
+    let header = format!("impl LogicalOperator for {name} ");
+    lines[..body_ends_at(&lines).min(lines.len())]
+        .iter()
+        .any(|line| line.trim_start().starts_with(&header))
 }
 
 /// The test module of a file, which is everything from the `#[cfg(test)]` to the end.
@@ -122,12 +134,18 @@ fn mentions(text: &str, variant: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{mentions, test_module, variants};
+    use super::{exports, implements_operator, mentions, test_module};
 
     #[test]
     fn exports_enumerate_concrete_types_without_counting_module_names_or_comments() {
         let text = "mod get;\npub use get::Get;\npub use dummy::Dummy;\n// pub use other::Wrong;\npub(crate) use hidden::Hidden;\n";
-        assert_eq!(variants(text), ["Get", "Dummy"]);
+        assert_eq!(
+            exports(text),
+            [("get".to_owned(), "Get".to_owned()), ("dummy".to_owned(), "Dummy".to_owned())]
+        );
+        assert!(implements_operator("impl LogicalOperator for Get {", "Get"));
+        assert!(!implements_operator("pub struct Shape;", "Shape"));
+        assert!(!implements_operator("// impl LogicalOperator for Shape {", "Shape"));
         assert!(!mentions("// logical::Get is discussed here", "Get"));
     }
 

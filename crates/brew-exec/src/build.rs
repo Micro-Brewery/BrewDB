@@ -40,7 +40,7 @@
 //! they were written and disagree some time after. What this module does is ask which operator a
 //! node is and wrap it.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 mod physical;
 
 pub use physical::explain as physical_explain;
@@ -4522,7 +4522,7 @@ fn marks_through(plan: &Plan, input: NodeRef, groups: Slice, aggregates: Slice) 
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::operators as logical;
+    use brew_plan as logical;
 
     use std::fs;
     use std::path::PathBuf;

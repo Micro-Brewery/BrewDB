@@ -77,8 +77,8 @@
 
 use brew_common::rules::Rule;
 use brew_common::{Class, Direction, Result, Stat};
+use brew_plan as logical;
 use brew_plan::Plan;
-use brew_plan::operators as logical;
 
 use crate::estimate::{self, DISTINCT, Facts};
 use crate::pass::{Context, Pass, top_down};

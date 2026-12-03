@@ -66,7 +66,7 @@
 //! the plan. It is the edge the lookup above builds on too: the gathered side is the side the table
 //! is built from, and the table can be built because that pipeline has finished.
 //!
-//! Which of the plan's two inputs is gathered is `build` on `brew_plan::operators::Join`, chosen by `brew_optimizer`'s
+//! Which of the plan's two inputs is gathered is `build` on `brew_plan::Join`, chosen by `brew_optimizer`'s
 //! `sides` pass from a cardinality estimate. Everything below is written as though the gathered side
 //! were the right one, because when it is not, `crates/brew-exec/src/build.rs` hands this operator
 //! the two inputs the other way round and the mirror of the plan's join kind. `LEFT` with its inputs

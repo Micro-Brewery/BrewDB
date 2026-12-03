@@ -93,7 +93,7 @@
 //! arena's rule that a node may only point backwards still holds and nothing above has to be built
 //! again.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_common::{Result, Value};

@@ -58,7 +58,7 @@
 //! run again after it.
 
 use brew_common::{Class, LogicalType, Result, Stat, Value};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice};
 
 use crate::columns;

@@ -18,7 +18,7 @@
 //! check by default and a long run on a machine that has the time for one.
 
 use brew_common::{Field, LogicalType, Value};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{
     Arm, Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind,
     NodeRef, Plan, SetOpKind, Slice, SortKey, StrRef, WindowBound, WindowExclude, WindowFrame,
@@ -531,7 +531,7 @@ impl Generator {
         self.of_type(&ty, depth)
     }
 
-    /// An aggregate, which is legal only in the aggregate list of an [`crate::operators::Aggregate`] and so is
+    /// An aggregate, which is legal only in the aggregate list of an [`crate::Aggregate`] and so is
     /// built only there.
     fn aggregate(&mut self, depth: usize) -> ExprRef {
         let name = self.plan.intern(self.random.pick(&AGGREGATES));
@@ -602,7 +602,7 @@ impl Generator {
 
     // Operators.
 
-    /// A leaf, which is an operator with no input. The three that are not [`crate::operators::Dummy`] are what
+    /// A leaf, which is an operator with no input. The three that are not [`crate::Dummy`] are what
     /// rows come from, so a plan of any height has one of these under it.
     fn leaf(&mut self) -> Box<dyn brew_plan::LogicalOperator> {
         match self.random.below(4) {

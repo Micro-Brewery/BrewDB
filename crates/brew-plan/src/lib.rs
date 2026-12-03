@@ -56,21 +56,46 @@
 
 #![forbid(unsafe_code)]
 
+mod aggregate;
 mod arena;
+mod consistent;
+mod cross_product;
+mod cte_scan;
+mod dependent_join;
+mod distinct;
+mod dummy;
 pub mod explain;
 mod expressions;
+mod fetch;
+mod filter;
+mod get;
+mod join;
+mod lateral_function;
+mod limit;
+mod limit_percent;
+mod limit_ties;
+mod link_join;
+mod materialized_cte;
 mod operator;
-pub mod operators;
 mod parse;
 mod plan;
 mod print;
+mod project;
+mod recursive_cte;
 mod reducer;
 mod rid;
 mod schema;
 mod seams;
+mod set_op;
 mod shape;
+mod sort;
+mod table_fetch;
+mod table_function;
+mod top_n;
 mod types;
 mod unique;
+mod values;
+mod window;
 
 pub use brew_expr::{
     Arm, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, GENERATED, Slice, SortKey, StrRef,
@@ -98,3 +123,30 @@ pub type PipelineRef = u32;
 
 pub use arena::InsertOperator;
 pub use operator::{ExpressionRoot, ExpressionScope, LogicalOperator};
+
+pub use aggregate::Aggregate;
+pub use consistent::Consistent;
+pub use cross_product::CrossProduct;
+pub use cte_scan::CteScan;
+pub use dependent_join::DependentJoin;
+pub use distinct::Distinct;
+pub use dummy::Dummy;
+pub use fetch::Fetch;
+pub use filter::Filter;
+pub use get::Get;
+pub use join::Join;
+pub use lateral_function::LateralFunction;
+pub use limit::Limit;
+pub use limit_percent::LimitPercent;
+pub use limit_ties::LimitTies;
+pub use link_join::LinkJoin;
+pub use materialized_cte::MaterializedCte;
+pub use project::Project;
+pub use recursive_cte::RecursiveCte;
+pub use set_op::SetOp;
+pub use sort::Sort;
+pub use table_fetch::TableFetch;
+pub use table_function::TableFunction;
+pub use top_n::TopN;
+pub use values::Values;
+pub use window::Window;

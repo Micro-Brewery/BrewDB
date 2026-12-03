@@ -288,7 +288,7 @@ pub fn explain(plan: &Plan, catalog: &Catalog) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::operators as logical;
+    use brew_plan as logical;
 
     use std::cell::RefCell;
 

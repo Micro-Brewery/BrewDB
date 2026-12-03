@@ -59,7 +59,7 @@
 //! rather than a worse one.
 
 use brew_common::Result;
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{Bound, NodeRef, Plan};
 
 use crate::pass::{Context, Pass, top_down};
@@ -254,7 +254,7 @@ fn shared(plan: &Plan) -> Vec<NodeRef> {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::operators as logical;
+    use brew_plan as logical;
 
     use brew_plan::{Bound, BuildSide, JoinKind, Plan, Slice};
 

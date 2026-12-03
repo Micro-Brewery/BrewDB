@@ -29,7 +29,7 @@
 
 #![allow(unsafe_code)]
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 mod feed;
 mod finish;
 mod merge;

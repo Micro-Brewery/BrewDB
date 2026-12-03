@@ -9154,7 +9154,7 @@ fn poisoned<T>(_: T) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::operators as logical;
+    use brew_plan as logical;
 
     use std::collections::HashMap;
     use std::sync::Arc;

@@ -4,7 +4,7 @@ use brew_common::{Error, Result};
 use brew_physical_plan::{
     Filter, FilterMode, InputBindings, Operator, PhysicalOperator, Scan, ScanPredicate,
 };
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{NodeRef, Plan};
 use std::sync::Arc;
 

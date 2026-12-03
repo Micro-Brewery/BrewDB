@@ -18,7 +18,7 @@
 //! of millions of intermediate ones to get there.
 //!
 //! This pass decides whether an aggregate is one it can answer, and if so writes the tree down as a
-//! [`brew_plan::operators::Consistent`] in the aggregate's place. The executor runs the sweeps.
+//! [`brew_plan::Consistent`] in the aggregate's place. The executor runs the sweeps.
 //!
 //! # What it takes
 //!
@@ -70,7 +70,7 @@
 //! scanned in each of its classes. The answer is the same, since every row of the join has a
 //! partner in that copy, and the copy is empty exactly when the relation is. See `shadowed`.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use brew_common::bounds::{Bound, Reach, Test, Zones};
@@ -86,7 +86,7 @@ use crate::estimate::{self, Facts};
 use crate::pass::{Context, Pass};
 use crate::walk;
 
-/// Rewrites an ungrouped MIN and MAX over an acyclic equi-join into a [`brew_plan::operators::Consistent`].
+/// Rewrites an ungrouped MIN and MAX over an acyclic equi-join into a [`brew_plan::Consistent`].
 #[derive(Debug, Clone, Copy)]
 pub struct ConsistentExtremes;
 

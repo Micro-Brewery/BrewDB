@@ -22,7 +22,7 @@ use brew_kernels::pgjson::JsonSet;
 use brew_kernels::pgregexp::Function;
 use brew_parser::ast::{self, BinaryOp, LiteralKind, UnaryOp};
 use brew_parser::{Ast, NONE};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{Arm, CompareOp, ConjunctionOp, Expr, ExprRef, NodeRef, Plan};
 
 use crate::binder::{AliasClause, Binder, PendingSubquery, WindowCall};

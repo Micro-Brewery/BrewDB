@@ -21,7 +21,7 @@
 //! aggregate and the aggregate stays.
 //!
 //! It also stops at a join, a cross product and a set operation, for a reason that is about spelling
-//! rather than about semantics. An empty relation here is a `brew_plan::operators::Values`, which binds its columns
+//! rather than about semantics. An empty relation here is a `brew_plan::Values`, which binds its columns
 //! to one table index, and those three produce columns bound to two of them or to an index of their
 //! own that is not either side's. Replacing one would mean rewriting every binding above it, so an
 //! empty side of a join is left as an empty side of a join, which the executor already handles by
@@ -41,7 +41,7 @@
 //! left in it is not rebuilt, which is where the binary does it too.
 
 use brew_common::{Field, Result};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{Bound, Expr, ExprRef, NodeRef, Plan, Share, Slice};
 
 use crate::pass::{Context, Pass};

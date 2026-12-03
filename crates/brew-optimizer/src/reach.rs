@@ -69,7 +69,7 @@
 //! on them.
 
 use brew_common::Result;
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{BuildSide, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan};
 
 use crate::estimate::{self, Facts};
@@ -478,7 +478,7 @@ fn written(plan: &mut Plan, reach: &Reach) -> Option<NodeRef> {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::operators as logical;
+    use brew_plan as logical;
 
     use brew_plan::Plan;
 

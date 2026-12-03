@@ -25,7 +25,7 @@
 
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_parser::{Ast, ast};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef};
 
 use crate::binder::Binder;

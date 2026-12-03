@@ -95,7 +95,7 @@
 //! Without it the fixed sequence would add a second semi join over the first every time it ran.
 
 use brew_common::{LogicalType, Provenance, Result, Stat};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{BuildSide, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan};
 
 use crate::estimate::{self, Facts};

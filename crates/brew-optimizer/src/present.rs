@@ -29,7 +29,7 @@
 //! The pass looks for the test in the filter above the scan before it adds it, which is what keeps
 //! a second run of the sequence from adding it twice.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::{BTreeMap, BTreeSet};
 
 use brew_common::rules::Rule;

@@ -66,3 +66,10 @@ impl std::fmt::Debug for OperatorContext<'_> {
             .finish_non_exhaustive()
     }
 }
+
+pub(crate) fn single_input(inputs: &[usize]) -> Result<usize> {
+    match inputs {
+        [input] => Ok(*input),
+        _ => Err(Error::internal("physical unary operator requires one input")),
+    }
+}

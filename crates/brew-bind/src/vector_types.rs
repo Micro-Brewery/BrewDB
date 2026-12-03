@@ -22,7 +22,7 @@
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_parser::ast;
 use brew_parser::{Ast, NONE, parse_ast_with_case};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ColumnBinding, Expr, NodeRef};
 
 use crate::all_types::all_types_columns;

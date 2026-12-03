@@ -47,7 +47,7 @@
 //! both of which are behind the join, which is behind the filter, so the arena's rule that a node
 //! may only point backwards still holds and nothing that pointed at the filter has to be rebuilt.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::VecDeque;
 
 use brew_common::Result;

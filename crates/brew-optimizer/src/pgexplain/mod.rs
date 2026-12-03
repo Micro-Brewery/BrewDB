@@ -17,7 +17,7 @@
 //! row fits on them, and the default selectivities of `selfuncs.h`. The costs follow from those
 //! with the default cost constants of `costsize.c`.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 mod deparse;
 mod format;
 
@@ -271,7 +271,7 @@ fn log2(count: f64) -> f64 {
     count.max(2.0).log2()
 }
 
-/// The inputs of a node, which for [`brew_plan::operators::Consistent`] are the relations it reads.
+/// The inputs of a node, which for [`brew_plan::Consistent`] are the relations it reads.
 pub(super) fn inputs(plan: &Plan, at: NodeRef) -> Vec<NodeRef> {
     {
         let matched_relation = plan.node(at);

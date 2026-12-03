@@ -131,7 +131,7 @@ impl IndexMut<usize> for OperatorArena {
 #[cfg(test)]
 mod tests {
     use super::{OperatorArena, TypedPool};
-    use crate::operators::{Dummy, Filter};
+    use crate::{Dummy, Filter};
 
     #[test]
     fn replacing_types_reuses_slots_instead_of_retaining_dead_operators() {

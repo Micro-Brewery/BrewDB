@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 pub mod bounds;
 pub mod cluster;
 pub mod columns;
@@ -642,7 +642,7 @@ fn output_columns(plan: &Plan, reference: NodeRef) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::operators as logical;
+    use brew_plan as logical;
 
     use super::*;
 

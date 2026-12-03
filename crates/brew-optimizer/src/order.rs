@@ -87,7 +87,7 @@
 //! q5 seventy times slower. The distinct counts are what took the refusal out, and the same join now
 //! scores at what it produces, so greedy leaves it until the sides have been cut down.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_common::{LogicalType, Result};

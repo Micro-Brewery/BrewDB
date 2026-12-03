@@ -1,0 +1,98 @@
+//! The logical CteScan operator.
+
+use crate::operator::LogicalOperator;
+use crate::print::{write_identifier, write_schema};
+use crate::{NodeRef, Slice, StrRef};
+use brew_common::{Error, Result};
+
+/// A read of a [`crate::MaterializedCte`] that has already run.
+///
+/// A leaf, the same way a table scan is. What it reads was computed by a node above it rather
+/// than by a node under it, which is the one place in the plan where that is true, and it is
+/// why the materialisation holds its body as an input rather than sitting beside it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CteScan {
+    /// The table index that this read's columns bind against.
+    pub index: u32,
+    /// Which materialisation it reads.
+    pub cte: u32,
+    /// The name it was written with.
+    pub name: StrRef,
+    /// The produced columns with their types, into the field pool.
+    pub columns: Slice,
+}
+
+impl LogicalOperator for CteScan {
+    fn keyword(&self) -> &'static str {
+        "CteScan"
+    }
+    fn arity(&self) -> usize {
+        0
+    }
+    fn input(&self, _position: usize) -> Option<NodeRef> {
+        None
+    }
+    fn table_index(&self) -> Option<u32> {
+        Some(self.index)
+    }
+    fn equals(&self, other: &dyn LogicalOperator) -> bool {
+        other.downcast_ref::<Self>().is_some_and(|other| self == other)
+    }
+    fn replace_inputs(&mut self, inputs: &[NodeRef]) -> Result<()> {
+        if !inputs.is_empty() {
+            return Err(Error::internal("CteScan received an invalid input count"));
+        }
+
+        Ok(())
+    }
+
+    fn validate(&self, plan: &crate::Plan, reference: NodeRef) -> Result<()> {
+        let Self { name, columns, .. } = *self;
+        let fail = |what: &str| {
+            Err(Error::internal(format!("node {reference}, which is a {}, {what}", self.keyword())))
+        };
+
+        if name as usize >= plan.string_count() {
+            return fail("names a string that is not in the table");
+        }
+        plan.checked_field_list(columns, reference)?;
+
+        Ok(())
+    }
+    fn format_arguments(
+        &self,
+        plan: &crate::Plan,
+        out: &mut dyn std::fmt::Write,
+    ) -> std::fmt::Result {
+        let Self { index, cte, name, columns } = *self;
+
+        out.write_char(' ')?;
+        write_identifier(out, plan.string(name))?;
+        write!(out, " @{cte} #{index} ")?;
+        write_schema(plan, out, columns)
+    }
+    fn visit_expressions(
+        &self,
+        _plan: &crate::Plan,
+        _visit: &mut dyn FnMut(crate::ExprRef, crate::ExpressionScope),
+    ) {
+    }
+    fn rewrite_expressions(
+        &mut self,
+        _plan: &mut crate::Plan,
+        _rewrite: &mut dyn FnMut(&mut crate::Plan, crate::ExprRef) -> crate::ExprRef,
+    ) {
+    }
+    fn output_columns(
+        &self,
+        plan: &crate::Plan,
+    ) -> Vec<(crate::ColumnBinding, brew_common::LogicalType)> {
+        let CteScan { index, columns, .. } = *self;
+
+        plan.field_list(columns)
+            .iter()
+            .enumerate()
+            .map(|(position, field)| (crate::schema::binding(index, position), field.ty.clone()))
+            .collect()
+    }
+}

@@ -14,7 +14,7 @@
 //! or `DISTINCT` sorts on. The collation `default` is the weakest implicit collation, and here it
 //! is no collation at all.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_common::{Error, LogicalType, Result, Span, SqlState, Value};

@@ -42,7 +42,7 @@
 
 use brew_common::rules::Rule;
 use brew_common::{LogicalType, PhysicalType, Result};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ConjunctionOp, Expr, ExprRef, NodeRef, Plan, Slice};
 
 use crate::estimate::{self, Facts};

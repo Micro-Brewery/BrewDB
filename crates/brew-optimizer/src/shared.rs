@@ -60,7 +60,7 @@
 //! rewritten when a second shifted sum of the same argument or a plain sum of it is beside it.
 
 use brew_common::{LogicalType, Result, Value};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan};
 
 use crate::pass::{Context, Pass};

@@ -42,7 +42,7 @@
 
 use brew_common::Result;
 use brew_common::rules::Rule;
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef, Plan};
 
 use crate::eliminate::indices;

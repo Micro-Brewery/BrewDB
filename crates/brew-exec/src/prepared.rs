@@ -2322,7 +2322,7 @@ pub(crate) fn connective(op: ConjunctionOp) -> Connective {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::operators as logical;
+    use brew_plan as logical;
 
     use brew_common::{Field, LogicalType, Value};
     use brew_functions_common::is_true;

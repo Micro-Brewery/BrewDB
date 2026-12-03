@@ -69,6 +69,18 @@ pub trait LogicalOperator: Any + Debug + Send + Sync + CloneOperator {
     /// # Errors
     /// If the destination cannot be written.
     fn format_arguments(&self, plan: &Plan, out: &mut dyn std::fmt::Write) -> std::fmt::Result;
+    /// Visit relations displayed beneath this operator, in diagnostic order.
+    ///
+    /// Usually these are the relational inputs. An operator that retains other relation
+    /// references can include them without making them ordinary optimizer inputs.
+    ///
+    /// # Panics
+    /// If an implementation omits an input inside its reported arity.
+    fn visit_explain_inputs(&self, _plan: &Plan, visit: &mut dyn FnMut(NodeRef)) {
+        for position in 0..self.arity() {
+            visit(self.input(position).expect("input position below arity"));
+        }
+    }
     /// Visit each directly held expression, in field order, with its evaluation scope.
     fn visit_expressions(
         &self,

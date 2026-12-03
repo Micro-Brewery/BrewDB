@@ -66,7 +66,7 @@
 
 use brew_common::rules::Rule;
 use brew_common::{LogicalType, Result};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{
     BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef, Plan,
     Slice,

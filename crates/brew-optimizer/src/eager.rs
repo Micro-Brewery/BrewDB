@@ -81,7 +81,7 @@
 //! The top node keeps the aggregate's index and its output order, so nothing above it moves. A second run
 //! finds an aggregate where B was and stops, so the pass settles after one.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_common::{LogicalType, Result, Value};

@@ -55,7 +55,7 @@
 use brew_common::bounds::{Bound, End};
 use brew_common::stat::Use;
 use brew_common::{Field, LogicalType, Result, Value};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ColumnBinding, Expr, NodeRef, Plan};
 
 use crate::fold::days_after;

@@ -12,7 +12,7 @@
 //! inner equi-join of section 10.5 that the join benchmarks need first. Every other node is a
 //! refusal that names it, which is how the refusal log says what C2 has to add.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::fmt;
 
 pub use brew_plan::BuildSide;

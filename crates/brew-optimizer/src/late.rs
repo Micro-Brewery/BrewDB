@@ -8,7 +8,7 @@
 //! whole of the difference is the hundred and four columns nobody looks at.
 //!
 //! This rewrite narrows the scan under the top N to the ordering columns, the filter columns and
-//! the row's ordinal inside its file, and puts a [`brew_plan::operators::Fetch`] above the top N to read the rest
+//! the row's ordinal inside its file, and puts a [`brew_plan::Fetch`] above the top N to read the rest
 //! back for the rows that survived. The scan narrowing is not done here: inserting a projection
 //! that reads only what the top N needs is enough for [`crate::columns::prune`] to do it, and this
 //! pass runs it again afterwards rather than having a second copy of that rule.
@@ -51,7 +51,7 @@
 
 use brew_common::{Field, LogicalType, Result, Value};
 use brew_functions::FILE_ROW_NUMBER;
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_plan::{ColumnBinding, Expr, NodeRef, Plan, Slice, SortKey};

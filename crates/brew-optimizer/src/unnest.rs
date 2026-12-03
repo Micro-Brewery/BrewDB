@@ -6,7 +6,7 @@
 //! Scalar aggregates add equality keys directly to their grouping or join against a distinct outer-key domain for arbitrary predicates, so the inner input is still scanned and aggregated once rather than once per outer row.
 //! A correlated side whose shape no rule recognises is refused here and the message names that shape, because this is the last point at which the plan still looks like what someone wrote.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_common::{Error, LogicalType, Result, Value};

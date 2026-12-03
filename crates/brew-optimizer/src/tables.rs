@@ -13,7 +13,7 @@
 //! to every operator that introduces columns and not only to every table, so a query with seventy
 //! projections in it has a table index past sixty four and is not a query anybody would call large.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_plan::{Expr, ExprRef, NodeRef, Plan};
@@ -367,7 +367,7 @@ fn collect(plan: &Plan, at: NodeRef, set: &mut TableSet) {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::operators as logical;
+    use brew_plan as logical;
 
     use super::{TableSet, Tables, produced};
     use brew_plan::Plan;

@@ -1,6 +1,6 @@
 //! Transitional execution implementation; see README.md for removal owners.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::cell::RefCell;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};

@@ -19,7 +19,7 @@
 //! serializable at its snapshot as it is: every commit that wrote is placed at its commit, where
 //! its reads still hold.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 

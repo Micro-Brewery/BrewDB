@@ -1,6 +1,6 @@
 //! Registered nested definitions retain leases, batch semantics and backend compatibility.
 use brew::{Database, Value};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 #[test]
 fn specialized_binder_calls_retain_implementations() {
     let database = Database::new();

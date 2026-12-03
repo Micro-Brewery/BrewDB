@@ -66,7 +66,7 @@
 
 use brew_common::rules::Rule;
 use brew_common::{Result, Value};
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, NodeRef, Plan, Slice};
 
 use crate::pass::{Context, Pass};

@@ -2,7 +2,7 @@
 //!
 //! `docs/specs/09-optimizer.md` section 9.3 puts cardinality estimation under join ordering, and join
 //! ordering is not here yet. This arrives before it because two smaller things need it first: the
-//! build side flag on [`brew_plan::operators::Join`], which is a choice between two numbers, and `EXPLAIN`, which
+//! build side flag on [`brew_plan::Join`], which is a choice between two numbers, and `EXPLAIN`, which
 //! has to print something next to each operator. Both of those want the same function and neither
 //! of them wants a search.
 //!
@@ -34,7 +34,7 @@
 //! part `docs/specs/09-optimizer.md` section 9.3 actually specifies and it needs the facts that
 //! M3's storage layer collects, so it waits for them.
 
-use brew_plan::operators as logical;
+use brew_plan as logical;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -105,7 +105,7 @@ pub enum Key<'a> {
 /// counted rather than sampled or guessed, the estimates are what this module makes out of them,
 /// and the two want different names or a reader has to work out which one a variable holds.
 ///
-/// A side table rather than a field on [`brew_plan::operators::Get`], and a plain count rather than a handle on the
+/// A side table rather than a field on [`brew_plan::Get`], and a plain count rather than a handle on the
 /// catalog. Both of those are so that a plan stays a value: the optimizer's own tests build plans
 /// out of text with no database anywhere near them, `Plan::parse` of a printed plan gives back the
 /// plan it was printed from, and neither of those survives a node that carries a number only a
