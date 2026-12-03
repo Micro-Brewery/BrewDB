@@ -54,7 +54,7 @@ impl PhysicalOperator for Project {
         &self,
         inputs: &[usize],
         context: &OperatorContext<'_>,
-    ) -> Result<PhysicalNode> {
+    ) -> Result<Arc<dyn PhysicalOperator>> {
         let input = single_input(inputs)?;
         let child = context.input(input)?;
         let mut project = self.clone();
@@ -68,7 +68,7 @@ impl PhysicalOperator for Project {
         &self,
         roots: &[ExprRef],
         context: &OperatorContext<'_>,
-    ) -> Result<PhysicalNode> {
+    ) -> Result<Arc<dyn PhysicalOperator>> {
         if roots.len() != self.output.width() {
             return Err(Error::internal("physical projection rewrite changed its output arity"));
         }

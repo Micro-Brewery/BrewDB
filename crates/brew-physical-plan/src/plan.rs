@@ -1,10 +1,11 @@
 //! Topologically ordered plans over the open physical operator contract.
 
 use crate::validation::Expressions;
-use crate::{Operator, OperatorContext, PhysicalNode, PhysicalOperator};
+use crate::{Operator, OperatorContext, PhysicalOperator};
 use brew_common::{Error, Result};
 use brew_expr::ExprAccess;
 use std::fmt::Write;
+use std::sync::Arc;
 
 /// Shared physical descriptions in child-before-parent order; the last node is the root.
 #[derive(Debug, Clone)]
@@ -69,7 +70,10 @@ impl PhysicalPlan {
     pub fn rewrite(
         &self,
         source: &impl ExprAccess,
-        rewrite: &mut impl FnMut(&dyn PhysicalOperator, &OperatorContext<'_>) -> Result<PhysicalNode>,
+        rewrite: &mut impl FnMut(
+            &dyn PhysicalOperator,
+            &OperatorContext<'_>,
+        ) -> Result<Arc<dyn PhysicalOperator>>,
     ) -> Result<Self> {
         let expressions = Expressions(source);
         let mut operators = Vec::with_capacity(self.operators.len());

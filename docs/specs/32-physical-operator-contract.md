@@ -1,6 +1,6 @@
 # Common physical operator contract
 
-PhysicalOperator is the object-safe contract for shared physical descriptions. Scan, Filter and Project each implement it. PhysicalNode is an Arc of this trait, while Operator retains the originating logical node identity. PhysicalPlan keeps a compact, topologically ordered arena; input indices belong to that plan, not to a global query namespace. Cloning a plan shares immutable descriptions, not mutable execution state.
+PhysicalOperator is the object-safe contract for shared physical descriptions. Scan, Filter and Project each implement it. Plans and replacement methods use `Arc<dyn PhysicalOperator>` directly. Operator retains the originating logical node identity. PhysicalPlan keeps a compact, topologically ordered arena; input indices belong to that plan, not to a global query namespace. Cloning a plan shares immutable descriptions, not mutable execution state.
 
 The contract exposes name, input nodes, output Schema, provided Properties and expression roots, plus node-specific validation and input/expression replacement. Backend lookup uses the concrete Rust type identity; diagnostic names are not registration keys. Built-in and custom nodes use the same contract. The old closed PhysicalNode enum and its validation/explain/lowering matches are removed.
 

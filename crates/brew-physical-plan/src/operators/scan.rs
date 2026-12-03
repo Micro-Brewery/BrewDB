@@ -59,7 +59,7 @@ impl PhysicalOperator for Scan {
         &self,
         inputs: &[usize],
         context: &OperatorContext<'_>,
-    ) -> Result<PhysicalNode> {
+    ) -> Result<Arc<dyn PhysicalOperator>> {
         if !inputs.is_empty() {
             return Err(Error::internal("physical scan cannot have inputs"));
         }
@@ -69,7 +69,7 @@ impl PhysicalOperator for Scan {
         &self,
         roots: &[ExprRef],
         context: &OperatorContext<'_>,
-    ) -> Result<PhysicalNode> {
+    ) -> Result<Arc<dyn PhysicalOperator>> {
         let mut scan = self.clone();
         match (&mut scan.predicate, roots) {
             (None, []) => {}

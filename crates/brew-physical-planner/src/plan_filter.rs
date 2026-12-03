@@ -2,7 +2,7 @@
 
 use brew_common::{Error, Result};
 use brew_physical_plan::{
-    Filter, FilterMode, InputBindings, Operator, PhysicalNode, Scan, ScanPredicate,
+    Filter, FilterMode, InputBindings, Operator, PhysicalOperator, Scan, ScanPredicate,
 };
 use brew_plan::{Node, NodeRef, Plan};
 use std::sync::Arc;
@@ -11,7 +11,7 @@ pub(super) fn plan_filter(
     plan: &Plan,
     reference: NodeRef,
     operators: &mut [Operator],
-) -> Result<PhysicalNode> {
+) -> Result<Arc<dyn PhysicalOperator>> {
     let Node::Filter { input: logical_input, predicate } = *plan.node(reference) else {
         unreachable!("Filter generation is dispatched only for a logical Filter");
     };

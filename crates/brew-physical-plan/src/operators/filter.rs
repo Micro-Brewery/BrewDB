@@ -61,7 +61,7 @@ impl PhysicalOperator for Filter {
         &self,
         inputs: &[usize],
         context: &OperatorContext<'_>,
-    ) -> Result<PhysicalNode> {
+    ) -> Result<Arc<dyn PhysicalOperator>> {
         let input = single_input(inputs)?;
         let child = context.input(input)?;
         let mut filter = self.clone();
@@ -84,7 +84,7 @@ impl PhysicalOperator for Filter {
         &self,
         roots: &[ExprRef],
         context: &OperatorContext<'_>,
-    ) -> Result<PhysicalNode> {
+    ) -> Result<Arc<dyn PhysicalOperator>> {
         if self.mode == FilterMode::Scan {
             if !roots.is_empty() {
                 return Err(Error::internal("a fused predicate must be rewritten on its scan"));

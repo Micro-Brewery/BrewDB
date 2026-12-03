@@ -13,7 +13,7 @@ mod source;
 mod validation;
 
 pub use expressions::{InputBindings, InputExpressions};
-pub use operator::{Operator, PhysicalNode, PhysicalOperator};
+pub use operator::{Operator, PhysicalOperator};
 pub use operators::{Filter, Project, Scan};
 pub use plan::PhysicalPlan;
 pub use properties::{Boundedness, Properties};

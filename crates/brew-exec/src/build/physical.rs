@@ -375,7 +375,7 @@ mod tests {
             &self,
             inputs: &[usize],
             context: &brew_physical_plan::OperatorContext<'_>,
-        ) -> Result<brew_physical_plan::PhysicalNode> {
+        ) -> Result<Arc<dyn PhysicalOperator>> {
             let [input] = inputs else {
                 return Err(Error::internal("TakeFirst requires one input"));
             };
@@ -390,7 +390,7 @@ mod tests {
             &self,
             roots: &[ExprRef],
             context: &brew_physical_plan::OperatorContext<'_>,
-        ) -> Result<brew_physical_plan::PhysicalNode> {
+        ) -> Result<Arc<dyn PhysicalOperator>> {
             if !roots.is_empty() {
                 return Err(Error::internal("TakeFirst owns no expressions"));
             }

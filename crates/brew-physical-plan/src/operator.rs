@@ -8,9 +8,6 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-/// An immutable physical node shared between plan versions, never an execution-state owner.
-pub type PhysicalNode = Arc<dyn PhysicalOperator>;
-
 /// Common contract for every physical operator, including locally defined extensions.
 ///
 /// Inputs are indices into the containing plan, always preceding their consumer. Expressions
@@ -39,7 +36,7 @@ pub trait PhysicalOperator: Any + Debug + Send + Sync {
         &self,
         inputs: &[usize],
         context: &OperatorContext<'_>,
-    ) -> Result<PhysicalNode>;
+    ) -> Result<Arc<dyn PhysicalOperator>>;
     /// Replace owned expression roots and rebind them; invalidate proofs affected by the change.
     ///
     /// # Errors
@@ -48,7 +45,7 @@ pub trait PhysicalOperator: Any + Debug + Send + Sync {
         &self,
         roots: &[ExprRef],
         context: &OperatorContext<'_>,
-    ) -> Result<PhysicalNode>;
+    ) -> Result<Arc<dyn PhysicalOperator>>;
 }
 
 impl dyn PhysicalOperator {
@@ -65,7 +62,7 @@ pub struct Operator {
     /// Original logical identity, retained for diagnostics and execution metrics.
     pub logical: NodeRef,
     /// Open physical node implementation.
-    pub node: PhysicalNode,
+    pub node: Arc<dyn PhysicalOperator>,
 }
 
 impl Operator {

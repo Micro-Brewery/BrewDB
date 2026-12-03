@@ -1,7 +1,7 @@
 //! Physical scan generation for a logical Get.
 
 use brew_common::Result;
-use brew_physical_plan::{PhysicalNode, Scan, Schema, TableReference};
+use brew_physical_plan::{PhysicalOperator, Scan, Schema, TableReference};
 use brew_plan::{Node, NodeRef, Plan};
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ pub(super) fn plan_get(
     plan: &Plan,
     reference: NodeRef,
     resolver: &mut impl SourceResolver,
-) -> Result<PhysicalNode> {
+) -> Result<Arc<dyn PhysicalOperator>> {
     let Node::Get { catalog, schema, table, index, columns, .. } = *plan.node(reference) else {
         unreachable!("Get generation is dispatched only for a logical Get");
     };

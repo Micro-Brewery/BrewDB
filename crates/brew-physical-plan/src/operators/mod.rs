@@ -9,8 +9,7 @@ pub use project::Project;
 pub use scan::Scan;
 
 use crate::{
-    Boundedness, FilterMode, InputBindings, OperatorContext, PhysicalNode, PhysicalOperator,
-    Properties, Schema,
+    Boundedness, FilterMode, InputBindings, OperatorContext, PhysicalOperator, Properties, Schema,
 };
 use brew_common::{Error, LogicalType, Result};
 use brew_expr::ExprRef;

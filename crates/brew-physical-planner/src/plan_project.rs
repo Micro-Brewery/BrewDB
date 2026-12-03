@@ -1,7 +1,7 @@
 //! Physical projection generation for a logical Project.
 
 use brew_common::{Error, Field, Result};
-use brew_physical_plan::{InputBindings, Operator, PhysicalNode, Project, Schema};
+use brew_physical_plan::{InputBindings, Operator, PhysicalOperator, Project, Schema};
 use brew_plan::{Node, NodeRef, Plan};
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ pub(super) fn plan_project(
     plan: &Plan,
     reference: NodeRef,
     operators: &[Operator],
-) -> Result<PhysicalNode> {
+) -> Result<Arc<dyn PhysicalOperator>> {
     let Node::Project { index, exprs, names, .. } = *plan.node(reference) else {
         unreachable!("Project generation is dispatched only for a logical Project");
     };
