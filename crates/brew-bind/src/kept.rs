@@ -15,11 +15,12 @@
 //! the catalog in hand, table by table, as the binder would have. A plan that read anything else,
 //! a file, a table function or the clock, is not kept.
 
+use brew_plan::operators as logical;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use brew_catalog::{Catalog, MIRROR_CATALOG, QualifiedName};
 use brew_common::LogicalType;
-use brew_plan::{Node, Plan, Watched};
+use brew_plan::{Plan, Watched};
 
 use crate::Parameters;
 use crate::binder::attach_facts;
@@ -138,13 +139,18 @@ fn rebindable(plan: &Plan, watched: &Watched) -> bool {
         && watched.tables.iter().all(|(_, [catalog, ..], _)| catalog != MIRROR_CATALOG)
         && (0..plan.node_count()).all(|at| {
             let at = u32::try_from(at).expect("a plan has fewer than 2^32 nodes");
-            !matches!(
-                plan.node(at),
-                Node::TableFunction { .. }
-                    | Node::LateralFunction { .. }
-                    | Node::Fetch { .. }
-                    | Node::TableFetch { .. }
-                    | Node::Consistent { .. }
-            )
+            !{
+                let matched_relation = plan.node(at);
+
+                (matched_relation.is::<logical::TableFunction>()) || {
+                    (matched_relation.is::<logical::LateralFunction>()) || {
+                        (matched_relation.is::<logical::Fetch>()) || {
+                            (matched_relation.is::<logical::TableFetch>()) || {
+                                matched_relation.is::<logical::Consistent>()
+                            }
+                        }
+                    }
+                }
+            }
         })
 }

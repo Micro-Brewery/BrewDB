@@ -66,7 +66,8 @@
 
 use brew_common::rules::Rule;
 use brew_common::{Result, Value};
-use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, Node, NodeRef, Plan, Slice};
+use brew_plan::operators as logical;
+use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, NodeRef, Plan, Slice};
 
 use crate::pass::{Context, Pass};
 use crate::{columns, eliminate, estimate, fold, link, shared, walk};
@@ -105,36 +106,58 @@ impl Pass for NoNulls {
 fn settle(plan: &mut Plan) -> bool {
     let consumers = link::consumers(plan);
     let mut rewrote = false;
-    for at in 0..u32::try_from(plan.node_count()).unwrap_or(u32::MAX) {
-        match *plan.node(at) {
-            Node::Filter { input, predicate } => {
-                let decided = decided(plan, input, predicate);
-                if decided == predicate {
-                    continue;
+    'settle_loop: for at in 0..u32::try_from(plan.node_count()).unwrap_or(u32::MAX) {
+        {
+            let matched_relation = plan.node(at);
+
+            if let Some(logical::Filter { input, predicate }) =
+                matched_relation.downcast_ref::<logical::Filter>().copied()
+            {
+                {
+                    let decided = decided(plan, input, predicate);
+                    if decided == predicate {
+                        continue 'settle_loop;
+                    }
+                    rewrote = true;
+                    // Folded again rather than left as written, because what this substitutes into is a
+                    // conjunction and `TRUE AND x` is not a predicate anybody should be evaluating. The
+                    // rules that collapse it ran before this pass did, so this asks for them by hand.
+                    let decided = fold::rewritten(plan, decided);
+                    if certain(plan, decided) {
+                        eliminate::stand_in(plan, at, input, &consumers);
+                        continue 'settle_loop;
+                    }
+                    {
+                        if let Some(logical::Filter { predicate, .. }) =
+                            (plan.node_mut(at)).downcast_mut::<logical::Filter>()
+                        {
+                            *predicate = decided
+                        } else {
+                            unreachable!("the node was a filter a moment ago")
+                        }
+                    }
                 }
-                rewrote = true;
-                // Folded again rather than left as written, because what this substitutes into is a
-                // conjunction and `TRUE AND x` is not a predicate anybody should be evaluating. The
-                // rules that collapse it ran before this pass did, so this asks for them by hand.
-                let decided = fold::rewritten(plan, decided);
-                if certain(plan, decided) {
-                    eliminate::stand_in(plan, at, input, &consumers);
-                    continue;
+            } else if let Some(logical::Aggregate { input, aggregates, .. }) =
+                matched_relation.downcast_ref::<logical::Aggregate>().copied()
+            {
+                {
+                    let Some(rewritten) = counted(plan, input, aggregates) else {
+                        continue 'settle_loop;
+                    };
+                    rewrote = true;
+                    {
+                        if let Some(logical::Aggregate { aggregates, .. }) =
+                            (plan.node_mut(at)).downcast_mut::<logical::Aggregate>()
+                        {
+                            *aggregates = rewritten
+                        } else {
+                            unreachable!("the node was an aggregate a moment ago")
+                        }
+                    }
                 }
-                match plan.node_mut(at) {
-                    Node::Filter { predicate, .. } => *predicate = decided,
-                    _ => unreachable!("the node was a filter a moment ago"),
-                }
+            } else {
+                {}
             }
-            Node::Aggregate { input, aggregates, .. } => {
-                let Some(rewritten) = counted(plan, input, aggregates) else { continue };
-                rewrote = true;
-                match plan.node_mut(at) {
-                    Node::Aggregate { aggregates, .. } => *aggregates = rewritten,
-                    _ => unreachable!("the node was an aggregate a moment ago"),
-                }
-            }
-            _ => {}
         }
     }
     rewrote

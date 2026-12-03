@@ -15,7 +15,8 @@
 use brew_common::{Error, Field, Result, Session, Value};
 use brew_functions_common::row_count;
 use brew_pipeline::{Compaction, Gauge, Progress, Stream, narrow};
-use brew_plan::{ExprRef, Node, NodeRef, Plan, Slice};
+use brew_plan::operators as logical;
+use brew_plan::{ExprRef, NodeRef, Plan, Slice};
 use brew_seam::{Context, SeamId, Settings};
 use brew_vector::{Chunk, Selection};
 
@@ -161,7 +162,7 @@ fn passes_between(plan: &Plan, node: NodeRef, filter: NodeRef) -> Option<u32> {
         return Some(0);
     }
     let here = reads(plan.node(node));
-    for child in plan.node(node).children().into_iter().flatten() {
+    for child in plan.node(node).inputs() {
         if let Some(below) = passes_between(plan, child, filter) {
             return Some(below + here);
         }
@@ -176,45 +177,65 @@ fn passes_between(plan: &Plan, node: NodeRef, filter: NodeRef) -> Option<u32> {
 /// them and is where the paper's ten percent comes from. The numbers themselves are first estimates
 /// and the sweep over this seam is what turns them into measurements, which is the same status the
 /// nanosecond constants in the gain function have.
-fn reads(node: &Node) -> u32 {
-    match node {
+fn reads(node: &dyn brew_plan::LogicalOperator) -> u32 {
+    {
+        let matched_relation = node;
         // A limit hands rows on without looking at them, and a source is never above a filter.
-        Node::Limit { .. }
-        | Node::Get { .. }
-        | Node::Dummy
-        | Node::Values { .. }
-        | Node::TableFunction { .. }
-        | Node::CteScan { .. }
-        | Node::Consistent { .. } => 0,
-        // The rows of a materialisation are written once and read once per read of it, and the
-        // filter this is counting for is either in the definition, where the write is the pass, or
-        // in the body, where this node is not on the path at all.
-        Node::MaterializedCte { .. } => 1,
+        if (matched_relation.is::<logical::Limit>())
+            || (matched_relation.is::<logical::Get>())
+            || (matched_relation.is::<logical::Dummy>())
+            || (matched_relation.is::<logical::Values>())
+            || (matched_relation.is::<logical::TableFunction>())
+            || (matched_relation.is::<logical::CteScan>())
+            || (matched_relation.is::<logical::Consistent>())
+        {
+            0
+        } else
         // A lateral call reads its chunk once to work out the calls and once more to copy the rows
         // out beside what they produced, which is the same order of work as a fetch and is counted
         // the same way.
-        Node::Filter { .. }
-        | Node::Project { .. }
-        | Node::Fetch { .. }
-        | Node::TableFetch { .. }
-        | Node::LateralFunction { .. } => 1,
+
+        // The rows of a materialisation are written once and read once per read of it, and the
+        // filter this is counting for is either in the definition, where the write is the pass, or
+        // in the body, where this node is not on the path at all.
+        if (matched_relation.is::<logical::MaterializedCte>())
+            || (matched_relation.is::<logical::Filter>())
+            || (matched_relation.is::<logical::Project>())
+            || (matched_relation.is::<logical::Fetch>())
+            || (matched_relation.is::<logical::TableFetch>())
+            || (matched_relation.is::<logical::LateralFunction>())
+        {
+            1
+        } else
         // A share of the input holds every chunk until the input has ended, writes them once and
         // reads them back once, which is the same shape as the breakers beside it here.
-        Node::Aggregate { .. }
-        | Node::Window { .. }
-        | Node::Distinct { .. }
-        | Node::LimitPercent { .. }
-        | Node::LimitTies { .. }
-        | Node::SetOp { .. }
-        | Node::RecursiveCte { .. } => 2,
-        Node::TopN { .. } | Node::CrossProduct { .. } => 2,
-        Node::Join { .. } | Node::DependentJoin { .. } => 3,
+        if (matched_relation.is::<logical::Aggregate>())
+            || (matched_relation.is::<logical::Window>())
+            || (matched_relation.is::<logical::Distinct>())
+            || (matched_relation.is::<logical::LimitPercent>())
+            || (matched_relation.is::<logical::LimitTies>())
+            || (matched_relation.is::<logical::SetOp>())
+            || (matched_relation.is::<logical::RecursiveCte>())
+            || (matched_relation.is::<logical::TopN>())
+            || (matched_relation.is::<logical::CrossProduct>())
+        {
+            2
+        } else if (matched_relation.is::<logical::Join>())
+            || (matched_relation.is::<logical::DependentJoin>())
+        {
+            3
+        } else
         // Once, which is the whole claim of section 5.2. There is no build side to write and read
         // back, no hash table to probe and no parent row copied anywhere: the child is scanned, the
         // link is read beside its columns, and the parent's columns are gathered rather than
         // materialised. A link join reads its rows the number of times a filter does.
-        Node::LinkJoin { .. } => 1,
-        Node::Sort { .. } => 3,
+        if matched_relation.is::<logical::LinkJoin>() {
+            1
+        } else if matched_relation.is::<logical::Sort>() {
+            3
+        } else {
+            unreachable!("relation-specific dispatch did not recognize the logical operator")
+        }
     }
 }
 

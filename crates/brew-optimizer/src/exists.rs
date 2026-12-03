@@ -42,9 +42,8 @@
 
 use brew_common::Result;
 use brew_common::rules::Rule;
-use brew_plan::{
-    ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, Node, NodeRef, Plan,
-};
+use brew_plan::operators as logical;
+use brew_plan::{ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef, Plan};
 
 use crate::eliminate::indices;
 use crate::estimate::{self, CARDINALITY, DISTINCT, Facts, KEPT_BY_A_CONDITION};
@@ -86,7 +85,9 @@ impl Pass for ExistsOrder {
 fn ordered(plan: &mut Plan, at: NodeRef, stats: &Facts) -> Option<NodeRef> {
     let mut stack = Vec::new();
     let mut base = at;
-    while let Node::Join { left, kind: JoinKind::Semi | JoinKind::Anti, .. } = *plan.node(base) {
+    while let Some(logical::Join { left, kind: JoinKind::Semi | JoinKind::Anti, .. }) =
+        (plan.node(base)).downcast_ref::<logical::Join>().copied()
+    {
         stack.push(base);
         base = left;
     }
@@ -104,8 +105,8 @@ fn ordered(plan: &mut Plan, at: NodeRef, stats: &Facts) -> Option<NodeRef> {
     }
     let mut input = base;
     for was in order {
-        let mut node = plan.node(stack[was]).clone();
-        if let Node::Join { left, .. } = &mut node {
+        let mut node = plan.node(stack[was]).snapshot();
+        if let Some(logical::Join { left, .. }) = node.downcast_mut::<logical::Join>() {
             *left = input;
         }
         let span = plan.node_span(stack[was]);
@@ -120,9 +121,8 @@ fn ordered(plan: &mut Plan, at: NodeRef, stats: &Facts) -> Option<NodeRef> {
 /// be put over each other in some other order and the base is what every one of them reads its key
 /// out of whichever order that is.
 fn kept(plan: &Plan, test: NodeRef, base: NodeRef, stats: &Facts) -> Option<f64> {
-    let Node::Join { right, kind, conditions, .. } = *plan.node(test) else {
-        return None;
-    };
+    let logical::Join { right, kind, conditions, .. } =
+        (plan.node(test)).downcast_ref::<logical::Join>().copied()?;
     let mut inside = Vec::new();
     indices(plan, right, &mut inside);
     let mut key = None;
@@ -197,9 +197,8 @@ fn same_column(
 ) -> bool {
     let stored = |at: NodeRef, key: ColumnBinding| {
         let (scan, key) = walk::key_origin(plan, at, key)?;
-        let Node::Get { catalog, schema, table, columns, .. } = *plan.node(scan) else {
-            return None;
-        };
+        let logical::Get { catalog, schema, table, columns, .. } =
+            (plan.node(scan)).downcast_ref::<logical::Get>().copied()?;
         let field = plan.field_list(columns).get(key.column as usize)?;
         Some((plan.string(catalog), plan.string(schema), plan.string(table), field.name.as_str()))
     };
@@ -208,25 +207,33 @@ fn same_column(
 
 /// The share of its table's rows a side keeps, where the side is filters over a scan.
 fn filtered(plan: &Plan, at: NodeRef, stats: &Facts) -> Option<f64> {
-    match *plan.node(at) {
-        Node::Get { .. } => Some(1.0),
-        Node::Filter { input, predicate } => {
-            let conjuncts = match *plan.expr(predicate) {
-                Expr::Conjunction { op: ConjunctionOp::And, children } => {
-                    plan.expr_list(children).to_vec()
-                }
-                _ => vec![predicate],
-            };
-            let under = filtered(plan, input, stats)?;
-            Some(
-                conjuncts
-                    .into_iter()
-                    .map(|conjunct| estimate::kept_by(plan, input, conjunct, stats).0)
-                    .product::<f64>()
-                    * under,
-            )
+    {
+        let matched_relation = plan.node(at);
+
+        if matched_relation.is::<logical::Get>() {
+            Some(1.0)
+        } else if let Some(logical::Filter { input, predicate }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            {
+                let conjuncts = match *plan.expr(predicate) {
+                    Expr::Conjunction { op: ConjunctionOp::And, children } => {
+                        plan.expr_list(children).to_vec()
+                    }
+                    _ => vec![predicate],
+                };
+                let under = filtered(plan, input, stats)?;
+                Some(
+                    conjuncts
+                        .into_iter()
+                        .map(|conjunct| estimate::kept_by(plan, input, conjunct, stats).0)
+                        .product::<f64>()
+                        * under,
+                )
+            }
+        } else {
+            None
         }
-        _ => None,
     }
 }
 

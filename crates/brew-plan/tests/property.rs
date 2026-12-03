@@ -18,8 +18,9 @@
 //! check by default and a long run on a machine that has the time for one.
 
 use brew_common::{Field, LogicalType, Value};
+use brew_plan::operators as logical;
 use brew_plan::{
-    Arm, Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, Node,
+    Arm, Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind,
     NodeRef, Plan, SetOpKind, Slice, SortKey, StrRef, WindowBound, WindowExclude, WindowFrame,
     WindowUnit,
 };
@@ -88,14 +89,14 @@ fn walk(plan: &Plan, node: NodeRef, lines: &mut std::str::Lines<'_>, seed: u64) 
         plan.operator(node),
         "seed {seed} prints node {node} differently on its own"
     );
-    for child in plan.node(node).children().into_iter().flatten() {
+    for child in plan.node(node).inputs() {
         walk(plan, child, lines, seed);
     }
 }
 
 /// The generator's own test. A generated corpus is worth what it reaches and nothing more, so the
 /// set of operators and expression forms it produces is asserted rather than assumed. Adding a
-/// node to [`Node`] and not to the generator fails here rather than passing quietly.
+/// node to `LogicalOperator` and not to the generator fails here rather than passing quietly.
 #[test]
 fn the_generator_reaches_every_operator_and_every_expression_form() {
     let mut operators: Vec<&'static str> = Vec::new();
@@ -530,7 +531,7 @@ impl Generator {
         self.of_type(&ty, depth)
     }
 
-    /// An aggregate, which is legal only in the aggregate list of an [`Node::Aggregate`] and so is
+    /// An aggregate, which is legal only in the aggregate list of an [`crate::operators::Aggregate`] and so is
     /// built only there.
     fn aggregate(&mut self, depth: usize) -> ExprRef {
         let name = self.plan.intern(self.random.pick(&AGGREGATES));
@@ -601,11 +602,11 @@ impl Generator {
 
     // Operators.
 
-    /// A leaf, which is an operator with no input. The three that are not [`Node::Dummy`] are what
+    /// A leaf, which is an operator with no input. The three that are not [`crate::operators::Dummy`] are what
     /// rows come from, so a plan of any height has one of these under it.
-    fn leaf(&mut self) -> Node {
+    fn leaf(&mut self) -> Box<dyn brew_plan::LogicalOperator> {
         match self.random.below(4) {
-            0 => Node::Dummy,
+            0 => Box::new(logical::Dummy) as Box<dyn brew_plan::LogicalOperator>,
             1 => {
                 let catalog = self.name();
                 let schema = self.name();
@@ -614,7 +615,8 @@ impl Generator {
                 let index = self.index();
                 let count = self.random.count(1, 3);
                 let columns = self.fields(count);
-                Node::Get { catalog, schema, table, alias, index, columns }
+                Box::new(logical::Get { catalog, schema, table, alias, index, columns })
+                    as Box<dyn brew_plan::LogicalOperator>
             }
             2 => {
                 let width = self.random.count(1, 3);
@@ -623,7 +625,8 @@ impl Generator {
                     (0..self.random.count(1, 3)).map(|_| self.exprs(width, 1)).collect::<Vec<_>>();
                 let rows = self.plan.add_rows(&rows);
                 let index = self.index();
-                Node::Values { index, columns, rows }
+                Box::new(logical::Values { index, columns, rows })
+                    as Box<dyn brew_plan::LogicalOperator>
             }
             _ => {
                 let function = self.name();
@@ -636,7 +639,7 @@ impl Generator {
                 let columns = self.fields(count);
                 let index = self.index();
                 let ordinality = self.random.below(2) == 1;
-                Node::TableFunction {
+                Box::new(logical::TableFunction {
                     index,
                     function,
                     args,
@@ -644,7 +647,7 @@ impl Generator {
                     settings,
                     columns,
                     ordinality,
-                }
+                }) as Box<dyn brew_plan::LogicalOperator>
             }
         }
     }
@@ -658,7 +661,8 @@ impl Generator {
             0 => {
                 let input = self.node(depth - 1);
                 let predicate = self.of_type(&LogicalType::Boolean, EXPR_DEPTH);
-                Node::Filter { input, predicate }
+                Box::new(logical::Filter { input, predicate })
+                    as Box<dyn brew_plan::LogicalOperator>
             }
             1 => {
                 let input = self.node(depth - 1);
@@ -666,7 +670,8 @@ impl Generator {
                 let exprs = self.exprs(count, EXPR_DEPTH);
                 let names = self.names(count);
                 let index = self.index();
-                Node::Project { input, index, exprs, names }
+                Box::new(logical::Project { input, index, exprs, names })
+                    as Box<dyn brew_plan::LogicalOperator>
             }
             2 => {
                 let input = self.node(depth - 1);
@@ -677,12 +682,13 @@ impl Generator {
                     .collect::<Vec<_>>();
                 let aggregates = self.plan.add_expr_list(&list);
                 let index = self.index();
-                Node::Aggregate { input, index, groups, aggregates }
+                Box::new(logical::Aggregate { input, index, groups, aggregates })
+                    as Box<dyn brew_plan::LogicalOperator>
             }
             3 => {
                 let input = self.node(depth - 1);
                 let keys = self.keys(EXPR_DEPTH);
-                Node::Sort { input, keys }
+                Box::new(logical::Sort { input, keys }) as Box<dyn brew_plan::LogicalOperator>
             }
             14 => {
                 let input = self.node(depth - 1);
@@ -721,7 +727,8 @@ impl Generator {
                     .collect::<Vec<_>>();
                 let expressions = self.plan.add_expr_list(&list);
                 let index = self.index();
-                Node::Window { input, index, partition, order, frame, expressions }
+                Box::new(logical::Window { input, index, partition, order, frame, expressions })
+                    as Box<dyn brew_plan::LogicalOperator>
             }
             4 => {
                 let input = self.node(depth - 1);
@@ -731,14 +738,16 @@ impl Generator {
                     Bound::Rows(self.random.next() % 50)
                 };
                 let offset = Bound::Rows(self.random.next() % 20);
-                Node::Limit { input, count, offset }
+                Box::new(logical::Limit { input, count, offset })
+                    as Box<dyn brew_plan::LogicalOperator>
             }
             5 => {
                 let input = self.node(depth - 1);
                 let keys = self.keys(EXPR_DEPTH);
                 let count = self.random.next() % 50;
                 let offset = self.random.next() % 20;
-                Node::TopN { input, keys, count, offset }
+                Box::new(logical::TopN { input, keys, count, offset })
+                    as Box<dyn brew_plan::LogicalOperator>
             }
             6 => {
                 let input = self.node(depth - 1);
@@ -751,13 +760,14 @@ impl Generator {
                 let count = self.random.count(1, 3);
                 let columns = self.fields(count);
                 let index = self.index();
-                Node::Fetch { input, index, args, columns, row }
+                Box::new(logical::Fetch { input, index, args, columns, row })
+                    as Box<dyn brew_plan::LogicalOperator>
             }
             7 => {
                 let input = self.node(depth - 1);
                 let count = self.random.below(3);
                 let on = self.exprs(count, EXPR_DEPTH);
-                Node::Distinct { input, on }
+                Box::new(logical::Distinct { input, on }) as Box<dyn brew_plan::LogicalOperator>
             }
             8 => {
                 let input = self.node(depth - 1);
@@ -769,7 +779,8 @@ impl Generator {
                 let count = self.random.count(1, 3);
                 let columns = self.fields(count);
                 let index = self.index();
-                Node::TableFetch { input, index, catalog, schema, table, columns, row }
+                Box::new(logical::TableFetch { input, index, catalog, schema, table, columns, row })
+                    as Box<dyn brew_plan::LogicalOperator>
             }
             9 | 10 => {
                 let left = self.node(depth - 1);
@@ -787,7 +798,8 @@ impl Generator {
                 let count = self.random.below(3);
                 let conditions = self.booleans(count, EXPR_DEPTH);
                 let build = self.random.pick(&[BuildSide::Right, BuildSide::Left]);
-                Node::Join { left, right, kind, conditions, build }
+                Box::new(logical::Join { left, right, kind, conditions, build })
+                    as Box<dyn brew_plan::LogicalOperator>
             }
             11 => {
                 let left = self.node(depth - 1);
@@ -802,12 +814,14 @@ impl Generator {
                 ]);
                 let count = self.random.below(3);
                 let conditions = self.booleans(count, EXPR_DEPTH);
-                Node::DependentJoin { left, right, kind, conditions }
+                Box::new(logical::DependentJoin { left, right, kind, conditions })
+                    as Box<dyn brew_plan::LogicalOperator>
             }
             12 => {
                 let left = self.node(depth - 1);
                 let right = self.node(depth - 1);
-                Node::CrossProduct { left, right }
+                Box::new(logical::CrossProduct { left, right })
+                    as Box<dyn brew_plan::LogicalOperator>
             }
             _ => {
                 let left = self.node(depth - 1);
@@ -816,7 +830,8 @@ impl Generator {
                     self.random.pick(&[SetOpKind::Union, SetOpKind::Except, SetOpKind::Intersect]);
                 let all = self.random.chance(2);
                 let index = self.index();
-                Node::SetOp { left, right, kind, all, index }
+                Box::new(logical::SetOp { left, right, kind, all, index })
+                    as Box<dyn brew_plan::LogicalOperator>
             }
         };
         self.plan.add_node(node)

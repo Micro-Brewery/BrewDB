@@ -17,6 +17,7 @@
 //! row fits on them, and the default selectivities of `selfuncs.h`. The costs follow from those
 //! with the default cost constants of `costsize.c`.
 
+use brew_plan::operators as logical;
 mod deparse;
 mod format;
 
@@ -30,8 +31,8 @@ use brew_pgtypes::keywords::quote_identifier;
 use brew_pgtypes::{OutputSettings, oid, pg_type};
 use brew_plan::explain::{Options, Serialize};
 use brew_plan::{
-    Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, Node,
-    NodeRef, Plan, SetOpKind, Shape, SortKey, WindowBound, WindowExclude, WindowFrame, WindowUnit,
+    Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef,
+    Plan, SetOpKind, Shape, SortKey, WindowBound, WindowExclude, WindowFrame, WindowUnit,
 };
 
 use self::deparse::{Deparse, Names, function_name};
@@ -152,7 +153,8 @@ impl Explain<'_> {
                 zeros(&mut w, &BUFFER_KEYS);
             }
             if options.memory {
-                let used = (self.plan.node_count() * size_of::<Node>()
+                let used = (self.plan.node_count()
+                    * size_of::<Box<dyn brew_plan::LogicalOperator>>()
                     + self.plan.expr_count() * size_of::<Expr>()) as u64;
                 let allocated = used.div_ceil(8192).max(1) * 8192;
                 memory(&mut w, kilobytes(used), kilobytes(allocated));
@@ -269,13 +271,21 @@ fn log2(count: f64) -> f64 {
     count.max(2.0).log2()
 }
 
-/// The inputs of a node, which for [`Node::Consistent`] are the relations it reads.
+/// The inputs of a node, which for [`brew_plan::operators::Consistent`] are the relations it reads.
 pub(super) fn inputs(plan: &Plan, at: NodeRef) -> Vec<NodeRef> {
-    match *plan.node(at) {
-        Node::Consistent { reducer, .. } => {
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Consistent { reducer, .. }) =
+            matched_relation.downcast_ref::<logical::Consistent>().copied()
+        {
             plan.reducer(reducer).leaves.iter().map(|leaf| leaf.input).collect()
+        } else {
+            {
+                let other = matched_relation;
+                other.inputs().collect()
+            }
         }
-        ref other => other.children().into_iter().flatten().collect(),
     }
 }
 
@@ -298,64 +308,218 @@ pub(super) fn outputs(plan: &Plan, at: NodeRef) -> Vec<(ColumnBinding, LogicalTy
             })
             .collect::<Vec<_>>()
     };
-    match *plan.node(at) {
-        Node::Get { index, columns, .. }
-        | Node::Values { index, columns, .. }
-        | Node::TableFunction { index, columns, .. }
-        | Node::Fetch { index, columns, .. }
-        | Node::TableFetch { index, columns, .. }
-        | Node::CteScan { index, columns, .. }
-        | Node::RecursiveCte { index, columns, .. }
-        | Node::Consistent { index, columns, .. } => fields(index, columns),
-        Node::Dummy => Vec::new(),
-        Node::Project { index, exprs, .. } => listed(index, 0, exprs),
-        Node::Aggregate { index, groups, aggregates, .. } => {
-            let mut found = listed(index, 0, groups);
-            let width = found.len();
-            found.extend(listed(index, width, aggregates));
-            found
-        }
-        Node::Window { input, index, expressions, .. } => {
-            let mut found = outputs(plan, input);
-            found.extend(listed(index, 0, expressions));
-            found
-        }
-        Node::LateralFunction { input, index, columns, .. } => {
-            let mut found = outputs(plan, input);
-            found.extend(fields(index, columns));
-            found
-        }
-        Node::Filter { input, .. }
-        | Node::Sort { input, .. }
-        | Node::Limit { input, .. }
-        | Node::LimitPercent { input, .. }
-        | Node::LimitTies { input, .. }
-        | Node::TopN { input, .. }
-        | Node::Distinct { input, .. }
-        | Node::MaterializedCte { body: input, .. } => outputs(plan, input),
-        Node::SetOp { left, index, .. } => outputs(plan, left)
-            .into_iter()
-            .enumerate()
-            .map(|(position, (_, ty))| (binding(index, position), ty))
-            .collect(),
-        Node::Join { left, kind: JoinKind::Semi | JoinKind::Anti | JoinKind::Mark, .. }
-        | Node::DependentJoin {
-            left,
-            kind: JoinKind::Semi | JoinKind::Anti | JoinKind::Mark,
-            ..
-        }
-        | Node::LinkJoin {
-            child: left,
-            kind: JoinKind::Semi | JoinKind::Anti | JoinKind::Mark,
-            ..
-        } => outputs(plan, left),
-        Node::Join { left, right, .. }
-        | Node::DependentJoin { left, right, .. }
-        | Node::CrossProduct { left, right }
-        | Node::LinkJoin { child: left, parent: right, .. } => {
-            let mut found = outputs(plan, left);
-            found.extend(outputs(plan, right));
-            found
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some((columns, index)) = matched_relation
+            .downcast_ref::<logical::Get>()
+            .copied()
+            .map(|logical::Get { index, columns, .. }| (columns, index))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Values>()
+                    .copied()
+                    .map(|logical::Values { index, columns, .. }| (columns, index))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TableFunction>()
+                    .copied()
+                    .map(|logical::TableFunction { index, columns, .. }| (columns, index))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Fetch>()
+                    .copied()
+                    .map(|logical::Fetch { index, columns, .. }| (columns, index))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TableFetch>()
+                    .copied()
+                    .map(|logical::TableFetch { index, columns, .. }| (columns, index))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::CteScan>()
+                    .copied()
+                    .map(|logical::CteScan { index, columns, .. }| (columns, index))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::RecursiveCte>()
+                    .copied()
+                    .map(|logical::RecursiveCte { index, columns, .. }| (columns, index))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Consistent>()
+                    .copied()
+                    .map(|logical::Consistent { index, columns, .. }| (columns, index))
+            })
+        {
+            fields(index, columns)
+        } else if matched_relation.is::<logical::Dummy>() {
+            Vec::new()
+        } else if let Some(logical::Project { index, exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            listed(index, 0, exprs)
+        } else if let Some(logical::Aggregate { index, groups, aggregates, .. }) =
+            matched_relation.downcast_ref::<logical::Aggregate>().copied()
+        {
+            {
+                let mut found = listed(index, 0, groups);
+                let width = found.len();
+                found.extend(listed(index, width, aggregates));
+                found
+            }
+        } else if let Some(logical::Window { input, index, expressions, .. }) =
+            matched_relation.downcast_ref::<logical::Window>().copied()
+        {
+            {
+                let mut found = outputs(plan, input);
+                found.extend(listed(index, 0, expressions));
+                found
+            }
+        } else if let Some(logical::LateralFunction { input, index, columns, .. }) =
+            matched_relation.downcast_ref::<logical::LateralFunction>().copied()
+        {
+            {
+                let mut found = outputs(plan, input);
+                found.extend(fields(index, columns));
+                found
+            }
+        } else if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::Filter>()
+            .copied()
+            .map(|logical::Filter { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Sort>()
+                    .copied()
+                    .map(|logical::Sort { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Limit>()
+                    .copied()
+                    .map(|logical::Limit { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LimitPercent>()
+                    .copied()
+                    .map(|logical::LimitPercent { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LimitTies>()
+                    .copied()
+                    .map(|logical::LimitTies { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TopN>()
+                    .copied()
+                    .map(|logical::TopN { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Distinct>()
+                    .copied()
+                    .map(|logical::Distinct { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::MaterializedCte>()
+                    .copied()
+                    .map(|logical::MaterializedCte { body: input, .. }| (input,))
+            })
+        {
+            outputs(plan, input)
+        } else if let Some(logical::SetOp { left, index, .. }) =
+            matched_relation.downcast_ref::<logical::SetOp>().copied()
+        {
+            outputs(plan, left)
+                .into_iter()
+                .enumerate()
+                .map(|(position, (_, ty))| (binding(index, position), ty))
+                .collect()
+        } else if let Some((left,)) = matched_relation
+            .downcast_ref::<logical::Join>()
+            .copied()
+            .and_then(|operator| {
+                let logical::Join {
+                    left,
+                    kind: JoinKind::Semi | JoinKind::Anti | JoinKind::Mark,
+                    ..
+                } = operator
+                else {
+                    return None;
+                };
+                Some((left,))
+            })
+            .or_else(|| {
+                matched_relation.downcast_ref::<logical::DependentJoin>().copied().and_then(
+                    |operator| {
+                        let logical::DependentJoin {
+                            left,
+                            kind: JoinKind::Semi | JoinKind::Anti | JoinKind::Mark,
+                            ..
+                        } = operator
+                        else {
+                            return None;
+                        };
+                        Some((left,))
+                    },
+                )
+            })
+            .or_else(|| {
+                matched_relation.downcast_ref::<logical::LinkJoin>().copied().and_then(|operator| {
+                    let logical::LinkJoin {
+                        child: left,
+                        kind: JoinKind::Semi | JoinKind::Anti | JoinKind::Mark,
+                        ..
+                    } = operator
+                    else {
+                        return None;
+                    };
+                    Some((left,))
+                })
+            })
+        {
+            outputs(plan, left)
+        } else if let Some((left, right)) = matched_relation
+            .downcast_ref::<logical::Join>()
+            .copied()
+            .map(|logical::Join { left, right, .. }| (left, right))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::DependentJoin>()
+                    .copied()
+                    .map(|logical::DependentJoin { left, right, .. }| (left, right))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::CrossProduct>()
+                    .copied()
+                    .map(|logical::CrossProduct { left, right }| (left, right))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LinkJoin>()
+                    .copied()
+                    .map(|logical::LinkJoin { child: left, parent: right, .. }| (left, right))
+            })
+        {
+            {
+                let mut found = outputs(plan, left);
+                found.extend(outputs(plan, right));
+                found
+            }
+        } else {
+            unreachable!("relation-specific dispatch did not recognize the logical operator")
         }
     }
 }
@@ -640,7 +804,9 @@ impl Builder<'_> {
     /// A projection, which is the output of the node under it. A node that cannot compute an
     /// expression gets a `Result` over it, which is what `create_projection_plan` does.
     fn projected(&self, mut shown: Shown, project: NodeRef) -> Shown {
-        let Node::Project { input, index, exprs, .. } = *self.plan.node(project) else {
+        let Some(logical::Project { input, index, exprs, .. }) =
+            (self.plan.node(project)).downcast_ref::<logical::Project>().copied()
+        else {
             return shown;
         };
         let list = self.plan.expr_list(exprs);
@@ -670,16 +836,32 @@ impl Builder<'_> {
     /// the width of the node.
     fn junk(&self, input: NodeRef, list: &[ExprRef], own: Option<u32>) -> Vec<ExprRef> {
         let plan = self.plan;
-        let mut keys: Vec<ExprRef> = match *plan.node(input) {
-            Node::Sort { keys, .. } | Node::TopN { keys, .. } => {
+        let mut keys: Vec<ExprRef> = {
+            let matched_relation = plan.node(input);
+
+            if let Some((keys,)) = matched_relation
+                .downcast_ref::<logical::Sort>()
+                .copied()
+                .map(|logical::Sort { keys, .. }| (keys,))
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::TopN>()
+                        .copied()
+                        .map(|logical::TopN { keys, .. }| (keys,))
+                })
+            {
                 plan.sort_key_list(keys).iter().map(|key| key.expr).collect()
+            } else if let Some(logical::Window { partition, order, .. }) =
+                matched_relation.downcast_ref::<logical::Window>().copied()
+            {
+                {
+                    let mut keys = plan.expr_list(partition).to_vec();
+                    keys.extend(plan.sort_key_list(order).iter().map(|key| key.expr));
+                    keys
+                }
+            } else {
+                return Vec::new();
             }
-            Node::Window { partition, order, .. } => {
-                let mut keys = plan.expr_list(partition).to_vec();
-                keys.extend(plan.sort_key_list(order).iter().map(|key| key.expr));
-                keys
-            }
-            _ => return Vec::new(),
         };
         let deparse = self.deparse(false, own);
         let mut seen: HashSet<String> = deparse.exprs(list).into_iter().collect();
@@ -707,313 +889,425 @@ impl Builder<'_> {
     /// The node for a plan node, without a projection.
     fn raw(&self, at: NodeRef) -> Shown {
         let plan = self.plan;
-        match *plan.node(at) {
-            Node::Project { input, .. } => self.node(input, Some(at)),
-            Node::Filter { input, predicate } => {
-                let shown = self.node(input, None);
-                self.filtered(shown, predicate, at)
-            }
-            Node::Get { catalog, schema, table, index, columns, .. } => self.seq_scan(
-                at,
-                plan.string(catalog),
-                plan.string(schema),
-                plan.string(table),
-                index,
-                columns,
-            ),
-            Node::Dummy => {
-                let mut shown = Shown::new("Result", "Result", Quals::Upper);
-                shown.cost = Cost { startup: 0.0, total: CPU_TUPLE_COST, rows: 1.0, width: 0.0 };
-                self.measure(&mut shown, at, false);
-                shown
-            }
-            Node::Values { index, rows, .. } => {
-                let target = self.target(None, None, None, index);
-                let mut shown = Shown::scan("Values Scan", target, index);
-                #[expect(clippy::cast_precision_loss, reason = "a VALUES list is short")]
-                let count = plan.row_list(rows).len() as f64;
-                shown.cost.total = count * (CPU_OPERATOR_COST + CPU_TUPLE_COST);
-                shown.cost.rows = clamp(count);
-                self.natural(&mut shown, at);
-                self.measure(&mut shown, at, false);
-                shown
-            }
-            Node::TableFunction { index, function, args, .. } => {
-                let mut shown = self.function_scan(index, plan.string(function), args);
-                self.natural(&mut shown, at);
-                self.measure(&mut shown, at, false);
-                shown
-            }
-            Node::LateralFunction { input, index, function, args, columns, .. } => {
-                let outer = self.node(input, None);
-                let mut inner = self.function_scan(index, plan.string(function), args);
-                inner.cost.width = plan.field_list(columns).iter().map(|f| width(&f.ty)).sum();
-                if self.options.verbose {
-                    let deparse = self.deparse(self.output_prefix(), Some(index));
-                    inner.output = outputs(plan, at)
-                        .iter()
-                        .filter(|(column, _)| column.table == index)
-                        .map(|&(column, _)| deparse.column(column))
-                        .collect();
+        {
+            let matched_relation = plan.node(at);
+
+            if let Some(logical::Project { input, .. }) =
+                matched_relation.downcast_ref::<logical::Project>().copied()
+            {
+                self.node(input, Some(at))
+            } else if let Some(logical::Filter { input, predicate }) =
+                matched_relation.downcast_ref::<logical::Filter>().copied()
+            {
+                {
+                    let shown = self.node(input, None);
+                    self.filtered(shown, predicate, at)
                 }
-                let operator = self.operator(at);
-                self.time(&mut inner, operator.map(|o| o.rows_out), 0, false);
-                let rows = clamp(outer.cost.rows * inner.cost.rows);
-                let mut shown = self.nested_loop(outer, inner, "Inner", rows, Vec::new());
-                self.natural(&mut shown, at);
-                self.measure(&mut shown, at, false);
-                shown
-            }
-            Node::Aggregate { input, index, groups, aggregates } => {
-                let child = self.node(input, None);
-                let groups = plan.expr_list(groups);
-                let aggregates = plan.expr_list(aggregates);
-                let evaluated: f64 =
-                    aggregates.iter().map(|&aggregate| 1.0 + self.operators(aggregate)).sum();
-                let mut shown;
-                if groups.is_empty() {
-                    shown = Shown::new("Aggregate", "Aggregate", Quals::Upper);
-                    shown.strategy = Some("Plain");
-                    let startup =
-                        child.cost.total + child.cost.rows * CPU_OPERATOR_COST * evaluated;
+            } else if let Some(logical::Get { catalog, schema, table, index, columns, .. }) =
+                matched_relation.downcast_ref::<logical::Get>().copied()
+            {
+                self.seq_scan(
+                    at,
+                    plan.string(catalog),
+                    plan.string(schema),
+                    plan.string(table),
+                    index,
+                    columns,
+                )
+            } else if matched_relation.is::<logical::Dummy>() {
+                {
+                    let mut shown = Shown::new("Result", "Result", Quals::Upper);
                     shown.cost =
-                        Cost { startup, total: startup + CPU_TUPLE_COST, rows: 1.0, width: 0.0 };
-                } else {
-                    shown = self.hash_aggregate(&child, groups.len(), evaluated);
-                    let keys = self.deparse(self.upper_prefix(), None).exprs(groups);
-                    shown.keys.push(Prop::List("Group Key", keys));
-                    shown.info.push(Prop::HashAgg { kb: self.ran(at) });
+                        Cost { startup: 0.0, total: CPU_TUPLE_COST, rows: 1.0, width: 0.0 };
+                    self.measure(&mut shown, at, false);
+                    shown
                 }
-                shown.partial = true;
-                shown.removed_last = true;
-                shown.own = Some(index);
-                shown.children.push(Child::new("Outer", child));
-                self.natural(&mut shown, at);
-                self.measure(&mut shown, at, true);
-                shown
-            }
-            Node::Window { input, index, partition, order, frame, expressions } => {
-                let mut child = self.node(input, None);
-                let mut shown = Shown::new("WindowAgg", "WindowAgg", Quals::Upper);
-                let partition = plan.expr_list(partition);
-                let order = plan.sort_key_list(order);
-                // The window lays its rows out itself, and PostgreSQL plans that as a `Sort` on
-                // the partition and then the order under the `WindowAgg`.
-                if !partition.is_empty() || !order.is_empty() {
-                    let deparse = self.deparse(self.upper_prefix(), None);
-                    let mut keys = deparse.exprs(partition);
-                    keys.extend(order.iter().map(|key| sort_key(&deparse, key)));
-                    child = self.sort(child, keys, None, at, false);
+            } else if let Some(logical::Values { index, rows, .. }) =
+                matched_relation.downcast_ref::<logical::Values>().copied()
+            {
+                {
+                    let target = self.target(None, None, None, index);
+                    let mut shown = Shown::scan("Values Scan", target, index);
+                    #[expect(clippy::cast_precision_loss, reason = "a VALUES list is short")]
+                    let count = plan.row_list(rows).len() as f64;
+                    shown.cost.total = count * (CPU_OPERATOR_COST + CPU_TUPLE_COST);
+                    shown.cost.rows = clamp(count);
+                    self.natural(&mut shown, at);
+                    self.measure(&mut shown, at, false);
+                    shown
                 }
-                #[expect(clippy::cast_precision_loss, reason = "a key list is short")]
-                let per_row =
-                    (plan.expr_list(expressions).len() + partition.len() + order.len()) as f64;
-                let total = child.cost.total
-                    + child.cost.rows * (CPU_OPERATOR_COST * per_row + CPU_TUPLE_COST);
-                let rows = child.cost.rows;
-                shown.cost = Cost {
-                    startup: child.cost.startup + (total - child.cost.startup) / rows.max(1.0),
-                    total,
-                    rows,
-                    width: 0.0,
-                };
-                let window = self.window(at, partition, order, frame, expressions);
-                shown.keys.push(Prop::Text("Window", window));
-                if let Some(kb) = self.ran(at) {
-                    shown.info.push(Prop::Storage { kb });
+            } else if let Some(logical::TableFunction { index, function, args, .. }) =
+                matched_relation.downcast_ref::<logical::TableFunction>().copied()
+            {
+                {
+                    let mut shown = self.function_scan(index, plan.string(function), args);
+                    self.natural(&mut shown, at);
+                    self.measure(&mut shown, at, false);
+                    shown
                 }
-                shown.own = Some(index);
-                shown.children.push(Child::new("Outer", child));
-                self.natural(&mut shown, at);
-                self.measure(&mut shown, at, true);
-                shown
-            }
-            Node::Sort { input, keys } => {
-                let child = self.node(input, None);
-                let keys = self.sort_keys(plan.sort_key_list(keys));
-                let mut shown = self.sort(child, keys, None, at, true);
-                self.natural(&mut shown, at);
-                shown
-            }
-            Node::TopN { input, keys, count, offset } => {
-                let child = self.node(input, None);
-                #[expect(clippy::cast_precision_loss, reason = "a limit is far below 2^52")]
-                let wanted = (count + offset) as f64;
-                let keys = self.sort_keys(plan.sort_key_list(keys));
-                let mut sort = self.sort(child, keys, Some(wanted), at, true);
-                self.natural(&mut sort, at);
-                #[expect(clippy::cast_precision_loss, reason = "a limit is far below 2^52")]
-                let (count, offset) = (count as f64, offset as f64);
-                self.limit(sort, Some(count), offset, at)
-            }
-            Node::Limit { input, count, offset } => {
-                let child = self.node(input, None);
-                let rows = child.cost.rows;
-                let count = self.bound(count, rows);
-                let offset = self.bound(offset, rows).unwrap_or(0.0);
-                self.limit(child, count, offset, at)
-            }
-            // PostgreSQL shows `WITH TIES` as a plain limit.
-            Node::LimitTies { input, count, offset, .. } => {
-                let child = self.node(input, None);
-                let rows = child.cost.rows;
-                let count = self.bound(count, rows);
-                let offset = self.bound(offset, rows).unwrap_or(0.0);
-                self.limit(child, count, offset, at)
-            }
-            Node::LimitPercent { input, percent, offset } => {
-                let child = self.node(input, None);
-                let rows = child.cost.rows;
-                let share = percent.percent().unwrap_or(10.0) / 100.0;
-                let offset = self.bound(offset, rows).unwrap_or(0.0);
-                let mut shown = self.limit(child, Some(rows * share), offset, at);
-                shown.brew = Some("Limit Percent");
-                shown
-            }
-            Node::Distinct { input, on } => {
-                let child = self.node(input, None);
-                let on = plan.expr_list(on);
-                let mut shown;
-                if on.is_empty() {
-                    let columns = outputs(plan, input);
-                    shown = self.hash_aggregate(&child, columns.len(), 0.0);
-                    let deparse = self.deparse(self.upper_prefix(), None);
-                    let keys = columns.iter().map(|&(column, _)| deparse.column(column)).collect();
-                    shown.keys.push(Prop::List("Group Key", keys));
-                    shown.info.push(Prop::HashAgg { kb: self.ran(at) });
+            } else if let Some(logical::LateralFunction {
+                input,
+                index,
+                function,
+                args,
+                columns,
+                ..
+            }) = matched_relation.downcast_ref::<logical::LateralFunction>().copied()
+            {
+                {
+                    let outer = self.node(input, None);
+                    let mut inner = self.function_scan(index, plan.string(function), args);
+                    inner.cost.width = plan.field_list(columns).iter().map(|f| width(&f.ty)).sum();
+                    if self.options.verbose {
+                        let deparse = self.deparse(self.output_prefix(), Some(index));
+                        inner.output = outputs(plan, at)
+                            .iter()
+                            .filter(|(column, _)| column.table == index)
+                            .map(|&(column, _)| deparse.column(column))
+                            .collect();
+                    }
+                    let operator = self.operator(at);
+                    self.time(&mut inner, operator.map(|o| o.rows_out), 0, false);
+                    let rows = clamp(outer.cost.rows * inner.cost.rows);
+                    let mut shown = self.nested_loop(outer, inner, "Inner", rows, Vec::new());
+                    self.natural(&mut shown, at);
+                    self.measure(&mut shown, at, false);
+                    shown
+                }
+            } else if let Some(logical::Aggregate { input, index, groups, aggregates }) =
+                matched_relation.downcast_ref::<logical::Aggregate>().copied()
+            {
+                {
+                    let child = self.node(input, None);
+                    let groups = plan.expr_list(groups);
+                    let aggregates = plan.expr_list(aggregates);
+                    let evaluated: f64 =
+                        aggregates.iter().map(|&aggregate| 1.0 + self.operators(aggregate)).sum();
+                    let mut shown;
+                    if groups.is_empty() {
+                        shown = Shown::new("Aggregate", "Aggregate", Quals::Upper);
+                        shown.strategy = Some("Plain");
+                        let startup =
+                            child.cost.total + child.cost.rows * CPU_OPERATOR_COST * evaluated;
+                        shown.cost = Cost {
+                            startup,
+                            total: startup + CPU_TUPLE_COST,
+                            rows: 1.0,
+                            width: 0.0,
+                        };
+                    } else {
+                        shown = self.hash_aggregate(&child, groups.len(), evaluated);
+                        let keys = self.deparse(self.upper_prefix(), None).exprs(groups);
+                        shown.keys.push(Prop::List("Group Key", keys));
+                        shown.info.push(Prop::HashAgg { kb: self.ran(at) });
+                    }
                     shown.partial = true;
-                } else {
-                    shown = Shown::new("Unique", "Unique", Quals::None);
-                    shown.brew = Some("Distinct On");
+                    shown.removed_last = true;
+                    shown.own = Some(index);
+                    shown.children.push(Child::new("Outer", child));
+                    self.natural(&mut shown, at);
+                    self.measure(&mut shown, at, true);
+                    shown
+                }
+            } else if let Some(logical::Window {
+                input,
+                index,
+                partition,
+                order,
+                frame,
+                expressions,
+            }) = matched_relation.downcast_ref::<logical::Window>().copied()
+            {
+                {
+                    let mut child = self.node(input, None);
+                    let mut shown = Shown::new("WindowAgg", "WindowAgg", Quals::Upper);
+                    let partition = plan.expr_list(partition);
+                    let order = plan.sort_key_list(order);
+                    // The window lays its rows out itself, and PostgreSQL plans that as a `Sort` on
+                    // the partition and then the order under the `WindowAgg`.
+                    if !partition.is_empty() || !order.is_empty() {
+                        let deparse = self.deparse(self.upper_prefix(), None);
+                        let mut keys = deparse.exprs(partition);
+                        keys.extend(order.iter().map(|key| sort_key(&deparse, key)));
+                        child = self.sort(child, keys, None, at, false);
+                    }
                     #[expect(clippy::cast_precision_loss, reason = "a key list is short")]
-                    let keys = on.len() as f64;
+                    let per_row =
+                        (plan.expr_list(expressions).len() + partition.len() + order.len()) as f64;
+                    let total = child.cost.total
+                        + child.cost.rows * (CPU_OPERATOR_COST * per_row + CPU_TUPLE_COST);
+                    let rows = child.cost.rows;
                     shown.cost = Cost {
-                        startup: child.cost.startup,
-                        total: child.cost.total + child.cost.rows * CPU_OPERATOR_COST * keys,
-                        rows: groups(child.cost.rows, on.len()),
+                        startup: child.cost.startup + (total - child.cost.startup) / rows.max(1.0),
+                        total,
+                        rows,
                         width: 0.0,
                     };
-                }
-                shown.own = child.own;
-                shown.children.push(Child::new("Outer", child));
-                self.natural(&mut shown, at);
-                self.measure(&mut shown, at, on.is_empty());
-                shown
-            }
-            Node::Join { left, right, kind, conditions, build } => {
-                self.join(at, left, right, kind, plan.expr_list(conditions), build)
-            }
-            Node::DependentJoin { left, right, kind, conditions } => {
-                let mut shown = self.loop_join(at, left, right, kind, plan.expr_list(conditions));
-                shown.brew = Some("Dependent Join");
-                shown
-            }
-            Node::LinkJoin { child, parent, kind, conditions, .. } => {
-                let mut shown = self.loop_join(at, child, parent, kind, plan.expr_list(conditions));
-                shown.brew = Some("Link Join");
-                shown
-            }
-            Node::CrossProduct { left, right } => {
-                self.loop_join(at, left, right, JoinKind::Inner, &[])
-            }
-            Node::MaterializedCte { definition, body, name, cte, .. } => {
-                // A recursive definition is its union, which is what the `CTE` subplan of
-                // PostgreSQL holds.
-                let definition = match plan.node(definition) {
-                    Node::RecursiveCte { .. } => self.recursive_union(definition),
-                    _ => self.node(definition, None),
-                };
-                self.ctes.borrow_mut().insert(cte, definition.cost.rows);
-                let mut shown = self.node(body, None);
-                shown.cost.startup += definition.cost.total;
-                shown.cost.total += definition.cost.total;
-                let mut child = Child::new("InitPlan", definition);
-                child.plan_name = Some(format!("CTE {}", plan.string(name)));
-                shown.children.insert(0, child);
-                shown
-            }
-            Node::CteScan { index, cte, name, .. } => {
-                let anchor = self
-                    .recursive
-                    .borrow()
-                    .iter()
-                    .find(|(id, _)| *id == cte)
-                    .map(|&(_, rows)| rows);
-                let target =
-                    self.target(Some("CTE Name"), Some(plan.string(name).to_owned()), None, index);
-                let mut shown;
-                match anchor {
-                    Some(rows) => {
-                        shown = Shown::scan("WorkTable Scan", target, index);
-                        shown.cost.rows = clamp(rows * RECURSIVE_ROUNDS);
+                    let window = self.window(at, partition, order, frame, expressions);
+                    shown.keys.push(Prop::Text("Window", window));
+                    if let Some(kb) = self.ran(at) {
+                        shown.info.push(Prop::Storage { kb });
                     }
-                    None => {
-                        shown = Shown::scan("CTE Scan", target, index);
-                        shown.cost.rows =
-                            self.ctes.borrow().get(&cte).copied().unwrap_or(DEFAULT_FUNCTION_ROWS);
-                        if let Some(kb) = self.ran(at) {
-                            shown.info.push(Prop::Storage { kb });
+                    shown.own = Some(index);
+                    shown.children.push(Child::new("Outer", child));
+                    self.natural(&mut shown, at);
+                    self.measure(&mut shown, at, true);
+                    shown
+                }
+            } else if let Some(logical::Sort { input, keys }) =
+                matched_relation.downcast_ref::<logical::Sort>().copied()
+            {
+                {
+                    let child = self.node(input, None);
+                    let keys = self.sort_keys(plan.sort_key_list(keys));
+                    let mut shown = self.sort(child, keys, None, at, true);
+                    self.natural(&mut shown, at);
+                    shown
+                }
+            } else if let Some(logical::TopN { input, keys, count, offset }) =
+                matched_relation.downcast_ref::<logical::TopN>().copied()
+            {
+                {
+                    let child = self.node(input, None);
+                    #[expect(clippy::cast_precision_loss, reason = "a limit is far below 2^52")]
+                    let wanted = (count + offset) as f64;
+                    let keys = self.sort_keys(plan.sort_key_list(keys));
+                    let mut sort = self.sort(child, keys, Some(wanted), at, true);
+                    self.natural(&mut sort, at);
+                    #[expect(clippy::cast_precision_loss, reason = "a limit is far below 2^52")]
+                    let (count, offset) = (count as f64, offset as f64);
+                    self.limit(sort, Some(count), offset, at)
+                }
+            } else
+            // PostgreSQL shows `WITH TIES` as a plain limit.
+            if let Some((count, input, offset)) = matched_relation
+                .downcast_ref::<logical::Limit>()
+                .copied()
+                .map(|logical::Limit { input, count, offset }| (count, input, offset))
+                .or_else(|| {
+                    matched_relation.downcast_ref::<logical::LimitTies>().copied().map(
+                        |logical::LimitTies { input, count, offset, .. }| (count, input, offset),
+                    )
+                })
+            {
+                {
+                    let child = self.node(input, None);
+                    let rows = child.cost.rows;
+                    let count = self.bound(count, rows);
+                    let offset = self.bound(offset, rows).unwrap_or(0.0);
+                    self.limit(child, count, offset, at)
+                }
+            } else if let Some(logical::LimitPercent { input, percent, offset }) =
+                matched_relation.downcast_ref::<logical::LimitPercent>().copied()
+            {
+                {
+                    let child = self.node(input, None);
+                    let rows = child.cost.rows;
+                    let share = percent.percent().unwrap_or(10.0) / 100.0;
+                    let offset = self.bound(offset, rows).unwrap_or(0.0);
+                    let mut shown = self.limit(child, Some(rows * share), offset, at);
+                    shown.brew = Some("Limit Percent");
+                    shown
+                }
+            } else if let Some(logical::Distinct { input, on }) =
+                matched_relation.downcast_ref::<logical::Distinct>().copied()
+            {
+                {
+                    let child = self.node(input, None);
+                    let on = plan.expr_list(on);
+                    let mut shown;
+                    if on.is_empty() {
+                        let columns = outputs(plan, input);
+                        shown = self.hash_aggregate(&child, columns.len(), 0.0);
+                        let deparse = self.deparse(self.upper_prefix(), None);
+                        let keys =
+                            columns.iter().map(|&(column, _)| deparse.column(column)).collect();
+                        shown.keys.push(Prop::List("Group Key", keys));
+                        shown.info.push(Prop::HashAgg { kb: self.ran(at) });
+                        shown.partial = true;
+                    } else {
+                        shown = Shown::new("Unique", "Unique", Quals::None);
+                        shown.brew = Some("Distinct On");
+                        #[expect(clippy::cast_precision_loss, reason = "a key list is short")]
+                        let keys = on.len() as f64;
+                        shown.cost = Cost {
+                            startup: child.cost.startup,
+                            total: child.cost.total + child.cost.rows * CPU_OPERATOR_COST * keys,
+                            rows: groups(child.cost.rows, on.len()),
+                            width: 0.0,
+                        };
+                    }
+                    shown.own = child.own;
+                    shown.children.push(Child::new("Outer", child));
+                    self.natural(&mut shown, at);
+                    self.measure(&mut shown, at, on.is_empty());
+                    shown
+                }
+            } else if let Some(logical::Join { left, right, kind, conditions, build }) =
+                matched_relation.downcast_ref::<logical::Join>().copied()
+            {
+                self.join(at, left, right, kind, plan.expr_list(conditions), build)
+            } else if let Some(logical::DependentJoin { left, right, kind, conditions }) =
+                matched_relation.downcast_ref::<logical::DependentJoin>().copied()
+            {
+                {
+                    let mut shown =
+                        self.loop_join(at, left, right, kind, plan.expr_list(conditions));
+                    shown.brew = Some("Dependent Join");
+                    shown
+                }
+            } else if let Some(logical::LinkJoin { child, parent, kind, conditions, .. }) =
+                matched_relation.downcast_ref::<logical::LinkJoin>().copied()
+            {
+                {
+                    let mut shown =
+                        self.loop_join(at, child, parent, kind, plan.expr_list(conditions));
+                    shown.brew = Some("Link Join");
+                    shown
+                }
+            } else if let Some(logical::CrossProduct { left, right }) =
+                matched_relation.downcast_ref::<logical::CrossProduct>().copied()
+            {
+                self.loop_join(at, left, right, JoinKind::Inner, &[])
+            } else if let Some(logical::MaterializedCte { definition, body, name, cte, .. }) =
+                matched_relation.downcast_ref::<logical::MaterializedCte>().copied()
+            {
+                {
+                    // A recursive definition is its union, which is what the `CTE` subplan of
+                    // PostgreSQL holds.
+                    let definition = {
+                        if (plan.node(definition)).is::<logical::RecursiveCte>() {
+                            self.recursive_union(definition)
+                        } else {
+                            self.node(definition, None)
+                        }
+                    };
+                    self.ctes.borrow_mut().insert(cte, definition.cost.rows);
+                    let mut shown = self.node(body, None);
+                    shown.cost.startup += definition.cost.total;
+                    shown.cost.total += definition.cost.total;
+                    let mut child = Child::new("InitPlan", definition);
+                    child.plan_name = Some(format!("CTE {}", plan.string(name)));
+                    shown.children.insert(0, child);
+                    shown
+                }
+            } else if let Some(logical::CteScan { index, cte, name, .. }) =
+                matched_relation.downcast_ref::<logical::CteScan>().copied()
+            {
+                {
+                    let anchor = self
+                        .recursive
+                        .borrow()
+                        .iter()
+                        .find(|(id, _)| *id == cte)
+                        .map(|&(_, rows)| rows);
+                    let target = self.target(
+                        Some("CTE Name"),
+                        Some(plan.string(name).to_owned()),
+                        None,
+                        index,
+                    );
+                    let mut shown;
+                    match anchor {
+                        Some(rows) => {
+                            shown = Shown::scan("WorkTable Scan", target, index);
+                            shown.cost.rows = clamp(rows * RECURSIVE_ROUNDS);
+                        }
+                        None => {
+                            shown = Shown::scan("CTE Scan", target, index);
+                            shown.cost.rows = self
+                                .ctes
+                                .borrow()
+                                .get(&cte)
+                                .copied()
+                                .unwrap_or(DEFAULT_FUNCTION_ROWS);
+                            if let Some(kb) = self.ran(at) {
+                                shown.info.push(Prop::Storage { kb });
+                            }
                         }
                     }
+                    shown.cost.total = shown.cost.rows * CPU_TUPLE_COST;
+                    self.natural(&mut shown, at);
+                    self.measure(&mut shown, at, false);
+                    shown
                 }
-                shown.cost.total = shown.cost.rows * CPU_TUPLE_COST;
-                self.natural(&mut shown, at);
-                self.measure(&mut shown, at, false);
-                shown
-            }
-            Node::RecursiveCte { index, name, .. } => {
-                let union = self.recursive_union(at);
-                let target =
-                    self.target(Some("CTE Name"), Some(plan.string(name).to_owned()), None, index);
-                let mut shown = Shown::scan("CTE Scan", target, index);
-                shown.cost = Cost {
-                    startup: union.cost.total,
-                    total: union.cost.total + union.cost.rows * CPU_TUPLE_COST,
-                    rows: union.cost.rows,
-                    width: 0.0,
-                };
-                self.natural(&mut shown, at);
-                let mut child = Child::new("InitPlan", union);
-                child.plan_name = Some(format!("CTE {}", plan.string(name)));
-                shown.children.push(child);
-                self.measure(&mut shown, at, false);
-                shown
-            }
-            Node::SetOp { left, right, kind, all, index } => {
+            } else if let Some(logical::RecursiveCte { index, name, .. }) =
+                matched_relation.downcast_ref::<logical::RecursiveCte>().copied()
+            {
+                {
+                    let union = self.recursive_union(at);
+                    let target = self.target(
+                        Some("CTE Name"),
+                        Some(plan.string(name).to_owned()),
+                        None,
+                        index,
+                    );
+                    let mut shown = Shown::scan("CTE Scan", target, index);
+                    shown.cost = Cost {
+                        startup: union.cost.total,
+                        total: union.cost.total + union.cost.rows * CPU_TUPLE_COST,
+                        rows: union.cost.rows,
+                        width: 0.0,
+                    };
+                    self.natural(&mut shown, at);
+                    let mut child = Child::new("InitPlan", union);
+                    child.plan_name = Some(format!("CTE {}", plan.string(name)));
+                    shown.children.push(child);
+                    self.measure(&mut shown, at, false);
+                    shown
+                }
+            } else if let Some(logical::SetOp { left, right, kind, all, index }) =
+                matched_relation.downcast_ref::<logical::SetOp>().copied()
+            {
                 self.set_operation(at, left, right, kind, all, index)
-            }
-            Node::Fetch { input, index, .. } => {
-                let child = self.node(input, None);
-                let target = self.target(None, None, None, index);
-                self.fetch(at, child, target, "Fetch")
-            }
-            Node::TableFetch { input, index, table, .. } => {
-                let child = self.node(input, None);
-                let target = self.target(
-                    Some("Relation Name"),
-                    Some(plan.string(table).to_owned()),
-                    None,
-                    index,
-                );
-                self.fetch(at, child, target, "Table Fetch")
-            }
-            Node::Consistent { index, .. } => {
-                let mut shown = Shown::new("Nested Loop", "Nested Loop", Quals::Upper);
-                shown.join = Some("Inner");
-                shown.unique = Some(false);
-                shown.brew = Some("Consistent");
-                shown.own = Some(index);
-                let members: Vec<Shown> =
-                    inputs(plan, at).into_iter().map(|leaf| self.node(leaf, None)).collect();
-                let rows = estimated(rows_stat(plan, at, self.facts));
-                let below: f64 = members.iter().map(|member| member.cost.total).sum();
-                shown.cost =
-                    Cost { startup: 0.0, total: below + rows * CPU_TUPLE_COST, rows, width: 0.0 };
-                shown.children =
-                    members.into_iter().map(|member| Child::new("Member", member)).collect();
-                self.natural(&mut shown, at);
-                self.measure(&mut shown, at, false);
-                shown
+            } else if let Some(logical::Fetch { input, index, .. }) =
+                matched_relation.downcast_ref::<logical::Fetch>().copied()
+            {
+                {
+                    let child = self.node(input, None);
+                    let target = self.target(None, None, None, index);
+                    self.fetch(at, child, target, "Fetch")
+                }
+            } else if let Some(logical::TableFetch { input, index, table, .. }) =
+                matched_relation.downcast_ref::<logical::TableFetch>().copied()
+            {
+                {
+                    let child = self.node(input, None);
+                    let target = self.target(
+                        Some("Relation Name"),
+                        Some(plan.string(table).to_owned()),
+                        None,
+                        index,
+                    );
+                    self.fetch(at, child, target, "Table Fetch")
+                }
+            } else if let Some(logical::Consistent { index, .. }) =
+                matched_relation.downcast_ref::<logical::Consistent>().copied()
+            {
+                {
+                    let mut shown = Shown::new("Nested Loop", "Nested Loop", Quals::Upper);
+                    shown.join = Some("Inner");
+                    shown.unique = Some(false);
+                    shown.brew = Some("Consistent");
+                    shown.own = Some(index);
+                    let members: Vec<Shown> =
+                        inputs(plan, at).into_iter().map(|leaf| self.node(leaf, None)).collect();
+                    let rows = estimated(rows_stat(plan, at, self.facts));
+                    let below: f64 = members.iter().map(|member| member.cost.total).sum();
+                    shown.cost = Cost {
+                        startup: 0.0,
+                        total: below + rows * CPU_TUPLE_COST,
+                        rows,
+                        width: 0.0,
+                    };
+                    shown.children =
+                        members.into_iter().map(|member| Child::new("Member", member)).collect();
+                    self.natural(&mut shown, at);
+                    self.measure(&mut shown, at, false);
+                    shown
+                }
+            } else {
+                unreachable!("relation-specific dispatch did not recognize the logical operator")
             }
         }
     }
@@ -1021,7 +1315,9 @@ impl Builder<'_> {
     /// The `Recursive Union` of a recursive CTE, as `cost_recursive_union` costs it: ten rounds of
     /// the recursive part.
     fn recursive_union(&self, at: NodeRef) -> Shown {
-        let Node::RecursiveCte { anchor, recursive, cte, key, .. } = *self.plan.node(at) else {
+        let Some(logical::RecursiveCte { anchor, recursive, cte, key, .. }) =
+            (self.plan.node(at)).downcast_ref::<logical::RecursiveCte>().copied()
+        else {
             unreachable!("only a recursive CTE has a recursive union")
         };
         let anchor = self.node(anchor, None);
@@ -1602,12 +1898,18 @@ impl Builder<'_> {
     /// The inputs of a tree of unions of one kind, which `flatten_simple_union_all` and the union
     /// planner make one list of.
     fn members(&self, at: NodeRef, all: bool, found: &mut Vec<NodeRef>) {
-        match *self.plan.node(at) {
-            Node::SetOp { left, right, kind: SetOpKind::Union, all: same, .. } if same == all => {
-                self.members(left, all, found);
-                self.members(right, all, found);
+        {
+            if let Some(logical::SetOp { left, right, kind: SetOpKind::Union, all: same, .. }) =
+                (self.plan.node(at)).downcast_ref::<logical::SetOp>().copied()
+                && (same == all)
+            {
+                {
+                    self.members(left, all, found);
+                    self.members(right, all, found);
+                }
+            } else {
+                found.push(at)
             }
-            _ => found.push(at),
         }
     }
 

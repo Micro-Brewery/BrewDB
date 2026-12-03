@@ -28,7 +28,8 @@
 //! no rebuild of the path back to the root.
 
 use brew_common::Result;
-use brew_plan::{Bound, Node, Plan};
+use brew_plan::operators as logical;
+use brew_plan::{Bound, Plan};
 
 use crate::pass::{Context, Pass, top_down};
 
@@ -49,21 +50,36 @@ impl Pass for TopN {
 
 /// Rewrites every limit over a sort in `plan` into a top N.
 pub fn fuse(plan: &mut Plan) {
-    for node in top_down(plan) {
+    'fuse_loop: for node in top_down(plan) {
         // Both ends have to be numbers here. A top N keeps the smallest `count + offset` rows it
         // has seen so far and there is no such heap to keep when the number only turns up once the
         // query is running, so a limit reading its bound off the rows stays a limit over a sort.
-        let (input, count, offset) = match *plan.node(node) {
-            Node::Limit { input, count: Bound::Rows(count), offset: Bound::Rows(offset) } => {
+        let (input, count, offset) = {
+            if let Some(logical::Limit {
+                input,
+                count: Bound::Rows(count),
+                offset: Bound::Rows(offset),
+            }) = (plan.node(node)).downcast_ref::<logical::Limit>().copied()
+            {
                 (input, count, offset)
+            } else {
+                continue 'fuse_loop;
             }
-            _ => continue,
         };
-        let (below, keys) = match *plan.node(input) {
-            Node::Sort { input: below, keys } => (below, keys),
-            _ => continue,
+        let (below, keys) = {
+            if let Some(logical::Sort { input: below, keys }) =
+                (plan.node(input)).downcast_ref::<logical::Sort>().copied()
+            {
+                (below, keys)
+            } else {
+                continue 'fuse_loop;
+            }
         };
-        *plan.node_mut(node) = Node::TopN { input: below, keys, count, offset };
+        plan.replace_node(
+            node,
+            Box::new(logical::TopN { input: below, keys, count, offset })
+                as Box<dyn brew_plan::LogicalOperator>,
+        );
     }
 }
 

@@ -15,7 +15,8 @@ use brew_catalog::same_name;
 use brew_common::{Error, LogicalType, PaddedRows, Result, SqlState, Value};
 use brew_parser::NONE;
 use brew_parser::ast::{self, Ast};
-use brew_plan::{ColumnBinding, Expr, ExprRef, Node, NodeRef};
+use brew_plan::operators as logical;
+use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef};
 
 use crate::binder::{Binder, ROWID};
 use crate::scope::{Scope, Visible};
@@ -62,7 +63,7 @@ impl Binder<'_> {
         names.push(self.plan_mut().intern(ROWID));
         let exprs = self.plan_mut().add_expr_list(&exprs);
         let names = self.plan_mut().add_name_list(&names);
-        let node = self.add_node(Node::Project { input: node, index, exprs, names });
+        let node = self.add_node(logical::Project { input: node, index, exprs, names });
         let table = scope.columns.first().map(|column| column.table.clone()).unwrap_or_default();
         let column = Visible {
             table,

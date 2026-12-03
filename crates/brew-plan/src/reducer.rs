@@ -1,4 +1,4 @@
-//! What a [`Node::Consistent`](crate::Node::Consistent) reads, and in which order.
+//! What a [`crate::operators::Consistent`](crate::operators::Consistent) reads, and in which order.
 //!
 //! The node answers a MIN or MAX over an acyclic join without running the join. What makes that
 //! possible is that the join's relations can be laid out as a tree in which every pair of joined

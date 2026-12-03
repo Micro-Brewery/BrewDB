@@ -123,7 +123,8 @@
 //! nested loop runs and wants the larger side, which is what the size rule already says.
 
 use brew_common::PhysicalType;
-use brew_plan::{BuildSide, ColumnBinding, Expr, JoinKind, Node, NodeRef, Plan};
+use brew_plan::operators as logical;
+use brew_plan::{BuildSide, ColumnBinding, Expr, JoinKind, NodeRef, Plan};
 
 use brew_common::Result;
 
@@ -186,7 +187,9 @@ fn prefers(left: u64, right: u64, lookup: bool) -> Option<BuildSide> {
 fn choose(plan: &mut Plan, stats: &Facts) {
     let mut tables = Tables::new();
     for node in top_down(plan) {
-        let Node::Join { left, right, kind, conditions, .. } = *plan.node(node) else {
+        let Some(logical::Join { left, right, kind, conditions, .. }) =
+            (plan.node(node)).downcast_ref::<logical::Join>().copied()
+        else {
             continue;
         };
         let sides = (left, right);
@@ -221,7 +224,9 @@ fn choose(plan: &mut Plan, stats: &Facts) {
         let Some(wanted) = prefers(left, right, lookup) else {
             continue;
         };
-        if let Node::Join { build, .. } = plan.node_mut(node) {
+        if let Some(logical::Join { build, .. }) =
+            (plan.node_mut(node)).downcast_mut::<logical::Join>()
+        {
             *build = wanted;
         }
     }
@@ -256,38 +261,125 @@ fn width(plan: &Plan, node: NodeRef) -> Option<u64> {
             })
             .sum()
     };
-    match *plan.node(node) {
-        Node::Get { index, columns, .. } => Some(
-            fields(columns)
-                + (0..plan.field_list(columns).len())
-                    .map(|column| {
-                        let column = u32::try_from(column).unwrap_or(u32::MAX);
-                        spilled(plan, ColumnBinding { table: index, column })
-                    })
-                    .sum::<u64>(),
-        ),
-        Node::Values { columns, .. }
-        | Node::TableFunction { columns, .. }
-        | Node::CteScan { columns, .. }
-        | Node::RecursiveCte { columns, .. }
-        | Node::Consistent { columns, .. } => Some(fields(columns)),
-        Node::Project { exprs: list, .. } => Some(exprs(list)),
-        Node::Aggregate { groups, aggregates, .. } => Some(exprs(groups) + exprs(aggregates)),
-        Node::Filter { input, .. }
-        | Node::Sort { input, .. }
-        | Node::Limit { input, .. }
-        | Node::LimitPercent { input, .. }
-        | Node::LimitTies { input, .. }
-        | Node::TopN { input, .. }
-        | Node::Distinct { input, .. } => width(plan, input),
-        Node::Join { left, right, kind, .. }
-        | Node::LinkJoin { child: left, parent: right, kind, .. } => match kind {
-            JoinKind::Semi | JoinKind::Anti => width(plan, left),
-            JoinKind::Mark => Some(width(plan, left)? + 1),
-            _ => Some(width(plan, left)? + width(plan, right)?),
-        },
-        Node::CrossProduct { left, right } => Some(width(plan, left)? + width(plan, right)?),
-        _ => None,
+    {
+        let matched_relation = plan.node(node);
+
+        if let Some(logical::Get { index, columns, .. }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
+        {
+            Some(
+                fields(columns)
+                    + (0..plan.field_list(columns).len())
+                        .map(|column| {
+                            let column = u32::try_from(column).unwrap_or(u32::MAX);
+                            spilled(plan, ColumnBinding { table: index, column })
+                        })
+                        .sum::<u64>(),
+            )
+        } else if let Some((columns,)) = matched_relation
+            .downcast_ref::<logical::Values>()
+            .copied()
+            .map(|logical::Values { columns, .. }| (columns,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TableFunction>()
+                    .copied()
+                    .map(|logical::TableFunction { columns, .. }| (columns,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::CteScan>()
+                    .copied()
+                    .map(|logical::CteScan { columns, .. }| (columns,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::RecursiveCte>()
+                    .copied()
+                    .map(|logical::RecursiveCte { columns, .. }| (columns,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Consistent>()
+                    .copied()
+                    .map(|logical::Consistent { columns, .. }| (columns,))
+            })
+        {
+            Some(fields(columns))
+        } else if let Some(logical::Project { exprs: list, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            Some(exprs(list))
+        } else if let Some(logical::Aggregate { groups, aggregates, .. }) =
+            matched_relation.downcast_ref::<logical::Aggregate>().copied()
+        {
+            Some(exprs(groups) + exprs(aggregates))
+        } else if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::Filter>()
+            .copied()
+            .map(|logical::Filter { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Sort>()
+                    .copied()
+                    .map(|logical::Sort { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Limit>()
+                    .copied()
+                    .map(|logical::Limit { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LimitPercent>()
+                    .copied()
+                    .map(|logical::LimitPercent { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LimitTies>()
+                    .copied()
+                    .map(|logical::LimitTies { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TopN>()
+                    .copied()
+                    .map(|logical::TopN { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Distinct>()
+                    .copied()
+                    .map(|logical::Distinct { input, .. }| (input,))
+            })
+        {
+            width(plan, input)
+        } else if let Some((kind, left, right)) = matched_relation
+            .downcast_ref::<logical::Join>()
+            .copied()
+            .map(|logical::Join { left, right, kind, .. }| (kind, left, right))
+            .or_else(|| {
+                matched_relation.downcast_ref::<logical::LinkJoin>().copied().map(
+                    |logical::LinkJoin { child: left, parent: right, kind, .. }| {
+                        (kind, left, right)
+                    },
+                )
+            })
+        {
+            match kind {
+                JoinKind::Semi | JoinKind::Anti => width(plan, left),
+                JoinKind::Mark => Some(width(plan, left)? + 1),
+                _ => Some(width(plan, left)? + width(plan, right)?),
+            }
+        } else if let Some(logical::CrossProduct { left, right }) =
+            matched_relation.downcast_ref::<logical::CrossProduct>().copied()
+        {
+            Some(width(plan, left)? + width(plan, right)?)
+        } else {
+            None
+        }
     }
 }
 
@@ -296,11 +388,13 @@ fn width(plan: &Plan, node: NodeRef) -> Option<u64> {
 /// holds.
 fn spilled(plan: &Plan, binding: ColumnBinding) -> u64 {
     let Some(field) = (0..u32::try_from(plan.node_count()).unwrap_or(u32::MAX)).find_map(|at| {
-        match *plan.node(at) {
-            Node::Get { index, columns, .. } if index == binding.table => {
-                plan.field_list(columns).get(binding.column as usize)
-            }
-            _ => None,
+        if let Some(logical::Get { index, columns, .. }) =
+            (plan.node(at)).downcast_ref::<logical::Get>().copied()
+            && (index == binding.table)
+        {
+            plan.field_list(columns).get(binding.column as usize)
+        } else {
+            None
         }
     }) else {
         return 0;
@@ -313,7 +407,9 @@ fn spilled(plan: &Plan, binding: ColumnBinding) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::{BuildSide, JoinKind, Node, Plan};
+    use brew_plan::operators as logical;
+
+    use brew_plan::{BuildSide, JoinKind, Plan};
 
     use super::{BuildSideProbeSide, prefers};
     use crate::estimate::Facts;
@@ -341,7 +437,9 @@ mod tests {
     fn chosen(kind: &str, left: u64, right: u64) -> BuildSide {
         let (mut plan, context) = joined(kind, left, right);
         BuildSideProbeSide.run(&mut plan, &context).expect("the pass does not fail");
-        let Node::Join { build, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Join { build, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Join>().copied()
+        else {
             panic!("the root stopped being a join");
         };
         build
@@ -374,7 +472,9 @@ mod tests {
         let mut context = Context::new();
         context.measure(std::sync::Arc::new(facts));
         BuildSideProbeSide.run(&mut plan, &context).expect("the pass does not fail");
-        let Node::Join { build, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Join { build, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Join>().copied()
+        else {
             panic!("the root stopped being a join");
         };
         build
@@ -508,7 +608,9 @@ mod tests {
         let mut context = Context::new();
         context.measure(std::sync::Arc::new(facts));
         BuildSideProbeSide.run(&mut plan, &context).expect("the pass does not fail");
-        let Node::Join { build, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Join { build, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Join>().copied()
+        else {
             panic!("the root stopped being a join");
         };
         assert_eq!(build, BuildSide::Right, "one estimate is not two estimates");

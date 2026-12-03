@@ -12,14 +12,15 @@
 //! inner equi-join of section 10.5 that the join benchmarks need first. Every other node is a
 //! refusal that names it, which is how the refusal log says what C2 has to add.
 
+use brew_plan::operators as logical;
 use std::fmt;
 
 pub use brew_plan::BuildSide;
 
 use brew_common::{LogicalType, PhysicalType, Value};
 use brew_plan::{
-    Bound, ColumnBinding, CompareOp, ConjunctionOp, Expr as PlanExpr, ExprRef, JoinKind, Node,
-    NodeRef, Plan,
+    Bound, ColumnBinding, CompareOp, ConjunctionOp, Expr as PlanExpr, ExprRef, JoinKind, NodeRef,
+    Plan,
 };
 
 /// Why the compiled engine will not run a query.
@@ -468,166 +469,207 @@ impl Lower<'_> {
 
     fn node(&mut self, at: NodeRef) -> Result<(Rel, Bindings)> {
         let plan = self.plan;
-        match plan.node(at).clone() {
-            Node::Get { catalog, schema, table, index, columns, .. } => {
-                let columns = self.fields(columns)?;
-                let bindings = numbered(index, columns.len());
-                let table = format!(
-                    "{}.{}.{}",
-                    plan.string(catalog),
-                    plan.string(schema),
-                    plan.string(table)
-                );
-                Ok((Rel::Scan { node: at, table, columns }, bindings))
-            }
-            Node::Dummy => {
+        {
+            let matched_relation = plan.node(at).snapshot();
+
+            if let Some(logical::Get { catalog, schema, table, index, columns, .. }) =
+                matched_relation.downcast_ref::<logical::Get>().copied()
+            {
+                {
+                    let columns = self.fields(columns)?;
+                    let bindings = numbered(index, columns.len());
+                    let table = format!(
+                        "{}.{}.{}",
+                        plan.string(catalog),
+                        plan.string(schema),
+                        plan.string(table)
+                    );
+                    Ok((Rel::Scan { node: at, table, columns }, bindings))
+                }
+            } else if matched_relation.is::<logical::Dummy>() {
                 Ok((Rel::Values { rows: vec![Vec::new()], columns: Vec::new() }, Vec::new()))
-            }
-            Node::Values { index, columns, rows } => {
-                let columns = self.fields(columns)?;
-                let mut out = Vec::new();
-                for row in plan.row_list(rows) {
-                    let mut values = Vec::new();
-                    for e in plan.expr_list(*row) {
-                        match plan.expr(*e) {
-                            PlanExpr::Constant(v) => values.push(plan.value(*v).clone()),
-                            _ => {
-                                return Err(Refusal::new(
-                                    "Values",
-                                    "a row holds an expression rather than a constant",
-                                ));
+            } else if let Some(logical::Values { index, columns, rows }) =
+                matched_relation.downcast_ref::<logical::Values>().copied()
+            {
+                {
+                    let columns = self.fields(columns)?;
+                    let mut out = Vec::new();
+                    for row in plan.row_list(rows) {
+                        let mut values = Vec::new();
+                        for e in plan.expr_list(*row) {
+                            match plan.expr(*e) {
+                                PlanExpr::Constant(v) => values.push(plan.value(*v).clone()),
+                                _ => {
+                                    return Err(Refusal::new(
+                                        "Values",
+                                        "a row holds an expression rather than a constant",
+                                    ));
+                                }
                             }
                         }
+                        out.push(values);
                     }
-                    out.push(values);
+                    let bindings = numbered(index, columns.len());
+                    Ok((Rel::Values { rows: out, columns }, bindings))
                 }
-                let bindings = numbered(index, columns.len());
-                Ok((Rel::Values { rows: out, columns }, bindings))
-            }
-            Node::Filter { input, predicate } => {
-                let (input, bindings) = self.node(input)?;
-                let predicate = self.expr(predicate, &bindings)?;
-                Ok((Rel::Filter { input: Box::new(input), predicate }, bindings))
-            }
-            Node::Project { input, index, exprs, names } => {
-                let (input, bindings) = self.node(input)?;
-                let mut out = Vec::new();
-                let mut columns = Vec::new();
-                for (e, name) in plan.expr_list(exprs).iter().zip(plan.name_list(names)) {
-                    let e = self.expr(*e, &bindings)?;
-                    columns.push(Column { name: plan.string(*name).to_owned(), ty: e.ty.clone() });
-                    out.push(e);
+            } else if let Some(logical::Filter { input, predicate }) =
+                matched_relation.downcast_ref::<logical::Filter>().copied()
+            {
+                {
+                    let (input, bindings) = self.node(input)?;
+                    let predicate = self.expr(predicate, &bindings)?;
+                    Ok((Rel::Filter { input: Box::new(input), predicate }, bindings))
                 }
-                let bindings = numbered(index, out.len());
-                Ok((Rel::Project { input: Box::new(input), exprs: out, columns }, bindings))
-            }
-            Node::Aggregate { input, index, groups, aggregates } => {
-                let (input, bindings) = self.node(input)?;
-                let mut columns = Vec::new();
-                let mut gs = Vec::new();
-                for (i, g) in plan.expr_list(groups).iter().enumerate() {
-                    let g = self.expr(*g, &bindings)?;
-                    let name = match g.kind {
-                        Kind::Column(c) => input.columns()[c].name.clone(),
-                        _ => format!("group{i}"),
+            } else if let Some(logical::Project { input, index, exprs, names }) =
+                matched_relation.downcast_ref::<logical::Project>().copied()
+            {
+                {
+                    let (input, bindings) = self.node(input)?;
+                    let mut out = Vec::new();
+                    let mut columns = Vec::new();
+                    for (e, name) in plan.expr_list(exprs).iter().zip(plan.name_list(names)) {
+                        let e = self.expr(*e, &bindings)?;
+                        columns
+                            .push(Column { name: plan.string(*name).to_owned(), ty: e.ty.clone() });
+                        out.push(e);
+                    }
+                    let bindings = numbered(index, out.len());
+                    Ok((Rel::Project { input: Box::new(input), exprs: out, columns }, bindings))
+                }
+            } else if let Some(logical::Aggregate { input, index, groups, aggregates }) =
+                matched_relation.downcast_ref::<logical::Aggregate>().copied()
+            {
+                {
+                    let (input, bindings) = self.node(input)?;
+                    let mut columns = Vec::new();
+                    let mut gs = Vec::new();
+                    for (i, g) in plan.expr_list(groups).iter().enumerate() {
+                        let g = self.expr(*g, &bindings)?;
+                        let name = match g.kind {
+                            Kind::Column(c) => input.columns()[c].name.clone(),
+                            _ => format!("group{i}"),
+                        };
+                        columns.push(Column { name, ty: g.ty.clone() });
+                        gs.push(g);
+                    }
+                    let mut aggs = Vec::new();
+                    for a in plan.expr_list(aggregates) {
+                        let agg = self.aggregate(*a, &bindings)?;
+                        columns
+                            .push(Column { name: format!("{}()", agg.name), ty: agg.ty.clone() });
+                        aggs.push(agg);
+                    }
+                    let bindings = numbered(index, columns.len());
+                    let runs = plan
+                        .clustered(index)
+                        .then(|| if plan.grouped(index) { Runs::Grouped } else { Runs::Ascending });
+                    let rel = Rel::Aggregate {
+                        input: Box::new(input),
+                        groups: gs,
+                        aggregates: aggs,
+                        columns,
+                        runs,
                     };
-                    columns.push(Column { name, ty: g.ty.clone() });
-                    gs.push(g);
+                    Ok((rel, bindings))
                 }
-                let mut aggs = Vec::new();
-                for a in plan.expr_list(aggregates) {
-                    let agg = self.aggregate(*a, &bindings)?;
-                    columns.push(Column { name: format!("{}()", agg.name), ty: agg.ty.clone() });
-                    aggs.push(agg);
+            } else if let Some(logical::Sort { input, keys }) =
+                matched_relation.downcast_ref::<logical::Sort>().copied()
+            {
+                {
+                    let (input, bindings) = self.node(input)?;
+                    let keys = self.keys(keys, &bindings)?;
+                    Ok((Rel::Sort { input: Box::new(input), keys }, bindings))
                 }
-                let bindings = numbered(index, columns.len());
-                let runs = plan
-                    .clustered(index)
-                    .then(|| if plan.grouped(index) { Runs::Grouped } else { Runs::Ascending });
-                let rel = Rel::Aggregate {
-                    input: Box::new(input),
-                    groups: gs,
-                    aggregates: aggs,
-                    columns,
-                    runs,
-                };
-                Ok((rel, bindings))
-            }
-            Node::Sort { input, keys } => {
-                let (input, bindings) = self.node(input)?;
-                let keys = self.keys(keys, &bindings)?;
-                Ok((Rel::Sort { input: Box::new(input), keys }, bindings))
-            }
-            Node::TopN { input, keys, count, offset } => {
-                let (input, bindings) = self.node(input)?;
-                let keys = self.keys(keys, &bindings)?;
-                Ok((Rel::TopN { input: Box::new(input), keys, count, offset }, bindings))
-            }
-            Node::Limit { input, count, offset } => {
-                let count = match count {
-                    Bound::All => None,
-                    Bound::Rows(n) => Some(n),
-                    Bound::Read(_) => {
-                        return Err(Refusal::new("Limit", "the count is read from a subquery"));
-                    }
-                };
-                let offset = match offset {
-                    Bound::All => return Err(Refusal::new("Limit", "an offset of ALL")),
-                    Bound::Rows(n) => n,
-                    Bound::Read(_) => {
-                        return Err(Refusal::new("Limit", "the offset is read from a subquery"));
-                    }
-                };
-                let (input, bindings) = self.node(input)?;
-                Ok((Rel::Limit { input: Box::new(input), count, offset }, bindings))
-            }
-            Node::TableFetch { input, index, columns, row, .. } => {
-                let columns = self.fields(columns)?;
-                let (input, bindings) = self.node(input)?;
-                let row = self.expr(row, &bindings)?;
-                let bindings = numbered(index, columns.len());
-                Ok((Rel::Fetch { input: Box::new(input), node: at, row, columns }, bindings))
-            }
-            Node::Join { left, right, kind, conditions, build } => {
-                let kind = match kind {
-                    JoinKind::Inner => JoinType::Inner,
-                    JoinKind::Semi => JoinType::Semi,
-                    JoinKind::Anti => JoinType::Anti,
-                    _ => {
-                        return Err(Refusal::new(
-                            format!("Join {}", kind.keyword()),
-                            "only inner, semi and anti joins are compiled so far",
-                        ));
-                    }
-                };
-                let (left, lb) = self.node(left)?;
-                let (right, rb) = self.node(right)?;
-                let both: Bindings = lb.iter().chain(&rb).copied().collect();
-                let mut conjuncts = Vec::new();
-                for c in plan.expr_list(conditions) {
-                    flatten(self.expr(*c, &both)?, &mut conjuncts);
+            } else if let Some(logical::TopN { input, keys, count, offset }) =
+                matched_relation.downcast_ref::<logical::TopN>().copied()
+            {
+                {
+                    let (input, bindings) = self.node(input)?;
+                    let keys = self.keys(keys, &bindings)?;
+                    Ok((Rel::TopN { input: Box::new(input), keys, count, offset }, bindings))
                 }
-                let (keys, residual) = split(conjuncts, lb.len(), right.columns())?;
-                let (columns, bindings) = if kind == JoinType::Inner {
-                    (left.columns().iter().chain(right.columns()).cloned().collect(), both)
-                } else {
-                    (left.columns().to_vec(), lb)
-                };
-                let rel = Rel::Join {
-                    left: Box::new(left),
-                    right: Box::new(right),
-                    build,
-                    kind,
-                    keys,
-                    residual,
-                    columns,
-                };
-                Ok((rel, bindings))
+            } else if let Some(logical::Limit { input, count, offset }) =
+                matched_relation.downcast_ref::<logical::Limit>().copied()
+            {
+                {
+                    let count = match count {
+                        Bound::All => None,
+                        Bound::Rows(n) => Some(n),
+                        Bound::Read(_) => {
+                            return Err(Refusal::new("Limit", "the count is read from a subquery"));
+                        }
+                    };
+                    let offset = match offset {
+                        Bound::All => return Err(Refusal::new("Limit", "an offset of ALL")),
+                        Bound::Rows(n) => n,
+                        Bound::Read(_) => {
+                            return Err(Refusal::new(
+                                "Limit",
+                                "the offset is read from a subquery",
+                            ));
+                        }
+                    };
+                    let (input, bindings) = self.node(input)?;
+                    Ok((Rel::Limit { input: Box::new(input), count, offset }, bindings))
+                }
+            } else if let Some(logical::TableFetch { input, index, columns, row, .. }) =
+                matched_relation.downcast_ref::<logical::TableFetch>().copied()
+            {
+                {
+                    let columns = self.fields(columns)?;
+                    let (input, bindings) = self.node(input)?;
+                    let row = self.expr(row, &bindings)?;
+                    let bindings = numbered(index, columns.len());
+                    Ok((Rel::Fetch { input: Box::new(input), node: at, row, columns }, bindings))
+                }
+            } else if let Some(logical::Join { left, right, kind, conditions, build }) =
+                matched_relation.downcast_ref::<logical::Join>().copied()
+            {
+                {
+                    let kind = match kind {
+                        JoinKind::Inner => JoinType::Inner,
+                        JoinKind::Semi => JoinType::Semi,
+                        JoinKind::Anti => JoinType::Anti,
+                        _ => {
+                            return Err(Refusal::new(
+                                format!("Join {}", kind.keyword()),
+                                "only inner, semi and anti joins are compiled so far",
+                            ));
+                        }
+                    };
+                    let (left, lb) = self.node(left)?;
+                    let (right, rb) = self.node(right)?;
+                    let both: Bindings = lb.iter().chain(&rb).copied().collect();
+                    let mut conjuncts = Vec::new();
+                    for c in plan.expr_list(conditions) {
+                        flatten(self.expr(*c, &both)?, &mut conjuncts);
+                    }
+                    let (keys, residual) = split(conjuncts, lb.len(), right.columns())?;
+                    let (columns, bindings) = if kind == JoinType::Inner {
+                        (left.columns().iter().chain(right.columns()).cloned().collect(), both)
+                    } else {
+                        (left.columns().to_vec(), lb)
+                    };
+                    let rel = Rel::Join {
+                        left: Box::new(left),
+                        right: Box::new(right),
+                        build,
+                        kind,
+                        keys,
+                        residual,
+                        columns,
+                    };
+                    Ok((rel, bindings))
+                }
+            } else {
+                {
+                    let other = matched_relation.clone_operator();
+                    Err(Refusal::new(
+                        node_name(other.as_ref()),
+                        "the compiled engine has no translator for this operator yet",
+                    ))
+                }
             }
-            other => Err(Refusal::new(
-                node_name(&other),
-                "the compiled engine has no translator for this operator yet",
-            )),
         }
     }
 
@@ -835,7 +877,7 @@ fn split(conjuncts: Vec<Expr>, left: usize, right: &[Column]) -> Result<(Vec<Key
     Ok((keys, residual))
 }
 
-fn node_name(node: &Node) -> String {
+fn node_name(node: &dyn brew_plan::LogicalOperator) -> String {
     let text = format!("{node:?}");
     text.split([' ', '{', '(']).next().unwrap_or("node").to_owned()
 }

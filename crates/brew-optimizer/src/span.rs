@@ -34,14 +34,14 @@
 //! A null decides which way a span may be carried, and the link's build records both answers, see
 //! `brew_graph::span`.
 
+use brew_plan::operators as logical;
 use std::collections::BTreeMap;
 
 use brew_common::bounds::{Bound, Op};
 use brew_common::rules::Rule;
 use brew_common::{Field, LogicalType, Result, Value};
 use brew_plan::{
-    BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, Node, NodeRef,
-    Plan,
+    BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef, Plan,
 };
 
 use crate::bounds;
@@ -137,7 +137,9 @@ struct Derived {
 fn derived(plan: &Plan, links: &[Linked]) -> Vec<Derived> {
     let mut found = Vec::new();
     for at in reachable(plan) {
-        let Node::Join { left, right, kind, conditions, build } = *plan.node(at) else {
+        let Some(logical::Join { left, right, kind, conditions, build }) =
+            (plan.node(at)).downcast_ref::<logical::Join>().copied()
+        else {
             continue;
         };
         let (target, source) = match build {
@@ -252,9 +254,14 @@ fn dated(fields: &[Field], column: &str, absent: bool) -> bool {
 
 /// The table a scan reads and the fields it produces.
 fn table(plan: &Plan, scan: NodeRef) -> Option<(&str, &[Field])> {
-    match *plan.node(scan) {
-        Node::Get { table, columns, .. } => Some((plan.string(table), plan.field_list(columns))),
-        _ => None,
+    {
+        if let Some(logical::Get { table, columns, .. }) =
+            (plan.node(scan)).downcast_ref::<logical::Get>().copied()
+        {
+            Some((plan.string(table), plan.field_list(columns)))
+        } else {
+            None
+        }
     }
 }
 
@@ -267,7 +274,11 @@ fn range(plan: &Plan, path: &[NodeRef], fields: &[Field], column: &str) -> Range
     };
     let mut kept = Range::ALL;
     for &node in path {
-        let Node::Filter { predicate, .. } = *plan.node(node) else { continue };
+        let Some(logical::Filter { predicate, .. }) =
+            (plan.node(node)).downcast_ref::<logical::Filter>().copied()
+        else {
+            continue;
+        };
         for (at, op, bound) in bounds::of(plan, scan, predicate) {
             if let (true, Bound::Int(value)) = (at == position, bound) {
                 kept = kept.and(op, value);
@@ -284,25 +295,47 @@ fn range(plan: &Plan, path: &[NodeRef], fields: &[Field], column: &str) -> Range
 /// the scan's rows up with their columns intact, since a row a join pads has a null key and meets
 /// nothing.
 fn path(plan: &Plan, at: NodeRef, index: u32, target: bool) -> Option<Vec<NodeRef>> {
-    let below = match *plan.node(at) {
-        Node::Get { index: found, .. } if found == index => return Some(vec![at]),
-        Node::Filter { input, .. } | Node::LinkJoin { child: input, .. } => {
+    let below = {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Get { index: found, .. }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
+            && (found == index)
+        {
+            return Some(vec![at]);
+        } else if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::Filter>()
+            .copied()
+            .map(|logical::Filter { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LinkJoin>()
+                    .copied()
+                    .map(|logical::LinkJoin { child: input, .. }| (input,))
+            })
+        {
             path(plan, input, index, target)
+        } else if let Some(logical::Join { left, right, kind, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            {
+                let both = match kind {
+                    JoinKind::Inner => true,
+                    JoinKind::Semi | JoinKind::Anti => false,
+                    JoinKind::Left if target => false,
+                    JoinKind::Left | JoinKind::Right | JoinKind::Full | JoinKind::Single
+                        if !target =>
+                    {
+                        true
+                    }
+                    _ => return None,
+                };
+                path(plan, left, index, target)
+                    .or_else(|| both.then(|| path(plan, right, index, target)).flatten())
+            }
+        } else {
+            None
         }
-        Node::Join { left, right, kind, .. } => {
-            let both = match kind {
-                JoinKind::Inner => true,
-                JoinKind::Semi | JoinKind::Anti => false,
-                JoinKind::Left if target => false,
-                JoinKind::Left | JoinKind::Right | JoinKind::Full | JoinKind::Single if !target => {
-                    true
-                }
-                _ => return None,
-            };
-            path(plan, left, index, target)
-                .or_else(|| both.then(|| path(plan, right, index, target)).flatten())
-        }
-        _ => None,
     }?;
     let mut below = below;
     below.insert(0, at);
@@ -321,7 +354,7 @@ fn reachable(plan: &Plan) -> Vec<NodeRef> {
         }
         *slot = true;
         found.push(at);
-        stack.extend(plan.node(at).children().into_iter().flatten());
+        stack.extend(plan.node(at).inputs());
     }
     found
 }
@@ -349,9 +382,15 @@ fn apply(plan: &mut Plan, found: Vec<Derived>) {
         }
         match above.get(&scan) {
             Some(&filter) => {
-                let Node::Filter { predicate, .. } = *plan.node(filter) else { continue };
+                let Some(logical::Filter { predicate, .. }) =
+                    (plan.node(filter)).downcast_ref::<logical::Filter>().copied()
+                else {
+                    continue;
+                };
                 let predicate = conjoined(plan, Some(predicate), &tests);
-                if let Node::Filter { predicate: held, .. } = plan.node_mut(filter) {
+                if let Some(logical::Filter { predicate: held, .. }) =
+                    (plan.node_mut(filter)).downcast_mut::<logical::Filter>()
+                {
                     *held = predicate;
                 }
             }
@@ -369,7 +408,7 @@ fn apply(plan: &mut Plan, found: Vec<Derived>) {
         let tests = bare.remove(&at)?;
         let predicate = conjoined(plan, None, &tests);
         let span = plan.node_span(at);
-        Some(plan.add_node_at(Node::Filter { input: at, predicate }, span))
+        Some(plan.add_node_at(logical::Filter { input: at, predicate }, span))
     });
     if changed {
         plan.set_root(rebuilt);
@@ -380,8 +419,9 @@ fn apply(plan: &mut Plan, found: Vec<Derived>) {
 fn filters_above(plan: &Plan) -> BTreeMap<NodeRef, NodeRef> {
     let mut above = BTreeMap::new();
     for at in reachable(plan) {
-        if let Node::Filter { input, .. } = *plan.node(at)
-            && matches!(plan.node(input), Node::Get { .. })
+        if let Some(logical::Filter { input, .. }) =
+            (plan.node(at)).downcast_ref::<logical::Filter>().copied()
+            && { (plan.node(input)).is::<logical::Get>() }
         {
             above.insert(input, at);
         }
@@ -394,7 +434,8 @@ fn filters_above(plan: &Plan) -> BTreeMap<NodeRef, NodeRef> {
 /// A column only a derived test reads is carried up past the scan like any other, which costs a
 /// column of dates and is what lets the file skip the blocks the test rules out.
 fn widened(plan: &mut Plan, scan: NodeRef, column: &str) -> Option<ColumnBinding> {
-    let Node::Get { index, columns, .. } = *plan.node(scan) else { return None };
+    let logical::Get { index, columns, .. } =
+        (plan.node(scan)).downcast_ref::<logical::Get>().copied()?;
     let mut fields = plan.field_list(columns).to_vec();
     if let Some(at) = fields.iter().position(|field| field.name.eq_ignore_ascii_case(column)) {
         return Some(ColumnBinding::new(index, u32::try_from(at).ok()?));
@@ -402,9 +443,14 @@ fn widened(plan: &mut Plan, scan: NodeRef, column: &str) -> Option<ColumnBinding
     let at = u32::try_from(fields.len()).ok()?;
     fields.push(Field::new(column.to_string(), LogicalType::Date));
     let widened = plan.add_fields(&fields);
-    match plan.node_mut(scan) {
-        Node::Get { columns, .. } => *columns = widened,
-        _ => return None,
+    {
+        if let Some(logical::Get { columns, .. }) =
+            (plan.node_mut(scan)).downcast_mut::<logical::Get>()
+        {
+            *columns = widened
+        } else {
+            return None;
+        }
     }
     Some(ColumnBinding::new(index, at))
 }

@@ -53,10 +53,11 @@
 //!
 //! See `docs/specs/perf/49-total-from-groups.md`.
 
+use brew_plan::operators as logical;
 use std::collections::HashMap;
 
 use brew_common::{Field, LogicalType, Result};
-use brew_plan::{ColumnBinding, Expr, ExprRef, JoinKind, Node, NodeRef, Plan, Slice};
+use brew_plan::{ColumnBinding, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice};
 
 use crate::pass::{Context, Pass};
 use crate::walk;
@@ -91,7 +92,8 @@ fn pair(plan: &Plan) -> Option<Found> {
     let mut aggregates = Vec::new();
     reachable(plan, plan.root(), false, &mut aggregates);
     for &total in &aggregates {
-        let Node::Aggregate { input: below, groups, aggregates: calls, .. } = *plan.node(total)
+        let Some(logical::Aggregate { input: below, groups, aggregates: calls, .. }) =
+            (plan.node(total)).downcast_ref::<logical::Aggregate>().copied()
         else {
             continue;
         };
@@ -99,7 +101,8 @@ fn pair(plan: &Plan) -> Option<Found> {
             continue;
         }
         for &grouped in &aggregates {
-            let Node::Aggregate { input, groups, aggregates: held, .. } = *plan.node(grouped)
+            let Some(logical::Aggregate { input, groups, aggregates: held, .. }) =
+                (plan.node(grouped)).downcast_ref::<logical::Aggregate>().copied()
             else {
                 continue;
             };
@@ -134,21 +137,25 @@ fn pair(plan: &Plan) -> Option<Found> {
 /// run once and held.
 fn reachable(plan: &Plan, at: NodeRef, held: bool, found: &mut Vec<NodeRef>) {
     let node = plan.node(at);
-    if matches!(node, Node::Aggregate { .. }) && !held && !found.contains(&at) {
+    if { (node).is::<logical::Aggregate>() } && !held && !found.contains(&at) {
         found.push(at);
     }
-    if let Node::MaterializedCte { definition, body, .. } = *node {
+    if let Some(logical::MaterializedCte { definition, body, .. }) =
+        (node).downcast_ref::<logical::MaterializedCte>().copied()
+    {
         reachable(plan, definition, true, found);
         reachable(plan, body, false, found);
         return;
     }
     // Both sides of a recursion run where the held rows are made, not where they are read.
-    if let Node::RecursiveCte { anchor, recursive, .. } = *node {
+    if let Some(logical::RecursiveCte { anchor, recursive, .. }) =
+        (node).downcast_ref::<logical::RecursiveCte>().copied()
+    {
         reachable(plan, anchor, true, found);
         reachable(plan, recursive, true, found);
         return;
     }
-    for child in node.children().into_iter().flatten() {
+    for child in node.inputs() {
         reachable(plan, child, false, found);
     }
 }
@@ -174,101 +181,136 @@ fn mirror(
     other: NodeRef,
     map: &mut HashMap<ColumnBinding, ColumnBinding>,
 ) -> bool {
-    match (plan.node(one), plan.node(other)) {
-        (
-            &Node::Get { catalog, schema, table, index, columns, .. },
-            &Node::Get {
+    {
+        let matched_relation = (plan.node(one), plan.node(other));
+
+        if let (
+            Some(&logical::Get { catalog, schema, table, index, columns, .. }),
+            Some(&logical::Get {
                 catalog: other_catalog,
                 schema: other_schema,
                 table: other_table,
                 index: other_index,
                 columns: other_columns,
                 ..
-            },
-        ) => {
-            if plan.string(catalog) != plan.string(other_catalog)
-                || plan.string(schema) != plan.string(other_schema)
-                || plan.string(table) != plan.string(other_table)
+            }),
+        ) = (
+            matched_relation.0.downcast_ref::<logical::Get>(),
+            matched_relation.1.downcast_ref::<logical::Get>(),
+        ) {
             {
-                return false;
-            }
-            let fields = plan.field_list(columns);
-            for (at, field) in plan.field_list(other_columns).iter().enumerate() {
-                let Some(to) =
-                    fields.iter().position(|one| one.name == field.name && one.ty == field.ty)
-                else {
+                if plan.string(catalog) != plan.string(other_catalog)
+                    || plan.string(schema) != plan.string(other_schema)
+                    || plan.string(table) != plan.string(other_table)
+                {
                     return false;
-                };
-                map.insert(binding(other_index, at), binding(index, to));
+                }
+                let fields = plan.field_list(columns);
+                for (at, field) in plan.field_list(other_columns).iter().enumerate() {
+                    let Some(to) =
+                        fields.iter().position(|one| one.name == field.name && one.ty == field.ty)
+                    else {
+                        return false;
+                    };
+                    map.insert(binding(other_index, at), binding(index, to));
+                }
+                true
             }
-            true
-        }
-        (
-            &Node::Filter { input, predicate },
-            &Node::Filter { input: other_input, predicate: other_predicate },
-        ) => mirror(plan, input, other_input, map) && same(plan, predicate, other_predicate, map),
-        (
-            &Node::Project { input, index, exprs, .. },
-            &Node::Project { input: other_input, index: other_index, exprs: other_exprs, .. },
-        ) => {
-            mirror(plan, input, other_input, map)
-                && produced(plan, (index, 0, exprs), (other_index, 0, other_exprs), map)
-        }
-        (
-            &Node::CrossProduct { left, right },
-            &Node::CrossProduct { left: other_left, right: other_right },
-        ) => mirror(plan, left, other_left, map) && mirror(plan, right, other_right, map),
-        (
-            &Node::Join { left, right, kind, conditions, .. },
-            &Node::Join {
+        } else if let (
+            Some(&logical::Filter { input, predicate }),
+            Some(&logical::Filter { input: other_input, predicate: other_predicate }),
+        ) = (
+            matched_relation.0.downcast_ref::<logical::Filter>(),
+            matched_relation.1.downcast_ref::<logical::Filter>(),
+        ) {
+            mirror(plan, input, other_input, map) && same(plan, predicate, other_predicate, map)
+        } else if let (
+            Some(&logical::Project { input, index, exprs, .. }),
+            Some(&logical::Project {
+                input: other_input,
+                index: other_index,
+                exprs: other_exprs,
+                ..
+            }),
+        ) = (
+            matched_relation.0.downcast_ref::<logical::Project>(),
+            matched_relation.1.downcast_ref::<logical::Project>(),
+        ) {
+            {
+                mirror(plan, input, other_input, map)
+                    && produced(plan, (index, 0, exprs), (other_index, 0, other_exprs), map)
+            }
+        } else if let (
+            Some(&logical::CrossProduct { left, right }),
+            Some(&logical::CrossProduct { left: other_left, right: other_right }),
+        ) = (
+            matched_relation.0.downcast_ref::<logical::CrossProduct>(),
+            matched_relation.1.downcast_ref::<logical::CrossProduct>(),
+        ) {
+            mirror(plan, left, other_left, map) && mirror(plan, right, other_right, map)
+        } else if let (
+            Some(&logical::Join { left, right, kind, conditions, .. }),
+            Some(&logical::Join {
                 left: other_left,
                 right: other_right,
                 kind: other_kind,
                 conditions: other_conditions,
                 ..
-            },
-        ) => {
-            let joined =
-                matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti);
-            let (conditions, other_conditions) =
-                (plan.expr_list(conditions), plan.expr_list(other_conditions));
-            joined
-                && kind == other_kind
-                && conditions.len() == other_conditions.len()
-                && mirror(plan, left, other_left, map)
-                && mirror(plan, right, other_right, map)
-                && conditions
-                    .iter()
-                    .zip(other_conditions)
-                    .all(|(&one, &other)| same(plan, one, other, map))
-        }
-        (
-            &Node::Aggregate { input, index, groups, aggregates },
-            &Node::Aggregate {
+            }),
+        ) = (
+            matched_relation.0.downcast_ref::<logical::Join>(),
+            matched_relation.1.downcast_ref::<logical::Join>(),
+        ) {
+            {
+                let joined = matches!(
+                    kind,
+                    JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
+                );
+                let (conditions, other_conditions) =
+                    (plan.expr_list(conditions), plan.expr_list(other_conditions));
+                joined
+                    && kind == other_kind
+                    && conditions.len() == other_conditions.len()
+                    && mirror(plan, left, other_left, map)
+                    && mirror(plan, right, other_right, map)
+                    && conditions
+                        .iter()
+                        .zip(other_conditions)
+                        .all(|(&one, &other)| same(plan, one, other, map))
+            }
+        } else if let (
+            Some(&logical::Aggregate { input, index, groups, aggregates }),
+            Some(&logical::Aggregate {
                 input: other_input,
                 index: other_index,
                 groups: other_groups,
                 aggregates: other_aggregates,
-            },
-        ) => {
-            let (keys, other_keys) = (plan.expr_list(groups), plan.expr_list(other_groups));
-            if keys.len() != other_keys.len() || !mirror(plan, input, other_input, map) {
-                return false;
-            }
-            for (at, (&key, &other)) in keys.iter().zip(other_keys).enumerate() {
-                if !same(plan, key, other, map) {
+            }),
+        ) = (
+            matched_relation.0.downcast_ref::<logical::Aggregate>(),
+            matched_relation.1.downcast_ref::<logical::Aggregate>(),
+        ) {
+            {
+                let (keys, other_keys) = (plan.expr_list(groups), plan.expr_list(other_groups));
+                if keys.len() != other_keys.len() || !mirror(plan, input, other_input, map) {
                     return false;
                 }
-                map.insert(binding(other_index, at), binding(index, at));
+                for (at, (&key, &other)) in keys.iter().zip(other_keys).enumerate() {
+                    if !same(plan, key, other, map) {
+                        return false;
+                    }
+                    map.insert(binding(other_index, at), binding(index, at));
+                }
+                produced(
+                    plan,
+                    (index, keys.len(), aggregates),
+                    (other_index, keys.len(), other_aggregates),
+                    map,
+                )
             }
-            produced(
-                plan,
-                (index, keys.len(), aggregates),
-                (other_index, keys.len(), other_aggregates),
-                map,
-            )
+        } else {
+            false
         }
-        _ => false,
     }
 }
 
@@ -307,11 +349,13 @@ fn binding(index: u32, position: usize) -> ColumnBinding {
 
 /// Holds the grouped aggregate, reads it where it was, and adds the total up over a second read.
 fn rewrite(plan: &mut Plan, found: &Found) {
-    let Node::Aggregate { input, index, groups, aggregates } = *plan.node(found.grouped) else {
+    let Some(logical::Aggregate { input, index, groups, aggregates }) =
+        (plan.node(found.grouped)).downcast_ref::<logical::Aggregate>().copied()
+    else {
         return;
     };
-    let Node::Aggregate { index: total_index, aggregates: total_calls, .. } =
-        *plan.node(found.total)
+    let Some(logical::Aggregate { index: total_index, aggregates: total_calls, .. }) =
+        (plan.node(found.total)).downcast_ref::<logical::Aggregate>().copied()
     else {
         return;
     };
@@ -347,14 +391,14 @@ fn rewrite(plan: &mut Plan, found: &Found) {
     }
     let built = plan.add_expr_list(&built);
     let empty = plan.add_expr_list(&[]);
-    let scan = plan.add_node(Node::CteScan { index: read, cte, name, columns });
-    let total = plan.add_node(Node::Aggregate {
+    let scan = plan.add_node(logical::CteScan { index: read, cte, name, columns });
+    let total = plan.add_node(logical::Aggregate {
         input: scan,
         index: total_index,
         groups: empty,
         aggregates: built,
     });
-    let reread = plan.add_node(Node::CteScan { index, cte, name, columns });
+    let reread = plan.add_node(logical::CteScan { index, cte, name, columns });
 
     let (grouped, replaced) = (found.grouped, found.total);
     let mut changed = false;
@@ -367,8 +411,8 @@ fn rewrite(plan: &mut Plan, found: &Found) {
             None
         }
     });
-    let definition = plan.add_node(Node::Aggregate { input, index: held, groups, aggregates });
-    let root = plan.add_node(Node::MaterializedCte { definition, body, name, cte, columns });
+    let definition = plan.add_node(logical::Aggregate { input, index: held, groups, aggregates });
+    let root = plan.add_node(logical::MaterializedCte { definition, body, name, cte, columns });
     plan.set_root(root);
 }
 
@@ -376,12 +420,30 @@ fn rewrite(plan: &mut Plan, found: &Found) {
 fn next_cte(plan: &Plan) -> u32 {
     let mut next = 0;
     for at in 0..plan.node_count() {
-        match *plan.node(u32::try_from(at).unwrap_or(u32::MAX)) {
-            Node::MaterializedCte { cte, .. } | Node::CteScan { cte, .. } => {
-                next = next.max(cte + 1);
+        {
+            let matched_relation = plan.node(u32::try_from(at).unwrap_or(u32::MAX));
+
+            if let Some((cte,)) = matched_relation
+                .downcast_ref::<logical::MaterializedCte>()
+                .copied()
+                .map(|logical::MaterializedCte { cte, .. }| (cte,))
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::CteScan>()
+                        .copied()
+                        .map(|logical::CteScan { cte, .. }| (cte,))
+                })
+            {
+                {
+                    next = next.max(cte + 1);
+                }
+            } else if let Some(logical::RecursiveCte { cte, recurring, .. }) =
+                matched_relation.downcast_ref::<logical::RecursiveCte>().copied()
+            {
+                next = next.max(cte.max(recurring) + 1)
+            } else {
+                {}
             }
-            Node::RecursiveCte { cte, recurring, .. } => next = next.max(cte.max(recurring) + 1),
-            _ => {}
         }
     }
     next

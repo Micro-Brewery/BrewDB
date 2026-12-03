@@ -9154,6 +9154,8 @@ fn poisoned<T>(_: T) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use brew_plan::operators as logical;
+
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -9396,9 +9398,18 @@ mod tests {
     /// The aggregate at the root of such a plan, wired to a buffer to answer into.
     fn aggregate(plan: &Plan) -> (Aggregate<'_>, Buffered) {
         let schema = Schema::numbered(vec![Field::new("x", LogicalType::Integer)], 0);
-        let (groups, aggregates) = match *plan.node(plan.root()) {
-            brew_plan::Node::Aggregate { groups, aggregates, .. } => (groups, aggregates),
-            ref other => panic!("the plan's root is {other:?} and not an aggregate"),
+        let (groups, aggregates) = {
+            let matched_relation = plan.node(plan.root());
+            if let Some(logical::Aggregate { groups, aggregates, .. }) =
+                matched_relation.downcast_ref::<logical::Aggregate>().copied()
+            {
+                (groups, aggregates)
+            } else {
+                {
+                    let other = matched_relation;
+                    panic!("the plan's root is {other:?} and not an aggregate")
+                }
+            }
         };
         Aggregate::new(plan, &schema, 1, groups, aggregates, &Memory::unlimited())
             .expect("the aggregates are ones this crate implements")
@@ -9469,7 +9480,9 @@ mod tests {
         ))
         .expect("a distinct count plan");
         let schema = Schema::numbered(vec![Field::new("x", LogicalType::BigInt)], 0);
-        let brew_plan::Node::Aggregate { groups, aggregates, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Aggregate { groups, aggregates, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Aggregate>().copied()
+        else {
             panic!("the root is an aggregate")
         };
         let (aggregate, out) =
@@ -9497,7 +9510,9 @@ mod tests {
         ))
         .expect("a distinct count plan");
         let schema = Schema::numbered(vec![Field::new("x", LogicalType::BigInt)], 0);
-        let brew_plan::Node::Aggregate { groups, aggregates, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Aggregate { groups, aggregates, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Aggregate>().copied()
+        else {
             panic!("the root is an aggregate")
         };
         let (aggregate, out) =
@@ -9961,7 +9976,9 @@ mod tests {
             ],
             0,
         );
-        let brew_plan::Node::Aggregate { groups, aggregates, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Aggregate { groups, aggregates, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Aggregate>().copied()
+        else {
             panic!("the root is an aggregate")
         };
         let (aggregate, out) =
@@ -10492,7 +10509,9 @@ mod tests {
             vec![Field::new("x", LogicalType::BigInt), Field::new("y", LogicalType::Varchar)],
             0,
         );
-        let brew_plan::Node::Aggregate { groups, aggregates, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Aggregate { groups, aggregates, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Aggregate>().copied()
+        else {
             panic!("the root is an aggregate")
         };
         let (aggregate, out) =
@@ -10567,7 +10586,9 @@ mod tests {
             vec![Field::new("a", LogicalType::Varchar), Field::new("b", LogicalType::Varchar)],
             0,
         );
-        let brew_plan::Node::Aggregate { groups, aggregates, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Aggregate { groups, aggregates, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Aggregate>().copied()
+        else {
             panic!("the root is an aggregate")
         };
         let (aggregate, out) =
@@ -10676,7 +10697,9 @@ mod tests {
             vec![Field::new("x", LogicalType::BigInt), Field::new("y", LogicalType::Varchar)],
             0,
         );
-        let brew_plan::Node::Aggregate { groups, aggregates, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Aggregate { groups, aggregates, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Aggregate>().copied()
+        else {
             panic!("the root is an aggregate")
         };
         let (aggregate, out) =
@@ -10739,7 +10762,9 @@ mod tests {
             ],
             0,
         );
-        let brew_plan::Node::Aggregate { groups, aggregates, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Aggregate { groups, aggregates, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Aggregate>().copied()
+        else {
             panic!("the root is an aggregate")
         };
         let (aggregate, out) =

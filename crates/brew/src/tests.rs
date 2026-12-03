@@ -6418,7 +6418,7 @@ fn the_arguments_are_expressions_and_a_column_in_one_is_lateral() {
     // `FROM t, range(t.x)` is LATERAL, and the rows of `t` are 3, 1, 2 and 1, so this is seven.
     // There is nothing underneath a table function for the domain to be pushed into, since its
     // arguments are what produce its rows, so the domain is what the call is made over instead.
-    // See `Node::LateralFunction`.
+    // See `logical::LateralFunction`.
     assert_eq!(rows(&db, "SELECT count(*) FROM t, range(t.x)"), vec![vec![Value::BigInt(7)]]);
     // Only the entries to the left. `range` is the first entry here and there is nothing for `t.x`
     // to name, which is a binder error and not a lateral reference read backwards.

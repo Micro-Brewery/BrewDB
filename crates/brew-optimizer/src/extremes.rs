@@ -55,7 +55,8 @@
 use brew_common::bounds::{Bound, End};
 use brew_common::stat::Use;
 use brew_common::{Field, LogicalType, Result, Value};
-use brew_plan::{ColumnBinding, Expr, Node, NodeRef, Plan};
+use brew_plan::operators as logical;
+use brew_plan::{ColumnBinding, Expr, NodeRef, Plan};
 
 use crate::fold::days_after;
 use crate::pass::{Context, Pass, producer};
@@ -106,7 +107,11 @@ pub fn fold(plan: &mut Plan) {
             // Written over the aggregate's own slot rather than appended, so whatever pointed at it
             // keeps pointing at the right thing. That is allowed because the replacement is a leaf,
             // and the arena only asks that a node's children sit behind it.
-            *plan.node_mut(at) = Node::Values { index, columns, rows };
+            plan.replace_node(
+                at,
+                Box::new(logical::Values { index, columns, rows })
+                    as Box<dyn brew_plan::LogicalOperator>,
+            );
         }
     }
 }
@@ -118,9 +123,8 @@ pub fn fold(plan: &mut Plan) {
 /// exact value. There is no partial answer: a `MIN` this can fold beside a `SUM` it cannot has to
 /// keep the scan for the sum, and folding one of the two would mean scanning the column twice.
 fn answered(plan: &Plan, at: NodeRef) -> Option<(u32, Vec<Field>, Vec<Value>)> {
-    let Node::Aggregate { input, index, groups, aggregates } = *plan.node(at) else {
-        return None;
-    };
+    let logical::Aggregate { input, index, groups, aggregates } =
+        (plan.node(at)).downcast_ref::<logical::Aggregate>().copied()?;
     if !plan.expr_list(groups).is_empty() {
         return None;
     }
@@ -208,24 +212,34 @@ fn extreme(
 /// wrong answer, and the classes that can be narrower are the ones this refuses.
 pub(crate) fn span(plan: &Plan, binding: ColumnBinding, depth: u32) -> Option<(i128, i128)> {
     let depth = depth.checked_sub(1)?;
-    match *plan.node(producer(plan, binding.table)?) {
-        Node::Get { index, columns, .. } => {
-            let name = &plan.field_list(columns).get(binding.column as usize)?.name;
-            let zones = plan.zones(index)?;
-            let column = zones.column(name)?;
-            let low = zones.extreme(column, End::Low);
-            let high = zones.extreme(column, End::High);
-            match (low.read(SPAN)?, high.read(SPAN)?) {
-                (&Bound::Int(low), &Bound::Int(high)) if low <= high => Some((low, high)),
-                _ => None,
+    {
+        let matched_relation = plan.node(producer(plan, binding.table)?);
+
+        if let Some(logical::Get { index, columns, .. }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
+        {
+            {
+                let name = &plan.field_list(columns).get(binding.column as usize)?.name;
+                let zones = plan.zones(index)?;
+                let column = zones.column(name)?;
+                let low = zones.extreme(column, End::Low);
+                let high = zones.extreme(column, End::High);
+                match (low.read(SPAN)?, high.read(SPAN)?) {
+                    (&Bound::Int(low), &Bound::Int(high)) if low <= high => Some((low, high)),
+                    _ => None,
+                }
             }
+        } else if let Some(logical::Project { exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            {
+                let &carried = plan.expr_list(exprs).get(binding.column as usize)?;
+                let &Expr::Column(carried) = plan.expr(carried) else { return None };
+                span(plan, carried, depth)
+            }
+        } else {
+            None
         }
-        Node::Project { exprs, .. } => {
-            let &carried = plan.expr_list(exprs).get(binding.column as usize)?;
-            let &Expr::Column(carried) = plan.expr(carried) else { return None };
-            span(plan, carried, depth)
-        }
-        _ => None,
     }
 }
 
@@ -252,33 +266,51 @@ fn scanned(
     depth: u32,
 ) -> Option<(u32, String, Option<i32>)> {
     let depth = depth.checked_sub(1)?;
-    match *plan.node(at) {
-        Node::Get { index, columns, .. } | Node::TableFunction { index, columns, .. }
-            if index == table =>
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some((columns, index)) = matched_relation
+            .downcast_ref::<logical::Get>()
+            .copied()
+            .and_then(|logical::Get { index, columns, .. }| {
+                (index == table).then_some((columns, index))
+            })
+            .or_else(|| {
+                matched_relation.downcast_ref::<logical::TableFunction>().copied().and_then(
+                    |logical::TableFunction { index, columns, .. }| {
+                        (index == table).then_some((columns, index))
+                    },
+                )
+            })
         {
             Some((index, plan.field_list(columns).get(column)?.name.clone(), origin))
+        } else if let Some(logical::Project { index, input, exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+            && (index == table)
+        {
+            {
+                let &carried = plan.expr_list(exprs).get(column)?;
+                let (binding, origin) = match *plan.expr(carried) {
+                    Expr::Column(binding) => (binding, origin),
+                    // A date made from a stored count of days, which is how a Parquet file keeps one
+                    // and how the ClickBench view turns it back. Only one, since a second origin on top
+                    // of the first is a date plus a date.
+                    _ if origin.is_none() => {
+                        let (day, count) = days_after(plan, carried)?;
+                        let count = match *plan.expr(count) {
+                            Expr::Cast { input, .. } => input,
+                            _ => count,
+                        };
+                        let &Expr::Column(binding) = plan.expr(count) else { return None };
+                        (binding, Some(day))
+                    }
+                    _ => return None,
+                };
+                scanned(plan, input, binding.table, binding.column as usize, origin, depth)
+            }
+        } else {
+            None
         }
-        Node::Project { index, input, exprs, .. } if index == table => {
-            let &carried = plan.expr_list(exprs).get(column)?;
-            let (binding, origin) = match *plan.expr(carried) {
-                Expr::Column(binding) => (binding, origin),
-                // A date made from a stored count of days, which is how a Parquet file keeps one
-                // and how the ClickBench view turns it back. Only one, since a second origin on top
-                // of the first is a date plus a date.
-                _ if origin.is_none() => {
-                    let (day, count) = days_after(plan, carried)?;
-                    let count = match *plan.expr(count) {
-                        Expr::Cast { input, .. } => input,
-                        _ => count,
-                    };
-                    let &Expr::Column(binding) = plan.expr(count) else { return None };
-                    (binding, Some(day))
-                }
-                _ => return None,
-            };
-            scanned(plan, input, binding.table, binding.column as usize, origin, depth)
-        }
-        _ => None,
     }
 }
 

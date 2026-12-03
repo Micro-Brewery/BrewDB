@@ -2,7 +2,8 @@
 use brew_common::{Result, Value};
 use brew_functions::evaluation::planned_value;
 pub use brew_functions::evaluation::{value_of, value_with_lambdas};
-use brew_plan::{ConjunctionOp, Expr, ExprRef, Node, Plan};
+use brew_plan::operators as logical;
+use brew_plan::{ConjunctionOp, Expr, ExprRef, Plan};
 
 /// Raises the first error of a part of the plan that PostgreSQL works out when it plans the query.
 ///
@@ -29,13 +30,17 @@ pub fn planned(plan: &Plan) -> Result<()> {
         }
         let held = plan.node(node);
         // The list of an unnest is the call of a function that returns a set.
-        let sets = match *held {
-            Node::LateralFunction { function, args, .. } if plan.string(function) == "unnest" => {
+        let sets = {
+            if let Some(logical::LateralFunction { function, args, .. }) =
+                (held).downcast_ref::<logical::LateralFunction>().copied()
+                && (plan.string(function) == "unnest")
+            {
                 plan.expr_list(args)
+            } else {
+                &[]
             }
-            _ => &[],
         };
-        for (expr, _, _) in plan.top_level_exprs(held) {
+        for brew_plan::ExpressionRoot { expression: expr, .. } in plan.top_level_exprs(held) {
             match *plan.expr(expr) {
                 Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
                 Expr::Function { args, .. } if sets.contains(&expr) => {
@@ -46,7 +51,7 @@ pub fn planned(plan: &Plan) -> Result<()> {
                 _ => constant_parts(plan, expr)?,
             }
         }
-        stack.extend(held.children().into_iter().flatten());
+        stack.extend(held.inputs());
     }
     Ok(())
 }

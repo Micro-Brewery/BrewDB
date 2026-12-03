@@ -1,5 +1,8 @@
 //! The arena a plan lives in, and the invariant that keeps its indices honest.
 
+mod validate;
+
+use crate::operators as logical;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use brew_common::bounds::{Frequencies, Zones};
 use brew_common::{ColumnFacts, Error, Field, LogicalType, Origin, Result, Span, Stat, Value};
 
-use crate::node::{Bound, JoinKind, Node, WindowBound};
 use crate::reducer::Reducer;
+use crate::types::{Bound, JoinKind, WindowBound};
 use crate::{ExprRef, NodeRef, Slice, StrRef, ValueRef};
 use brew_expr::{Arm, ColumnBinding, Expr, SortKey};
 
@@ -21,7 +24,7 @@ use brew_expr::{Arm, ColumnBinding, Expr, SortKey};
 /// and it means a walk of the whole plan is a loop over a vector in either direction instead of a
 /// recursion with a visited set. [`Plan::validate`] checks it.
 ///
-/// A fresh plan is [`Node::Dummy`] at the root, which is one row and no columns. That is a valid
+/// A fresh plan is [`crate::operators::Dummy`] at the root, which is one row and no columns. That is a valid
 /// plan rather than a placeholder, so there is no state in which a `Plan` exists and cannot be
 /// printed.
 ///
@@ -31,7 +34,7 @@ use brew_expr::{Arm, ColumnBinding, Expr, SortKey};
 /// printing walks from the root and never touches an unreachable entry.
 #[derive(Debug, Clone)]
 pub struct Plan {
-    nodes: Vec<Node>,
+    nodes: crate::arena::OperatorArena,
     /// Source ranges parallel to `nodes`.
     node_spans: Vec<Span>,
     /// One expression owner; relational nodes share its names, lists and ordering keys.
@@ -126,13 +129,13 @@ pub struct Plan {
     /// wish here for the database to act on before it binds the statement again. Document 33 is
     /// what a mirror is and when one is trusted.
     mirrors: Vec<(String, bool, u64)>,
-    /// The join trees of the [`Node::Consistent`] nodes, which each point at one by position.
+    /// The join trees of the [`crate::operators::Consistent`] nodes, which each point at one by position.
     ///
     /// A pool rather than a field of the node, because a node is a fixed size and a join tree over
     /// seventeen relations is not, and every other variable length thing a node holds is a run in a
     /// pool for the same reason.
     reducers: Vec<Reducer>,
-    /// Why an aggregate that looked like one a [`Node::Consistent`] could answer was left alone.
+    /// Why an aggregate that looked like one a [`crate::operators::Consistent`] could answer was left alone.
     ///
     /// Beside the plan rather than in it, because a declined rewrite leaves no node behind to hang
     /// the reason on, and the reason is the one thing a reader of a slow plan wants: an aggregate
@@ -228,18 +231,18 @@ impl Plan {
     #[must_use]
     pub fn new() -> Self {
         let mut plan = Self::without_nodes();
-        plan.add_node(Node::Dummy);
+        plan.add_node(logical::Dummy);
         plan
     }
 
     /// A plan with nothing in it at all, which is not a state anybody outside this crate can hold.
     ///
     /// The reader needs it: it builds the root from the text and would otherwise start from a
-    /// [`Node::Dummy`] that nothing points at, and an unreachable node in a freshly parsed plan is
+    /// [`crate::operators::Dummy`] that nothing points at, and an unreachable node in a freshly parsed plan is
     /// a difference between a plan and the same plan printed and read back.
     pub(crate) fn without_nodes() -> Self {
         Self {
-            nodes: Vec::new(),
+            nodes: crate::arena::OperatorArena::default(),
             node_spans: Vec::new(),
             expressions: brew_expr::ExprArena::default(),
             fields: Vec::new(),
@@ -658,20 +661,37 @@ impl Plan {
     // the backwards-reference invariant without anybody having to think about it.
 
     /// Appends a node.
-    pub fn add_node(&mut self, node: Node) -> NodeRef {
-        let span = node
-            .children()
-            .into_iter()
-            .flatten()
+    pub fn add_node(&mut self, node: impl crate::arena::InsertOperator) -> NodeRef {
+        let id = node.insert(self, Span::new(0, 0));
+        let span = self
+            .node(id)
+            .inputs()
             .map(|child| self.node_span(child))
             .fold(Span::new(0, 0), merge_span);
-        self.add_node_at(node, span)
+        self.node_spans[id as usize] = span;
+        id
     }
 
-    /// Appends a node with the source range that produced it.
-    pub fn add_node_at(&mut self, node: Node, span: Span) -> NodeRef {
+    /// Append a concrete operator with its original source range.
+    pub fn add_node_at(&mut self, node: impl crate::arena::InsertOperator, span: Span) -> NodeRef {
+        node.insert(self, span)
+    }
+
+    pub(crate) fn insert_operator<T: crate::LogicalOperator + Clone>(
+        &mut self,
+        node: T,
+        span: Span,
+    ) -> NodeRef {
         self.node_spans.push(span);
-        push(&mut self.nodes, node)
+        self.nodes.push(node)
+    }
+
+    /// Replace one operator while retaining its logical identity and source range.
+    pub fn replace_node(&mut self, at: NodeRef, node: impl crate::arena::InsertOperator) {
+        let old_span = self.node_spans[at as usize];
+        let appended = node.insert(self, old_span);
+        self.nodes.replace_position(at as usize, appended as usize);
+        self.node_spans.pop();
     }
 
     /// Appends an expression and the type it evaluates to.
@@ -758,7 +778,7 @@ impl Plan {
     ///
     /// If the reference is not in the arena.
     #[must_use]
-    pub fn node(&self, reference: NodeRef) -> &Node {
+    pub fn node(&self, reference: NodeRef) -> &dyn crate::LogicalOperator {
         &self.nodes[reference as usize]
     }
 
@@ -894,6 +914,23 @@ impl Plan {
     // expression is stored beside it and a general `expr_mut` is a way to change one without the
     // other. These two cannot: a binding does not carry a type and a node does not have one.
 
+    /// Rewrites one operator's expression roots through its logical contract.
+    /// Existing references, input identities and source ranges are retained.
+    ///
+    /// # Panics
+    /// If `reference` is outside the operator arena.
+    pub fn rewrite_node_expressions(
+        &mut self,
+        reference: NodeRef,
+        rewrite: &mut dyn FnMut(&mut Plan, ExprRef) -> ExprRef,
+    ) {
+        let mut operator = self.node(reference).snapshot();
+        operator.rewrite_expressions(self, rewrite);
+        if !self.node(reference).equals(operator.as_ref()) {
+            self.replace_node(reference, operator);
+        }
+    }
+
     /// Points a column reference at a different column.
     ///
     /// What column pruning does after it narrows a scan, since dropping a column moves every column
@@ -953,92 +990,20 @@ impl Plan {
     /// wants one node at a time and the walk down is its own business. [`Self::subtree_columns`] is
     /// the walk down for a caller that wants the whole of one.
     ///
-    /// This lives here for the same reason [`Self::read_columns`] does: two crates ask it, and a
-    /// `Node` variant added and forgotten about should be a compile error in one file instead of
-    /// two.
+    /// Each logical operator supplies its expression roots through the common contract, so
+    /// extension operators participate in the same column traversal.
     ///
     /// # Panics
     ///
     /// If the reference is not in the arena.
     pub fn node_columns(&self, at: NodeRef, found: &mut impl FnMut(ExprRef, ColumnBinding)) {
-        match *self.node(at) {
-            Node::Get { .. }
-            | Node::Dummy
-            | Node::CteScan { .. }
-            | Node::Consistent { .. }
-            | Node::MaterializedCte { .. }
-            | Node::RecursiveCte { .. }
-            | Node::CrossProduct { .. }
-            | Node::SetOp { .. } => {}
-            // An end that is not a number reads a column, and in a correlated subquery that column
-            // can be one of the outer row.
-            Node::Limit { count, offset, .. } => {
-                for expr in [count.read(), offset.read()].into_iter().flatten() {
-                    self.read_columns(expr, found);
-                }
-            }
-            Node::LimitPercent { percent, offset, .. } => {
-                for expr in [percent.read(), offset.read()].into_iter().flatten() {
-                    self.read_columns(expr, found);
-                }
-            }
-            Node::Values { rows, .. } => {
-                for &row in self.row_list(rows) {
-                    self.each_column(row, found);
-                }
-            }
-            Node::TableFunction { args, settings, .. }
-            | Node::LateralFunction { args, settings, .. } => {
-                self.each_column(args, found);
-                self.each_column(settings, found);
-            }
-            Node::Filter { predicate, .. } => self.read_columns(predicate, found),
-            Node::Project { exprs, .. } => self.each_column(exprs, found),
-            Node::Aggregate { groups, aggregates, .. } => {
-                self.each_column(groups, found);
-                self.each_column(aggregates, found);
-            }
-            Node::Window { partition, order, frame, expressions, .. } => {
-                self.each_column(partition, found);
-                for key in self.sort_key_list(order) {
-                    self.read_columns(key.expr, found);
-                }
-                for bound in [frame.start, frame.end] {
-                    if let WindowBound::Preceding(offset) | WindowBound::Following(offset) = bound {
-                        self.read_columns(offset, found);
-                    }
-                }
-                self.each_column(expressions, found);
-            }
-            Node::Sort { keys, .. } | Node::TopN { keys, .. } => {
-                for key in self.sort_key_list(keys) {
-                    self.read_columns(key.expr, found);
-                }
-            }
-            Node::LimitTies { keys, count, offset, .. } => {
-                for key in self.sort_key_list(keys) {
-                    self.read_columns(key.expr, found);
-                }
-                for expr in [count.read(), offset.read()].into_iter().flatten() {
-                    self.read_columns(expr, found);
-                }
-            }
-            Node::Fetch { args, row, .. } => {
-                self.each_column(args, found);
-                self.read_columns(row, found);
-            }
-            Node::TableFetch { row, .. } => self.read_columns(row, found),
-            Node::Distinct { on, .. } => self.each_column(on, found),
-            Node::Join { conditions, .. } | Node::DependentJoin { conditions, .. } => {
-                self.each_column(conditions, found);
-            }
-            // The row id counts as a column this node reads, for the reason the fetch's row does:
-            // it is an input to the operator rather than something it hands on.
-            Node::LinkJoin { conditions, rid, .. } => {
-                self.each_column(conditions, found);
-                self.read_columns(rid, found);
-            }
-        }
+        // The row id counts as a column this node reads, for the reason the fetch's row does:
+        // it is an input to the operator rather than something it hands on.
+
+        // An end that is not a number reads a column, and in a correlated subquery that column
+        // can be one of the outer row.
+
+        self.node(at).visit_expressions(self, &mut |expr, _scope| self.read_columns(expr, found));
     }
 
     /// Calls `found` for every column read anywhere in the subtree rooted at `at`.
@@ -1055,19 +1020,12 @@ impl Plan {
     /// If the reference is not in the arena.
     pub fn subtree_columns(&self, at: NodeRef, found: &mut impl FnMut(ExprRef, ColumnBinding)) {
         self.node_columns(at, found);
-        for child in self.node(at).children().into_iter().flatten() {
+        for child in self.node(at).inputs() {
             self.subtree_columns(child, found);
         }
     }
 
-    /// The column walk over a run of expressions.
-    fn each_column(&self, slice: Slice, found: &mut impl FnMut(ExprRef, ColumnBinding)) {
-        for &expr in self.expr_list(slice) {
-            self.read_columns(expr, found);
-        }
-    }
-
-    /// Adds a join tree to the pool and hands back its position, for a [`Node::Consistent`].
+    /// Adds a join tree to the pool and hands back its position, for a [`crate::operators::Consistent`].
     ///
     /// # Panics
     ///
@@ -1087,7 +1045,7 @@ impl Plan {
         &self.reducers[reference as usize]
     }
 
-    /// Writes down why a rewrite into a [`Node::Consistent`] was declined, once per reason.
+    /// Writes down why a rewrite into a [`crate::operators::Consistent`] was declined, once per reason.
     ///
     /// Once rather than per call, because the passes run twice in a debug build and a note that was
     /// written again on the second run would say the same thing twice.
@@ -1108,7 +1066,7 @@ impl Plan {
     /// # Panics
     ///
     /// If the reference is not in the arena.
-    pub fn node_mut(&mut self, reference: NodeRef) -> &mut Node {
+    pub fn node_mut(&mut self, reference: NodeRef) -> &mut dyn crate::LogicalOperator {
         &mut self.nodes[reference as usize]
     }
 
@@ -1168,314 +1126,44 @@ impl Plan {
     }
 
     fn validate_node(&self, reference: NodeRef) -> Result<()> {
+        // One, or two for a key over two columns, because the shape this node names is the
+        // equalities of a declared relationship. Anything more is a filter the rewrite
+        // should have left above the join, and accepting one here would mean silently
+        // dropping it.
+
+        // Section 5.2's four. Right and full need the parent rows nothing pointed at,
+        // which is the backward direction, and the rest are not joins over a key at all.
+
+        // Same rule as the plain limit above. A share that skipped every row would answer
+        // nothing and say nothing about why.
+
+        // Ties are the rows after the last one counted, so there has to be a count, and
+        // the offset is the same rule as for a plain limit.
+
+        // Not a bound the query could have written, and a limit that skipped every row
+        // would be a silent wrong answer rather than a failure further down.
+
         let node = self.node(reference);
         let fail = |what: &str| {
             Err(Error::internal(format!("node {reference}, which is a {}, {what}", node.keyword())))
         };
-        for child in node.children().into_iter().flatten() {
+        for child in node.inputs() {
             if child >= reference {
                 return Err(Error::internal(format!(
                     "node {reference} has child {child}, which is not behind it"
                 )));
             }
         }
-        match *node {
-            Node::Dummy | Node::CrossProduct { .. } => {}
-            Node::Get { catalog, schema, table, alias, columns, .. } => {
-                for name in [catalog, schema, table, alias] {
-                    if name as usize >= self.expressions.string_count() {
-                        return fail("names a string that is not in the table");
-                    }
-                }
-                self.checked_field_list(columns, reference)?;
-            }
-            Node::Values { columns, rows, .. } => {
-                let width = self.checked_field_list(columns, reference)?.len();
-                let end = rows.start as usize + rows.len as usize;
-                if end > self.rows.len() {
-                    return fail("names a row run that is not in the pool");
-                }
-                for row in self.row_list(rows) {
-                    if self.checked_expr_list(*row, reference)?.len() != width {
-                        return fail("has a row whose length is not the number of columns");
-                    }
-                }
-            }
-            Node::TableFunction { function, args, options, settings, columns, .. }
-            | Node::LateralFunction { function, args, options, settings, columns, .. } => {
-                if function as usize >= self.expressions.string_count() {
-                    return fail("names a string that is not in the table");
-                }
-                self.checked_field_list(columns, reference)?;
-                self.checked_expr_list(args, reference)?;
-                if self.checked_expr_list(settings, reference)?.len() != options.len as usize {
-                    return fail("has a named parameter with no value or a value with no name");
-                }
-                let end = options.start as usize + options.len as usize;
-                if end > self.expressions.name_count() {
-                    return fail("names a name run that is not in the pool");
-                }
-                for &name in self.name_list(options) {
-                    if name as usize >= self.expressions.string_count() {
-                        return fail("names a parameter that is not in the string table");
-                    }
-                }
-            }
-            Node::Fetch { args, columns, row, .. } => {
-                self.checked_field_list(columns, reference)?;
-                if self.checked_expr_list(args, reference)?.len() != 1 {
-                    return fail("reads other than exactly one file, which no ordinal identifies");
-                }
-                self.checked_expr(row, reference)?;
-                if *self.expr_type(row) != LogicalType::BigInt {
-                    return fail("takes its ordinals from an expression that is not BIGINT");
-                }
-            }
-            Node::TableFetch { catalog, schema, table, columns, row, .. } => {
-                for name in [catalog, schema, table] {
-                    if name as usize >= self.expressions.string_count() {
-                        return fail("names a string that is not in the table");
-                    }
-                }
-                self.checked_field_list(columns, reference)?;
-                self.checked_expr(row, reference)?;
-                if *self.expr_type(row) != LogicalType::BigInt {
-                    return fail("takes its ordinals from an expression that is not BIGINT");
-                }
-            }
-            Node::Filter { predicate, .. } => {
-                self.checked_expr(predicate, reference)?;
-                if *self.expr_type(predicate) != LogicalType::Boolean {
-                    return fail("filters on an expression that is not BOOLEAN");
-                }
-            }
-            Node::Project { exprs, names, .. } => {
-                let count = self.checked_expr_list(exprs, reference)?.len();
-                let end = names.start as usize + names.len as usize;
-                if end > self.expressions.name_count() {
-                    return fail("names a name run that is not in the pool");
-                }
-                if self.name_list(names).len() != count {
-                    return fail("has a different number of names and expressions");
-                }
-                for &name in self.name_list(names) {
-                    if name as usize >= self.expressions.string_count() {
-                        return fail("names an output name that is not in the string table");
-                    }
-                }
-            }
-            Node::Aggregate { groups, aggregates, .. } => {
-                for &group in self.checked_expr_list(groups, reference)? {
-                    if matches!(self.expr(group), Expr::Aggregate { .. }) {
-                        return fail("groups by an aggregate");
-                    }
-                }
-                for &aggregate in self.checked_expr_list(aggregates, reference)? {
-                    if !matches!(self.expr(aggregate), Expr::Aggregate { .. }) {
-                        return fail(
-                            "has something in its aggregate list that is not an aggregate",
-                        );
-                    }
-                }
-            }
-            Node::Window { partition, order, frame, expressions, .. } => {
-                self.checked_expr_list(partition, reference)?;
-                let end = order.start as usize + order.len as usize;
-                if end > self.expressions.sort_key_count() {
-                    return fail("names a window order run that is not in the pool");
-                }
-                for key in self.sort_key_list(order) {
-                    self.checked_expr(key.expr, reference)?;
-                }
-                for bound in [frame.start, frame.end] {
-                    match bound {
-                        WindowBound::Preceding(offset) | WindowBound::Following(offset) => {
-                            self.checked_expr(offset, reference)?;
-                        }
-                        WindowBound::UnboundedPreceding
-                        | WindowBound::CurrentRow
-                        | WindowBound::UnboundedFollowing => {}
-                    }
-                }
-                if matches!(frame.start, WindowBound::UnboundedFollowing)
-                    || matches!(frame.end, WindowBound::UnboundedPreceding)
-                {
-                    return fail("has an impossible frame boundary");
-                }
-                let expressions = self.checked_expr_list(expressions, reference)?;
-                if expressions.is_empty() {
-                    return fail("has no window expressions");
-                }
-                for &expression in expressions {
-                    if !matches!(self.expr(expression), Expr::Window { .. }) {
-                        return fail(
-                            "has something in its expression list that is not a window function",
-                        );
-                    }
-                }
-            }
-            Node::Sort { keys, .. } | Node::TopN { keys, .. } => {
-                let end = keys.start as usize + keys.len as usize;
-                if end > self.expressions.sort_key_count() {
-                    return fail("names a sort key run that is not in the pool");
-                }
-                if keys.is_empty() {
-                    return fail("sorts on nothing");
-                }
-                for key in self.sort_key_list(keys) {
-                    self.checked_expr(key.expr, reference)?;
-                }
-            }
-            Node::Limit { count, offset, .. } => {
-                for bound in [count, offset] {
-                    if let Some(expr) = bound.read() {
-                        self.checked_expr(expr, reference)?;
-                    }
-                }
-                // Not a bound the query could have written, and a limit that skipped every row
-                // would be a silent wrong answer rather than a failure further down.
-                if offset == Bound::All {
-                    return fail("skips ALL rows, which is not an offset");
-                }
-            }
-            Node::LimitTies { keys, count, offset, .. } => {
-                let end = keys.start as usize + keys.len as usize;
-                if end > self.expressions.sort_key_count() {
-                    return fail("names a sort key run that is not in the pool");
-                }
-                for key in self.sort_key_list(keys) {
-                    self.checked_expr(key.expr, reference)?;
-                }
-                for expr in [count.read(), offset.read()].into_iter().flatten() {
-                    self.checked_expr(expr, reference)?;
-                }
-                // Ties are the rows after the last one counted, so there has to be a count, and
-                // the offset is the same rule as for a plain limit.
-                if count == Bound::All || offset == Bound::All {
-                    return fail("has no count or skips ALL rows, which is not a limit with ties");
-                }
-            }
-            Node::LimitPercent { percent, offset, .. } => {
-                for expr in percent.read().into_iter().chain(offset.read()) {
-                    self.checked_expr(expr, reference)?;
-                }
-                // Same rule as the plain limit above. A share that skipped every row would answer
-                // nothing and say nothing about why.
-                if offset == Bound::All {
-                    return fail("skips ALL rows, which is not an offset");
-                }
-            }
-            Node::Distinct { on, .. } => {
-                self.checked_expr_list(on, reference)?;
-            }
-            Node::Join { conditions, .. } => {
-                for &condition in self.checked_expr_list(conditions, reference)? {
-                    if *self.expr_type(condition) != LogicalType::Boolean {
-                        return fail("joins on a condition that is not BOOLEAN");
-                    }
-                }
-            }
-            Node::LinkJoin { kind, conditions, rid, .. } => {
-                // Section 5.2's four. Right and full need the parent rows nothing pointed at,
-                // which is the backward direction, and the rest are not joins over a key at all.
-                if !matches!(
-                    kind,
-                    JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
-                ) {
-                    return fail("reads a link for a join kind a forward link cannot answer");
-                }
-                let conditions = self.checked_expr_list(conditions, reference)?;
-                // One, or two for a key over two columns, because the shape this node names is the
-                // equalities of a declared relationship. Anything more is a filter the rewrite
-                // should have left above the join, and accepting one here would mean silently
-                // dropping it.
-                if !(1..=2).contains(&conditions.len()) {
-                    return fail("reads a link for something other than a relationship's key");
-                }
-                for &condition in conditions {
-                    if *self.expr_type(condition) != LogicalType::Boolean {
-                        return fail("joins on a condition that is not BOOLEAN");
-                    }
-                }
-                self.checked_expr(rid, reference)?;
-                if *self.expr_type(rid) != LogicalType::BigInt {
-                    return fail("reads a link through a row id that is not BIGINT");
-                }
-            }
-            Node::DependentJoin { kind, conditions, .. } => {
-                if matches!(kind, JoinKind::Right | JoinKind::Full | JoinKind::Positional) {
-                    return fail("has a join kind that cannot preserve an outer row dependency");
-                }
-                for &condition in self.checked_expr_list(conditions, reference)? {
-                    if *self.expr_type(condition) != LogicalType::Boolean {
-                        return fail("joins on a condition that is not BOOLEAN");
-                    }
-                }
-            }
-            Node::MaterializedCte { name, columns, .. } => {
-                if name as usize >= self.expressions.string_count() {
-                    return fail("names a string that is not in the table");
-                }
-                self.checked_field_list(columns, reference)?;
-            }
-            Node::CteScan { name, columns, .. } => {
-                if name as usize >= self.expressions.string_count() {
-                    return fail("names a string that is not in the table");
-                }
-                self.checked_field_list(columns, reference)?;
-            }
-            Node::RecursiveCte { name, columns, key, aggregates, folds, .. } => {
-                if name as usize >= self.expressions.string_count() {
-                    return fail("names a string that is not in the table");
-                }
-                let width = self.checked_field_list(columns, reference)?.len();
-                let calls = self.checked_field_list(aggregates, reference)?.len();
-                for run in [key, folds] {
-                    if run.start as usize + run.len as usize > self.positions.len() {
-                        return fail("names a position run that is not in the pool");
-                    }
-                }
-                if self.position_list(key).iter().any(|&at| at as usize >= width) {
-                    return fail("keys on a column it does not have");
-                }
-                let folds = self.position_list(folds);
-                if folds.len() != 2 * calls {
-                    return fail("has a different number of aggregates than folds");
-                }
-                if folds.chunks(2).any(|fold| fold[0] as usize >= width) {
-                    return fail("folds into a column it does not have");
-                }
-            }
-            Node::SetOp { .. } => {}
-            Node::Consistent { columns, reducer, .. } => {
-                if reducer as usize >= self.reducers.len() {
-                    return fail("names a join tree that is not in the pool");
-                }
-                let width = self.checked_field_list(columns, reference)?.len();
-                let tree = &self.reducers[reducer as usize];
-                if tree.extremes.len() != width {
-                    return fail("produces a different number of columns than it has extremes");
-                }
-                if tree.leaves.iter().any(|leaf| leaf.input >= reference) {
-                    return fail("reads a relation that is not behind it");
-                }
-                if tree
-                    .extremes
-                    .iter()
-                    .filter_map(|extreme| extreme.fetch)
-                    .any(|name| name as usize >= self.expressions.string_count())
-                {
-                    return fail("fetches a column whose name is not in the table");
-                }
-                tree.validate()?;
-            }
-        }
+        node.validate(self, reference)?;
 
         // An aggregate is legal only as a direct element of an Aggregate node's aggregate list,
         // per the note on Expr::Aggregate. Everything else that reaches one is a plan the printer
         // would emit and the reader would misread as a scalar function, which is a wrong answer
         // rather than an error.
-        for (expr, aggregate_allowed, window_allowed) in self.top_level_exprs(node) {
+        for crate::ExpressionRoot { expression: expr, scope } in self.top_level_exprs(node) {
+            let aggregate_allowed = scope == crate::ExpressionScope::Aggregate;
+            let window_allowed = scope == crate::ExpressionScope::Window;
+            self.checked_expr(expr, reference)?;
             if window_allowed && let Expr::Window { args, filter, order, .. } = *self.expr(expr) {
                 let keys: Vec<ExprRef> =
                     self.sort_key_list(order).iter().map(|key| key.expr).collect();
@@ -1509,80 +1197,18 @@ impl Plan {
         Ok(())
     }
 
-    /// Every expression a node holds directly, paired with whether an aggregate is allowed there
-    /// and whether a window function is.
-    ///
-    /// One list rather than a rule restated in each arm of `validate_node`, because the rule is
-    /// about the whole node set and a rule stated twelve times is a rule that is wrong in one of
-    /// them. Runs after the per-operator checks, so every run named here is known to be in range.
+    /// Every expression root held directly by an operator, with its evaluation scope.
+    /// Pool references must be valid; validation checks them before calling this visitor.
     #[must_use]
-    pub fn top_level_exprs(&self, node: &Node) -> Vec<(ExprRef, bool, bool)> {
-        let plain = |list: &[ExprRef]| -> Vec<(ExprRef, bool, bool)> {
-            list.iter().map(|&expr| (expr, false, false)).collect()
-        };
-        match *node {
-            Node::Get { .. }
-            | Node::Dummy
-            | Node::CrossProduct { .. }
-            | Node::MaterializedCte { .. }
-            | Node::RecursiveCte { .. }
-            | Node::CteScan { .. }
-            | Node::Consistent { .. }
-            | Node::SetOp { .. } => Vec::new(),
-            // The ends of a limit hold an expression only when the query wrote something the
-            // binder could not work out, which is a column read off the row the limit is given.
-            Node::Limit { count, offset, .. } => {
-                plain(&[count.read(), offset.read()].into_iter().flatten().collect::<Vec<_>>())
-            }
-            Node::LimitPercent { percent, offset, .. } => {
-                plain(&[percent.read(), offset.read()].into_iter().flatten().collect::<Vec<_>>())
-            }
-            Node::LimitTies { keys, count, offset, .. } => {
-                let mut all: Vec<(ExprRef, bool, bool)> =
-                    self.sort_key_list(keys).iter().map(|key| (key.expr, false, false)).collect();
-                all.extend(plain(
-                    &[count.read(), offset.read()].into_iter().flatten().collect::<Vec<_>>(),
-                ));
-                all
-            }
-            Node::Values { rows, .. } => {
-                self.row_list(rows).iter().flat_map(|row| plain(self.expr_list(*row))).collect()
-            }
-            Node::TableFunction { args, .. } | Node::LateralFunction { args, .. } => {
-                plain(self.expr_list(args))
-            }
-            Node::Fetch { args, row, .. } => {
-                let mut held = plain(self.expr_list(args));
-                held.push((row, false, false));
-                held
-            }
-            Node::TableFetch { row, .. } => vec![(row, false, false)],
-            Node::Filter { predicate, .. } => vec![(predicate, false, false)],
-            Node::Project { exprs, .. } => plain(self.expr_list(exprs)),
-            Node::Aggregate { groups, aggregates, .. } => {
-                let mut all = plain(self.expr_list(groups));
-                all.extend(self.expr_list(aggregates).iter().map(|&expr| (expr, true, false)));
-                all
-            }
-            Node::Window { partition, order, frame, expressions, .. } => {
-                let mut all = plain(self.expr_list(partition));
-                all.extend(self.sort_key_list(order).iter().map(|key| (key.expr, false, false)));
-                for bound in [frame.start, frame.end] {
-                    if let WindowBound::Preceding(offset) | WindowBound::Following(offset) = bound {
-                        all.push((offset, false, false));
-                    }
-                }
-                all.extend(self.expr_list(expressions).iter().map(|&expr| (expr, false, true)));
-                all
-            }
-            Node::Sort { keys, .. } | Node::TopN { keys, .. } => {
-                self.sort_key_list(keys).iter().map(|key| (key.expr, false, false)).collect()
-            }
-            Node::Distinct { on, .. } => plain(self.expr_list(on)),
-            Node::Join { conditions, .. }
-            | Node::LinkJoin { conditions, .. }
-            | Node::DependentJoin { conditions, .. } => plain(self.expr_list(conditions)),
-        }
+    pub fn top_level_exprs(&self, node: &dyn crate::LogicalOperator) -> Vec<crate::ExpressionRoot> {
+        // The ends of a limit hold an expression only when the query wrote something the
+        // binder could not work out, which is a column read off the row the limit is given.
+
+        let mut expressions = Vec::new();
+        node.visit_expressions(self, &mut |expression, scope| {
+            expressions.push(crate::ExpressionRoot { expression, scope })
+        });
+        expressions
     }
 
     /// Whether an aggregate is anywhere in this expression, itself included.
@@ -1684,17 +1310,11 @@ fn merge_span(left: Span, right: Span) -> Span {
     }
 }
 
-fn push<T>(pool: &mut Vec<T>, item: T) -> u32 {
-    let index = u32::try_from(pool.len()).expect("a plan arena cannot hold four billion entries");
-    pool.push(item);
-    index
-}
-
 /// Appends a run and hands back the slice that names it.
 ///
 /// # Panics
 ///
-/// As [`push`].
+/// If the arena grows beyond the `u32` reference range.
 fn extend<T>(pool: &mut Vec<T>, items: impl Iterator<Item = T>) -> Slice {
     let start = u32::try_from(pool.len()).expect("a plan arena cannot hold four billion entries");
     pool.extend(items);
@@ -1741,13 +1361,15 @@ impl brew_expr::ExprAccess for Plan {
 
 #[cfg(test)]
 mod tests {
+    use crate::operators as logical;
+
     use super::*;
     use brew_expr::{ColumnBinding, CompareOp};
 
     #[test]
     fn a_fresh_plan_is_a_valid_plan() {
         let plan = Plan::new();
-        assert_eq!(*plan.node(plan.root()), Node::Dummy);
+        assert_eq!(*plan.node(plan.root()), logical::Dummy);
         plan.validate().expect("an empty plan is one row and no columns, which is legal");
     }
 
@@ -1760,10 +1382,14 @@ mod tests {
             Span::new(7, 12),
         );
         let node = plan
-            .add_node_at(Node::Filter { input: plan.root(), predicate: expr }, Span::new(0, 18));
+            .add_node_at(logical::Filter { input: plan.root(), predicate: expr }, Span::new(0, 18));
         let root = plan.root();
         let exprs = plan.add_expr_list(&[expr]);
-        *plan.node_mut(node) = Node::Project { input: root, index: 9, exprs, names: Slice::EMPTY };
+        plan.replace_node(
+            node,
+            Box::new(logical::Project { input: root, index: 9, exprs, names: Slice::EMPTY })
+                as Box<dyn crate::LogicalOperator>,
+        );
         assert_eq!(plan.expr_span(expr), Span::new(7, 12));
         assert_eq!(plan.node_span(node), Span::new(0, 18));
         assert_eq!(plan.node_spans.len(), plan.nodes.len());
@@ -1812,7 +1438,7 @@ mod tests {
     fn a_filter_on_something_that_is_not_boolean_is_caught() {
         let mut plan = Plan::new();
         let one = plan.add_constant(Value::Integer(1));
-        let filter = plan.add_node(Node::Filter { input: 0, predicate: one });
+        let filter = plan.add_node(logical::Filter { input: 0, predicate: one });
         plan.set_root(filter);
         let message = plan.validate().unwrap_err().to_string();
         assert!(message.contains("BOOLEAN"), "unhelpful message: {message}");
@@ -1826,7 +1452,7 @@ mod tests {
         let exprs = plan.add_expr_list(&[one, two]);
         let name = plan.intern("a");
         let names = plan.add_name_list(&[name]);
-        let project = plan.add_node(Node::Project { input: 0, index: 1, exprs, names });
+        let project = plan.add_node(logical::Project { input: 0, index: 1, exprs, names });
         plan.set_root(project);
         let message = plan.validate().unwrap_err().to_string();
         assert!(message.contains("names and expressions"), "unhelpful message: {message}");
@@ -1844,7 +1470,7 @@ mod tests {
             Field::new("a", LogicalType::Integer),
             Field::new("b", LogicalType::Integer),
         ]);
-        let values = plan.add_node(Node::Values { index: 0, columns, rows });
+        let values = plan.add_node(logical::Values { index: 0, columns, rows });
         plan.set_root(values);
         let message = plan.validate().unwrap_err().to_string();
         assert!(message.contains("number of columns"), "unhelpful message: {message}");
@@ -1863,7 +1489,7 @@ mod tests {
             Expr::Compare { op: CompareOp::Greater, left: count, right: zero },
             LogicalType::Boolean,
         );
-        let filter = plan.add_node(Node::Filter { input: 0, predicate: compare });
+        let filter = plan.add_node(logical::Filter { input: 0, predicate: compare });
         plan.set_root(filter);
         let message = plan.validate().unwrap_err().to_string();
         assert!(message.contains("aggregate outside"), "unhelpful message: {message}");
@@ -1878,8 +1504,12 @@ mod tests {
             LogicalType::BigInt,
         );
         let aggregates = plan.add_expr_list(&[count]);
-        let aggregate =
-            plan.add_node(Node::Aggregate { input: 0, index: 1, groups: Slice::EMPTY, aggregates });
+        let aggregate = plan.add_node(logical::Aggregate {
+            input: 0,
+            index: 1,
+            groups: Slice::EMPTY,
+            aggregates,
+        });
         plan.set_root(aggregate);
         plan.validate().expect("this is the one place an aggregate belongs");
     }
@@ -1902,7 +1532,7 @@ mod tests {
         let exprs = plan.add_expr_list(&[call]);
         let label = plan.intern("n");
         let names = plan.add_name_list(&[label]);
-        let project = plan.add_node(Node::Project { input: 0, index: 1, exprs, names });
+        let project = plan.add_node(logical::Project { input: 0, index: 1, exprs, names });
         plan.set_root(project);
         let message = plan.validate().unwrap_err().to_string();
         assert!(message.contains("window function outside"), "unhelpful message: {message}");
@@ -1923,9 +1553,9 @@ mod tests {
             );
             let conditions = plan.add_expr_list(&vec![on; count]);
             let rid = plan.add_expr(Expr::Column(ColumnBinding::new(0, 1)), LogicalType::BigInt);
-            let child = plan.add_node(Node::Dummy);
-            let parent = plan.add_node(Node::Dummy);
-            let join = plan.add_node(Node::LinkJoin {
+            let child = plan.add_node(logical::Dummy);
+            let parent = plan.add_node(logical::Dummy);
+            let join = plan.add_node(logical::LinkJoin {
                 child,
                 parent,
                 kind,
@@ -1959,9 +1589,13 @@ mod tests {
     #[test]
     fn a_node_that_refers_to_itself_is_caught() {
         let mut plan = Plan::new();
-        let filter = plan.add_node(Node::Filter { input: 0, predicate: 0 });
+        let filter = plan.add_node(logical::Filter { input: 0, predicate: 0 });
         let one = plan.add_constant(Value::Boolean(true));
-        plan.nodes[filter as usize] = Node::Filter { input: filter, predicate: one };
+        plan.replace_node(
+            (filter as usize) as u32,
+            Box::new(logical::Filter { input: filter, predicate: one })
+                as Box<dyn crate::LogicalOperator>,
+        );
         plan.set_root(filter);
         let message = plan.validate().unwrap_err().to_string();
         assert!(message.contains("not behind it"), "unhelpful message: {message}");

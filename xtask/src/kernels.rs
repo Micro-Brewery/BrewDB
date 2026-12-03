@@ -56,7 +56,7 @@ use brew_common::{Field, LogicalType, Value};
 use brew_exec::{Prepared, Schema, evaluate_all};
 use brew_functions_common::{Comparison, compare, fallback, selection};
 use brew_kernels::call;
-use brew_plan::{Node, Plan};
+use brew_plan::{Plan, operators::Project};
 use brew_vector::{Chunk, Data, Selection, StringColumn, VECTOR_SIZE, Validity, Vector};
 
 use crate::timing::{Number, build_line, rebuild, shared_caveats, time};
@@ -936,7 +936,8 @@ fn expressions(cells: &mut Vec<Cell>) {
             Ok(plan) => plan,
             Err(error) => panic!("the shape `{}` does not parse: {error}", shape.exprs),
         };
-        let Node::Project { exprs, .. } = *plan.node(plan.root()) else {
+        let Some(Project { exprs, .. }) = plan.node(plan.root()).downcast_ref::<Project>().copied()
+        else {
             panic!("the root of that text is a projection");
         };
         let list = plan.expr_list(exprs).to_vec();
@@ -1075,7 +1076,8 @@ fn filters(cells: &mut Vec<Cell>) {
             Ok(plan) => plan,
             Err(error) => panic!("the shape `{}` does not parse: {error}", shape.exprs),
         };
-        let Node::Project { exprs, .. } = *plan.node(plan.root()) else {
+        let Some(Project { exprs, .. }) = plan.node(plan.root()).downcast_ref::<Project>().copied()
+        else {
             panic!("the root of that text is a projection");
         };
         let list = plan.expr_list(exprs).to_vec();

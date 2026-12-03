@@ -1,5 +1,6 @@
 //! Transitional access implementation; see README.md for removal owners.
 
+use brew_plan::operators as logical;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -7,7 +8,7 @@ use brew_bind::{Bound, Parameters, Placeholders, Write};
 use brew_catalog::{Catalog, DEFAULT_CATALOG, DETACHED, Entry, QualifiedName};
 use brew_common::{DeclaredType, Error, LogicalType, Memory, Origin, Result, Session, Value};
 use brew_parser::ast::{self, Ast};
-use brew_plan::{Node, NodeRef, Plan};
+use brew_plan::{NodeRef, Plan};
 use brew_vector::{Chunk, Vector};
 
 use crate::journal::Journal;
@@ -941,7 +942,7 @@ impl Shared {
         let reads = |plan: &Plan| {
             (0..plan.node_count())
                 .filter_map(|at| NodeRef::try_from(at).ok())
-                .any(|at| matches!(plan.node(at), Node::Get { .. }))
+                .any(|at| (plan.node(at)).is::<logical::Get>())
         };
         match &bound {
             Bound::Query(plan) if !reads(plan) => {}

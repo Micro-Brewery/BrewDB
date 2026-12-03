@@ -61,12 +61,13 @@
 //! Either way the top node answers under the index the aggregate had and in its order. A second run
 //! finds the top aggregate reading an aggregate, or a projection over one, and leaves it.
 
+use brew_plan::operators as logical;
 use std::collections::HashMap;
 
 use brew_common::rules::Rule;
 use brew_common::{LogicalType, Result};
 use brew_functions::signature;
-use brew_plan::{ColumnBinding, Expr, ExprRef, Node, NodeRef, Plan, Slice};
+use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan, Slice};
 
 use crate::eager::rebind;
 use crate::estimate::{self, Facts};
@@ -118,12 +119,18 @@ enum Split {
 
 /// The two stage form of `at` when it is an aggregate this applies to.
 fn split(plan: &mut Plan, at: NodeRef, stats: &Facts, free: bool) -> Option<NodeRef> {
-    let Node::Aggregate { input, index, groups, aggregates } = *plan.node(at) else { return None };
-    let below = match *plan.node(input) {
-        Node::Project { input, .. } => input,
-        _ => input,
+    let logical::Aggregate { input, index, groups, aggregates } =
+        (plan.node(at)).downcast_ref::<logical::Aggregate>().copied()?;
+    let below = {
+        if let Some(logical::Project { input, .. }) =
+            (plan.node(input)).downcast_ref::<logical::Project>().copied()
+        {
+            input
+        } else {
+            input
+        }
     };
-    if matches!(plan.node(below), Node::Aggregate { .. }) {
+    if (plan.node(below)).is::<logical::Aggregate>() {
         return None;
     }
     let keys = plan.expr_list(groups).to_vec();
@@ -288,7 +295,7 @@ fn rewrite(
     let key = plan.add_expr(Expr::Column(column), column_ty.clone());
     let groups = plan.add_expr_list(&[key]);
     let aggregates = plan.add_expr_list(partials);
-    let inner = plan.add_node(Node::Aggregate { input, index: below, groups, aggregates });
+    let inner = plan.add_node(logical::Aggregate { input, index: below, groups, aggregates });
     // The passes before this one are done, so the grouping by the column is made a count here.
     let inner = fromkey::collapse(plan, inner).unwrap_or(inner);
 
@@ -357,7 +364,8 @@ fn rewrite(
     }
     let groups = plan.add_expr_list(&outer_keys);
     let aggregates = plan.add_expr_list(&outer_calls);
-    let outer = plan.add_node(Node::Aggregate { input: inner, index: above, groups, aggregates });
+    let outer =
+        plan.add_node(logical::Aggregate { input: inner, index: above, groups, aggregates });
     if !mean {
         return outer;
     }
@@ -400,7 +408,7 @@ fn rewrite(
         (0..exprs.len()).map(|position| plan.intern(&format!("column{position}"))).collect();
     let exprs = plan.add_expr_list(&exprs);
     let names = plan.add_name_list(&names);
-    plan.add_node(Node::Project { input: outer, index, exprs, names })
+    plan.add_node(logical::Project { input: outer, index, exprs, names })
 }
 
 #[cfg(test)]

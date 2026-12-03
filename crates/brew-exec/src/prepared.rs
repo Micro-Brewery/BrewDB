@@ -2322,9 +2322,11 @@ pub(crate) fn connective(op: ConjunctionOp) -> Connective {
 
 #[cfg(test)]
 mod tests {
+    use brew_plan::operators as logical;
+
     use brew_common::{Field, LogicalType, Value};
     use brew_functions_common::is_true;
-    use brew_plan::{ExprRef, Node, Plan};
+    use brew_plan::{ExprRef, Plan};
     use brew_vector::{Chunk, Selection, Vector};
 
     use super::{Prepared, narrow};
@@ -2366,7 +2368,9 @@ mod tests {
         let text =
             format!("Project #1 [{exprs}]\n  Get memory.main.t AS t #0 [x::INTEGER, s::VARCHAR]");
         let plan = Plan::parse(&text).expect("a well formed plan");
-        let Node::Project { exprs, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Project { exprs, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Project>().copied()
+        else {
             panic!("the root of that text is a projection");
         };
         let list = plan.expr_list(exprs).to_vec();
@@ -2431,7 +2435,9 @@ mod tests {
              [p::DECIMAL(15,2), d::DECIMAL(15,2), t::DECIMAL(15,2)]"
         );
         let plan = Plan::parse(&text).expect("a well formed plan");
-        let Node::Project { exprs, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Project { exprs, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Project>().copied()
+        else {
             panic!("the root of that text is a projection");
         };
         let expr = plan.expr_list(exprs)[0];
@@ -2471,7 +2477,9 @@ mod tests {
         let chunk = Chunk::new(vec![x]).expect("one column");
         let text = "Project #1 [\"+\"(0::TIMESTAMP, to_seconds(CAST(#0.0::BIGINT)::DOUBLE)::INTERVAL)::TIMESTAMP AS e]\n  Get memory.main.t AS t #0 [x::BIGINT]";
         let plan = Plan::parse(text).expect("a well formed plan");
-        let Node::Project { exprs, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Project { exprs, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Project>().copied()
+        else {
             panic!("the root of that text is a projection");
         };
         let list = plan.expr_list(exprs).to_vec();
@@ -3352,7 +3360,9 @@ mod tests {
         let text = "Aggregate #1 groups=[] aggregates=[sum(#0.0::INTEGER)::HUGEINT]\n  \
                     Get memory.main.t AS t #0 [x::INTEGER, s::VARCHAR]";
         let plan = Plan::parse(text).expect("a well formed plan");
-        let Node::Aggregate { aggregates, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Aggregate { aggregates, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Aggregate>().copied()
+        else {
             panic!("the root of that text is an aggregate");
         };
         let list = plan.expr_list(aggregates).to_vec();

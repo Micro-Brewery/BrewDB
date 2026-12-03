@@ -12,12 +12,9 @@
 //!
 //! # Why it is here and not in the optimizer
 //!
-//! The rule that matters is that adding a node forces the question. A `match` over [`Node`] in this
-//! crate does not compile when a variant appears, so whoever adds an operator has to say what it
-//! does to uniqueness at the moment they add it. The same analysis written in `brew-optimizer` would be a
-//! lookup with a default arm, and the default arm would be whichever answer was convenient, which
-//! for this analysis is the answer that silently licenses a rewrite over an operator nobody thought
-//! about.
+//! The same facts are consumed by several optimizer rules. Built-in relations have explicit
+//! derivations; extension operators start with unknown uniqueness. A missing proof must refuse
+//! a rewrite rather than infer a key from an operator's shape or name.
 //!
 //! # What a key is here
 //!
@@ -43,10 +40,11 @@
 //! nothing from the side that gets padded with nulls. Those are the places to come back to, and the
 //! order to come back to them in is written on P1.
 
+use crate::operators as logical;
 use std::collections::BTreeSet;
 
-use crate::node::{Bound, JoinKind, Node};
 use crate::plan::Plan;
+use crate::types::{Bound, JoinKind};
 use crate::{ExprRef, NodeRef, Slice};
 use brew_expr::{ColumnBinding, CompareOp, ConjunctionOp, Expr};
 
@@ -214,7 +212,7 @@ pub fn keys_of(plan: &Plan) -> Vec<Keys> {
 
 /// The nodes under a root, children before parents, so one pass can read what it depends on.
 fn postorder(plan: &Plan, at: NodeRef, out: &mut Vec<NodeRef>) {
-    for child in plan.node(at).children().into_iter().flatten() {
+    for child in plan.node(at).inputs() {
         postorder(plan, child, out);
     }
     out.push(at);
@@ -223,10 +221,12 @@ fn postorder(plan: &Plan, at: NodeRef, out: &mut Vec<NodeRef>) {
 /// What one node's output is known to be keyed by, given what its inputs are.
 fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
     let below = |node: NodeRef| known[node as usize].clone();
-    match *plan.node(at) {
+    {
+        let matched_relation = plan.node(at);
         // One row and no columns, which is the empty key and the reason the empty key exists.
-        Node::Dummy => Keys::single(),
-
+        if matched_relation.is::<logical::Dummy>() {
+            Keys::single()
+        } else
         // The group expressions tell the groups apart, because that is what grouping is. An
         // ungrouped aggregate has none of them and produces exactly one row, so the empty key falls
         // out of the same rule rather than needing its own.
@@ -235,195 +235,241 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
         // value, so it comes out constant too and drops out of the key. That is what makes
         // `WHERE a = 1 GROUP BY a, b` a group by `b`, and with every group column fixed it is the
         // empty key and one row.
-        Node::Aggregate { input, index, groups, .. } => {
-            let source = below(input);
-            let mut keys = Keys::default();
-            for (position, expr) in plan.expr_list(groups).iter().enumerate() {
-                let Expr::Column(binding) = *plan.expr(*expr) else { continue };
-                if source.constants.contains(&binding) {
-                    keys.constants.insert(ColumnBinding::new(index, at_most_u32(position)));
+        if let Some(logical::Aggregate { input, index, groups, .. }) =
+            matched_relation.downcast_ref::<logical::Aggregate>().copied()
+        {
+            {
+                let source = below(input);
+                let mut keys = Keys::default();
+                for (position, expr) in plan.expr_list(groups).iter().enumerate() {
+                    let Expr::Column(binding) = *plan.expr(*expr) else { continue };
+                    if source.constants.contains(&binding) {
+                        keys.constants.insert(ColumnBinding::new(index, at_most_u32(position)));
+                    }
                 }
+                keys.add(
+                    (0..len(plan, groups))
+                        .map(|position| ColumnBinding::new(index, position))
+                        .collect(),
+                );
+                keys
             }
-            keys.add(
-                (0..len(plan, groups))
-                    .map(|position| ColumnBinding::new(index, position))
-                    .collect(),
-            );
-            keys
-        }
-
+        } else
         // Plain `DISTINCT` keys the whole row. `DISTINCT ON` keys the expressions it was written
         // with, when they are columns: one row survives per value of them, which is the definition.
         // An expression that is not a column is one this cannot name in a key, and a key that
         // mentions a column nobody can read is worse than no key.
-        Node::Distinct { input, on } => {
-            let mut keys = below(input);
-            if on.len == 0 {
-                keys.row = true;
-                return keys;
+        if let Some(logical::Distinct { input, on }) =
+            matched_relation.downcast_ref::<logical::Distinct>().copied()
+        {
+            {
+                let mut keys = below(input);
+                if on.len == 0 {
+                    keys.row = true;
+                    return keys;
+                }
+                let exprs = plan.expr_list(on);
+                let mut columns = Vec::with_capacity(exprs.len());
+                for expr in exprs {
+                    let Expr::Column(binding) = *plan.expr(*expr) else { return keys };
+                    columns.push(binding);
+                }
+                keys.add(columns);
+                keys
             }
-            let exprs = plan.expr_list(on);
-            let mut columns = Vec::with_capacity(exprs.len());
-            for expr in exprs {
-                let Expr::Column(binding) = *plan.expr(*expr) else { return keys };
-                columns.push(binding);
-            }
-            keys.add(columns);
-            keys
-        }
-
+        } else
         // A set operation that is not `ALL` eliminates duplicates over its whole output, and one
         // that is `ALL` is a concatenation and keeps nothing: the same row may come from both sides.
         //
         // A recursive definition without `ALL` adds a row only when it is not already there, which
         // is the same promise.
-        Node::SetOp { all, .. } | Node::RecursiveCte { all, .. } => {
-            if all {
-                Keys::unknown()
-            } else {
-                Keys::whole_row()
-            }
-        }
-
+        if let Some((all,)) = matched_relation
+            .downcast_ref::<logical::SetOp>()
+            .copied()
+            .map(|logical::SetOp { all, .. }| (all,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::RecursiveCte>()
+                    .copied()
+                    .map(|logical::RecursiveCte { all, .. }| (all,))
+            })
+        {
+            if all { Keys::unknown() } else { Keys::whole_row() }
+        } else
         // A filter drops rows and never adds one, so every key survives. What it adds is the
         // constants: a column the predicate holds equal to a literal has one value in everything
         // that gets through, and that is the dependency `WHERE a = 1 GROUP BY a, b` needs.
-        Node::Filter { input, predicate } => {
-            let mut keys = below(input);
-            for column in fixed(plan, predicate) {
-                keys.fix(column);
+        if let Some(logical::Filter { input, predicate }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            {
+                let mut keys = below(input);
+                for column in fixed(plan, predicate) {
+                    keys.fix(column);
+                }
+                keys
             }
-            keys
-        }
-
+        } else
         // Reordering and appending change nothing about which rows there are.
-        Node::Sort { input, .. } | Node::Window { input, .. } => below(input),
-
+        if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::Sort>()
+            .copied()
+            .map(|logical::Sort { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Window>()
+                    .copied()
+                    .map(|logical::Window { input, .. }| (input,))
+            })
+        {
+            below(input)
+        } else
         // Taking a prefix keeps every key, and a prefix of one row is the empty key whatever was
         // underneath. A share of the input is a prefix whose length nothing here knows, so it keeps
         // the keys and claims nothing about how many rows there are: a percentage that works out at
         // one row is still one row of something this cannot count.
         // A count that is read off the rows while the query runs is a number nobody has here, so
         // it falls in with every other prefix this cannot measure.
-        Node::Limit { input, count, .. } => match count {
-            Bound::Rows(0 | 1) => Keys::single(),
-            Bound::All | Bound::Rows(_) | Bound::Read(_) => below(input),
-        },
-        Node::LimitPercent { input, .. } => below(input),
+        if let Some(logical::Limit { input, count, .. }) =
+            matched_relation.downcast_ref::<logical::Limit>().copied()
+        {
+            match count {
+                Bound::Rows(0 | 1) => Keys::single(),
+                Bound::All | Bound::Rows(_) | Bound::Read(_) => below(input),
+            }
+        } else
         // Ties can make any count more rows than it says, so even a count of one keeps only the
         // keys of the input.
-        Node::LimitTies { input, .. } => below(input),
-        Node::TopN { input, count, .. } => {
-            if count <= 1 {
-                Keys::single()
-            } else {
-                below(input)
-            }
-        }
-
+        if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::LimitPercent>()
+            .copied()
+            .map(|logical::LimitPercent { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LimitTies>()
+                    .copied()
+                    .map(|logical::LimitTies { input, .. }| (input,))
+            })
+        {
+            below(input)
+        } else if let Some(logical::TopN { input, count, .. }) =
+            matched_relation.downcast_ref::<logical::TopN>().copied()
+        {
+            if count <= 1 { Keys::single() } else { below(input) }
+        } else
         // A projection produces its own columns, so a key survives only if every column in it is
         // passed through, and it comes out renamed to where it was passed through to. The whole row
         // claim does not survive at all, because proving a projection is a permutation of its input
         // needs the input's width and this is the one caller that would ever ask for it. A
         // `SELECT DISTINCT a, b` that projects to `a` is the case that loses, and it loses by
         // saying nothing rather than by saying something that is false one shape later.
-        Node::Project { input, index, exprs, .. } => {
-            let mut moved = Vec::new();
-            for (position, expr) in plan.expr_list(exprs).iter().enumerate() {
-                if let Expr::Column(binding) = *plan.expr(*expr) {
-                    moved.push((binding, ColumnBinding::new(index, at_most_u32(position))));
+        if let Some(logical::Project { input, index, exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            {
+                let mut moved = Vec::new();
+                for (position, expr) in plan.expr_list(exprs).iter().enumerate() {
+                    if let Expr::Column(binding) = *plan.expr(*expr) {
+                        moved.push((binding, ColumnBinding::new(index, at_most_u32(position))));
+                    }
                 }
-            }
-            let source = below(input);
-            let mut keys = Keys::default();
-            for (from, to) in &moved {
-                if source.constants.contains(from) {
-                    keys.constants.insert(*to);
+                let source = below(input);
+                let mut keys = Keys::default();
+                for (from, to) in &moved {
+                    if source.constants.contains(from) {
+                        keys.constants.insert(*to);
+                    }
                 }
-            }
-            for set in &source.sets {
-                let mut mapped = Vec::with_capacity(set.len());
-                for column in set {
-                    let Some((_, to)) = moved.iter().find(|(from, _)| from == column) else {
-                        mapped.clear();
-                        break;
-                    };
-                    mapped.push(*to);
-                }
-                if mapped.len() == set.len() {
-                    keys.add(mapped);
-                }
-            }
-            keys
-        }
-
-        // A row of the product is a row of each side, so a key of each side together is a key of
-        // it. An inner join with an equality onto a key of one side keeps the other side's keys on
-        // their own, because each row of that side meets at most one row of this one.
-        Node::Join { left, right, kind, conditions, build: _ } => match kind {
-            JoinKind::Inner | JoinKind::Positional => {
-                let (left, right) = (below(left), below(right));
-                let mut keys = left.product(&right);
-                for (from, onto) in [(&left, &right), (&right, &left)] {
-                    if onto.covers(&equated(plan, conditions)) {
-                        for set in &from.sets {
-                            keys.add(set.clone());
-                        }
+                for set in &source.sets {
+                    let mut mapped = Vec::with_capacity(set.len());
+                    for column in set {
+                        let Some((_, to)) = moved.iter().find(|(from, _)| from == column) else {
+                            mapped.clear();
+                            break;
+                        };
+                        mapped.push(*to);
+                    }
+                    if mapped.len() == set.len() {
+                        keys.add(mapped);
                     }
                 }
                 keys
             }
-            // These produce the rows of their left side and nothing else, at most once each.
-            JoinKind::Semi | JoinKind::Anti | JoinKind::Mark | JoinKind::Single => below(left),
-            // A padded row holds nulls where the other side's key was, and two padded rows agree
-            // there. Saying nothing is the only sound answer without a null aware key.
-            JoinKind::Left | JoinKind::Right | JoinKind::Full => Keys::unknown(),
-        },
+        } else
+        // A row of the product is a row of each side, so a key of each side together is a key of
+        // it. An inner join with an equality onto a key of one side keeps the other side's keys on
+        // their own, because each row of that side meets at most one row of this one.
+        if let Some(logical::Join { left, right, kind, conditions, build: _ }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            match kind {
+                JoinKind::Inner | JoinKind::Positional => {
+                    let (left, right) = (below(left), below(right));
+                    let mut keys = left.product(&right);
+                    for (from, onto) in [(&left, &right), (&right, &left)] {
+                        if onto.covers(&equated(plan, conditions)) {
+                            for set in &from.sets {
+                                keys.add(set.clone());
+                            }
+                        }
+                    }
+                    keys
+                }
+                // These produce the rows of their left side and nothing else, at most once each.
+                JoinKind::Semi | JoinKind::Anti | JoinKind::Mark | JoinKind::Single => below(left),
+                // A padded row holds nulls where the other side's key was, and two padded rows agree
+                // there. Saying nothing is the only sound answer without a null aware key.
+                JoinKind::Left | JoinKind::Right | JoinKind::Full => Keys::unknown(),
+            }
+        } else
         // The same rules as the join above it, over the same two sides, which it has to be: the
         // rewrite that produced this node is only allowed to produce it where a hash join over
         // these two inputs would have answered the same rows. A link join's kinds are the four
         // section 5.2 names, and `Left` is the only one of them that pads.
-        Node::LinkJoin { child, parent, kind, conditions, .. } => match kind {
-            JoinKind::Inner => {
-                let (child, parent) = (below(child), below(parent));
-                let mut keys = child.product(&parent);
-                for (from, onto) in [(&child, &parent), (&parent, &child)] {
-                    if onto.covers(&equated(plan, conditions)) {
-                        for set in &from.sets {
-                            keys.add(set.clone());
+        if let Some(logical::LinkJoin { child, parent, kind, conditions, .. }) =
+            matched_relation.downcast_ref::<logical::LinkJoin>().copied()
+        {
+            match kind {
+                JoinKind::Inner => {
+                    let (child, parent) = (below(child), below(parent));
+                    let mut keys = child.product(&parent);
+                    for (from, onto) in [(&child, &parent), (&parent, &child)] {
+                        if onto.covers(&equated(plan, conditions)) {
+                            for set in &from.sets {
+                                keys.add(set.clone());
+                            }
                         }
                     }
+                    keys
                 }
-                keys
+                JoinKind::Semi | JoinKind::Anti => below(child),
+                JoinKind::Left => Keys::unknown(),
+                // Refused by `Plan::check`, so this is unreachable rather than a decision. Saying
+                // nothing is the sound answer for a plan that should not exist.
+                JoinKind::Right
+                | JoinKind::Full
+                | JoinKind::Mark
+                | JoinKind::Single
+                | JoinKind::Positional => Keys::unknown(),
             }
-            JoinKind::Semi | JoinKind::Anti => below(child),
-            JoinKind::Left => Keys::unknown(),
-            // Refused by `Plan::check`, so this is unreachable rather than a decision. Saying
-            // nothing is the sound answer for a plan that should not exist.
-            JoinKind::Right
-            | JoinKind::Full
-            | JoinKind::Mark
-            | JoinKind::Single
-            | JoinKind::Positional => Keys::unknown(),
-        },
-        Node::CrossProduct { left, right } => below(left).product(&below(right)),
-
+        } else if let Some(logical::CrossProduct { left, right }) =
+            matched_relation.downcast_ref::<logical::CrossProduct>().copied()
+        {
+            below(left).product(&below(right))
+        } else
         // A materialisation produces what the query reading it produces.
-        Node::MaterializedCte { body, .. } => below(body),
-
+        if let Some(logical::MaterializedCte { body, .. }) =
+            matched_relation.downcast_ref::<logical::MaterializedCte>().copied()
+        {
+            below(body)
+        } else
         // Nothing is stored that would let a leaf claim a key. `PRIMARY KEY` parses and the catalog
         // does not keep it, so a scan claiming one would be claiming it from the spelling of the
         // DDL rather than from anything enforced. This is the first thing P1 should change and the
         // second checklist item there is what changes it.
-        Node::Get { .. }
-        | Node::Values { .. }
-        | Node::TableFunction { .. }
-        | Node::LateralFunction { .. }
-        | Node::Fetch { .. }
-        | Node::TableFetch { .. }
-        | Node::CteScan { .. }
-        | Node::Consistent { .. }
-        | Node::DependentJoin { .. } => Keys::unknown(),
+        {
+            Keys::unknown()
+        }
     }
 }
 
@@ -494,11 +540,12 @@ fn at_most_u32(position: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use crate::operators as logical;
     use brew_common::{Field, LogicalType, Value};
 
     use super::{Keys, keys_of};
-    use crate::node::{Bound, JoinKind, Node};
     use crate::plan::Plan;
+    use crate::types::{Bound, JoinKind};
     use brew_expr::{ColumnBinding, CompareOp, Expr};
 
     /// A scan of two integer columns bound against `index`.
@@ -508,7 +555,7 @@ mod tests {
             Field::new("b", LogicalType::Integer),
         ]);
         let name = plan.intern("t");
-        plan.add_node(Node::Get {
+        plan.add_node(logical::Get {
             catalog: name,
             schema: name,
             table: name,
@@ -537,7 +584,7 @@ mod tests {
         let group = column(&mut plan, 0, 0);
         let groups = plan.add_expr_list(&[group]);
         let empty = plan.add_expr_list(&[]);
-        let node = plan.add_node(Node::Aggregate { input, index: 1, groups, aggregates: empty });
+        let node = plan.add_node(logical::Aggregate { input, index: 1, groups, aggregates: empty });
         plan.set_root(node);
         assert_eq!(root(&plan).sets(), [vec![ColumnBinding::new(1, 0)]]);
     }
@@ -550,7 +597,7 @@ mod tests {
         let input = scan(&mut plan, 0);
         let empty = plan.add_expr_list(&[]);
         let node =
-            plan.add_node(Node::Aggregate { input, index: 1, groups: empty, aggregates: empty });
+            plan.add_node(logical::Aggregate { input, index: 1, groups: empty, aggregates: empty });
         plan.set_root(node);
         assert!(root(&plan).at_most_one_row());
     }
@@ -575,14 +622,14 @@ mod tests {
         let b = column(&mut plan, 0, 1);
         let groups = plan.add_expr_list(&[a, b]);
         let empty = plan.add_expr_list(&[]);
-        let agg = plan.add_node(Node::Aggregate { input, index: 1, groups, aggregates: empty });
+        let agg = plan.add_node(logical::Aggregate { input, index: 1, groups, aggregates: empty });
         let left = column(&mut plan, 1, 0);
         let one = plan.add_constant(Value::Integer(1));
         let predicate = plan.add_expr(
             Expr::Compare { op: CompareOp::Equal, left, right: one },
             LogicalType::Boolean,
         );
-        let filter = plan.add_node(Node::Filter { input: agg, predicate });
+        let filter = plan.add_node(logical::Filter { input: agg, predicate });
         plan.set_root(filter);
         let all = keys_of(&plan);
         assert_eq!(
@@ -609,12 +656,16 @@ mod tests {
             Expr::Compare { op: CompareOp::Equal, left, right: one },
             LogicalType::Boolean,
         );
-        let filter = plan.add_node(Node::Filter { input, predicate });
+        let filter = plan.add_node(logical::Filter { input, predicate });
         let group = column(&mut plan, 0, 0);
         let groups = plan.add_expr_list(&[group]);
         let empty = plan.add_expr_list(&[]);
-        let node =
-            plan.add_node(Node::Aggregate { input: filter, index: 1, groups, aggregates: empty });
+        let node = plan.add_node(logical::Aggregate {
+            input: filter,
+            index: 1,
+            groups,
+            aggregates: empty,
+        });
         plan.set_root(node);
         assert!(root(&plan).at_most_one_row());
     }
@@ -626,14 +677,14 @@ mod tests {
         let a = column(&mut plan, 0, 0);
         let groups = plan.add_expr_list(&[a]);
         let empty = plan.add_expr_list(&[]);
-        let agg = plan.add_node(Node::Aggregate { input, index: 1, groups, aggregates: empty });
+        let agg = plan.add_node(logical::Aggregate { input, index: 1, groups, aggregates: empty });
         let left = column(&mut plan, 1, 0);
         let one = plan.add_constant(Value::Integer(1));
         let predicate = plan.add_expr(
             Expr::Compare { op: CompareOp::Equal, left, right: one },
             LogicalType::Boolean,
         );
-        let filter = plan.add_node(Node::Filter { input: agg, predicate });
+        let filter = plan.add_node(logical::Filter { input: agg, predicate });
         plan.set_root(filter);
         assert!(root(&plan).at_most_one_row());
     }
@@ -645,7 +696,7 @@ mod tests {
         let a = column(&mut plan, 0, 0);
         let groups = plan.add_expr_list(&[a]);
         let empty = plan.add_expr_list(&[]);
-        let agg = plan.add_node(Node::Aggregate { input, index: 1, groups, aggregates: empty });
+        let agg = plan.add_node(logical::Aggregate { input, index: 1, groups, aggregates: empty });
         let mut arms = Vec::new();
         for value in [1i32, 2] {
             let left = column(&mut plan, 1, 0);
@@ -660,7 +711,7 @@ mod tests {
             Expr::Conjunction { op: crate::ConjunctionOp::Or, children },
             LogicalType::Boolean,
         );
-        let filter = plan.add_node(Node::Filter { input: agg, predicate });
+        let filter = plan.add_node(logical::Filter { input: agg, predicate });
         plan.set_root(filter);
         let keys = root(&plan);
         assert_eq!(keys.constants().count(), 0);
@@ -678,12 +729,13 @@ mod tests {
             let group = column(&mut plan, 0, 0);
             let groups = plan.add_expr_list(&[group]);
             let empty = plan.add_expr_list(&[]);
-            let agg = plan.add_node(Node::Aggregate { input, index: 1, groups, aggregates: empty });
+            let agg =
+                plan.add_node(logical::Aggregate { input, index: 1, groups, aggregates: empty });
             let passed = column(&mut plan, 1, kept);
             let exprs = plan.add_expr_list(&[passed]);
             let name = plan.intern("x");
             let names = plan.add_name_list(&[name]);
-            let node = plan.add_node(Node::Project { input: agg, index: 2, exprs, names });
+            let node = plan.add_node(logical::Project { input: agg, index: 2, exprs, names });
             plan.set_root(node);
             assert_eq!(root(&plan).sets().len(), expected, "keeping column {kept}");
         }
@@ -700,7 +752,7 @@ mod tests {
         let left_group = column(&mut plan, 0, 0);
         let left_groups = plan.add_expr_list(&[left_group]);
         let empty = plan.add_expr_list(&[]);
-        let left = plan.add_node(Node::Aggregate {
+        let left = plan.add_node(logical::Aggregate {
             input: left_scan,
             index: 1,
             groups: left_groups,
@@ -709,7 +761,7 @@ mod tests {
         let right_scan = scan(&mut plan, 2);
         let right_group = column(&mut plan, 2, 0);
         let right_groups = plan.add_expr_list(&[right_group]);
-        let right = plan.add_node(Node::Aggregate {
+        let right = plan.add_node(logical::Aggregate {
             input: right_scan,
             index: 3,
             groups: right_groups,
@@ -722,12 +774,12 @@ mod tests {
             LogicalType::Boolean,
         );
         let conditions = plan.add_expr_list(&[condition]);
-        let node = plan.add_node(Node::Join {
+        let node = plan.add_node(logical::Join {
             left,
             right,
             kind: JoinKind::Inner,
             conditions,
-            build: crate::node::BuildSide::Right,
+            build: crate::types::BuildSide::Right,
         });
         plan.set_root(node);
         let keys = root(&plan);
@@ -742,19 +794,19 @@ mod tests {
         let group = column(&mut plan, 0, 0);
         let groups = plan.add_expr_list(&[group]);
         let empty = plan.add_expr_list(&[]);
-        let left = plan.add_node(Node::Aggregate {
+        let left = plan.add_node(logical::Aggregate {
             input: left_scan,
             index: 1,
             groups,
             aggregates: empty,
         });
         let right = scan(&mut plan, 2);
-        let node = plan.add_node(Node::Join {
+        let node = plan.add_node(logical::Join {
             left,
             right,
             kind: JoinKind::Left,
             conditions: empty,
-            build: crate::node::BuildSide::Right,
+            build: crate::types::BuildSide::Right,
         });
         plan.set_root(node);
         assert!(root(&plan).is_empty());
@@ -765,17 +817,17 @@ mod tests {
         let mut plan = Plan::new();
         let input = scan(&mut plan, 0);
         let empty = plan.add_expr_list(&[]);
-        let node = plan.add_node(Node::Distinct { input, on: empty });
+        let node = plan.add_node(logical::Distinct { input, on: empty });
         plan.set_root(node);
         assert!(root(&plan).row());
 
         let mut plan = Plan::new();
         let left = scan(&mut plan, 0);
         let right = scan(&mut plan, 1);
-        let node = plan.add_node(Node::SetOp {
+        let node = plan.add_node(logical::SetOp {
             left,
             right,
-            kind: crate::node::SetOpKind::Union,
+            kind: crate::types::SetOpKind::Union,
             all: true,
             index: 2,
         });
@@ -788,7 +840,7 @@ mod tests {
         let mut plan = Plan::new();
         let input = scan(&mut plan, 0);
         let node =
-            plan.add_node(Node::Limit { input, count: Bound::Rows(1), offset: Bound::Rows(0) });
+            plan.add_node(logical::Limit { input, count: Bound::Rows(1), offset: Bound::Rows(0) });
         plan.set_root(node);
         assert!(root(&plan).at_most_one_row());
     }

@@ -21,7 +21,7 @@
 //! aggregate and the aggregate stays.
 //!
 //! It also stops at a join, a cross product and a set operation, for a reason that is about spelling
-//! rather than about semantics. An empty relation here is a `Node::Values`, which binds its columns
+//! rather than about semantics. An empty relation here is a `brew_plan::operators::Values`, which binds its columns
 //! to one table index, and those three produce columns bound to two of them or to an index of their
 //! own that is not either side's. Replacing one would mean rewriting every binding above it, so an
 //! empty side of a join is left as an empty side of a join, which the executor already handles by
@@ -41,7 +41,8 @@
 //! left in it is not rebuilt, which is where the binary does it too.
 
 use brew_common::{Field, Result};
-use brew_plan::{Bound, Expr, ExprRef, Node, NodeRef, Plan, Share, Slice};
+use brew_plan::operators as logical;
+use brew_plan::{Bound, Expr, ExprRef, NodeRef, Plan, Share, Slice};
 
 use crate::pass::{Context, Pass};
 
@@ -78,10 +79,14 @@ fn walk(plan: &mut Plan, at: NodeRef) {
         && let Some((index, columns)) = columns_of(plan, at)
     {
         let rows = plan.add_rows(&[]);
-        *plan.node_mut(at) = Node::Values { index, columns, rows };
+        plan.replace_node(
+            at,
+            Box::new(logical::Values { index, columns, rows })
+                as Box<dyn brew_plan::LogicalOperator>,
+        );
         return;
     }
-    for child in plan.node(at).children().into_iter().flatten() {
+    for child in plan.node(at).inputs() {
         walk(plan, child);
     }
 }
@@ -92,9 +97,14 @@ fn walk(plan: &mut Plan, at: NodeRef) {
 /// `VALUES` that prints the same, which costs a slot per run and, more to the point, is a pass that
 /// keeps finding work on a plan it has already finished with.
 fn already_empty(plan: &Plan, at: NodeRef) -> bool {
-    match *plan.node(at) {
-        Node::Values { rows, .. } => plan.row_list(rows).is_empty(),
-        _ => false,
+    {
+        if let Some(logical::Values { rows, .. }) =
+            (plan.node(at)).downcast_ref::<logical::Values>().copied()
+        {
+            plan.row_list(rows).is_empty()
+        } else {
+            false
+        }
     }
 }
 
@@ -103,21 +113,54 @@ fn already_empty(plan: &Plan, at: NodeRef) -> bool {
 /// Only the operators that pass their input through recurse. Everything else answers false, which
 /// for a group by is the rule and not a missing case.
 fn empty(plan: &Plan, at: NodeRef) -> bool {
-    match *plan.node(at) {
-        Node::Values { rows, .. } => plan.row_list(rows).is_empty(),
-        Node::Filter { input, predicate } => never(plan, predicate) || empty(plan, input),
-        Node::Limit { input, count, .. } => count == Bound::Rows(0) || empty(plan, input),
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Values { rows, .. }) =
+            matched_relation.downcast_ref::<logical::Values>().copied()
+        {
+            plan.row_list(rows).is_empty()
+        } else if let Some(logical::Filter { input, predicate }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            never(plan, predicate) || empty(plan, input)
+        } else if let Some(logical::Limit { input, count, .. }) =
+            matched_relation.downcast_ref::<logical::Limit>().copied()
+        {
+            count == Bound::Rows(0) || empty(plan, input)
+        } else
         // A zero share of anything is nothing, which is the same rule one line up. A share read
         // off the rows is not nought as far as anybody here knows, so it falls through to the
         // input the way any other share does.
-        Node::LimitPercent { input, percent, .. } => {
+        if let Some(logical::LimitPercent { input, percent, .. }) =
+            matched_relation.downcast_ref::<logical::LimitPercent>().copied()
+        {
             percent == Share::Percent(0.0) || empty(plan, input)
-        }
-        Node::TopN { input, count, .. } => count == 0 || empty(plan, input),
-        Node::Sort { input, .. } | Node::Distinct { input, .. } | Node::Project { input, .. } => {
+        } else if let Some(logical::TopN { input, count, .. }) =
+            matched_relation.downcast_ref::<logical::TopN>().copied()
+        {
+            count == 0 || empty(plan, input)
+        } else if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::Sort>()
+            .copied()
+            .map(|logical::Sort { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Distinct>()
+                    .copied()
+                    .map(|logical::Distinct { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Project>()
+                    .copied()
+                    .map(|logical::Project { input, .. }| (input,))
+            })
+        {
             empty(plan, input)
+        } else {
+            false
         }
-        _ => false,
     }
 }
 
@@ -140,30 +183,90 @@ fn never(plan: &Plan, predicate: ExprRef) -> bool {
 /// aggregate, and that would change what `EXPLAIN` prints for a plan the pass had nothing else to do
 /// to, so it is refused here rather than guessed at.
 fn columns_of(plan: &mut Plan, at: NodeRef) -> Option<(u32, Slice)> {
-    match *plan.node(at) {
-        Node::Get { index, columns, .. }
-        | Node::Values { index, columns, .. }
-        | Node::TableFunction { index, columns, .. } => Some((index, columns)),
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some((columns, index)) = matched_relation
+            .downcast_ref::<logical::Get>()
+            .copied()
+            .map(|logical::Get { index, columns, .. }| (columns, index))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Values>()
+                    .copied()
+                    .map(|logical::Values { index, columns, .. }| (columns, index))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TableFunction>()
+                    .copied()
+                    .map(|logical::TableFunction { index, columns, .. }| (columns, index))
+            })
+        {
+            Some((index, columns))
+        } else
         // A projection carries its names, so the fields can be read off the names and the types the
         // binder already worked out for the expressions.
-        Node::Project { index, exprs, names, .. } => {
-            let exprs = plan.expr_list(exprs).to_vec();
-            let names = plan.name_list(names).to_vec();
-            let fields: Vec<Field> = exprs
-                .iter()
-                .zip(names)
-                .map(|(&expr, name)| Field::new(plan.string(name), plan.expr_type(expr).clone()))
-                .collect();
-            Some((index, plan.add_fields(&fields)))
+        if let Some(logical::Project { index, exprs, names, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            {
+                let exprs = plan.expr_list(exprs).to_vec();
+                let names = plan.name_list(names).to_vec();
+                let fields: Vec<Field> = exprs
+                    .iter()
+                    .zip(names)
+                    .map(|(&expr, name)| {
+                        Field::new(plan.string(name), plan.expr_type(expr).clone())
+                    })
+                    .collect();
+                Some((index, plan.add_fields(&fields)))
+            }
+        } else if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::Filter>()
+            .copied()
+            .map(|logical::Filter { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Sort>()
+                    .copied()
+                    .map(|logical::Sort { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Limit>()
+                    .copied()
+                    .map(|logical::Limit { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LimitPercent>()
+                    .copied()
+                    .map(|logical::LimitPercent { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LimitTies>()
+                    .copied()
+                    .map(|logical::LimitTies { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TopN>()
+                    .copied()
+                    .map(|logical::TopN { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Distinct>()
+                    .copied()
+                    .map(|logical::Distinct { input, .. }| (input,))
+            })
+        {
+            columns_of(plan, input)
+        } else {
+            None
         }
-        Node::Filter { input, .. }
-        | Node::Sort { input, .. }
-        | Node::Limit { input, .. }
-        | Node::LimitPercent { input, .. }
-        | Node::LimitTies { input, .. }
-        | Node::TopN { input, .. }
-        | Node::Distinct { input, .. } => columns_of(plan, input),
-        _ => None,
     }
 }
 

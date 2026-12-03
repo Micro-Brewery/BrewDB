@@ -60,8 +60,9 @@
 //! Then the children, and for a node with two inputs the side that runs first is walked first, so
 //! the ids go in the order the work happens rather than in the order the tree prints.
 
-use crate::node::{BuildSide, Node};
+use crate::operators as logical;
 use crate::plan::Plan;
+use crate::types::BuildSide;
 use crate::{NodeRef, OperatorRef, PipelineRef};
 
 /// What a plan runs as.
@@ -265,33 +266,81 @@ impl Shape {
         into: Option<OperatorRef>,
     ) {
         let operator = self.number(into);
-        match *plan.node(node) {
-            Node::Aggregate { input, .. }
-            | Node::Window { input, .. }
-            | Node::Sort { input, .. }
-            | Node::TopN { input, .. }
+        {
+            let matched_relation = plan.node(node);
             // A share of the input is not known until the input has ended, so this holds its rows
             // and is a sink, where a plain limit hands each chunk on and stays in the pipeline.
-            | Node::LimitPercent { input, .. }
-            | Node::Distinct { input, .. } => {
-                let below = self.fresh();
-                self.waits_on(pipeline, below);
-                self.of[node as usize] = Some(Placed { operator, gathered: None, pipeline: below });
-                self.walk(plan, input, below, Some(operator));
-            }
+            if let Some((input,)) = matched_relation
+                .downcast_ref::<logical::Aggregate>()
+                .copied()
+                .map(|logical::Aggregate { input, .. }| (input,))
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::Window>()
+                        .copied()
+                        .map(|logical::Window { input, .. }| (input,))
+                })
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::Sort>()
+                        .copied()
+                        .map(|logical::Sort { input, .. }| (input,))
+                })
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::TopN>()
+                        .copied()
+                        .map(|logical::TopN { input, .. }| (input,))
+                })
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::LimitPercent>()
+                        .copied()
+                        .map(|logical::LimitPercent { input, .. }| (input,))
+                })
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::Distinct>()
+                        .copied()
+                        .map(|logical::Distinct { input, .. }| (input,))
+                })
+            {
+                {
+                    let below = self.fresh();
+                    self.waits_on(pipeline, below);
+                    self.of[node as usize] =
+                        Some(Placed { operator, gathered: None, pipeline: below });
+                    self.walk(plan, input, below, Some(operator));
+                }
+            } else
             // Which side a join holds is the plan's own flag, written by `brew_optimizer`'s `sides` pass
             // from an estimate of how many rows each input produces, and the builder reads that
             // same flag. Assuming the right side here would put the pipelines and the edges on the
             // wrong sides of every join the pass turned around, and the edges are the thing a
             // reader checks an operator's input against.
-            Node::Join { left, right, build, .. } => {
-                let (held, driving) =
-                    if build == BuildSide::Left { (left, right) } else { (right, left) };
-                self.two(plan, node, operator, pipeline, held, driving);
-            }
-            Node::DependentJoin { left, right, .. } | Node::SetOp { left, right, .. } => {
-                self.two(plan, node, operator, pipeline, right, left);
-            }
+            if let Some(logical::Join { left, right, build, .. }) =
+                matched_relation.downcast_ref::<logical::Join>().copied()
+            {
+                {
+                    let (held, driving) =
+                        if build == BuildSide::Left { (left, right) } else { (right, left) };
+                    self.two(plan, node, operator, pipeline, held, driving);
+                }
+            } else if let Some((left, right)) = matched_relation
+                .downcast_ref::<logical::DependentJoin>()
+                .copied()
+                .map(|logical::DependentJoin { left, right, .. }| (left, right))
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::SetOp>()
+                        .copied()
+                        .map(|logical::SetOp { left, right, .. }| (left, right))
+                })
+            {
+                {
+                    self.two(plan, node, operator, pipeline, right, left);
+                }
+            } else
             // The definition is held whole and the body reads it, so the node is the sink of the
             // pipeline that fills it, the same way a sort is the sink of the pipeline under it. The
             // body stays where the parent is, because it produces into the parent a chunk at a time
@@ -302,79 +351,104 @@ impl Shape {
             // it is that pipeline which cannot start until the rows exist. A body that reads the
             // name nowhere waits for nothing, which is the shape of a materialisation the optimizer
             // is about to drop.
-            Node::MaterializedCte { definition, body, cte, .. } => {
-                // Its rows go nowhere. It is filled by its definition and read back by the scans
-                // of its name, so nothing above it ever sees a row of it, and naming the node it
-                // hangs under would claim rows that the body produced and this never handed on.
-                // That makes it a second operator with nothing above it, which is what it is.
-                self.consumes[operator as usize] = None;
-                let filling = self.fresh();
-                self.of[node as usize] =
-                    Some(Placed { operator, gathered: None, pipeline: filling });
-                self.walk(plan, definition, filling, Some(operator));
-                self.holding.push((cte, filling));
-                // The body produces the answer a chunk at a time and the node it hangs under never
-                // sees those rows, so what consumes them is whatever consumes this node.
-                self.walk(plan, body, pipeline, into);
-                self.holding.pop();
-            }
+            if let Some(logical::MaterializedCte { definition, body, cte, .. }) =
+                matched_relation.downcast_ref::<logical::MaterializedCte>().copied()
+            {
+                {
+                    // Its rows go nowhere. It is filled by its definition and read back by the scans
+                    // of its name, so nothing above it ever sees a row of it, and naming the node it
+                    // hangs under would claim rows that the body produced and this never handed on.
+                    // That makes it a second operator with nothing above it, which is what it is.
+                    self.consumes[operator as usize] = None;
+                    let filling = self.fresh();
+                    self.of[node as usize] =
+                        Some(Placed { operator, gathered: None, pipeline: filling });
+                    self.walk(plan, definition, filling, Some(operator));
+                    self.holding.push((cte, filling));
+                    // The body produces the answer a chunk at a time and the node it hangs under never
+                    // sees those rows, so what consumes them is whatever consumes this node.
+                    self.walk(plan, body, pipeline, into);
+                    self.holding.pop();
+                }
+            } else
             // The anchor fills the node the way an input fills a sort. The recursive side runs once
             // per round as a query of its own, built from `Shape::under` each time, so nothing here
             // waits for the pipeline it is walked into. It is walked at all so that every node in
             // the plan has an operator to print.
-            Node::RecursiveCte { anchor, recursive, .. } => {
-                let below = self.fresh();
-                self.waits_on(pipeline, below);
-                self.of[node as usize] = Some(Placed { operator, gathered: None, pipeline: below });
-                self.walk(plan, anchor, below, Some(operator));
-                let rounds = self.fresh();
-                self.walk(plan, recursive, rounds, Some(operator));
-            }
-            Node::CteScan { cte, .. } => {
-                self.of[node as usize] = Some(Placed { operator, gathered: None, pipeline });
-                if let Some(&(_, filled)) =
-                    self.holding.iter().rev().find(|&&(held, _)| held == cte)
-                    && !self.waits[pipeline as usize].contains(&filled) {
+            if let Some(logical::RecursiveCte { anchor, recursive, .. }) =
+                matched_relation.downcast_ref::<logical::RecursiveCte>().copied()
+            {
+                {
+                    let below = self.fresh();
+                    self.waits_on(pipeline, below);
+                    self.of[node as usize] =
+                        Some(Placed { operator, gathered: None, pipeline: below });
+                    self.walk(plan, anchor, below, Some(operator));
+                    let rounds = self.fresh();
+                    self.walk(plan, recursive, rounds, Some(operator));
+                }
+            } else if let Some(logical::CteScan { cte, .. }) =
+                matched_relation.downcast_ref::<logical::CteScan>().copied()
+            {
+                {
+                    self.of[node as usize] = Some(Placed { operator, gathered: None, pipeline });
+                    if let Some(&(_, filled)) =
+                        self.holding.iter().rev().find(|&&(held, _)| held == cte)
+                        && !self.waits[pipeline as usize].contains(&filled)
+                    {
                         self.waits_on(pipeline, filled);
                     }
-            }
+                }
+            } else
             // Every relation is a pipeline of its own ending in the node, which is the sink of all
             // of them and then the source of the one row it answers with. A relation's pipeline
             // waits for its children's, because its rows are checked against the keys they kept as
             // they arrive, or for its parent's where it trails it, and the node waits for every one
             // of them.
-            Node::Consistent { reducer, .. } => {
-                self.of[node as usize] = Some(Placed { operator, gathered: None, pipeline });
-                let tree = plan.reducer(reducer);
-                let mut filling: Vec<PipelineRef> = Vec::with_capacity(tree.leaves.len());
-                for (at, leaf) in tree.leaves.iter().enumerate() {
-                    let own = self.fresh();
-                    let at = u32::try_from(at).unwrap_or(u32::MAX);
-                    for (child, _) in tree.children(at).filter(|&(child, _)| child < at) {
-                        self.waits_on(own, filling[child as usize]);
+            if let Some(logical::Consistent { reducer, .. }) =
+                matched_relation.downcast_ref::<logical::Consistent>().copied()
+            {
+                {
+                    self.of[node as usize] = Some(Placed { operator, gathered: None, pipeline });
+                    let tree = plan.reducer(reducer);
+                    let mut filling: Vec<PipelineRef> = Vec::with_capacity(tree.leaves.len());
+                    for (at, leaf) in tree.leaves.iter().enumerate() {
+                        let own = self.fresh();
+                        let at = u32::try_from(at).unwrap_or(u32::MAX);
+                        for (child, _) in tree.children(at).filter(|&(child, _)| child < at) {
+                            self.waits_on(own, filling[child as usize]);
+                        }
+                        // One that trails its parent is read against the keys the parent kept.
+                        if let Some(edge) = leaf.parent.filter(|_| tree.trailing(at)) {
+                            self.waits_on(own, filling[edge.leaf as usize]);
+                        }
+                        self.waits_on(pipeline, own);
+                        self.walk(plan, leaf.input, own, Some(operator));
+                        filling.push(own);
                     }
-                    // One that trails its parent is read against the keys the parent kept.
-                    if let Some(edge) = leaf.parent.filter(|_| tree.trailing(at)) {
-                        self.waits_on(own, filling[edge.leaf as usize]);
-                    }
-                    self.waits_on(pipeline, own);
-                    self.walk(plan, leaf.input, own, Some(operator));
-                    filling.push(own);
                 }
-            }
-            Node::CrossProduct { left, right } => {
-                let gathered = self.number(Some(operator));
-                let aside = self.fresh();
-                self.waits_on(pipeline, aside);
-                self.of[node as usize] =
-                    Some(Placed { operator, gathered: Some(gathered), pipeline });
-                self.walk(plan, right, aside, Some(gathered));
-                self.walk(plan, left, pipeline, Some(operator));
-            }
-            ref other => {
-                self.of[node as usize] = Some(Placed { operator, gathered: None, pipeline });
-                for child in other.children().into_iter().flatten() {
-                    self.walk(plan, child, pipeline, Some(operator));
+            } else if let Some(logical::CrossProduct { left, right }) =
+                matched_relation.downcast_ref::<logical::CrossProduct>().copied()
+            {
+                {
+                    let gathered = self.number(Some(operator));
+                    let aside = self.fresh();
+                    self.waits_on(pipeline, aside);
+                    self.of[node as usize] =
+                        Some(Placed { operator, gathered: Some(gathered), pipeline });
+                    self.walk(plan, right, aside, Some(gathered));
+                    self.walk(plan, left, pipeline, Some(operator));
+                }
+            } else {
+                {
+                    let other = matched_relation;
+                    {
+                        self.of[node as usize] =
+                            Some(Placed { operator, gathered: None, pipeline });
+                        for child in other.inputs() {
+                            self.walk(plan, child, pipeline, Some(operator));
+                        }
+                    }
                 }
             }
         }
@@ -430,7 +504,7 @@ mod tests {
             "  Get memory.main.l AS l #0 [a::INTEGER]\n",
             "  Get memory.main.r AS r #1 [a::INTEGER]\n",
         ));
-        let [left, right] = plan.node(plan.root()).children();
+        let (left, right) = (plan.node(plan.root()).input(0), plan.node(plan.root()).input(1));
         assert_eq!(shape.pipelines(), 3);
         assert_eq!(shape.pipeline(right.unwrap()), 1, "the gathered side runs first");
         assert_eq!(shape.pipeline(left.unwrap()), 2, "the probing side is the second");
@@ -446,7 +520,7 @@ mod tests {
             "  Get memory.main.l AS l #0 [a::INTEGER]\n",
             "  Get memory.main.r AS r #1 [a::INTEGER]\n",
         ));
-        let [left, right] = plan.node(plan.root()).children();
+        let (left, right) = (plan.node(plan.root()).input(0), plan.node(plan.root()).input(1));
         let (left, right) = (left.unwrap(), right.unwrap());
         assert_eq!(shape.pipeline(left), 1, "the side the flag names is the gathered one");
         assert_eq!(shape.pipeline(right), 2, "so the right side is the one that probes");
@@ -463,7 +537,7 @@ mod tests {
             "  Get memory.main.l AS l #0 [a::INTEGER]\n",
             "  Get memory.main.r AS r #1 [a::INTEGER]\n",
         ));
-        let [left, right] = plan.node(plan.root()).children();
+        let (left, right) = (plan.node(plan.root()).input(0), plan.node(plan.root()).input(1));
         assert_eq!(shape.pipelines(), 2);
         assert_eq!(shape.pipeline(plan.root()), 0, "the product streams");
         assert_eq!(shape.pipeline(left.unwrap()), 0, "and so does the side it streams");
@@ -479,7 +553,7 @@ mod tests {
             "  Project #2 [#1.0::INTEGER AS a]\n",
             "    CteScan c @0 #1 [a::INTEGER]\n",
         ));
-        let [definition, body] = plan.node(plan.root()).children();
+        let (definition, body) = (plan.node(plan.root()).input(0), plan.node(plan.root()).input(1));
         assert_eq!(shape.pipelines(), 2);
         assert_eq!(shape.pipeline(plan.root()), 1, "the node is what the definition fills");
         assert_eq!(shape.pipeline(definition.unwrap()), 1, "and the definition is under it");
@@ -499,7 +573,7 @@ mod tests {
         assert_eq!(shape.waits_for(0), [2], "the answer waits for the sort");
         assert_eq!(shape.waits_for(2), [1], "and the sort waits for the rows it reads");
         assert!(shape.waits_for(1).is_empty(), "which wait for nothing");
-        let [_, body] = plan.node(plan.root()).children();
+        let (_, body) = (plan.node(plan.root()).input(0), plan.node(plan.root()).input(1));
         assert_eq!(shape.pipeline(body.unwrap()), 2);
     }
 
@@ -539,8 +613,8 @@ mod tests {
             "  Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
             "    Get memory.main.t AS t #0 [a::INTEGER]\n",
         ));
-        let filter = plan.node(plan.root()).children()[0].unwrap();
-        let get = plan.node(filter).children()[0].unwrap();
+        let filter = plan.node(plan.root()).input(0).unwrap();
+        let get = plan.node(filter).input(0).unwrap();
         assert_eq!(shape.operator(plan.root()), 0);
         assert_eq!(shape.operator(filter), 1);
         assert_eq!(shape.operator(get), 2);
@@ -555,7 +629,7 @@ mod tests {
             "  Get memory.main.l AS l #0 [a::INTEGER]\n",
             "  Get memory.main.r AS r #1 [a::INTEGER]\n",
         ));
-        let [left, right] = plan.node(plan.root()).children();
+        let (left, right) = (plan.node(plan.root()).input(0), plan.node(plan.root()).input(1));
         assert_eq!(shape.operator(plan.root()), 0);
         assert_eq!(shape.gathered(plan.root()), Some(1), "the gather is an operator of its own");
         assert_eq!(shape.operator(right.unwrap()), 2, "the side that has to finish first");

@@ -38,52 +38,53 @@
 //!
 //! # Why an arena
 //!
-//! Nodes, expressions and their lists all live in flat vectors and refer to each other by `u32`
+//! Logical operators live in typed contiguous pools; expressions and lists live in flat vectors.
+//! They refer to each other by `u32`
 //! index, the same shape [`brew_parser::Ast`](https://docs.rs/brew-parser) uses. A plan is rewritten
 //! many times by `docs/specs/09-optimizer.md`'s fixed pass sequence, and a rewrite of a boxed tree is a
 //! traversal that allocates at every node. It also makes a plan one owned value that clones with
-//! three memcpys, which is what lets a pass be a pure function from plan to plan without that
+//! contiguous copies per operator type, which is what lets a pass be a pure function from plan to plan without that
 //! being expensive.
 //!
 //! The cost is that a reference is a number and a number can point at the wrong thing.
 //! [`Plan::validate`] is the answer to that, and it is what section 9.1 means by the invariant
 //! every pass has to preserve.
 //!
-//! # What is not here yet
-//!
-//! Subquery expressions, correlated references, `UNNEST`, lambdas, prepared statement parameters,
-//! and everything on the write side. The M0 transformer cannot produce any
-//! of them, so a representation for them here would be a representation nothing has ever
-//! constructed, which is a representation that is wrong in a way nobody finds out about. Neither
-//! [`Expr`] nor [`Node`] is `#[non_exhaustive]`, which is deliberate: adding a plan node should
-//! stop the build in every optimizer pass that has to decide what to do about it.
+//! Concrete relations implement [`LogicalOperator`]. Common traversal, validation, output bindings,
+//! expression access and EXPLAIN use that contract; semantic rules inspect concrete relation types.
+//! Execution algorithms and mutable execution state belong to the physical layer.
 
 #![forbid(unsafe_code)]
 
+mod arena;
 pub mod explain;
-mod node;
+mod expressions;
+mod operator;
+pub mod operators;
 mod parse;
 mod plan;
 mod print;
 mod reducer;
 mod rid;
+mod schema;
 mod seams;
 mod shape;
+mod types;
 mod unique;
 
 pub use brew_expr::{
     Arm, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, GENERATED, Slice, SortKey, StrRef,
     ValueRef, incorrect_generated,
 };
-pub use node::{
-    Bound, BuildSide, JoinKind, Node, SetOpKind, Share, WindowBound, WindowExclude, WindowFrame,
-    WindowUnit,
-};
 pub use plan::{Plan, Watched};
 pub use reducer::{Edge, Extreme, Key, Leaf, Reducer};
 pub use rid::{Carried, rids_of};
 pub use seams::seams_of;
 pub use shape::{ROOT, Shape};
+pub use types::{
+    Bound, BuildSide, JoinKind, SetOpKind, Share, WindowBound, WindowExclude, WindowFrame,
+    WindowUnit,
+};
 pub use unique::{Keys, keys_of};
 
 /// A reference to a node in [`Plan`]'s node arena.
@@ -94,3 +95,6 @@ pub type OperatorRef = u32;
 
 /// One pipeline of a plan, numbered from the root's outwards by [`Shape`].
 pub type PipelineRef = u32;
+
+pub use arena::InsertOperator;
+pub use operator::{ExpressionRoot, ExpressionScope, LogicalOperator};

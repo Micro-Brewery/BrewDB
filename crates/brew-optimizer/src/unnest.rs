@@ -6,12 +6,13 @@
 //! Scalar aggregates add equality keys directly to their grouping or join against a distinct outer-key domain for arbitrary predicates, so the inner input is still scanned and aggregated once rather than once per outer row.
 //! A correlated side whose shape no rule recognises is refused here and the message names that shape, because this is the last point at which the plan still looks like what someone wrote.
 
+use brew_plan::operators as logical;
 use std::collections::HashMap;
 
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_plan::{
-    Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, Node,
-    NodeRef, Plan,
+    Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef,
+    Plan,
 };
 
 use crate::domain;
@@ -39,22 +40,23 @@ pub fn lower(plan: &mut Plan) -> Result<()> {
 /// there to be found and named. Execution keeps a guard of its own, but by then the only thing left
 /// to say is that a node arrived which should not have.
 fn refused(plan: &Plan, at: NodeRef) -> Result<()> {
-    if let Node::DependentJoin { left, right, .. } = *plan.node(at) {
+    if let Some(logical::DependentJoin { left, right, .. }) =
+        (plan.node(at)).downcast_ref::<logical::DependentJoin>().copied()
+    {
         let outer = produced(plan, left);
         let what = domain::unsupported(plan, right, &outer)
             .unwrap_or_else(|| "a correlated subquery of this shape".to_owned());
         return Err(Error::not_implemented(what));
     }
-    for child in plan.node(at).children().into_iter().flatten() {
+    for child in plan.node(at).inputs() {
         refused(plan, child)?;
     }
     Ok(())
 }
 
 fn rewrite(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
-    let Node::DependentJoin { left, right, kind, conditions } = *plan.node(at) else {
-        return None;
-    };
+    let logical::DependentJoin { left, right, kind, conditions } =
+        (plan.node(at)).downcast_ref::<logical::DependentJoin>().copied()?;
     if let Some(join) = exists(plan, left, right, kind, conditions) {
         return Some(join);
     }
@@ -95,12 +97,10 @@ fn scalar_correlated_filter(
     kind: JoinKind,
     conditions: brew_plan::Slice,
 ) -> Option<NodeRef> {
-    let Node::Project { input: filtered, index, exprs, names } = *plan.node(right) else {
-        return None;
-    };
-    let Node::Filter { input, predicate } = *plan.node(filtered) else {
-        return None;
-    };
+    let logical::Project { input: filtered, index, exprs, names } =
+        (plan.node(right)).downcast_ref::<logical::Project>().copied()?;
+    let logical::Filter { input, predicate } =
+        (plan.node(filtered)).downcast_ref::<logical::Filter>().copied()?;
 
     let outer = produced(plan, left);
     // The projection becomes the right side of an ordinary join, where a column of the left side is
@@ -186,10 +186,16 @@ fn scalar_correlated_filter(
     let input = make_filter(plan, input, local);
     let exprs = plan.add_expr_list(&projected);
     let names = plan.add_name_list(&projected_names);
-    let right = plan.add_node(Node::Project { input, index, exprs, names });
+    let right = plan.add_node(logical::Project { input, index, exprs, names });
     let all: Vec<ExprRef> = plan.expr_list(conditions).iter().copied().chain(rewritten).collect();
     let conditions = plan.add_expr_list(&all);
-    Some(plan.add_node(Node::Join { left, right, kind, conditions, build: BuildSide::default() }))
+    Some(plan.add_node(logical::Join {
+        left,
+        right,
+        kind,
+        conditions,
+        build: BuildSide::default(),
+    }))
 }
 
 /// Replays a scalar projection over the distinct outer values it reads.
@@ -208,9 +214,8 @@ fn scalar_projection_domain(
     if kind != JoinKind::Single {
         return None;
     }
-    let Node::Project { input, index, exprs, names } = *plan.node(right) else {
-        return None;
-    };
+    let logical::Project { input, index, exprs, names } =
+        (plan.node(right)).downcast_ref::<logical::Project>().copied()?;
     let outer = produced(plan, left);
     if !independent_leaf(plan, input, &outer) {
         return None;
@@ -235,16 +240,16 @@ fn scalar_projection_domain(
     let groups = plan.add_expr_list(&outer_exprs);
     let aggregates = plan.add_expr_list(&[]);
     let domain_input = domain::narrow(plan, left, &outer_keys);
-    let domain = plan.add_node(Node::Aggregate {
+    let domain = plan.add_node(logical::Aggregate {
         input: domain_input,
         index: domain_index,
         groups,
         aggregates,
     });
-    let replay_input = if matches!(plan.node(input), Node::Dummy) {
+    let replay_input = if (plan.node(input)).is::<logical::Dummy>() {
         domain
     } else {
-        plan.add_node(Node::CrossProduct { left: domain, right: input })
+        plan.add_node(logical::CrossProduct { left: domain, right: input })
     };
     let outputs: HashMap<ColumnBinding, usize> =
         outer_keys.iter().copied().enumerate().map(|(position, key)| (key, position)).collect();
@@ -265,7 +270,7 @@ fn scalar_projection_domain(
     let visible = rewritten.len() - outer_exprs.len();
     let exprs = plan.add_expr_list(&rewritten);
     let names = plan.add_name_list(&projected_names);
-    let right = plan.add_node(Node::Project { input: replay_input, index, exprs, names });
+    let right = plan.add_node(logical::Project { input: replay_input, index, exprs, names });
 
     let mut all = plan.expr_list(conditions).to_vec();
     for (position, &outer_expr) in outer_exprs.iter().enumerate() {
@@ -281,7 +286,13 @@ fn scalar_projection_domain(
         ));
     }
     let conditions = plan.add_expr_list(&all);
-    Some(plan.add_node(Node::Join { left, right, kind, conditions, build: BuildSide::default() }))
+    Some(plan.add_node(logical::Join {
+        left,
+        right,
+        kind,
+        conditions,
+        build: BuildSide::default(),
+    }))
 }
 
 /// Evaluates arbitrary correlated existence predicates once over a distinct domain of outer keys.
@@ -294,26 +305,21 @@ fn exists_domain(
     kind: JoinKind,
     conditions: brew_plan::Slice,
 ) -> Option<NodeRef> {
-    let Node::Project { input: limited, index, exprs: marker_exprs, names: marker_names } =
-        *plan.node(right)
-    else {
-        return None;
-    };
+    let logical::Project { input: limited, index, exprs: marker_exprs, names: marker_names } =
+        (plan.node(right)).downcast_ref::<logical::Project>().copied()?;
     let [marker] = plan.expr_list(marker_exprs) else {
         return None;
     };
     let marker = *marker;
-    let Node::Limit { input: selected, count: Bound::Rows(1), offset: Bound::Rows(0) } =
-        *plan.node(limited)
+    let logical::Limit { input: selected, count: Bound::Rows(1), offset: Bound::Rows(0) } =
+        (plan.node(limited)).downcast_ref::<logical::Limit>().copied()?
     else {
         return None;
     };
-    let Node::Project { input: filtered, .. } = *plan.node(selected) else {
-        return None;
-    };
-    let Node::Filter { input, predicate } = *plan.node(filtered) else {
-        return None;
-    };
+    let logical::Project { input: filtered, .. } =
+        (plan.node(selected)).downcast_ref::<logical::Project>().copied()?;
+    let logical::Filter { input, predicate } =
+        (plan.node(filtered)).downcast_ref::<logical::Filter>().copied()?;
 
     let outer = produced(plan, left);
     if relation_correlated(plan, input, &outer) {
@@ -351,7 +357,7 @@ fn exists_domain(
     let groups = plan.add_expr_list(&outer_exprs);
     let aggregates = plan.add_expr_list(&[]);
     let domain_input = domain::narrow(plan, left, &outer_keys);
-    let domain = plan.add_node(Node::Aggregate {
+    let domain = plan.add_node(logical::Aggregate {
         input: domain_input,
         index: domain_index,
         groups,
@@ -366,7 +372,7 @@ fn exists_domain(
         .collect();
     let inner = make_filter(plan, input, local);
     let domain_conditions = plan.add_expr_list(&rewritten);
-    let matches = plan.add_node(Node::Join {
+    let matches = plan.add_node(logical::Join {
         left: domain,
         right: inner,
         kind: JoinKind::Inner,
@@ -387,8 +393,12 @@ fn exists_domain(
     let grouped_index = walk::fresh_index(plan);
     let groups = plan.add_expr_list(&grouped_keys);
     let aggregates = plan.add_expr_list(&[]);
-    let matches =
-        plan.add_node(Node::Aggregate { input: matches, index: grouped_index, groups, aggregates });
+    let matches = plan.add_node(logical::Aggregate {
+        input: matches,
+        index: grouped_index,
+        groups,
+        aggregates,
+    });
 
     let mut projected = vec![marker];
     let mut names = plan.name_list(marker_names).to_vec();
@@ -402,7 +412,7 @@ fn exists_domain(
     }
     let exprs = plan.add_expr_list(&projected);
     let names = plan.add_name_list(&names);
-    let right = plan.add_node(Node::Project { input: matches, index, exprs, names });
+    let right = plan.add_node(logical::Project { input: matches, index, exprs, names });
 
     let mut all = plan.expr_list(conditions).to_vec();
     for (position, &outer_expr) in outer_exprs.iter().enumerate() {
@@ -418,7 +428,13 @@ fn exists_domain(
         ));
     }
     let conditions = plan.add_expr_list(&all);
-    Some(plan.add_node(Node::Join { left, right, kind, conditions, build: BuildSide::default() }))
+    Some(plan.add_node(logical::Join {
+        left,
+        right,
+        kind,
+        conditions,
+        build: BuildSide::default(),
+    }))
 }
 
 /// Decorrelates scalar aggregates whose predicates need more than equality keys.
@@ -437,21 +453,20 @@ fn scalar_aggregate_domain(
     if kind != JoinKind::Single {
         return None;
     }
-    let Node::Project { input: grouped, index, exprs, names } = *plan.node(right) else {
-        return None;
-    };
-    let Node::Aggregate { input: filtered, index: aggregate_index, groups, aggregates } =
-        *plan.node(grouped)
-    else {
-        return None;
-    };
+    let logical::Project { input: grouped, index, exprs, names } =
+        (plan.node(right)).downcast_ref::<logical::Project>().copied()?;
+    let logical::Aggregate { input: filtered, index: aggregate_index, groups, aggregates } =
+        (plan.node(grouped)).downcast_ref::<logical::Aggregate>().copied()?;
 
     let outer = produced(plan, left);
-    let (input, predicate) = match *plan.node(filtered) {
-        Node::Filter { input, predicate } => (input, Some(predicate)),
-        _ if independent_leaf(plan, filtered, &outer) => (filtered, None),
-        _ => return None,
-    };
+    let (input, predicate) =
+        if let Some(filter) = plan.node(filtered).downcast_ref::<logical::Filter>() {
+            (filter.input, Some(filter.predicate))
+        } else if independent_leaf(plan, filtered, &outer) {
+            (filtered, None)
+        } else {
+            return None;
+        };
     if relation_correlated(plan, input, &outer) {
         return None;
     }
@@ -513,7 +528,7 @@ fn scalar_aggregate_domain(
     let domain_groups = plan.add_expr_list(&outer_exprs);
     let no_aggregates = plan.add_expr_list(&[]);
     let domain_input = domain::narrow(plan, left, &outer_keys);
-    let domain = plan.add_node(Node::Aggregate {
+    let domain = plan.add_node(logical::Aggregate {
         input: domain_input,
         index: domain_index,
         groups: domain_groups,
@@ -532,7 +547,7 @@ fn scalar_aggregate_domain(
         (0..carried.len()).map(|position| plan.intern(&format!("__inner_{position}"))).collect();
     let carried = plan.add_expr_list(&carried);
     let carried_names = plan.add_name_list(&carried_names);
-    let inner_input = plan.add_node(Node::Project {
+    let inner_input = plan.add_node(logical::Project {
         input: inner_input,
         index: inner_index,
         exprs: carried,
@@ -563,7 +578,7 @@ fn scalar_aggregate_domain(
     // outer value in it and looks real. A `count(*)` over that invented group answered zero where
     // the answer is NULL. With a group there is nothing to pad, so the join is an inner one. #1013.
     let domain_kind = if original_groups.is_empty() { JoinKind::Left } else { JoinKind::Inner };
-    let joined = plan.add_node(Node::Join {
+    let joined = plan.add_node(logical::Join {
         left: domain,
         right: inner_input,
         kind: domain_kind,
@@ -631,7 +646,7 @@ fn scalar_aggregate_domain(
     }
     let groups = plan.add_expr_list(&grouped_exprs);
     let aggregates = plan.add_expr_list(&calls);
-    let grouped = plan.add_node(Node::Aggregate {
+    let grouped = plan.add_node(logical::Aggregate {
         input: joined,
         index: aggregate_index,
         groups,
@@ -639,7 +654,7 @@ fn scalar_aggregate_domain(
     });
     let exprs = plan.add_expr_list(&projected);
     let names = plan.add_name_list(&projected_names);
-    let right = plan.add_node(Node::Project { input: grouped, index, exprs, names });
+    let right = plan.add_node(logical::Project { input: grouped, index, exprs, names });
 
     let mut all = plan.expr_list(conditions).to_vec();
     for (position, &outer_expr) in outer_exprs.iter().enumerate() {
@@ -658,7 +673,13 @@ fn scalar_aggregate_domain(
         ));
     }
     let conditions = plan.add_expr_list(&all);
-    Some(plan.add_node(Node::Join { left, right, kind, conditions, build: BuildSide::default() }))
+    Some(plan.add_node(logical::Join {
+        left,
+        right,
+        kind,
+        conditions,
+        build: BuildSide::default(),
+    }))
 }
 
 /// Builds the distinct outer-key domain needed by correlated counts.
@@ -683,14 +704,10 @@ fn scalar_count_aggregate(
     if kind != JoinKind::Single {
         return None;
     }
-    let Node::Project { input: grouped, index, exprs, names } = *plan.node(right) else {
-        return None;
-    };
-    let Node::Aggregate { input: filtered, index: aggregate_index, groups, aggregates } =
-        *plan.node(grouped)
-    else {
-        return None;
-    };
+    let logical::Project { input: grouped, index, exprs, names } =
+        (plan.node(right)).downcast_ref::<logical::Project>().copied()?;
+    let logical::Aggregate { input: filtered, index: aggregate_index, groups, aggregates } =
+        (plan.node(grouped)).downcast_ref::<logical::Aggregate>().copied()?;
     // The padded row this rule creates is the answer to "a scalar count over an empty input is
     // zero", and that sentence is only true when the subquery has no `GROUP BY`. With one, an empty
     // input produces no groups at all, so the subquery returns no row and the answer is NULL rather
@@ -707,9 +724,8 @@ fn scalar_count_aggregate(
     if !counts && !padded {
         return None;
     }
-    let Node::Filter { input, predicate } = *plan.node(filtered) else {
-        return None;
-    };
+    let logical::Filter { input, predicate } =
+        (plan.node(filtered)).downcast_ref::<logical::Filter>().copied()?;
 
     let outer = produced(plan, left);
     // The same argument as in `scalar_correlated_filter` and `scalar_aggregate`. The projection ends
@@ -749,7 +765,7 @@ fn scalar_count_aggregate(
     let no_aggregates = plan.add_expr_list(&[]);
     let domain_keys: Vec<ColumnBinding> = keys.iter().map(|(binding, _, _)| *binding).collect();
     let domain_input = domain::narrow(plan, left, &domain_keys);
-    let domain = plan.add_node(Node::Aggregate {
+    let domain = plan.add_node(logical::Aggregate {
         input: domain_input,
         index: domain_index,
         groups: domain_groups,
@@ -771,7 +787,7 @@ fn scalar_count_aggregate(
         ));
     }
     let domain_conditions = plan.add_expr_list(&domain_conditions);
-    let joined = plan.add_node(Node::Join {
+    let joined = plan.add_node(logical::Join {
         left: domain,
         right: inner_input,
         kind: JoinKind::Left,
@@ -822,7 +838,7 @@ fn scalar_count_aggregate(
 
     let groups = plan.add_expr_list(&grouped_exprs);
     let aggregates = plan.add_expr_list(&calls);
-    let grouped = plan.add_node(Node::Aggregate {
+    let grouped = plan.add_node(logical::Aggregate {
         input: joined,
         index: aggregate_index,
         groups,
@@ -830,7 +846,7 @@ fn scalar_count_aggregate(
     });
     let exprs = plan.add_expr_list(&projected);
     let names = plan.add_name_list(&projected_names);
-    let right = plan.add_node(Node::Project { input: grouped, index, exprs, names });
+    let right = plan.add_node(logical::Project { input: grouped, index, exprs, names });
     let rewritten: Vec<ExprRef> = correlated
         .into_iter()
         .map(|condition| {
@@ -840,7 +856,13 @@ fn scalar_count_aggregate(
         .collect();
     let all: Vec<ExprRef> = plan.expr_list(conditions).iter().copied().chain(rewritten).collect();
     let conditions = plan.add_expr_list(&all);
-    Some(plan.add_node(Node::Join { left, right, kind, conditions, build: BuildSide::default() }))
+    Some(plan.add_node(logical::Join {
+        left,
+        right,
+        kind,
+        conditions,
+        build: BuildSide::default(),
+    }))
 }
 
 fn null_safe_equality(plan: &mut Plan, expr: ExprRef) -> ExprRef {
@@ -931,22 +953,17 @@ fn scalar_aggregate(
     if kind != JoinKind::Single {
         return None;
     }
-    let Node::Project { input: grouped, index, exprs, names } = *plan.node(right) else {
-        return None;
-    };
-    let Node::Aggregate { input: filtered, index: aggregate_index, groups, aggregates } =
-        *plan.node(grouped)
-    else {
-        return None;
-    };
+    let logical::Project { input: grouped, index, exprs, names } =
+        (plan.node(right)).downcast_ref::<logical::Project>().copied()?;
+    let logical::Aggregate { input: filtered, index: aggregate_index, groups, aggregates } =
+        (plan.node(grouped)).downcast_ref::<logical::Aggregate>().copied()?;
     if plan.expr_list(aggregates).iter().any(|&call| {
         matches!(*plan.expr(call), Expr::Aggregate { name, .. } if matches!(plan.string(name), "count" | "count_star"))
     }) {
         return None;
     }
-    let Node::Filter { input, predicate } = *plan.node(filtered) else {
-        return None;
-    };
+    let logical::Filter { input, predicate } =
+        (plan.node(filtered)).downcast_ref::<logical::Filter>().copied()?;
 
     let outer = produced(plan, left);
     // The projection becomes the right side of an ordinary join, where a column of the left side is
@@ -1016,17 +1033,23 @@ fn scalar_aggregate(
     let input = make_filter(plan, input, local);
     let groups = plan.add_expr_list(&grouped_exprs);
     let grouped =
-        plan.add_node(Node::Aggregate { input, index: aggregate_index, groups, aggregates });
+        plan.add_node(logical::Aggregate { input, index: aggregate_index, groups, aggregates });
     let exprs = plan.add_expr_list(&projected);
     let names = plan.add_name_list(&projected_names);
-    let right = plan.add_node(Node::Project { input: grouped, index, exprs, names });
+    let right = plan.add_node(logical::Project { input: grouped, index, exprs, names });
     let rewritten: Vec<ExprRef> = correlated
         .into_iter()
         .map(|condition| replace_inner(plan, condition, index, &outputs))
         .collect();
     let all: Vec<ExprRef> = plan.expr_list(conditions).iter().copied().chain(rewritten).collect();
     let conditions = plan.add_expr_list(&all);
-    Some(plan.add_node(Node::Join { left, right, kind, conditions, build: BuildSide::default() }))
+    Some(plan.add_node(logical::Join {
+        left,
+        right,
+        kind,
+        conditions,
+        build: BuildSide::default(),
+    }))
 }
 
 fn shift_aggregate_outputs(
@@ -1066,26 +1089,21 @@ fn mark(
     if kind != JoinKind::Mark {
         return None;
     }
-    let Node::Project { input: selected, index, exprs, names } = *plan.node(right) else {
-        return None;
-    };
+    let logical::Project { input: selected, index, exprs, names } =
+        (plan.node(right)).downcast_ref::<logical::Project>().copied()?;
     let mut projected = plan.expr_list(exprs).to_vec();
     let mut projected_names = plan.name_list(names).to_vec();
     if projected.len() < 2 {
         return None;
     }
-    let Node::Project {
+    let logical::Project {
         input: filtered,
         index: selected_index,
         exprs: selected_exprs,
         names: selected_names,
-    } = *plan.node(selected)
-    else {
-        return None;
-    };
-    let Node::Filter { input, predicate } = *plan.node(filtered) else {
-        return None;
-    };
+    } = (plan.node(selected)).downcast_ref::<logical::Project>().copied()?;
+    let logical::Filter { input, predicate } =
+        (plan.node(filtered)).downcast_ref::<logical::Filter>().copied()?;
 
     let outer = produced(plan, left);
     if relation_correlated(plan, input, &outer) {
@@ -1164,7 +1182,7 @@ fn mark(
     let input = make_filter(plan, input, local);
     let selected_exprs = plan.add_expr_list(&selected_outputs);
     let selected_names = plan.add_name_list(&selected_output_names);
-    let selected = plan.add_node(Node::Project {
+    let selected = plan.add_node(logical::Project {
         input,
         index: selected_index,
         exprs: selected_exprs,
@@ -1172,7 +1190,7 @@ fn mark(
     });
     let exprs = plan.add_expr_list(&projected);
     let names = plan.add_name_list(&projected_names);
-    let right = plan.add_node(Node::Project { input: selected, index, exprs, names });
+    let right = plan.add_node(logical::Project { input: selected, index, exprs, names });
     let mut all = plan.expr_list(conditions).to_vec();
     for condition in correlated {
         let condition = replace_inner(plan, condition, index, &outputs);
@@ -1186,7 +1204,13 @@ fn mark(
         ));
     }
     let conditions = plan.add_expr_list(&all);
-    Some(plan.add_node(Node::Join { left, right, kind, conditions, build: BuildSide::default() }))
+    Some(plan.add_node(logical::Join {
+        left,
+        right,
+        kind,
+        conditions,
+        build: BuildSide::default(),
+    }))
 }
 
 fn exists(
@@ -1196,26 +1220,21 @@ fn exists(
     kind: JoinKind,
     conditions: brew_plan::Slice,
 ) -> Option<NodeRef> {
-    let Node::Project { input: limited, index, exprs: marker_exprs, names: marker_names } =
-        *plan.node(right)
-    else {
-        return None;
-    };
+    let logical::Project { input: limited, index, exprs: marker_exprs, names: marker_names } =
+        (plan.node(right)).downcast_ref::<logical::Project>().copied()?;
     let [marker] = plan.expr_list(marker_exprs) else {
         return None;
     };
     let marker = *marker;
-    let Node::Limit { input: selected, count: Bound::Rows(1), offset: Bound::Rows(0) } =
-        *plan.node(limited)
+    let logical::Limit { input: selected, count: Bound::Rows(1), offset: Bound::Rows(0) } =
+        (plan.node(limited)).downcast_ref::<logical::Limit>().copied()?
     else {
         return None;
     };
-    let Node::Project { input: filtered, .. } = *plan.node(selected) else {
-        return None;
-    };
-    let Node::Filter { input, predicate } = *plan.node(filtered) else {
-        return None;
-    };
+    let logical::Project { input: filtered, .. } =
+        (plan.node(selected)).downcast_ref::<logical::Project>().copied()?;
+    let logical::Filter { input, predicate } =
+        (plan.node(filtered)).downcast_ref::<logical::Filter>().copied()?;
 
     let outer = produced(plan, left);
     if relation_correlated(plan, input, &outer) {
@@ -1249,7 +1268,7 @@ fn exists(
     let grouped = walk::fresh_index(plan);
     let groups = plan.add_expr_list(&keys);
     let aggregates = plan.add_expr_list(&[]);
-    let input = plan.add_node(Node::Aggregate { input, index: grouped, groups, aggregates });
+    let input = plan.add_node(logical::Aggregate { input, index: grouped, groups, aggregates });
 
     let mut projected = vec![marker];
     let mut names = plan.name_list(marker_names).to_vec();
@@ -1264,13 +1283,19 @@ fn exists(
     }
     let exprs = plan.add_expr_list(&projected);
     let names = plan.add_name_list(&names);
-    let right = plan.add_node(Node::Project { input, index, exprs, names });
+    let right = plan.add_node(logical::Project { input, index, exprs, names });
     let mut all = plan.expr_list(conditions).to_vec();
     for condition in correlated {
         all.push(replace_inner(plan, condition, index, &outputs));
     }
     let conditions = plan.add_expr_list(&all);
-    Some(plan.add_node(Node::Join { left, right, kind, conditions, build: BuildSide::default() }))
+    Some(plan.add_node(logical::Join {
+        left,
+        right,
+        kind,
+        conditions,
+        build: BuildSide::default(),
+    }))
 }
 
 fn equality_key(
@@ -1333,18 +1358,27 @@ fn relation_correlated(plan: &Plan, input: NodeRef, outer: &crate::tables::Table
 }
 
 fn independent_leaf(plan: &Plan, input: NodeRef, outer: &crate::tables::TableSet) -> bool {
-    match *plan.node(input) {
-        Node::Dummy | Node::Get { .. } => true,
-        Node::Values { rows, .. } => plan
-            .row_list(rows)
-            .iter()
-            .all(|row| plan.expr_list(*row).iter().all(|&expr| !reads(plan, expr, outer))),
-        Node::TableFunction { args, settings, .. } => plan
-            .expr_list(args)
-            .iter()
-            .chain(plan.expr_list(settings))
-            .all(|&expr| !reads(plan, expr, outer)),
-        _ => false,
+    {
+        let matched_relation = plan.node(input);
+
+        if (matched_relation.is::<logical::Dummy>()) || (matched_relation.is::<logical::Get>()) {
+            true
+        } else if let Some(logical::Values { rows, .. }) =
+            matched_relation.downcast_ref::<logical::Values>().copied()
+        {
+            plan.row_list(rows)
+                .iter()
+                .all(|row| plan.expr_list(*row).iter().all(|&expr| !reads(plan, expr, outer)))
+        } else if let Some(logical::TableFunction { args, settings, .. }) =
+            matched_relation.downcast_ref::<logical::TableFunction>().copied()
+        {
+            plan.expr_list(args)
+                .iter()
+                .chain(plan.expr_list(settings))
+                .all(|&expr| !reads(plan, expr, outer))
+        } else {
+            false
+        }
     }
 }
 
@@ -1370,7 +1404,7 @@ fn make_filter(plan: &mut Plan, input: NodeRef, parts: Vec<ExprRef>) -> NodeRef 
             )
         }
     };
-    plan.add_node(Node::Filter { input, predicate })
+    plan.add_node(logical::Filter { input, predicate })
 }
 
 fn replace_inner(

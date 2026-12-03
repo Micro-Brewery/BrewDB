@@ -2,7 +2,8 @@
 
 use brew_common::Result;
 use brew_physical_plan::{PhysicalOperator, Scan, Schema, TableReference};
-use brew_plan::{Node, NodeRef, Plan};
+use brew_plan::operators as logical;
+use brew_plan::{NodeRef, Plan};
 use std::sync::Arc;
 
 use crate::SourceResolver;
@@ -12,7 +13,9 @@ pub(super) fn plan_get(
     reference: NodeRef,
     resolver: &mut impl SourceResolver,
 ) -> Result<Arc<dyn PhysicalOperator>> {
-    let Node::Get { catalog, schema, table, index, columns, .. } = *plan.node(reference) else {
+    let Some(logical::Get { catalog, schema, table, index, columns, .. }) =
+        (plan.node(reference)).downcast_ref::<logical::Get>().copied()
+    else {
         unreachable!("Get generation is dispatched only for a logical Get");
     };
     let table = TableReference {

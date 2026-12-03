@@ -12,16 +12,17 @@
 //! [`fmt::Write`](std::fmt::Write) it is handed, which for `to_string` is one growing buffer and
 //! for a test comparison can be a sink that never keeps anything.
 
+pub(crate) mod operators;
+
+use crate::operators as logical;
 use std::fmt::{self, Write};
 
 #[cfg(test)]
 use brew_common::LogicalType;
 use brew_common::Value;
 
-use crate::node::{
-    Bound, BuildSide, Node, Share, WindowBound, WindowExclude, WindowFrame, WindowUnit,
-};
 use crate::plan::Plan;
+use crate::types::{Bound, BuildSide, Share, WindowBound, WindowExclude, WindowFrame, WindowUnit};
 use crate::{ExprRef, NodeRef, Slice};
 use brew_expr::Expr;
 
@@ -49,7 +50,7 @@ impl Plan {
         let held = self.node(node);
         // Both of these write into a `String`, which cannot fail, so there is nothing to report.
         let _ = out.write_str(held.keyword());
-        let _ = write_arguments(self, &mut out, held);
+        let _ = held.format_arguments(self, &mut out);
         out
     }
 }
@@ -60,261 +61,21 @@ fn write_node<W: Write>(plan: &Plan, out: &mut W, node: NodeRef, depth: usize) -
     }
     let held = plan.node(node);
     out.write_str(held.keyword())?;
-    write_arguments(plan, out, held)?;
+    held.format_arguments(plan, out)?;
     out.write_char('\n')?;
-    for child in held.children().into_iter().flatten() {
+    for child in held.inputs() {
         write_node(plan, out, child, depth + 1)?;
     }
     // The relations a consistent node reads are not its children, for the reason on the variant,
     // and a plan that printed without them would be two plans that print the same.
-    if let Node::Consistent { reducer, .. } = *held {
+    if let Some(logical::Consistent { reducer, .. }) =
+        (held).downcast_ref::<logical::Consistent>().copied()
+    {
         for leaf in &plan.reducer(reducer).leaves {
             write_node(plan, out, leaf.input, depth + 1)?;
         }
     }
     Ok(())
-}
-
-fn write_arguments<W: Write>(plan: &Plan, out: &mut W, node: &Node) -> fmt::Result {
-    match *node {
-        Node::Dummy | Node::CrossProduct { .. } => Ok(()),
-        Node::Get { catalog, schema, table, alias, index, columns } => {
-            out.write_char(' ')?;
-            write_identifier(out, plan.string(catalog))?;
-            out.write_char('.')?;
-            write_identifier(out, plan.string(schema))?;
-            out.write_char('.')?;
-            write_identifier(out, plan.string(table))?;
-            out.write_str(" AS ")?;
-            write_identifier(out, plan.string(alias))?;
-            write!(out, " #{index} ")?;
-            write_schema(plan, out, columns)
-        }
-        Node::Values { index, columns, rows } => {
-            write!(out, " #{index} ")?;
-            write_schema(plan, out, columns)?;
-            out.write_str(" rows=[")?;
-            for (position, row) in plan.row_list(rows).iter().enumerate() {
-                if position > 0 {
-                    out.write_str(", ")?;
-                }
-                write_expr_list(plan, out, *row)?;
-            }
-            out.write_char(']')
-        }
-        Node::TableFunction { index, function, args, options, settings, columns, ordinality }
-        | Node::LateralFunction {
-            index,
-            function,
-            args,
-            options,
-            settings,
-            columns,
-            ordinality,
-            ..
-        } => {
-            out.write_char(' ')?;
-            write_identifier(out, plan.string(function))?;
-            out.write_str(" args=")?;
-            write_expr_list(plan, out, args)?;
-            // Written only when there are some, so that the plan of a call with no named parameter
-            // is the same text it was before there were any to write.
-            if options.len > 0 {
-                out.write_str(" options=[")?;
-                for (at, (&name, &value)) in
-                    plan.name_list(options).iter().zip(plan.expr_list(settings)).enumerate()
-                {
-                    if at > 0 {
-                        out.write_str(", ")?;
-                    }
-                    write_identifier(out, plan.string(name))?;
-                    out.write_char('=')?;
-                    write_expr(plan, out, value)?;
-                }
-                out.write_char(']')?;
-            }
-            write!(out, " #{index} ")?;
-            write_schema(plan, out, columns)?;
-            if ordinality {
-                out.write_str(" ordinality")?;
-            }
-            Ok(())
-        }
-        Node::Fetch { index, args, columns, row, .. } => {
-            out.write_str(" args=")?;
-            write_expr_list(plan, out, args)?;
-            out.write_str(" row=")?;
-            write_expr(plan, out, row)?;
-            write!(out, " #{index} ")?;
-            write_schema(plan, out, columns)
-        }
-        Node::TableFetch { index, catalog, schema, table, columns, row, .. } => {
-            write!(
-                out,
-                " {}.{}.{} row=",
-                plan.string(catalog),
-                plan.string(schema),
-                plan.string(table)
-            )?;
-            write_expr(plan, out, row)?;
-            write!(out, " #{index} ")?;
-            write_schema(plan, out, columns)
-        }
-        Node::Filter { predicate, .. } => {
-            out.write_char(' ')?;
-            write_expr(plan, out, predicate)
-        }
-        Node::Project { index, exprs, names, .. } => {
-            write!(out, " #{index} [")?;
-            for (position, &expr) in plan.expr_list(exprs).iter().enumerate() {
-                if position > 0 {
-                    out.write_str(", ")?;
-                }
-                write_expr(plan, out, expr)?;
-                out.write_str(" AS ")?;
-                write_identifier(out, plan.string(plan.name_list(names)[position]))?;
-            }
-            out.write_char(']')
-        }
-        Node::Aggregate { index, groups, aggregates, .. } => {
-            write!(out, " #{index} groups=")?;
-            write_expr_list(plan, out, groups)?;
-            out.write_str(" aggregates=")?;
-            write_expr_list(plan, out, aggregates)
-        }
-        Node::Window { index, partition, order, frame, expressions, .. } => {
-            write!(out, " #{index} partition=")?;
-            write_expr_list(plan, out, partition)?;
-            out.write_str(" order=")?;
-            write_sort_keys(plan, out, order)?;
-            out.write_str(" frame=")?;
-            write_window_frame(plan, out, frame)?;
-            out.write_str(" expressions=")?;
-            write_expr_list(plan, out, expressions)
-        }
-        Node::Sort { keys, .. } => {
-            out.write_char(' ')?;
-            write_sort_keys(plan, out, keys)
-        }
-        Node::Limit { count, offset, .. } => {
-            out.write_str(" ")?;
-            write_bound(plan, out, count)?;
-            out.write_str(" offset ")?;
-            write_bound(plan, out, offset)
-        }
-        Node::LimitTies { keys, count, offset, .. } => {
-            out.write_char(' ')?;
-            write_sort_keys(plan, out, keys)?;
-            out.write_str(" count ")?;
-            write_bound(plan, out, count)?;
-            out.write_str(" offset ")?;
-            write_bound(plan, out, offset)
-        }
-        // The percentage prints through `Display` for a `f64`, which is the shortest text that
-        // reads back as the same number, so the reader in `parse.rs` gets the bits it was given.
-        Node::LimitPercent { percent, offset, .. } => {
-            out.write_str(" ")?;
-            match percent {
-                Share::Percent(percent) => write!(out, "{percent}")?,
-                Share::Read(expr) => write_expr(plan, out, expr)?,
-            }
-            out.write_str("% offset ")?;
-            write_bound(plan, out, offset)
-        }
-        Node::TopN { keys, count, offset, .. } => {
-            write!(out, " {count} offset {offset} ")?;
-            write_sort_keys(plan, out, keys)
-        }
-        Node::Distinct { on, .. } => {
-            out.write_str(" on=")?;
-            write_expr_list(plan, out, on)
-        }
-        Node::Join { kind, conditions, build, .. } => {
-            write!(out, " {} on=", kind.keyword())?;
-            write_expr_list(plan, out, conditions)?;
-            // Only when it is not the side the binder emits. A flag printed on every join would
-            // put the word `right` on every line of every plan in the repository to say that
-            // nothing had been decided, and the reason to print it at all is that something was.
-            if build != BuildSide::default() {
-                write!(out, " build={}", build.keyword())?;
-            }
-            Ok(())
-        }
-        Node::LinkJoin { kind, conditions, rid, keyed, .. } => {
-            write!(out, " {} on=", kind.keyword())?;
-            write_expr_list(plan, out, conditions)?;
-            write!(out, " {}=", if keyed { "key" } else { "rid" })?;
-            write_expr(plan, out, rid)
-        }
-        Node::DependentJoin { kind, conditions, .. } => {
-            write!(out, " {} on=", kind.keyword())?;
-            write_expr_list(plan, out, conditions)
-        }
-        Node::MaterializedCte { name, cte, columns, .. } => {
-            out.write_char(' ')?;
-            write_identifier(out, plan.string(name))?;
-            write!(out, " @{cte} ")?;
-            write_schema(plan, out, columns)
-        }
-        Node::CteScan { index, cte, name, columns } => {
-            out.write_char(' ')?;
-            write_identifier(out, plan.string(name))?;
-            write!(out, " @{cte} #{index} ")?;
-            write_schema(plan, out, columns)
-        }
-        Node::RecursiveCte {
-            index,
-            cte,
-            name,
-            all,
-            columns,
-            recurring,
-            key,
-            aggregates,
-            folds,
-            wanted,
-            ..
-        } => {
-            out.write_char(' ')?;
-            write_identifier(out, plan.string(name))?;
-            let quantifier = if all { "ALL" } else { "DISTINCT" };
-            write!(out, " @{cte} @{recurring} {quantifier} ")?;
-            if !key.is_empty() {
-                let positions: Vec<String> =
-                    plan.position_list(key).iter().map(u32::to_string).collect();
-                write!(out, "KEY ({}) ", positions.join(", "))?;
-            }
-            if !aggregates.is_empty() {
-                out.write_str("FOLD (")?;
-                let calls = plan.field_list(aggregates);
-                for (at, (call, fold)) in
-                    calls.iter().zip(plan.position_list(folds).chunks(2)).enumerate()
-                {
-                    if at > 0 {
-                        out.write_str(", ")?;
-                    }
-                    write!(out, "{} ", fold[0])?;
-                    write_identifier(out, &call.name)?;
-                    write!(out, " {} {}", fold[1], call.ty)?;
-                }
-                out.write_str(") ")?;
-            }
-            if let Some(wanted) = wanted {
-                write!(out, "WANTED {wanted} ")?;
-            }
-            write!(out, "#{index} ")?;
-            write_schema(plan, out, columns)
-        }
-        Node::SetOp { kind, all, index, .. } => {
-            let quantifier = if all { "ALL" } else { "DISTINCT" };
-            write!(out, " {} {quantifier} #{index}", kind.keyword())
-        }
-        Node::Consistent { index, columns, reducer } => {
-            write!(out, " #{index} ")?;
-            write_schema(plan, out, columns)?;
-            write_reducer(plan, plan.reducer(reducer), out)
-        }
-    }
 }
 
 /// The join tree of a consistent node, on the node's own line.
@@ -324,7 +85,11 @@ fn write_arguments<W: Write>(plan: &Plan, out: &mut W, node: &Node) -> fmt::Resu
 /// has a parent, the parent and the class they share. `extremes` is where each produced column is
 /// read from, as relation at column, followed by the table column it names when the relation
 /// carries row places there instead.
-fn write_reducer<W: Write>(plan: &Plan, reducer: &crate::Reducer, out: &mut W) -> fmt::Result {
+fn write_reducer<W: Write + ?Sized>(
+    plan: &Plan,
+    reducer: &crate::Reducer,
+    out: &mut W,
+) -> fmt::Result {
     out.write_str(" keys=[")?;
     for (at, leaf) in reducer.leaves.iter().enumerate() {
         if at > 0 {
@@ -364,7 +129,7 @@ fn write_reducer<W: Write>(plan: &Plan, reducer: &crate::Reducer, out: &mut W) -
 }
 
 /// A named and typed column list, which is what a scan and a `VALUES` produce.
-fn write_schema<W: Write>(plan: &Plan, out: &mut W, columns: Slice) -> fmt::Result {
+fn write_schema<W: Write + ?Sized>(plan: &Plan, out: &mut W, columns: Slice) -> fmt::Result {
     out.write_char('[')?;
     for (position, field) in plan.field_list(columns).iter().enumerate() {
         if position > 0 {
@@ -380,7 +145,7 @@ fn write_schema<W: Write>(plan: &Plan, out: &mut W, columns: Slice) -> fmt::Resu
 ///
 /// The column prints as an expression so that a limit holding one reads back as itself, and there
 /// is no ambiguity with a number because an expression never starts with a digit.
-fn write_bound<W: Write>(plan: &Plan, out: &mut W, bound: Bound) -> fmt::Result {
+fn write_bound<W: Write + ?Sized>(plan: &Plan, out: &mut W, bound: Bound) -> fmt::Result {
     match bound {
         Bound::All => out.write_str("ALL"),
         Bound::Rows(rows) => write!(out, "{rows}"),
@@ -393,7 +158,7 @@ fn write_bound<W: Write>(plan: &Plan, out: &mut W, bound: Bound) -> fmt::Result 
 /// The caller writes whatever goes in front, because the two callers want different things there.
 /// A sort node wants a space and a window node wants an equals sign, and having this write a space
 /// of its own gave the window node `order= [` with a gap in the middle of it.
-fn write_sort_keys<W: Write>(plan: &Plan, out: &mut W, keys: Slice) -> fmt::Result {
+fn write_sort_keys<W: Write + ?Sized>(plan: &Plan, out: &mut W, keys: Slice) -> fmt::Result {
     out.write_char('[')?;
     for (position, key) in plan.sort_key_list(keys).iter().enumerate() {
         if position > 0 {
@@ -406,7 +171,7 @@ fn write_sort_keys<W: Write>(plan: &Plan, out: &mut W, keys: Slice) -> fmt::Resu
     out.write_char(']')
 }
 
-fn write_expr_list<W: Write>(plan: &Plan, out: &mut W, list: Slice) -> fmt::Result {
+fn write_expr_list<W: Write + ?Sized>(plan: &Plan, out: &mut W, list: Slice) -> fmt::Result {
     out.write_char('[')?;
     for (position, &expr) in plan.expr_list(list).iter().enumerate() {
         if position > 0 {
@@ -417,12 +182,12 @@ fn write_expr_list<W: Write>(plan: &Plan, out: &mut W, list: Slice) -> fmt::Resu
     out.write_char(']')
 }
 
-fn write_expr<W: Write>(plan: &Plan, out: &mut W, expr: ExprRef) -> fmt::Result {
+fn write_expr<W: Write + ?Sized>(plan: &Plan, out: &mut W, expr: ExprRef) -> fmt::Result {
     write_form(plan, out, expr)?;
     write!(out, "::{}", plan.expr_type(expr))
 }
 
-fn write_form<W: Write>(plan: &Plan, out: &mut W, expr: ExprRef) -> fmt::Result {
+fn write_form<W: Write + ?Sized>(plan: &Plan, out: &mut W, expr: ExprRef) -> fmt::Result {
     match *plan.expr(expr) {
         Expr::Column(binding) => write!(out, "#{}.{}", binding.table, binding.column),
         Expr::Input(position) => write!(out, "$input.{position}"),
@@ -539,7 +304,11 @@ fn write_form<W: Write>(plan: &Plan, out: &mut W, expr: ExprRef) -> fmt::Result 
     }
 }
 
-fn write_window_frame<W: Write>(plan: &Plan, out: &mut W, frame: WindowFrame) -> fmt::Result {
+fn write_window_frame<W: Write + ?Sized>(
+    plan: &Plan,
+    out: &mut W,
+    frame: WindowFrame,
+) -> fmt::Result {
     out.write_str(match frame.unit {
         WindowUnit::Rows => "ROWS ",
         WindowUnit::Range => "RANGE ",
@@ -557,7 +326,11 @@ fn write_window_frame<W: Write>(plan: &Plan, out: &mut W, frame: WindowFrame) ->
     })
 }
 
-fn write_window_bound<W: Write>(plan: &Plan, out: &mut W, bound: WindowBound) -> fmt::Result {
+fn write_window_bound<W: Write + ?Sized>(
+    plan: &Plan,
+    out: &mut W,
+    bound: WindowBound,
+) -> fmt::Result {
     match bound {
         WindowBound::UnboundedPreceding => out.write_str("UNBOUNDED PRECEDING"),
         WindowBound::Preceding(offset) => {
@@ -573,7 +346,7 @@ fn write_window_bound<W: Write>(plan: &Plan, out: &mut W, bound: WindowBound) ->
     }
 }
 
-fn write_arguments_of<W: Write>(plan: &Plan, out: &mut W, args: Slice) -> fmt::Result {
+fn write_arguments_of<W: Write + ?Sized>(plan: &Plan, out: &mut W, args: Slice) -> fmt::Result {
     for (position, &arg) in plan.expr_list(args).iter().enumerate() {
         if position > 0 {
             out.write_str(", ")?;
@@ -591,7 +364,7 @@ fn write_arguments_of<W: Write>(plan: &Plan, out: &mut W, args: Slice) -> fmt::R
 /// the executor actually holds, and a date formatter in the round trip is a second place for a
 /// calendar bug to live. [`Value`]'s own `Display` is DuckDB's user-facing rendering and is where
 /// a person reading a result set gets a date from.
-fn write_value<W: Write>(out: &mut W, value: &Value) -> fmt::Result {
+fn write_value<W: Write + ?Sized>(out: &mut W, value: &Value) -> fmt::Result {
     match value {
         Value::Null => out.write_str("NULL"),
         Value::Boolean(held) => out.write_str(if *held { "TRUE" } else { "FALSE" }),
@@ -689,7 +462,7 @@ pub(crate) fn decimal_text(unscaled: i128, scale: u8) -> String {
 /// A control character goes out as `\xNN` and a backslash doubles, because a dump is compared line
 /// by line and a value holding a newline would otherwise turn one operator into two lines and the
 /// reader would see an indent that does not exist.
-fn write_string<W: Write>(out: &mut W, text: &str) -> fmt::Result {
+fn write_string<W: Write + ?Sized>(out: &mut W, text: &str) -> fmt::Result {
     out.write_char('\'')?;
     for character in text.chars() {
         match character {
@@ -710,7 +483,7 @@ pub(crate) fn is_plain_identifier(name: &str) -> bool {
 }
 
 /// Writes a name, quoting it if it would not survive being read back unquoted.
-fn write_identifier<W: Write>(out: &mut W, name: &str) -> fmt::Result {
+fn write_identifier<W: Write + ?Sized>(out: &mut W, name: &str) -> fmt::Result {
     if is_plain_identifier(name) {
         return out.write_str(name);
     }
@@ -726,7 +499,7 @@ fn write_identifier<W: Write>(out: &mut W, name: &str) -> fmt::Result {
 }
 
 /// Writes a function name, which additionally has to get past the reserved words.
-fn write_function_name<W: Write>(out: &mut W, name: &str) -> fmt::Result {
+fn write_function_name<W: Write + ?Sized>(out: &mut W, name: &str) -> fmt::Result {
     if RESERVED.iter().any(|reserved| name.eq_ignore_ascii_case(reserved)) {
         return write!(out, "\"{name}\"");
     }

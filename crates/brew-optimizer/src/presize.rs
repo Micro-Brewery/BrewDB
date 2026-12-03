@@ -77,7 +77,8 @@
 
 use brew_common::rules::Rule;
 use brew_common::{Class, Direction, Result, Stat};
-use brew_plan::{Node, Plan};
+use brew_plan::Plan;
+use brew_plan::operators as logical;
 
 use crate::estimate::{self, DISTINCT, Facts};
 use crate::pass::{Context, Pass, top_down};
@@ -133,7 +134,9 @@ impl Pass for AggregatePresize {
 fn size(plan: &mut Plan, stats: &Facts) {
     let mut found = Vec::new();
     for node in top_down(plan) {
-        let Node::Aggregate { input, index, groups, .. } = *plan.node(node) else {
+        let Some(logical::Aggregate { input, index, groups, .. }) =
+            (plan.node(node)).downcast_ref::<logical::Aggregate>().copied()
+        else {
             continue;
         };
         let keys = plan.expr_list(groups);

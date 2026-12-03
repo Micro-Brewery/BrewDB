@@ -267,7 +267,9 @@ fn function(plan: &Plan, name: &str, args: Slice, nulled: &TableSet) -> Known {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::{JoinKind, Node, Plan};
+    use brew_plan::operators as logical;
+
+    use brew_plan::{JoinKind, Plan};
 
     use crate::tables::produced;
 
@@ -287,10 +289,14 @@ Filter {predicate}
         );
         let plan =
             Plan::parse(&text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"));
-        let Node::Filter { input, predicate } = *plan.node(plan.root()) else {
+        let Some(logical::Filter { input, predicate }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Filter>().copied()
+        else {
             panic!("{text} is not a filter over a join");
         };
-        let Node::Join { left, right, kind, .. } = *plan.node(input) else {
+        let Some(logical::Join { left, right, kind, .. }) =
+            (plan.node(input)).downcast_ref::<logical::Join>().copied()
+        else {
             panic!("{text} is not a filter over a join");
         };
         let below = (produced(&plan, left), produced(&plan, right));

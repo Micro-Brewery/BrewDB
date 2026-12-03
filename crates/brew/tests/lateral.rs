@@ -252,7 +252,7 @@ fn a_table_function_can_read_a_lateral_column() {
     // The one shape where the domain has nowhere to be pushed into, because a table function's
     // arguments are what produce its rows rather than something read over rows that already exist.
     // The domain becomes the input instead and the call is made once per row of it, which is
-    // `Node::LateralFunction`.
+    // `logical::LateralFunction`.
     assert_eq!(
         pairs(
             &database,

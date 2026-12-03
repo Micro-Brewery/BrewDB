@@ -8,8 +8,6 @@
 
 use brew_seam::SeamId;
 
-use crate::node::Node;
-
 /// The seams an operator's answer depends on.
 ///
 /// The operator's own seams rather than every seam a query touches. A scan sits on how a column is
@@ -17,72 +15,36 @@ use crate::node::Node;
 /// the three hash seams under that, and a limit sits on nothing at all because there is one way to
 /// count to ten.
 #[must_use]
-pub fn seams_of(node: &Node) -> &'static [SeamId] {
-    const HASHED: &[SeamId] = &[SeamId::HashKey, SeamId::HashFunction, SeamId::HashTable];
-    match node {
-        Node::Get { .. } => &[SeamId::VectorForm, SeamId::ScanMaterialisation],
-        Node::Filter { .. } => &[
-            SeamId::ExprEval,
-            SeamId::KernelCompare,
-            SeamId::KernelFilter,
-            SeamId::ChunkCompaction,
-        ],
-        Node::Project { .. } => &[SeamId::ExprEval],
-        Node::Aggregate { .. } => &[
-            SeamId::HashKey,
-            SeamId::HashFunction,
-            SeamId::HashTable,
-            SeamId::AggState,
-            SeamId::AggParallel,
-        ],
-        Node::Window { .. } => &[SeamId::Sort],
-        Node::Distinct { .. } | Node::SetOp { .. } => HASHED,
-        Node::Sort { .. } => &[SeamId::Sort],
-        Node::TopN { .. } => &[SeamId::TopK],
-        Node::Join { .. } => {
-            &[SeamId::JoinBuild, SeamId::JoinFilter, SeamId::HashKey, SeamId::HashFunction]
-        }
-        // None of the four, which is the point of the operator. There is no build to tune, no
-        // runtime filter to push, no key to hash and no hash function to choose. What it has
-        // instead is a gather, and the seam that names a gather is the vector form one.
-        Node::LinkJoin { .. } => &[SeamId::VectorForm],
-        Node::Dummy
-        | Node::Values { .. }
-        | Node::TableFunction { .. }
-        | Node::LateralFunction { .. }
-        | Node::Fetch { .. }
-        | Node::TableFetch { .. }
-        | Node::Limit { .. }
-        | Node::LimitPercent { .. }
-        | Node::LimitTies { .. }
-        | Node::CrossProduct { .. }
-        | Node::MaterializedCte { .. }
-        | Node::RecursiveCte { .. }
-        | Node::CteScan { .. }
-        | Node::Consistent { .. }
-        | Node::DependentJoin { .. } => &[],
-    }
+pub fn seams_of(node: &dyn crate::LogicalOperator) -> &'static [SeamId] {
+    // None of the four, which is the point of the operator. There is no build to tune, no
+    // runtime filter to push, no key to hash and no hash function to choose. What it has
+    // instead is a gather, and the seam that names a gather is the vector form one.
+
+    node.seams()
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::operators as logical;
     use brew_seam::SeamId;
 
     use super::seams_of;
-    use crate::node::{Bound, Node};
+    use crate::types::Bound;
 
     #[test]
     fn an_operator_with_one_way_to_do_its_job_sits_on_no_seam() {
-        let limit = Node::Limit { input: 0, count: Bound::Rows(10), offset: Bound::Rows(0) };
-        assert!(seams_of(&limit).is_empty());
-        assert!(seams_of(&Node::Dummy).is_empty());
+        let limit =
+            Box::new(logical::Limit { input: 0, count: Bound::Rows(10), offset: Bound::Rows(0) })
+                as Box<dyn crate::LogicalOperator>;
+        assert!(seams_of(limit.as_ref()).is_empty());
+        assert!(seams_of(&logical::Dummy).is_empty());
     }
 
     #[test]
     fn a_filter_sits_on_the_seam_a_filter_actually_chooses_from() {
         // The chunk compaction seam is the one with a registry, so this is the entry that decides
         // what a filter's row in the metrics document says.
-        let seams = seams_of(&Node::Filter { input: 0, predicate: 0 });
+        let seams = seams_of(&logical::Filter { input: 0, predicate: 0 });
         assert!(seams.contains(&SeamId::ChunkCompaction), "{seams:?}");
     }
 }

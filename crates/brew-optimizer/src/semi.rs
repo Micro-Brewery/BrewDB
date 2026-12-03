@@ -47,10 +47,11 @@
 //! both of which are behind the join, which is behind the filter, so the arena's rule that a node
 //! may only point backwards still holds and nothing that pointed at the filter has to be rebuilt.
 
+use brew_plan::operators as logical;
 use std::collections::VecDeque;
 
 use brew_common::Result;
-use brew_plan::{BuildSide, Expr, JoinKind, Node, NodeRef, Plan, Slice};
+use brew_plan::{BuildSide, Expr, JoinKind, NodeRef, Plan, Slice};
 
 use crate::estimate::{self, Facts};
 use crate::pass::{Context, Pass, top_down};
@@ -79,10 +80,13 @@ impl Pass for MarkToSemi {
 /// Rewrites every filtered mark join in `plan` into a semi join.
 pub fn convert(plan: &mut Plan) {
     for node in top_down(plan) {
-        let Node::Filter { input, predicate } = *plan.node(node) else {
+        let Some(logical::Filter { input, predicate }) =
+            (plan.node(node)).downcast_ref::<logical::Filter>().copied()
+        else {
             continue;
         };
-        let Node::Join { left, right, kind: JoinKind::Mark, conditions, build } = *plan.node(input)
+        let Some(logical::Join { left, right, kind: JoinKind::Mark, conditions, build }) =
+            (plan.node(input)).downcast_ref::<logical::Join>().copied()
         else {
             continue;
         };
@@ -104,7 +108,11 @@ pub fn convert(plan: &mut Plan) {
         {
             continue;
         }
-        *plan.node_mut(node) = Node::Join { left, right, kind: JoinKind::Semi, conditions, build };
+        plan.replace_node(
+            node,
+            Box::new(logical::Join { left, right, kind: JoinKind::Semi, conditions, build })
+                as Box<dyn brew_plan::LogicalOperator>,
+        );
     }
 }
 
@@ -175,14 +183,16 @@ impl Pass for DistinctToSemi {
 /// [`convert`] refuses one.
 pub fn narrow(plan: &mut Plan) {
     for node in top_down(plan) {
-        let Node::Aggregate { input, groups, aggregates, .. } = *plan.node(node) else {
+        let Some(logical::Aggregate { input, groups, aggregates, .. }) =
+            (plan.node(node)).downcast_ref::<logical::Aggregate>().copied()
+        else {
             continue;
         };
         if !plan.expr_list(aggregates).is_empty() {
             continue;
         }
-        let Node::Join { left, right, kind: JoinKind::Inner, conditions, build } =
-            *plan.node(input)
+        let Some(logical::Join { left, right, kind: JoinKind::Inner, conditions, build }) =
+            (plan.node(input)).downcast_ref::<logical::Join>().copied()
         else {
             continue;
         };
@@ -194,7 +204,11 @@ pub fn narrow(plan: &mut Plan) {
         if !grouped || parents(plan, input) != 1 || read_above(plan, right, node, input) {
             continue;
         }
-        *plan.node_mut(input) = Node::Join { left, right, kind: JoinKind::Semi, conditions, build };
+        plan.replace_node(
+            input,
+            Box::new(logical::Join { left, right, kind: JoinKind::Semi, conditions, build })
+                as Box<dyn brew_plan::LogicalOperator>,
+        );
     }
 }
 
@@ -275,14 +289,14 @@ pub fn lower(plan: &mut Plan, stats: &Facts) {
 
 /// Rewrites the plan under `at`, returning `at` itself where nothing under it changed.
 fn rebuilt(plan: &mut Plan, at: NodeRef, tables: &mut Tables, stats: &Facts) -> NodeRef {
-    let children: Vec<NodeRef> = plan.node(at).children().into_iter().flatten().collect();
+    let children: Vec<NodeRef> = plan.node(at).inputs().collect();
     let done: Vec<NodeRef> =
         children.iter().map(|&child| rebuilt(plan, child, tables, stats)).collect();
     let here = if done == children {
         at
     } else {
-        let mut node = plan.node(at).clone();
-        walk::replace_children(&mut node, &done);
+        let mut node = plan.node(at).snapshot();
+        walk::replace_children(node.as_mut(), &done);
         plan.add_node(node)
     };
     moved(plan, here, tables, stats).unwrap_or(here)
@@ -297,18 +311,30 @@ enum Under {
 
 /// The semi join at `at` moved into one side of the join under it, or nothing where it stays.
 fn moved(plan: &mut Plan, at: NodeRef, tables: &mut Tables, stats: &Facts) -> Option<NodeRef> {
-    let Node::Join { left, right, kind, conditions, build } = *plan.node(at) else {
-        return None;
-    };
+    let logical::Join { left, right, kind, conditions, build } =
+        (plan.node(at)).downcast_ref::<logical::Join>().copied()?;
     if !matches!(kind, JoinKind::Semi | JoinKind::Anti) || plan.expr_list(conditions).is_empty() {
         return None;
     }
-    let (first, second, under) = match *plan.node(left) {
-        Node::Join { left: a, right: b, kind: JoinKind::Inner, conditions: list, build } => {
+    let (first, second, under) = {
+        let matched_relation = plan.node(left);
+
+        if let Some(logical::Join {
+            left: a,
+            right: b,
+            kind: JoinKind::Inner,
+            conditions: list,
+            build,
+        }) = matched_relation.downcast_ref::<logical::Join>().copied()
+        {
             (a, b, Under::Join(list, build))
+        } else if let Some(logical::CrossProduct { left: a, right: b }) =
+            matched_relation.downcast_ref::<logical::CrossProduct>().copied()
+        {
+            (a, b, Under::Cross)
+        } else {
+            return None;
         }
-        Node::CrossProduct { left: a, right: b } => (a, b, Under::Cross),
-        _ => return None,
     };
     // Everything the conditions read. What the gathered side produces is in there too, and stays in
     // there, because a side the conditions may be tested against is that side and the gathered one
@@ -328,16 +354,19 @@ fn moved(plan: &mut Plan, at: NodeRef, tables: &mut Tables, stats: &Facts) -> Op
     if !expands(plan, side, other, under, stats) {
         return None;
     }
-    let semi = plan.add_node(Node::Join { left: side, right, kind, conditions, build });
+    let semi = plan.add_node(logical::Join { left: side, right, kind, conditions, build });
     // As far down as it goes rather than one step, because the side it just moved into can be
     // another inner join and the walk above this has already been past it.
     let semi = moved(plan, semi, tables, stats).unwrap_or(semi);
     let (left, right) = if into_first { (semi, second) } else { (first, semi) };
     Some(plan.add_node(match under {
         Under::Join(conditions, build) => {
-            Node::Join { left, right, kind: JoinKind::Inner, conditions, build }
+            Box::new(logical::Join { left, right, kind: JoinKind::Inner, conditions, build })
+                as Box<dyn brew_plan::LogicalOperator>
         }
-        Under::Cross => Node::CrossProduct { left, right },
+        Under::Cross => {
+            Box::new(logical::CrossProduct { left, right }) as Box<dyn brew_plan::LogicalOperator>
+        }
     }))
 }
 
@@ -375,8 +404,7 @@ fn answers(plan: &Plan, side: NodeRef, gathered: &TableSet, needed: &TableSet) -
 fn parents(plan: &Plan, at: NodeRef) -> usize {
     let mut found = 0;
     for node in 0..u32::try_from(plan.node_count()).unwrap_or(u32::MAX) {
-        found +=
-            plan.node(node).children().into_iter().flatten().filter(|&child| child == at).count();
+        found += plan.node(node).inputs().filter(|&child| child == at).count();
     }
     found
 }
@@ -411,7 +439,7 @@ fn subtree(plan: &Plan, at: NodeRef) -> Vec<NodeRef> {
             continue;
         }
         found.push(node);
-        pending.extend(plan.node(node).children().into_iter().flatten());
+        pending.extend(plan.node(node).inputs());
     }
     found
 }

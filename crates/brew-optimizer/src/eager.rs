@@ -81,10 +81,11 @@
 //! The top node keeps the aggregate's index and its output order, so nothing above it moves. A second run
 //! finds an aggregate where B was and stops, so the pass settles after one.
 
+use brew_plan::operators as logical;
 use std::collections::HashMap;
 
 use brew_common::{LogicalType, Result, Value};
-use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Node, NodeRef, Plan};
+use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan};
 
 use crate::estimate::{self, Facts};
 use crate::link::Linked;
@@ -140,7 +141,8 @@ enum Step {
 
 /// The two stage form of `at` when it is an aggregate this applies to.
 fn split(plan: &mut Plan, at: NodeRef, stats: &Facts, links: &[Linked]) -> Option<NodeRef> {
-    let Node::Aggregate { input, index, groups, aggregates } = *plan.node(at) else { return None };
+    let logical::Aggregate { input, index, groups, aggregates } =
+        (plan.node(at)).downcast_ref::<logical::Aggregate>().copied()?;
     let calls = plan.expr_list(aggregates).to_vec();
     if calls.is_empty() || !calls.iter().all(|&call| movable(plan, call)) {
         return None;
@@ -158,41 +160,56 @@ fn split(plan: &mut Plan, at: NodeRef, stats: &Facts, links: &[Linked]) -> Optio
     let mut padded = false;
     let mut here = input;
     loop {
-        match *plan.node(here) {
-            Node::Filter { input, predicate } => {
-                path.push(Step::Filter { predicate });
-                here = input;
-            }
-            Node::Join { left, right, kind: kind @ (JoinKind::Inner | JoinKind::Left), .. } => {
-                let left_side = walk::outputs(plan, left)?;
-                let right_side = walk::outputs(plan, right)?;
-                let within = |side: &[(ColumnBinding, LogicalType)]| {
-                    read.iter().all(|binding| side.iter().any(|(found, _)| found == binding))
-                };
-                let (below, beside, side, other) = if within(&left_side) {
-                    (left, right, left_side, right_side)
-                } else if within(&right_side) {
-                    (right, left, right_side, left_side)
-                } else {
-                    return None;
-                };
-                path.push(Step::Join { at: here, left: below == left });
-                padded |= kind == JoinKind::Left && below == right;
-                let scan = matches!(plan.node(beside), Node::Get { .. });
-                if let Some(kept) =
-                    scan.then(|| worth(plan, &path, &keys, below, &side, &other, stats)).flatten()
+        {
+            let matched_relation = plan.node(here);
+
+            if let Some(logical::Filter { input, predicate }) =
+                matched_relation.downcast_ref::<logical::Filter>().copied()
+            {
                 {
-                    let joins =
-                        path.iter().filter(|step| matches!(step, Step::Join { .. })).count();
-                    let alone = joins == 1
-                        && covers(plan, here, &kept, &other)
-                        && keyed(plan, here, beside, &keys, links);
-                    let staged = Staged { below, kept, padded, alone };
-                    return Some(rewrite(plan, &path, staged, index, &keys, &calls));
+                    path.push(Step::Filter { predicate });
+                    here = input;
                 }
-                here = below;
+            } else if let Some(logical::Join {
+                left,
+                right,
+                kind: kind @ (JoinKind::Inner | JoinKind::Left),
+                ..
+            }) = matched_relation.downcast_ref::<logical::Join>().copied()
+            {
+                {
+                    let left_side = walk::outputs(plan, left)?;
+                    let right_side = walk::outputs(plan, right)?;
+                    let within = |side: &[(ColumnBinding, LogicalType)]| {
+                        read.iter().all(|binding| side.iter().any(|(found, _)| found == binding))
+                    };
+                    let (below, beside, side, other) = if within(&left_side) {
+                        (left, right, left_side, right_side)
+                    } else if within(&right_side) {
+                        (right, left, right_side, left_side)
+                    } else {
+                        return None;
+                    };
+                    path.push(Step::Join { at: here, left: below == left });
+                    padded |= kind == JoinKind::Left && below == right;
+                    let scan = { (plan.node(beside)).is::<logical::Get>() };
+                    if let Some(kept) = scan
+                        .then(|| worth(plan, &path, &keys, below, &side, &other, stats))
+                        .flatten()
+                    {
+                        let joins =
+                            path.iter().filter(|step| matches!(step, Step::Join { .. })).count();
+                        let alone = joins == 1
+                            && covers(plan, here, &kept, &other)
+                            && keyed(plan, here, beside, &keys, links);
+                        let staged = Staged { below, kept, padded, alone };
+                        return Some(rewrite(plan, &path, staged, index, &keys, &calls));
+                    }
+                    here = below;
+                }
+            } else {
+                return None;
             }
-            _ => return None,
         }
     }
 }
@@ -232,7 +249,7 @@ fn worth(
     other: &[(ColumnBinding, LogicalType)],
     stats: &Facts,
 ) -> Option<Vec<(ColumnBinding, LogicalType)>> {
-    if matches!(plan.node(below), Node::Aggregate { .. }) {
+    if (plan.node(below)).is::<logical::Aggregate>() {
         return None;
     }
     let mut wanted = Vec::new();
@@ -251,7 +268,8 @@ fn worth(
                 walk::columns(plan, predicate, &mut |binding| wanted.push(binding));
             }
             Step::Join { at, .. } => {
-                let Node::Join { conditions, .. } = *plan.node(at) else { return None };
+                let logical::Join { conditions, .. } =
+                    (plan.node(at)).downcast_ref::<logical::Join>().copied()?;
                 for &condition in plan.expr_list(conditions) {
                     walk::columns(plan, condition, &mut |binding| wanted.push(binding));
                 }
@@ -320,7 +338,11 @@ fn covers(
     kept: &[(ColumnBinding, LogicalType)],
     other: &[(ColumnBinding, LogicalType)],
 ) -> bool {
-    let Node::Join { conditions, .. } = *plan.node(at) else { return false };
+    let Some(logical::Join { conditions, .. }) =
+        (plan.node(at)).downcast_ref::<logical::Join>().copied()
+    else {
+        return false;
+    };
     let column = |expr: ExprRef| match *plan.expr(expr) {
         Expr::Column(binding) => Some(binding),
         _ => None,
@@ -353,8 +375,16 @@ fn covers(
 /// file has to say it holds no nulls, or the join has to be an inner one that compares it, which
 /// drops a null before it gets to the group.
 fn keyed(plan: &Plan, join: NodeRef, beside: NodeRef, keys: &[ExprRef], links: &[Linked]) -> bool {
-    let Node::Join { kind, conditions, .. } = *plan.node(join) else { return false };
-    let Node::Get { table, columns, index, .. } = *plan.node(beside) else { return false };
+    let Some(logical::Join { kind, conditions, .. }) =
+        (plan.node(join)).downcast_ref::<logical::Join>().copied()
+    else {
+        return false;
+    };
+    let Some(logical::Get { table, columns, index, .. }) =
+        (plan.node(beside)).downcast_ref::<logical::Get>().copied()
+    else {
+        return false;
+    };
     let table = plan.string(table);
     let fields = plan.field_list(columns);
     let compared = |binding: ColumnBinding| {
@@ -406,7 +436,7 @@ fn rewrite(
     }
     let groups = plan.add_expr_list(&groups);
     let partials = plan.add_expr_list(calls);
-    let mut built = plan.add_node(Node::Aggregate {
+    let mut built = plan.add_node(logical::Aggregate {
         input: below,
         index: staged,
         groups,
@@ -415,12 +445,15 @@ fn rewrite(
 
     for step in path.iter().rev() {
         let node = match *step {
-            Step::Filter { predicate } => {
-                Node::Filter { input: built, predicate: rebind(plan, predicate, &moved) }
-            }
+            Step::Filter { predicate } => Box::new(logical::Filter {
+                input: built,
+                predicate: rebind(plan, predicate, &moved),
+            }) as Box<dyn brew_plan::LogicalOperator>,
             Step::Join { at, left } => {
-                let mut node = plan.node(at).clone();
-                if let Node::Join { left: l, right: r, conditions, .. } = &mut node {
+                let mut node = plan.node(at).snapshot();
+                if let Some(logical::Join { left: l, right: r, conditions, .. }) =
+                    node.downcast_mut::<logical::Join>()
+                {
                     if left {
                         *l = built;
                     } else {
@@ -471,11 +504,11 @@ fn rewrite(
             (0..exprs.len()).map(|position| plan.intern(&format!("column{position}"))).collect();
         let exprs = plan.add_expr_list(&exprs);
         let names = plan.add_name_list(&names);
-        return plan.add_node(Node::Project { input: built, index, exprs, names });
+        return plan.add_node(logical::Project { input: built, index, exprs, names });
     }
     let groups = plan.add_expr_list(&outer_keys);
     let aggregates = plan.add_expr_list(&outer_calls);
-    plan.add_node(Node::Aggregate { input: built, index, groups, aggregates })
+    plan.add_node(logical::Aggregate { input: built, index, groups, aggregates })
 }
 
 /// `expr` with every column of B it reads pointed at the partial aggregate's column for it.

@@ -14,11 +14,12 @@
 //! or `DISTINCT` sorts on. The collation `default` is the weakest implicit collation, and here it
 //! is no collation at all.
 
+use brew_plan::operators as logical;
 use std::collections::HashMap;
 
 use brew_common::{Error, LogicalType, Result, Span, SqlState, Value};
 use brew_parser::{Ast, ast};
-use brew_plan::{ColumnBinding, Expr, ExprRef, Node};
+use brew_plan::{ColumnBinding, Expr, ExprRef};
 
 use crate::binder::Binder;
 use crate::expr::{postgres_oid, written_oid};
@@ -292,36 +293,54 @@ impl Binder<'_> {
             .map(|node| node as u32)
             .find(|&node| plan.node(node).table_index() == Some(binding.table));
         let Some(node) = node else { return Ok(None) };
-        match *plan.node(node) {
-            Node::Project { exprs, .. } => {
-                let made = plan.expr_list(exprs).get(column).copied();
-                made.map_or(Ok(None), |made| self.derive_collation(made))
-            }
-            Node::Aggregate { groups, aggregates, .. } => {
-                let made =
-                    plan.expr_list(groups).iter().chain(plan.expr_list(aggregates)).nth(column);
-                made.copied().map_or(Ok(None), |made| self.derive_collation(made))
-            }
+        {
+            let matched_relation = plan.node(node);
+
+            if let Some(logical::Project { exprs, .. }) =
+                matched_relation.downcast_ref::<logical::Project>().copied()
+            {
+                {
+                    let made = plan.expr_list(exprs).get(column).copied();
+                    made.map_or(Ok(None), |made| self.derive_collation(made))
+                }
+            } else if let Some(logical::Aggregate { groups, aggregates, .. }) =
+                matched_relation.downcast_ref::<logical::Aggregate>().copied()
+            {
+                {
+                    let made =
+                        plan.expr_list(groups).iter().chain(plan.expr_list(aggregates)).nth(column);
+                    made.copied().map_or(Ok(None), |made| self.derive_collation(made))
+                }
+            } else
             // The rows of a `VALUES` list take a collation as the sides of `UNION ALL` do.
-            Node::Values { rows, .. } => {
-                let made: Vec<ExprRef> = plan
-                    .row_list(rows)
-                    .iter()
-                    .filter_map(|&row| plan.expr_list(row).get(column).copied())
-                    .collect();
-                Ok(match self.merge_collations(&made)? {
-                    Some(Derived { strength: Strength::Conflict { .. }, span, .. }) => {
-                        Some(Derived { oid: 0, span, strength: Strength::Indeterminate })
-                    }
-                    found => found,
-                })
-            }
+            if let Some(logical::Values { rows, .. }) =
+                matched_relation.downcast_ref::<logical::Values>().copied()
+            {
+                {
+                    let made: Vec<ExprRef> = plan
+                        .row_list(rows)
+                        .iter()
+                        .filter_map(|&row| plan.expr_list(row).get(column).copied())
+                        .collect();
+                    Ok(match self.merge_collations(&made)? {
+                        Some(Derived { strength: Strength::Conflict { .. }, span, .. }) => {
+                            Some(Derived { oid: 0, span, strength: Strength::Indeterminate })
+                        }
+                        found => found,
+                    })
+                }
+            } else
             // A recursive query has the collations of the query that starts it.
-            Node::RecursiveCte { anchor, .. } => match self.output_index(anchor) {
-                Some(output) => self.produced(ColumnBinding::new(output, binding.column)),
-                None => Ok(None),
-            },
-            _ => Ok(None),
+            if let Some(logical::RecursiveCte { anchor, .. }) =
+                matched_relation.downcast_ref::<logical::RecursiveCte>().copied()
+            {
+                match self.output_index(anchor) {
+                    Some(output) => self.produced(ColumnBinding::new(output, binding.column)),
+                    None => Ok(None),
+                }
+            } else {
+                Ok(None)
+            }
         }
     }
 
@@ -333,16 +352,58 @@ impl Binder<'_> {
             if let Some(index) = held.table_index() {
                 return Some(index);
             }
-            node = match *held {
-                Node::Filter { input, .. }
-                | Node::Sort { input, .. }
-                | Node::Limit { input, .. }
-                | Node::LimitPercent { input, .. }
-                | Node::LimitTies { input, .. }
-                | Node::TopN { input, .. }
-                | Node::Distinct { input, .. } => input,
-                Node::MaterializedCte { body, .. } => body,
-                _ => return None,
+            node = {
+                let matched_relation = held;
+
+                if let Some((input,)) = matched_relation
+                    .downcast_ref::<logical::Filter>()
+                    .copied()
+                    .map(|logical::Filter { input, .. }| (input,))
+                    .or_else(|| {
+                        matched_relation
+                            .downcast_ref::<logical::Sort>()
+                            .copied()
+                            .map(|logical::Sort { input, .. }| (input,))
+                    })
+                    .or_else(|| {
+                        matched_relation
+                            .downcast_ref::<logical::Limit>()
+                            .copied()
+                            .map(|logical::Limit { input, .. }| (input,))
+                    })
+                    .or_else(|| {
+                        matched_relation
+                            .downcast_ref::<logical::LimitPercent>()
+                            .copied()
+                            .map(|logical::LimitPercent { input, .. }| (input,))
+                    })
+                    .or_else(|| {
+                        matched_relation
+                            .downcast_ref::<logical::LimitTies>()
+                            .copied()
+                            .map(|logical::LimitTies { input, .. }| (input,))
+                    })
+                    .or_else(|| {
+                        matched_relation
+                            .downcast_ref::<logical::TopN>()
+                            .copied()
+                            .map(|logical::TopN { input, .. }| (input,))
+                    })
+                    .or_else(|| {
+                        matched_relation
+                            .downcast_ref::<logical::Distinct>()
+                            .copied()
+                            .map(|logical::Distinct { input, .. }| (input,))
+                    })
+                {
+                    input
+                } else if let Some(logical::MaterializedCte { body, .. }) =
+                    matched_relation.downcast_ref::<logical::MaterializedCte>().copied()
+                {
+                    body
+                } else {
+                    return None;
+                }
             };
         }
     }

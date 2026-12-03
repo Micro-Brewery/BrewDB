@@ -8,7 +8,8 @@
 
 use brew_common::{Error, Field, LogicalType, Result};
 use brew_functions::TableFunction;
-use brew_plan::{ColumnBinding, Node, NodeRef};
+use brew_plan::operators as logical;
+use brew_plan::{ColumnBinding, NodeRef};
 
 use crate::binder::Binder;
 use crate::scope::{Scope, Visible};
@@ -41,9 +42,16 @@ impl Binder<'_> {
     /// Marks the call that `node` is as one that numbers its rows, and gives the binding of the
     /// number.
     pub(crate) fn ordinality_column(&mut self, node: NodeRef) -> Result<ColumnBinding> {
-        let (Node::TableFunction { index, function, columns, .. }
-        | Node::LateralFunction { index, function, columns, .. }) = *self.plan().node(node)
-        else {
+        let relation = self.plan().node(node);
+        let fields = relation
+            .downcast_ref::<logical::TableFunction>()
+            .map(|call| (call.index, call.function, call.columns))
+            .or_else(|| {
+                relation
+                    .downcast_ref::<logical::LateralFunction>()
+                    .map(|call| (call.index, call.function, call.columns))
+            });
+        let Some((index, function, columns)) = fields else {
             return Err(Error::not_implemented(
                 "WITH ORDINALITY for a call that is not a table function",
             ));
@@ -66,13 +74,26 @@ impl Binder<'_> {
         let at = u32::try_from(fields.len()).map_err(|_| Error::internal("a column count"))?;
         fields.push(Field::new(ORDINALITY, LogicalType::BigInt));
         let widened = self.plan_mut().add_fields(&fields);
-        match self.plan_mut().node_mut(node) {
-            Node::TableFunction { columns, ordinality, .. }
-            | Node::LateralFunction { columns, ordinality, .. } => {
-                *columns = widened;
-                *ordinality = true;
+        {
+            let matched_relation = self.plan_mut().node_mut(node);
+
+            if let Some((columns, ordinality)) = if matched_relation.is::<logical::TableFunction>()
+            {
+                matched_relation
+                    .downcast_mut::<logical::TableFunction>()
+                    .map(|logical::TableFunction { columns, ordinality, .. }| (columns, ordinality))
+            } else {
+                matched_relation.downcast_mut::<logical::LateralFunction>().map(
+                    |logical::LateralFunction { columns, ordinality, .. }| (columns, ordinality),
+                )
+            } {
+                {
+                    *columns = widened;
+                    *ordinality = true;
+                }
+            } else {
+                return Err(Error::internal("the call changed while it was numbered"));
             }
-            _ => return Err(Error::internal("the call changed while it was numbered")),
         }
         Ok(ColumnBinding::new(index, at))
     }

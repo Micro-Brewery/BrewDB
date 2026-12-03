@@ -22,7 +22,8 @@
 
 use brew_common::{Error, Field, LogicalType, Result, SqlState, Value};
 use brew_parser::ast::{self, Ast};
-use brew_plan::{Arm, ColumnBinding, CompareOp, Expr, ExprRef, Node, NodeRef};
+use brew_plan::operators as logical;
+use brew_plan::{Arm, ColumnBinding, CompareOp, Expr, ExprRef, NodeRef};
 
 use crate::binder::Binder;
 use crate::fold;
@@ -305,7 +306,7 @@ impl Binder<'_> {
                 Some(read) => {
                     let value = constant(self, &mark.value);
                     let predicate = self.compare(CompareOp::NotEqual, read[at], value)?;
-                    node = self.add_node(Node::Filter { input: node, predicate });
+                    node = self.add_node(logical::Filter { input: node, predicate });
                     let row = self.row_of(over, positions)?;
                     let element = self.plan().expr_type(row).clone();
                     let when =
@@ -351,7 +352,7 @@ impl Binder<'_> {
         }
         let exprs = self.plan_mut().add_expr_list(&exprs);
         let names = self.plan_mut().add_name_list(&names);
-        let node = self.add_node(Node::Project { input: node, index: table, exprs, names });
+        let node = self.add_node(logical::Project { input: node, index: table, exprs, names });
         Ok((node, out))
     }
 

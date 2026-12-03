@@ -42,7 +42,8 @@
 
 use brew_common::rules::Rule;
 use brew_common::{LogicalType, PhysicalType, Result};
-use brew_plan::{ConjunctionOp, Expr, ExprRef, Node, NodeRef, Plan, Slice};
+use brew_plan::operators as logical;
+use brew_plan::{ConjunctionOp, Expr, ExprRef, NodeRef, Plan, Slice};
 
 use crate::estimate::{self, Facts};
 use crate::pass::{Context, Pass, top_down};
@@ -78,13 +79,19 @@ impl Pass for FilterOrder {
             return Ok(());
         }
         for node in top_down(plan) {
-            let Node::Filter { input, predicate } = *plan.node(node) else { continue };
+            let Some(logical::Filter { input, predicate }) =
+                (plan.node(node)).downcast_ref::<logical::Filter>().copied()
+            else {
+                continue;
+            };
             if let Some(ordered) = ordered(plan, input, predicate, context.facts()) {
                 let rewritten = plan.add_expr(
                     Expr::Conjunction { op: ConjunctionOp::And, children: ordered },
                     LogicalType::Boolean,
                 );
-                if let Node::Filter { predicate, .. } = plan.node_mut(node) {
+                if let Some(logical::Filter { predicate, .. }) =
+                    (plan.node_mut(node)).downcast_mut::<logical::Filter>()
+                {
                     *predicate = rewritten;
                 }
             }

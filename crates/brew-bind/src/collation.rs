@@ -10,14 +10,13 @@
 //! `lower`, `noaccent` is `strip_accents` and `nfc` is `nfc_normalize`. A statement that meets no
 //! collation pays for none of it.
 
+use brew_plan::operators as logical;
 use std::collections::HashMap;
 
 use brew_common::{Collations, Error, LogicalType, Result, Session};
 use brew_parser::ast::{self, BinaryOp, LiteralKind};
 use brew_parser::{Ast, NONE};
-use brew_plan::{
-    BuildSide, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Node, NodeRef, SetOpKind,
-};
+use brew_plan::{BuildSide, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, SetOpKind};
 
 use crate::binder::Binder;
 use crate::scope::Scope;
@@ -383,7 +382,7 @@ impl Binder<'_> {
                 if keyed.iter().all(Option::is_none) {
                     return Ok(None);
                 }
-                self.add_node(Node::SetOp { left, right, kind: op, all: true, index })
+                self.add_node(logical::SetOp { left, right, kind: op, all: true, index })
             }
             SetOpKind::Except | SetOpKind::Intersect => {
                 if matched.iter().all(Option::is_none) {
@@ -407,7 +406,7 @@ impl Binder<'_> {
                 let conditions = self.plan_mut().add_expr_list(&conditions);
                 let kind = if op == SetOpKind::Except { JoinKind::Anti } else { JoinKind::Semi };
                 let build = BuildSide::default();
-                let join = self.add_node(Node::Join { left, right, kind, conditions, build });
+                let join = self.add_node(logical::Join { left, right, kind, conditions, build });
                 let mut exprs = Vec::with_capacity(columns.len());
                 let mut names = Vec::with_capacity(columns.len());
                 for (at, (name, ty)) in columns.iter().enumerate() {
@@ -417,7 +416,7 @@ impl Binder<'_> {
                 }
                 let exprs = self.plan_mut().add_expr_list(&exprs);
                 let names = self.plan_mut().add_name_list(&names);
-                self.add_node(Node::Project { input: join, index, exprs, names })
+                self.add_node(logical::Project { input: join, index, exprs, names })
             }
         };
         let mut keys = Vec::with_capacity(columns.len());
@@ -433,7 +432,7 @@ impl Binder<'_> {
             });
         }
         let on = self.plan_mut().add_expr_list(&keys);
-        Ok(Some(self.add_node(Node::Distinct { input, on })))
+        Ok(Some(self.add_node(logical::Distinct { input, on })))
     }
 
     /// Gives every string of `values` the collation one of them has, for `IN` and `BETWEEN`, which
@@ -687,46 +686,65 @@ impl Binder<'_> {
             .map(|node| node as u32)
             .find(|&node| plan.node(node).table_index() == Some(binding.table));
         let Some(node) = node else { return Ok(None) };
-        let made: Vec<ExprRef> = match *plan.node(node) {
-            Node::Project { exprs, .. } => {
+        let made: Vec<ExprRef> = {
+            let matched_relation = plan.node(node);
+
+            if let Some(logical::Project { exprs, .. }) =
+                matched_relation.downcast_ref::<logical::Project>().copied()
+            {
                 plan.expr_list(exprs).get(column).copied().into_iter().collect()
-            }
-            Node::Aggregate { groups, aggregates, .. } => plan
-                .expr_list(groups)
-                .iter()
-                .chain(plan.expr_list(aggregates))
-                .nth(column)
-                .copied()
-                .into_iter()
-                .collect(),
-            Node::Window { expressions, .. } => {
+            } else if let Some(logical::Aggregate { groups, aggregates, .. }) =
+                matched_relation.downcast_ref::<logical::Aggregate>().copied()
+            {
+                plan.expr_list(groups)
+                    .iter()
+                    .chain(plan.expr_list(aggregates))
+                    .nth(column)
+                    .copied()
+                    .into_iter()
+                    .collect()
+            } else if let Some(logical::Window { expressions, .. }) =
+                matched_relation.downcast_ref::<logical::Window>().copied()
+            {
                 plan.expr_list(expressions).get(column).copied().into_iter().collect()
-            }
-            Node::Values { rows, .. } => plan
-                .row_list(rows)
-                .iter()
-                .filter_map(|&row| plan.expr_list(row).get(column).copied())
-                .collect(),
+            } else if let Some(logical::Values { rows, .. }) =
+                matched_relation.downcast_ref::<logical::Values>().copied()
+            {
+                plan.row_list(rows)
+                    .iter()
+                    .filter_map(|&row| plan.expr_list(row).get(column).copied())
+                    .collect()
+            } else
             // A set operation takes the collation of the right side, or of the left side when the
             // right side has none.
-            Node::SetOp { left, right, .. } => {
-                for side in [right, left] {
-                    if let Some(output) = self.output_index(side)
-                        && let Some(name) =
-                            self.pin_produced(ColumnBinding::new(output, binding.column))?
-                    {
-                        return Ok(Some(name));
+            if let Some(logical::SetOp { left, right, .. }) =
+                matched_relation.downcast_ref::<logical::SetOp>().copied()
+            {
+                {
+                    for side in [right, left] {
+                        if let Some(output) = self.output_index(side)
+                            && let Some(name) =
+                                self.pin_produced(ColumnBinding::new(output, binding.column))?
+                        {
+                            return Ok(Some(name));
+                        }
                     }
-                }
-                return Ok(None);
-            }
-            Node::RecursiveCte { anchor, .. } => {
-                return match self.output_index(anchor) {
-                    Some(output) => self.pin_produced(ColumnBinding::new(output, binding.column)),
-                    None => Ok(None),
+                    return Ok(None);
                 };
+            } else if let Some(logical::RecursiveCte { anchor, .. }) =
+                matched_relation.downcast_ref::<logical::RecursiveCte>().copied()
+            {
+                {
+                    return match self.output_index(anchor) {
+                        Some(output) => {
+                            self.pin_produced(ColumnBinding::new(output, binding.column))
+                        }
+                        None => Ok(None),
+                    };
+                };
+            } else {
+                Vec::new()
             }
-            _ => Vec::new(),
         };
         for made in made {
             if let Some(name) = self.derive_pin(made)? {

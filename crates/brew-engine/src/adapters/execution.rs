@@ -1,5 +1,6 @@
 //! Transitional execution implementation; see README.md for removal owners.
 
+use brew_plan::operators as logical;
 use std::cell::RefCell;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -9,7 +10,7 @@ use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{DeclaredType, LogicalType, Memory, Origin, Result, Session, Value};
 use brew_metrics::{Report, Span};
 use brew_parser::ast::{self, Ast};
-use brew_plan::{Expr, Node, NodeRef, Plan};
+use brew_plan::{Expr, NodeRef, Plan};
 use brew_vector::{Chunk, Vector};
 
 use crate::result::QueryResult;
@@ -159,8 +160,14 @@ impl<'a> Under<'a> {
 /// Direct counts, one average, and the three Q3 aggregates over an immutable native table can use
 /// the cache. A filter is accepted only when its written form has no changing calls.
 pub(crate) fn is_native_summary_aggregate(ast: &Ast, plan: &Plan, catalog: &Catalog) -> bool {
-    let Node::Project { input, exprs, .. } = *plan.node(plan.root()) else { return false };
-    let Node::Aggregate { input, index, groups, aggregates } = *plan.node(input) else {
+    let Some(logical::Project { input, exprs, .. }) =
+        (plan.node(plan.root())).downcast_ref::<logical::Project>().copied()
+    else {
+        return false;
+    };
+    let Some(logical::Aggregate { input, index, groups, aggregates }) =
+        (plan.node(input)).downcast_ref::<logical::Aggregate>().copied()
+    else {
         return false;
     };
     let projected = plan.expr_list(exprs);
@@ -175,14 +182,29 @@ pub(crate) fn is_native_summary_aggregate(ast: &Ast, plan: &Plan, catalog: &Cata
     {
         return false;
     }
-    let filtered = matches!(plan.node(input), Node::Filter { .. });
-    let input = match *plan.node(input) {
-        Node::Filter { input, .. } if simple_literal_filter(ast) => input,
-        Node::Filter { .. } => return false,
-        _ => input,
+    let filtered = { (plan.node(input)).is::<logical::Filter>() };
+    let input = {
+        let matched_relation = plan.node(input);
+
+        if let Some(logical::Filter { input, .. }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+            && (simple_literal_filter(ast))
+        {
+            input
+        } else if matched_relation.is::<logical::Filter>() {
+            return false;
+        } else {
+            input
+        }
     };
-    let Node::Get { catalog: source_catalog, schema, table, index: source_index, columns, .. } =
-        *plan.node(input)
+    let Some(logical::Get {
+        catalog: source_catalog,
+        schema,
+        table,
+        index: source_index,
+        columns,
+        ..
+    }) = (plan.node(input)).downcast_ref::<logical::Get>().copied()
     else {
         return false;
     };
@@ -289,7 +311,13 @@ pub(crate) fn simple_cacheable(
     fixed
         && (0..plan.node_count()).all(|at| {
             let at = NodeRef::try_from(at).unwrap_or(NodeRef::MAX);
-            !matches!(plan.node(at), Node::TableFunction { .. } | Node::LateralFunction { .. })
+            !{
+                let matched_relation = plan.node(at);
+
+                (matched_relation.is::<logical::TableFunction>()) || {
+                    matched_relation.is::<logical::LateralFunction>()
+                }
+            }
         })
 }
 
@@ -382,12 +410,13 @@ pub(crate) fn built<'a>(
 /// Whether an aggregate in the plan reads a stored table directly, which is the shape the first
 /// engine can answer out of the table's statistics.
 pub(crate) fn aggregates_a_table(plan: &Plan, node: NodeRef) -> bool {
-    if let Node::Aggregate { input, .. } = *plan.node(node)
-        && matches!(plan.node(input), Node::Get { .. })
+    if let Some(logical::Aggregate { input, .. }) =
+        (plan.node(node)).downcast_ref::<logical::Aggregate>().copied()
+        && { (plan.node(input)).is::<logical::Get>() }
     {
         return true;
     }
-    plan.node(node).children().into_iter().flatten().any(|child| aggregates_a_table(plan, child))
+    plan.node(node).inputs().any(|child| aggregates_a_table(plan, child))
 }
 
 /// The columns two scans in `plan` both read, as the table and the column, whose parts a read holds
@@ -408,7 +437,9 @@ pub(crate) fn columns_read_twice<'p>(
         node: NodeRef,
         found: &mut Vec<(&'p str, &'p str, &'p str, &'p str)>,
     ) {
-        if let Node::Get { catalog, schema, table, index, columns, .. } = *plan.node(node) {
+        if let Some(logical::Get { catalog, schema, table, index, columns, .. }) =
+            (plan.node(node)).downcast_ref::<logical::Get>().copied()
+        {
             let at = (plan.string(catalog), plan.string(schema), plan.string(table));
             match walked.iter().find(|(walk, _)| *walk == index) {
                 Some((_, read)) => {
@@ -421,7 +452,7 @@ pub(crate) fn columns_read_twice<'p>(
                 ),
             }
         }
-        for child in plan.node(node).children().into_iter().flatten() {
+        for child in plan.node(node).inputs() {
             tables(plan, walked, child, found);
         }
     }

@@ -38,12 +38,13 @@
 //! next one up rather than raising, so the type of the expression depends on the value and only this
 //! pass can see the value. It is the one place where what comes out is not what the binder typed.
 
+use brew_plan::operators as logical;
 use std::collections::HashMap;
 
 use brew_common::{LogicalType, Result, Value};
 pub use brew_functions::evaluation::VOLATILE;
 use brew_functions::evaluation::value_of;
-use brew_plan::{CompareOp, ConjunctionOp, Expr, ExprRef, Node, NodeRef, Plan, Slice, SortKey};
+use brew_plan::{CompareOp, ConjunctionOp, Expr, ExprRef, NodeRef, Plan, Slice, SortKey};
 
 use crate::pass::{Context, Pass, top_down};
 use crate::walk;
@@ -112,155 +113,312 @@ fn rewrite(plan: &mut Plan) {
 /// twice has to be running it once, which is what the idempotence assertion in
 /// `docs/specs/09-optimizer.md` section 9.1 asks of every pass.
 fn node_expressions(plan: &mut Plan, node: NodeRef, done: &mut Done) {
-    match *plan.node(node) {
-        Node::Get { .. }
-        | Node::Dummy
-        | Node::Limit { .. }
-        | Node::LimitPercent { .. }
-        | Node::TableFetch { .. }
-        | Node::SetOp { .. }
-        | Node::CrossProduct { .. }
-        | Node::MaterializedCte { .. }
-        | Node::RecursiveCte { .. }
-        | Node::CteScan { .. }
-        | Node::Consistent { .. } => {}
-        Node::Values { rows, .. } => {
-            let held = plan.row_list(rows).to_vec();
-            let rewritten: Vec<Slice> =
-                held.iter().map(|&row| expr_list(plan, row, done).unwrap_or(row)).collect();
-            if rewritten != held {
-                let rows = plan.add_rows(&rewritten);
-                match plan.node_mut(node) {
-                    Node::Values { rows: held, .. } => *held = rows,
-                    _ => unreachable!("the node was a values list a moment ago"),
-                }
-            }
-        }
-        Node::TableFunction { args, .. } | Node::LateralFunction { args, .. } => {
-            if let Some(rewritten) = expr_list(plan, args, done) {
-                match plan.node_mut(node) {
-                    Node::TableFunction { args, .. } | Node::LateralFunction { args, .. } => {
-                        *args = rewritten;
-                    }
-                    _ => unreachable!("the node was a table function a moment ago"),
-                }
-            }
-        }
-        Node::Fetch { args, .. } => {
-            if let Some(rewritten) = expr_list(plan, args, done) {
-                match plan.node_mut(node) {
-                    Node::Fetch { args, .. } => *args = rewritten,
-                    _ => unreachable!("the node was a fetch a moment ago"),
-                }
-            }
-        }
-        Node::Filter { predicate, .. } => {
-            let rewritten = expression(plan, predicate, done);
-            if rewritten != predicate {
-                match plan.node_mut(node) {
-                    Node::Filter { predicate, .. } => *predicate = rewritten,
-                    _ => unreachable!("the node was a filter a moment ago"),
-                }
-            }
-        }
-        Node::Project { exprs, .. } => {
-            if let Some(rewritten) = expr_list(plan, exprs, done) {
-                match plan.node_mut(node) {
-                    Node::Project { exprs, .. } => *exprs = rewritten,
-                    _ => unreachable!("the node was a projection a moment ago"),
-                }
-            }
-        }
-        Node::Aggregate { groups, aggregates, .. } => {
-            let rewritten_groups = expr_list(plan, groups, done);
-            let rewritten_aggregates = expr_list(plan, aggregates, done);
-            match plan.node_mut(node) {
-                Node::Aggregate { groups, aggregates, .. } => {
-                    if let Some(rewritten) = rewritten_groups {
-                        *groups = rewritten;
-                    }
-                    if let Some(rewritten) = rewritten_aggregates {
-                        *aggregates = rewritten;
+    {
+        let matched_relation = plan.node(node);
+
+        if (matched_relation.is::<logical::Get>())
+            || (matched_relation.is::<logical::Dummy>())
+            || (matched_relation.is::<logical::Limit>())
+            || (matched_relation.is::<logical::LimitPercent>())
+            || (matched_relation.is::<logical::TableFetch>())
+            || (matched_relation.is::<logical::SetOp>())
+            || (matched_relation.is::<logical::CrossProduct>())
+            || (matched_relation.is::<logical::MaterializedCte>())
+            || (matched_relation.is::<logical::RecursiveCte>())
+            || (matched_relation.is::<logical::CteScan>())
+            || (matched_relation.is::<logical::Consistent>())
+        {
+        } else if let Some(logical::Values { rows, .. }) =
+            matched_relation.downcast_ref::<logical::Values>().copied()
+        {
+            {
+                let held = plan.row_list(rows).to_vec();
+                let rewritten: Vec<Slice> =
+                    held.iter().map(|&row| expr_list(plan, row, done).unwrap_or(row)).collect();
+                if rewritten != held {
+                    let rows = plan.add_rows(&rewritten);
+                    {
+                        if let Some(logical::Values { rows: held, .. }) =
+                            (plan.node_mut(node)).downcast_mut::<logical::Values>()
+                        {
+                            *held = rows
+                        } else {
+                            unreachable!("the node was a values list a moment ago")
+                        }
                     }
                 }
-                _ => unreachable!("the node was an aggregate a moment ago"),
             }
-        }
-        Node::Window { partition, order, frame, expressions, .. } => {
-            let rewritten_partition = expr_list(plan, partition, done);
-            let rewritten_expressions = expr_list(plan, expressions, done);
-            let held_order = plan.sort_key_list(order).to_vec();
-            let rewritten_order: Vec<SortKey> = held_order
-                .iter()
-                .map(|key| SortKey { expr: expression(plan, key.expr, done), ..*key })
-                .collect();
-            let order =
-                (rewritten_order != held_order).then(|| plan.add_sort_keys(&rewritten_order));
-            let rewrite_bound = |plan: &mut Plan, bound, done: &mut Done| match bound {
-                brew_plan::WindowBound::Preceding(offset) => {
-                    brew_plan::WindowBound::Preceding(expression(plan, offset, done))
-                }
-                brew_plan::WindowBound::Following(offset) => {
-                    brew_plan::WindowBound::Following(expression(plan, offset, done))
-                }
-                other => other,
-            };
-            let start = rewrite_bound(plan, frame.start, done);
-            let end = rewrite_bound(plan, frame.end, done);
-            match plan.node_mut(node) {
-                Node::Window { partition, order: held_order, frame, expressions, .. } => {
-                    if let Some(rewritten) = rewritten_partition {
-                        *partition = rewritten;
-                    }
-                    if let Some(rewritten) = order {
-                        *held_order = rewritten;
-                    }
-                    frame.start = start;
-                    frame.end = end;
-                    if let Some(rewritten) = rewritten_expressions {
-                        *expressions = rewritten;
+        } else if let Some((args,)) = matched_relation
+            .downcast_ref::<logical::TableFunction>()
+            .copied()
+            .map(|logical::TableFunction { args, .. }| (args,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LateralFunction>()
+                    .copied()
+                    .map(|logical::LateralFunction { args, .. }| (args,))
+            })
+        {
+            {
+                if let Some(rewritten) = expr_list(plan, args, done) {
+                    {
+                        let matched_relation = plan.node_mut(node);
+
+                        if let Some((args,)) = if matched_relation.is::<logical::TableFunction>() {
+                            matched_relation
+                                .downcast_mut::<logical::TableFunction>()
+                                .map(|logical::TableFunction { args, .. }| (args,))
+                        } else {
+                            matched_relation
+                                .downcast_mut::<logical::LateralFunction>()
+                                .map(|logical::LateralFunction { args, .. }| (args,))
+                        } {
+                            {
+                                *args = rewritten;
+                            }
+                        } else {
+                            unreachable!("the node was a table function a moment ago")
+                        }
                     }
                 }
-                _ => unreachable!("the node was a window a moment ago"),
             }
-        }
-        Node::Sort { keys, .. } | Node::TopN { keys, .. } | Node::LimitTies { keys, .. } => {
-            let held = plan.sort_key_list(keys).to_vec();
-            let rewritten: Vec<SortKey> = held
-                .iter()
-                .map(|key| SortKey { expr: expression(plan, key.expr, done), ..*key })
-                .collect();
-            if rewritten != held {
-                let keys = plan.add_sort_keys(&rewritten);
-                match plan.node_mut(node) {
-                    Node::Sort { keys: held, .. }
-                    | Node::TopN { keys: held, .. }
-                    | Node::LimitTies { keys: held, .. } => *held = keys,
-                    _ => unreachable!("the node was a sort a moment ago"),
-                }
-            }
-        }
-        Node::Distinct { on, .. } => {
-            if let Some(rewritten) = expr_list(plan, on, done) {
-                match plan.node_mut(node) {
-                    Node::Distinct { on, .. } => *on = rewritten,
-                    _ => unreachable!("the node was a distinct a moment ago"),
-                }
-            }
-        }
-        Node::Join { conditions, .. }
-        | Node::LinkJoin { conditions, .. }
-        | Node::DependentJoin { conditions, .. } => {
-            if let Some(rewritten) = expr_list(plan, conditions, done) {
-                match plan.node_mut(node) {
-                    Node::Join { conditions, .. }
-                    | Node::LinkJoin { conditions, .. }
-                    | Node::DependentJoin { conditions, .. } => {
-                        *conditions = rewritten;
+        } else if let Some(logical::Fetch { args, .. }) =
+            matched_relation.downcast_ref::<logical::Fetch>().copied()
+        {
+            {
+                if let Some(rewritten) = expr_list(plan, args, done) {
+                    {
+                        if let Some(logical::Fetch { args, .. }) =
+                            (plan.node_mut(node)).downcast_mut::<logical::Fetch>()
+                        {
+                            *args = rewritten
+                        } else {
+                            unreachable!("the node was a fetch a moment ago")
+                        }
                     }
-                    _ => unreachable!("the node was a join a moment ago"),
                 }
             }
+        } else if let Some(logical::Filter { predicate, .. }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            {
+                let rewritten = expression(plan, predicate, done);
+                if rewritten != predicate {
+                    {
+                        if let Some(logical::Filter { predicate, .. }) =
+                            (plan.node_mut(node)).downcast_mut::<logical::Filter>()
+                        {
+                            *predicate = rewritten
+                        } else {
+                            unreachable!("the node was a filter a moment ago")
+                        }
+                    }
+                }
+            }
+        } else if let Some(logical::Project { exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            {
+                if let Some(rewritten) = expr_list(plan, exprs, done) {
+                    {
+                        if let Some(logical::Project { exprs, .. }) =
+                            (plan.node_mut(node)).downcast_mut::<logical::Project>()
+                        {
+                            *exprs = rewritten
+                        } else {
+                            unreachable!("the node was a projection a moment ago")
+                        }
+                    }
+                }
+            }
+        } else if let Some(logical::Aggregate { groups, aggregates, .. }) =
+            matched_relation.downcast_ref::<logical::Aggregate>().copied()
+        {
+            {
+                let rewritten_groups = expr_list(plan, groups, done);
+                let rewritten_aggregates = expr_list(plan, aggregates, done);
+                {
+                    if let Some(logical::Aggregate { groups, aggregates, .. }) =
+                        (plan.node_mut(node)).downcast_mut::<logical::Aggregate>()
+                    {
+                        {
+                            if let Some(rewritten) = rewritten_groups {
+                                *groups = rewritten;
+                            }
+                            if let Some(rewritten) = rewritten_aggregates {
+                                *aggregates = rewritten;
+                            }
+                        }
+                    } else {
+                        unreachable!("the node was an aggregate a moment ago")
+                    }
+                }
+            }
+        } else if let Some(logical::Window { partition, order, frame, expressions, .. }) =
+            matched_relation.downcast_ref::<logical::Window>().copied()
+        {
+            {
+                let rewritten_partition = expr_list(plan, partition, done);
+                let rewritten_expressions = expr_list(plan, expressions, done);
+                let held_order = plan.sort_key_list(order).to_vec();
+                let rewritten_order: Vec<SortKey> = held_order
+                    .iter()
+                    .map(|key| SortKey { expr: expression(plan, key.expr, done), ..*key })
+                    .collect();
+                let order =
+                    (rewritten_order != held_order).then(|| plan.add_sort_keys(&rewritten_order));
+                let rewrite_bound = |plan: &mut Plan, bound, done: &mut Done| match bound {
+                    brew_plan::WindowBound::Preceding(offset) => {
+                        brew_plan::WindowBound::Preceding(expression(plan, offset, done))
+                    }
+                    brew_plan::WindowBound::Following(offset) => {
+                        brew_plan::WindowBound::Following(expression(plan, offset, done))
+                    }
+                    other => other,
+                };
+                let start = rewrite_bound(plan, frame.start, done);
+                let end = rewrite_bound(plan, frame.end, done);
+                {
+                    if let Some(logical::Window {
+                        partition,
+                        order: held_order,
+                        frame,
+                        expressions,
+                        ..
+                    }) = (plan.node_mut(node)).downcast_mut::<logical::Window>()
+                    {
+                        {
+                            if let Some(rewritten) = rewritten_partition {
+                                *partition = rewritten;
+                            }
+                            if let Some(rewritten) = order {
+                                *held_order = rewritten;
+                            }
+                            frame.start = start;
+                            frame.end = end;
+                            if let Some(rewritten) = rewritten_expressions {
+                                *expressions = rewritten;
+                            }
+                        }
+                    } else {
+                        unreachable!("the node was a window a moment ago")
+                    }
+                }
+            }
+        } else if let Some((keys,)) = matched_relation
+            .downcast_ref::<logical::Sort>()
+            .copied()
+            .map(|logical::Sort { keys, .. }| (keys,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TopN>()
+                    .copied()
+                    .map(|logical::TopN { keys, .. }| (keys,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LimitTies>()
+                    .copied()
+                    .map(|logical::LimitTies { keys, .. }| (keys,))
+            })
+        {
+            {
+                let held = plan.sort_key_list(keys).to_vec();
+                let rewritten: Vec<SortKey> = held
+                    .iter()
+                    .map(|key| SortKey { expr: expression(plan, key.expr, done), ..*key })
+                    .collect();
+                if rewritten != held {
+                    let keys = plan.add_sort_keys(&rewritten);
+                    {
+                        let matched_relation = plan.node_mut(node);
+
+                        if let Some((held,)) = if matched_relation.is::<logical::Sort>() {
+                            matched_relation
+                                .downcast_mut::<logical::Sort>()
+                                .map(|logical::Sort { keys: held, .. }| (held,))
+                        } else {
+                            if matched_relation.is::<logical::TopN>() {
+                                matched_relation
+                                    .downcast_mut::<logical::TopN>()
+                                    .map(|logical::TopN { keys: held, .. }| (held,))
+                            } else {
+                                matched_relation
+                                    .downcast_mut::<logical::LimitTies>()
+                                    .map(|logical::LimitTies { keys: held, .. }| (held,))
+                            }
+                        } {
+                            *held = keys
+                        } else {
+                            unreachable!("the node was a sort a moment ago")
+                        }
+                    }
+                }
+            }
+        } else if let Some(logical::Distinct { on, .. }) =
+            matched_relation.downcast_ref::<logical::Distinct>().copied()
+        {
+            {
+                if let Some(rewritten) = expr_list(plan, on, done) {
+                    {
+                        if let Some(logical::Distinct { on, .. }) =
+                            (plan.node_mut(node)).downcast_mut::<logical::Distinct>()
+                        {
+                            *on = rewritten
+                        } else {
+                            unreachable!("the node was a distinct a moment ago")
+                        }
+                    }
+                }
+            }
+        } else if let Some((conditions,)) = matched_relation
+            .downcast_ref::<logical::Join>()
+            .copied()
+            .map(|logical::Join { conditions, .. }| (conditions,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LinkJoin>()
+                    .copied()
+                    .map(|logical::LinkJoin { conditions, .. }| (conditions,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::DependentJoin>()
+                    .copied()
+                    .map(|logical::DependentJoin { conditions, .. }| (conditions,))
+            })
+        {
+            {
+                if let Some(rewritten) = expr_list(plan, conditions, done) {
+                    {
+                        let matched_relation = plan.node_mut(node);
+
+                        if let Some((conditions,)) = if matched_relation.is::<logical::Join>() {
+                            matched_relation
+                                .downcast_mut::<logical::Join>()
+                                .map(|logical::Join { conditions, .. }| (conditions,))
+                        } else {
+                            if matched_relation.is::<logical::LinkJoin>() {
+                                matched_relation
+                                    .downcast_mut::<logical::LinkJoin>()
+                                    .map(|logical::LinkJoin { conditions, .. }| (conditions,))
+                            } else {
+                                matched_relation
+                                    .downcast_mut::<logical::DependentJoin>()
+                                    .map(|logical::DependentJoin { conditions, .. }| (conditions,))
+                            }
+                        } {
+                            {
+                                *conditions = rewritten;
+                            }
+                        } else {
+                            unreachable!("the node was a join a moment ago")
+                        }
+                    }
+                }
+            }
+        } else {
+            unreachable!("relation-specific dispatch did not recognize the logical operator")
         }
     }
 }
@@ -727,9 +885,11 @@ fn null_comparison(
 
 #[cfg(test)]
 mod tests {
+    use brew_plan::operators as logical;
+
     use super::{ExpressionRewriter, VOLATILE};
     use crate::pass::{Context, Pass};
-    use brew_plan::{Expr, Node, Plan};
+    use brew_plan::{Expr, Plan};
 
     /// The plan a text prints as after folding, which is what every assertion here reads.
     fn folded(text: &str) -> String {
@@ -1023,7 +1183,9 @@ mod tests {
         );
         let mut plan = Plan::parse(&text).expect("a well formed aggregate");
         ExpressionRewriter.run(&mut plan, &Context::new()).expect("the expressions rewrite");
-        let Node::Aggregate { aggregates, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Aggregate { aggregates, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Aggregate>().copied()
+        else {
             panic!("the root is an aggregate");
         };
         let calls = plan.expr_list(aggregates);

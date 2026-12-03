@@ -298,7 +298,7 @@ pub(crate) fn top_down(plan: &Plan) -> Vec<NodeRef> {
             continue;
         }
         found.push(node);
-        pending.extend(plan.node(node).children().into_iter().flatten());
+        pending.extend(plan.node(node).inputs());
     }
     found.sort_unstable_by(|left, right| right.cmp(left));
     found
@@ -339,7 +339,7 @@ pub(crate) fn producer(plan: &Plan, table: u32) -> Option<NodeRef> {
         let node = plan.node(at);
         let live = reached[at as usize];
         if live {
-            for child in node.children().into_iter().flatten() {
+            for child in node.inputs() {
                 if let Some(child) = reached.get_mut(child as usize) {
                     *child = true;
                 }
@@ -357,6 +357,8 @@ pub(crate) fn producer(plan: &Plan, table: u32) -> Option<NodeRef> {
 
 #[cfg(test)]
 mod tests {
+    use brew_plan::operators as logical;
+
     use super::Context;
 
     #[test]
@@ -449,12 +451,12 @@ mod tests {
         let [aggregate] = carrying(&plan, 2)[..] else { panic!("one aggregate") };
 
         // Built and not attached yet: the one the root reaches is still the answer.
-        let fresh = plan.add_node(plan.node(old).clone());
+        let fresh = plan.add_node(plan.node(old).snapshot());
         assert_eq!(super::producer(&plan, 1), Some(old));
 
         // Attached the way a rewrite attaches one, under a new parent the root now is.
-        let mut above = plan.node(aggregate).clone();
-        if let brew_plan::Node::Aggregate { input, .. } = &mut above {
+        let mut above = plan.node(aggregate).snapshot();
+        if let Some(logical::Aggregate { input, .. }) = above.downcast_mut::<logical::Aggregate>() {
             *input = fresh;
         }
         let above = plan.add_node(above);
@@ -470,8 +472,8 @@ mod tests {
         let text = "Project #1 [#0.0::INTEGER AS a]\n  Get memory.main.t AS t #0 [a::INTEGER]\n";
         let mut plan = brew_plan::Plan::parse(text).expect("the plan parses");
         let [old] = carrying(&plan, 1)[..] else { panic!("one projection") };
-        let mut orphan = plan.node(old).clone();
-        if let brew_plan::Node::Project { index, .. } = &mut orphan {
+        let mut orphan = plan.node(old).snapshot();
+        if let Some(logical::Project { index, .. }) = orphan.downcast_mut::<logical::Project>() {
             *index = 5;
         }
         let first = plan.add_node(orphan.clone());

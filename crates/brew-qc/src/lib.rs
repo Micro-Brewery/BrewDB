@@ -29,6 +29,7 @@
 
 #![allow(unsafe_code)]
 
+use brew_plan::operators as logical;
 mod feed;
 mod finish;
 mod merge;
@@ -40,7 +41,7 @@ use brew_catalog::{Catalog, QualifiedName};
 use brew_common::bounds::Bound;
 use brew_common::{Cancel, LogicalType, Result, Value};
 use brew_pipeline::Progress;
-use brew_plan::{Node, NodeRef, Plan};
+use brew_plan::{NodeRef, Plan};
 use brew_qc_gen::{Known, Out, Query};
 use brew_qc_pipe::{Graph, Source, Stage};
 pub use brew_qc_plan::Refusal;
@@ -145,7 +146,8 @@ fn known(graph: &Graph, plan: &Plan, catalog: &Catalog, options: Options) -> Vec
     let stored = |stage: &Stage| -> Option<Vec<Known>> {
         let Stage::Pipeline(p) = stage else { return None };
         let Source::Scan { node, columns, .. } = &p.source else { return None };
-        let Node::Get { catalog: c, schema, table, .. } = *plan.node(*node) else { return None };
+        let logical::Get { catalog: c, schema, table, .. } =
+            (plan.node(*node)).downcast_ref::<logical::Get>().copied()?;
         let name = QualifiedName::new(plan.string(c), plan.string(schema), plan.string(table));
         let table = catalog.table(&name).ok()?;
         // Only a group key column is indexed by its values, so only those are asked for them.
@@ -530,9 +532,8 @@ fn passed(p: &brew_qc_pipe::Pipeline) -> Option<usize> {
 
 /// How many rows the table a scan reads has, when the scan reads a table and not a function.
 fn scanned(plan: &Plan, node: NodeRef, catalog: &Catalog) -> Option<usize> {
-    let Node::Get { catalog: c, schema, table, .. } = *plan.node(node) else {
-        return None;
-    };
+    let logical::Get { catalog: c, schema, table, .. } =
+        (plan.node(node)).downcast_ref::<logical::Get>().copied()?;
     let name = QualifiedName::new(plan.string(c), plan.string(schema), plan.string(table));
     catalog.table(&name).ok().map(|t| t.rows().len())
 }
@@ -541,7 +542,7 @@ fn scanned(plan: &Plan, node: NodeRef, catalog: &Catalog) -> Option<usize> {
 /// that the vectorized engine skips the parts its zone maps rule out. The filter prunes and does
 /// nothing else: every row of the parts left comes to the body, which runs the filter itself.
 fn filtered(plan: &Plan, node: NodeRef) -> Option<NodeRef> {
-    parent(plan, plan.root(), node).filter(|&p| matches!(plan.node(p), Node::Filter { .. }))
+    parent(plan, plan.root(), node).filter(|&p| (plan.node(p)).is::<logical::Filter>())
 }
 
 /// The top N right above the scan or filter at `node`, with nothing but filters and projections
@@ -550,10 +551,18 @@ fn topping(plan: &Plan, node: NodeRef) -> Option<NodeRef> {
     let mut at = node;
     loop {
         let up = parent(plan, plan.root(), at)?;
-        match plan.node(up) {
-            Node::Filter { .. } | Node::Project { .. } => at = up,
-            Node::TopN { .. } => return Some(up),
-            _ => return None,
+        {
+            let matched_relation = plan.node(up);
+
+            if (matched_relation.is::<logical::Filter>())
+                || (matched_relation.is::<logical::Project>())
+            {
+                at = up
+            } else if matched_relation.is::<logical::TopN>() {
+                return Some(up);
+            } else {
+                return None;
+            }
         }
     }
 }
@@ -564,10 +573,18 @@ fn summed(plan: &Plan, node: NodeRef) -> Option<NodeRef> {
     let mut at = node;
     loop {
         let up = parent(plan, plan.root(), at)?;
-        match plan.node(up) {
-            Node::Filter { .. } | Node::Project { .. } => at = up,
-            Node::Aggregate { .. } => return Some(up),
-            _ => return None,
+        {
+            let matched_relation = plan.node(up);
+
+            if (matched_relation.is::<logical::Filter>())
+                || (matched_relation.is::<logical::Project>())
+            {
+                at = up
+            } else if matched_relation.is::<logical::Aggregate>() {
+                return Some(up);
+            } else {
+                return None;
+            }
         }
     }
 }
@@ -584,7 +601,7 @@ fn summary(values: Vec<Value>, columns: &[brew_qc_plan::Column]) -> Option<Chunk
 fn parent(plan: &Plan, from: NodeRef, child: NodeRef) -> Option<NodeRef> {
     let mut stack = vec![from];
     while let Some(n) = stack.pop() {
-        for c in plan.node(n).children().into_iter().flatten() {
+        for c in plan.node(n).inputs() {
             if c == child {
                 return Some(n);
             }

@@ -1,6 +1,6 @@
 //! Reading the rest of a row back out of the file once something below has picked the row.
 //!
-//! This is the top half of late materialisation and the reason [`Node::Fetch`](brew_plan::Node)
+//! This is the top half of late materialisation and the reason [`brew_plan::operators::Fetch`](brew_plan::operators::Fetch)
 //! exists. `SELECT * FROM hits ORDER BY EventTime LIMIT 10` needs one column of every row to decide
 //! which ten rows win and all hundred and five columns of the ten that did. A plan that carries the
 //! wide rows through the top N reads the whole file to throw almost all of it away, and measured on

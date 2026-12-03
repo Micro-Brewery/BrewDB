@@ -23,7 +23,8 @@
 //! [`Plan::validate`]: brew_plan::Plan::validate
 
 use brew_common::LogicalType;
-use brew_plan::{Arm, ColumnBinding, Expr, ExprRef, JoinKind, Node, NodeRef, Plan, Slice, SortKey};
+use brew_plan::operators as logical;
+use brew_plan::{Arm, ColumnBinding, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice, SortKey};
 
 use brew_functions::evaluation::volatile_function;
 
@@ -44,14 +45,14 @@ pub(crate) fn restack(
     changed: &mut bool,
     step: &mut impl FnMut(&mut Plan, NodeRef) -> Option<NodeRef>,
 ) -> NodeRef {
-    let children = plan.node(at).children();
+    let children = plan.node(at).inputs();
     let rebuilt: Vec<NodeRef> =
-        children.into_iter().flatten().map(|child| restack(plan, child, changed, step)).collect();
+        children.clone().map(|child| restack(plan, child, changed, step)).collect();
     let mut here = at;
-    if children.into_iter().flatten().zip(&rebuilt).any(|(was, &now)| was != now) {
-        let mut node = plan.node(at).clone();
+    if children.zip(&rebuilt).any(|(was, &now)| was != now) {
+        let mut node = plan.node(at).snapshot();
         let span = plan.node_span(at);
-        replace_children(&mut node, &rebuilt);
+        replace_children(node.as_mut(), &rebuilt);
         here = plan.add_node_at(node, span);
     }
     match step(plan, here) {
@@ -63,45 +64,9 @@ pub(crate) fn restack(
     }
 }
 
-/// Points a node at a new set of children, in the order [`Node::children`] hands them back.
-pub(crate) fn replace_children(node: &mut Node, children: &[NodeRef]) {
-    match node {
-        Node::Filter { input, .. }
-        | Node::Project { input, .. }
-        | Node::Aggregate { input, .. }
-        | Node::Window { input, .. }
-        | Node::Sort { input, .. }
-        | Node::Limit { input, .. }
-        | Node::LimitPercent { input, .. }
-        | Node::LimitTies { input, .. }
-        | Node::TopN { input, .. }
-        | Node::Fetch { input, .. }
-        | Node::TableFetch { input, .. }
-        | Node::Distinct { input, .. } => *input = children[0],
-        Node::Join { left, right, .. }
-        | Node::LinkJoin { child: left, parent: right, .. }
-        | Node::DependentJoin { left, right, .. }
-        | Node::CrossProduct { left, right }
-        | Node::SetOp { left, right, .. } => {
-            *left = children[0];
-            *right = children[1];
-        }
-        Node::MaterializedCte { definition, body, .. } => {
-            *definition = children[0];
-            *body = children[1];
-        }
-        Node::RecursiveCte { anchor, recursive, .. } => {
-            *anchor = children[0];
-            *recursive = children[1];
-        }
-        Node::LateralFunction { input, .. } => *input = children[0],
-        Node::Get { .. }
-        | Node::Dummy
-        | Node::Values { .. }
-        | Node::TableFunction { .. }
-        | Node::CteScan { .. }
-        | Node::Consistent { .. } => {}
-    }
+/// Points a node at a new set of children, in the order [`brew_plan::LogicalOperator::input`] hands them back.
+pub(crate) fn replace_children(node: &mut dyn brew_plan::LogicalOperator, children: &[NodeRef]) {
+    node.replace_inputs(children).expect("rewritten inputs preserve the relation's arity");
 }
 
 /// Every column an operator produces, in the order it produces them, with the type of each.
@@ -110,122 +75,56 @@ pub(crate) fn replace_children(node: &mut Node, children: &[NodeRef]) {
 /// is not enough for that: a projection needs an expression per column, and an expression that
 /// reads a column needs the binding and the type of it.
 ///
-/// `None` when the output cannot be described this way, which is not a failure to look hard enough
-/// but a shape this answer does not fit. A semi or anti join produces the rows of one side and a
-/// mark join produces one side plus a column that is not either side's, so a caller that took the
-/// two inputs and put them end to end would be writing expressions that read a column nobody has.
-/// Saying nothing is what lets the caller refuse rather than build that.
+/// The schema contract knows every column. This particular rewrite retains its conservative
+/// policy for semi/anti/mark joins and for paths through those joins.
 pub(crate) fn outputs(plan: &Plan, at: NodeRef) -> Option<Vec<(ColumnBinding, LogicalType)>> {
-    match *plan.node(at) {
-        Node::Get { index, columns, .. }
-        | Node::Values { index, columns, .. }
-        | Node::TableFunction { index, columns, .. }
-        | Node::Fetch { index, columns, .. }
-        | Node::TableFetch { index, columns, .. }
-        | Node::CteScan { index, columns, .. }
-        | Node::RecursiveCte { index, columns, .. }
-        | Node::Consistent { index, columns, .. } => Some(
-            plan.field_list(columns)
-                .iter()
-                .enumerate()
-                .map(|(position, field)| (binding(index, position), field.ty.clone()))
-                .collect(),
-        ),
-        Node::Dummy => Some(Vec::new()),
-        Node::Project { index, exprs, .. } => Some(listed(plan, index, 0, exprs)),
-        Node::Aggregate { index, groups, aggregates, .. } => {
-            let mut found = listed(plan, index, 0, groups);
-            let width = found.len();
-            found.extend(listed(plan, index, width, aggregates));
-            Some(found)
-        }
-        // A window appends its results to the row it was given rather than replacing it, so its
-        // input's columns are still there with the bindings they had.
-        Node::Window { input, index, expressions, .. } => {
-            let mut found = outputs(plan, input)?;
-            found.extend(listed(plan, index, 0, expressions));
-            Some(found)
-        }
-        // A lateral call appends the function's columns to the row it was called for, the way a
-        // cross product appends the right side's, so its input's bindings are still what they were.
-        Node::LateralFunction { input, index, columns, .. } => {
-            let mut found = outputs(plan, input)?;
-            found.extend(
-                plan.field_list(columns)
-                    .iter()
-                    .enumerate()
-                    .map(|(position, field)| (binding(index, position), field.ty.clone())),
-            );
-            Some(found)
-        }
-        Node::Filter { input, .. }
-        | Node::Sort { input, .. }
-        | Node::Limit { input, .. }
-        | Node::LimitPercent { input, .. }
-        | Node::LimitTies { input, .. }
-        | Node::TopN { input, .. }
-        | Node::Distinct { input, .. } => outputs(plan, input),
-        // A materialisation produces what the query reading it produces. The held columns go to the
-        // scans that name it and never past this node.
-        Node::MaterializedCte { body, .. } => outputs(plan, body),
-        // A set operation binds its output against an index of its own, since it is neither side's
-        // columns, and the binder already required the two sides to agree on how many there are.
-        Node::SetOp { left, index, .. } => Some(
-            outputs(plan, left)?
-                .into_iter()
-                .enumerate()
-                .map(|(position, (_, ty))| (binding(index, position), ty))
-                .collect(),
-        ),
-        Node::Join {
-            left,
-            right,
-            kind:
-                JoinKind::Inner
-                | JoinKind::Left
-                | JoinKind::Right
-                | JoinKind::Full
-                | JoinKind::Single
-                | JoinKind::Positional,
-            ..
-        }
-        | Node::DependentJoin { left, right, .. }
-        | Node::CrossProduct { left, right } => {
-            let mut found = outputs(plan, left)?;
-            found.extend(outputs(plan, right)?);
-            Some(found)
-        }
-        // The same two answers as the join above, for the same reason. Inner and left hand on
-        // the child's columns with the parent's gathered beside them, in that order, which is the
-        // order the two inputs are named in. Semi and anti never read the parent at all, so there
-        // is no pair of sides to put end to end and the honest answer is that this shape does not
-        // fit.
-        Node::LinkJoin {
-            child: left,
-            parent: right,
-            kind: JoinKind::Inner | JoinKind::Left,
-            ..
-        } => {
-            let mut found = outputs(plan, left)?;
-            found.extend(outputs(plan, right)?);
-            Some(found)
-        }
-        Node::Join { .. } | Node::LinkJoin { .. } => None,
+    let operator = plan.node(at);
+
+    // The same two answers as the join above, for the same reason. Inner and left hand on
+    // the child's columns with the parent's gathered beside them, in that order, which is the
+    // order the two inputs are named in. Semi and anti never read the parent at all, so there
+    // is no pair of sides to put end to end and the honest answer is that this shape does not
+    // fit.
+    if operator
+        .downcast_ref::<logical::Join>()
+        .is_some_and(|join| matches!(join.kind, JoinKind::Semi | JoinKind::Anti | JoinKind::Mark))
+        || operator
+            .downcast_ref::<logical::LinkJoin>()
+            .is_some_and(|join| !matches!(join.kind, JoinKind::Inner | JoinKind::Left))
+    {
+        return None;
     }
-}
+    // Preserve this rule's existing handling of dependencies before decorrelation.
+    if let Some(join) = operator.downcast_ref::<logical::DependentJoin>() {
+        let mut found = outputs(plan, join.left)?;
+        found.extend(outputs(plan, join.right)?);
+        return Some(found);
+    }
 
-/// One column of an operator that binds its own expressions, starting at a position.
-fn listed(plan: &Plan, index: u32, from: usize, exprs: Slice) -> Vec<(ColumnBinding, LogicalType)> {
-    plan.expr_list(exprs)
-        .iter()
-        .enumerate()
-        .map(|(position, &expr)| (binding(index, from + position), plan.expr_type(expr).clone()))
-        .collect()
-}
+    // A materialisation produces what the query reading it produces. The held columns go to the
+    // scans that name it and never past this node.
+    if let Some(cte) = operator.downcast_ref::<logical::MaterializedCte>() {
+        outputs(plan, cte.body)?;
+    } else
+    // A set operation binds its output against an index of its own, since it is neither side's
+    // columns, and the binder already required the two sides to agree on how many there are.
+    if let Some(set) = operator.downcast_ref::<logical::SetOp>() {
+        outputs(plan, set.left)?;
+    } else
+    // A lateral call appends the function's columns to the row it was called for, the way a
+    // cross product appends the right side's, so its input's bindings are still what they were.
 
-/// A binding at a position that came from counting columns rather than from the plan.
-fn binding(index: u32, position: usize) -> ColumnBinding {
-    ColumnBinding::new(index, u32::try_from(position).expect("a column count fits in a u32"))
+    // A window appends its results to the row it was given rather than replacing it, so its
+    // input's columns are still there with the bindings they had.
+    if operator.table_index().is_none()
+        || operator.downcast_ref::<logical::Window>().is_some()
+        || operator.downcast_ref::<logical::LateralFunction>().is_some()
+    {
+        for input in operator.inputs() {
+            outputs(plan, input)?;
+        }
+    }
+    Some(operator.output_columns(plan))
 }
 
 /// A table index no node in the plan is using.
@@ -259,15 +158,49 @@ pub(crate) fn fresh_index(plan: &Plan) -> u32 {
 /// the key's problem. Neither caller is served by a walk that goes past one, so neither side of one
 /// is walked.
 pub(crate) fn scan_of(plan: &Plan, at: NodeRef, index: u32) -> Option<NodeRef> {
-    match *plan.node(at) {
-        Node::Get { index: found, .. } if found == index => Some(at),
-        Node::Filter { input, .. } => scan_of(plan, input, index),
-        Node::Join { left, right, kind: JoinKind::Inner, .. }
-        | Node::LinkJoin { child: left, parent: right, kind: JoinKind::Inner, .. }
-        | Node::CrossProduct { left, right } => {
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Get { index: found, .. }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
+            && (found == index)
+        {
+            Some(at)
+        } else if let Some(logical::Filter { input, .. }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            scan_of(plan, input, index)
+        } else if let Some((left, right)) = matched_relation
+            .downcast_ref::<logical::Join>()
+            .copied()
+            .and_then(|operator| {
+                let logical::Join { left, right, kind: JoinKind::Inner, .. } = operator else {
+                    return None;
+                };
+                Some((left, right))
+            })
+            .or_else(|| {
+                matched_relation.downcast_ref::<logical::LinkJoin>().copied().and_then(|operator| {
+                    let logical::LinkJoin {
+                        child: left, parent: right, kind: JoinKind::Inner, ..
+                    } = operator
+                    else {
+                        return None;
+                    };
+                    Some((left, right))
+                })
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::CrossProduct>()
+                    .copied()
+                    .map(|logical::CrossProduct { left, right }| (left, right))
+            })
+        {
             scan_of(plan, left, index).or_else(|| scan_of(plan, right, index))
+        } else {
+            None
         }
-        _ => None,
     }
 }
 
@@ -288,35 +221,95 @@ pub(crate) fn key_origin(
     at: NodeRef,
     key: ColumnBinding,
 ) -> Option<(NodeRef, ColumnBinding)> {
-    match *plan.node(at) {
-        Node::Get { index, .. } if index == key.table => Some((at, key)),
-        Node::Filter { input, .. }
-        | Node::Sort { input, .. }
-        | Node::Limit { input, .. }
-        | Node::TopN { input, .. } => key_origin(plan, input, key),
-        Node::Join { left, right, kind: JoinKind::Inner, .. }
-        | Node::LinkJoin { child: left, parent: right, kind: JoinKind::Inner, .. }
-        | Node::CrossProduct { left, right } => {
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Get { index, .. }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
+            && (index == key.table)
+        {
+            Some((at, key))
+        } else if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::Filter>()
+            .copied()
+            .map(|logical::Filter { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Sort>()
+                    .copied()
+                    .map(|logical::Sort { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Limit>()
+                    .copied()
+                    .map(|logical::Limit { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TopN>()
+                    .copied()
+                    .map(|logical::TopN { input, .. }| (input,))
+            })
+        {
+            key_origin(plan, input, key)
+        } else if let Some((left, right)) = matched_relation
+            .downcast_ref::<logical::Join>()
+            .copied()
+            .and_then(|operator| {
+                let logical::Join { left, right, kind: JoinKind::Inner, .. } = operator else {
+                    return None;
+                };
+                Some((left, right))
+            })
+            .or_else(|| {
+                matched_relation.downcast_ref::<logical::LinkJoin>().copied().and_then(|operator| {
+                    let logical::LinkJoin {
+                        child: left, parent: right, kind: JoinKind::Inner, ..
+                    } = operator
+                    else {
+                        return None;
+                    };
+                    Some((left, right))
+                })
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::CrossProduct>()
+                    .copied()
+                    .map(|logical::CrossProduct { left, right }| (left, right))
+            })
+        {
             key_origin(plan, left, key).or_else(|| key_origin(plan, right, key))
-        }
-        Node::Join { left, kind: JoinKind::Semi | JoinKind::Anti, .. } => {
+        } else if let Some(logical::Join { left, kind: JoinKind::Semi | JoinKind::Anti, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
             key_origin(plan, left, key)
-        }
-        Node::Aggregate { input, index, groups, .. } if index == key.table => {
-            let group = *plan.expr_list(groups).get(usize::try_from(key.column).ok()?)?;
-            match *plan.expr(group) {
-                Expr::Column(below) => key_origin(plan, input, below),
-                _ => None,
+        } else if let Some(logical::Aggregate { input, index, groups, .. }) =
+            matched_relation.downcast_ref::<logical::Aggregate>().copied()
+            && (index == key.table)
+        {
+            {
+                let group = *plan.expr_list(groups).get(usize::try_from(key.column).ok()?)?;
+                match *plan.expr(group) {
+                    Expr::Column(below) => key_origin(plan, input, below),
+                    _ => None,
+                }
             }
-        }
-        Node::Project { input, index, exprs, .. } if index == key.table => {
-            let forwarded = *plan.expr_list(exprs).get(usize::try_from(key.column).ok()?)?;
-            match *plan.expr(forwarded) {
-                Expr::Column(below) => key_origin(plan, input, below),
-                _ => None,
+        } else if let Some(logical::Project { input, index, exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+            && (index == key.table)
+        {
+            {
+                let forwarded = *plan.expr_list(exprs).get(usize::try_from(key.column).ok()?)?;
+                match *plan.expr(forwarded) {
+                    Expr::Column(below) => key_origin(plan, input, below),
+                    _ => None,
+                }
             }
+        } else {
+            None
         }
-        _ => None,
     }
 }
 
@@ -524,7 +517,7 @@ pub fn volatile(plan: &Plan, expr: ExprRef) -> bool {
 /// remains here because a pass that treats a window expression as elementwise can push a filter
 /// through it and answer the wrong query.
 ///
-/// [`Node::Aggregate`]: brew_plan::Node::Aggregate
+/// [`brew_plan::operators::Aggregate`]: brew_plan::operators::Aggregate
 pub(crate) fn elementwise(plan: &Plan, expr: ExprRef) -> bool {
     match *plan.expr(expr) {
         Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
@@ -710,15 +703,22 @@ fn same_option(plan: &Plan, one: Option<ExprRef>, other: Option<ExprRef>, map: M
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::{Expr, ExprRef, Node, Plan};
+    use brew_plan::operators as logical;
+
+    use brew_plan::{Expr, ExprRef, Plan};
 
     use super::{constant, elementwise, volatile};
 
     /// The predicate of the filter at the root.
     fn predicate(plan: &Plan) -> ExprRef {
-        match *plan.node(plan.root()) {
-            Node::Filter { predicate, .. } => predicate,
-            _ => panic!("the root is not a filter"),
+        {
+            if let Some(logical::Filter { predicate, .. }) =
+                (plan.node(plan.root())).downcast_ref::<logical::Filter>().copied()
+            {
+                predicate
+            } else {
+                panic!("the root is not a filter")
+            }
         }
     }
 
@@ -764,7 +764,9 @@ mod tests {
             "  Get memory.main.t AS t #0 [a::INTEGER]\n",
         );
         let plan = Plan::parse(text).expect("an aggregate");
-        let Node::Aggregate { aggregates, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Aggregate { aggregates, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Aggregate>().copied()
+        else {
             panic!("the root is not an aggregate");
         };
         let call = plan.expr_list(aggregates)[0];

@@ -29,13 +29,12 @@
 //! The pass looks for the test in the filter above the scan before it adds it, which is what keeps
 //! a second run of the sequence from adding it twice.
 
+use brew_plan::operators as logical;
 use std::collections::{BTreeMap, BTreeSet};
 
 use brew_common::rules::Rule;
 use brew_common::{LogicalType, Result, Value};
-use brew_plan::{
-    ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, Node, NodeRef, Plan,
-};
+use brew_plan::{ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef, Plan};
 
 use crate::estimate::{self, Facts};
 use crate::pass::{Context, Pass};
@@ -69,7 +68,11 @@ impl Pass for PresentKeys {
 fn keyed(plan: &Plan, facts: &Facts) -> BTreeMap<NodeRef, BTreeSet<u32>> {
     let mut found: BTreeMap<NodeRef, BTreeSet<u32>> = BTreeMap::new();
     for at in reachable(plan) {
-        let Node::Join { kind: JoinKind::Inner, conditions, .. } = *plan.node(at) else { continue };
+        let Some(logical::Join { kind: JoinKind::Inner, conditions, .. }) =
+            (plan.node(at)).downcast_ref::<logical::Join>().copied()
+        else {
+            continue;
+        };
         for &condition in plan.expr_list(conditions) {
             let Expr::Compare { op: CompareOp::Equal, left, right } = *plan.expr(condition) else {
                 continue;
@@ -105,7 +108,7 @@ fn reachable(plan: &Plan) -> Vec<NodeRef> {
         }
         *slot = true;
         found.push(at);
-        stack.extend(plan.node(at).children().into_iter().flatten());
+        stack.extend(plan.node(at).inputs());
     }
     found
 }
@@ -116,10 +119,19 @@ fn apply(plan: &mut Plan, found: BTreeMap<NodeRef, BTreeSet<u32>>) {
     let above = filters_above(plan);
     let mut bare = BTreeMap::new();
     for (scan, columns) in found {
-        let Node::Get { index, columns: fields, .. } = *plan.node(scan) else { continue };
-        let held = above.get(&scan).map(|&filter| match *plan.node(filter) {
-            Node::Filter { predicate, .. } => (filter, predicate),
-            _ => unreachable!("only filters are recorded"),
+        let Some(logical::Get { index, columns: fields, .. }) =
+            (plan.node(scan)).downcast_ref::<logical::Get>().copied()
+        else {
+            continue;
+        };
+        let held = above.get(&scan).map(|&filter| {
+            if let Some(logical::Filter { predicate, .. }) =
+                (plan.node(filter)).downcast_ref::<logical::Filter>().copied()
+            {
+                (filter, predicate)
+            } else {
+                unreachable!("only filters are recorded")
+            }
         });
         let asked = held.map(|(_, predicate)| conjuncts(plan, predicate)).unwrap_or_default();
         let mut tests = Vec::new();
@@ -137,7 +149,9 @@ fn apply(plan: &mut Plan, found: BTreeMap<NodeRef, BTreeSet<u32>>) {
         match held {
             Some((filter, predicate)) => {
                 let predicate = conjoined(plan, Some(predicate), &tests);
-                if let Node::Filter { predicate: held, .. } = plan.node_mut(filter) {
+                if let Some(logical::Filter { predicate: held, .. }) =
+                    (plan.node_mut(filter)).downcast_mut::<logical::Filter>()
+                {
                     *held = predicate;
                 }
             }
@@ -155,7 +169,7 @@ fn apply(plan: &mut Plan, found: BTreeMap<NodeRef, BTreeSet<u32>>) {
         let tests = bare.remove(&at)?;
         let predicate = conjoined(plan, None, &tests);
         let span = plan.node_span(at);
-        Some(plan.add_node_at(Node::Filter { input: at, predicate }, span))
+        Some(plan.add_node_at(logical::Filter { input: at, predicate }, span))
     });
     if changed {
         plan.set_root(rebuilt);
@@ -166,8 +180,9 @@ fn apply(plan: &mut Plan, found: BTreeMap<NodeRef, BTreeSet<u32>>) {
 fn filters_above(plan: &Plan) -> BTreeMap<NodeRef, NodeRef> {
     let mut above = BTreeMap::new();
     for at in reachable(plan) {
-        if let Node::Filter { input, .. } = *plan.node(at)
-            && matches!(plan.node(input), Node::Get { .. })
+        if let Some(logical::Filter { input, .. }) =
+            (plan.node(at)).downcast_ref::<logical::Filter>().copied()
+            && { (plan.node(input)).is::<logical::Get>() }
         {
             above.insert(input, at);
         }

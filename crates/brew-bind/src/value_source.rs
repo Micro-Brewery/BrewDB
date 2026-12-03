@@ -9,7 +9,8 @@ use brew_common::{Error, Field, FromFunctions, LogicalType, Result, SqlState, Va
 use brew_functions::TableFunction;
 use brew_kernels::pgjson::JsonSet;
 use brew_parser::{Ast, NONE, ast};
-use brew_plan::{ColumnBinding, Expr, Node, NodeRef};
+use brew_plan::operators as logical;
+use brew_plan::{ColumnBinding, Expr, NodeRef};
 
 use crate::binder::Binder;
 use crate::ordinality::ORDINALITY;
@@ -158,7 +159,7 @@ impl Binder<'_> {
         ordinality: bool,
     ) -> Result<(NodeRef, Scope)> {
         let Made { values, written, unnests, index, waiting } = made;
-        let mut input = self.add_node(Node::Dummy);
+        let mut input = self.add_node(logical::Dummy);
         for pending in self.scalar_subqueries.split_off(waiting) {
             input = self.attach_subquery(input, pending);
         }
@@ -246,7 +247,7 @@ impl Binder<'_> {
         let values: Vec<_> = exprs.iter().map(|&(expr, _)| expr).collect();
         let values = self.plan_mut().add_expr_list(&values);
         let names = self.plan_mut().add_name_list(&names);
-        let node = self.add_node(Node::Project { input, index, exprs: values, names });
+        let node = self.add_node(logical::Project { input, index, exprs: values, names });
         let bindings = (0..exprs.len()).map(|at| ColumnBinding::new(index, at as u32)).collect();
         (node, bindings)
     }

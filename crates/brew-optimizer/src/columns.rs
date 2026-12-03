@@ -35,10 +35,11 @@
 //! written here. A plain `DISTINCT` is distinct on everything its input produces and says so by
 //! naming nothing, which is the same problem in a different shape.
 
+use brew_plan::operators as logical;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use brew_common::{LogicalType, Result};
-use brew_plan::{Arm, ColumnBinding, Expr, ExprRef, JoinKind, Node, NodeRef, Plan, Slice};
+use brew_plan::{Arm, ColumnBinding, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice};
 
 use crate::pass::{Context, Pass, top_down};
 
@@ -84,11 +85,18 @@ pub fn unread_queries(plan: &mut Plan) -> bool {
     let mut consumers = crate::link::consumers(plan);
     let mut changed = false;
     for at in 0..u32::try_from(plan.node_count()).unwrap_or(u32::MAX) {
-        let (Node::Join { left, right, kind: JoinKind::Single, .. }
-        | Node::DependentJoin { left, right, kind: JoinKind::Single, .. }) = *plan.node(at)
-        else {
-            continue;
-        };
+        let relation = plan.node(at);
+        let pair = relation
+            .downcast_ref::<logical::Join>()
+            .filter(|join| join.kind == JoinKind::Single)
+            .map(|join| (join.left, join.right))
+            .or_else(|| {
+                relation
+                    .downcast_ref::<logical::DependentJoin>()
+                    .filter(|join| join.kind == JoinKind::Single)
+                    .map(|join| (join.left, join.right))
+            });
+        let Some((left, right)) = pair else { continue };
         if crate::link::absorbed(plan, &consumers, at) && crate::eliminate::unread(plan, right, at)
         {
             crate::eliminate::stand_in(plan, at, left, &consumers);
@@ -151,104 +159,159 @@ fn narrow(
     moved: &mut HashMap<u32, Vec<u32>>,
 ) {
     let empty = BTreeSet::new();
-    match *plan.node(node) {
+    {
+        let matched_relation = plan.node(node);
         // The number of `WITH ORDINALITY` is the last column the call makes, so the columns of
         // such a call stay as they are.
-        Node::TableFunction { ordinality: true, .. } => {}
+        if let Some(logical::TableFunction { ordinality: true, .. }) =
+            matched_relation.downcast_ref::<logical::TableFunction>().copied()
+        {
+        } else
         // A `VALUES` list keeps its columns on purpose rather than by omission. The rows are already
         // in the plan, so narrowing one saves reading nothing and would cost a rewrite of every row.
-        Node::Get { index, columns, .. }
-        | Node::TableFunction { index, columns, .. }
-        | Node::Fetch { index, columns, .. } => {
-            let wanted = read.get(&index).unwrap_or(&empty);
-            let held = plan.field_list(columns).len();
-            if wanted.len() == held {
-                return;
-            }
-            let kept: Vec<_> = wanted
-                .iter()
-                .filter_map(|&at| plan.field_list(columns).get(at as usize).cloned())
-                .collect();
-            if kept.len() != wanted.len() {
-                return;
-            }
-            let narrowed = plan.add_fields(&kept);
-            match plan.node_mut(node) {
-                Node::Get { columns, .. }
-                | Node::TableFunction { columns, .. }
-                | Node::Fetch { columns, .. } => {
-                    *columns = narrowed;
+        if let Some((columns, index)) = matched_relation
+            .downcast_ref::<logical::Get>()
+            .copied()
+            .map(|logical::Get { index, columns, .. }| (columns, index))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TableFunction>()
+                    .copied()
+                    .map(|logical::TableFunction { index, columns, .. }| (columns, index))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Fetch>()
+                    .copied()
+                    .map(|logical::Fetch { index, columns, .. }| (columns, index))
+            })
+        {
+            {
+                let wanted = read.get(&index).unwrap_or(&empty);
+                let held = plan.field_list(columns).len();
+                if wanted.len() == held {
+                    return;
                 }
-                _ => unreachable!("the node was one of these three a moment ago"),
-            }
-            moved.insert(index, positions(wanted, held));
-        }
-        Node::Project { index, exprs, names, .. } => {
-            let wanted = read.get(&index).unwrap_or(&empty);
-            let held = plan.expr_list(exprs).len();
-            if wanted.len() == held {
-                return;
-            }
-            let kept: Vec<_> = wanted
-                .iter()
-                .filter_map(|&at| plan.expr_list(exprs).get(at as usize).copied())
-                .collect();
-            let labels: Vec<_> = wanted
-                .iter()
-                .filter_map(|&at| plan.name_list(names).get(at as usize).copied())
-                .collect();
-            if kept.len() != wanted.len() || labels.len() != wanted.len() {
-                return;
-            }
-            let narrowed = plan.add_expr_list(&kept);
-            let renamed = plan.add_name_list(&labels);
-            match plan.node_mut(node) {
-                Node::Project { exprs, names, .. } => {
-                    *exprs = narrowed;
-                    *names = renamed;
+                let kept: Vec<_> = wanted
+                    .iter()
+                    .filter_map(|&at| plan.field_list(columns).get(at as usize).cloned())
+                    .collect();
+                if kept.len() != wanted.len() {
+                    return;
                 }
-                _ => unreachable!("the node was a projection a moment ago"),
+                let narrowed = plan.add_fields(&kept);
+                {
+                    let matched_relation = plan.node_mut(node);
+
+                    if let Some((columns,)) = if matched_relation.is::<logical::Get>() {
+                        matched_relation
+                            .downcast_mut::<logical::Get>()
+                            .map(|logical::Get { columns, .. }| (columns,))
+                    } else {
+                        if matched_relation.is::<logical::TableFunction>() {
+                            matched_relation
+                                .downcast_mut::<logical::TableFunction>()
+                                .map(|logical::TableFunction { columns, .. }| (columns,))
+                        } else {
+                            matched_relation
+                                .downcast_mut::<logical::Fetch>()
+                                .map(|logical::Fetch { columns, .. }| (columns,))
+                        }
+                    } {
+                        {
+                            *columns = narrowed;
+                        }
+                    } else {
+                        unreachable!("the node was one of these three a moment ago")
+                    }
+                }
+                moved.insert(index, positions(wanted, held));
             }
-            moved.insert(index, positions(wanted, held));
-        }
+        } else if let Some(logical::Project { index, exprs, names, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            {
+                let wanted = read.get(&index).unwrap_or(&empty);
+                let held = plan.expr_list(exprs).len();
+                if wanted.len() == held {
+                    return;
+                }
+                let kept: Vec<_> = wanted
+                    .iter()
+                    .filter_map(|&at| plan.expr_list(exprs).get(at as usize).copied())
+                    .collect();
+                let labels: Vec<_> = wanted
+                    .iter()
+                    .filter_map(|&at| plan.name_list(names).get(at as usize).copied())
+                    .collect();
+                if kept.len() != wanted.len() || labels.len() != wanted.len() {
+                    return;
+                }
+                let narrowed = plan.add_expr_list(&kept);
+                let renamed = plan.add_name_list(&labels);
+                {
+                    if let Some(logical::Project { exprs, names, .. }) =
+                        (plan.node_mut(node)).downcast_mut::<logical::Project>()
+                    {
+                        {
+                            *exprs = narrowed;
+                            *names = renamed;
+                        }
+                    } else {
+                        unreachable!("the node was a projection a moment ago")
+                    }
+                }
+                moved.insert(index, positions(wanted, held));
+            }
+        } else
         // An aggregate loses the calls nothing reads and keeps every group key, since dropping a
         // key would change which rows are one group and so how many rows come out. The calls are
         // where the cost is: `SELECT count(*) FROM (SELECT g, list(x) FROM t GROUP BY g)` otherwise
         // builds every list and throws them all away. An ungrouped aggregate nothing reads any
         // call of still produces its one row, and with no keys and no calls it would have no column
         // to hold it in, so it is left one `count(*)`, the cheapest call there is.
-        Node::Aggregate { index, groups, aggregates, .. } => {
-            let wanted = read.get(&index).unwrap_or(&empty);
-            let keys = plan.expr_list(groups).len() as u32;
-            let calls = plan.expr_list(aggregates).len() as u32;
-            let mut kept: BTreeSet<u32> = (0..keys).collect();
-            kept.extend(wanted.iter().copied().filter(|&at| at >= keys && at < keys + calls));
-            let counted = keys == 0 && kept.is_empty() && calls > 0;
-            if counted && calls == 1 && counts(plan, plan.expr_list(aggregates)[0]) {
-                return;
+        if let Some(logical::Aggregate { index, groups, aggregates, .. }) =
+            matched_relation.downcast_ref::<logical::Aggregate>().copied()
+        {
+            {
+                let wanted = read.get(&index).unwrap_or(&empty);
+                let keys = plan.expr_list(groups).len() as u32;
+                let calls = plan.expr_list(aggregates).len() as u32;
+                let mut kept: BTreeSet<u32> = (0..keys).collect();
+                kept.extend(wanted.iter().copied().filter(|&at| at >= keys && at < keys + calls));
+                let counted = keys == 0 && kept.is_empty() && calls > 0;
+                if counted && calls == 1 && counts(plan, plan.expr_list(aggregates)[0]) {
+                    return;
+                }
+                if !counted && kept.len() as u32 == keys + calls {
+                    return;
+                }
+                let chosen: Vec<_> = if counted {
+                    let name = plan.intern("count_star");
+                    let args = plan.add_expr_list(&[]);
+                    let call = Expr::Aggregate { name, args, distinct: false, filter: None };
+                    vec![plan.add_expr(call, LogicalType::BigInt)]
+                } else {
+                    kept.iter()
+                        .filter(|&&at| at >= keys)
+                        .map(|&at| plan.expr_list(aggregates)[(at - keys) as usize])
+                        .collect()
+                };
+                let narrowed = plan.add_expr_list(&chosen);
+                {
+                    if let Some(logical::Aggregate { aggregates, .. }) =
+                        (plan.node_mut(node)).downcast_mut::<logical::Aggregate>()
+                    {
+                        *aggregates = narrowed
+                    } else {
+                        unreachable!("the node was an aggregate a moment ago")
+                    }
+                }
+                moved.insert(index, positions(&kept, (keys + calls) as usize));
             }
-            if !counted && kept.len() as u32 == keys + calls {
-                return;
-            }
-            let chosen: Vec<_> = if counted {
-                let name = plan.intern("count_star");
-                let args = plan.add_expr_list(&[]);
-                let call = Expr::Aggregate { name, args, distinct: false, filter: None };
-                vec![plan.add_expr(call, LogicalType::BigInt)]
-            } else {
-                kept.iter()
-                    .filter(|&&at| at >= keys)
-                    .map(|&at| plan.expr_list(aggregates)[(at - keys) as usize])
-                    .collect()
-            };
-            let narrowed = plan.add_expr_list(&chosen);
-            match plan.node_mut(node) {
-                Node::Aggregate { aggregates, .. } => *aggregates = narrowed,
-                _ => unreachable!("the node was an aggregate a moment ago"),
-            }
-            moved.insert(index, positions(&kept, (keys + calls) as usize));
+        } else {
+            {}
         }
-        _ => {}
     }
 }
 
@@ -293,10 +356,12 @@ pub fn forward(plan: &mut Plan) {
     let mut above: HashMap<NodeRef, Vec<NodeRef>> = HashMap::new();
     let mut copies: HashMap<u32, usize> = HashMap::new();
     for &node in &order {
-        for child in plan.node(node).children().into_iter().flatten() {
+        for child in plan.node(node).inputs() {
             above.entry(child).or_default().push(node);
         }
-        if let Node::Project { index, .. } = *plan.node(node) {
+        if let Some(logical::Project { index, .. }) =
+            (plan.node(node)).downcast_ref::<logical::Project>().copied()
+        {
             *copies.entry(index).or_default() += 1;
         }
     }
@@ -305,17 +370,22 @@ pub fn forward(plan: &mut Plan) {
     let mut spliced = Vec::new();
     let mut gone: HashMap<NodeRef, NodeRef> = HashMap::new();
     for &node in order.iter().rev() {
-        let Node::Project { input, index, exprs, .. } = *plan.node(node) else { continue };
+        let Some(logical::Project { input, index, exprs, .. }) =
+            (plan.node(node)).downcast_ref::<logical::Project>().copied()
+        else {
+            continue;
+        };
         let under = gone.get(&input).copied().unwrap_or(input);
         if untouched.contains(&node) || !scanned(plan, under) || copies[&index] > 1 {
             continue;
         }
         let Some(parents) = above.get(&node) else { continue };
         if !parents.iter().all(|&parent| {
-            matches!(
-                plan.node(parent),
-                Node::Aggregate { .. } | Node::Filter { .. } | Node::Project { .. }
-            )
+            let matched_relation = plan.node(parent);
+
+            (matched_relation.is::<logical::Aggregate>())
+                || ((matched_relation.is::<logical::Filter>())
+                    || (matched_relation.is::<logical::Project>()))
         }) {
             continue;
         }
@@ -358,19 +428,34 @@ pub fn forward(plan: &mut Plan) {
     // Bottom up, which is the order they were found in, so that a projection over another one
     // copies the node that already replaced the one under it.
     for &(node, input) in &spliced {
-        let below = plan.node(input).clone();
-        *plan.node_mut(node) = below;
+        let below = plan.node(input).snapshot();
+        plan.replace_node(node, below);
     }
 }
 
 /// Whether `node` is a scan, or a filter over one.
 fn scanned(plan: &Plan, node: NodeRef) -> bool {
-    match *plan.node(node) {
-        Node::Get { .. } | Node::TableFunction { .. } => true,
-        Node::Filter { input, .. } => {
-            matches!(plan.node(input), Node::Get { .. } | Node::TableFunction { .. })
+    {
+        let matched_relation = plan.node(node);
+
+        if (matched_relation.is::<logical::Get>())
+            || (matched_relation.is::<logical::TableFunction>())
+        {
+            true
+        } else if let Some(logical::Filter { input, .. }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            {
+                {
+                    let matched_relation = plan.node(input);
+
+                    (matched_relation.is::<logical::Get>())
+                        || (matched_relation.is::<logical::TableFunction>())
+                }
+            }
+        } else {
+            false
         }
-        _ => false,
     }
 }
 
@@ -416,30 +501,52 @@ fn untouched(plan: &Plan, order: &[NodeRef]) -> HashSet<NodeRef> {
         if plan.node(node).table_index().is_some() {
             continue;
         }
-        pending.extend(plan.node(node).children().into_iter().flatten());
+        pending.extend(plan.node(node).inputs());
     }
     for &node in order {
-        match *plan.node(node) {
+        {
+            let matched_relation = plan.node(node);
             // A recursive definition is the same lining up by position, and its recursive side is
             // also read back through the working table, which narrowing could not follow.
-            Node::SetOp { left, right, .. }
-            | Node::RecursiveCte { anchor: left, recursive: right, .. } => {
-                found.insert(left);
-                found.insert(right);
-            }
-            Node::Distinct { input, on } if on.is_empty() => {
-                found.insert(input);
-            }
+            if let Some((left, right)) = matched_relation
+                .downcast_ref::<logical::SetOp>()
+                .copied()
+                .map(|logical::SetOp { left, right, .. }| (left, right))
+                .or_else(|| {
+                    matched_relation.downcast_ref::<logical::RecursiveCte>().copied().map(
+                        |logical::RecursiveCte { anchor: left, recursive: right, .. }| {
+                            (left, right)
+                        },
+                    )
+                })
+            {
+                {
+                    found.insert(left);
+                    found.insert(right);
+                }
+            } else if let Some(logical::Distinct { input, on }) =
+                matched_relation.downcast_ref::<logical::Distinct>().copied()
+                && (on.is_empty())
+            {
+                {
+                    found.insert(input);
+                }
+            } else
             // A materialisation is read through the scans that name it, and each of those binds to
             // an index of its own, so what is read of the definition is not something this walk can
             // see: the definition's own index is bound by nothing at all and narrowing it to that
             // would hold no columns. Doing better takes the union over every scan of it and a
             // rewrite of the held column list to match, which is a rule worth writing and is not
             // written here.
-            Node::MaterializedCte { definition, .. } => {
-                found.insert(definition);
+            if let Some(logical::MaterializedCte { definition, .. }) =
+                matched_relation.downcast_ref::<logical::MaterializedCte>().copied()
+            {
+                {
+                    found.insert(definition);
+                }
+            } else {
+                {}
             }
-            _ => {}
         }
     }
     found
@@ -447,90 +554,168 @@ fn untouched(plan: &Plan, order: &[NodeRef]) -> HashSet<NodeRef> {
 
 /// Every expression one node holds, operands included, each one once.
 fn expressions(plan: &Plan, node: NodeRef, found: &mut Found) {
-    match *plan.node(node) {
-        Node::Get { .. }
-        | Node::Dummy
-        | Node::SetOp { .. }
-        | Node::CrossProduct { .. }
-        | Node::MaterializedCte { .. }
-        | Node::RecursiveCte { .. }
-        | Node::CteScan { .. }
-        | Node::Consistent { .. } => {}
-        Node::Values { rows, .. } => {
-            for &row in plan.row_list(rows) {
-                list(plan, row, found);
-            }
-        }
-        Node::TableFunction { args, .. } | Node::LateralFunction { args, .. } => {
-            list(plan, args, found)
-        }
-        // The ordinal column is read by the fetch and by nothing above it, so a pass that did not
-        // count it here would prune the column the fetch works from out of the scan under it.
-        Node::Fetch { args, row, .. } => {
-            list(plan, args, found);
-            walk(plan, row, found);
-        }
-        Node::TableFetch { row, .. } => walk(plan, row, found),
-        Node::Filter { predicate, .. } => walk(plan, predicate, found),
-        Node::Project { exprs, .. } => list(plan, exprs, found),
-        Node::Aggregate { groups, aggregates, .. } => {
-            list(plan, groups, found);
-            list(plan, aggregates, found);
-        }
-        Node::Window { partition, order, frame, expressions, .. } => {
-            list(plan, partition, found);
-            for key in plan.sort_key_list(order) {
-                walk(plan, key.expr, found);
-            }
-            for bound in [frame.start, frame.end] {
-                if let brew_plan::WindowBound::Preceding(offset)
-                | brew_plan::WindowBound::Following(offset) = bound
-                {
-                    walk(plan, offset, found);
+    {
+        let matched_relation = plan.node(node);
+
+        if (matched_relation.is::<logical::Get>())
+            || (matched_relation.is::<logical::Dummy>())
+            || (matched_relation.is::<logical::SetOp>())
+            || (matched_relation.is::<logical::CrossProduct>())
+            || (matched_relation.is::<logical::MaterializedCte>())
+            || (matched_relation.is::<logical::RecursiveCte>())
+            || (matched_relation.is::<logical::CteScan>())
+            || (matched_relation.is::<logical::Consistent>())
+        {
+        } else if let Some(logical::Values { rows, .. }) =
+            matched_relation.downcast_ref::<logical::Values>().copied()
+        {
+            {
+                for &row in plan.row_list(rows) {
+                    list(plan, row, found);
                 }
             }
-            list(plan, expressions, found);
-        }
-        Node::Sort { keys, .. } | Node::TopN { keys, .. } => {
-            for key in plan.sort_key_list(keys) {
-                walk(plan, key.expr, found);
+        } else if let Some((args,)) = matched_relation
+            .downcast_ref::<logical::TableFunction>()
+            .copied()
+            .map(|logical::TableFunction { args, .. }| (args,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LateralFunction>()
+                    .copied()
+                    .map(|logical::LateralFunction { args, .. }| (args,))
+            })
+        {
+            list(plan, args, found)
+        } else
+        // The ordinal column is read by the fetch and by nothing above it, so a pass that did not
+        // count it here would prune the column the fetch works from out of the scan under it.
+        if let Some(logical::Fetch { args, row, .. }) =
+            matched_relation.downcast_ref::<logical::Fetch>().copied()
+        {
+            {
+                list(plan, args, found);
+                walk(plan, row, found);
             }
-        }
+        } else if let Some(logical::TableFetch { row, .. }) =
+            matched_relation.downcast_ref::<logical::TableFetch>().copied()
+        {
+            walk(plan, row, found)
+        } else if let Some(logical::Filter { predicate, .. }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            walk(plan, predicate, found)
+        } else if let Some(logical::Project { exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            list(plan, exprs, found)
+        } else if let Some(logical::Aggregate { groups, aggregates, .. }) =
+            matched_relation.downcast_ref::<logical::Aggregate>().copied()
+        {
+            {
+                list(plan, groups, found);
+                list(plan, aggregates, found);
+            }
+        } else if let Some(logical::Window { partition, order, frame, expressions, .. }) =
+            matched_relation.downcast_ref::<logical::Window>().copied()
+        {
+            {
+                list(plan, partition, found);
+                for key in plan.sort_key_list(order) {
+                    walk(plan, key.expr, found);
+                }
+                for bound in [frame.start, frame.end] {
+                    if let brew_plan::WindowBound::Preceding(offset)
+                    | brew_plan::WindowBound::Following(offset) = bound
+                    {
+                        walk(plan, offset, found);
+                    }
+                }
+                list(plan, expressions, found);
+            }
+        } else if let Some((keys,)) = matched_relation
+            .downcast_ref::<logical::Sort>()
+            .copied()
+            .map(|logical::Sort { keys, .. }| (keys,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TopN>()
+                    .copied()
+                    .map(|logical::TopN { keys, .. }| (keys,))
+            })
+        {
+            {
+                for key in plan.sort_key_list(keys) {
+                    walk(plan, key.expr, found);
+                }
+            }
+        } else
         // A limit usually reads nothing, and the exception is the one whose count or offset was
         // written as something the binder could not work out, which reads the number off a column
         // of its input. That column has to be reported or the pruning below this would take it
         // away and leave the limit reading a column that is not there.
-        Node::Limit { count, offset, .. } => {
-            for read in [count.read(), offset.read()].into_iter().flatten() {
-                walk(plan, read, found);
+        if let Some(logical::Limit { count, offset, .. }) =
+            matched_relation.downcast_ref::<logical::Limit>().copied()
+        {
+            {
+                for read in [count.read(), offset.read()].into_iter().flatten() {
+                    walk(plan, read, found);
+                }
             }
-        }
+        } else
         // A limit with ties reads its keys as well, to tell the rows that tie.
-        Node::LimitTies { keys, count, offset, .. } => {
-            for key in plan.sort_key_list(keys) {
-                walk(plan, key.expr, found);
+        if let Some(logical::LimitTies { keys, count, offset, .. }) =
+            matched_relation.downcast_ref::<logical::LimitTies>().copied()
+        {
+            {
+                for key in plan.sort_key_list(keys) {
+                    walk(plan, key.expr, found);
+                }
+                for read in [count.read(), offset.read()].into_iter().flatten() {
+                    walk(plan, read, found);
+                }
             }
-            for read in [count.read(), offset.read()].into_iter().flatten() {
-                walk(plan, read, found);
-            }
-        }
+        } else
         // And the same for a share of the input, where both the share and the offset can be
         // written that way.
-        Node::LimitPercent { percent, offset, .. } => {
-            for read in [percent.read(), offset.read()].into_iter().flatten() {
-                walk(plan, read, found);
+        if let Some(logical::LimitPercent { percent, offset, .. }) =
+            matched_relation.downcast_ref::<logical::LimitPercent>().copied()
+        {
+            {
+                for read in [percent.read(), offset.read()].into_iter().flatten() {
+                    walk(plan, read, found);
+                }
             }
-        }
-        Node::Distinct { on, .. } => list(plan, on, found),
-        Node::Join { conditions, .. } | Node::DependentJoin { conditions, .. } => {
-            list(plan, conditions, found);
-        }
+        } else if let Some(logical::Distinct { on, .. }) =
+            matched_relation.downcast_ref::<logical::Distinct>().copied()
+        {
+            list(plan, on, found)
+        } else if let Some((conditions,)) = matched_relation
+            .downcast_ref::<logical::Join>()
+            .copied()
+            .map(|logical::Join { conditions, .. }| (conditions,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::DependentJoin>()
+                    .copied()
+                    .map(|logical::DependentJoin { conditions, .. }| (conditions,))
+            })
+        {
+            {
+                list(plan, conditions, found);
+            }
+        } else
         // The row id is read by the operator itself rather than by anything above it, so a walk
         // that stopped at the conditions would find nobody reading the column the gather is
         // indexed by and would take it back off the scan.
-        Node::LinkJoin { conditions, rid, .. } => {
-            list(plan, conditions, found);
-            walk(plan, rid, found);
+        if let Some(logical::LinkJoin { conditions, rid, .. }) =
+            matched_relation.downcast_ref::<logical::LinkJoin>().copied()
+        {
+            {
+                list(plan, conditions, found);
+                walk(plan, rid, found);
+            }
+        } else {
+            unreachable!("relation-specific dispatch did not recognize the logical operator")
         }
     }
 }

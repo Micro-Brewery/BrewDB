@@ -60,7 +60,8 @@
 //! rewritten when a second shifted sum of the same argument or a plain sum of it is beside it.
 
 use brew_common::{LogicalType, Result, Value};
-use brew_plan::{ColumnBinding, Expr, ExprRef, Node, NodeRef, Plan};
+use brew_plan::operators as logical;
+use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan};
 
 use crate::pass::{Context, Pass};
 use crate::{fromkey, walk};
@@ -110,7 +111,8 @@ pub(crate) fn once(plan: &mut Plan) {
 /// Only calls that read columns or nothing and have no `FILTER`, since two calls of a function of a
 /// row, `random()` say, are two different answers.
 fn asked_once(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
-    let Node::Aggregate { input, index, groups, aggregates } = *plan.node(at) else { return None };
+    let logical::Aggregate { input, index, groups, aggregates } =
+        (plan.node(at)).downcast_ref::<logical::Aggregate>().copied()?;
     let calls = plan.expr_list(aggregates).to_vec();
     let mut kept: Vec<ExprRef> = Vec::with_capacity(calls.len());
     let mut placed = Vec::with_capacity(calls.len());
@@ -130,7 +132,8 @@ fn asked_once(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     let staged = walk::fresh_index(plan);
     let keys = plan.expr_list(groups).to_vec();
     let built = plan.add_expr_list(&kept);
-    let inner = plan.add_node(Node::Aggregate { input, index: staged, groups, aggregates: built });
+    let inner =
+        plan.add_node(logical::Aggregate { input, index: staged, groups, aggregates: built });
     let column = |plan: &mut Plan, at: usize, ty: LogicalType| {
         let at = u32::try_from(at).expect("an aggregate with this many expressions cannot bind");
         plan.add_expr(Expr::Column(ColumnBinding::new(staged, at)), ty)
@@ -148,7 +151,7 @@ fn asked_once(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
         (0..projected.len()).map(|position| plan.intern(&format!("column{position}"))).collect();
     let exprs = plan.add_expr_list(&projected);
     let names = plan.add_name_list(&names);
-    Some(plan.add_node(Node::Project { input: inner, index, exprs, names }))
+    Some(plan.add_node(logical::Project { input: inner, index, exprs, names }))
 }
 
 /// Whether `call` is an aggregate with no `FILTER` whose arguments are all columns.
@@ -179,7 +182,8 @@ enum Want {
 
 /// The aggregate at `at` with its averages and shifted sums read off plain sums, when any can be.
 fn split(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
-    let Node::Aggregate { input, index, groups, aggregates } = *plan.node(at) else { return None };
+    let logical::Aggregate { input, index, groups, aggregates } =
+        (plan.node(at)).downcast_ref::<logical::Aggregate>().copied()?;
     let calls = plan.expr_list(aggregates).to_vec();
     let shifts: Vec<Option<(ExprRef, i128)>> =
         calls.iter().map(|&call| shifted(plan, call)).collect();
@@ -239,7 +243,7 @@ fn split(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     let staged = walk::fresh_index(plan);
     let keys = plan.expr_list(groups).to_vec();
     let aggregates = plan.add_expr_list(&built);
-    let inner = plan.add_node(Node::Aggregate { input, index: staged, groups, aggregates });
+    let inner = plan.add_node(logical::Aggregate { input, index: staged, groups, aggregates });
 
     let column = |plan: &mut Plan, at: usize, ty: LogicalType| {
         let at = u32::try_from(at).expect("an aggregate with this many expressions cannot bind");
@@ -283,7 +287,7 @@ fn split(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
         (0..projected.len()).map(|position| plan.intern(&format!("column{position}"))).collect();
     let exprs = plan.add_expr_list(&projected);
     let names = plan.add_name_list(&names);
-    Some(plan.add_node(Node::Project { input: inner, index, exprs, names }))
+    Some(plan.add_node(logical::Project { input: inner, index, exprs, names }))
 }
 
 /// The position of a plain sum of `arg` among the kept calls and then the added ones, adding one

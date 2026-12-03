@@ -100,7 +100,8 @@
 //! whatever changed, which is what late materialisation does for the same reason.
 
 use brew_common::{LogicalType, Result};
-use brew_plan::{ColumnBinding, Expr, ExprRef, Node, NodeRef, Plan, Slice};
+use brew_plan::operators as logical;
+use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan, Slice};
 
 use crate::pass::{Context, Pass};
 use crate::walk;
@@ -142,7 +143,8 @@ pub fn split(plan: &mut Plan) {
 
 /// The two stage form of `at` when it is an aggregate this applies to, and nothing when it is not.
 fn stage(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
-    let Node::Aggregate { input, index, groups, aggregates } = *plan.node(at) else { return None };
+    let logical::Aggregate { input, index, groups, aggregates } =
+        (plan.node(at)).downcast_ref::<logical::Aggregate>().copied()?;
     let calls = plan.expr_list(aggregates).to_vec();
     let args = shared_arguments(plan, &calls)?;
     let keys = plan.expr_list(groups).to_vec();
@@ -154,7 +156,7 @@ fn stage(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     below.extend_from_slice(&args);
     let below = plan.add_expr_list(&below);
     let staged = walk::fresh_index(plan);
-    let inner = plan.add_node(Node::Aggregate {
+    let inner = plan.add_node(logical::Aggregate {
         input,
         index: staged,
         groups: below,
@@ -188,7 +190,7 @@ fn stage(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     }
     let outer_keys = plan.add_expr_list(&outer_keys);
     let outer_calls = plan.add_expr_list(&outer_calls);
-    Some(plan.add_node(Node::Aggregate {
+    Some(plan.add_node(logical::Aggregate {
         input: inner,
         index,
         groups: outer_keys,
@@ -317,13 +319,13 @@ pub fn group_rows(plan: &mut Plan) {
 /// no first row. So is a distinct over anything but a projection, whose columns may belong to more
 /// than one table and so cannot be passed up under one index.
 fn grouped(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
-    let Node::Distinct { input, on } = *plan.node(at) else { return None };
+    let logical::Distinct { input, on } =
+        (plan.node(at)).downcast_ref::<logical::Distinct>().copied()?;
     if !plan.expr_list(on).is_empty() {
         return None;
     }
-    let Node::Project { input: below, index, exprs, names } = *plan.node(input) else {
-        return None;
-    };
+    let logical::Project { input: below, index, exprs, names } =
+        (plan.node(input)).downcast_ref::<logical::Project>().copied()?;
     let projected = plan.expr_list(exprs).to_vec();
     if projected.is_empty() {
         return None;
@@ -339,13 +341,13 @@ fn grouped(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
         (below, exprs)
     } else {
         let inner = walk::fresh_index(plan);
-        let source = plan.add_node(Node::Project { input: below, index: inner, exprs, names });
+        let source = plan.add_node(logical::Project { input: below, index: inner, exprs, names });
         let columns: Vec<ExprRef> =
             projected.iter().enumerate().map(|(at, &expr)| column(plan, inner, at, expr)).collect();
         (source, plan.add_expr_list(&columns))
     };
     let staged = walk::fresh_index(plan);
-    let aggregate = plan.add_node(Node::Aggregate {
+    let aggregate = plan.add_node(logical::Aggregate {
         input: source,
         index: staged,
         groups,
@@ -354,7 +356,7 @@ fn grouped(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     let outputs: Vec<ExprRef> =
         projected.iter().enumerate().map(|(at, &expr)| column(plan, staged, at, expr)).collect();
     let outputs = plan.add_expr_list(&outputs);
-    Some(plan.add_node(Node::Project { input: aggregate, index, exprs: outputs, names }))
+    Some(plan.add_node(logical::Project { input: aggregate, index, exprs: outputs, names }))
 }
 
 #[cfg(test)]

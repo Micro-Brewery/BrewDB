@@ -1,5 +1,6 @@
 //! Registered nested definitions retain leases, batch semantics and backend compatibility.
 use brew::{Database, Value};
+use brew_plan::operators as logical;
 #[test]
 fn specialized_binder_calls_retain_implementations() {
     let database = Database::new();
@@ -12,7 +13,11 @@ fn specialized_binder_calls_retain_implementations() {
         &brew_common::Session::new(),
     )
     .unwrap();
-    let brew_plan::Node::Project { exprs, .. } = *plan.node(plan.root()) else { panic!("project") };
+    let Some(logical::Project { exprs, .. }) =
+        (plan.node(plan.root())).downcast_ref::<logical::Project>().copied()
+    else {
+        panic!("project")
+    };
     for &expr in plan.expr_list(exprs) {
         let brew_plan::Expr::Function { name, .. } = *plan.expr(expr) else { panic!("function") };
         assert!(plan.function(name).is_some(), "{}", plan.function_name(name));

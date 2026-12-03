@@ -1,4 +1,4 @@
-//! Running a [`Node::Consistent`](brew_plan::Node::Consistent): two sweeps of semijoins over a join
+//! Running a [`brew_plan::operators::Consistent`](brew_plan::operators::Consistent): two sweeps of semijoins over a join
 //! tree and a MIN or MAX over what is left, with no join anywhere.
 //!
 //! The plan side, in `brew_optimizer::consistent`, explains why this answers the same question the join

@@ -87,12 +87,12 @@
 //! q5 seventy times slower. The distinct counts are what took the refusal out, and the same join now
 //! scores at what it produces, so greedy leaves it until the sides have been cut down.
 
+use brew_plan::operators as logical;
 use std::collections::HashMap;
 
 use brew_common::{LogicalType, Result};
 use brew_plan::{
-    BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, Node, NodeRef,
-    Plan,
+    BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef, Plan,
 };
 
 use crate::estimate::{self, Facts, Side};
@@ -137,7 +137,8 @@ pub fn reorder(plan: &mut Plan, stats: &Facts) {
 /// stays, which is the one `Search::place` put first for having the most values.
 fn implied(plan: &mut Plan) {
     for at in 0..u32::try_from(plan.node_count()).unwrap_or(u32::MAX) {
-        let Node::Join { left, right, kind: JoinKind::Inner, conditions, .. } = *plan.node(at)
+        let Some(logical::Join { left, right, kind: JoinKind::Inner, conditions, .. }) =
+            (plan.node(at)).downcast_ref::<logical::Join>().copied()
         else {
             continue;
         };
@@ -175,7 +176,9 @@ fn implied(plan: &mut Plan) {
         }
         if kept.len() < listed.len() {
             let kept = plan.add_expr_list(&kept);
-            if let Node::Join { conditions, .. } = plan.node_mut(at) {
+            if let Some(logical::Join { conditions, .. }) =
+                (plan.node_mut(at)).downcast_mut::<logical::Join>()
+            {
                 *conditions = kept;
             }
         }
@@ -188,27 +191,39 @@ type Equal = ((ColumnBinding, ExprRef), (ColumnBinding, ExprRef));
 /// The equalities of two bare columns every row `at` produces holds, as far as inner joins and
 /// filters say them.
 fn holds(plan: &Plan, at: NodeRef, held: &mut Vec<Equal>) {
-    match *plan.node(at) {
-        Node::Join { left, right, kind: JoinKind::Inner, conditions, .. } => {
-            held.extend(
-                plan.expr_list(conditions).iter().filter_map(|&condition| equated(plan, condition)),
-            );
-            holds(plan, left, held);
-            holds(plan, right, held);
-        }
-        Node::Filter { input, predicate } => {
-            let mut ands = vec![predicate];
-            while let Some(expr) = ands.pop() {
-                match *plan.expr(expr) {
-                    Expr::Conjunction { op: ConjunctionOp::And, children } => {
-                        ands.extend_from_slice(plan.expr_list(children));
-                    }
-                    _ => held.extend(equated(plan, expr)),
-                }
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Join { left, right, kind: JoinKind::Inner, conditions, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            {
+                held.extend(
+                    plan.expr_list(conditions)
+                        .iter()
+                        .filter_map(|&condition| equated(plan, condition)),
+                );
+                holds(plan, left, held);
+                holds(plan, right, held);
             }
-            holds(plan, input, held);
+        } else if let Some(logical::Filter { input, predicate }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            {
+                let mut ands = vec![predicate];
+                while let Some(expr) = ands.pop() {
+                    match *plan.expr(expr) {
+                        Expr::Conjunction { op: ConjunctionOp::And, children } => {
+                            ands.extend_from_slice(plan.expr_list(children));
+                        }
+                        _ => held.extend(equated(plan, expr)),
+                    }
+                }
+                holds(plan, input, held);
+            }
+        } else {
+            {}
         }
-        _ => {}
     }
 }
 
@@ -262,35 +277,55 @@ fn rebuild(plan: &mut Plan, at: NodeRef, tables: &mut Tables, stats: &Facts) -> 
         }
         return restack(plan, at, &leaves, &rebuilt);
     }
-    let children: Vec<NodeRef> = plan.node(at).children().into_iter().flatten().collect();
+    let children: Vec<NodeRef> = plan.node(at).inputs().collect();
     let rebuilt: Vec<NodeRef> =
         children.iter().map(|&child| rebuild(plan, child, tables, stats)).collect();
     if rebuilt == children {
         return at;
     }
-    let mut node = plan.node(at).clone();
-    walk::replace_children(&mut node, &rebuilt);
+    let mut node = plan.node(at).snapshot();
+    walk::replace_children(node.as_mut(), &rebuilt);
     plan.add_node(node)
 }
 
 /// Whether this node is part of a region, which is an inner join or a cross product and nothing else.
 fn joining(plan: &Plan, at: NodeRef) -> bool {
-    matches!(*plan.node(at), Node::CrossProduct { .. } | Node::Join { kind: JoinKind::Inner, .. })
+    {
+        let matched_relation = plan.node(at);
+
+        (matched_relation.is::<logical::CrossProduct>())
+            || (matched_relation.downcast_ref::<logical::Join>().copied().is_some())
+    }
 }
 
 /// The leaves and the conditions of the region rooted at `at`, in the order the region holds them.
 fn gather(plan: &Plan, at: NodeRef, leaves: &mut Vec<NodeRef>, conditions: &mut Vec<ExprRef>) {
-    match *plan.node(at) {
-        Node::CrossProduct { left, right } => {
-            gather(plan, left, leaves, conditions);
-            gather(plan, right, leaves, conditions);
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::CrossProduct { left, right }) =
+            matched_relation.downcast_ref::<logical::CrossProduct>().copied()
+        {
+            {
+                gather(plan, left, leaves, conditions);
+                gather(plan, right, leaves, conditions);
+            }
+        } else if let Some(logical::Join {
+            left,
+            right,
+            kind: JoinKind::Inner,
+            conditions: list,
+            ..
+        }) = matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            {
+                conditions.extend_from_slice(plan.expr_list(list));
+                gather(plan, left, leaves, conditions);
+                gather(plan, right, leaves, conditions);
+            }
+        } else {
+            leaves.push(at)
         }
-        Node::Join { left, right, kind: JoinKind::Inner, conditions: list, .. } => {
-            conditions.extend_from_slice(plan.expr_list(list));
-            gather(plan, left, leaves, conditions);
-            gather(plan, right, leaves, conditions);
-        }
-        _ => leaves.push(at),
     }
 }
 
@@ -302,11 +337,11 @@ fn restack(plan: &mut Plan, at: NodeRef, leaves: &[NodeRef], rebuilt: &[NodeRef]
     if let Some(found) = leaves.iter().position(|&leaf| leaf == at) {
         return rebuilt[found];
     }
-    let children: Vec<NodeRef> = plan.node(at).children().into_iter().flatten().collect();
+    let children: Vec<NodeRef> = plan.node(at).inputs().collect();
     let children: Vec<NodeRef> =
         children.into_iter().map(|child| restack(plan, child, leaves, rebuilt)).collect();
-    let mut node = plan.node(at).clone();
-    walk::replace_children(&mut node, &children);
+    let mut node = plan.node(at).snapshot();
+    walk::replace_children(node.as_mut(), &children);
     plan.add_node(node)
 }
 
@@ -879,12 +914,12 @@ fn put(plan: &mut Plan, builds: &[Build], at: usize) -> NodeRef {
             let left = put(plan, builds, *left);
             let right = put(plan, builds, *right);
             if conditions.is_empty() {
-                return plan.add_node(Node::CrossProduct { left, right });
+                return plan.add_node(logical::CrossProduct { left, right });
             }
             let conditions = plan.add_expr_list(&conditions);
             // The build side the pass that chooses one will read as it ends up, which is
             // [`crate::sides`] and runs after this.
-            plan.add_node(Node::Join {
+            plan.add_node(logical::Join {
                 left,
                 right,
                 kind: JoinKind::Inner,
@@ -977,12 +1012,21 @@ struct Pick {
 /// [`crate::estimate`], because the two have to be the same measure for the comparison to mean
 /// anything, and because this is the measure the greedy step is minimising one pair at a time.
 fn cost(plan: &Plan, at: NodeRef, stats: &Facts) -> Option<(Side, u64, usize)> {
-    let (left, right, testable) = match *plan.node(at) {
-        Node::CrossProduct { left, right } => (left, right, Vec::new()),
-        Node::Join { left, right, kind: JoinKind::Inner, conditions, .. } => {
+    let (left, right, testable) = {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::CrossProduct { left, right }) =
+            matched_relation.downcast_ref::<logical::CrossProduct>().copied()
+        {
+            (left, right, Vec::new())
+        } else if let Some(logical::Join {
+            left, right, kind: JoinKind::Inner, conditions, ..
+        }) = matched_relation.downcast_ref::<logical::Join>().copied()
+        {
             (left, right, plan.expr_list(conditions).to_vec())
+        } else {
+            return Some((estimate::side(plan, at, stats)?, 0, 0));
         }
-        _ => return Some((estimate::side(plan, at, stats)?, 0, 0)),
     };
     let linked = !testable.is_empty();
     let leaves = ((!joining(plan, left)).then_some(left), (!joining(plan, right)).then_some(right));
