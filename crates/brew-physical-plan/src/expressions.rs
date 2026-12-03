@@ -77,6 +77,19 @@ impl InputBindings {
         result
     }
 
+    /// Re-resolve this binding to detect an input-layout change.
+    ///
+    /// # Errors
+    /// If the recorded executable slots no longer agree with the current input.
+    pub fn validate(
+        &self,
+        source: &impl ExprAccess,
+        roots: &[ExprRef],
+        schema: &Schema,
+    ) -> Result<()> {
+        validate_inputs(source, roots, schema, self)
+    }
+
     /// Borrow the common expression representation with this operator's slot replacements.
     #[must_use]
     pub fn expressions<'a, E: ExprAccess>(&'a self, source: &'a E) -> InputExpressions<'a, E> {
@@ -138,4 +151,38 @@ impl<E: ExprAccess> ExprAccess for InputExpressions<'_, E> {
     fn function_version(&self) -> Option<u64> {
         self.source.function_version()
     }
+}
+
+fn validate_inputs(
+    source: &impl ExprAccess,
+    roots: &[ExprRef],
+    schema: &Schema,
+    bindings: &InputBindings,
+) -> Result<()> {
+    let expected = InputBindings::resolve(source, roots, schema)?;
+    let actual = bindings.expressions(source);
+    let resolved = expected.expressions(source);
+    fn check(
+        source: &impl ExprAccess,
+        actual: &impl ExprAccess,
+        expected: &impl ExprAccess,
+        at: ExprRef,
+    ) -> Result<()> {
+        if actual.expr(at) != expected.expr(at) {
+            return Err(Error::internal(
+                "physical expression binding is stale for its input layout",
+            ));
+        }
+        let mut result = Ok(());
+        source.for_each_operand(at, &mut |child| {
+            if result.is_ok() {
+                result = check(source, actual, expected, child);
+            }
+        });
+        result
+    }
+    for &root in roots {
+        check(source, &actual, &resolved, root)?;
+    }
+    Ok(())
 }

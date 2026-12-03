@@ -1313,13 +1313,13 @@ fn the_ids_the_builder_tags_its_counters_with_are_the_ones_the_plan_says() {
 }
 
 #[test]
-fn physical_fragment_reuses_the_logical_plan_across_runs_and_reordered_inputs() {
+fn physical_plan_reuses_the_logical_plan_across_runs_and_reordered_inputs() {
     let plan = Plan::parse("Project #2 [#1.1::INTEGER AS n, #1.0::VARCHAR AS s, #1.1::INTEGER AS again]\n  Filter (#1.1::INTEGER > 1::INTEGER)::BOOLEAN\n    Project #1 [#0.1::VARCHAR AS s, #0.0::INTEGER AS n]\n      Get memory.main.t AS t #0 [x::INTEGER, s::VARCHAR]").expect("logical plan");
     let catalog = catalog();
     let original = plan.to_string();
     let explained = crate::physical_explain(&plan, &catalog).expect("physical description");
     assert!(!explained.contains("Legacy"), "{explained}");
-    assert!(explained.contains("Filter [fragment=3, physical=2, logical=2"), "{explained}");
+    assert!(explained.contains("Filter [logical_root=3, physical=2, logical=2"), "{explained}");
     for _ in 0..2 {
         let query = build(&plan, &catalog).expect("physical preparation");
         let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("execution");

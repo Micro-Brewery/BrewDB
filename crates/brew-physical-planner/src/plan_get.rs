@@ -1,0 +1,35 @@
+//! Physical scan generation for a logical Get.
+
+use brew_common::Result;
+use brew_physical_plan::{PhysicalOperator, Scan, Schema, TableReference};
+use brew_plan::{Node, NodeRef, Plan};
+use std::sync::Arc;
+
+use crate::SourceResolver;
+
+pub(super) fn plan_get(
+    plan: &Plan,
+    reference: NodeRef,
+    resolver: &mut impl SourceResolver,
+) -> Result<Arc<dyn PhysicalOperator>> {
+    let Node::Get { catalog, schema, table, index, columns, .. } = *plan.node(reference) else {
+        unreachable!("Get generation is dispatched only for a logical Get");
+    };
+    let table = TableReference {
+        catalog: plan.string(catalog).to_owned(),
+        schema: plan.string(schema).to_owned(),
+        table: plan.string(table).to_owned(),
+    };
+    let fields = plan.field_list(columns).to_vec();
+    let binding = resolver.resolve(&table, &fields)?;
+    let output = Schema::numbered(fields, index);
+    Ok(Arc::new(Scan {
+        binding,
+        table,
+        index,
+        pruning: Vec::new(),
+        needles: Vec::new(),
+        predicate: None,
+        output,
+    }))
+}

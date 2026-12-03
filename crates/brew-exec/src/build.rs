@@ -3462,7 +3462,7 @@ impl<'a> Building<'a, '_> {
         if matches!(
             self.plan.node(reference),
             Node::Get { .. } | Node::Filter { .. } | Node::Project { .. }
-        ) && let Some(segment) = self.physical_fragment(reference)?
+        ) && let Some(segment) = self.try_prepare_physical(reference)?
         {
             return Ok(segment);
         }
