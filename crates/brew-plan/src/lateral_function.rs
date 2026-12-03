@@ -95,11 +95,7 @@ impl LogicalOperator for LateralFunction {
 
         Ok(())
     }
-    fn format_arguments(
-        &self,
-        plan: &crate::Plan,
-        out: &mut dyn std::fmt::Write,
-    ) -> std::fmt::Result {
+    fn print(&self, plan: &crate::Plan, out: &mut dyn std::fmt::Write) -> std::fmt::Result {
         let Self { index, function, args, options, settings, columns, ordinality, .. } = *self;
 
         out.write_char(' ')?;

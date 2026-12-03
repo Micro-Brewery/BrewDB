@@ -52,11 +52,7 @@ impl LogicalOperator for SetOp {
     fn validate(&self, _plan: &crate::Plan, _reference: NodeRef) -> Result<()> {
         Ok(())
     }
-    fn format_arguments(
-        &self,
-        _plan: &crate::Plan,
-        out: &mut dyn std::fmt::Write,
-    ) -> std::fmt::Result {
+    fn print(&self, _plan: &crate::Plan, out: &mut dyn std::fmt::Write) -> std::fmt::Result {
         let Self { kind, all, index, .. } = *self;
 
         let quantifier = if all { "ALL" } else { "DISTINCT" };

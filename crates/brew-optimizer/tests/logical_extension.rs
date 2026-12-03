@@ -41,7 +41,7 @@ impl LogicalOperator for Opaque {
         }
         Ok(())
     }
-    fn format_arguments(&self, _plan: &Plan, out: &mut dyn Write) -> fmt::Result {
+    fn print(&self, _plan: &Plan, out: &mut dyn Write) -> fmt::Result {
         write!(out, " expression={}", self.expression)
     }
     fn visit_expressions(&self, _plan: &Plan, visit: &mut dyn FnMut(ExprRef, ExpressionScope)) {

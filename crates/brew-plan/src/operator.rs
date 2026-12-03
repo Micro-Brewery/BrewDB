@@ -64,11 +64,12 @@ pub trait LogicalOperator: Any + Debug + Send + Sync + CloneOperator {
     /// # Errors
     /// If this relation is malformed.
     fn validate(&self, plan: &Plan, reference: NodeRef) -> Result<()>;
-    /// Write this operator's own arguments in the logical EXPLAIN format.
+    /// Print this operator's own arguments in the logical EXPLAIN format.
+    /// The common printer writes the keyword, indentation and displayed children.
     ///
     /// # Errors
     /// If the destination cannot be written.
-    fn format_arguments(&self, plan: &Plan, out: &mut dyn std::fmt::Write) -> std::fmt::Result;
+    fn print(&self, plan: &Plan, out: &mut dyn std::fmt::Write) -> std::fmt::Result;
     /// Visit relations displayed beneath this operator, in diagnostic order.
     ///
     /// Usually these are the relational inputs. An operator that retains other relation

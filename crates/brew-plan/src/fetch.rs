@@ -84,11 +84,7 @@ impl LogicalOperator for Fetch {
 
         Ok(())
     }
-    fn format_arguments(
-        &self,
-        plan: &crate::Plan,
-        out: &mut dyn std::fmt::Write,
-    ) -> std::fmt::Result {
+    fn print(&self, plan: &crate::Plan, out: &mut dyn std::fmt::Write) -> std::fmt::Result {
         let Self { index, args, columns, row, .. } = *self;
 
         out.write_str(" args=")?;

@@ -119,11 +119,7 @@ impl LogicalOperator for LinkJoin {
 
         Ok(())
     }
-    fn format_arguments(
-        &self,
-        plan: &crate::Plan,
-        out: &mut dyn std::fmt::Write,
-    ) -> std::fmt::Result {
+    fn print(&self, plan: &crate::Plan, out: &mut dyn std::fmt::Write) -> std::fmt::Result {
         let Self { kind, conditions, rid, keyed, .. } = *self;
 
         write!(out, " {} on=", kind.keyword())?;

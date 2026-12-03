@@ -49,11 +49,7 @@ impl LogicalOperator for CrossProduct {
     fn validate(&self, _plan: &crate::Plan, _reference: NodeRef) -> Result<()> {
         Ok(())
     }
-    fn format_arguments(
-        &self,
-        _plan: &crate::Plan,
-        _out: &mut dyn std::fmt::Write,
-    ) -> std::fmt::Result {
+    fn print(&self, _plan: &crate::Plan, _out: &mut dyn std::fmt::Write) -> std::fmt::Result {
         Ok(())
     }
     fn visit_expressions(

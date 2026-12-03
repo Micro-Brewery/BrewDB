@@ -47,7 +47,7 @@ impl Plan {
         let held = self.node(node);
         // Both of these write into a `String`, which cannot fail, so there is nothing to report.
         let _ = out.write_str(held.keyword());
-        let _ = held.format_arguments(self, &mut out);
+        let _ = held.print(self, &mut out);
         out
     }
 }
@@ -58,7 +58,7 @@ fn write_node<W: Write>(plan: &Plan, out: &mut W, node: NodeRef, depth: usize) -
     }
     let held = plan.node(node);
     out.write_str(held.keyword())?;
-    held.format_arguments(plan, out)?;
+    held.print(plan, out)?;
     out.write_char('\n')?;
     let mut result = Ok(());
     held.visit_explain_inputs(plan, &mut |child| {

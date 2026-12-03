@@ -67,11 +67,7 @@ impl LogicalOperator for DependentJoin {
 
         Ok(())
     }
-    fn format_arguments(
-        &self,
-        plan: &crate::Plan,
-        out: &mut dyn std::fmt::Write,
-    ) -> std::fmt::Result {
+    fn print(&self, plan: &crate::Plan, out: &mut dyn std::fmt::Write) -> std::fmt::Result {
         let Self { kind, conditions, .. } = *self;
 
         write!(out, " {} on=", kind.keyword())?;

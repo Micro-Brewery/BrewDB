@@ -69,11 +69,7 @@ impl LogicalOperator for Join {
 
         Ok(())
     }
-    fn format_arguments(
-        &self,
-        plan: &crate::Plan,
-        out: &mut dyn std::fmt::Write,
-    ) -> std::fmt::Result {
+    fn print(&self, plan: &crate::Plan, out: &mut dyn std::fmt::Write) -> std::fmt::Result {
         let Self { kind, conditions, build, .. } = *self;
 
         write!(out, " {} on=", kind.keyword())?;

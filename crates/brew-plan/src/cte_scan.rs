@@ -59,11 +59,7 @@ impl LogicalOperator for CteScan {
 
         Ok(())
     }
-    fn format_arguments(
-        &self,
-        plan: &crate::Plan,
-        out: &mut dyn std::fmt::Write,
-    ) -> std::fmt::Result {
+    fn print(&self, plan: &crate::Plan, out: &mut dyn std::fmt::Write) -> std::fmt::Result {
         let Self { index, cte, name, columns } = *self;
 
         out.write_char(' ')?;
