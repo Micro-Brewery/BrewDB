@@ -337,6 +337,7 @@ pub(crate) fn rebuild(
     let ty = plan.expr_type(expr).clone();
     let span = plan.expr_span(expr);
     match *plan.expr(expr) {
+        Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
         Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => expr,
         Expr::Lambda { table, params, body } => {
             let rewritten = child(plan, body);
@@ -526,6 +527,7 @@ pub fn volatile(plan: &Plan, expr: ExprRef) -> bool {
 /// [`Node::Aggregate`]: brew_plan::Node::Aggregate
 pub(crate) fn elementwise(plan: &Plan, expr: ExprRef) -> bool {
     match *plan.expr(expr) {
+        Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
         Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => true,
         Expr::Aggregate { .. } | Expr::Window { .. } => false,
         Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => elementwise(plan, input),
@@ -559,6 +561,7 @@ fn all_elementwise(plan: &Plan, slice: Slice) -> bool {
 /// carry, so it says the safe of the two.
 pub(crate) fn constant(plan: &Plan, expr: ExprRef) -> bool {
     match *plan.expr(expr) {
+        Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
         Expr::Constant(_) => true,
         Expr::Column(_) | Expr::Aggregate { .. } | Expr::Window { .. } => false,
         // A parameter is a value per element, and a lambda is not a value at all. Saying neither is

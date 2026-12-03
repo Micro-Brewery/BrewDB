@@ -2917,6 +2917,7 @@ fn constant(plan: &Plan, expr: ExprRef) -> bool {
 /// columns nobody looked at.
 pub(crate) fn columns(plan: &Plan, expr: ExprRef, found: &mut impl FnMut(ColumnBinding)) {
     match *plan.expr(expr) {
+        Expr::Input(_) => unreachable!("logical join binding received a physical slot"),
         Expr::Column(binding) => found(binding),
         Expr::Constant(_) | Expr::LambdaParam(_) => {}
         Expr::Cast { input, .. } => columns(plan, input, found),

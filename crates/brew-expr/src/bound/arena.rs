@@ -14,6 +14,7 @@ use super::{Arm, ColumnBinding, Expr, ExprAccess, ExprRef, Slice, SortKey, StrRe
 #[derive(Debug, Clone, Default)]
 pub struct ExprArena {
     exprs: Vec<Expr>,
+    has_input_slots: bool,
     expr_spans: Vec<Span>,
     types: Vec<LogicalType>,
     values: Vec<Value>,
@@ -66,6 +67,15 @@ impl ExprArena {
         })
     }
 
+    /// Whether an execution-slot leaf has been stored in this arena.
+    ///
+    /// Slot rewriting normally uses physical views. This constant-time stage check also rejects
+    /// slots appended directly by an invalid logical-plan caller, without scanning every query.
+    #[must_use]
+    pub fn has_input_slots(&self) -> bool {
+        self.has_input_slots
+    }
+
     /// How many expressions are in the arena, reachable or not.
     #[must_use]
     pub fn expr_count(&self) -> usize {
@@ -80,6 +90,7 @@ impl ExprArena {
 
     /// Appends an expression and its type with the source range that produced it.
     pub fn add_expr_at(&mut self, expr: Expr, ty: LogicalType, span: Span) -> ExprRef {
+        self.has_input_slots |= matches!(expr, Expr::Input(_));
         self.types.push(ty);
         self.expr_spans.push(span);
         push(&mut self.exprs, expr)
@@ -91,7 +102,7 @@ impl ExprArena {
             span = merge_span(span, self.expr_span(reference));
         };
         match *expr {
-            Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => {}
+            Expr::Column(_) | Expr::Input(_) | Expr::Constant(_) | Expr::LambdaParam(_) => {}
             Expr::Cast { input, .. } => include(input),
             Expr::Lambda { body, .. } => include(body),
             Expr::Compare { left, right, .. } => {
@@ -353,7 +364,7 @@ impl ExprArena {
             }
         };
         match *self.expr(reference) {
-            Expr::Column(_) | Expr::LambdaParam(_) => {}
+            Expr::Column(_) | Expr::Input(_) | Expr::LambdaParam(_) => {}
             Expr::Lambda { body, .. } => backwards(body)?,
             Expr::Constant(value) => {
                 if value as usize >= self.values.len() {

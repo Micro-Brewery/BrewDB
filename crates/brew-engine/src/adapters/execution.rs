@@ -710,7 +710,9 @@ pub(crate) fn explaining(
     let facts = context.facts();
     let statistics = asked.statistics();
     if !asked.analyze {
-        let text = brew_optimizer::explain::explain_with(plan, context, seams, statistics);
+        let mut text = brew_optimizer::explain::explain_with(plan, context, seams, statistics);
+        text.push('\n');
+        text.push_str(&brew_exec::physical_explain(plan, catalog)?);
         return explained("logical_plan", &text);
     }
     // `EXPLAIN ANALYZE` is the one place a person reads these numbers with their own eyes rather

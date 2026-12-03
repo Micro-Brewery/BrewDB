@@ -148,6 +148,7 @@ fn rejects(plan: &Plan, expr: ExprRef, nulled: &TableSet) -> bool {
 /// What `expr` evaluates to when every column binding into `nulled` is null.
 fn known(plan: &Plan, expr: ExprRef, nulled: &TableSet) -> Known {
     match *plan.expr(expr) {
+        Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
         Expr::Column(binding) => {
             if nulled.contains(binding.table) {
                 Known::Null

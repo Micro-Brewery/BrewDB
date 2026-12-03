@@ -7875,6 +7875,7 @@ impl<'a> Binder<'a> {
         }
         let ty = self.plan.expr_type(expr).clone();
         match self.plan.expr(expr).clone() {
+            Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
             Expr::Column(binding) if binding.table == index => Ok(expr),
             // A window result is not a column of the input and the grouping rule has nothing to say
             // about it. It reads the aggregate's output rather than the table's, which is why

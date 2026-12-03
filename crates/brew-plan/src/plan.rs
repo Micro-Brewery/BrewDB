@@ -1142,6 +1142,7 @@ impl Plan {
             )));
         }
         self.expressions.validate()?;
+        self.validate_logical_expressions()?;
         if self.root as usize >= self.nodes.len() {
             return Err(Error::internal(format!(
                 "the plan is rooted at node {} and has {} nodes",
@@ -1151,6 +1152,17 @@ impl Plan {
         }
         for index in 0..self.nodes.len() {
             self.validate_node(u32::try_from(index).expect("index came from a length"))?;
+        }
+        Ok(())
+    }
+
+    /// Reject execution input slots at a logical-planning boundary in constant time.
+    ///
+    /// # Errors
+    /// If the arena contains a physical input reference, even in an unreachable expression.
+    pub fn validate_logical_expressions(&self) -> Result<()> {
+        if self.expressions.has_input_slots() {
+            return Err(Error::internal("logical plan contains a physical input slot"));
         }
         Ok(())
     }
@@ -1588,7 +1600,7 @@ impl Plan {
                         .iter()
                         .any(|key| self.reaches_an_aggregate(key.expr))
             }
-            Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => false,
+            Expr::Column(_) | Expr::Input(_) | Expr::Constant(_) | Expr::LambdaParam(_) => false,
             Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => {
                 self.reaches_an_aggregate(input)
             }
@@ -1609,7 +1621,7 @@ impl Plan {
     fn reaches_a_window(&self, reference: ExprRef) -> bool {
         match *self.expr(reference) {
             Expr::Window { .. } => true,
-            Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => false,
+            Expr::Column(_) | Expr::Input(_) | Expr::Constant(_) | Expr::LambdaParam(_) => false,
             Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => {
                 self.reaches_a_window(input)
             }

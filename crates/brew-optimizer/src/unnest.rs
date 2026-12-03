@@ -862,6 +862,7 @@ fn null_safe_equality(plan: &mut Plan, expr: ExprRef) -> ExprRef {
 /// anything this does not know are taken not to.
 fn null_over_nulls(plan: &Plan, expr: ExprRef, index: u32) -> bool {
     match *plan.expr(expr) {
+        Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
         Expr::Column(binding) => binding.table == index,
         Expr::Cast { input, .. } => null_over_nulls(plan, input, index),
         Expr::Compare { op, left, right } => {
@@ -1401,6 +1402,7 @@ fn find_column_expr(plan: &Plan, expr: ExprRef, wanted: ColumnBinding) -> Option
         return Some(expr);
     }
     match *plan.expr(expr) {
+        Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
         Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => None,
         Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => {
             find_column_expr(plan, input, wanted)

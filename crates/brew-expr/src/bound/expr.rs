@@ -43,6 +43,12 @@ impl ColumnBinding {
 pub enum Expr {
     /// A reference to a column of some operator's output.
     Column(ColumnBinding),
+    /// A column position in this physical operator's input batch.
+    ///
+    /// Physical planning resolves logical bindings to these slots. The input layout supplies the
+    /// scope; a slot from another operator is not interchangeable even when its number is equal.
+    /// Logical plans reject this form before optimization.
+    Input(u32),
     /// A literal, folded constant, or bound parameter value.
     Constant(ValueRef),
     /// A cast to the expression's own type.

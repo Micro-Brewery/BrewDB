@@ -117,7 +117,10 @@ brew-optimizer = 11
 # because it reads brew-catalog, brew-plan and brew-bind. The binder does not depend on it. brew at
 # rank 16 registers its tables when a database opens, the same way as the DuckDB system views.
 # brew-pgcatalog = 11, which goes in with the crate.
-brew-exec = 12
+brew-physical-plan = 10
+brew-physical-planner = 12
+# Vectorized lowering consumes the common physical planner.
+brew-exec = 13
 
 # The compiled engine above the planner, per docs/specs/compiler/19-crate-layout.md. The physical plan
 # reads the optimized plan and must never be called by the optimizer, the pipelines read the

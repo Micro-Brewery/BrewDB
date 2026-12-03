@@ -94,3 +94,14 @@ fn the_setting_keeps_what_was_written_and_refuses_other_words() {
         );
     }
 }
+
+#[test]
+fn a_legacy_lambda_filter_is_still_applied_when_its_scan_uses_physical_planning() {
+    let database = Database::new();
+    database.execute("CREATE TABLE physical_lambda(n INTEGER)").expect("table");
+    database.execute("INSERT INTO physical_lambda VALUES (1), (2), (3)").expect("rows");
+    assert_eq!(
+        answered(&database, "SELECT sum(n) FROM physical_lambda WHERE invoke(lambda x: x > 1, n)"),
+        "5"
+    );
+}

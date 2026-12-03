@@ -24,6 +24,12 @@ The Plan adapter retains prepared parameter read tracking. Reading a parameter c
 
 A standalone arena can therefore represent and inspect an expression without constructing a relational plan. It does not resolve column scopes or make a window function executable by itself; those decisions require the owning plan and executor.
 
+## Physical input binding
+
+The same Expr enum includes Input(u32), an operator-scoped column position in a physical input batch. Logical ColumnBinding references and executable slots are different stages of the same representation. Plan::validate_logical_expressions rejects stored physical slots in constant time, including in release optimization entry points; ExprArena alone does not establish an input scope.
+
+The initial physical planner resolves column leaves through InputBindings/InputExpressions views. All other reads still pass through the original ExprAccess owner, preserving types, spans, pools, selected function leases and parameter-read tracking. The logical arena stays available for prepared statements, cache validation and EXPLAIN. Backend Prepared/Step and compiler IR remain private execution representations. [Physical planning](31-physical-scan-filter-project.md) specifies layout validation and migration coverage.
+
 ## Validation evidence
 
 [Ownership measurements](perf/196-bound-expression-ownership.md) record the complete regression, both requested execution modes, original-prefix controls and remaining positive performance residuals.

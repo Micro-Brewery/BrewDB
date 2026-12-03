@@ -20,7 +20,7 @@
 //! and every null is the one the unfused path gives, because it is the unfused path that gives it.
 
 use brew_common::{LogicalType, Value};
-use brew_plan::{Expr, ExprRef, Plan};
+use brew_plan::{Expr, ExprRef};
 use brew_vector::{Chunk, Data, Form, Packed, Vector};
 use std::borrow::Cow;
 
@@ -110,7 +110,11 @@ fn narrow(ty: &LogicalType) -> Option<(i128, u8)> {
 impl Fused {
     /// The tree rooted at `expr` as one program, or `None` when it is not all decimal arithmetic
     /// this covers, when it reads no column, or when there is no arithmetic in it to save.
-    pub(crate) fn compile(plan: &Plan, expr: ExprRef, schema: &Schema) -> Option<Self> {
+    pub(crate) fn compile(
+        plan: &impl brew_expr::ExprAccess,
+        expr: ExprRef,
+        schema: &Schema,
+    ) -> Option<Self> {
         let mut built = Builder::default();
         built.node(plan, expr, schema)?;
         let arithmetic = built
@@ -410,11 +414,26 @@ struct Builder {
 impl Builder {
     /// Adds the tree at `expr` and answers the index of its root, or `None` for anything this does
     /// not cover.
-    fn node(&mut self, plan: &Plan, expr: ExprRef, schema: &Schema) -> Option<usize> {
+    fn node(
+        &mut self,
+        plan: &impl brew_expr::ExprAccess,
+        expr: ExprRef,
+        schema: &Schema,
+    ) -> Option<usize> {
         let (cap, scale) = narrow(plan.expr_type(expr))?;
         let kind = match *plan.expr(expr) {
-            Expr::Column(binding) => {
-                let position = schema.position_of(binding)?;
+            Expr::Column(_) | Expr::Input(_) => {
+                let position = match *plan.expr(expr) {
+                    Expr::Column(binding) => schema.position_of(binding)?,
+                    Expr::Input(position) => {
+                        let position = position as usize;
+                        if &schema.fields().get(position)?.ty != plan.expr_type(expr) {
+                            return None;
+                        }
+                        position
+                    }
+                    _ => unreachable!(),
+                };
                 let index = match self.columns.iter().position(|&at| at == position) {
                     Some(index) => index,
                     None => {

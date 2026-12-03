@@ -425,6 +425,7 @@ fn write_expr<W: Write>(plan: &Plan, out: &mut W, expr: ExprRef) -> fmt::Result 
 fn write_form<W: Write>(plan: &Plan, out: &mut W, expr: ExprRef) -> fmt::Result {
     match *plan.expr(expr) {
         Expr::Column(binding) => write!(out, "#{}.{}", binding.table, binding.column),
+        Expr::Input(position) => write!(out, "$input.{position}"),
         Expr::Constant(value) => write_value(out, plan.value(value)),
         // A parameter is written apart from a column, since the two are bound differently and the
         // reader has to rebuild the one that was printed.

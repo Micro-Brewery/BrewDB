@@ -1,0 +1,21 @@
+[package]
+name = "brew-physical-plan"
+description = "Physical operator descriptions, input layouts and bound expression views."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+
+[dependencies]
+brew-common.workspace = true
+brew-expr.workspace = true
+brew-plan.workspace = true
+
+[lints]
+workspace = true

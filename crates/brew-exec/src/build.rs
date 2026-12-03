@@ -1,10 +1,8 @@
 //! Turning a bound plan into the pipelines that run it.
 //!
-//! One match, one arm per logical operator, and nothing else. There is no physical plan and no cost
-//! based choice between two ways of running the same node, which is the honest description of tier
-//! 0: there is one implementation of each operator so there is nothing to choose between. The
-//! physical planner that section 9.6 describes goes here, and the reason this is a separate module
-//! from the operators is so that it can grow into one without any of them moving.
+//! Stored scan/filter/project fragments are selected by the common physical planner and lowered
+//! into the original runtime operators. Remaining relation and expression scopes use the explicit
+//! R20 adapters below until their physical families are migrated.
 //!
 //! The pipelines borrow the plan and the catalog for as long as they exist. A scan reads its rows
 //! out of the catalog's table rather than copying them, and an expression reads its constants, its
@@ -41,6 +39,10 @@
 //! decomposition without building anything, and two versions of that rule would be right on the day
 //! they were written and disagree some time after. What this module does is ask which operator a
 //! node is and wrap it.
+
+mod physical;
+
+pub use physical::explain as physical_explain;
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -3457,6 +3459,13 @@ impl<'a> Building<'a, '_> {
 
     /// The segment a node produces, closing any pipeline that ends underneath it.
     fn node(&mut self, reference: NodeRef) -> Result<Segment<'a>> {
+        if matches!(
+            self.plan.node(reference),
+            Node::Get { .. } | Node::Filter { .. } | Node::Project { .. }
+        ) && let Some(segment) = self.physical_fragment(reference)?
+        {
+            return Ok(segment);
+        }
         let plan = self.plan;
         let memory = self.memory;
         let id = self.shape.operator(reference);
@@ -3641,6 +3650,7 @@ impl<'a> Building<'a, '_> {
                     brew_optimizer::bounds::into_scan(plan, reference).map(|moved| Pushdown {
                         node: reference,
                         predicate,
+                        inputs: None,
                         tests: moved.tests,
                         whole: moved.whole,
                         conjuncts: moved.conjuncts,

@@ -411,6 +411,7 @@ pub const REWRITES: usize = 14;
 ///
 /// The same as [`optimize_with`].
 pub fn optimize_timed(plan: &mut Plan, context: &Context) -> Result<u64> {
+    plan.validate_logical_expressions()?;
     let started = Instant::now();
     // The master ablation, and the whole of it. Every rule with a switch of its own also has
     // `Rule::StatsAll` as its master and so is already off by the time a pass asks, but the passes

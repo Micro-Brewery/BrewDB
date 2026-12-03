@@ -106,7 +106,11 @@ fn evaluate(
                 None => return Ok(None),
             }
         }
-        Expr::Column(_) | Expr::Aggregate { .. } | Expr::Window { .. } | Expr::Lambda { .. } => {
+        Expr::Column(_)
+        | Expr::Input(_)
+        | Expr::Aggregate { .. }
+        | Expr::Window { .. }
+        | Expr::Lambda { .. } => {
             return Ok(None);
         }
         Expr::Cast { input, try_cast } => {

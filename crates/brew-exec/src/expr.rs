@@ -52,6 +52,11 @@ pub(crate) fn evaluate_in_time_zone(
 ) -> Result<Vector> {
     let ty = plan.expr_type(expr).clone();
     let result = match *plan.expr(expr) {
+        Expr::Input(position) => chunk
+            .columns()
+            .get(position as usize)
+            .cloned()
+            .ok_or_else(|| Error::internal("physical input slot is outside the batch")),
         Expr::Column(binding) => {
             let position = schema.position_of(binding).ok_or_else(|| {
                 Error::internal(format!(

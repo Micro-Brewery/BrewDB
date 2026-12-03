@@ -194,6 +194,7 @@ fn has_a_form(ty: &LogicalType) -> bool {
 fn form_of(expr: &Expr) -> &'static str {
     match expr {
         Expr::Column(_) => "Column",
+        Expr::Input(_) => "Input",
         Expr::Constant(_) => "Constant",
         Expr::Cast { .. } => "Cast",
         Expr::Compare { .. } => "Compare",

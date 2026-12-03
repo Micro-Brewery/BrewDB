@@ -42,7 +42,7 @@ use brew_functions_common::{
     compare_prepared, in_set, refine_flags, refine_prepared, select_prepared, selection,
 };
 use brew_kernels::Recipe;
-use brew_plan::{CompareOp, ConjunctionOp, Expr, ExprRef, Plan};
+use brew_plan::{CompareOp, ConjunctionOp, Expr, ExprRef};
 use brew_vector::{Assembly, Chunk, Selection, Vector};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -377,21 +377,34 @@ impl Prepared {
     /// where an ordinary expression was expected. Both are failures of the plan rather than of the
     /// data, which is why they are found here, once, rather than on some chunk in the middle of a
     /// scan.
-    pub fn new(plan: &Plan, exprs: &[ExprRef], schema: &Schema) -> Result<Self> {
+    pub fn new(
+        plan: &impl brew_expr::ExprAccess,
+        exprs: &[ExprRef],
+        schema: &Schema,
+    ) -> Result<Self> {
         Self::build(plan, exprs, schema, false)
     }
 
     /// Prepares expressions whose caller can evaluate a shared expression graph as one unit.
-    pub(crate) fn shared(plan: &Plan, exprs: &[ExprRef], schema: &Schema) -> Result<Self> {
+    pub(crate) fn shared(
+        plan: &impl brew_expr::ExprAccess,
+        exprs: &[ExprRef],
+        schema: &Schema,
+    ) -> Result<Self> {
         Self::build(plan, exprs, schema, true)
     }
 
-    fn build(plan: &Plan, exprs: &[ExprRef], schema: &Schema, share: bool) -> Result<Self> {
+    fn build(
+        plan: &impl brew_expr::ExprAccess,
+        exprs: &[ExprRef],
+        schema: &Schema,
+        share: bool,
+    ) -> Result<Self> {
         Self::built(plan, exprs, schema, share, true)
     }
 
     fn built(
-        plan: &Plan,
+        plan: &impl brew_expr::ExprAccess,
         exprs: &[ExprRef],
         schema: &Schema,
         share: bool,
@@ -520,7 +533,7 @@ impl Prepared {
     /// # Errors
     ///
     /// Whatever [`Prepared::new`] reports.
-    pub fn one(plan: &Plan, expr: ExprRef, schema: &Schema) -> Result<Self> {
+    pub fn one(plan: &impl brew_expr::ExprAccess, expr: ExprRef, schema: &Schema) -> Result<Self> {
         Self::new(plan, &[expr], schema)
     }
 
@@ -1620,7 +1633,12 @@ impl Prepared {
     }
 
     /// Flattens one expression, appending its steps and returning the index of its last one.
-    fn push(&mut self, plan: &Plan, expr: ExprRef, schema: &Schema) -> Result<usize> {
+    fn push(
+        &mut self,
+        plan: &impl brew_expr::ExprAccess,
+        expr: ExprRef,
+        schema: &Schema,
+    ) -> Result<usize> {
         if self.share
             && let Some(&step) = self.shared.get(&expr)
         {
@@ -1655,6 +1673,13 @@ impl Prepared {
             return Ok(self.place(plan, expr, step, ty));
         }
         let step = match *plan.expr(expr) {
+            Expr::Input(position) => {
+                let position = position as usize;
+                if position >= schema.width() || schema.fields()[position].ty != ty {
+                    return Err(Error::internal("physical input slot does not match its layout"));
+                }
+                Step::Column(position)
+            }
             Expr::Column(binding) => {
                 let position = schema.position_of(binding).ok_or_else(|| {
                     Error::internal(format!(
@@ -1782,7 +1807,13 @@ impl Prepared {
     }
 
     /// Appends a built step and answers its index.
-    fn place(&mut self, plan: &Plan, expr: ExprRef, step: Step, ty: LogicalType) -> usize {
+    fn place(
+        &mut self,
+        plan: &impl brew_expr::ExprAccess,
+        expr: ExprRef,
+        step: Step,
+        ty: LogicalType,
+    ) -> usize {
         self.steps.push(step);
         self.types.push(ty);
         self.spans.push(plan.expr_span(expr));
@@ -1799,7 +1830,7 @@ impl Prepared {
     /// because a child that is itself a list would otherwise interleave its run with this one.
     fn push_list(
         &mut self,
-        plan: &Plan,
+        plan: &impl brew_expr::ExprAccess,
         exprs: &[ExprRef],
         schema: &Schema,
     ) -> Result<(usize, usize)> {
@@ -1829,7 +1860,7 @@ impl Prepared {
     /// leave every equality in place and running.
     fn membership(
         &mut self,
-        plan: &Plan,
+        plan: &impl brew_expr::ExprAccess,
         op: Connective,
         children: &[ExprRef],
         schema: &Schema,
@@ -1917,7 +1948,7 @@ impl Prepared {
 ///
 /// It runs as one call, [`brew_kernels`]'s `__brew_stamp_seconds`, rather than as a cast to a
 /// double, an interval per row and a shift by it.
-fn stamped_seconds(plan: &Plan, expr: ExprRef) -> Option<(ExprRef, ExprRef)> {
+fn stamped_seconds(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(ExprRef, ExprRef)> {
     let Expr::Function { name, args } = *plan.expr(expr) else { return None };
     if plan.string(name) != "+" || plan.expr_type(expr) != &LogicalType::Timestamp {
         return None;
@@ -1956,7 +1987,10 @@ fn stamped_seconds(plan: &Plan, expr: ExprRef) -> Option<(ExprRef, ExprRef)> {
 /// about 27 million of its 366 million instructions. It runs as one call, [`brew_kernels`]'s
 /// `__brew_widened_add` or `__brew_widened_subtract`, which reads the 64 bit sides and writes the
 /// answer once.
-fn widened(plan: &Plan, expr: ExprRef) -> Option<(&'static str, ExprRef, ExprRef)> {
+fn widened(
+    plan: &impl brew_expr::ExprAccess,
+    expr: ExprRef,
+) -> Option<(&'static str, ExprRef, ExprRef)> {
     let Expr::Function { name, args } = *plan.expr(expr) else { return None };
     let call = match plan.string(name) {
         "+" => "__brew_widened_add",
@@ -1981,7 +2015,7 @@ fn widened(plan: &Plan, expr: ExprRef) -> Option<(&'static str, ExprRef, ExprRef
 }
 
 /// The text and the character count of `substring(text, 1, count)`, when that is what `expr` is.
-fn leading(plan: &Plan, expr: ExprRef) -> Option<(ExprRef, usize)> {
+fn leading(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(ExprRef, usize)> {
     let Expr::Function { name, args } = *plan.expr(expr) else { return None };
     let &[text, start, count] = plan.expr_list(args) else { return None };
     if !matches!(plan.string(name), "substring" | "substr")
@@ -2003,7 +2037,7 @@ fn leading(plan: &Plan, expr: ExprRef) -> Option<(ExprRef, usize)> {
     Some((text, usize::try_from(whole(count)?).ok()?))
 }
 
-fn same(plan: &Plan, left: ExprRef, right: ExprRef) -> bool {
+fn same(plan: &impl brew_expr::ExprAccess, left: ExprRef, right: ExprRef) -> bool {
     if left == right {
         return true;
     }
@@ -2012,6 +2046,7 @@ fn same(plan: &Plan, left: ExprRef, right: ExprRef) -> bool {
     }
     match (plan.expr(left), plan.expr(right)) {
         (Expr::Column(one), Expr::Column(other)) => one == other,
+        (Expr::Input(one), Expr::Input(other)) => one == other,
         (Expr::Constant(one), Expr::Constant(other)) => {
             plan.value(*one).identical(plan.value(*other))
         }
@@ -2242,12 +2277,19 @@ fn narrow_reading(chunk: &Chunk, rows: &[usize], reads: &[usize]) -> Result<Chun
 }
 
 /// The columns of `schema` that `expr` reads, in order and each once.
-fn reads(plan: &Plan, expr: ExprRef, schema: &Schema) -> Vec<usize> {
+fn reads(plan: &impl brew_expr::ExprAccess, expr: ExprRef, schema: &Schema) -> Vec<usize> {
     let mut reads = Vec::new();
     plan.read_columns(expr, &mut |_, binding| reads.extend(schema.position_of(binding)));
     // Inside a lambda's body the parameters are columns of the chunk too, and a cut that left
     // them out would give an arm after the first a null where each element should be.
     plan.read_parameters(expr, &mut |binding| reads.extend(schema.position_of(binding)));
+    fn slots(plan: &impl brew_expr::ExprAccess, expr: ExprRef, reads: &mut Vec<usize>) {
+        if let Expr::Input(position) = *plan.expr(expr) {
+            reads.push(position as usize);
+        }
+        plan.for_each_operand(expr, &mut |child| slots(plan, child, reads));
+    }
+    slots(plan, expr, &mut reads);
     reads.sort_unstable();
     reads.dedup();
     reads

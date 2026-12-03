@@ -97,6 +97,8 @@ brew-pgwire = { version = "=0.10.16", path = "crates/brew-pgwire" }
 brew-pgtypes = { version = "=0.10.16", path = "crates/brew-pgtypes" }
 brew-pgparser = { version = "=0.10.16", path = "crates/brew-pgparser" }
 brew-plan = { version = "=0.10.16", path = "crates/brew-plan" }
+brew-physical-plan = { version = "=0.10.16", path = "crates/brew-physical-plan" }
+brew-physical-planner = { version = "=0.10.16", path = "crates/brew-physical-planner" }
 brew-server = { version = "=0.10.16", path = "crates/brew-server" }
 brew-qc-ir = { version = "=0.10.16", path = "crates/brew-qc-ir" }
 brew-qc-interp = { version = "=0.10.16", path = "crates/brew-qc-interp" }

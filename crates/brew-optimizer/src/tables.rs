@@ -125,6 +125,9 @@ impl Tables {
         }
         let mut set = TableSet::new();
         match *plan.expr(expr) {
+            Expr::Input(_) => {
+                unreachable!("physical input slots cannot enter logical optimization")
+            }
             Expr::Column(binding) => set.insert(binding.table),
             // A parameter's table is the lambda's and no operator produces it.
             Expr::Constant(_) | Expr::LambdaParam(_) => {}
