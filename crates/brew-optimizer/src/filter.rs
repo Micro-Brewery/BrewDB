@@ -680,7 +680,18 @@ fn node(plan: &mut Plan, at: NodeRef, pending: Vec<ExprRef>, tables: &mut Tables
         {
             filter(plan, at, pending)
         } else {
-            unreachable!("relation-specific dispatch did not recognize the logical operator")
+            // Optimize each input, but keep this operator's predicates above its opaque boundary.
+            let children: Vec<NodeRef> = matched_relation.inputs().collect();
+            let rebuilt: Vec<NodeRef> =
+                children.iter().map(|&child| node(plan, child, Vec::new(), tables)).collect();
+            let at = if rebuilt == children {
+                at
+            } else {
+                let mut operator = plan.node(at).snapshot();
+                walk::replace_children(operator.as_mut(), &rebuilt);
+                plan.add_node_at(operator, plan.node_span(at))
+            };
+            filter(plan, at, pending)
         }
     }
 }

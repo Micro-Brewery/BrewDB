@@ -358,7 +358,9 @@ fn collect(plan: &Plan, at: NodeRef, set: &mut TableSet) {
                 collect(plan, right, set);
             }
         } else {
-            unreachable!("relation-specific dispatch did not recognize the logical operator")
+            for (binding, _ty) in matched_relation.output_columns(plan) {
+                set.insert(binding.table);
+            }
         }
     }
 }

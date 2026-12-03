@@ -635,7 +635,7 @@ fn output_columns(plan: &Plan, reference: NodeRef) -> usize {
                 _ => output_columns(plan, child) + output_columns(plan, parent),
             }
         } else {
-            unreachable!("relation-specific dispatch did not recognize the logical operator")
+            plan.node(reference).output_columns(plan).len()
         }
     }
 }

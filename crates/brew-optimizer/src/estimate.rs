@@ -820,7 +820,7 @@ pub fn rows_stat_into(
                 }
             }
         } else {
-            unreachable!("relation-specific dispatch did not recognize the logical operator")
+            Stat::Unknown
         }
     }
 }

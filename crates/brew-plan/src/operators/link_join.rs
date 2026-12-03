@@ -8,19 +8,19 @@ use brew_common::{Error, Result};
 ///
 /// docs/specs/graph/05-execution.md section 5.2. The condition is `child.fk = parent.pk` for a
 /// declared relationship whose forward link is stored, and the child side reaches the join
-/// with its row id intact. Where a [`Self::Join`] builds one side and probes it with the
+/// with its row id intact. Where a [`crate::operators::Join`] builds one side and probes it with the
 /// other, this reads one link value beside the child's own columns and emits the parent's
 /// projected columns as gathers into the parent's column vectors. There is no build side,
 /// no hash table, no probe and no materialization of the parent per child row.
 ///
-/// It is a node of its own rather than a flag on [`Self::Join`] because the two are different
+/// It is a node of its own rather than a flag on [`crate::operators::Join`] because the two are different
 /// operators with different shapes: this one has a driving side and no gathered side, so the
 /// pipeline under it is one pipeline rather than two, and a reader of an explain output that
 /// saw `Join` with a flag would have to know the flag to know what ran.
 ///
 /// Nothing produces this unless the graph sections are on. Section 3.1 says deleting every
 /// graph section from a file must change no answer, only the time, so every plan holding one
-/// of these is a plan the optimizer could have written as a [`Self::Join`] over the same two
+/// of these is a plan the optimizer could have written as a [`crate::operators::Join`] over the same two
 /// inputs, and the rule that rewrites it says so by construction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LinkJoin {
@@ -41,7 +41,7 @@ pub struct LinkJoin {
     pub conditions: Slice,
     /// The child column holding the row id the link is indexed by, which has to be `BIGINT`.
     ///
-    /// Named here rather than looked for by the builder, the same way [`Self::Fetch`] names
+    /// Named here rather than looked for by the builder, the same way [`crate::operators::Fetch`] names
     /// its ordinal. The rule that writes this node is the one thing that has proved the row id
     /// survives to here, by way of [`crate::rids_of`], and a builder that went looking for the
     /// column by name afterwards would be trusting a name where the rule trusted an analysis.

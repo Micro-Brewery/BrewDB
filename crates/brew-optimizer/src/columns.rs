@@ -129,6 +129,9 @@ pub fn prune(plan: &mut Plan) {
         }
         let mark = found.order.len();
         expressions(plan, node, &mut found);
+        for binding in found.preserve_bindings.drain(..) {
+            read.entry(binding.table).or_default().insert(binding.column);
+        }
         for &expr in &found.order[mark..] {
             if let Expr::Column(binding) = *plan.expr(expr) {
                 read.entry(binding.table).or_default().insert(binding.column);
@@ -715,7 +718,13 @@ fn expressions(plan: &Plan, node: NodeRef, found: &mut Found) {
                 walk(plan, rid, found);
             }
         } else {
-            unreachable!("relation-specific dispatch did not recognize the logical operator")
+            // An extension owns its input layout unless a semantic rule proves how to narrow it.
+            matched_relation.visit_expressions(plan, &mut |expr, _scope| walk(plan, expr, found));
+            for input in matched_relation.inputs() {
+                for (binding, _ty) in plan.node(input).output_columns(plan) {
+                    found.preserve_bindings.push(binding);
+                }
+            }
         }
     }
 }
@@ -729,6 +738,8 @@ fn expressions(plan: &Plan, node: NodeRef, found: &mut Found) {
 struct Found {
     order: Vec<ExprRef>,
     seen: HashSet<ExprRef>,
+    /// Input layout an extension has not authorized this pass to narrow.
+    preserve_bindings: Vec<ColumnBinding>,
 }
 
 fn list(plan: &Plan, slice: Slice, found: &mut Found) {

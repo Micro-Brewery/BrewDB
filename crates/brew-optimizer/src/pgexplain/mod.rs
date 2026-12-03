@@ -519,7 +519,7 @@ pub(super) fn outputs(plan: &Plan, at: NodeRef) -> Vec<(ColumnBinding, LogicalTy
                 found
             }
         } else {
-            unreachable!("relation-specific dispatch did not recognize the logical operator")
+            matched_relation.output_columns(plan)
         }
     }
 }
@@ -1307,7 +1307,17 @@ impl Builder<'_> {
                     shown
                 }
             } else {
-                unreachable!("relation-specific dispatch did not recognize the logical operator")
+                let mut shown = Shown::new("Custom Scan", "Custom Scan", Quals::Upper);
+                shown.brew = Some(matched_relation.keyword());
+                shown.own = matched_relation.table_index();
+                shown.children = matched_relation
+                    .inputs()
+                    .map(|child| Child::new("Member", self.node(child, None)))
+                    .collect();
+                shown.cost.rows = estimated(rows_stat(plan, at, self.facts));
+                self.natural(&mut shown, at);
+                self.measure(&mut shown, at, false);
+                shown
             }
         }
     }

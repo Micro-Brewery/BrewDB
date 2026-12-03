@@ -234,7 +234,8 @@ fn reads(node: &dyn brew_plan::LogicalOperator) -> u32 {
         } else if matched_relation.is::<logical::Sort>() {
             3
         } else {
-            unreachable!("relation-specific dispatch did not recognize the logical operator")
+            // Unknown execution roles provide no evidence that compaction saves another pass.
+            1
         }
     }
 }

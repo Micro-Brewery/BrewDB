@@ -418,7 +418,7 @@ fn node_expressions(plan: &mut Plan, node: NodeRef, done: &mut Done) {
                 }
             }
         } else {
-            unreachable!("relation-specific dispatch did not recognize the logical operator")
+            plan.rewrite_node_expressions(node, &mut |plan, expr| expression(plan, expr, done));
         }
     }
 }

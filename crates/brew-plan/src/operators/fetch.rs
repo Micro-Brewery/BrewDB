@@ -16,7 +16,7 @@ use brew_common::{Error, Result};
 ///
 /// The ordinals come out of the input rather than being counted here, because the operator that
 /// counted them is the scan and everything between the scan and here may have dropped rows. The
-/// column that holds them is [`Self::Fetch::row`], and the scan produced it because the rewrite
+/// column that holds them is [`Self::row`], and the scan produced it because the rewrite
 /// turned `file_row_number` on.
 ///
 /// The produced columns are the whole row and not only the deferred part, so the answer is one
