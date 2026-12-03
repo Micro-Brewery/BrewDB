@@ -17,3 +17,5 @@ Preparation consumes the selected nodes into the existing Source/Stream/Sink and
 Tests register a new TakeFirst node with a real existing Limit stream without modifying the core dispatcher. The same physical plan prepares and executes twice, each returning its own first row. Missing registration is rejected before the scan factory runs; duplicates fail. Other tests cover generic layout rewrites and slot rebinding, fused proof invalidation and predicate type checking, stale layouts, invalid topology and root reachability.
 
 The complete local gate, all paired benchmark results and remaining timing uncertainty are recorded in [physical operator measurements](perf/199-physical-operator-contract.md). No new harness is introduced.
+
+The generation-module layout, direct PhysicalOperator interfaces and current-candidate validation are recorded in [physical generation measurements](perf/200-physical-generation-modules.md).

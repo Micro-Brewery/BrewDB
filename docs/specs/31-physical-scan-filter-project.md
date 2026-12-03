@@ -37,3 +37,5 @@ The two new crates depend on lower-level expression/plan contracts. They do not 
 ## Validation
 
 See [physical framework measurements](perf/198-physical-scan-filter-project.md) for the exact candidate, complete regression and paired performance evidence. Tests cover operator-scoped bindings, stale layouts, incorrect scopes/types, logical-stage rejection, fixed filter placement, repeated preparation, reordered/empty projections and the lambda/scan adapter boundary. A test-only observer records successful lowering through the normal build entry, covering each supported root and stored scans below a legacy join. The regression checks this path separately from EXPLAIN and row counts; returning the same rows through the legacy builder cannot satisfy it. The observer adds no production instrumentation.
+
+The generation-module layout, direct PhysicalOperator interfaces and current-candidate validation are recorded in [physical generation measurements](perf/200-physical-generation-modules.md).
