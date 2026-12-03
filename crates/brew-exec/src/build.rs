@@ -1,7 +1,7 @@
 //! Turning a bound plan into the pipelines that run it.
 //!
 //! Stored scan/filter/project fragments are selected by the common physical planner and lowered
-//! into the original runtime operators. Remaining relation and expression scopes use the explicit
+//! into bindings of those same executable operators. Remaining relation and expression scopes use the explicit
 //! R20 adapters below until their physical families are migrated.
 //!
 //! The pipelines borrow the plan and the catalog for as long as they exist. A scan reads its rows
@@ -41,9 +41,10 @@
 //! node is and wrap it.
 
 use brew_plan as logical;
-mod physical;
+mod legacy_execution;
+mod pipeline_builder;
 
-pub use physical::explain as physical_explain;
+pub use pipeline_builder::explain as physical_explain;
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -91,7 +92,6 @@ use crate::lateral::LateralSeries;
 use crate::linkjoin::{LinkJoin, Resolve, Tested};
 use crate::links::links;
 use crate::percent::{LimitPercent, Portion};
-use crate::prepared::{Prepared, Scratch};
 use crate::query::Query;
 use crate::recursive::{Fixpoint, Fold};
 use crate::register::registries;
@@ -102,17 +102,18 @@ use crate::siblings::{Children, Siblings, Walk};
 use crate::sideways::{self, Exact, Keyed, Sideways, Stored};
 use crate::sort::Sort;
 use crate::source::{
-    Dummy, FileScan, Filters, Frequencies, ProjectionDistinct, Pushdown, Scan, Series, Summary,
-    Values,
+    Dummy, FileScan, Filters, Frequencies, NativeScanCursor, ProjectionDistinct, Pushdown, Series,
+    Summary, Values,
 };
 use crate::storagenames::storage_info;
 use crate::strategies::strategies;
-use crate::stream::{Edge, Filter, Limit, Project};
+use crate::stream::{Edge, Limit};
 use crate::topn::TopN;
 use crate::typenames::typenames;
 use crate::unnest::LateralUnnest;
 use crate::window::{Window, Written};
 use crate::writemetrics::{codec_metrics, statement_metrics, write_metrics};
+use brew_physical_plan::{Prepared, Scratch};
 
 /// Builds the pipelines for a plan's root, for a query nothing will stop.
 ///
@@ -3650,12 +3651,38 @@ impl<'a> Building<'a, '_> {
                         "Scan",
                         Some(plan.string(table)),
                     );
+                    let (schema_name, table_name) = (schema, table);
                     let table = self.catalog.table(&name)?;
-                    let scan =
-                        Scan::new(plan, table, index, columns, filters, self.seams, self.session)?
-                            .watched(counters.clone());
+                    let scan = NativeScanCursor::new(
+                        plan,
+                        table,
+                        index,
+                        columns,
+                        filters,
+                        self.seams,
+                        self.session,
+                    )?
+                    .watched(counters.clone());
                     let schema = scan.schema().clone();
-                    Segment::new(Arc::new(Watched::new(scan, counters)), schema).reads()
+                    let operator = Arc::new(brew_physical_plan::Scan {
+                        output: schema.clone(),
+                        binding: brew_physical_plan::SourceBinding {
+                            source: brew_physical_plan::SourceId(0),
+                            columns: crate::source::scan_columns(table, schema.fields())?,
+                        },
+                        table: brew_physical_plan::TableReference {
+                            catalog: plan.string(database).to_owned(),
+                            schema: plan.string(schema_name).to_owned(),
+                            table: plan.string(table_name).to_owned(),
+                        },
+                        index,
+                        pruning: vec![],
+                        needles: vec![],
+                        predicate: None,
+                    });
+                    let cursor: Box<dyn brew_physical_plan::ScanCursor + 'a> = Box::new(scan);
+                    let source = brew_pipeline::SourceBinding::new(operator, cursor);
+                    Segment::new(Arc::new(Watched::new(source, counters)), schema).reads()
                 }
             } else if matched_relation.is::<logical::Dummy>() {
                 {
@@ -3886,9 +3913,15 @@ impl<'a> Building<'a, '_> {
                         return Ok(below);
                     }
                     let schema = below.schema.clone();
-                    let filter = Filter::new(plan, reference, predicate, &schema, self.seams)?
-                        .in_session(self.session)
-                        .marking(marks);
+                    let filter = legacy_execution::filter(
+                        plan,
+                        reference,
+                        predicate,
+                        &schema,
+                        self.seams,
+                        self.session,
+                        marks,
+                    )?;
                     let counters = self.watch(reference, id, pipeline, "Filter", None);
                     below.then(Arc::new(Watched::new(filter, counters)), schema)
                 }
@@ -3897,9 +3930,27 @@ impl<'a> Building<'a, '_> {
             {
                 {
                     let below = self.node(input)?;
-                    let project = Project::new(plan, &below.schema, index, exprs, names)?
-                        .in_session(self.session);
-                    let schema = project.schema().clone();
+                    let expressions = plan.expr_list(exprs);
+                    let names = plan.name_list(names);
+                    if names.len() != expressions.len() {
+                        return Err(Error::internal("projection name count changed"));
+                    }
+                    let fields = expressions
+                        .iter()
+                        .zip(names)
+                        .map(|(&expr, &name)| {
+                            Field::new(plan.string(name), plan.expr_type(expr).clone())
+                        })
+                        .collect();
+                    let schema = Schema::numbered(fields, index);
+                    let project = legacy_execution::project(
+                        plan,
+                        reference,
+                        &below.schema,
+                        schema.clone(),
+                        self.seams,
+                        self.session,
+                    )?;
                     let counters = self.watch(reference, id, pipeline, "Project", None);
                     below.then(Arc::new(Watched::new(project, counters)), schema)
                 }

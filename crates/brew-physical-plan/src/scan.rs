@@ -1,6 +1,9 @@
 //! Stored scan choices and their common node contract.
 
-use crate::{Boundedness, OperatorContext, PhysicalOperator, Properties, Schema};
+use crate::{
+    Boundedness, ExecutionContext, ExecutionKind, ExecutionRole, OperatorContext, PhysicalOperator,
+    Properties, ScanCursor, ScanProvider, Schema,
+};
 use crate::{ScanPredicate, SourceBinding, TableReference};
 use brew_common::bounds::{Bound, Op};
 use brew_common::{Error, LogicalType, Result};
@@ -27,6 +30,24 @@ pub struct Scan {
 }
 
 impl PhysicalOperator for Scan {
+    fn execution_kind(&self) -> Result<ExecutionKind> {
+        Ok(ExecutionKind::Source)
+    }
+    fn create_execution<'a>(
+        self: Arc<Self>,
+        _context: &ExecutionContext<'_>,
+        sources: &mut dyn ScanProvider<'a>,
+    ) -> Result<ExecutionRole<'a>> {
+        let cursor = sources.open(&self)?;
+        Ok(ExecutionRole::Source(Arc::new(brew_pipeline::SourceBinding::new(self, cursor))))
+    }
+    fn fused_predicate(&self) -> Option<brew_plan::NodeRef> {
+        self.predicate.as_ref().map(|p| p.logical)
+    }
+    fn source_name(&self) -> Option<&str> {
+        Some(&self.table.table)
+    }
+
     fn name(&self) -> &str {
         "Scan"
     }
@@ -92,5 +113,29 @@ impl PhysicalOperator for Scan {
         }
         scan.validate(context)?;
         Ok(Arc::new(scan))
+    }
+}
+
+impl brew_pipeline::SourceOperator for Scan {
+    type State<'a> = Box<dyn ScanCursor + 'a>;
+    fn morsel(&self, state: &Self::State<'_>) -> Option<brew_pipeline::Morsel> {
+        state.morsel()
+    }
+    fn morsels(&self, state: &Self::State<'_>, threads: usize, weight: usize) -> Option<usize> {
+        state.morsels(threads, weight)
+    }
+    fn gather(&self, state: &Self::State<'_>, rows: usize) {
+        state.gather(rows);
+    }
+    fn read(
+        &self,
+        state: &Self::State<'_>,
+        morsel: &mut brew_pipeline::Morsel,
+        out: &mut brew_vector::Chunk,
+    ) -> Result<brew_pipeline::Progress> {
+        state.read(morsel, out)
+    }
+    fn weight(&self, state: &Self::State<'_>) -> usize {
+        state.weight()
     }
 }

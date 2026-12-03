@@ -22,8 +22,8 @@ use brew_vector::selection::Selection;
 use brew_vector::vector::NO_ROW;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Vector};
 
-use crate::prepared::{Prepared, Scratch};
 use crate::schema::Schema;
+use brew_physical_plan::{Prepared, Scratch};
 
 /// One `unnest` of one or more lists per input row, with the input row beside every element.
 #[derive(Debug)]

@@ -44,8 +44,7 @@ pub fn registries() -> &'static Registries {
 ///
 /// The same object the erased list holds, so what `EXPLAIN` prints and what runs cannot drift.
 pub(crate) fn compaction() -> &'static Arc<Registry<dyn Compaction>> {
-    static COMPACTION: OnceLock<Arc<Registry<dyn Compaction>>> = OnceLock::new();
-    COMPACTION.get_or_init(|| Arc::new(brew_pipeline::compaction()))
+    brew_pipeline::compaction_registry()
 }
 
 /// One line per crate that owns implementations of a seam.

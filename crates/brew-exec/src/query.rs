@@ -26,9 +26,8 @@ use std::sync::Arc;
 
 use brew_common::{Cancel, Error, Result};
 use brew_metrics::Driver;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use brew_pipeline::{Lease, Pipeline, Pool, RootReader, run_parallel};
+use brew_pipeline::{Executor, Lease, Pipeline, Pool, RootReader};
 use brew_vector::Chunk;
 
 use crate::schema::Schema;
@@ -40,18 +39,12 @@ use crate::schema::Schema;
 /// out of the plan's arena, so a query cannot outlive either.
 #[derive(Debug)]
 pub struct Query<'a> {
-    /// The pipelines, in an order where everything a pipeline waits for comes before it.
-    pipelines: Vec<Pipeline<'a>>,
-    /// The driver counters for each pipeline, in the same order.
-    drivers: Vec<Arc<Driver>>,
+    /// Common dependency execution and per-run driver measurements.
+    executor: Executor<'a>,
     /// Where the last pipeline puts its rows.
     reader: Option<RootReader>,
     /// What the query produces.
     schema: Schema,
-    /// CPU nanoseconds burned on threads other than the one that called [`Query::run`].
-    worker_cpu_ns: AtomicU64,
-    /// The most instances any one pipeline ran as.
-    widest: AtomicUsize,
     /// Whether a pipeline reads a stored table or a file, rather than only statistics kept about
     /// one, constants and the rows of other pipelines.
     reads: bool,
@@ -72,26 +65,7 @@ impl<'a> Query<'a> {
         reader: Option<RootReader>,
         schema: Schema,
     ) -> Result<Self> {
-        for (at, pipeline) in pipelines.iter().enumerate() {
-            for waited in pipeline.depends_on() {
-                let before = pipelines[..at].iter().any(|earlier| earlier.id() == *waited);
-                if !before {
-                    return Err(Error::internal(format!(
-                        "{} waits for {waited}, which the builder did not put before it",
-                        pipeline.id()
-                    )));
-                }
-            }
-        }
-        Ok(Self {
-            pipelines,
-            drivers,
-            reader,
-            schema,
-            worker_cpu_ns: AtomicU64::new(0),
-            widest: AtomicUsize::new(0),
-            reads: true,
-        })
+        Ok(Self { executor: Executor::new(pipelines, drivers)?, reader, schema, reads: true })
     }
 
     /// The same query, saying whether it reads a stored table or a file.
@@ -116,7 +90,7 @@ impl<'a> Query<'a> {
     /// How many pipelines the query runs.
     #[must_use]
     pub fn pipelines(&self) -> usize {
-        self.pipelines.len()
+        self.executor.pipelines()
     }
 
     /// Runs every pipeline, stopping at the first one that fails.
@@ -142,7 +116,7 @@ impl<'a> Query<'a> {
     /// if the token says to stop. The check is per chunk, in the driver, which is why no operator
     /// here holds a token of its own except the join, whose nested loop can outlive a chunk.
     pub fn run(&self, cancel: &Cancel, pool: &Pool) -> Result<()> {
-        self.drive(cancel, pool, true)
+        self.executor.run(cancel, pool)
     }
 
     /// Runs every pipeline the same way, on every thread the pool has free however busy the
@@ -152,34 +126,7 @@ impl<'a> Query<'a> {
     ///
     /// The same as [`Query::run`].
     pub fn run_loading(&self, cancel: &Cancel, pool: &Pool) -> Result<()> {
-        self.drive(cancel, pool, false)
-    }
-
-    fn drive(&self, cancel: &Cancel, pool: &Pool, yielding: bool) -> Result<()> {
-        for (pipeline, driver) in self.pipelines.iter().zip(&self.drivers) {
-            // Both numbers out of one call, because asking is what makes the source read its
-            // statistics and cut its morsels. See [`Pipeline::widths`]. The ceiling and not the
-            // setting, so a scan on a busy machine does not plan for threads it will not get. See
-            // [`Pool::ceiling`].
-            let ceiling = if yielding { pool.ceiling() } else { pool.threads() };
-            let (wanted, width) = pipeline.widths(ceiling);
-            let lease = if yielding { pool.lease(width) } else { pool.lease_all(width) };
-            let degree = wanted.min(lease.degree());
-            let spread = {
-                let _running = driver.running();
-                run_parallel(pipeline, cancel, &lease, degree)?
-            };
-            driver.ran(degree, spread.worker_cpu_ns);
-            driver.waited(
-                spread.slowest_ns,
-                spread.slowest_cpu_ns,
-                spread.finalize_ns,
-                spread.stagger_ns,
-            );
-            self.worker_cpu_ns.fetch_add(spread.worker_cpu_ns, Ordering::Relaxed);
-            self.widest.fetch_max(degree, Ordering::Relaxed);
-        }
-        Ok(())
+        self.executor.run_loading(cancel, pool)
     }
 
     /// Runs every pipeline on threads that are already lent, which is what a query run from inside
@@ -189,14 +136,7 @@ impl<'a> Query<'a> {
     ///
     /// The same as [`Query::run`].
     pub(crate) fn run_on(&self, cancel: &Cancel, lease: &Lease<'_>) -> Result<()> {
-        for pipeline in &self.pipelines {
-            let (wanted, _) = pipeline.widths(lease.degree());
-            let degree = wanted.min(lease.degree());
-            let spread = run_parallel(pipeline, cancel, lease, degree)?;
-            self.worker_cpu_ns.fetch_add(spread.worker_cpu_ns, Ordering::Relaxed);
-            self.widest.fetch_max(degree, Ordering::Relaxed);
-        }
-        Ok(())
+        self.executor.run_on(cancel, lease)
     }
 
     /// CPU nanoseconds this query burned on threads other than the one that ran it.
@@ -206,7 +146,7 @@ impl<'a> Query<'a> {
     /// workers. This is what it missed.
     #[must_use]
     pub fn worker_cpu_ns(&self) -> u64 {
-        self.worker_cpu_ns.load(Ordering::Relaxed)
+        self.executor.worker_cpu_ns()
     }
 
     /// The most instances any one pipeline of this query ran as.
@@ -215,7 +155,7 @@ impl<'a> Query<'a> {
     /// on one reports nine, because the question this answers is what the query was able to use.
     #[must_use]
     pub fn widest(&self) -> usize {
-        self.widest.load(Ordering::Relaxed)
+        self.executor.widest()
     }
 
     /// Say that these rows are going out of the engine, so every column is flat when it arrives.
@@ -324,8 +264,7 @@ impl<'a> Query<'a> {
                     let ran = self.run(cancel, pool);
                     reader.end();
                     if let (Some(before), Some(after)) = (before, brew_metrics::thread_cpu_ns()) {
-                        self.worker_cpu_ns
-                            .fetch_add(after.saturating_sub(before), Ordering::Relaxed);
+                        self.executor.account_worker_cpu(after.saturating_sub(before));
                     }
                     ran
                 });

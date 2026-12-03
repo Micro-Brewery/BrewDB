@@ -333,3 +333,71 @@ impl Measure {
 fn rows(chunk: &Chunk) -> u64 {
     u64::try_from(chunk.live()).unwrap_or(u64::MAX)
 }
+
+/// Instrument a shared source role after its operator has prepared it.
+#[must_use]
+pub fn watch_source<'a>(
+    source: Arc<dyn Source + 'a>,
+    counters: Arc<Counters>,
+) -> Arc<dyn Source + 'a> {
+    Arc::new(Watched::new(SourceRef(source), counters))
+}
+
+#[derive(Debug)]
+struct SourceRef<'a>(Arc<dyn Source + 'a>);
+impl Source for SourceRef<'_> {
+    fn morsel(&self) -> Option<Morsel> {
+        self.0.morsel()
+    }
+    fn morsels(&self, threads: usize, weight: usize) -> Option<usize> {
+        self.0.morsels(threads, weight)
+    }
+    fn gather(&self, rows: usize) {
+        self.0.gather(rows);
+    }
+    fn read(&self, morsel: &mut Morsel, out: &mut Chunk) -> Result<Progress> {
+        self.0.read(morsel, out)
+    }
+    fn weight(&self) -> usize {
+        self.0.weight()
+    }
+}
+
+/// Instrument an erased stream without changing its concrete worker-state identity.
+#[must_use]
+pub fn watch_stream<'a>(
+    stream: Arc<dyn crate::DynStream + 'a>,
+    counters: Arc<Counters>,
+) -> Arc<dyn crate::DynStream + 'a> {
+    Arc::new(Watched::new(StreamRef(stream), counters))
+}
+
+#[derive(Debug)]
+struct StreamRef<'a>(Arc<dyn crate::DynStream + 'a>);
+impl Stream for StreamRef<'_> {
+    type Local = crate::LocalState;
+    fn local(&self) -> Self::Local {
+        self.0.local_state()
+    }
+    fn parallel(&self) -> bool {
+        self.0.parallel()
+    }
+    fn weight(&self) -> usize {
+        self.0.row_weight()
+    }
+    fn stops_early(&self) -> bool {
+        self.0.may_stop()
+    }
+    fn prepare(&self, lease: &Lease<'_>) -> Result<()> {
+        self.0.prepare_once(lease)
+    }
+    fn drains(&self) -> bool {
+        self.0.drains_once()
+    }
+    fn drain(&self, out: &mut dyn FnMut(&mut Chunk) -> Result<Progress>) -> Result<()> {
+        self.0.drain_once(out)
+    }
+    fn push(&self, chunk: &mut Chunk, local: &mut Self::Local) -> Result<Progress> {
+        self.0.push_state(chunk, local)
+    }
+}

@@ -13,9 +13,9 @@ use brew_pipeline::{Progress, Stream};
 use brew_plan::{ExprRef, Plan, Slice};
 use brew_vector::{Chunk, VECTOR_SIZE};
 
-use crate::prepared::{Prepared, Scratch};
 use crate::rows;
 use crate::schema::Schema;
+use brew_physical_plan::{Prepared, Scratch};
 
 /// The document and the path one row walks.
 type Call = (String, Option<String>);

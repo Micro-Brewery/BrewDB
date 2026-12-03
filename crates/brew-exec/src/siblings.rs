@@ -34,9 +34,9 @@ use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Plan};
 use brew_seam::{Context, SeamId, Settings};
 use brew_vector::{Chunk, Selection, VECTOR_SIZE, Vector};
 
-use crate::prepared::{Prepared, Scratch};
 use crate::register::compaction;
 use crate::schema::Schema;
+use brew_physical_plan::{Prepared, Scratch};
 
 /// A part is read whole when a batch wants at least one of every this many of its rows.
 const DENSE: u64 = 64;

@@ -1,24 +1,18 @@
-//! R20A preparation of selected scan/filter/project plans.
-//!
-//! Catalog resources stay in this temporary resolver, never in the common physical descriptors.
-//! R12 replaces it with provider snapshots; R20B-R20E replace the remaining logical family builder.
+//! Builds pipelines from executable physical operators; legacy families remain in build.rs.
 
 use super::*;
 use brew_catalog::Table;
 use brew_common::Field;
 use brew_physical_plan::{
-    Filter as PhysicalFilter, FilterMode, Operator, OperatorRegistry, PhysicalOperator,
-    PhysicalPlan, Project as PhysicalProject, Scan as PhysicalScan, SourceBinding, SourceId,
-    TableReference,
+    ExecutionContext, ExecutionKind, ExecutionRole, PhysicalPlan, ScanCursor, ScanProvider,
+    SourceBinding, SourceId, TableReference,
 };
 use brew_physical_planner::{PlanAttempt, SourceResolver};
-use std::sync::OnceLock;
 
 struct CatalogSources<'a> {
     catalog: &'a Catalog,
     tables: Vec<&'a Table>,
 }
-
 impl SourceResolver for CatalogSources<'_> {
     fn resolve(&mut self, name: &TableReference, fields: &[Field]) -> Result<SourceBinding> {
         let table =
@@ -28,49 +22,6 @@ impl SourceResolver for CatalogSources<'_> {
         self.tables.push(table);
         Ok(SourceBinding { source, columns })
     }
-}
-
-type PrepareOperator = for<'a, 'b> fn(
-    &mut Building<'a, 'b>,
-    &Operator,
-    &CatalogSources<'a>,
-    &mut [Option<Segment<'a>>],
-) -> Result<Segment<'a>>;
-
-fn preparation_handlers() -> &'static OperatorRegistry<PrepareOperator> {
-    static HANDLERS: OnceLock<OperatorRegistry<PrepareOperator>> = OnceLock::new();
-    HANDLERS.get_or_init(|| {
-        let mut handlers: OperatorRegistry<PrepareOperator> = OperatorRegistry::default();
-        handlers
-            .register::<PhysicalScan>(|building, operator, sources, prepared| {
-                building.prepare_scan(operator, sources, prepared)
-            })
-            .expect("one scan handler");
-        handlers
-            .register::<PhysicalFilter>(|building, operator, sources, prepared| {
-                building.prepare_filter(operator, sources, prepared)
-            })
-            .expect("one filter handler");
-        handlers
-            .register::<PhysicalProject>(|building, operator, sources, prepared| {
-                building.prepare_project(operator, sources, prepared)
-            })
-            .expect("one project handler");
-        handlers
-    })
-}
-
-fn description<T: PhysicalOperator>(operator: &Operator) -> Result<&T> {
-    operator
-        .node
-        .downcast_ref::<T>()
-        .ok_or_else(|| Error::internal("registered physical handler received another node type"))
-}
-
-fn take_input<'a>(prepared: &mut [Option<Segment<'a>>], input: usize) -> Result<Segment<'a>> {
-    prepared.get_mut(input).and_then(Option::take).ok_or_else(|| {
-        Error::internal("physical input has not been prepared or was already consumed")
-    })
 }
 
 impl<'a> Building<'a, '_> {
@@ -103,19 +54,19 @@ impl<'a> Building<'a, '_> {
         physical: &PhysicalPlan,
         sources: &CatalogSources<'a>,
     ) -> Result<Segment<'a>> {
-        self.lower_registered(physical, sources, preparation_handlers())
-    }
-
-    fn lower_registered(
-        &mut self,
-        physical: &PhysicalPlan,
-        sources: &CatalogSources<'a>,
-        registry: &OperatorRegistry<PrepareOperator>,
-    ) -> Result<Segment<'a>> {
-        // Admission covers the whole plan before opening cursors or allocating runtime state.
+        // Admit the complete graph before a cursor opens or any execution program is prepared.
         let mut consumers = vec![0_usize; physical.operators().len()];
         for operator in physical.operators() {
-            registry.handler(operator.node.as_ref())?;
+            let kind = operator.node.execution_kind()?;
+            let arity = match kind {
+                ExecutionKind::Source => 0,
+                ExecutionKind::Stream | ExecutionKind::PassThrough => 1,
+            };
+            if operator.node.inputs().len() != arity {
+                return Err(Error::internal(
+                    "physical execution role has incompatible input arity",
+                ));
+            }
             for &input in operator.node.inputs() {
                 consumers[input] += 1;
                 if consumers[input] > 1 {
@@ -128,8 +79,64 @@ impl<'a> Building<'a, '_> {
         let mut prepared: Vec<Option<Segment<'a>>> =
             (0..physical.operators().len()).map(|_| None).collect();
         for (at, operator) in physical.operators().iter().enumerate() {
-            let handler = registry.handler(operator.node.as_ref())?;
-            prepared[at] = Some(handler(self, operator, sources, &mut prepared)?);
+            let below = operator
+                .node
+                .inputs()
+                .first()
+                .map(|&input| {
+                    prepared[input]
+                        .take()
+                        .ok_or_else(|| Error::internal("physical input has already been consumed"))
+                })
+                .transpose()?;
+            let kind = operator.node.execution_kind()?;
+            let reference = operator.logical;
+            let fused = operator.node.fused_predicate().or_else(|| {
+                (kind == ExecutionKind::Source)
+                    .then(|| self.pushing.as_ref().map(|p| p.node))
+                    .flatten()
+            });
+            let counters = (kind != ExecutionKind::PassThrough).then(|| {
+                self.watch_doing(
+                    reference,
+                    fused,
+                    self.shape.operator(reference),
+                    self.shape.pipeline(reference),
+                    operator.node.name(),
+                    operator.node.source_name(),
+                )
+            });
+            let context = ExecutionContext {
+                plan: self.plan,
+                logical: reference,
+                input: below.as_ref().map(|s| &s.schema),
+                seams: self.seams,
+                session: self.session,
+                marking: self.marking == Some(reference),
+            };
+            let mut provider = NativeProvider {
+                building: self,
+                tables: &sources.tables,
+                counters: counters.clone(),
+            };
+            let role = operator.node.clone().create_execution(&context, &mut provider)?;
+            prepared[at] = Some(match (kind, role, below) {
+                (ExecutionKind::Source, ExecutionRole::Source(source), None) => Segment::new(
+                    brew_pipeline::watch_source(source, counters.expect("source counters")),
+                    operator.output().clone(),
+                )
+                .reads(),
+                (ExecutionKind::Stream, ExecutionRole::Stream(stream), Some(below)) => below.then(
+                    brew_pipeline::watch_stream(stream, counters.expect("stream counters")),
+                    operator.output().clone(),
+                ),
+                (ExecutionKind::PassThrough, ExecutionRole::PassThrough, Some(below)) => below,
+                _ => {
+                    return Err(Error::internal(
+                        "physical operator prepared a different execution role",
+                    ));
+                }
+            });
         }
         self.pruning.clear();
         self.needles.clear();
@@ -139,21 +146,23 @@ impl<'a> Building<'a, '_> {
             .and_then(Option::take)
             .ok_or_else(|| Error::internal("physical plan produced no source"))
     }
+}
 
-    fn prepare_scan(
-        &mut self,
-        operator: &Operator,
-        sources: &CatalogSources<'a>,
-        _: &mut [Option<Segment<'a>>],
-    ) -> Result<Segment<'a>> {
-        let scan = description::<PhysicalScan>(operator)?;
-        let reference = operator.logical;
-        let id = self.shape.operator(reference);
-        let pipeline = self.shape.pipeline(reference);
-        for aside in &self.above {
+/// Temporary native/catalog bridge. It owns no relation tree or pipeline role.
+/// R12/R26A replace resource lookup with provider snapshots and shared compiled preparation.
+struct NativeProvider<'p, 'a, 'b> {
+    building: &'p mut Building<'a, 'b>,
+    tables: &'p [&'a Table],
+    counters: Option<Arc<Counters>>,
+}
+impl<'a> ScanProvider<'a> for NativeProvider<'_, 'a, '_> {
+    fn open(&mut self, scan: &brew_physical_plan::Scan) -> Result<Box<dyn ScanCursor + 'a>> {
+        #[cfg(test)]
+        tests::SCAN_PREPARATIONS.with(|count| count.set(count.get() + 1));
+        for aside in &self.building.above {
             aside.set_aside();
         }
-        if let Some(own) = &self.sideways {
+        if let Some(own) = &self.building.sideways {
             own.own();
         }
         let pushed = scan.predicate.as_ref().map(|p| Pushdown {
@@ -163,96 +172,42 @@ impl<'a> Building<'a, '_> {
             tests: p.tests.clone(),
             whole: p.whole,
             conjuncts: p.conjuncts.clone(),
-            marks: self.marking == Some(p.logical),
+            marks: self.building.marking == Some(p.logical),
         });
         // A legacy lambda scope may already have offered a predicate to this scan.
-        let pushed = pushed.or_else(|| self.pushing.take());
-        let moved = pushed.as_ref().map(|p| p.node);
+        let pushed = pushed.or_else(|| self.building.pushing.take());
         let filters = Filters {
             pruning: if scan.predicate.is_some() {
                 scan.pruning.clone()
             } else {
-                std::mem::take(&mut self.pruning)
+                std::mem::take(&mut self.building.pruning)
             },
             needles: if scan.predicate.is_some() {
                 scan.needles.clone()
             } else {
-                std::mem::take(&mut self.needles)
+                std::mem::take(&mut self.building.needles)
             },
             pushed,
-            sideways: self.sideways.take(),
-            also: std::mem::take(&mut self.above),
-            cutoff: self.cutoff.take(),
+            sideways: self.building.sideways.take(),
+            also: std::mem::take(&mut self.building.above),
+            cutoff: self.building.cutoff.take(),
         };
-        let counters =
-            self.watch_doing(reference, moved, id, pipeline, "Scan", Some(&scan.table.table));
-        let table = sources.tables.get(scan.binding.source.0).copied().ok_or_else(|| {
+        let table = self.tables.get(scan.binding.source.0).copied().ok_or_else(|| {
             Error::internal("physical scan source is absent from its preparation context")
         })?;
-        let scan = Scan::physical(
-            self.plan,
+        let cursor = NativeScanCursor::physical(
+            self.building.plan,
             table,
             scan,
-            operator.output(),
+            &scan.output,
             filters,
-            self.seams,
-            self.session,
+            self.building.seams,
+            self.building.session,
         )?
-        .watched(counters.clone());
-        Ok(Segment::new(Arc::new(Watched::new(scan, counters)), operator.output().clone()).reads())
-    }
-
-    fn prepare_filter(
-        &mut self,
-        operator: &Operator,
-        _: &CatalogSources<'a>,
-        prepared: &mut [Option<Segment<'a>>],
-    ) -> Result<Segment<'a>> {
-        let filter = description::<PhysicalFilter>(operator)?;
-        let below = take_input(prepared, filter.input)?;
-        if filter.mode == FilterMode::Scan {
-            return Ok(below);
-        }
-        let reference = operator.logical;
-        let expressions = filter.bindings.expressions(self.plan);
-        let predicate = Prepared::one(&expressions, filter.predicate, &below.schema)?;
-        let filter = Filter::prepared(self.plan, reference, predicate, &below.schema, self.seams)?
-            .in_session(self.session)
-            .marking(self.marking == Some(reference));
-        let counters = self.watch(
-            reference,
-            self.shape.operator(reference),
-            self.shape.pipeline(reference),
-            "Filter",
-            None,
-        );
-        Ok(below.then(Arc::new(Watched::new(filter, counters)), operator.output().clone()))
-    }
-
-    fn prepare_project(
-        &mut self,
-        operator: &Operator,
-        _: &CatalogSources<'a>,
-        prepared: &mut [Option<Segment<'a>>],
-    ) -> Result<Segment<'a>> {
-        let project = description::<PhysicalProject>(operator)?;
-        let below = take_input(prepared, project.input)?;
-        let expressions = project.bindings.expressions(self.plan);
-        let prepared = Prepared::new(&expressions, &project.exprs, &below.schema)?;
-        let project =
-            Project::prepared(prepared, operator.output().clone()).in_session(self.session);
-        let reference = operator.logical;
-        let counters = self.watch(
-            reference,
-            self.shape.operator(reference),
-            self.shape.pipeline(reference),
-            "Project",
-            None,
-        );
-        Ok(below.then(Arc::new(Watched::new(project, counters)), operator.output().clone()))
+        .watched(self.counters.clone().expect("scan counters"));
+        Ok(Box::new(cursor))
     }
 }
-
 /// Explain the vectorized physical plans using exactly the planner called by lowering.
 ///
 /// # Errors
@@ -288,6 +243,7 @@ pub fn explain(plan: &Plan, catalog: &Catalog) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use brew_physical_plan::{Operator, PhysicalOperator};
     use brew_plan as logical;
 
     use std::cell::RefCell;
@@ -348,9 +304,25 @@ mod tests {
         input: usize,
         output: Schema,
         provided: brew_physical_plan::Properties,
+        executable: bool,
     }
 
     impl PhysicalOperator for TakeFirst {
+        fn execution_kind(&self) -> Result<ExecutionKind> {
+            if self.executable {
+                Ok(ExecutionKind::Stream)
+            } else {
+                Err(Error::not_implemented("TakeFirst is not executable"))
+            }
+        }
+        fn create_execution<'a>(
+            self: Arc<Self>,
+            _context: &ExecutionContext<'_>,
+            _sources: &mut dyn ScanProvider<'a>,
+        ) -> Result<ExecutionRole<'a>> {
+            Ok(ExecutionRole::Stream(Arc::new(brew_pipeline::StreamBinding::new(self, ()))))
+        }
+
         fn name(&self) -> &str {
             "TakeFirst"
         }
@@ -386,6 +358,7 @@ mod tests {
                 input: *input,
                 output: child.output().clone(),
                 provided: child.node.properties(),
+                executable: self.executable,
             }))
         }
         fn with_new_expressions(
@@ -401,41 +374,34 @@ mod tests {
     }
 
     thread_local! {
-        static SCAN_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static SCAN_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    fn prepare_observed_scan<'a>(
-        building: &mut Building<'a, '_>,
-        operator: &Operator,
-        sources: &CatalogSources<'a>,
-        prepared: &mut [Option<Segment<'a>>],
-    ) -> Result<Segment<'a>> {
-        SCAN_PREPARATIONS.with(|count| count.set(count.get() + 1));
-        building.prepare_scan(operator, sources, prepared)
+    impl brew_pipeline::StreamOperator for TakeFirst {
+        type State = ();
+        type Local = ();
+        fn local(&self, _state: &()) {}
+        fn parallel(&self, _state: &()) -> bool {
+            false
+        }
+        fn stops_early(&self, _state: &()) -> bool {
+            true
+        }
+        fn weight(&self, _state: &()) -> usize {
+            0
+        }
+        fn push(
+            &self,
+            _state: &(),
+            chunk: &mut Chunk,
+            _local: &mut (),
+        ) -> Result<brew_pipeline::Progress> {
+            *chunk = chunk.clone().select(&brew_vector::Selection::identity(chunk.len().min(1)))?;
+            Ok(brew_pipeline::Progress::Done)
+        }
     }
 
-    fn prepare_take_first<'a>(
-        building: &mut Building<'a, '_>,
-        operator: &Operator,
-        _: &CatalogSources<'a>,
-        prepared: &mut [Option<Segment<'a>>],
-    ) -> Result<Segment<'a>> {
-        let node = description::<TakeFirst>(operator)?;
-        let below = take_input(prepared, node.input)?;
-        let counters = building.watch(
-            operator.logical,
-            building.shape.operator(operator.logical),
-            building.shape.pipeline(operator.logical),
-            "TakeFirst",
-            None,
-        );
-        Ok(below.then(
-            Arc::new(Watched::new(Limit::new(Edge::Rows(1), Edge::Rows(0)), counters)),
-            node.output.clone(),
-        ))
-    }
-
-    fn run_custom_node(registry: &OperatorRegistry<PrepareOperator>) -> Result<Vec<Vec<Value>>> {
+    fn run_custom_node(executable: bool, concurrent: bool) -> Result<Vec<Vec<Value>>> {
         let plan = Plan::parse("Limit 1 offset 0\n  Get memory.main.t AS t #0 [x::INTEGER]")?;
         let mut catalog = Catalog::new();
         let name = QualifiedName::new("memory", "main", "t");
@@ -455,29 +421,38 @@ mod tests {
         let provided = operators[0].node.properties();
         operators.push(Operator {
             logical: plan.root(),
-            node: Arc::new(TakeFirst { input: 0, output, provided }),
+            node: Arc::new(TakeFirst { input: 0, output, provided, executable }),
         });
         let physical = PhysicalPlan::new(operators, &plan)?;
         assert!(physical.explain().contains("TakeFirst"));
         let physical = physical.rewrite(&plan, &mut |node, context| {
             node.with_new_expressions(node.expressions(), context)
         })?;
-        let mut executions = Vec::new();
-        for _ in 0..2 {
+        run_reused_plan(&plan, &catalog, &sources, &physical, concurrent)
+    }
+
+    fn run_reused_plan(
+        plan: &Plan,
+        catalog: &Catalog,
+        sources: &CatalogSources<'_>,
+        physical: &PhysicalPlan,
+        concurrent: bool,
+    ) -> Result<Vec<Vec<Value>>> {
+        let execute = || -> Result<Vec<Value>> {
             let cancel = Cancel::new();
             let memory = Memory::unlimited();
             let seams = Settings::new();
             let session = Session::new();
             let report = Report::new();
             let mut building = Building {
-                plan: &plan,
-                catalog: &catalog,
+                plan,
+                catalog,
                 cancel: &cancel,
                 memory: &memory,
                 seams: &seams,
                 session: &session,
                 report: &report,
-                shape: Shape::under(&plan, plan.root()),
+                shape: Shape::under(plan, plan.root()),
                 done: vec![],
                 reads: false,
                 drivers: vec![],
@@ -493,7 +468,15 @@ mod tests {
                 pruning_only: None,
                 held: vec![],
             };
-            let segment = building.lower_registered(&physical, &sources, registry)?;
+            let segment = building.prepare_plan(physical, sources)?;
+            // Each binding holds the exact same Arc as the reusable plan. A config-to-operator
+            // conversion (even one returning identical rows) would leave these counts at one.
+            for operator in physical.operators() {
+                assert!(
+                    Arc::strong_count(&operator.node) >= 2,
+                    "pipeline must retain the same physical operator"
+                );
+            }
             let schema = segment.schema.clone();
             let (sink, reader) = root_in_order(BufferId(0), None);
             building.close(segment, ROOT, Arc::new(sink));
@@ -505,37 +488,78 @@ mod tests {
                     values.extend(chunk.row(row));
                 }
             }
-            executions.push(values);
+            Ok(values)
+        };
+        if concurrent {
+            std::thread::scope(|scope| {
+                let first = scope.spawn(execute);
+                let second = scope.spawn(execute);
+                Ok(vec![
+                    first.join().expect("first execution")?,
+                    second.join().expect("second execution")?,
+                ])
+            })
+        } else {
+            Ok(vec![execute()?, execute()?])
         }
-        Ok(executions)
     }
 
     #[test]
-    fn a_new_physical_node_runs_through_registration_and_gets_fresh_state_each_time() {
-        let mut registry = OperatorRegistry::default();
-        registry
-            .register::<PhysicalScan>(prepare_observed_scan as PrepareOperator)
-            .expect("scan registration");
-        registry
-            .register::<TakeFirst>(prepare_take_first as PrepareOperator)
-            .expect("extension registration");
-        assert!(registry.register::<TakeFirst>(prepare_take_first as PrepareOperator).is_err());
+    fn a_new_physical_operator_executes_itself_with_fresh_state_each_time() {
         SCAN_PREPARATIONS.with(|count| count.set(0));
         assert_eq!(
-            run_custom_node(&registry).expect("registered execution"),
+            run_custom_node(true, false).expect("operator execution"),
             vec![vec![Value::Integer(7)], vec![Value::Integer(7)]]
         );
         assert_eq!(SCAN_PREPARATIONS.with(std::cell::Cell::get), 2);
     }
 
     #[test]
-    fn an_unregistered_node_is_rejected_before_any_scan_preparation() {
-        let mut registry = OperatorRegistry::default();
-        registry
-            .register::<PhysicalScan>(prepare_observed_scan as PrepareOperator)
-            .expect("scan registration");
+    fn one_physical_plan_can_execute_concurrently_with_independent_cursors() {
+        assert_eq!(
+            run_custom_node(true, true).expect("concurrent execution"),
+            vec![vec![Value::Integer(7)], vec![Value::Integer(7)]]
+        );
+    }
+
+    #[test]
+    fn scan_project_and_stream_filter_share_only_immutable_configuration() {
+        let plan = Plan::parse("Filter (#1.0::INTEGER > 8::INTEGER)::BOOLEAN\n  Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS x]\n    Get memory.main.t AS t #0 [x::INTEGER]").expect("logical plan");
+        let mut catalog = Catalog::new();
+        let name = QualifiedName::new("memory", "main", "t");
+        catalog
+            .create_table(name.clone(), vec![Field::new("x", LogicalType::Integer)])
+            .expect("table");
+        catalog
+            .table_mut(&name)
+            .expect("table")
+            .rows_mut()
+            .append_rows(&[vec![Value::Integer(7)], vec![Value::Integer(9)]])
+            .expect("rows");
+        let mut sources = CatalogSources { catalog: &catalog, tables: vec![] };
+        let PlanAttempt::Planned(physical) =
+            brew_physical_planner::plan(&plan, plan.root(), &mut sources).expect("physical plan")
+        else {
+            panic!("supported operators");
+        };
+        assert_eq!(physical.operators().len(), 3);
+        assert_eq!(
+            physical.operators()[2].node.execution_kind().expect("filter role"),
+            ExecutionKind::Stream
+        );
+        for concurrent in [false, true] {
+            assert_eq!(
+                run_reused_plan(&plan, &catalog, &sources, &physical, concurrent)
+                    .expect("execution"),
+                vec![vec![Value::Integer(10)], vec![Value::Integer(10)]]
+            );
+        }
+    }
+
+    #[test]
+    fn an_unsupported_operator_is_rejected_before_any_cursor_opens() {
         SCAN_PREPARATIONS.with(|count| count.set(0));
-        let error = run_custom_node(&registry).expect_err("missing extension handler");
+        let error = run_custom_node(false, false).expect_err("unsupported execution");
         assert!(error.message().contains("TakeFirst"), "{error}");
         assert_eq!(SCAN_PREPARATIONS.with(std::cell::Cell::get), 0);
     }

@@ -80,10 +80,10 @@ use brew_storage::{Blocked, Range};
 use brew_vector::members::Members;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
-use crate::expr::evaluate_all_in_time_zone;
 use crate::lookup::has_nulls;
 use crate::schema::Schema;
 use crate::table::{Across, hash};
+use brew_physical_plan::evaluate_all_in_time_zone;
 
 /// The most a runtime filter may take, which is thirty two megabytes.
 ///

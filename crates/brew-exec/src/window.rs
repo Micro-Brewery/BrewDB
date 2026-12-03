@@ -55,11 +55,11 @@ use brew_plan::{
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
 use crate::buffer::Buffered;
-use crate::prepared::{Prepared, Scratch};
 use crate::rows;
 use crate::schema::Schema;
 use crate::sort::{Arrival, Place, compare};
 use crate::ties::{self, Leading};
+use brew_physical_plan::{Prepared, Scratch};
 
 /// What a call reads to answer, which is five entirely different things.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -32,6 +32,7 @@ use brew_kernels::{Stepping, moment_steps, zoned_steps};
 use brew_metrics::Counters;
 use brew_native::{Reader as NativeReader, RunProjectionPart, RunProjectionScan};
 use brew_parquet::{Bound, Op, Reader, Test, skips_with_nan};
+use brew_physical_plan::ScanCursor;
 use brew_pipeline::{Compaction, Gauge, Morsel, Progress, Source, narrow};
 use brew_plan::{CompareOp, ConjunctionOp, Expr, ExprRef, NodeRef, Plan, Slice};
 use brew_seam::{Context, SeamId, Settings};
@@ -39,13 +40,13 @@ use brew_storage::Probe;
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
 
 use crate::cutoff::{Cutoff, Through};
-use crate::expr::{evaluate_all, evaluate_all_in_time_zone};
-use crate::prepared::{Prepared, Scratch};
 use crate::register::compaction;
 use crate::schema::Schema;
 use crate::sideways::{Domain, Keys, Sideways};
-use crate::stream::{later_passes, marking_pays};
 use crate::table::{Across, hash};
+use brew_physical_plan::{Prepared, Scratch};
+use brew_physical_plan::{evaluate_all, evaluate_all_in_time_zone};
+use brew_physical_plan::{later_passes, marking_pays};
 
 /// One morsel per position, handed to whoever asks first.
 ///
@@ -404,7 +405,7 @@ fn poisoned<T>(_: T) -> Error {
 ///
 /// A morsel here is one stored chunk, because that is the unit the table hands back and reading
 /// half of one costs the same as reading all of it. Over a native file with enough stripes to go
-/// round it is a whole stripe instead, which is sixty four chunks, for the reason [`Scan::stripes`]
+/// round it is a whole stripe instead, which is sixty four chunks, for the reason [`NativeScanCursor::stripes`]
 /// gives.
 ///
 /// `probes` is what the filter above this scan already knows, in the same shape [`FileScan`] takes
@@ -420,7 +421,7 @@ fn poisoned<T>(_: T) -> Error {
 /// `cutoff` is a third, and it is the only one that keeps changing while the scan runs: how good a
 /// row has to be to still be wanted by the top N above. See [`crate::cutoff`].
 #[derive(Debug)]
-pub(crate) struct Scan<'a> {
+pub(crate) struct NativeScanCursor<'a> {
     table: &'a Table,
     columns: Vec<Option<usize>>,
     offsets: Vec<i64>,
@@ -522,7 +523,7 @@ pub(crate) struct Scan<'a> {
 const WARMUP: usize = 1 << 16;
 
 /// How few rows in how many a join's filter has to keep before a scan reads its other columns only
-/// at the rows it kept, whatever their type. See [`Scan::read_deferring`].
+/// at the rows it kept, whatever their type. See [`NativeScanCursor::read_deferring`].
 const TIGHT: usize = 16;
 
 /// Whether the runtime filter is worth the hash it costs, counted as the scan goes.
@@ -542,7 +543,7 @@ struct Paying {
     seen: AtomicUsize,
     kept: AtomicUsize,
     /// The rows the bitmap was timed over and the nanoseconds it took, with the chunk narrowed to
-    /// the rows it kept, see [`Scan::sift_exact_but`].
+    /// the rows it kept, see [`NativeScanCursor::sift_exact_but`].
     timed: AtomicUsize,
     spent: AtomicU64,
 }
@@ -841,7 +842,7 @@ thread_local! {
 }
 
 /// How many times the rows the fewest kept keys reach another relation's kept keys may reach and
-/// still be read as rows beside them, see [`Scan::handed`].
+/// still be read as rows beside them, see [`NativeScanCursor::handed`].
 ///
 /// Gathering costs a few instructions a row reached, and the rows it saves reading cost hundreds,
 /// strings among them. In JOB 24a the movies kept reach ten times the 23,041 rows of `cast_info`
@@ -861,7 +862,7 @@ const SPARSE_READ: usize = 8;
 /// already reads one at a time.
 ///
 /// A row of `rows` the keys would remove costs the scan a read of one column and a bit test, see
-/// `Scan::read_reduced`, and gathering costs a few instructions or a few tens for every row the
+/// `NativeScanCursor::read_reduced`, and gathering costs a few instructions or a few tens for every row the
 /// keys reach, which are more. What gathering buys beyond that is a part with no row left in it,
 /// which is never opened. So the keys are gathered when the rows in both, taking the two as
 /// independent, are expected to touch under half the parts `rows` touches. In JOB 24a the rows
@@ -925,7 +926,7 @@ struct Pushed {
     /// The conjuncts that read one text column and nothing else, by column. See [`Valued`].
     valued: Vec<Valued>,
     /// The whole predicate when it is a `LIKE` a compressed text page can answer without its
-    /// strings being read. See [`Scan::read_stored`].
+    /// strings being read. See [`NativeScanCursor::read_stored`].
     stored: Option<Stored>,
     compaction: &'static dyn Compaction,
     passes: u32,
@@ -1334,7 +1335,7 @@ fn late_like(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<(usize,
 impl Pushed {
     /// Prepares the offered predicate against what the scan produces.
     ///
-    /// The same three things [`crate::stream::Filter`] builds, because this is that operator moved
+    /// The same three things [`brew_physical_plan::Filter`] builds, because this is that operator moved
     /// rather than a second one written: the predicate prepared over the input's types, the
     /// compaction the session asked for, and how many times the rows it keeps get read again.
     ///
@@ -1468,7 +1469,7 @@ pub(crate) fn scan_columns(table: &Table, fields: &[Field]) -> Result<Vec<Option
         .collect()
 }
 
-impl<'a> Scan<'a> {
+impl<'a> NativeScanCursor<'a> {
     /// A scan of `table` producing the plan's projected columns.
     ///
     /// # Errors
@@ -1496,7 +1497,7 @@ impl<'a> Scan<'a> {
         )
     }
 
-    /// Lower a resolved physical scan without resolving the table name or stored columns again.
+    /// Open native cursor state without resolving the selected source or columns again.
     pub(crate) fn physical(
         plan: &Plan,
         table: &'a Table,
@@ -3118,7 +3119,7 @@ fn best_first(
     (out, order)
 }
 
-impl Source for Scan<'_> {
+impl ScanCursor for NativeScanCursor<'_> {
     fn morsel(&self) -> Option<Morsel> {
         let Some(spread) = self.spread.get() else {
             return self.chunks.take();
@@ -3260,7 +3261,7 @@ impl Source for Scan<'_> {
 
     /// A pass over the rows for every step of the filter this scan took off the operator above it.
     ///
-    /// Counted exactly the way [`crate::stream::Filter`] counts it, because it is that operator's
+    /// Counted exactly the way [`brew_physical_plan::Filter`] counts it, because it is that operator's
     /// work and the pipeline has to arrive at the same number whichever side of the scan boundary
     /// it is being done on. Zero for a scan with nothing pushed into it, which is a scan that only
     /// reads, and reading is the 1 the pipeline already counts.
@@ -3743,7 +3744,7 @@ pub(crate) fn moments(
 /// before the first row, and closing each one at its end is what makes a scan of a whole directory
 /// cost one.
 ///
-/// The plan's column list is resolved against each file's by name, which is the same thing [`Scan`]
+/// The plan's column list is resolved against each file's by name, which is the same thing [`NativeScanCursor`]
 /// does against a catalog table and for the same reason. Today the binder projects every column in
 /// order, so the mapping is the identity, and the moment projection pushdown makes the plan's list a
 /// subset the reader reads a subset. That is the difference `docs/specs/engine/05-scan.md` section 5.6
@@ -3780,7 +3781,7 @@ pub(crate) fn moments(
 /// and a second thread asking for work got none.
 ///
 /// `sideways` is what a join above this scan worked out about the key it is going to look these
-/// rows up by, which is the same handoff [`Scan`] takes and for the same reason. It arrives here
+/// rows up by, which is the same handoff [`NativeScanCursor`] takes and for the same reason. It arrives here
 /// rather than in the plan because it is not known until the join's other side has finished. Only
 /// the filter tier is read: the range tier would have to reach the row group bounds, and those are
 /// asked before the build side has run.
@@ -4238,7 +4239,7 @@ impl<'a> FileScan<'a> {
 
     /// Drops the rows of one chunk that a join above this scan cannot hold a match for.
     ///
-    /// The same test [`Scan::sift`] makes and the same argument for it, applied where the rows come
+    /// The same test [`NativeScanCursor::sift`] makes and the same argument for it, applied where the rows come
     /// out of a file rather than out of a stored table. One hash of one column and one cache line
     /// touched per row, against a filter holding the keys the build side turned out to have.
     ///
@@ -5101,6 +5102,7 @@ impl Source for Values {
 
 #[cfg(test)]
 mod tests {
+    use brew_physical_plan::ScanCursor;
     use brew_plan as logical;
 
     use std::sync::Arc;
@@ -5116,10 +5118,10 @@ mod tests {
     use brew_vector::{Chunk, Data, Vector};
 
     use super::{
-        Across, Bound, Cutoff, FileScan, Filters, Handout, Live, OnceLock, Op, Order, Paying,
-        Probe, Pushdown, RUN, Scan, Schema, Series, Session, Settings, Sideways, VECTOR_SIZE,
-        WARMUP, best_first, cut_rows, gather_target, gathered, hash, instances_for, morsels_of,
-        next_piece, parts, runs_of, worth_sifting,
+        Across, Bound, Cutoff, FileScan, Filters, Handout, Live, NativeScanCursor, OnceLock, Op,
+        Order, Paying, Probe, Pushdown, RUN, Schema, Series, Session, Settings, Sideways,
+        VECTOR_SIZE, WARMUP, best_first, cut_rows, gather_target, gathered, hash, instances_for,
+        morsels_of, next_piece, parts, runs_of, worth_sifting,
     };
     use crate::sideways::Found;
 
@@ -5250,7 +5252,7 @@ mod tests {
     }
 
     /// A scan of a table, built the way the builder builds one.
-    fn scan_of(table: &Table) -> Scan<'_> {
+    fn scan_of(table: &Table) -> NativeScanCursor<'_> {
         let plan = Plan::parse("Get memory.main.items AS items #0 [id::INTEGER]")
             .expect("the plan text round trips");
         let Some(logical::Get { index, columns, .. }) =
@@ -5258,7 +5260,7 @@ mod tests {
         else {
             panic!("the plan is a get");
         };
-        Scan::new(
+        NativeScanCursor::new(
             &plan,
             table,
             index,
@@ -5271,7 +5273,7 @@ mod tests {
     }
 
     /// Every morsel the scan hands out, as the parts it covers and the rows that came out of it.
-    fn taken(scan: &Scan<'_>) -> Vec<(std::ops::Range<u64>, usize)> {
+    fn taken(scan: &NativeScanCursor<'_>) -> Vec<(std::ops::Range<u64>, usize)> {
         let mut out = Vec::new();
         while let Some(mut morsel) = scan.morsel() {
             let mut rows = 0;
@@ -5333,7 +5335,7 @@ mod tests {
     }
 
     /// A scan of a native table with bounds tests on its only column, the way a filter compiles one.
-    fn pruned_scan(table: &Table, tests: Vec<(usize, Op, Bound)>) -> Scan<'_> {
+    fn pruned_scan(table: &Table, tests: Vec<(usize, Op, Bound)>) -> NativeScanCursor<'_> {
         let plan = Plan::parse("Get memory.main.items AS items #0 [id::INTEGER]")
             .expect("the plan text round trips");
         let Some(logical::Get { index, columns, .. }) =
@@ -5341,7 +5343,7 @@ mod tests {
         else {
             panic!("the plan is a get");
         };
-        Scan::new(
+        NativeScanCursor::new(
             &plan,
             table,
             index,
@@ -5650,11 +5652,11 @@ mod tests {
     }
 
     /// A scan of that table with `tests` on its only column, built without going through a plan.
-    fn scanning(table: &Table, tests: Vec<(usize, Op, Bound)>) -> Scan<'_> {
+    fn scanning(table: &Table, tests: Vec<(usize, Op, Bound)>) -> NativeScanCursor<'_> {
         let fields = vec![Field::new("n", LogicalType::Integer)];
         let probes =
             tests.into_iter().map(|(column, op, value)| Probe { column, op, value }).collect();
-        Scan {
+        NativeScanCursor {
             table,
             columns: vec![Some(0)],
             offsets: (0..table.rows().chunk_count())
@@ -5692,7 +5694,7 @@ mod tests {
     /// A scan of that table under a top N that has filled its candidates and reached `bound`.
     ///
     /// No tests of its own, so the only thing that can rule a part out here is the cutoff.
-    fn beaten(table: &Table, op: Op, bound: Option<Bound>) -> Scan<'_> {
+    fn beaten(table: &Table, op: Op, bound: Option<Bound>) -> NativeScanCursor<'_> {
         let cutoff = Cutoff::new();
         cutoff.about(ColumnBinding::new(0, 0), op);
         if let Some(bound) = bound {
@@ -5707,7 +5709,7 @@ mod tests {
     ///
     /// The plan is written out and parsed rather than assembled, so the predicate this applies is
     /// the one a query would really have produced, casts and all.
-    fn applying<'a>(table: &'a Table, predicate: &str) -> (Plan, Scan<'a>) {
+    fn applying<'a>(table: &'a Table, predicate: &str) -> (Plan, NativeScanCursor<'a>) {
         let plan =
             Plan::parse(&format!("Filter {predicate}\n  Get memory.main.t AS t #0 [n::INTEGER]"))
                 .expect("the plan text round trips");
@@ -5734,7 +5736,7 @@ mod tests {
             marks: false,
         };
         let filters = Filters { pruning, pushed: Some(pushdown), ..Filters::default() };
-        let scan = Scan::new(
+        let scan = NativeScanCursor::new(
             &plan,
             table,
             index,
@@ -5786,7 +5788,7 @@ mod tests {
                 marks: false,
             };
             let filters = Filters { pushed: Some(pushdown), ..Filters::default() };
-            let scan = Scan::new(
+            let scan = NativeScanCursor::new(
                 &plan,
                 &table,
                 index,
@@ -5871,7 +5873,7 @@ mod tests {
             marks: false,
         };
         let filters = Filters { pushed: Some(pushdown), ..Filters::default() };
-        let scan = Scan::new(
+        let scan = NativeScanCursor::new(
             &plan,
             &table,
             index,
@@ -6027,7 +6029,7 @@ mod tests {
     }
 
     /// How many rows the scan produced, over every morsel it hands out.
-    fn counted_rows(scan: &Scan<'_>) -> usize {
+    fn counted_rows(scan: &NativeScanCursor<'_>) -> usize {
         let mut rows = 0;
         while let Some(mut morsel) = scan.morsel() {
             let mut chunk = Chunk::empty(&[LogicalType::Integer]);

@@ -881,21 +881,34 @@ fn a_watched_pipeline_counts_the_rows_and_the_time_at_every_operator() {
 /// them handed rows nobody below produced.
 #[test]
 fn a_stream_asked_again_is_not_charged_for_the_chunk_it_is_resumed_with() {
-    let scan = Arc::new(Counters::new(0, 0, "Counting"));
-    let repeats = Arc::new(Counters::new(1, 0, "Repeating"));
-    let source = Arc::new(Watched::new(Counting::new((1..=10).collect(), 4, 4), Arc::clone(&scan)));
-    let stream = Arc::new(Watched::new(Repeating { copies: 3 }, Arc::clone(&repeats)));
-    let sink = Arc::new(Total::default());
-    let built = Pipeline::new(PipelineId(0), source, sink as Arc<dyn DynSink>)
-        .then(stream as Arc<dyn DynStream>);
-
-    run_serial(&built, &Cancel::new()).expect("the pipeline runs");
-
-    let read = scan.snapshot();
-    let repeated = repeats.snapshot();
-    assert_eq!(read.rows_out, 10);
-    assert_eq!(repeated.rows_in, 10, "ten rows were handed to it, and it was called thirty times");
-    assert_eq!(repeated.rows_out, 30, "three copies of each of them");
+    for erased in [false, true] {
+        let scan = Arc::new(Counters::new(0, 0, "Counting"));
+        let repeats = Arc::new(Counters::new(1, 0, "Repeating"));
+        let source = Counting::new((1..=10).collect(), 4, 4);
+        let stream = Repeating { copies: 3 };
+        let (source, stream): (Arc<dyn Source>, Arc<dyn DynStream>) = if erased {
+            (
+                crate::watch_source(Arc::new(source), Arc::clone(&scan)),
+                crate::watch_stream(Arc::new(stream), Arc::clone(&repeats)),
+            )
+        } else {
+            (
+                Arc::new(Watched::new(source, Arc::clone(&scan))),
+                Arc::new(Watched::new(stream, Arc::clone(&repeats))),
+            )
+        };
+        let sink = Arc::new(Total::default());
+        let built = Pipeline::new(PipelineId(0), source, sink as Arc<dyn DynSink>).then(stream);
+        run_serial(&built, &Cancel::new()).expect("the pipeline runs");
+        let read = scan.snapshot();
+        let repeated = repeats.snapshot();
+        assert_eq!(read.rows_out, 10);
+        assert_eq!(
+            repeated.rows_in, 10,
+            "ten rows were handed to it, and it was called thirty times"
+        );
+        assert_eq!(repeated.rows_out, 30, "three copies of each of them");
+    }
 }
 
 #[test]
@@ -1465,4 +1478,60 @@ fn a_pool_that_does_not_yield_plans_for_every_thread_it_has_and_a_yielding_one_f
     assert_eq!(Pool::new(4).ceiling(), 4);
     assert!((1..=4).contains(&Pool::new(4).yielding().ceiling()));
     assert_eq!(Pool::new(1).yielding().ceiling(), 1);
+}
+
+#[test]
+fn the_executor_runs_dependencies_on_an_existing_lease() {
+    let first = Arc::new(Total::default());
+    let second = Arc::new(Total::default());
+    let pipelines = vec![
+        Pipeline::new(
+            PipelineId(0),
+            Arc::new(Counting::new((1..=10).collect(), 2, 2)),
+            first.clone(),
+        ),
+        Pipeline::new(PipelineId(1), Arc::new(Counting::new(vec![20, 30], 1, 1)), second.clone())
+            .after(PipelineId(0)),
+    ];
+    let report = brew_metrics::Report::new();
+    let executor = crate::Executor::new(pipelines, vec![report.driving(0), report.driving(1)])
+        .expect("the dependency precedes its consumer");
+    let pool = Pool::new(2);
+    let lease = pool.lease_all(2);
+    executor.run_on(&Cancel::new(), &lease).unwrap();
+    assert_eq!(*first.global.lock().unwrap(), 55);
+    assert_eq!(*second.global.lock().unwrap(), 50);
+    assert_eq!(first.finalizes.load(Ordering::Relaxed), 1);
+    assert_eq!(second.finalizes.load(Ordering::Relaxed), 1);
+    assert_eq!(executor.pipelines(), 2);
+    assert_eq!(executor.widest(), 2);
+}
+
+#[test]
+fn the_executor_rejects_a_dependency_that_cannot_have_finished() {
+    let report = brew_metrics::Report::new();
+    let built = pipeline(Arc::new(Counting::new(vec![1], 1, 1)), Arc::new(Total::default()))
+        .after(PipelineId(3));
+    let error = crate::Executor::new(vec![built], vec![report.driving(0)]).unwrap_err();
+    assert!(error.message().contains("did not put before it"));
+}
+
+#[test]
+fn a_failed_pipeline_prevents_the_executor_from_starting_its_successor() {
+    let report = brew_metrics::Report::new();
+    let never_read = Arc::new(Counting::new(vec![99], 1, 1));
+    let first_sink = Arc::new(Total::default());
+    let next_sink = Arc::new(Total::default());
+    let first =
+        pipeline(Arc::new(Counting::new(vec![1], 1, 1)), first_sink.clone()).then(Arc::new(Breaks));
+    let next =
+        Pipeline::new(PipelineId(1), never_read.clone(), next_sink.clone()).after(PipelineId(0));
+    let executor =
+        crate::Executor::new(vec![first, next], vec![report.driving(0), report.driving(1)])
+            .unwrap();
+    let error = executor.run(&Cancel::new(), &Pool::new(2)).unwrap_err();
+    assert_eq!(error.message(), "this operator always gives up");
+    assert_eq!(never_read.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(first_sink.finalizes.load(Ordering::Relaxed), 0);
+    assert_eq!(next_sink.finalizes.load(Ordering::Relaxed), 0);
 }

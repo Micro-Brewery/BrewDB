@@ -43,8 +43,8 @@ use brew_pipeline::{Lease, Progress, Sink};
 use brew_vector::{Chunk, Selection};
 
 use crate::buffer::Buffered;
-use crate::prepared::{Prepared, Scratch};
 use crate::stream::Edge;
+use brew_physical_plan::{Prepared, Scratch};
 
 /// The share while the query runs, which is the [`Edge`] of a plain limit with a fraction in it.
 #[derive(Debug)]
