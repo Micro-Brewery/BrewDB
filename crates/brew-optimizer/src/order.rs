@@ -294,7 +294,9 @@ fn joining(plan: &Plan, at: NodeRef) -> bool {
         let matched_relation = plan.node(at);
 
         (matched_relation.is::<logical::CrossProduct>())
-            || (matched_relation.downcast_ref::<logical::Join>().copied().is_some())
+            || matched_relation
+                .downcast_ref::<logical::Join>()
+                .is_some_and(|join| join.kind == JoinKind::Inner)
     }
 }
 
