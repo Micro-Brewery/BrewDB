@@ -61,11 +61,12 @@
 //! aggregate, a filter included, and a second run finds the top grouping reading a grouping and
 //! leaves it.
 
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_common::{LogicalType, Result, Span};
 use brew_functions::signature;
-use brew_plan::{ColumnBinding, Expr, ExprRef, Node, NodeRef, Plan};
+use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan};
 
 use crate::eager::rebind;
 use crate::estimate::{self, Facts};
@@ -135,14 +136,30 @@ struct Factors {
 
 /// The two stage form of `at` when it is an aggregate this applies to.
 fn split(plan: &mut Plan, at: NodeRef, stats: &Facts) -> Option<NodeRef> {
-    let Node::Aggregate { input, index, groups, aggregates } = *plan.node(at) else { return None };
-    let below = match *plan.node(input) {
-        Node::Project { input, .. } | Node::Filter { input, .. } => input,
-        _ => input,
+    let logical::Aggregate { input, index, groups, aggregates } =
+        (plan.node(at)).downcast_ref::<logical::Aggregate>().copied()?;
+    let below = {
+        let matched_relation = plan.node(input);
+
+        if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::Project>()
+            .copied()
+            .map(|logical::Project { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Filter>()
+                    .copied()
+                    .map(|logical::Filter { input, .. }| (input,))
+            })
+        {
+            input
+        } else {
+            input
+        }
     };
-    if matches!(plan.node(input), Node::Aggregate { .. })
-        || matches!(plan.node(below), Node::Aggregate { .. })
-    {
+    if { (plan.node(input)).is::<logical::Aggregate>() } || {
+        (plan.node(below)).is::<logical::Aggregate>()
+    } {
         return None;
     }
     let keys = plan.expr_list(groups).to_vec();
@@ -558,10 +575,11 @@ fn rewrite(
 
     let groups = plan.add_expr_list(&inner_keys);
     let aggregates = plan.add_expr_list(partials);
-    let inner = plan.add_node(Node::Aggregate { input, index: below, groups, aggregates });
+    let inner = plan.add_node(logical::Aggregate { input, index: below, groups, aggregates });
     let groups = plan.add_expr_list(&outer_keys);
     let aggregates = plan.add_expr_list(&outer_calls);
-    let outer = plan.add_node(Node::Aggregate { input: inner, index: above, groups, aggregates });
+    let outer =
+        plan.add_node(logical::Aggregate { input: inner, index: above, groups, aggregates });
     if !mean {
         return Some(outer);
     }
@@ -594,5 +612,5 @@ fn rewrite(
         (0..exprs.len()).map(|position| plan.intern(&format!("column{position}"))).collect();
     let exprs = plan.add_expr_list(&exprs);
     let names = plan.add_name_list(&names);
-    Some(plan.add_node(Node::Project { input: outer, index, exprs, names }))
+    Some(plan.add_node(logical::Project { input: outer, index, exprs, names }))
 }

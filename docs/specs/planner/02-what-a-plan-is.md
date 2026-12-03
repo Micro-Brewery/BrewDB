@@ -5,9 +5,9 @@
 | Artifact | Owner | Present behavior |
 | --- | --- | --- |
 | AST | `brew-parser` and dialect transforms | Syntax |
-| Bound and optimized plan | `brew-plan`, binder, optimizer | One typed arena representation |
+| Bound and optimized plan | `brew-plan`, binder, optimizer | Concrete LogicalOperator pools and one shared bound-expression arena |
 | Facts and properties | `Stat<T>`, `estimate::Facts`, plan APIs | Evidence shared across consumers |
-| Vectorized execution graph | `brew-exec`, `brew-pipeline` | Built directly from the optimized plan |
+| Vectorized execution graph | `brew-physical-planner`, `brew-exec`, `brew-pipeline` | Physical Scan/Filter/Project preparation and named adapters for remaining families |
 | Compiled physical tree | `brew-qc-plan::Rel` | Explicit supported subset and refusals |
 | Compiled stages and QIR | `brew-qc-pipe`, `brew-qc-gen`, `brew-qc-ir` | Dependencies and executable lowering |
 
@@ -15,15 +15,15 @@ The proposed `brew-phys` and shared `brew-ir` from September are not the current
 
 ## 02.2 Arena, bindings and serialization
 
-`NodeRef`, `ExprRef` and related references index plan-owned pools. `ColumnBinding` identifies an output by producer index and position, not a permanent base-table ordinal. Replacing or narrowing a producer requires updating its consumers.
+`NodeRef` indexes a stable identity table in `Plan`; each entry resolves to a slot in a pool of one concrete `LogicalOperator` type. `ExprRef` indexes the shared bound-expression arena owned by `brew-expr` and embedded in `Plan`. Cloning copies typed pools, while replacing an operator retains its identity and source span. Common traversal, rewriting, validation, output bindings and EXPLAIN consume the operator contract. `ColumnBinding` identifies an output by producer index and position, not a permanent base-table ordinal. Replacing or narrowing a producer requires updating its consumers.
 
-Filters and limits can preserve bindings; projections and aggregates establish outputs. `Get` has an explicit projection. Fetch nodes distinguish retained positions from values read later. [Nodes](../../../crates/brew-plan/src/node.rs), [expressions](../../../crates/brew-plan/src/expr.rs)
+Filters and limits can preserve bindings; projections and aggregates establish outputs. `Get` has an explicit projection. Fetch nodes distinguish retained positions from values read later. [Logical operator contract](../33-logical-operator-contract.md), [operators](../../../crates/brew-plan/src/lib.rs), [bound expressions](../../../crates/brew-expr/src/bound/expr.rs)
 
-The printer, parser and validator support plan round trips. This does not establish serializers for proposed physical or pipeline artifacts. [Printer](../../../crates/brew-plan/src/print.rs), [parser](../../../crates/brew-plan/src/parse.rs), [round trips](../../../crates/brew-plan/tests/roundtrip.rs)
+The printer, parser and validator support built-in plan round trips. Extensions supply their own argument formatting and need parser support for new textual syntax. This does not establish serializers for proposed physical or pipeline artifacts. [Printer](../../../crates/brew-plan/src/print.rs), [parser](../../../crates/brew-plan/src/parse.rs), [round trips](../../../crates/brew-plan/tests/roundtrip.rs)
 
-## 02.3 Node coverage
+## 02.3 Operator coverage
 
-Nodes cover scans, values, table and lateral functions, filters, projections, aggregates, windows, sorts, limits, TopN, fetches, distinct, joins, `LinkJoin`, dependent joins, materialized and recursive CTEs, set operations and `Consistent`.
+The 26 built-in operator types cover scans, values, table and lateral functions, filters, projections, aggregates, windows, sorts, limits, TopN, fetches, distinct, joins, `LinkJoin`, dependent joins, materialized and recursive CTEs, set operations and `Consistent`.
 
 `DependentJoin` is an intermediate form eliminated before execution. `Consistent` describes an exact reducer for eligible MIN/MAX queries; it is not a general reduction node around every join. Compiler support is narrower than the full plan vocabulary. [Reducer](../../../crates/brew-plan/src/reducer.rs), [compiler admission](../../../crates/brew-qc-plan/src/lib.rs)
 
@@ -31,7 +31,7 @@ Nodes cover scans, values, table and lateral functions, filters, projections, ag
 
 Column liveness drives pruning. Null behavior constrains movement. Uniqueness and constant-column properties license elimination. Row identity determines whether rows can still be addressed through stored relationships.
 
-Uniqueness and row identity already have plan-owned implementations. Each new node must state how it transforms them. An unknown property must not become permissive evidence for elimination. [Uniqueness](../../../crates/brew-plan/src/unique.rs), [row identity](../../../crates/brew-plan/src/rid.rs), [shape](../../../crates/brew-plan/src/shape.rs)
+Uniqueness and row identity already have plan-owned implementations. Each new operator must state how it transforms them. For unknown extension types, uniqueness and cardinality remain unknown and row identity is unproved; common rewrites retain opaque input layouts and do not move filters across the relation. An unknown property must not become permissive evidence for elimination. [Uniqueness](../../../crates/brew-plan/src/unique.rs), [row identity](../../../crates/brew-plan/src/rid.rs), [shape](../../../crates/brew-plan/src/shape.rs)
 
 Mutation invalidates derived properties whose inputs changed. Statistics must follow the correct binding through projections, casts and joins. No cache may survive a rewrite solely because its old ordinal still exists.
 

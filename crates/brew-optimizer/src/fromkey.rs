@@ -94,7 +94,8 @@
 //! a `count(e)` is why `count(e)` is answered here.
 
 use brew_common::{LogicalType, Result, Span, Value};
-use brew_plan::{Arm, ColumnBinding, CompareOp, Expr, ExprRef, Node, NodeRef, Plan, Slice};
+use brew_plan as logical;
+use brew_plan::{Arm, ColumnBinding, CompareOp, Expr, ExprRef, NodeRef, Plan, Slice};
 
 use crate::pass::{Context, Pass};
 use crate::walk;
@@ -135,7 +136,8 @@ pub fn collapse_all(plan: &mut Plan) {
 
 /// The collapsed form of `at` when it is an aggregate this applies to, and nothing when it is not.
 pub(crate) fn collapse(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
-    let Node::Aggregate { input, index, groups, aggregates } = *plan.node(at) else { return None };
+    let logical::Aggregate { input, index, groups, aggregates } =
+        (plan.node(at)).downcast_ref::<logical::Aggregate>().copied()?;
     let keys = plan.expr_list(groups).to_vec();
     let calls = plan.expr_list(aggregates).to_vec();
     if keys.is_empty() || calls.is_empty() {
@@ -176,7 +178,7 @@ pub(crate) fn collapse(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
         Expr::Aggregate { name: counted, args: Slice::EMPTY, distinct: false, filter: None };
     let weight = plan.add_expr_at(weight, LogicalType::BigInt, span);
     let aggregates = plan.add_expr_list(&[weight]);
-    let counting = plan.add_node(Node::Aggregate { input, index: below, groups, aggregates });
+    let counting = plan.add_node(logical::Aggregate { input, index: below, groups, aggregates });
     let value = plan.add_expr_at(Expr::Column(ColumnBinding::new(below, 0)), ty, span);
     let count =
         plan.add_expr_at(Expr::Column(ColumnBinding::new(below, 1)), LogicalType::BigInt, span);
@@ -186,7 +188,7 @@ pub(crate) fn collapse(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
         (0..outputs.len()).map(|position| plan.intern(&format!("column{position}"))).collect();
     let exprs = plan.add_expr_list(&outputs);
     let names = plan.add_name_list(&names);
-    Some(plan.add_node(Node::Project { input: counting, index, exprs, names }))
+    Some(plan.add_node(logical::Project { input: counting, index, exprs, names }))
 }
 
 /// The projection's expressions: the group expressions, then every call written out.

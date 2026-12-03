@@ -3,6 +3,7 @@ use brew::functions::{
     ErrorBehavior, FunctionDescriptor, NullBehavior, ScalarFunction, Vector, Volatility,
 };
 use brew::{Database, Error, LogicalType, Result, Value};
+use brew_plan as logical;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -222,7 +223,11 @@ fn a_bound_plan_retains_its_selected_implementation_after_the_registry_owner_is_
     drop(db);
     brew_optimizer::optimize(&mut cloned).unwrap();
     let root = cloned.root();
-    let brew_plan::Node::Project { exprs, .. } = *cloned.node(root) else { panic!("projection") };
+    let Some(logical::Project { exprs, .. }) =
+        (cloned.node(root)).downcast_ref::<logical::Project>().copied()
+    else {
+        panic!("projection")
+    };
     let expr = cloned.expr_list(exprs)[0];
     let schema = brew_exec::Schema::new(Vec::new(), Vec::new()).unwrap();
     let chunk = brew_vector::Chunk::with_rows(Vec::new(), 1).unwrap();

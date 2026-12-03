@@ -1,6 +1,10 @@
 //! Streaming projection nodes with scoped executable bindings.
 
-use super::*;
+use crate::validation::single_input;
+use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties, Schema};
+use brew_common::{Error, Result};
+use brew_expr::ExprRef;
+use std::sync::Arc;
 
 /// A selected projection; expressions and logical output identities retain their original owners.
 #[derive(Debug, Clone)]

@@ -1,8 +1,11 @@
 //! Stored scan choices and their common node contract.
 
-use super::*;
+use crate::{Boundedness, OperatorContext, PhysicalOperator, Properties, Schema};
 use crate::{ScanPredicate, SourceBinding, TableReference};
 use brew_common::bounds::{Bound, Op};
+use brew_common::{Error, LogicalType, Result};
+use brew_expr::ExprRef;
+use std::sync::Arc;
 
 /// A stored-table scan choice, with no cursor, reader, lock, scratch or code addresses.
 #[derive(Debug, Clone)]

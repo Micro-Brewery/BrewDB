@@ -5,28 +5,19 @@
 //! layer can produce is a row id used after the operator that invalidated it, so the answer for one
 //! operator being wrong is not a slow query, it is a wrong one.
 //!
-//! The analysis itself is already forced: the `match` in that module is exhaustive over `Node`, so a
-//! new operator does not compile until somebody answers the question for it. Nothing forces the
-//! answer to be tested, and an answer nobody wrote a test for is an answer nobody read twice. G3's
-//! second exit criterion asks for a test per plan node, and this is what keeps that true after the
-//! day it was first true.
+//! Every built-in logical operator exported by the crate root must be handled and tested.
+//! Extensible logical operators replaced the closed node enum, so this gate checks the built-in
+//! type list directly. A concrete `logical::Type` reference in the analysis and in its tests counts;
+//! a mention in a comment does not.
 //!
-//! # What counts as a test for a variant
-//!
-//! A `Node::<Variant>` in the test module of `rid.rs`, which means a test constructed one and ran
-//! the pass over it. Naming the variant in a comment is not enough and is not meant to be. A helper
-//! in that module counts, because a helper there exists to build a node for a test.
-//!
-//! The check is a search for a name rather than a parse, for the same reason `rowloop` is: the
-//! alternative is a Rust parser in the task runner, and a variant name is not a thing that appears
-//! in that file by accident.
+//! The check reads rustfmt's simple module re-exports rather than adding a Rust parser dependency.
 
 use std::path::Path;
 
 use crate::source::body_ends_at;
 
 /// The operators.
-const NODES: &str = "crates/brew-plan/src/node.rs";
+const NODES: &str = "crates/brew-plan/src/lib.rs";
 
 /// Where each of them has to be answered for and tested.
 const RIDS: &str = "crates/brew-plan/src/rid.rs";
@@ -34,18 +25,31 @@ const RIDS: &str = "crates/brew-plan/src/rid.rs";
 pub(crate) fn check(root: &Path) -> Result<(), String> {
     let nodes = read(root, NODES)?;
     let rids = read(root, RIDS)?;
-    let variants = variants(&nodes);
+    let mut variants = Vec::new();
+    for (module, name) in exports(&nodes) {
+        let implementation = read(root, &format!("crates/brew-plan/src/{module}.rs"))?;
+        if implements_operator(&implementation, &name) {
+            variants.push(name);
+        }
+    }
     if variants.is_empty() {
-        return Err(format!("found no variants of enum Node in {NODES}"));
+        return Err(format!("found no logical operator exports in {NODES}"));
     }
 
     let tests = test_module(&rids);
+    let analysis = rids
+        .lines()
+        .take(body_ends_at(&rids.lines().collect::<Vec<_>>()))
+        .collect::<Vec<_>>()
+        .join("\n");
     let untested =
         variants.iter().filter(|variant| !mentions(&tests, variant)).cloned().collect::<Vec<_>>();
-    // The analysis is exhaustive by the compiler, and this says so rather than checking it, because
-    // a variant missing from the `match` is a build failure before it is a lint failure.
-    let unanswered =
-        variants.iter().filter(|variant| !mentions(&rids, variant)).cloned().collect::<Vec<_>>();
+    // A reference in a test cannot stand in for handling the operator in production analysis.
+    let unanswered = variants
+        .iter()
+        .filter(|variant| !mentions(&analysis, variant))
+        .cloned()
+        .collect::<Vec<_>>();
 
     if untested.is_empty() && unanswered.is_empty() {
         println!(
@@ -55,10 +59,10 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
         return Ok(());
     }
     for variant in &unanswered {
-        eprintln!("  Node::{variant} is not named in {RIDS}");
+        eprintln!("  logical::{variant} is not named in {RIDS}");
     }
     for variant in &untested {
-        eprintln!("  Node::{variant} has no test in {RIDS}");
+        eprintln!("  logical::{variant} has no test in {RIDS}");
     }
     eprintln!(
         "  a test constructs the node and asserts what rids_of says its output carries, which is \
@@ -75,52 +79,29 @@ fn read(root: &Path, path: &str) -> Result<String, String> {
     std::fs::read_to_string(root.join(path)).map_err(|e| format!("could not read {path}: {e}"))
 }
 
-/// The names of the variants of `enum Node`.
-///
-/// Read off the indentation rather than by parsing: a variant of that enum is a capitalised word at
-/// one level of indentation between the `pub enum Node {` line and the brace that closes it, and the
-/// file is `rustfmt` output, so the indentation is not a guess about style.
-fn variants(text: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut inside = false;
-    let mut depth = 0_i32;
-    for line in text.lines() {
-        if !inside {
-            inside = line.starts_with("pub enum Node {");
-            if inside {
-                depth = 1;
-            }
-            continue;
-        }
-        let opens = line.matches('{').count() as i32;
-        let closes = line.matches('}').count() as i32;
-        // `extend` over the option rather than a `let` chain, because a chain in this position is
-        // stable well past the version the msrv step still builds the workspace against.
-        if depth == 1 {
-            found.extend(variant(line));
-        }
-        depth += opens - closes;
-        if depth <= 0 {
-            break;
-        }
-    }
-    found
+/// Single-type re-exports from the crate root, including non-operator helpers.
+fn exports(text: &str) -> Vec<(String, String)> {
+    // `extend` over the option rather than a `let` chain, because a chain in this position is
+    // stable well past the version the msrv step still builds the workspace against.
+
+    text.lines()
+        .filter_map(|line| {
+            let export = line.trim().strip_prefix("pub use ")?.strip_suffix(';')?;
+            let (module, name) = export.split_once("::")?;
+            (name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && name.starts_with(|c: char| c.is_ascii_uppercase()))
+            .then(|| (module.to_owned(), name.to_owned()))
+        })
+        .collect()
 }
 
-/// The name a variant line declares, when the line declares one.
-///
-/// `    Get {`, `    Dummy,` and a bare `    Dummy` are the three shapes a variant takes. An
-/// attribute, a comment and a field line are the three this has to leave alone, and a field line is
-/// told apart by its lower case first letter.
-fn variant(line: &str) -> Option<String> {
-    let rest = line.strip_prefix("    ")?;
-    if rest.starts_with(' ') || rest.starts_with('/') || rest.starts_with('#') {
-        return None;
-    }
-    let name: String = rest.chars().take_while(char::is_ascii_alphanumeric).collect();
-    let after = &rest[name.len()..];
-    let declares = after.is_empty() || after.starts_with(" {") || after.starts_with(',');
-    (declares && name.starts_with(|first: char| first.is_ascii_uppercase())).then_some(name)
+/// Crate-root exports also contain arena and analysis helpers; only concrete operators need rids.
+fn implements_operator(text: &str, name: &str) -> bool {
+    let lines: Vec<_> = text.lines().collect();
+    let header = format!("impl LogicalOperator for {name} ");
+    lines[..body_ends_at(&lines).min(lines.len())]
+        .iter()
+        .any(|line| line.trim_start().starts_with(&header))
 }
 
 /// The test module of a file, which is everything from the `#[cfg(test)]` to the end.
@@ -131,10 +112,15 @@ fn test_module(text: &str) -> String {
 
 /// Whether the text names that variant as a variant, rather than as part of a longer name.
 ///
-/// `Node::Limit` is in `Node::LimitPercent`, and a file that tested only the second would otherwise
+/// `logical::Limit` is in `logical::LimitPercent`, and a file that tested only the second would otherwise
 /// look like it had tested both.
 fn mentions(text: &str, variant: &str) -> bool {
-    let needle = format!("Node::{variant}");
+    let text = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let needle = format!("logical::{variant}");
     let mut from = 0;
     while let Some(found) = text[from..].find(&needle) {
         let at = from + found;
@@ -148,39 +134,33 @@ fn mentions(text: &str, variant: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{mentions, test_module, variant, variants};
+    use super::{exports, implements_operator, mentions, test_module};
 
     #[test]
-    fn the_three_shapes_of_a_variant_are_read_and_a_field_is_not() {
-        assert_eq!(variant("    Get {").as_deref(), Some("Get"));
-        assert_eq!(variant("    Dummy,").as_deref(), Some("Dummy"));
-        assert_eq!(variant("    Dummy").as_deref(), Some("Dummy"));
-        assert_eq!(variant("        input: NodeRef,"), None, "a field is indented further");
-        assert_eq!(variant("    index: u32,"), None, "and starts in lower case");
-        assert_eq!(variant("    /// What it is."), None);
-        assert_eq!(variant("    #[derive(Debug)]"), None);
-    }
-
-    #[test]
-    fn the_variants_of_the_enum_are_found_and_nothing_around_it_is() {
-        let text = "pub enum Other {\n    Wrong,\n}\n\npub enum Node {\n    /// A scan.\n    \
-                    Get {\n        index: u32,\n    },\n    Dummy,\n}\n\npub enum After {\n    \
-                    Later,\n}\n";
-        assert_eq!(variants(text), vec!["Get".to_string(), "Dummy".to_string()]);
+    fn exports_enumerate_concrete_types_without_counting_module_names_or_comments() {
+        let text = "mod get;\npub use get::Get;\npub use dummy::Dummy;\n// pub use other::Wrong;\npub(crate) use hidden::Hidden;\n";
+        assert_eq!(
+            exports(text),
+            [("get".to_owned(), "Get".to_owned()), ("dummy".to_owned(), "Dummy".to_owned())]
+        );
+        assert!(implements_operator("impl LogicalOperator for Get {", "Get"));
+        assert!(!implements_operator("pub struct Shape;", "Shape"));
+        assert!(!implements_operator("// impl LogicalOperator for Shape {", "Shape"));
+        assert!(!mentions("// logical::Get is discussed here", "Get"));
     }
 
     #[test]
     fn a_longer_name_does_not_stand_in_for_a_shorter_one() {
-        let text = "Node::LimitPercent { input }";
+        let text = "logical::LimitPercent { input }";
         assert!(mentions(text, "LimitPercent"));
         assert!(!mentions(text, "Limit"), "a prefix of a variant name is not that variant");
-        assert!(mentions("Node::Limit { input }", "Limit"));
+        assert!(mentions("logical::Limit { input }", "Limit"));
     }
 
     #[test]
     fn only_the_test_module_counts_as_a_test() {
-        let text = "fn compute() {\n    Node::Sort { .. } => none(),\n}\n\n#[cfg(test)]\nmod \
-                    tests {\n    Node::Filter { input }\n}\n";
+        let text = "fn compute() {\n    logical::Sort { .. } => none(),\n}\n\n#[cfg(test)]\nmod \
+                    tests {\n    logical::Filter { input }\n}\n";
         let tests = test_module(text);
         assert!(mentions(&tests, "Filter"));
         assert!(!mentions(&tests, "Sort"), "answering for a node is not testing it");

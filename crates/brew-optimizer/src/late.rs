@@ -8,7 +8,7 @@
 //! whole of the difference is the hundred and four columns nobody looks at.
 //!
 //! This rewrite narrows the scan under the top N to the ordering columns, the filter columns and
-//! the row's ordinal inside its file, and puts a [`Node::Fetch`] above the top N to read the rest
+//! the row's ordinal inside its file, and puts a [`brew_plan::Fetch`] above the top N to read the rest
 //! back for the rows that survived. The scan narrowing is not done here: inserting a projection
 //! that reads only what the top N needs is enough for [`crate::columns::prune`] to do it, and this
 //! pass runs it again afterwards rather than having a second copy of that rule.
@@ -51,9 +51,10 @@
 
 use brew_common::{Field, LogicalType, Result, Value};
 use brew_functions::FILE_ROW_NUMBER;
+use brew_plan as logical;
 use std::collections::HashMap;
 
-use brew_plan::{ColumnBinding, Expr, Node, NodeRef, Plan, Slice, SortKey};
+use brew_plan::{ColumnBinding, Expr, NodeRef, Plan, Slice, SortKey};
 
 use crate::pass::{Context, Pass};
 use crate::walk;
@@ -111,13 +112,13 @@ pub fn defer(plan: &mut Plan) {
 /// The rewritten top of `at` when it is a top N this applies to, and nothing when it is not.
 fn fetch(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     let span = plan.node_span(at);
-    let Node::TopN { input, keys, count, offset } = *plan.node(at) else { return None };
+    let logical::TopN { input, keys, count, offset } =
+        (plan.node(at)).downcast_ref::<logical::TopN>().copied()?;
     if count.saturating_add(offset) > WORTH_FETCHING {
         return None;
     }
-    let Node::Project { input: under, index, exprs, names } = *plan.node(input) else {
-        return None;
-    };
+    let logical::Project { input: under, index, exprs, names } =
+        (plan.node(input)).downcast_ref::<logical::Project>().copied()?;
     let held: Vec<_> = plan.expr_list(exprs).to_vec();
     let labels: Vec<_> = plan.name_list(names).to_vec();
     let ordering: Vec<SortKey> = plan.sort_key_list(keys).to_vec();
@@ -175,30 +176,40 @@ fn fetch(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
         span,
     );
     let fetched_index = if deferred_projects.is_some() { walk::fresh_index(plan) } else { index };
-    let fetched = match *plan.node(scan) {
-        Node::TableFunction { args, .. } => plan.add_node_at(
-            Node::Fetch {
-                input: above,
-                index: fetched_index,
-                args,
-                columns: deferred,
-                row: ordinal,
-            },
-            span,
-        ),
-        Node::Get { catalog, schema, table, .. } => plan.add_node_at(
-            Node::TableFetch {
-                input: above,
-                index: fetched_index,
-                catalog,
-                schema,
-                table,
-                columns: deferred,
-                row: ordinal,
-            },
-            span,
-        ),
-        _ => return None,
+    let fetched = {
+        let matched_relation = plan.node(scan);
+
+        if let Some(logical::TableFunction { args, .. }) =
+            matched_relation.downcast_ref::<logical::TableFunction>().copied()
+        {
+            plan.add_node_at(
+                logical::Fetch {
+                    input: above,
+                    index: fetched_index,
+                    args,
+                    columns: deferred,
+                    row: ordinal,
+                },
+                span,
+            )
+        } else if let Some(logical::Get { catalog, schema, table, .. }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
+        {
+            plan.add_node_at(
+                logical::TableFetch {
+                    input: above,
+                    index: fetched_index,
+                    catalog,
+                    schema,
+                    table,
+                    columns: deferred,
+                    row: ordinal,
+                },
+                span,
+            )
+        } else {
+            return None;
+        }
     };
     match deferred_projects {
         Some((scan_index, projects)) => {
@@ -210,22 +221,52 @@ fn fetch(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
 
 /// The table index of the raw file row.
 fn file_index(plan: &Plan, scan: NodeRef) -> Option<u32> {
-    match *plan.node(scan) {
-        Node::TableFunction { index, .. } | Node::Get { index, .. } => Some(index),
-        _ => None,
+    {
+        let matched_relation = plan.node(scan);
+
+        if let Some((index,)) = matched_relation
+            .downcast_ref::<logical::TableFunction>()
+            .copied()
+            .map(|logical::TableFunction { index, .. }| (index,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Get>()
+                    .copied()
+                    .map(|logical::Get { index, .. }| (index,))
+            })
+        {
+            Some(index)
+        } else {
+            None
+        }
     }
 }
 
 /// The width of the file row a scan produces before an ordinal is appended to it.
 fn file_width(plan: &Plan, scan: NodeRef) -> Option<usize> {
-    match *plan.node(scan) {
-        Node::TableFunction { columns, .. } => Some(
-            plan.field_list(columns).iter().filter(|field| field.name != FILE_ROW_NUMBER).count(),
-        ),
-        Node::Get { columns, .. } => Some(
-            plan.field_list(columns).iter().filter(|field| field.name != FILE_ROW_NUMBER).count(),
-        ),
-        _ => None,
+    {
+        let matched_relation = plan.node(scan);
+
+        if let Some((columns,)) = matched_relation
+            .downcast_ref::<logical::TableFunction>()
+            .copied()
+            .map(|logical::TableFunction { columns, .. }| (columns,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Get>()
+                    .copied()
+                    .map(|logical::Get { columns, .. }| (columns,))
+            })
+        {
+            Some(
+                plan.field_list(columns)
+                    .iter()
+                    .filter(|field| field.name != FILE_ROW_NUMBER)
+                    .count(),
+            )
+        } else {
+            None
+        }
     }
 }
 
@@ -239,7 +280,9 @@ fn projects(
 ) -> Vec<(u32, Vec<u32>, Vec<u32>)> {
     let mut found = Vec::new();
     for &node in chain.iter().rev() {
-        if let Node::Project { index, exprs, names, .. } = *plan.node(node) {
+        if let Some(logical::Project { index, exprs, names, .. }) =
+            (plan.node(node)).downcast_ref::<logical::Project>().copied()
+        {
             found.push((index, plan.expr_list(exprs).to_vec(), plan.name_list(names).to_vec()));
         }
     }
@@ -279,7 +322,7 @@ fn replay(
         let exprs = plan.add_expr_list(&rewritten);
         let names = plan.add_name_list(&names);
         let index = if at + 1 == count { old_index } else { walk::fresh_index(plan) };
-        input = plan.add_node(Node::Project { input, index, exprs, names });
+        input = plan.add_node(logical::Project { input, index, exprs, names });
         tables.insert(old_index, index);
     }
     input
@@ -316,7 +359,7 @@ fn narrow(
     names.push(plan.intern(FILE_ROW_NUMBER));
     let exprs = plan.add_expr_list(&exprs);
     let names = plan.add_name_list(&names);
-    plan.add_node_at(Node::Project { input, index, exprs, names }, span)
+    plan.add_node_at(logical::Project { input, index, exprs, names }, span)
 }
 
 /// The top N over the narrowed projection, ordering by the columns it now produces.
@@ -338,16 +381,29 @@ fn top(
         keys.push(SortKey { expr, descending: key.descending, nulls_first: key.nulls_first });
     }
     let keys = plan.add_sort_keys(&keys);
-    plan.add_node_at(Node::TopN { input, keys, count, offset }, span)
+    plan.add_node_at(logical::TopN { input, keys, count, offset }, span)
 }
 
 /// The fields the fetch produces, which are the file's own for the columns it was asked for.
 fn fields(plan: &mut Plan, scan: NodeRef, columns: &[u32]) -> Slice {
-    let held = match *plan.node(scan) {
-        Node::TableFunction { columns, .. } | Node::Get { columns, .. } => {
+    let held = {
+        let matched_relation = plan.node(scan);
+
+        if let Some((columns,)) = matched_relation
+            .downcast_ref::<logical::TableFunction>()
+            .copied()
+            .map(|logical::TableFunction { columns, .. }| (columns,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Get>()
+                    .copied()
+                    .map(|logical::Get { columns, .. }| (columns,))
+            })
+        {
             plan.field_list(columns).to_vec()
+        } else {
+            Vec::new()
         }
-        _ => Vec::new(),
     };
     let wanted: Vec<Field> =
         columns.iter().filter_map(|&at| held.get(at as usize).cloned()).collect();
@@ -363,18 +419,55 @@ fn chain(plan: &Plan, at: NodeRef) -> Option<Vec<NodeRef>> {
     let mut found = vec![at];
     let mut node = at;
     loop {
-        match *plan.node(node) {
-            Node::TableFunction { .. } | Node::Get { .. } => return Some(found),
-            Node::Project { input, .. }
-            | Node::Filter { input, .. }
-            | Node::Sort { input, .. }
-            | Node::Limit { input, .. }
-            | Node::TopN { input, .. }
-            | Node::Distinct { input, .. } => {
-                node = input;
-                found.push(node);
+        {
+            let matched_relation = plan.node(node);
+
+            if (matched_relation.is::<logical::TableFunction>())
+                || (matched_relation.is::<logical::Get>())
+            {
+                return Some(found);
+            } else if let Some((input,)) = matched_relation
+                .downcast_ref::<logical::Project>()
+                .copied()
+                .map(|logical::Project { input, .. }| (input,))
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::Filter>()
+                        .copied()
+                        .map(|logical::Filter { input, .. }| (input,))
+                })
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::Sort>()
+                        .copied()
+                        .map(|logical::Sort { input, .. }| (input,))
+                })
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::Limit>()
+                        .copied()
+                        .map(|logical::Limit { input, .. }| (input,))
+                })
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::TopN>()
+                        .copied()
+                        .map(|logical::TopN { input, .. }| (input,))
+                })
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::Distinct>()
+                        .copied()
+                        .map(|logical::Distinct { input, .. }| (input,))
+                })
+            {
+                {
+                    node = input;
+                    found.push(node);
+                }
+            } else {
+                return None;
             }
-            _ => return None,
         }
     }
 }
@@ -394,28 +487,46 @@ fn file_columns(plan: &Plan, chain: &[NodeRef], exprs: &[u32]) -> Option<Vec<u32
         }
     }
     for &node in chain {
-        match *plan.node(node) {
-            Node::Project { index, exprs, .. } => {
-                let held = plan.expr_list(exprs);
-                let mut next = Vec::with_capacity(carried.len());
-                for binding in &carried {
-                    if binding.table != index {
+        {
+            let matched_relation = plan.node(node);
+
+            if let Some(logical::Project { index, exprs, .. }) =
+                matched_relation.downcast_ref::<logical::Project>().copied()
+            {
+                {
+                    let held = plan.expr_list(exprs);
+                    let mut next = Vec::with_capacity(carried.len());
+                    for binding in &carried {
+                        if binding.table != index {
+                            return None;
+                        }
+                        match *plan.expr(*held.get(binding.column as usize)?) {
+                            Expr::Column(below) => next.push(below),
+                            _ => return None,
+                        }
+                    }
+                    carried = next;
+                }
+            } else if let Some((index,)) = matched_relation
+                .downcast_ref::<logical::TableFunction>()
+                .copied()
+                .map(|logical::TableFunction { index, .. }| (index,))
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::Get>()
+                        .copied()
+                        .map(|logical::Get { index, .. }| (index,))
+                })
+            {
+                {
+                    if carried.iter().any(|binding| binding.table != index) {
                         return None;
                     }
-                    match *plan.expr(*held.get(binding.column as usize)?) {
-                        Expr::Column(below) => next.push(below),
-                        _ => return None,
-                    }
-                }
-                carried = next;
+                    return Some(carried.into_iter().map(|binding| binding.column).collect());
+                };
+            } else {
+                {}
             }
-            Node::TableFunction { index, .. } | Node::Get { index, .. } => {
-                if carried.iter().any(|binding| binding.table != index) {
-                    return None;
-                }
-                return Some(carried.into_iter().map(|binding| binding.column).collect());
-            }
-            _ => {}
         }
     }
     None
@@ -426,7 +537,9 @@ fn file_columns(plan: &Plan, chain: &[NodeRef], exprs: &[u32]) -> Option<Vec<u32
 /// Nothing when the scan is not a single file `read_parquet`, or when it already produces a column
 /// of that name, since the reader reads the last column being called that as the one it counted.
 fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
-    if let Node::Get { index, columns, .. } = *plan.node(scan) {
+    if let Some(logical::Get { index, columns, .. }) =
+        (plan.node(scan)).downcast_ref::<logical::Get>().copied()
+    {
         let mut fields = plan.field_list(columns).to_vec();
         if fields.iter().any(|field| field.name == FILE_ROW_NUMBER) {
             return None;
@@ -434,14 +547,19 @@ fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
         let at = u32::try_from(fields.len()).ok()?;
         fields.push(Field::required(FILE_ROW_NUMBER.to_string(), LogicalType::BigInt));
         let widened = plan.add_fields(&fields);
-        match plan.node_mut(scan) {
-            Node::Get { columns, .. } => *columns = widened,
-            _ => return None,
+        {
+            if let Some(logical::Get { columns, .. }) =
+                (plan.node_mut(scan)).downcast_mut::<logical::Get>()
+            {
+                *columns = widened
+            } else {
+                return None;
+            }
         }
         return Some(ColumnBinding::new(index, at));
     }
     // A column after the ordinality would take its place as the last.
-    let Node::TableFunction {
+    let logical::TableFunction {
         index,
         function,
         args,
@@ -449,7 +567,7 @@ fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
         settings,
         columns,
         ordinality: false,
-    } = *plan.node(scan)
+    } = (plan.node(scan)).downcast_ref::<logical::TableFunction>().copied()?
     else {
         return None;
     };
@@ -478,20 +596,29 @@ fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
     let named = plan.add_name_list(&names);
     let given = plan.add_expr_list(&values);
 
-    match plan.node_mut(scan) {
-        Node::TableFunction { columns, options, settings, .. } => {
-            *columns = widened;
-            *options = named;
-            *settings = given;
+    {
+        if let Some(logical::TableFunction { columns, options, settings, .. }) =
+            (plan.node_mut(scan)).downcast_mut::<logical::TableFunction>()
+        {
+            {
+                *columns = widened;
+                *options = named;
+                *settings = given;
+            }
+        } else {
+            return None;
         }
-        _ => return None,
     }
     Some(ColumnBinding::new(index, at))
 }
 
 /// Carries the ordinal through one node of the chain, appending a column where the node has any.
 fn carry(plan: &mut Plan, node: NodeRef, below: ColumnBinding) -> ColumnBinding {
-    let Node::Project { index, exprs, names, .. } = *plan.node(node) else { return below };
+    let Some(logical::Project { index, exprs, names, .. }) =
+        (plan.node(node)).downcast_ref::<logical::Project>().copied()
+    else {
+        return below;
+    };
     let mut held = plan.expr_list(exprs).to_vec();
     let mut labels = plan.name_list(names).to_vec();
     let at = u32::try_from(held.len()).unwrap_or(u32::MAX);
@@ -500,12 +627,17 @@ fn carry(plan: &mut Plan, node: NodeRef, below: ColumnBinding) -> ColumnBinding 
     labels.push(plan.intern(FILE_ROW_NUMBER));
     let widened = plan.add_expr_list(&held);
     let renamed = plan.add_name_list(&labels);
-    match plan.node_mut(node) {
-        Node::Project { exprs, names, .. } => {
-            *exprs = widened;
-            *names = renamed;
+    {
+        if let Some(logical::Project { exprs, names, .. }) =
+            (plan.node_mut(node)).downcast_mut::<logical::Project>()
+        {
+            {
+                *exprs = widened;
+                *names = renamed;
+            }
+        } else {
+            return below;
         }
-        _ => return below,
     }
     ColumnBinding::new(index, at)
 }

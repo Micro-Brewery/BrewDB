@@ -21,7 +21,8 @@ use brew_kernels::pgregexp::{self, Function};
 use brew_parser::ast::{BinaryOp, LiteralKind, UnaryOp};
 use brew_parser::{Ast, ast, deparse};
 use brew_pgtypes::keywords::quote_identifier;
-use brew_plan::{ColumnBinding, Expr, ExprRef, Node, NodeRef, WindowBound};
+use brew_plan as logical;
+use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef, WindowBound};
 
 use crate::advisory::{no_such_function, spelled_call};
 use crate::binder::Binder;
@@ -2130,6 +2131,6 @@ impl Binder<'_> {
         }
         let exprs = self.plan_mut().add_expr_list(&exprs);
         let names = self.plan_mut().add_name_list(&names);
-        (self.add_node(Node::Project { input: node, index, exprs, names }), scope)
+        (self.add_node(logical::Project { input: node, index, exprs, names }), scope)
     }
 }

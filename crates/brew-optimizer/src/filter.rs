@@ -165,13 +165,14 @@
 //! nothing to do, so the old filter is left in the arena with nothing pointing at it. That costs a
 //! few nodes on a plan and is the reason every pass walks from the root rather than over the arena.
 
+use brew_plan as logical;
 use std::cmp::Ordering;
 
 use brew_common::bounds::Bound as Edge;
 use brew_common::{LogicalType, Result};
 use brew_plan::{
-    Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, Node,
-    NodeRef, Plan, Slice,
+    Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef,
+    Plan, Slice,
 };
 
 use crate::pass::{Context, Pass};
@@ -210,30 +211,36 @@ pub fn push(plan: &mut Plan) {
 /// The node that comes back is `at` itself when nothing under it moved, so a subtree the pass has
 /// nothing to say about is left alone rather than copied.
 fn node(plan: &mut Plan, at: NodeRef, pending: Vec<ExprRef>, tables: &mut Tables) -> NodeRef {
-    match *plan.node(at) {
+    {
+        let matched_relation = plan.node(at);
         // The filter disappears here and is rebuilt wherever its parts stop, which is what merges
         // two filters in a row into one and what lets half of an AND go further than the other half.
-        Node::Filter { input, predicate } => {
-            let mut parts = pending;
-            split(plan, predicate, &mut parts);
-            transitive::within(plan, &mut parts);
-            node(plan, input, parts, tables)
-        }
-
-        Node::Project { input, index, exprs, names } => {
-            let held = plan.expr_list(exprs).to_vec();
-            let (down, stay) = partition(plan, pending, index, &held);
-            let moved = down.into_iter().map(|part| substituted(plan, part, index, &held));
-            let moved: Vec<ExprRef> = moved.collect();
-            let rebuilt = node(plan, input, moved, tables);
-            let above = if rebuilt == input {
-                at
-            } else {
-                plan.add_node(Node::Project { input: rebuilt, index, exprs, names })
-            };
-            filter(plan, above, stay)
-        }
-
+        if let Some(logical::Filter { input, predicate }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            {
+                let mut parts = pending;
+                split(plan, predicate, &mut parts);
+                transitive::within(plan, &mut parts);
+                node(plan, input, parts, tables)
+            }
+        } else if let Some(logical::Project { input, index, exprs, names }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            {
+                let held = plan.expr_list(exprs).to_vec();
+                let (down, stay) = partition(plan, pending, index, &held);
+                let moved = down.into_iter().map(|part| substituted(plan, part, index, &held));
+                let moved: Vec<ExprRef> = moved.collect();
+                let rebuilt = node(plan, input, moved, tables);
+                let above = if rebuilt == input {
+                    at
+                } else {
+                    plan.add_node(logical::Project { input: rebuilt, index, exprs, names })
+                };
+                filter(plan, above, stay)
+            }
+        } else
         // The output is the group expressions and then the aggregates, so a predicate over an
         // aggregate names a column past the end of the group list and `partition` refuses it on the
         // bounds check rather than on a rule of its own.
@@ -243,92 +250,121 @@ fn node(plan: &mut Plan, at: NodeRef, pending: Vec<ExprRef>, tables: &mut Tables
         // predicate above it decides whether the row is there. Those are different questions and
         // moving the predicate across swaps one for the other, which is how `SELECT 1 HAVING FALSE`
         // came back with a row.
-        Node::Aggregate { input, index, groups, aggregates } => {
-            let keys = plan.expr_list(groups).to_vec();
-            let (down, stay) = if keys.is_empty() {
-                (Vec::new(), pending)
-            } else {
-                partition(plan, pending, index, &keys)
-            };
-            let moved = down.into_iter().map(|part| substituted(plan, part, index, &keys));
-            let moved: Vec<ExprRef> = moved.collect();
-            let rebuilt = node(plan, input, moved, tables);
-            let above = if rebuilt == input {
-                at
-            } else {
-                plan.add_node(Node::Aggregate { input: rebuilt, index, groups, aggregates })
-            };
-            filter(plan, above, stay)
-        }
-
+        if let Some(logical::Aggregate { input, index, groups, aggregates }) =
+            matched_relation.downcast_ref::<logical::Aggregate>().copied()
+        {
+            {
+                let keys = plan.expr_list(groups).to_vec();
+                let (down, stay) = if keys.is_empty() {
+                    (Vec::new(), pending)
+                } else {
+                    partition(plan, pending, index, &keys)
+                };
+                let moved = down.into_iter().map(|part| substituted(plan, part, index, &keys));
+                let moved: Vec<ExprRef> = moved.collect();
+                let rebuilt = node(plan, input, moved, tables);
+                let above = if rebuilt == input {
+                    at
+                } else {
+                    plan.add_node(logical::Aggregate { input: rebuilt, index, groups, aggregates })
+                };
+                filter(plan, above, stay)
+            }
+        } else
         // A window sees the rows before a filter above it. Moving that filter below changes the
         // partition, the peer groups, and every frame, so the boundary is absolute.
-        Node::Window { input, index, partition, order, frame, expressions } => {
-            let rebuilt = node(plan, input, Vec::new(), tables);
-            let above = if rebuilt == input {
-                at
-            } else {
-                plan.add_node(Node::Window {
-                    input: rebuilt,
-                    index,
-                    partition,
-                    order,
-                    frame,
-                    expressions,
-                })
-            };
-            filter(plan, above, pending)
-        }
-
+        if let Some(logical::Window { input, index, partition, order, frame, expressions }) =
+            matched_relation.downcast_ref::<logical::Window>().copied()
+        {
+            {
+                let rebuilt = node(plan, input, Vec::new(), tables);
+                let above = if rebuilt == input {
+                    at
+                } else {
+                    plan.add_node(logical::Window {
+                        input: rebuilt,
+                        index,
+                        partition,
+                        order,
+                        frame,
+                        expressions,
+                    })
+                };
+                filter(plan, above, pending)
+            }
+        } else
         // Neither of these introduces a table index, so a predicate written against what comes out
         // is already written against what goes in.
-        Node::Sort { input, keys } => {
-            let rebuilt = node(plan, input, pending, tables);
-            if rebuilt == input { at } else { plan.add_node(Node::Sort { input: rebuilt, keys }) }
-        }
-        Node::Distinct { input, on } => {
-            let whole_row = plan.expr_list(on).is_empty();
-            let (down, stay) =
-                if whole_row { (pending, Vec::new()) } else { (Vec::new(), pending) };
-            let rebuilt = node(plan, input, down, tables);
-            let above = if rebuilt == input {
-                at
-            } else {
-                plan.add_node(Node::Distinct { input: rebuilt, on })
-            };
-            filter(plan, above, stay)
-        }
-
+        if let Some(logical::Sort { input, keys }) =
+            matched_relation.downcast_ref::<logical::Sort>().copied()
+        {
+            {
+                let rebuilt = node(plan, input, pending, tables);
+                if rebuilt == input {
+                    at
+                } else {
+                    plan.add_node(logical::Sort { input: rebuilt, keys })
+                }
+            }
+        } else if let Some(logical::Distinct { input, on }) =
+            matched_relation.downcast_ref::<logical::Distinct>().copied()
+        {
+            {
+                let whole_row = plan.expr_list(on).is_empty();
+                let (down, stay) =
+                    if whole_row { (pending, Vec::new()) } else { (Vec::new(), pending) };
+                let rebuilt = node(plan, input, down, tables);
+                let above = if rebuilt == input {
+                    at
+                } else {
+                    plan.add_node(logical::Distinct { input: rebuilt, on })
+                };
+                filter(plan, above, stay)
+            }
+        } else
         // A fetch produces an index of its own out of a file rather than out of its input, so a
         // predicate written against what comes out cannot be rewritten into one against what goes
         // in. It stays above and the recursion carries on underneath it.
-        Node::Fetch { input, index, args, columns, row } => {
-            let rebuilt = node(plan, input, Vec::new(), tables);
-            let above = if rebuilt == input {
-                at
-            } else {
-                plan.add_node(Node::Fetch { input: rebuilt, index, args, columns, row })
-            };
-            filter(plan, above, pending)
-        }
-        Node::TableFetch { input, index, catalog, schema, table, columns, row } => {
-            let rebuilt = node(plan, input, Vec::new(), tables);
-            let above = if rebuilt == input {
-                at
-            } else {
-                plan.add_node(Node::TableFetch {
-                    input: rebuilt,
-                    index,
-                    catalog,
-                    schema,
-                    table,
-                    columns,
-                    row,
-                })
-            };
-            filter(plan, above, pending)
-        }
-
+        if let Some(logical::Fetch { input, index, args, columns, row }) =
+            matched_relation.downcast_ref::<logical::Fetch>().copied()
+        {
+            {
+                let rebuilt = node(plan, input, Vec::new(), tables);
+                let above = if rebuilt == input {
+                    at
+                } else {
+                    plan.add_node(logical::Fetch { input: rebuilt, index, args, columns, row })
+                };
+                filter(plan, above, pending)
+            }
+        } else if let Some(logical::TableFetch {
+            input,
+            index,
+            catalog,
+            schema,
+            table,
+            columns,
+            row,
+        }) = matched_relation.downcast_ref::<logical::TableFetch>().copied()
+        {
+            {
+                let rebuilt = node(plan, input, Vec::new(), tables);
+                let above = if rebuilt == input {
+                    at
+                } else {
+                    plan.add_node(logical::TableFetch {
+                        input: rebuilt,
+                        index,
+                        catalog,
+                        schema,
+                        table,
+                        columns,
+                        row,
+                    })
+                };
+                filter(plan, above, pending)
+            }
+        } else
         // Nothing goes through a limit and the recursion happens anyway, because a filter that is
         // already below the limit still has somewhere to go. A top N is a limit with a sort inside
         // it, so it holds the same line.
@@ -336,229 +372,264 @@ fn node(plan: &mut Plan, at: NodeRef, pending: Vec<ExprRef>, tables: &mut Tables
         // What does happen here is that the projections under the limit are brought up over it, so
         // that a predicate stuck above the limit still lands under the projections it reads. See
         // [`crossed`] for why that is this pass's job rather than limit pushdown's.
-        Node::Limit { input, count, offset } => {
-            let mut pending = pending;
-            let above = match crossed(plan, at, &mut pending, tables) {
-                Some(built) => built,
-                None => {
-                    let rebuilt = node(plan, input, Vec::new(), tables);
-                    if rebuilt == input {
-                        at
-                    } else {
-                        plan.add_node(Node::Limit { input: rebuilt, count, offset })
+        if let Some(logical::Limit { input, count, offset }) =
+            matched_relation.downcast_ref::<logical::Limit>().copied()
+        {
+            {
+                let mut pending = pending;
+                let above = match crossed(plan, at, &mut pending, tables) {
+                    Some(built) => built,
+                    None => {
+                        let rebuilt = node(plan, input, Vec::new(), tables);
+                        if rebuilt == input {
+                            at
+                        } else {
+                            plan.add_node(logical::Limit { input: rebuilt, count, offset })
+                        }
                     }
-                }
-            };
-            filter(plan, above, pending)
-        }
+                };
+                filter(plan, above, pending)
+            }
+        } else
         // A share of the input is even less permeable than a row count. A filter moved under a
         // plain limit would change which rows come out; moved under this one it would change how
         // many there are as well, because the share is worked out from what arrives.
-        Node::LimitPercent { input, percent, offset } => {
-            let rebuilt = node(plan, input, Vec::new(), tables);
-            let above = if rebuilt == input {
-                at
-            } else {
-                plan.add_node(Node::LimitPercent { input: rebuilt, percent, offset })
-            };
-            filter(plan, above, pending)
-        }
+        if let Some(logical::LimitPercent { input, percent, offset }) =
+            matched_relation.downcast_ref::<logical::LimitPercent>().copied()
+        {
+            {
+                let rebuilt = node(plan, input, Vec::new(), tables);
+                let above = if rebuilt == input {
+                    at
+                } else {
+                    plan.add_node(logical::LimitPercent { input: rebuilt, percent, offset })
+                };
+                filter(plan, above, pending)
+            }
+        } else
         // A filter moved under a limit with ties changes which rows tie as well as which rows come
         // out, so this holds the line the same way.
-        Node::LimitTies { input, keys, count, offset } => {
-            let rebuilt = node(plan, input, Vec::new(), tables);
-            let above = if rebuilt == input {
-                at
-            } else {
-                plan.add_node(Node::LimitTies { input: rebuilt, keys, count, offset })
-            };
-            filter(plan, above, pending)
-        }
-        Node::TopN { input, keys, count, offset } => {
-            let rebuilt = node(plan, input, Vec::new(), tables);
-            let above = if rebuilt == input {
-                at
-            } else {
-                plan.add_node(Node::TopN { input: rebuilt, keys, count, offset })
-            };
-            filter(plan, above, pending)
-        }
-
+        if let Some(logical::LimitTies { input, keys, count, offset }) =
+            matched_relation.downcast_ref::<logical::LimitTies>().copied()
+        {
+            {
+                let rebuilt = node(plan, input, Vec::new(), tables);
+                let above = if rebuilt == input {
+                    at
+                } else {
+                    plan.add_node(logical::LimitTies { input: rebuilt, keys, count, offset })
+                };
+                filter(plan, above, pending)
+            }
+        } else if let Some(logical::TopN { input, keys, count, offset }) =
+            matched_relation.downcast_ref::<logical::TopN>().copied()
+        {
+            {
+                let rebuilt = node(plan, input, Vec::new(), tables);
+                let above = if rebuilt == input {
+                    at
+                } else {
+                    plan.add_node(logical::TopN { input: rebuilt, keys, count, offset })
+                };
+                filter(plan, above, pending)
+            }
+        } else
         // A predicate goes into a side when that side produces everything the predicate reads and
         // the join hands that side's rows on as they are. What is left over reads both sides, and
         // for an inner join a condition and a filter above it mean the same thing, so it becomes a
         // condition and runs while the pairs are being built rather than after.
-        Node::Join { left, right, kind: written, conditions, build } => {
-            let below = (produced(plan, left), produced(plan, right));
-            let kind = nulls::narrow(plan, written, &pending, (&below.0, &below.1));
-            // The condition list is read with an `AND` between its entries, so a condition that is
-            // itself an `AND` says the same thing as its two parts written separately. It is worth
-            // splitting because of who reads the list. The executor takes the lookup path only when
-            // every entry is an equality between the two sides, and a conjunction is not an
-            // equality however its parts are spelled, so `ON a = b AND c = d` fell to the nested
-            // loop while the same query with the second equality in a `WHERE` did not. That is
-            // historical engine issue #845.
-            let mut held = Vec::new();
-            for condition in plan.expr_list(conditions).to_vec() {
-                split(plan, condition, &mut held);
-            }
-            let (extra_left, extra_right) =
-                transitive::across(plan, tables, kind, &held, &pending, (&below.0, &below.1));
-            let (mut to_left, mut to_right, over) =
-                sides(plan, tables, pending, &below, kept(kind));
-            to_left.extend(extra_left);
-            to_right.extend(extra_right);
-            // A condition that reads one side only goes into that side, where the join drops the
-            // rows it rejects anyway. That is q13 and the reason is in `alone`.
-            let (held, own_left, own_right) = alone(plan, tables, held, &below, unmatched(kind));
-            to_left.extend(own_left);
-            to_right.extend(own_right);
-            let (added, stay) = if kind == JoinKind::Inner {
-                onto(plan, tables, &held, over, &below)
-            } else {
-                (Vec::new(), over)
-            };
-            let rebuilt_left = node(plan, left, to_left, tables);
-            let rebuilt_right = node(plan, right, to_right, tables);
-            let rebuilt_conditions = if added.is_empty() && held == plan.expr_list(conditions) {
-                conditions
-            } else {
-                let all: Vec<ExprRef> = held.into_iter().chain(added).collect();
-                plan.add_expr_list(&all)
-            };
-            let above = if rebuilt_left == left
-                && rebuilt_right == right
-                && rebuilt_conditions == conditions
-                && kind == written
+        if let Some(logical::Join { left, right, kind: written, conditions, build }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
             {
-                at
-            } else {
-                // The build side is carried over rather than reset. Pushing a predicate into a
-                // side makes that side smaller, which is an argument for choosing again, and the
-                // pass that chooses runs after this one and will.
-                plan.add_node(Node::Join {
-                    left: rebuilt_left,
-                    right: rebuilt_right,
-                    kind,
-                    conditions: rebuilt_conditions,
-                    build,
-                })
-            };
-            filter(plan, above, stay)
-        }
-
+                let below = (produced(plan, left), produced(plan, right));
+                let kind = nulls::narrow(plan, written, &pending, (&below.0, &below.1));
+                // The condition list is read with an `AND` between its entries, so a condition that is
+                // itself an `AND` says the same thing as its two parts written separately. It is worth
+                // splitting because of who reads the list. The executor takes the lookup path only when
+                // every entry is an equality between the two sides, and a conjunction is not an
+                // equality however its parts are spelled, so `ON a = b AND c = d` fell to the nested
+                // loop while the same query with the second equality in a `WHERE` did not. That is
+                // historical engine issue #845.
+                let mut held = Vec::new();
+                for condition in plan.expr_list(conditions).to_vec() {
+                    split(plan, condition, &mut held);
+                }
+                let (extra_left, extra_right) =
+                    transitive::across(plan, tables, kind, &held, &pending, (&below.0, &below.1));
+                let (mut to_left, mut to_right, over) =
+                    sides(plan, tables, pending, &below, kept(kind));
+                to_left.extend(extra_left);
+                to_right.extend(extra_right);
+                // A condition that reads one side only goes into that side, where the join drops the
+                // rows it rejects anyway. That is q13 and the reason is in `alone`.
+                let (held, own_left, own_right) =
+                    alone(plan, tables, held, &below, unmatched(kind));
+                to_left.extend(own_left);
+                to_right.extend(own_right);
+                let (added, stay) = if kind == JoinKind::Inner {
+                    onto(plan, tables, &held, over, &below)
+                } else {
+                    (Vec::new(), over)
+                };
+                let rebuilt_left = node(plan, left, to_left, tables);
+                let rebuilt_right = node(plan, right, to_right, tables);
+                let rebuilt_conditions = if added.is_empty() && held == plan.expr_list(conditions) {
+                    conditions
+                } else {
+                    let all: Vec<ExprRef> = held.into_iter().chain(added).collect();
+                    plan.add_expr_list(&all)
+                };
+                let above = if rebuilt_left == left
+                    && rebuilt_right == right
+                    && rebuilt_conditions == conditions
+                    && kind == written
+                {
+                    at
+                } else {
+                    // The build side is carried over rather than reset. Pushing a predicate into a
+                    // side makes that side smaller, which is an argument for choosing again, and the
+                    // pass that chooses runs after this one and will.
+                    plan.add_node(logical::Join {
+                        left: rebuilt_left,
+                        right: rebuilt_right,
+                        kind,
+                        conditions: rebuilt_conditions,
+                        build,
+                    })
+                };
+                filter(plan, above, stay)
+            }
+        } else
         // A barrier, and it costs nothing to make it one. This pass runs over the logical plan and
         // the rule of section 6.4 that makes a link join runs after it, so nothing reaches here
         // today. Were that order ever to change, a predicate stopping above the join is slow rather
         // than wrong, which is the shape every rule in this file is written in.
-        Node::LinkJoin { child, parent, kind, conditions, rid, keyed } => {
-            let rebuilt_child = node(plan, child, Vec::new(), tables);
-            let rebuilt_parent = node(plan, parent, Vec::new(), tables);
-            let above = if rebuilt_child == child && rebuilt_parent == parent {
-                at
-            } else {
-                plan.add_node(Node::LinkJoin {
-                    child: rebuilt_child,
-                    parent: rebuilt_parent,
-                    kind,
-                    conditions,
-                    rid,
-                    keyed,
-                })
-            };
-            filter(plan, above, pending)
-        }
-
+        if let Some(logical::LinkJoin { child, parent, kind, conditions, rid, keyed }) =
+            matched_relation.downcast_ref::<logical::LinkJoin>().copied()
+        {
+            {
+                let rebuilt_child = node(plan, child, Vec::new(), tables);
+                let rebuilt_parent = node(plan, parent, Vec::new(), tables);
+                let above = if rebuilt_child == child && rebuilt_parent == parent {
+                    at
+                } else {
+                    plan.add_node(logical::LinkJoin {
+                        child: rebuilt_child,
+                        parent: rebuilt_parent,
+                        kind,
+                        conditions,
+                        rid,
+                        keyed,
+                    })
+                };
+                filter(plan, above, pending)
+            }
+        } else
         // Correlation makes the two inputs one scope. Nothing crosses this boundary until the
         // unnesting pass has replaced it with ordinary relational operators.
-        Node::DependentJoin { left, right, kind, conditions } => {
-            let rebuilt_left = node(plan, left, Vec::new(), tables);
-            let rebuilt_right = node(plan, right, Vec::new(), tables);
-            let above = if rebuilt_left == left && rebuilt_right == right {
-                at
-            } else {
-                plan.add_node(Node::DependentJoin {
-                    left: rebuilt_left,
-                    right: rebuilt_right,
-                    kind,
-                    conditions,
-                })
-            };
-            filter(plan, above, pending)
-        }
-
+        if let Some(logical::DependentJoin { left, right, kind, conditions }) =
+            matched_relation.downcast_ref::<logical::DependentJoin>().copied()
+        {
+            {
+                let rebuilt_left = node(plan, left, Vec::new(), tables);
+                let rebuilt_right = node(plan, right, Vec::new(), tables);
+                let above = if rebuilt_left == left && rebuilt_right == right {
+                    at
+                } else {
+                    plan.add_node(logical::DependentJoin {
+                        left: rebuilt_left,
+                        right: rebuilt_right,
+                        kind,
+                        conditions,
+                    })
+                };
+                filter(plan, above, pending)
+            }
+        } else
         // Both sides of a cross product are kept as they are, so a predicate over one side goes
         // into it. A predicate over both becomes the condition of an inner join when it is one a
         // lookup answers, which is the rewrite this file's opening is about, and stays above when it
         // is not, because a nested loop under the same filter is the slower of the two shapes.
-        Node::CrossProduct { left, right } => {
-            let below = (produced(plan, left), produced(plan, right));
-            let (to_left, to_right, over) = sides(plan, tables, pending, &below, (true, true));
-            let (conditions, stay) = joined(plan, tables, over, &below);
-            let rebuilt_left = node(plan, left, to_left, tables);
-            let rebuilt_right = node(plan, right, to_right, tables);
-            let above = if conditions.is_empty() {
-                if rebuilt_left == left && rebuilt_right == right {
+        if let Some(logical::CrossProduct { left, right }) =
+            matched_relation.downcast_ref::<logical::CrossProduct>().copied()
+        {
+            {
+                let below = (produced(plan, left), produced(plan, right));
+                let (to_left, to_right, over) = sides(plan, tables, pending, &below, (true, true));
+                let (conditions, stay) = joined(plan, tables, over, &below);
+                let rebuilt_left = node(plan, left, to_left, tables);
+                let rebuilt_right = node(plan, right, to_right, tables);
+                let above = if conditions.is_empty() {
+                    if rebuilt_left == left && rebuilt_right == right {
+                        at
+                    } else {
+                        plan.add_node(logical::CrossProduct {
+                            left: rebuilt_left,
+                            right: rebuilt_right,
+                        })
+                    }
+                } else {
+                    let conditions = plan.add_expr_list(&conditions);
+                    // The build side the binder puts on a join it has just made. The pass that chooses
+                    // one runs after this and reads the sides as they end up.
+                    plan.add_node(logical::Join {
+                        left: rebuilt_left,
+                        right: rebuilt_right,
+                        kind: JoinKind::Inner,
+                        conditions,
+                        build: BuildSide::default(),
+                    })
+                };
+                filter(plan, above, stay)
+            }
+        } else if let Some(logical::SetOp { left, right, kind, all, index }) =
+            matched_relation.downcast_ref::<logical::SetOp>().copied()
+        {
+            {
+                let rebuilt_left = node(plan, left, Vec::new(), tables);
+                let rebuilt_right = node(plan, right, Vec::new(), tables);
+                let above = if rebuilt_left == left && rebuilt_right == right {
                     at
                 } else {
-                    plan.add_node(Node::CrossProduct { left: rebuilt_left, right: rebuilt_right })
-                }
-            } else {
-                let conditions = plan.add_expr_list(&conditions);
-                // The build side the binder puts on a join it has just made. The pass that chooses
-                // one runs after this and reads the sides as they end up.
-                plan.add_node(Node::Join {
-                    left: rebuilt_left,
-                    right: rebuilt_right,
-                    kind: JoinKind::Inner,
-                    conditions,
-                    build: BuildSide::default(),
-                })
-            };
-            filter(plan, above, stay)
-        }
-
-        Node::SetOp { left, right, kind, all, index } => {
-            let rebuilt_left = node(plan, left, Vec::new(), tables);
-            let rebuilt_right = node(plan, right, Vec::new(), tables);
-            let above = if rebuilt_left == left && rebuilt_right == right {
-                at
-            } else {
-                plan.add_node(Node::SetOp {
-                    left: rebuilt_left,
-                    right: rebuilt_right,
-                    kind,
-                    all,
-                    index,
-                })
-            };
-            filter(plan, above, pending)
-        }
-
+                    plan.add_node(logical::SetOp {
+                        left: rebuilt_left,
+                        right: rebuilt_right,
+                        kind,
+                        all,
+                        index,
+                    })
+                };
+                filter(plan, above, pending)
+            }
+        } else
         // A predicate here is written against what the body produces, so it goes into the body the
         // way it would go through a sort. Nothing goes into the definition: a predicate that holds
         // at one read of a materialisation does not hold at another, and the rows are held once for
         // all of them. Pushing one in takes the check that every read is filtered the same way,
         // which is what upstream calls `cte_filter_pusher` and is not written here.
-        Node::MaterializedCte { definition, body, name, cte, columns } => {
-            let rebuilt_definition = node(plan, definition, Vec::new(), tables);
-            let rebuilt_body = node(plan, body, pending, tables);
-            if rebuilt_definition == definition && rebuilt_body == body {
-                at
-            } else {
-                plan.add_node(Node::MaterializedCte {
-                    definition: rebuilt_definition,
-                    body: rebuilt_body,
-                    name,
-                    cte,
-                    columns,
-                })
+        if let Some(logical::MaterializedCte { definition, body, name, cte, columns }) =
+            matched_relation.downcast_ref::<logical::MaterializedCte>().copied()
+        {
+            {
+                let rebuilt_definition = node(plan, definition, Vec::new(), tables);
+                let rebuilt_body = node(plan, body, pending, tables);
+                if rebuilt_definition == definition && rebuilt_body == body {
+                    at
+                } else {
+                    plan.add_node(logical::MaterializedCte {
+                        definition: rebuilt_definition,
+                        body: rebuilt_body,
+                        name,
+                        cte,
+                        columns,
+                    })
+                }
             }
-        }
-
+        } else
         // Nothing crosses a recursion in either direction. A predicate above it is written against
         // every round's rows together, and one inside a side already sits where it belongs.
-        Node::RecursiveCte {
+        if let Some(logical::RecursiveCte {
             anchor,
             recursive,
             index,
@@ -571,39 +642,57 @@ fn node(plan: &mut Plan, at: NodeRef, pending: Vec<ExprRef>, tables: &mut Tables
             aggregates,
             folds,
             wanted,
-        } => {
-            let rebuilt_anchor = node(plan, anchor, Vec::new(), tables);
-            let rebuilt_recursive = node(plan, recursive, Vec::new(), tables);
-            let above = if rebuilt_anchor == anchor && rebuilt_recursive == recursive {
-                at
-            } else {
-                plan.add_node(Node::RecursiveCte {
-                    anchor: rebuilt_anchor,
-                    recursive: rebuilt_recursive,
-                    index,
-                    cte,
-                    name,
-                    all,
-                    columns,
-                    recurring,
-                    key,
-                    aggregates,
-                    folds,
-                    wanted,
-                })
-            };
-            filter(plan, above, pending)
-        }
-
+        }) = matched_relation.downcast_ref::<logical::RecursiveCte>().copied()
+        {
+            {
+                let rebuilt_anchor = node(plan, anchor, Vec::new(), tables);
+                let rebuilt_recursive = node(plan, recursive, Vec::new(), tables);
+                let above = if rebuilt_anchor == anchor && rebuilt_recursive == recursive {
+                    at
+                } else {
+                    plan.add_node(logical::RecursiveCte {
+                        anchor: rebuilt_anchor,
+                        recursive: rebuilt_recursive,
+                        index,
+                        cte,
+                        name,
+                        all,
+                        columns,
+                        recurring,
+                        key,
+                        aggregates,
+                        folds,
+                        wanted,
+                    })
+                };
+                filter(plan, above, pending)
+            }
+        } else
         // The bottom. A scan takes a predicate into its own filter list in E2 and cannot yet, so
         // what reaches here becomes a filter sitting directly on the scan.
-        Node::Get { .. }
-        | Node::Values { .. }
-        | Node::TableFunction { .. }
-        | Node::LateralFunction { .. }
-        | Node::Dummy
-        | Node::CteScan { .. }
-        | Node::Consistent { .. } => filter(plan, at, pending),
+        if (matched_relation.is::<logical::Get>())
+            || (matched_relation.is::<logical::Values>())
+            || (matched_relation.is::<logical::TableFunction>())
+            || (matched_relation.is::<logical::LateralFunction>())
+            || (matched_relation.is::<logical::Dummy>())
+            || (matched_relation.is::<logical::CteScan>())
+            || (matched_relation.is::<logical::Consistent>())
+        {
+            filter(plan, at, pending)
+        } else {
+            // Optimize each input, but keep this operator's predicates above its opaque boundary.
+            let children: Vec<NodeRef> = matched_relation.inputs().collect();
+            let rebuilt: Vec<NodeRef> =
+                children.iter().map(|&child| node(plan, child, Vec::new(), tables)).collect();
+            let at = if rebuilt == children {
+                at
+            } else {
+                let mut operator = plan.node(at).snapshot();
+                walk::replace_children(operator.as_mut(), &rebuilt);
+                plan.add_node_at(operator, plan.node_span(at))
+            };
+            filter(plan, at, pending)
+        }
     }
 }
 
@@ -882,7 +971,7 @@ fn filter(plan: &mut Plan, input: NodeRef, parts: Vec<ExprRef>) -> NodeRef {
     // `SELECT * FROM (SELECT * FROM t WHERE NULL) s WHERE NULL`: two filters the rewriter had each
     // already folded to a constant meet at the scan and come back out as `NULL AND NULL`.
     if let Some(&decided) = parts.iter().find(|&&part| never(plan, part)) {
-        return plan.add_node(Node::Filter { input, predicate: decided });
+        return plan.add_node(logical::Filter { input, predicate: decided });
     }
     // The same question twice is one question, and asking it again costs an evaluation per row for
     // an answer that is already known. It is also the other way a run of this pass over its own
@@ -910,7 +999,7 @@ fn filter(plan: &mut Plan, input: NodeRef, parts: Vec<ExprRef>) -> NodeRef {
             plan.add_expr(conjunction, LogicalType::Boolean)
         }
     };
-    plan.add_node(Node::Filter { input, predicate })
+    plan.add_node(logical::Filter { input, predicate })
 }
 
 /// Whether a predicate keeps every row it is given.
@@ -1492,28 +1581,38 @@ fn crossed(
     let mut limits: Vec<(Bound, Bound)> = Vec::new();
     let mut projects: Vec<(u32, Slice, Slice)> = Vec::new();
     let mut bottom = at;
-    loop {
-        match *plan.node(bottom) {
+    'crossed_loop: loop {
+        {
+            let matched_relation = plan.node(bottom);
             // A limit that reads its count off a column has to stay above the projection that
             // produces the column, which is the line limit pushdown holds for the same reason.
-            Node::Limit { input, count, offset } => {
-                if count.read().is_some() || offset.read().is_some() {
-                    return None;
+            if let Some(logical::Limit { input, count, offset }) =
+                matched_relation.downcast_ref::<logical::Limit>().copied()
+            {
+                {
+                    if count.read().is_some() || offset.read().is_some() {
+                        return None;
+                    }
+                    limits.push((count, offset));
+                    bottom = input;
                 }
-                limits.push((count, offset));
-                bottom = input;
-            }
+            } else
             // One row out per row in is what makes the two orders the same rows. An expression that
             // reads more than its own row does not have it, and the binder cannot build one in a
             // projection today, so this is asked rather than assumed.
-            Node::Project { input, index, exprs, names } => {
-                if !plan.expr_list(exprs).iter().all(|&expr| walk::elementwise(plan, expr)) {
-                    return None;
+            if let Some(logical::Project { input, index, exprs, names }) =
+                matched_relation.downcast_ref::<logical::Project>().copied()
+            {
+                {
+                    if !plan.expr_list(exprs).iter().all(|&expr| walk::elementwise(plan, expr)) {
+                        return None;
+                    }
+                    projects.push((index, exprs, names));
+                    bottom = input;
                 }
-                projects.push((index, exprs, names));
-                bottom = input;
+            } else {
+                break 'crossed_loop;
             }
-            _ => break,
         }
     }
     if projects.is_empty() {
@@ -1536,11 +1635,11 @@ fn crossed(
     // query: the innermost limit is still the first thing the rows meet.
     let mut built = node(plan, bottom, Vec::new(), tables);
     for (count, offset) in limits.into_iter().rev() {
-        built = plan.add_node(Node::Limit { input: built, count, offset });
+        built = plan.add_node(logical::Limit { input: built, count, offset });
     }
     built = filter(plan, built, moved);
     for (index, exprs, names) in projects.into_iter().rev() {
-        built = plan.add_node(Node::Project { input: built, index, exprs, names });
+        built = plan.add_node(logical::Project { input: built, index, exprs, names });
     }
     Some(built)
 }

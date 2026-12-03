@@ -25,7 +25,8 @@
 
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_parser::{Ast, ast};
-use brew_plan::{ColumnBinding, Expr, ExprRef, Node, NodeRef};
+use brew_plan as logical;
+use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef};
 
 use crate::binder::Binder;
 use crate::fold;
@@ -427,7 +428,7 @@ impl Binder<'_> {
             }
             let args = self.plan_mut().add_expr_list(&args);
             let columns = self.plan_mut().add_fields(&fields);
-            node = self.add_node(Node::LateralFunction {
+            node = self.add_node(logical::LateralFunction {
                 input: node,
                 index: at,
                 function,

@@ -6,12 +6,13 @@
 //! same way: each key is a cell with a null byte after it, and each accumulator is finished into a
 //! cell by the rule its [`AccOp`] names.
 
+use brew_plan as logical;
 use std::cmp::{Ordering, Reverse};
 
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Error, LogicalType, PhysicalType, Result, Value};
 use brew_functions_common::compare::order;
-use brew_plan::{Node, NodeRef, Plan};
+use brew_plan::{NodeRef, Plan};
 use brew_qc_gen::{AccOp, Grouping, qir_type};
 use brew_qc_ir::eval::pow10;
 use brew_qc_plan::{Column, Key, Kind};
@@ -745,7 +746,9 @@ pub(crate) fn fetch(
     ordinal: usize,
     catalog: &Catalog,
 ) -> Result<Vec<Chunk>> {
-    let Node::TableFetch { catalog: c, schema, table, columns, .. } = *plan.node(node) else {
+    let Some(logical::TableFetch { catalog: c, schema, table, columns, .. }) =
+        (plan.node(node)).downcast_ref::<logical::TableFetch>().copied()
+    else {
         return Err(Error::internal("a fetch stage that names no TableFetch"));
     };
     let name = QualifiedName::new(plan.string(c), plan.string(schema), plan.string(table));

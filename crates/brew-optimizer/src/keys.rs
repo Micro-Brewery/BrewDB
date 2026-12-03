@@ -95,9 +95,8 @@
 //! Without it the fixed sequence would add a second semi join over the first every time it ran.
 
 use brew_common::{LogicalType, Provenance, Result, Stat};
-use brew_plan::{
-    BuildSide, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Node, NodeRef, Plan,
-};
+use brew_plan as logical;
+use brew_plan::{BuildSide, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan};
 
 use crate::estimate::{self, Facts};
 use crate::pass::{Context, Pass, top_down};
@@ -186,9 +185,8 @@ struct Pair {
 
 /// What the join at `node` would let this pass push, or nothing if it is the wrong shape.
 fn matched(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<Push> {
-    let Node::Join { left, right, kind, conditions, .. } = *plan.node(node) else {
-        return None;
-    };
+    let logical::Join { left, right, kind, conditions, .. } =
+        (plan.node(node)).downcast_ref::<logical::Join>().copied()?;
     if !drops_unmatched(kind) {
         return None;
     }
@@ -220,7 +218,9 @@ fn matched(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<Push> {
             if aggregate.is_some_and(|was| was != at) {
                 continue;
             }
-            let Node::Aggregate { groups, .. } = *plan.node(at) else {
+            let Some(logical::Aggregate { groups, .. }) =
+                (plan.node(at)).downcast_ref::<logical::Aggregate>().copied()
+            else {
                 continue;
             };
             let Some(&group) = plan.expr_list(groups).get(position) else {
@@ -237,10 +237,13 @@ fn matched(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<Push> {
         }
     }
     let aggregate = aggregate.filter(|_| !pairs.is_empty())?;
-    let Node::Aggregate { input, .. } = *plan.node(aggregate) else {
-        return None;
-    };
-    if matches!(*plan.node(input), Node::Join { kind: JoinKind::Semi, .. }) {
+    let logical::Aggregate { input, .. } =
+        (plan.node(aggregate)).downcast_ref::<logical::Aggregate>().copied()?;
+    if plan
+        .node(input)
+        .downcast_ref::<logical::Join>()
+        .is_some_and(|join| join.kind == JoinKind::Semi)
+    {
         return None;
     }
     let mut wanted = TableSet::new();
@@ -291,8 +294,8 @@ fn worth_copying(plan: &Plan, source: NodeRef, input: NodeRef, stats: &Facts) ->
 
 /// Whether the subtree under `at` restricts through a join rather than through a filter alone.
 fn joined(plan: &Plan, at: NodeRef) -> bool {
-    matches!(*plan.node(at), Node::Join { .. })
-        || plan.node(at).children().into_iter().flatten().any(|child| joined(plan, child))
+    plan.node(at).downcast_ref::<logical::Join>().is_some()
+        || plan.node(at).inputs().any(|child| joined(plan, child))
 }
 
 /// Whether this node's row count came from something that looked, rather than from a constant.
@@ -329,12 +332,8 @@ pub(crate) fn descent(plan: &Plan, at: NodeRef, wanted: &TableSet) -> Vec<NodeRe
         if produced(plan, here).is_subset_of(wanted) {
             return path;
         }
-        let below = plan
-            .node(here)
-            .children()
-            .into_iter()
-            .flatten()
-            .find(|&child| wanted.is_subset_of(&produced(plan, child)));
+        let below =
+            plan.node(here).inputs().find(|&child| wanted.is_subset_of(&produced(plan, child)));
         let Some(below) = below else { return path };
         here = below;
     }
@@ -360,32 +359,56 @@ const fn drops_unmatched(kind: JoinKind) -> bool {
 /// binding down unchanged or name the expression it stands for, and neither changes which rows the
 /// groups underneath were built from.
 fn traced(plan: &Plan, at: NodeRef, binding: ColumnBinding) -> Option<(NodeRef, usize)> {
-    match *plan.node(at) {
-        Node::Aggregate { index, groups, .. } if index == binding.table => {
-            let position = usize::try_from(binding.column).ok()?;
-            (position < plan.expr_list(groups).len()).then_some((at, position))
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Aggregate { index, groups, .. }) =
+            matched_relation.downcast_ref::<logical::Aggregate>().copied()
+            && (index == binding.table)
+        {
+            {
+                let position = usize::try_from(binding.column).ok()?;
+                (position < plan.expr_list(groups).len()).then_some((at, position))
+            }
+        } else if let Some(logical::Project { input, index, exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+            && (index == binding.table)
+        {
+            {
+                let position = usize::try_from(binding.column).ok()?;
+                let &expr = plan.expr_list(exprs).get(position)?;
+                let Expr::Column(below) = *plan.expr(expr) else {
+                    return None;
+                };
+                traced(plan, input, below)
+            }
+        } else if let Some(logical::Filter { input, .. }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            traced(plan, input, binding)
+        } else {
+            None
         }
-        Node::Project { input, index, exprs, .. } if index == binding.table => {
-            let position = usize::try_from(binding.column).ok()?;
-            let &expr = plan.expr_list(exprs).get(position)?;
-            let Expr::Column(below) = *plan.expr(expr) else {
-                return None;
-            };
-            traced(plan, input, below)
-        }
-        Node::Filter { input, .. } => traced(plan, input, binding),
-        _ => None,
     }
 }
 
 /// How many rows the tables under `at` hold together, which is what a copy of it scans.
 pub(crate) fn scans(plan: &Plan, at: NodeRef, stats: &Facts) -> Option<u64> {
-    match *plan.node(at) {
-        Node::Get { .. } | Node::TableFunction { .. } => estimate::rows(plan, at, stats),
-        _ => {
-            plan.node(at).children().into_iter().flatten().try_fold(0u64, |total, child| {
-                Some(total.saturating_add(scans(plan, child, stats)?))
-            })
+    {
+        let matched_relation = plan.node(at);
+
+        if (matched_relation.is::<logical::Get>())
+            || (matched_relation.is::<logical::TableFunction>())
+        {
+            estimate::rows(plan, at, stats)
+        } else {
+            {
+                {
+                    plan.node(at).inputs().try_fold(0u64, |total, child| {
+                        Some(total.saturating_add(scans(plan, child, stats)?))
+                    })
+                }
+            }
         }
     }
 }
@@ -399,21 +422,40 @@ pub(crate) fn scans(plan: &Plan, at: NodeRef, stats: &Facts) -> Option<u64> {
 /// have to reproduce rather than rows, and an anti join is the one shape here whose output grows
 /// when its right side loses a row.
 pub(crate) fn copyable(plan: &Plan, at: NodeRef) -> bool {
-    match *plan.node(at) {
-        Node::Get { .. } | Node::TableFunction { .. } => true,
-        Node::Filter { input, predicate } => {
+    {
+        let matched_relation = plan.node(at);
+
+        if (matched_relation.is::<logical::Get>())
+            || (matched_relation.is::<logical::TableFunction>())
+        {
+            true
+        } else if let Some(logical::Filter { input, predicate }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
             !walk::volatile(plan, predicate) && copyable(plan, input)
+        } else if let Some(logical::Project { input, exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            {
+                plan.expr_list(exprs).iter().all(|&expr| !walk::volatile(plan, expr))
+                    && copyable(plan, input)
+            }
+        } else if let Some(logical::Join {
+            left,
+            right,
+            kind: JoinKind::Inner | JoinKind::Semi,
+            conditions,
+            ..
+        }) = matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            {
+                plan.expr_list(conditions).iter().all(|&expr| !walk::volatile(plan, expr))
+                    && copyable(plan, left)
+                    && copyable(plan, right)
+            }
+        } else {
+            false
         }
-        Node::Project { input, exprs, .. } => {
-            plan.expr_list(exprs).iter().all(|&expr| !walk::volatile(plan, expr))
-                && copyable(plan, input)
-        }
-        Node::Join { left, right, kind: JoinKind::Inner | JoinKind::Semi, conditions, .. } => {
-            plan.expr_list(conditions).iter().all(|&expr| !walk::volatile(plan, expr))
-                && copyable(plan, left)
-                && copyable(plan, right)
-        }
-        _ => false,
     }
 }
 
@@ -423,9 +465,8 @@ pub(crate) fn copyable(plan: &Plan, at: NodeRef) -> bool {
 /// so has to be appended behind whatever reads it, and the old aggregate is already in front of the
 /// place the semi join can go. [`walk::restack`] then puts the new one where the old one was.
 fn written(plan: &mut Plan, push: &Push) -> Option<NodeRef> {
-    let Node::Aggregate { input, index, groups, aggregates } = *plan.node(push.aggregate) else {
-        return None;
-    };
+    let logical::Aggregate { input, index, groups, aggregates } =
+        (plan.node(push.aggregate)).downcast_ref::<logical::Aggregate>().copied()?;
     let mut renames = Vec::new();
     let source = copied(plan, push.source, &mut renames)?;
     let mut conditions = Vec::new();
@@ -438,14 +479,14 @@ fn written(plan: &mut Plan, push: &Push) -> Option<NodeRef> {
         conditions.push(plan.add_expr(compare, pair.ty.clone()));
     }
     let conditions = plan.add_expr_list(&conditions);
-    let filtered = plan.add_node(Node::Join {
+    let filtered = plan.add_node(logical::Join {
         left: input,
         right: source,
         kind: JoinKind::Semi,
         conditions,
         build: BuildSide::Right,
     });
-    Some(plan.add_node(Node::Aggregate { input: filtered, index, groups, aggregates }))
+    Some(plan.add_node(logical::Aggregate { input: filtered, index, groups, aggregates }))
 }
 
 /// A second copy of the relation under `at`, with a table index of its own per operator.
@@ -459,61 +500,93 @@ pub(crate) fn copied(
     renames: &mut Vec<(u32, u32)>,
 ) -> Option<NodeRef> {
     let span = plan.node_span(at);
-    match plan.node(at).clone() {
-        Node::Get { catalog, schema, table, alias, index, columns } => {
-            let fresh = walk::fresh_index(plan);
-            let copy = Node::Get { catalog, schema, table, alias, index: fresh, columns };
-            let node = plan.add_node_at(copy, span);
-            carry(plan, index, fresh);
-            renames.push((index, fresh));
-            Some(node)
-        }
-        Node::TableFunction { index, function, args, options, settings, columns, ordinality } => {
-            let fresh = walk::fresh_index(plan);
-            let copy = Node::TableFunction {
-                index: fresh,
-                function,
-                args,
-                options,
-                settings,
-                columns,
-                ordinality,
-            };
-            let node = plan.add_node_at(copy, span);
-            carry(plan, index, fresh);
-            renames.push((index, fresh));
-            Some(node)
-        }
-        Node::Filter { input, predicate } => {
-            let below = copied(plan, input, renames)?;
-            let predicate = renamed(plan, predicate, renames);
-            Some(plan.add_node_at(Node::Filter { input: below, predicate }, span))
-        }
-        Node::Project { input, index, exprs, names } => {
-            let below = copied(plan, input, renames)?;
-            let held = plan.expr_list(exprs).to_vec();
-            let rewritten: Vec<ExprRef> =
-                held.iter().map(|&expr| renamed(plan, expr, renames)).collect();
-            let exprs = plan.add_expr_list(&rewritten);
-            let fresh = walk::fresh_index(plan);
-            let copy = Node::Project { input: below, index: fresh, exprs, names };
-            let node = plan.add_node_at(copy, span);
-            renames.push((index, fresh));
-            Some(node)
-        }
+    {
+        let matched_relation = plan.node(at).snapshot();
+
+        if let Some(logical::Get { catalog, schema, table, alias, index, columns }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
+        {
+            {
+                let fresh = walk::fresh_index(plan);
+                let copy =
+                    Box::new(logical::Get { catalog, schema, table, alias, index: fresh, columns })
+                        as Box<dyn brew_plan::LogicalOperator>;
+                let node = plan.add_node_at(copy, span);
+                carry(plan, index, fresh);
+                renames.push((index, fresh));
+                Some(node)
+            }
+        } else if let Some(logical::TableFunction {
+            index,
+            function,
+            args,
+            options,
+            settings,
+            columns,
+            ordinality,
+        }) = matched_relation.downcast_ref::<logical::TableFunction>().copied()
+        {
+            {
+                let fresh = walk::fresh_index(plan);
+                let copy = Box::new(logical::TableFunction {
+                    index: fresh,
+                    function,
+                    args,
+                    options,
+                    settings,
+                    columns,
+                    ordinality,
+                }) as Box<dyn brew_plan::LogicalOperator>;
+                let node = plan.add_node_at(copy, span);
+                carry(plan, index, fresh);
+                renames.push((index, fresh));
+                Some(node)
+            }
+        } else if let Some(logical::Filter { input, predicate }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            {
+                let below = copied(plan, input, renames)?;
+                let predicate = renamed(plan, predicate, renames);
+                Some(plan.add_node_at(logical::Filter { input: below, predicate }, span))
+            }
+        } else if let Some(logical::Project { input, index, exprs, names }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            {
+                let below = copied(plan, input, renames)?;
+                let held = plan.expr_list(exprs).to_vec();
+                let rewritten: Vec<ExprRef> =
+                    held.iter().map(|&expr| renamed(plan, expr, renames)).collect();
+                let exprs = plan.add_expr_list(&rewritten);
+                let fresh = walk::fresh_index(plan);
+                let copy = Box::new(logical::Project { input: below, index: fresh, exprs, names })
+                    as Box<dyn brew_plan::LogicalOperator>;
+                let node = plan.add_node_at(copy, span);
+                renames.push((index, fresh));
+                Some(node)
+            }
+        } else
         // Both sides before the conditions, so that the renames the conditions are rewritten with
         // are the ones the copies underneath were given and not the originals'.
-        Node::Join { left, right, kind, conditions, build } => {
-            let below = copied(plan, left, renames)?;
-            let beside = copied(plan, right, renames)?;
-            let held = plan.expr_list(conditions).to_vec();
-            let rewritten: Vec<ExprRef> =
-                held.iter().map(|&expr| renamed(plan, expr, renames)).collect();
-            let conditions = plan.add_expr_list(&rewritten);
-            let copy = Node::Join { left: below, right: beside, kind, conditions, build };
-            Some(plan.add_node_at(copy, span))
+        if let Some(logical::Join { left, right, kind, conditions, build }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            {
+                let below = copied(plan, left, renames)?;
+                let beside = copied(plan, right, renames)?;
+                let held = plan.expr_list(conditions).to_vec();
+                let rewritten: Vec<ExprRef> =
+                    held.iter().map(|&expr| renamed(plan, expr, renames)).collect();
+                let conditions = plan.add_expr_list(&rewritten);
+                let copy =
+                    Box::new(logical::Join { left: below, right: beside, kind, conditions, build })
+                        as Box<dyn brew_plan::LogicalOperator>;
+                Some(plan.add_node_at(copy, span))
+            }
+        } else {
+            None
         }
-        _ => None,
     }
 }
 

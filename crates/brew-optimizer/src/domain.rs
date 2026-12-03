@@ -30,11 +30,12 @@
 //! and the query is refused, which is the honest end rather than a plan that answers a different
 //! question.
 
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_common::{Field, LogicalType, Span, Value};
 use brew_plan::{
-    Arm, Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, Node,
+    Arm, Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind,
     NodeRef, Plan, Slice, SortKey, WindowBound, WindowExclude, WindowFrame, WindowUnit,
 };
 
@@ -71,9 +72,24 @@ use crate::walk;
 pub(crate) fn narrow(plan: &Plan, left: NodeRef, keys: &[ColumnBinding]) -> NodeRef {
     let mut at = left;
     loop {
-        let sides = match *plan.node(at) {
-            Node::CrossProduct { left, right } | Node::Join { left, right, .. } => [left, right],
-            _ => return at,
+        let sides = {
+            let matched_relation = plan.node(at);
+
+            if let Some((left, right)) = matched_relation
+                .downcast_ref::<logical::CrossProduct>()
+                .copied()
+                .map(|logical::CrossProduct { left, right }| (left, right))
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::Join>()
+                        .copied()
+                        .map(|logical::Join { left, right, .. }| (left, right))
+                })
+            {
+                [left, right]
+            } else {
+                return at;
+            }
         };
         let found = passes_through(plan, at).iter().map(|&which| sides[which]).find(|&side| {
             let there = produced(plan, side);
@@ -95,19 +111,27 @@ pub(crate) fn narrow(plan: &Plan, left: NodeRef, keys: &[ColumnBinding]) -> Node
 /// its right, which it pads with nulls the right branch never held. A right join is the mirror of
 /// that. A full join and a positional join pad both sides, so neither branch is one to walk into.
 fn passes_through(plan: &Plan, at: NodeRef) -> &'static [usize] {
-    match *plan.node(at) {
-        Node::CrossProduct { .. } => &[0, 1],
-        Node::Join { kind, .. } => match kind {
-            JoinKind::Inner => &[0, 1],
-            JoinKind::Left
-            | JoinKind::Single
-            | JoinKind::Semi
-            | JoinKind::Anti
-            | JoinKind::Mark => &[0],
-            JoinKind::Right => &[1],
-            JoinKind::Full | JoinKind::Positional => &[],
-        },
-        _ => &[],
+    {
+        let matched_relation = plan.node(at);
+
+        if matched_relation.is::<logical::CrossProduct>() {
+            &[0, 1]
+        } else if let Some(logical::Join { kind, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            match kind {
+                JoinKind::Inner => &[0, 1],
+                JoinKind::Left
+                | JoinKind::Single
+                | JoinKind::Semi
+                | JoinKind::Anti
+                | JoinKind::Mark => &[0],
+                JoinKind::Right => &[1],
+                JoinKind::Full | JoinKind::Positional => &[],
+            }
+        } else {
+            &[]
+        }
     }
 }
 
@@ -137,14 +161,15 @@ impl Outer<'_> {
     /// Whether anything in the subtree reads an outer column or a definition that carries the
     /// domain.
     fn reads(&self, plan: &Plan, at: NodeRef) -> bool {
-        if let Node::CteScan { cte, .. } = *plan.node(at)
+        if let Some(logical::CteScan { cte, .. }) =
+            (plan.node(at)).downcast_ref::<logical::CteScan>().copied()
             && self.ctes.contains(&cte)
         {
             return true;
         }
         let mut yes = false;
         walk::node_columns(plan, at, &mut |_, binding| yes |= self.tables.contains(binding.table));
-        yes || plan.node(at).children().into_iter().flatten().any(|child| self.reads(plan, child))
+        yes || plan.node(at).inputs().any(|child| self.reads(plan, child))
     }
 
     /// The same outer side with more definitions that carry the domain.
@@ -187,7 +212,7 @@ pub(crate) fn lower(
         // from further out, which is what a query in the condition of a left join that reads only
         // the left side looks like once that join is planned as a lateral, and the dependent join
         // further out is the one that answers for that column.
-        return Some(plan.add_node(Node::Join {
+        return Some(plan.add_node(logical::Join {
             left,
             right,
             kind,
@@ -202,7 +227,7 @@ pub(crate) fn lower(
     let index = walk::fresh_index(plan);
     let bindings: Vec<ColumnBinding> = keys.iter().map(|key| key.binding).collect();
     let input = narrow(plan, left, &bindings);
-    let domain = plan.add_node(Node::Aggregate { input, index, groups, aggregates });
+    let domain = plan.add_node(logical::Aggregate { input, index, groups, aggregates });
 
     let pushed =
         push(plan, right, domain, index, &keys, &Outer { tables: &outer, ctes: Vec::new() })?;
@@ -222,7 +247,7 @@ pub(crate) fn lower(
         ));
     }
     let conditions = plan.add_expr_list(&all);
-    Some(plan.add_node(Node::Join {
+    Some(plan.add_node(logical::Join {
         left,
         right: pushed.node,
         kind,
@@ -244,7 +269,7 @@ fn collect_keys(plan: &Plan, at: NodeRef, outer: &TableSet, keys: &mut Vec<Key>)
             keys.push(Key { binding, expr });
         }
     });
-    for child in plan.node(at).children().into_iter().flatten() {
+    for child in plan.node(at).inputs() {
         collect_keys(plan, child, outer, keys);
     }
 }
@@ -253,12 +278,7 @@ fn collect_keys(plan: &Plan, at: NodeRef, outer: &TableSet, keys: &mut Vec<Key>)
 pub(crate) fn correlated(plan: &Plan, at: NodeRef, outer: &TableSet) -> bool {
     let mut yes = false;
     walk::node_columns(plan, at, &mut |_, binding| yes |= outer.contains(binding.table));
-    yes || plan
-        .node(at)
-        .children()
-        .into_iter()
-        .flatten()
-        .any(|child| correlated(plan, child, outer))
+    yes || plan.node(at).inputs().any(|child| correlated(plan, child, outer))
 }
 
 /// What in a correlated subtree the push has no rule for, named the way someone wrote it.
@@ -277,38 +297,53 @@ pub(crate) fn unsupported(plan: &Plan, at: NodeRef, outer: &TableSet) -> Option<
     if !correlated(plan, at, outer) {
         return None;
     }
-    let here = match *plan.node(at) {
-        Node::Filter { .. }
-        | Node::Project { .. }
-        | Node::Aggregate { .. }
-        | Node::Distinct { .. }
-        | Node::Sort { .. }
-        | Node::Window { .. }
-        | Node::TopN { .. }
-        | Node::SetOp { .. }
-        | Node::Values { .. }
-        | Node::TableFunction { .. }
-        | Node::LateralFunction { .. }
-        | Node::CrossProduct { .. }
-        | Node::MaterializedCte { .. }
-        | Node::CteScan { .. } => None,
-        Node::RecursiveCte { key, aggregates, .. } if key.is_empty() && !aggregates.is_empty() => {
+    let here = {
+        let matched_relation = plan.node(at);
+
+        if (matched_relation.is::<logical::Filter>())
+            || (matched_relation.is::<logical::Project>())
+            || (matched_relation.is::<logical::Aggregate>())
+            || (matched_relation.is::<logical::Distinct>())
+            || (matched_relation.is::<logical::Sort>())
+            || (matched_relation.is::<logical::Window>())
+            || (matched_relation.is::<logical::TopN>())
+            || (matched_relation.is::<logical::SetOp>())
+            || (matched_relation.is::<logical::Values>())
+            || (matched_relation.is::<logical::TableFunction>())
+            || (matched_relation.is::<logical::LateralFunction>())
+            || (matched_relation.is::<logical::CrossProduct>())
+            || (matched_relation.is::<logical::MaterializedCte>())
+            || (matched_relation.is::<logical::CteScan>())
+        {
+            None
+        } else if let Some(logical::RecursiveCte { key, aggregates, .. }) =
+            matched_relation.downcast_ref::<logical::RecursiveCte>().copied()
+            && (key.is_empty() && !aggregates.is_empty())
+        {
             Some("a recursive definition with aggregates and no key".to_owned())
+        } else if matched_relation.is::<logical::RecursiveCte>() {
+            None
+        } else if matched_relation.is::<logical::LimitPercent>() {
+            Some("a LIMIT written as a percentage".to_owned())
+        } else if (matched_relation.is::<logical::Limit>())
+            || (matched_relation.is::<logical::LimitTies>())
+        {
+            None
+        } else if let Some(logical::Join { kind: JoinKind::Positional, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            Some("a positional join".to_owned())
+        } else if matched_relation.is::<logical::Join>() {
+            None
+        } else {
+            {
+                let held = matched_relation;
+                Some(format!("a {}", held.keyword()))
+            }
         }
-        Node::RecursiveCte { .. } => None,
-        Node::LimitPercent { .. } => Some("a LIMIT written as a percentage".to_owned()),
-        Node::Limit { .. } | Node::LimitTies { .. } => None,
-        Node::Join { kind: JoinKind::Positional, .. } => Some("a positional join".to_owned()),
-        Node::Join { .. } => None,
-        ref held => Some(format!("a {}", held.keyword())),
     };
-    here.map(|what| format!("{what} in a correlated subquery")).or_else(|| {
-        plan.node(at)
-            .children()
-            .into_iter()
-            .flatten()
-            .find_map(|child| unsupported(plan, child, outer))
-    })
+    here.map(|what| format!("{what} in a correlated subquery"))
+        .or_else(|| plan.node(at).inputs().find_map(|child| unsupported(plan, child, outer)))
 }
 
 /// Puts the domain under `at` and rewrites everything that read the outer row to read it instead.
@@ -324,153 +359,208 @@ fn push(
         // The bottom of the walk, and the whole point of it. This subtree asks nothing about the
         // outer row, so one evaluation of it beside every domain value is the same relation the
         // dependent join was asking for one value at a time.
-        let node = plan.add_node(Node::CrossProduct { left: domain, right: at });
+        let node = plan.add_node(logical::CrossProduct { left: domain, right: at });
         let carried = (0..keys.len())
             .map(|position| ColumnBinding::new(index, u32::try_from(position).expect("key count")))
             .collect();
         return Some(Pushed { node, keys: carried, moved: HashMap::new() });
     }
 
-    match *plan.node(at) {
-        Node::Filter { input, predicate } => {
-            let below = push(plan, input, domain, index, keys, outer)?;
-            let map = mapping(keys, &below);
-            let predicate = remap(plan, predicate, &map);
-            let node = plan.add_node(Node::Filter { input: below.node, predicate });
-            Some(Pushed { node, keys: below.keys, moved: below.moved })
-        }
-        Node::Project { input, index: at_index, exprs, names } => {
-            let below = push(plan, input, domain, index, keys, outer)?;
-            let map = mapping(keys, &below);
-            let held = plan.expr_list(exprs).to_vec();
-            let mut projected: Vec<ExprRef> =
-                held.into_iter().map(|expr| remap(plan, expr, &map)).collect();
-            let mut projected_names = plan.name_list(names).to_vec();
-            // The domain columns are added to the output rather than only read here, because the
-            // join that puts the rows back beside their outer row is above this and a projection
-            // that dropped them would leave it nothing to join on.
-            let width = projected.len();
-            let mut carried = Vec::new();
-            for (position, (key, &binding)) in keys.iter().zip(&below.keys).enumerate() {
-                let ty = plan.expr_type(key.expr).clone();
-                let span = plan.expr_span(key.expr);
-                projected.push(plan.add_expr_at(Expr::Column(binding), ty, span));
-                projected_names.push(plan.intern(&format!("__domain_{position}")));
-                carried.push(ColumnBinding::new(
-                    at_index,
-                    u32::try_from(width + position).expect("projection width"),
-                ));
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Filter { input, predicate }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            {
+                let below = push(plan, input, domain, index, keys, outer)?;
+                let map = mapping(keys, &below);
+                let predicate = remap(plan, predicate, &map);
+                let node = plan.add_node(logical::Filter { input: below.node, predicate });
+                Some(Pushed { node, keys: below.keys, moved: below.moved })
             }
-            let exprs = plan.add_expr_list(&projected);
-            let names = plan.add_name_list(&projected_names);
-            let node =
-                plan.add_node(Node::Project { input: below.node, index: at_index, exprs, names });
-            // A projection's output is its own index, so nothing above it reads what was under it
-            // and the map from below is finished with here.
-            Some(Pushed { node, keys: carried, moved: HashMap::new() })
-        }
-        Node::Aggregate { input, index: at_index, groups, aggregates } => {
-            let below = push(plan, input, domain, index, keys, outer)?;
-            aggregate(plan, below, at_index, groups, aggregates, domain, index, keys)
-        }
-        Node::Distinct { input, on } => {
-            let below = push(plan, input, domain, index, keys, outer)?;
-            let map = mapping(keys, &below);
-            // A plain `DISTINCT` is over the whole row, and the domain columns are part of the row
-            // now, so two rows that came from different domain values are already two rows. A
-            // `DISTINCT ON` names its columns and the domain columns have to be named with them.
-            let on = if on.is_empty() {
-                on
-            } else {
-                let held = plan.expr_list(on).to_vec();
-                let mut kept: Vec<ExprRef> =
+        } else if let Some(logical::Project { input, index: at_index, exprs, names }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            {
+                let below = push(plan, input, domain, index, keys, outer)?;
+                let map = mapping(keys, &below);
+                let held = plan.expr_list(exprs).to_vec();
+                let mut projected: Vec<ExprRef> =
                     held.into_iter().map(|expr| remap(plan, expr, &map)).collect();
+                let mut projected_names = plan.name_list(names).to_vec();
+                // The domain columns are added to the output rather than only read here, because the
+                // join that puts the rows back beside their outer row is above this and a projection
+                // that dropped them would leave it nothing to join on.
+                let width = projected.len();
+                let mut carried = Vec::new();
+                for (position, (key, &binding)) in keys.iter().zip(&below.keys).enumerate() {
+                    let ty = plan.expr_type(key.expr).clone();
+                    let span = plan.expr_span(key.expr);
+                    projected.push(plan.add_expr_at(Expr::Column(binding), ty, span));
+                    projected_names.push(plan.intern(&format!("__domain_{position}")));
+                    carried.push(ColumnBinding::new(
+                        at_index,
+                        u32::try_from(width + position).expect("projection width"),
+                    ));
+                }
+                let exprs = plan.add_expr_list(&projected);
+                let names = plan.add_name_list(&projected_names);
+                let node = plan.add_node(logical::Project {
+                    input: below.node,
+                    index: at_index,
+                    exprs,
+                    names,
+                });
+                // A projection's output is its own index, so nothing above it reads what was under it
+                // and the map from below is finished with here.
+                Some(Pushed { node, keys: carried, moved: HashMap::new() })
+            }
+        } else if let Some(logical::Aggregate { input, index: at_index, groups, aggregates }) =
+            matched_relation.downcast_ref::<logical::Aggregate>().copied()
+        {
+            {
+                let below = push(plan, input, domain, index, keys, outer)?;
+                aggregate(plan, below, at_index, groups, aggregates, domain, index, keys)
+            }
+        } else if let Some(logical::Distinct { input, on }) =
+            matched_relation.downcast_ref::<logical::Distinct>().copied()
+        {
+            {
+                let below = push(plan, input, domain, index, keys, outer)?;
+                let map = mapping(keys, &below);
+                // A plain `DISTINCT` is over the whole row, and the domain columns are part of the row
+                // now, so two rows that came from different domain values are already two rows. A
+                // `DISTINCT ON` names its columns and the domain columns have to be named with them.
+                let on = if on.is_empty() {
+                    on
+                } else {
+                    let held = plan.expr_list(on).to_vec();
+                    let mut kept: Vec<ExprRef> =
+                        held.into_iter().map(|expr| remap(plan, expr, &map)).collect();
+                    for (key, &binding) in keys.iter().zip(&below.keys) {
+                        let ty = plan.expr_type(key.expr).clone();
+                        let span = plan.expr_span(key.expr);
+                        kept.push(plan.add_expr_at(Expr::Column(binding), ty, span));
+                    }
+                    plan.add_expr_list(&kept)
+                };
+                let node = plan.add_node(logical::Distinct { input: below.node, on });
+                Some(Pushed { node, keys: below.keys, moved: below.moved })
+            }
+        } else if let Some(logical::Sort { input, keys: order }) =
+            matched_relation.downcast_ref::<logical::Sort>().copied()
+        {
+            {
+                let below = push(plan, input, domain, index, keys, outer)?;
+                let map = mapping(keys, &below);
+                // The domain columns sort first, which keeps each domain value's rows together and in
+                // the order the query wrote. One sort of everything rather than a sort per value.
+                let mut ordering: Vec<SortKey> = Vec::new();
                 for (key, &binding) in keys.iter().zip(&below.keys) {
                     let ty = plan.expr_type(key.expr).clone();
                     let span = plan.expr_span(key.expr);
-                    kept.push(plan.add_expr_at(Expr::Column(binding), ty, span));
+                    let expr = plan.add_expr_at(Expr::Column(binding), ty, span);
+                    ordering.push(SortKey { expr, descending: false, nulls_first: false });
                 }
-                plan.add_expr_list(&kept)
-            };
-            let node = plan.add_node(Node::Distinct { input: below.node, on });
-            Some(Pushed { node, keys: below.keys, moved: below.moved })
-        }
-        Node::Sort { input, keys: order } => {
-            let below = push(plan, input, domain, index, keys, outer)?;
-            let map = mapping(keys, &below);
-            // The domain columns sort first, which keeps each domain value's rows together and in
-            // the order the query wrote. One sort of everything rather than a sort per value.
-            let mut ordering: Vec<SortKey> = Vec::new();
-            for (key, &binding) in keys.iter().zip(&below.keys) {
-                let ty = plan.expr_type(key.expr).clone();
-                let span = plan.expr_span(key.expr);
-                let expr = plan.add_expr_at(Expr::Column(binding), ty, span);
-                ordering.push(SortKey { expr, descending: false, nulls_first: false });
+                for key in plan.sort_key_list(order).to_vec() {
+                    let expr = remap(plan, key.expr, &map);
+                    ordering.push(SortKey { expr, ..key });
+                }
+                let order = plan.add_sort_keys(&ordering);
+                let node = plan.add_node(logical::Sort { input: below.node, keys: order });
+                Some(Pushed { node, keys: below.keys, moved: below.moved })
             }
-            for key in plan.sort_key_list(order).to_vec() {
-                let expr = remap(plan, key.expr, &map);
-                ordering.push(SortKey { expr, ..key });
+        } else if let Some(logical::Window {
+            input,
+            index: at_index,
+            partition,
+            order,
+            frame,
+            expressions,
+        }) = matched_relation.downcast_ref::<logical::Window>().copied()
+        {
+            {
+                let below = push(plan, input, domain, index, keys, outer)?;
+                window(plan, below, at_index, partition, order, frame, expressions, keys)
             }
-            let order = plan.add_sort_keys(&ordering);
-            let node = plan.add_node(Node::Sort { input: below.node, keys: order });
-            Some(Pushed { node, keys: below.keys, moved: below.moved })
-        }
-        Node::Window { input, index: at_index, partition, order, frame, expressions } => {
-            let below = push(plan, input, domain, index, keys, outer)?;
-            window(plan, below, at_index, partition, order, frame, expressions, keys)
-        }
+        } else
         // What replaces a limit down here is a row number per domain value compared against the
         // count. A count that is not a number reads a column, often the outer row's, which the
         // domain carries now, so each domain value is compared against its own count.
-        Node::Limit { input, count, offset } => {
-            let below = push(plan, input, domain, index, keys, outer)?;
-            let (count, offset) = ends(plan, count, offset, &mapping(keys, &below));
-            limited(plan, below, None, count, offset, false, keys)
-        }
-        Node::LimitTies { input, keys: order, count, offset } => {
-            let below = push(plan, input, domain, index, keys, outer)?;
-            let (count, offset) = ends(plan, count, offset, &mapping(keys, &below));
-            limited(plan, below, Some(order), count, offset, true, keys)
-        }
+        if let Some(logical::Limit { input, count, offset }) =
+            matched_relation.downcast_ref::<logical::Limit>().copied()
+        {
+            {
+                let below = push(plan, input, domain, index, keys, outer)?;
+                let (count, offset) = ends(plan, count, offset, &mapping(keys, &below));
+                limited(plan, below, None, count, offset, false, keys)
+            }
+        } else if let Some(logical::LimitTies { input, keys: order, count, offset }) =
+            matched_relation.downcast_ref::<logical::LimitTies>().copied()
+        {
+            {
+                let below = push(plan, input, domain, index, keys, outer)?;
+                let (count, offset) = ends(plan, count, offset, &mapping(keys, &below));
+                limited(plan, below, Some(order), count, offset, true, keys)
+            }
+        } else
         // A share cannot be pushed the way a row count can. Crossing the input with the domain
         // makes it as many times longer as there are domain values, and a fixed share of the long
         // input is not the share each value would have got on its own.
-        Node::LimitPercent { .. } => None,
-        Node::TopN { input, keys: order, count, offset } => {
-            let below = push(plan, input, domain, index, keys, outer)?;
-            let (count, offset) = (Some(End::Rows(count)), End::Rows(offset));
-            limited(plan, below, Some(order), count, offset, false, keys)
-        }
-        Node::SetOp { left, right, kind, all, index: at_index } => {
-            let width = walk::outputs(plan, left)?.len();
-            if width != walk::outputs(plan, right)?.len() {
-                return None;
+        if matched_relation.is::<logical::LimitPercent>() {
+            None
+        } else if let Some(logical::TopN { input, keys: order, count, offset }) =
+            matched_relation.downcast_ref::<logical::TopN>().copied()
+        {
+            {
+                let below = push(plan, input, domain, index, keys, outer)?;
+                let (count, offset) = (Some(End::Rows(count)), End::Rows(offset));
+                limited(plan, below, Some(order), count, offset, false, keys)
             }
-            let one = branch(plan, left, domain, index, keys, outer, None)?;
-            let other = branch(plan, right, domain, index, keys, outer, None)?;
-            let node =
-                plan.add_node(Node::SetOp { left: one, right: other, kind, all, index: at_index });
-            let carried = (0..keys.len())
-                .map(|position| {
-                    ColumnBinding::new(
-                        at_index,
-                        u32::try_from(width + position).expect("branch width"),
-                    )
-                })
-                .collect();
-            Some(Pushed { node, keys: carried, moved: HashMap::new() })
-        }
-        Node::Values { index: at_index, columns, rows } => {
+        } else if let Some(logical::SetOp { left, right, kind, all, index: at_index }) =
+            matched_relation.downcast_ref::<logical::SetOp>().copied()
+        {
+            {
+                let width = walk::outputs(plan, left)?.len();
+                if width != walk::outputs(plan, right)?.len() {
+                    return None;
+                }
+                let one = branch(plan, left, domain, index, keys, outer, None)?;
+                let other = branch(plan, right, domain, index, keys, outer, None)?;
+                let node = plan.add_node(logical::SetOp {
+                    left: one,
+                    right: other,
+                    kind,
+                    all,
+                    index: at_index,
+                });
+                let carried = (0..keys.len())
+                    .map(|position| {
+                        ColumnBinding::new(
+                            at_index,
+                            u32::try_from(width + position).expect("branch width"),
+                        )
+                    })
+                    .collect();
+                Some(Pushed { node, keys: carried, moved: HashMap::new() })
+            }
+        } else if let Some(logical::Values { index: at_index, columns, rows }) =
+            matched_relation.downcast_ref::<logical::Values>().copied()
+        {
             values(plan, at_index, columns, rows, domain, index, keys)
-        }
-        Node::MaterializedCte { .. } | Node::CteScan { .. } | Node::RecursiveCte { .. } => {
+        } else if (matched_relation.is::<logical::MaterializedCte>())
+            || (matched_relation.is::<logical::CteScan>())
+            || (matched_relation.is::<logical::RecursiveCte>())
+        {
             held(plan, at, domain, index, keys, outer)
-        }
-        Node::TableFunction { .. } => lateral(plan, at, domain, index, keys),
+        } else if matched_relation.is::<logical::TableFunction>() {
+            lateral(plan, at, domain, index, keys)
+        } else
         // The call is made once per row of its input, so the domain goes under the input and the
         // arguments read the domain columns that the input carries up. The columns of the call
         // are put after the row it was given, so the carried columns stay where they were.
-        Node::LateralFunction {
+        if let Some(logical::LateralFunction {
             input,
             index: at_index,
             function,
@@ -479,30 +569,35 @@ fn push(
             settings,
             columns,
             ordinality,
-        } => {
-            let below = push(plan, input, domain, index, keys, outer)?;
-            let map = mapping(keys, &below);
-            let held = plan.expr_list(args).to_vec();
-            let rewritten: Vec<ExprRef> =
-                held.into_iter().map(|expr| remap(plan, expr, &map)).collect();
-            let args = plan.add_expr_list(&rewritten);
-            let node = plan.add_node(Node::LateralFunction {
-                input: below.node,
-                index: at_index,
-                function,
-                args,
-                options,
-                settings,
-                columns,
-                ordinality,
-            });
-            Some(Pushed { node, keys: below.keys, moved: below.moved })
-        }
-        Node::CrossProduct { left, right } => {
-            let empty = plan.add_expr_list(&[]);
-            sides(plan, left, right, JoinKind::Inner, empty, domain, index, keys, outer)
-        }
-        Node::Join {
+        }) = matched_relation.downcast_ref::<logical::LateralFunction>().copied()
+        {
+            {
+                let below = push(plan, input, domain, index, keys, outer)?;
+                let map = mapping(keys, &below);
+                let held = plan.expr_list(args).to_vec();
+                let rewritten: Vec<ExprRef> =
+                    held.into_iter().map(|expr| remap(plan, expr, &map)).collect();
+                let args = plan.add_expr_list(&rewritten);
+                let node = plan.add_node(logical::LateralFunction {
+                    input: below.node,
+                    index: at_index,
+                    function,
+                    args,
+                    options,
+                    settings,
+                    columns,
+                    ordinality,
+                });
+                Some(Pushed { node, keys: below.keys, moved: below.moved })
+            }
+        } else if let Some(logical::CrossProduct { left, right }) =
+            matched_relation.downcast_ref::<logical::CrossProduct>().copied()
+        {
+            {
+                let empty = plan.add_expr_list(&[]);
+                sides(plan, left, right, JoinKind::Inner, empty, domain, index, keys, outer)
+            }
+        } else if let Some(logical::Join {
             left,
             right,
             kind:
@@ -513,19 +608,25 @@ fn push(
                 | JoinKind::Single),
             conditions,
             ..
-        } => sides(plan, left, right, kind, conditions, domain, index, keys, outer),
-        Node::Join {
+        }) = matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            sides(plan, left, right, kind, conditions, domain, index, keys, outer)
+        } else if let Some(logical::Join {
             left,
             right,
             kind: kind @ (JoinKind::Semi | JoinKind::Anti | JoinKind::Mark),
             conditions,
             ..
-        } => filtering(plan, left, right, kind, conditions, domain, index, keys, outer),
-        // A positional join is what is left out. It pairs the nth row of one side with the nth row
-        // of the other, and crossing either side with the domain changes what the nth row is. The
-        // reference binary refuses this as well rather than answering it, so a query written this
-        // way is refused by both and there is nothing here to be compatible with.
-        _ => None,
+        }) = matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            filtering(plan, left, right, kind, conditions, domain, index, keys, outer)
+        } else {
+            // A positional join is what is left out. It pairs the nth row of one side with the nth row
+            // of the other, and crossing either side with the domain changes what the nth row is. The
+            // reference binary refuses this as well rather than answering it, so a query written this
+            // way is refused by both and there is nothing here to be compatible with.
+            None
+        }
     }
 }
 
@@ -542,53 +643,61 @@ fn held(
     keys: &[Key],
     outer: &Outer<'_>,
 ) -> Option<Pushed> {
-    match *plan.node(at) {
-        Node::MaterializedCte { definition, body, name, cte, columns } => {
-            if !outer.reads(plan, definition) {
-                // The definition is the same rows for every outer row, so it is held once as it
-                // is and only the body is about the outer row.
-                let below = push(plan, body, domain, index, keys, outer)?;
-                let node = plan.add_node(Node::MaterializedCte {
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::MaterializedCte { definition, body, name, cte, columns }) =
+            matched_relation.downcast_ref::<logical::MaterializedCte>().copied()
+        {
+            {
+                if !outer.reads(plan, definition) {
+                    // The definition is the same rows for every outer row, so it is held once as it
+                    // is and only the body is about the outer row.
+                    let below = push(plan, body, domain, index, keys, outer)?;
+                    let node = plan.add_node(logical::MaterializedCte {
+                        definition,
+                        body: below.node,
+                        name,
+                        cte,
+                        columns,
+                    });
+                    return Some(Pushed { node, keys: below.keys, moved: below.moved });
+                }
+                // A recursive definition puts the domain behind its own columns itself, and it has to
+                // stay the definition rather than move under a projection, because the executor runs
+                // the rounds from the node it finds there.
+                let definition = if (plan.node(definition)).is::<logical::RecursiveCte>() {
+                    push(plan, definition, domain, index, keys, outer)?.node
+                } else {
+                    branch(plan, definition, domain, index, keys, outer, None)?
+                };
+                let columns = carried_fields(plan, columns, keys);
+                let below = push(plan, body, domain, index, keys, &outer.carrying(&[cte]))?;
+                let node = plan.add_node(logical::MaterializedCte {
                     definition,
                     body: below.node,
                     name,
                     cte,
                     columns,
                 });
-                return Some(Pushed { node, keys: below.keys, moved: below.moved });
+                Some(Pushed { node, keys: below.keys, moved: below.moved })
             }
-            // A recursive definition puts the domain behind its own columns itself, and it has to
-            // stay the definition rather than move under a projection, because the executor runs
-            // the rounds from the node it finds there.
-            let definition = if matches!(plan.node(definition), Node::RecursiveCte { .. }) {
-                push(plan, definition, domain, index, keys, outer)?.node
-            } else {
-                branch(plan, definition, domain, index, keys, outer, None)?
-            };
-            let columns = carried_fields(plan, columns, keys);
-            let below = push(plan, body, domain, index, keys, &outer.carrying(&[cte]))?;
-            let node = plan.add_node(Node::MaterializedCte {
-                definition,
-                body: below.node,
-                name,
-                cte,
-                columns,
-            });
-            Some(Pushed { node, keys: below.keys, moved: below.moved })
-        }
-        Node::CteScan { index: at_index, cte, name, columns } => {
-            // Only a read of a definition the domain was pushed into gets here, since a read of any
-            // other one reads no outer column and was crossed with the domain above. The rows it
-            // reads already carry the domain columns behind their own, so it says so and is where
-            // the domain comes from for everything above it.
-            let width = plan.field_list(columns).len();
-            let columns = carried_fields(plan, columns, keys);
-            let node = plan.add_node(Node::CteScan { index: at_index, cte, name, columns });
-            let carried =
-                (0..keys.len()).map(|position| self::at(at_index, width + position)).collect();
-            Some(Pushed { node, keys: carried, moved: HashMap::new() })
-        }
-        Node::RecursiveCte {
+        } else if let Some(logical::CteScan { index: at_index, cte, name, columns }) =
+            matched_relation.downcast_ref::<logical::CteScan>().copied()
+        {
+            {
+                // Only a read of a definition the domain was pushed into gets here, since a read of any
+                // other one reads no outer column and was crossed with the domain above. The rows it
+                // reads already carry the domain columns behind their own, so it says so and is where
+                // the domain comes from for everything above it.
+                let width = plan.field_list(columns).len();
+                let columns = carried_fields(plan, columns, keys);
+                let node = plan.add_node(logical::CteScan { index: at_index, cte, name, columns });
+                let carried =
+                    (0..keys.len()).map(|position| self::at(at_index, width + position)).collect();
+                Some(Pushed { node, keys: carried, moved: HashMap::new() })
+            }
+        } else if let Some(logical::RecursiveCte {
             anchor,
             recursive,
             index: at_index,
@@ -601,51 +710,55 @@ fn held(
             aggregates,
             folds,
             ..
-        } => {
-            // The rounds run once for every outer row at the same time. The anchor gives each of
-            // its rows the outer row it belongs to, every round reads the rows the one before made
-            // with that outer row still on them, and so whatever a round makes is about the outer
-            // row it read. A row is told apart from another by the domain columns as well as its
-            // own, which keeps a `UNION` from merging two outer rows' answers, and for the same
-            // reason a key gains the domain columns, so each outer row has a table of its own.
-            if key.is_empty() && !aggregates.is_empty() {
-                return None;
+        }) = matched_relation.downcast_ref::<logical::RecursiveCte>().copied()
+        {
+            {
+                // The rounds run once for every outer row at the same time. The anchor gives each of
+                // its rows the outer row it belongs to, every round reads the rows the one before made
+                // with that outer row still on them, and so whatever a round makes is about the outer
+                // row it read. A row is told apart from another by the domain columns as well as its
+                // own, which keeps a `UNION` from merging two outer rows' answers, and for the same
+                // reason a key gains the domain columns, so each outer row has a table of its own.
+                if key.is_empty() && !aggregates.is_empty() {
+                    return None;
+                }
+                let width = plan.field_list(columns).len();
+                let anchor = branch(plan, anchor, domain, index, keys, outer, Some(width))?;
+                let inside = outer.carrying(&[cte, recurring]);
+                let recursive = branch(plan, recursive, domain, index, keys, &inside, Some(width))?;
+                let columns = carried_fields(plan, columns, keys);
+                let key = if key.is_empty() {
+                    key
+                } else {
+                    let mut positions = plan.position_list(key).to_vec();
+                    positions.extend((0..keys.len()).map(|position| {
+                        u32::try_from(width + position).expect("a column count fits in a u32")
+                    }));
+                    plan.add_positions(&positions)
+                };
+                let node = plan.add_node(logical::RecursiveCte {
+                    anchor,
+                    recursive,
+                    index: at_index,
+                    cte,
+                    name,
+                    all,
+                    columns,
+                    recurring,
+                    key,
+                    aggregates,
+                    folds,
+                    // A bound counts the rows of one outer row, and here every outer row's rows are
+                    // produced together.
+                    wanted: None,
+                });
+                let carried =
+                    (0..keys.len()).map(|position| self::at(at_index, width + position)).collect();
+                Some(Pushed { node, keys: carried, moved: HashMap::new() })
             }
-            let width = plan.field_list(columns).len();
-            let anchor = branch(plan, anchor, domain, index, keys, outer, Some(width))?;
-            let inside = outer.carrying(&[cte, recurring]);
-            let recursive = branch(plan, recursive, domain, index, keys, &inside, Some(width))?;
-            let columns = carried_fields(plan, columns, keys);
-            let key = if key.is_empty() {
-                key
-            } else {
-                let mut positions = plan.position_list(key).to_vec();
-                positions.extend((0..keys.len()).map(|position| {
-                    u32::try_from(width + position).expect("a column count fits in a u32")
-                }));
-                plan.add_positions(&positions)
-            };
-            let node = plan.add_node(Node::RecursiveCte {
-                anchor,
-                recursive,
-                index: at_index,
-                cte,
-                name,
-                all,
-                columns,
-                recurring,
-                key,
-                aggregates,
-                folds,
-                // A bound counts the rows of one outer row, and here every outer row's rows are
-                // produced together.
-                wanted: None,
-            });
-            let carried =
-                (0..keys.len()).map(|position| self::at(at_index, width + position)).collect();
-            Some(Pushed { node, keys: carried, moved: HashMap::new() })
+        } else {
+            None
         }
-        _ => None,
     }
 }
 
@@ -712,7 +825,7 @@ fn window(
     let rewritten: Vec<ExprRef> = held.into_iter().map(|expr| remap(plan, expr, &map)).collect();
     let expressions = plan.add_expr_list(&rewritten);
 
-    let node = plan.add_node(Node::Window {
+    let node = plan.add_node(logical::Window {
         input: below.node,
         index: at_index,
         partition,
@@ -788,7 +901,7 @@ fn branch(
     let exprs = plan.add_expr_list(&projected);
     let names = plan.add_name_list(&named);
     let at_index = walk::fresh_index(plan);
-    Some(plan.add_node(Node::Project { input: below.node, index: at_index, exprs, names }))
+    Some(plan.add_node(logical::Project { input: below.node, index: at_index, exprs, names }))
 }
 
 /// A limit or a top N inside a correlated subquery, which is a limit per outer row.
@@ -875,7 +988,7 @@ fn limited(
     }
     let expressions = plan.add_expr_list(&calls);
     let at_index = walk::fresh_index(plan);
-    let node = plan.add_node(Node::Window {
+    let node = plan.add_node(logical::Window {
         input: below.node,
         index: at_index,
         partition,
@@ -965,7 +1078,7 @@ fn limited(
             )
         }
     };
-    let node = plan.add_node(Node::Filter { input: node, predicate });
+    let node = plan.add_node(logical::Filter { input: node, predicate });
     Some(Pushed { node, keys: below.keys, moved: below.moved })
 }
 
@@ -1079,8 +1192,8 @@ fn values(
         let field = Field { name: "__row".to_string(), ty: counter.clone(), not_null: true };
         let named = plan.add_fields(&[field]);
         let table = walk::fresh_index(plan);
-        let source = plan.add_node(Node::Values { index: table, columns: named, rows: counted });
-        let input = plan.add_node(Node::CrossProduct { left: domain, right: source });
+        let source = plan.add_node(logical::Values { index: table, columns: named, rows: counted });
+        let input = plan.add_node(logical::CrossProduct { left: domain, right: source });
         let which = plan.add_expr_at(Expr::Column(ColumnBinding::new(table, 0)), counter, span);
         let mut chosen = Vec::new();
         for (column, field) in fields.iter().enumerate() {
@@ -1124,7 +1237,7 @@ fn values(
     }
     let exprs = plan.add_expr_list(&projected);
     let names = plan.add_name_list(&names);
-    let node = plan.add_node(Node::Project { input, index: at_index, exprs, names });
+    let node = plan.add_node(logical::Project { input, index: at_index, exprs, names });
     Some(Pushed { node, keys: carried, moved: HashMap::new() })
 }
 
@@ -1136,7 +1249,7 @@ fn values(
 /// that says the same thing either, because how many rows a call makes depends on what the arguments
 /// come to.
 ///
-/// So the domain becomes the input and the node becomes a [`Node::LateralFunction`], which is the
+/// So the domain becomes the input and the node becomes a [`brew_plan::LateralFunction`], which is the
 /// same call made once per row of what is underneath it. That is one call per distinct value of the
 /// correlated columns, which is what every other rule here also gives, and not one call per outer
 /// row.
@@ -1151,7 +1264,7 @@ fn lateral(
     index: u32,
     keys: &[Key],
 ) -> Option<Pushed> {
-    let Node::TableFunction {
+    let logical::TableFunction {
         index: at_index,
         function,
         args,
@@ -1159,10 +1272,7 @@ fn lateral(
         settings,
         columns,
         ordinality,
-    } = *plan.node(call)
-    else {
-        return None;
-    };
+    } = (plan.node(call)).downcast_ref::<logical::TableFunction>().copied()?;
     // The outer references read the domain straight rather than something a lower operator carried,
     // because there is no lower operator. Nothing else is moved for the same reason.
     let mut map = HashMap::new();
@@ -1173,7 +1283,7 @@ fn lateral(
     let held = plan.expr_list(args).to_vec();
     let rewritten: Vec<ExprRef> = held.into_iter().map(|expr| remap(plan, expr, &map)).collect();
     let args = plan.add_expr_list(&rewritten);
-    let node = plan.add_node(Node::LateralFunction {
+    let node = plan.add_node(logical::LateralFunction {
         input: domain,
         index: at_index,
         function,
@@ -1244,7 +1354,7 @@ fn aggregate(
         }
         let groups = plan.add_expr_list(&grouped);
         let aggregates = plan.add_expr_list(&calls);
-        let node = plan.add_node(Node::Aggregate {
+        let node = plan.add_node(logical::Aggregate {
             input: below.node,
             index: at_index,
             groups,
@@ -1259,7 +1369,7 @@ fn aggregate(
     let groups = plan.add_expr_list(&grouped);
     let aggregates = plan.add_expr_list(&calls);
     let node =
-        plan.add_node(Node::Aggregate { input: below.node, index: inner, groups, aggregates });
+        plan.add_node(logical::Aggregate { input: below.node, index: inner, groups, aggregates });
 
     // A marker that says this row came from the aggregate rather than from the padding the left join
     // does, which is what tells a count of no rows apart from a count that has not happened.
@@ -1285,7 +1395,7 @@ fn aggregate(
     carried_names.push(plan.intern("__present"));
     let exprs = plan.add_expr_list(&carried_exprs);
     let names = plan.add_name_list(&carried_names);
-    let answered = plan.add_node(Node::Project { input: node, index: marker, exprs, names });
+    let answered = plan.add_node(logical::Project { input: node, index: marker, exprs, names });
 
     let mut conditions = Vec::new();
     for (position, key) in keys.iter().enumerate() {
@@ -1301,7 +1411,7 @@ fn aggregate(
         ));
     }
     let conditions = plan.add_expr_list(&conditions);
-    let filled = plan.add_node(Node::Join {
+    let filled = plan.add_node(logical::Join {
         left: domain,
         right: answered,
         kind: JoinKind::Left,
@@ -1354,7 +1464,7 @@ fn aggregate(
     }
     let exprs = plan.add_expr_list(&repaired);
     let names = plan.add_name_list(&repaired_names);
-    let node = plan.add_node(Node::Project { input: filled, index: at_index, exprs, names });
+    let node = plan.add_node(logical::Project { input: filled, index: at_index, exprs, names });
     Some(Pushed { node, keys: repaired_keys, moved: HashMap::new() })
 }
 
@@ -1455,7 +1565,7 @@ fn sides(
     }
 
     let conditions = plan.add_expr_list(&all);
-    let node = plan.add_node(Node::Join {
+    let node = plan.add_node(logical::Join {
         left: first.as_ref().map_or(left, |one| one.node),
         right: second.as_ref().map_or(right, |other| other.node),
         kind,
@@ -1545,7 +1655,7 @@ fn filtering(
     }
 
     let conditions = plan.add_expr_list(&all);
-    let node = plan.add_node(Node::Join {
+    let node = plan.add_node(logical::Join {
         left: first.node,
         right: second.as_ref().map_or(right, |other| other.node),
         kind,
@@ -1576,11 +1686,10 @@ fn filtering(
 /// the price of being able to name the two copies apart, and it is bounded by the number of distinct
 /// outer values rather than by the number of outer rows.
 fn twin(plan: &mut Plan, domain: NodeRef) -> Option<(NodeRef, u32)> {
-    let Node::Aggregate { input, groups, aggregates, .. } = *plan.node(domain) else {
-        return None;
-    };
+    let logical::Aggregate { input, groups, aggregates, .. } =
+        (plan.node(domain)).downcast_ref::<logical::Aggregate>().copied()?;
     let index = walk::fresh_index(plan);
-    Some((plan.add_node(Node::Aggregate { input, index, groups, aggregates }), index))
+    Some((plan.add_node(logical::Aggregate { input, index, groups, aggregates }), index))
 }
 
 /// Whichever copy of the domain a full join left filled in, as a column of its own.
@@ -1659,7 +1768,7 @@ fn either(
 
     let exprs = plan.add_expr_list(&exprs);
     let names = plan.add_name_list(&names);
-    let node = plan.add_node(Node::Project { input: node, index: at_index, exprs, names });
+    let node = plan.add_node(logical::Project { input: node, index: at_index, exprs, names });
     Some(Pushed { node, keys: carried, moved: told })
 }
 

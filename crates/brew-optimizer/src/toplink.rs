@@ -51,7 +51,8 @@
 
 use brew_common::Result;
 use brew_common::rules::Rule;
-use brew_plan::{Expr, JoinKind, Node, NodeRef, Plan, SortKey};
+use brew_plan as logical;
+use brew_plan::{Expr, JoinKind, NodeRef, Plan, SortKey};
 
 use crate::eliminate::{equated_pair, indices, verified};
 use crate::pass::{Context, Pass};
@@ -73,16 +74,15 @@ impl Pass for TopNThroughLinks {
         let mut changed = false;
         let root = plan.root();
         let rebuilt = walk::restack(plan, root, &mut changed, &mut |plan, at| {
-            let Node::TopN { input, keys, count, offset } = *plan.node(at) else {
-                return None;
-            };
+            let logical::TopN { input, keys, count, offset } =
+                (plan.node(at)).downcast_ref::<logical::TopN>().copied()?;
             let held = count.checked_add(offset)?;
             let keys = plan.sort_key_list(keys).to_vec();
             let Lowered::Crossed(lowered) = lower(plan, input, &keys, held, context) else {
                 return None;
             };
-            let mut node = plan.node(at).clone();
-            walk::replace_children(&mut node, &[lowered]);
+            let mut node = plan.node(at).snapshot();
+            walk::replace_children(node.as_mut(), &[lowered]);
             let span = plan.node_span(at);
             Some(plan.add_node_at(node, span))
         });
@@ -105,48 +105,60 @@ enum Lowered {
 
 /// The subtree under `at` with a top N of `held` rows on `keys` put below the joins it can cross.
 fn lower(plan: &mut Plan, at: NodeRef, keys: &[SortKey], held: u64, context: &Context) -> Lowered {
-    let rebuilt = match *plan.node(at) {
-        Node::Project { input, index, exprs, .. } => {
-            let Some(below) = forwarded(plan, keys, index, exprs) else {
-                return Lowered::Stuck;
-            };
-            match lower(plan, input, &below, held, context) {
-                Lowered::Crossed(lowered) => vec![lowered],
-                other => return other,
+    let rebuilt = {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Project { input, index, exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            {
+                let Some(below) = forwarded(plan, keys, index, exprs) else {
+                    return Lowered::Stuck;
+                };
+                match lower(plan, input, &below, held, context) {
+                    Lowered::Crossed(lowered) => vec![lowered],
+                    other => return other,
+                }
             }
+        } else if let Some(logical::Join {
+            left, right, kind: JoinKind::Inner, conditions, ..
+        }) = matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            {
+                let Some(pair) = equated_pair(plan, conditions) else {
+                    return Lowered::Stuck;
+                };
+                let Some((child, parent)) =
+                    [(left, right), (right, left)].into_iter().find(|&(child, parent)| {
+                        reads_only(plan, keys, child)
+                            && verified(plan, child, parent, pair, context)
+                    })
+                else {
+                    return Lowered::Stuck;
+                };
+                let lowered = match lower(plan, child, keys, held, context) {
+                    Lowered::Crossed(lowered) => lowered,
+                    Lowered::Done => return Lowered::Done,
+                    Lowered::Stuck if { (plan.node(child)).is::<logical::TopN>() } => {
+                        return Lowered::Done;
+                    }
+                    Lowered::Stuck => {
+                        let keys = plan.add_sort_keys(keys);
+                        let span = plan.node_span(child);
+                        plan.add_node_at(
+                            logical::TopN { input: child, keys, count: held, offset: 0 },
+                            span,
+                        )
+                    }
+                };
+                if child == left { vec![lowered, parent] } else { vec![parent, lowered] }
+            }
+        } else {
+            return Lowered::Stuck;
         }
-        Node::Join { left, right, kind: JoinKind::Inner, conditions, .. } => {
-            let Some(pair) = equated_pair(plan, conditions) else {
-                return Lowered::Stuck;
-            };
-            let Some((child, parent)) =
-                [(left, right), (right, left)].into_iter().find(|&(child, parent)| {
-                    reads_only(plan, keys, child) && verified(plan, child, parent, pair, context)
-                })
-            else {
-                return Lowered::Stuck;
-            };
-            let lowered = match lower(plan, child, keys, held, context) {
-                Lowered::Crossed(lowered) => lowered,
-                Lowered::Done => return Lowered::Done,
-                Lowered::Stuck if matches!(plan.node(child), Node::TopN { .. }) => {
-                    return Lowered::Done;
-                }
-                Lowered::Stuck => {
-                    let keys = plan.add_sort_keys(keys);
-                    let span = plan.node_span(child);
-                    plan.add_node_at(
-                        Node::TopN { input: child, keys, count: held, offset: 0 },
-                        span,
-                    )
-                }
-            };
-            if child == left { vec![lowered, parent] } else { vec![parent, lowered] }
-        }
-        _ => return Lowered::Stuck,
     };
-    let mut node = plan.node(at).clone();
-    walk::replace_children(&mut node, &rebuilt);
+    let mut node = plan.node(at).snapshot();
+    walk::replace_children(node.as_mut(), &rebuilt);
     let span = plan.node_span(at);
     Lowered::Crossed(plan.add_node_at(node, span))
 }

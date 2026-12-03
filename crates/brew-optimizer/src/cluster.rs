@@ -66,9 +66,10 @@
 
 use brew_common::rules::Rule;
 use brew_common::{LogicalType, Result};
+use brew_plan as logical;
 use brew_plan::{
-    BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, Node, NodeRef,
-    Plan, Slice,
+    BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef, Plan,
+    Slice,
 };
 
 use crate::estimate::Facts;
@@ -109,7 +110,9 @@ fn cluster(plan: &mut Plan, links: &[Linked], stats: &Facts) {
     }
     let mut found = Vec::new();
     for node in top_down(plan) {
-        let Node::Aggregate { input, index, groups, .. } = *plan.node(node) else {
+        let Some(logical::Aggregate { input, index, groups, .. }) =
+            (plan.node(node)).downcast_ref::<logical::Aggregate>().copied()
+        else {
             continue;
         };
         let &[key] = plan.expr_list(groups) else { continue };
@@ -150,41 +153,59 @@ fn sorted(
     depth: u32,
 ) -> Option<Run> {
     let depth = depth.checked_sub(1)?;
-    match *plan.node(node) {
-        Node::Filter { input, .. } => sorted(plan, input, binding, links, depth),
-        Node::Project { input, index, exprs, .. } if index == binding.table => {
-            let &carried = plan.expr_list(exprs).get(binding.column as usize)?;
-            let &Expr::Column(carried) = plan.expr(carried) else { return None };
-            sorted(plan, input, carried, links, depth)
-        }
-        Node::Get { index, table, columns, .. } if index == binding.table => {
-            let field = plan.field_list(columns).get(binding.column as usize)?;
-            if plan.ascending(index, &field.name) {
-                return Some(Run::Ascending);
+    {
+        let matched_relation = plan.node(node);
+
+        if let Some(logical::Filter { input, .. }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            sorted(plan, input, binding, links, depth)
+        } else if let Some(logical::Project { input, index, exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+            && (index == binding.table)
+        {
+            {
+                let &carried = plan.expr_list(exprs).get(binding.column as usize)?;
+                let &Expr::Column(carried) = plan.expr(carried) else { return None };
+                sorted(plan, input, carried, links, depth)
             }
-            let table = plan.string(table);
-            links
-                .iter()
-                .any(|link| {
-                    link.groups_child()
-                        && link.child.eq_ignore_ascii_case(table)
-                        && link.child_column.eq_ignore_ascii_case(&field.name)
-                })
-                .then_some(Run::Grouped)
-        }
-        Node::Join { left, right, kind, conditions, build } => {
-            let driving = match (kind, build) {
-                (JoinKind::Inner, BuildSide::Left) => right,
-                (JoinKind::Inner | JoinKind::Semi | JoinKind::Anti, BuildSide::Right) => left,
-                _ => return None,
-            };
-            let held = if driving == left { right } else { left };
-            if !produces(plan, driving, binding) || !probed(plan, conditions, driving, held) {
-                return None;
+        } else if let Some(logical::Get { index, table, columns, .. }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
+            && (index == binding.table)
+        {
+            {
+                let field = plan.field_list(columns).get(binding.column as usize)?;
+                if plan.ascending(index, &field.name) {
+                    return Some(Run::Ascending);
+                }
+                let table = plan.string(table);
+                links
+                    .iter()
+                    .any(|link| {
+                        link.groups_child()
+                            && link.child.eq_ignore_ascii_case(table)
+                            && link.child_column.eq_ignore_ascii_case(&field.name)
+                    })
+                    .then_some(Run::Grouped)
             }
-            sorted(plan, driving, binding, links, depth)
+        } else if let Some(logical::Join { left, right, kind, conditions, build }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            {
+                let driving = match (kind, build) {
+                    (JoinKind::Inner, BuildSide::Left) => right,
+                    (JoinKind::Inner | JoinKind::Semi | JoinKind::Anti, BuildSide::Right) => left,
+                    _ => return None,
+                };
+                let held = if driving == left { right } else { left };
+                if !produces(plan, driving, binding) || !probed(plan, conditions, driving, held) {
+                    return None;
+                }
+                sorted(plan, driving, binding, links, depth)
+            }
+        } else {
+            None
         }
-        _ => None,
     }
 }
 
@@ -225,7 +246,8 @@ fn probed(plan: &Plan, conditions: Slice, driving: NodeRef, held: NodeRef) -> bo
 /// cheaper than closing groups, and so does one with a `DISTINCT` call, which the executor does not
 /// close.
 fn narrow(plan: &mut Plan, at: NodeRef, links: &[Linked], stats: &Facts) -> Option<NodeRef> {
-    let Node::Aggregate { input, index, groups, aggregates } = *plan.node(at) else { return None };
+    let logical::Aggregate { input, index, groups, aggregates } =
+        (plan.node(at)).downcast_ref::<logical::Aggregate>().copied()?;
     let keys = plan.expr_list(groups).to_vec();
     if keys.len() < 2 || plan.dense(index).is_some() {
         return None;
@@ -265,7 +287,7 @@ fn narrow(plan: &mut Plan, at: NodeRef, links: &[Linked], stats: &Facts) -> Opti
     }
     let kept = plan.add_expr_list(&[keys[lead]]);
     let staged_calls = plan.add_expr_list(&staged_calls);
-    let inner = plan.add_node(Node::Aggregate {
+    let inner = plan.add_node(logical::Aggregate {
         input,
         index: staged,
         groups: kept,
@@ -292,7 +314,7 @@ fn narrow(plan: &mut Plan, at: NodeRef, links: &[Linked], stats: &Facts) -> Opti
         (0..projected.len()).map(|position| plan.intern(&format!("column{position}"))).collect();
     let exprs = plan.add_expr_list(&projected);
     let names = plan.add_name_list(&names);
-    Some(plan.add_node(Node::Project { input: inner, index, exprs, names }))
+    Some(plan.add_node(logical::Project { input: inner, index, exprs, names }))
 }
 
 /// A reference to column `position` of `table`, typed and placed like `source`.
@@ -322,59 +344,83 @@ impl Fixed {
     /// about the rows under it is true of the groups. The budget is against a malformed plan.
     fn gather(&mut self, plan: &Plan, at: NodeRef, links: &[Linked], stats: &Facts, depth: u32) {
         let Some(depth) = depth.checked_sub(1) else { return };
-        match *plan.node(at) {
-            Node::Filter { input, predicate } => {
-                self.equalities(plan, predicate);
-                self.gather(plan, input, links, stats, depth);
-            }
-            Node::Project { input, index, exprs, .. } => {
-                for (position, &expr) in plan.expr_list(exprs).iter().enumerate() {
-                    if let Expr::Column(inner) = *plan.expr(expr) {
-                        let position = u32::try_from(position).unwrap_or(u32::MAX);
-                        self.equal.push((ColumnBinding::new(index, position), inner));
-                    }
+        {
+            let matched_relation = plan.node(at);
+
+            if let Some(logical::Filter { input, predicate }) =
+                matched_relation.downcast_ref::<logical::Filter>().copied()
+            {
+                {
+                    self.equalities(plan, predicate);
+                    self.gather(plan, input, links, stats, depth);
                 }
-                self.gather(plan, input, links, stats, depth);
-            }
-            Node::Join { left, right, kind, conditions, .. } => match kind {
-                JoinKind::Inner => {
-                    for &condition in plan.expr_list(conditions) {
-                        self.equalities(plan, condition);
+            } else if let Some(logical::Project { input, index, exprs, .. }) =
+                matched_relation.downcast_ref::<logical::Project>().copied()
+            {
+                {
+                    for (position, &expr) in plan.expr_list(exprs).iter().enumerate() {
+                        if let Expr::Column(inner) = *plan.expr(expr) {
+                            let position = u32::try_from(position).unwrap_or(u32::MAX);
+                            self.equal.push((ColumnBinding::new(index, position), inner));
+                        }
                     }
+                    self.gather(plan, input, links, stats, depth);
+                }
+            } else if let Some(logical::Join { left, right, kind, conditions, .. }) =
+                matched_relation.downcast_ref::<logical::Join>().copied()
+            {
+                match kind {
+                    JoinKind::Inner => {
+                        for &condition in plan.expr_list(conditions) {
+                            self.equalities(plan, condition);
+                        }
+                        self.gather(plan, left, links, stats, depth);
+                        self.gather(plan, right, links, stats, depth);
+                    }
+                    JoinKind::Semi | JoinKind::Anti | JoinKind::Left => {
+                        self.gather(plan, left, links, stats, depth);
+                    }
+                    _ => {}
+                }
+            } else if let Some(logical::CrossProduct { left, right }) =
+                matched_relation.downcast_ref::<logical::CrossProduct>().copied()
+            {
+                {
                     self.gather(plan, left, links, stats, depth);
                     self.gather(plan, right, links, stats, depth);
                 }
-                JoinKind::Semi | JoinKind::Anti | JoinKind::Left => {
-                    self.gather(plan, left, links, stats, depth);
-                }
-                _ => {}
-            },
-            Node::CrossProduct { left, right } => {
-                self.gather(plan, left, links, stats, depth);
-                self.gather(plan, right, links, stats, depth);
-            }
-            Node::Get { index, table, columns, .. } => {
-                let table = plan.string(table);
-                for (position, field) in plan.field_list(columns).iter().enumerate() {
-                    let binding = ColumnBinding::new(index, u32::try_from(position).unwrap_or(0));
-                    let linked = links.iter().any(|link| {
-                        link.unique
-                            && link.second.is_none()
-                            && link.parent.eq_ignore_ascii_case(table)
-                            && link.parent_column.eq_ignore_ascii_case(&field.name)
-                    });
-                    if linked || unique::counted(plan, at, binding, stats) {
-                        self.keys.push(vec![binding]);
+            } else if let Some(logical::Get { index, table, columns, .. }) =
+                matched_relation.downcast_ref::<logical::Get>().copied()
+            {
+                {
+                    let table = plan.string(table);
+                    for (position, field) in plan.field_list(columns).iter().enumerate() {
+                        let binding =
+                            ColumnBinding::new(index, u32::try_from(position).unwrap_or(0));
+                        let linked = links.iter().any(|link| {
+                            link.unique
+                                && link.second.is_none()
+                                && link.parent.eq_ignore_ascii_case(table)
+                                && link.parent_column.eq_ignore_ascii_case(&field.name)
+                        });
+                        if linked || unique::counted(plan, at, binding, stats) {
+                            self.keys.push(vec![binding]);
+                        }
                     }
                 }
-            }
-            Node::Aggregate { index, groups, .. } => {
-                let count = u32::try_from(plan.expr_list(groups).len()).unwrap_or(u32::MAX);
-                if count > 0 {
-                    self.keys.push((0..count).map(|key| ColumnBinding::new(index, key)).collect());
+            } else if let Some(logical::Aggregate { index, groups, .. }) =
+                matched_relation.downcast_ref::<logical::Aggregate>().copied()
+            {
+                {
+                    let count = u32::try_from(plan.expr_list(groups).len()).unwrap_or(u32::MAX);
+                    if count > 0 {
+                        self.keys
+                            .push((0..count).map(|key| ColumnBinding::new(index, key)).collect());
+                    }
                 }
+            } else {
+                {}
             }
-            _ => {}
         }
     }
 

@@ -1,6 +1,12 @@
 //! Streaming filters and markers for predicates evaluated by a selected scan.
 
-use super::*;
+use crate::validation::single_input;
+use crate::{
+    FilterMode, InputBindings, OperatorContext, PhysicalOperator, Properties, Scan, Schema,
+};
+use brew_common::{Error, LogicalType, Result};
+use brew_expr::ExprRef;
+use std::sync::Arc;
 
 /// A filter with fixed placement, scoped executable inputs and an inherited layout.
 #[derive(Debug, Clone)]

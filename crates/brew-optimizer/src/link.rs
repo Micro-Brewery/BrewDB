@@ -72,8 +72,9 @@
 
 use brew_common::{Field, LogicalType, Result};
 use brew_functions::FILE_ROW_NUMBER;
+use brew_plan as logical;
 use brew_plan::{
-    Carried, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Node, NodeRef, Plan, Slice, rids_of,
+    Carried, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice, rids_of,
 };
 
 use crate::estimate;
@@ -502,35 +503,47 @@ impl std::fmt::Display for Why {
 /// What the planner decided about one join, for whoever asks after the fact.
 ///
 /// `None` for anything that is not a join, which is most of a plan. Read on the finished plan, so a
-/// join that is still a [`Node::Join`] is one this pass declined and a [`Node::LinkJoin`] is one it
+/// join that is still a [`brew_plan::Join`] is one this pass declined and a [`brew_plan::LinkJoin`] is one it
 /// took. Both answers come out of the same code the decision was made with, because two walks that
 /// agreed on the day they were written are two walks that disagree afterwards, and the one that
 /// would be wrong is the one somebody reads when a query is slow.
 #[must_use]
 pub fn why(plan: &Plan, at: NodeRef, context: &Context) -> Option<Why> {
-    match *plan.node(at) {
-        Node::Join { .. } => {
-            let carried = rids_of(plan);
-            let consumers = consumers(plan);
-            Some(decided(plan, at, &carried, &consumers, context).0)
-        }
+    {
+        let matched_relation = plan.node(at);
+
+        if matched_relation.is::<logical::Join>() {
+            {
+                let carried = rids_of(plan);
+                let consumers = consumers(plan);
+                Some(decided(plan, at, &carried, &consumers, context).0)
+            }
+        } else
         // Already taken, so the question is which bullet of section 6.4 took it. A semi or an anti
         // is the bullet that does not size anything, and everything else got here through the width.
-        Node::LinkJoin { keyed: true, .. } => Some(Why::Keyed),
-        Node::LinkJoin { parent, kind, .. } => {
-            let scan = stored(plan, parent);
-            Some(match *plan.node(scan) {
-                _ if scan == parent && matches!(kind, JoinKind::Semi | JoinKind::Anti) => {
+        if let Some(logical::LinkJoin { keyed: true, .. }) =
+            matched_relation.downcast_ref::<logical::LinkJoin>().copied()
+        {
+            Some(Why::Keyed)
+        } else if let Some(logical::LinkJoin { parent, kind, .. }) =
+            matched_relation.downcast_ref::<logical::LinkJoin>().copied()
+        {
+            {
+                let scan = stored(plan, parent);
+                Some(if scan == parent && matches!(kind, JoinKind::Semi | JoinKind::Anti) {
                     Why::NeverRead
-                }
-                Node::Get { columns, .. } => {
-                    let sizes = context.sizes();
-                    Why::Narrow { width: width(plan, columns), narrow: sizes.narrow_bytes }
-                }
-                _ => Why::ParentNotStored,
-            })
+                } else if let Some(get) = plan.node(scan).downcast_ref::<logical::Get>() {
+                    Why::Narrow {
+                        width: width(plan, get.columns),
+                        narrow: context.sizes().narrow_bytes,
+                    }
+                } else {
+                    Why::ParentNotStored
+                })
+            }
+        } else {
+            None
         }
-        _ => None,
     }
 }
 
@@ -575,7 +588,11 @@ fn rewrite(
         return;
     }
     let Some(taken) = taken else { return };
-    let Node::Join { kind, conditions, .. } = *plan.node(at) else { return };
+    let Some(logical::Join { kind, conditions, .. }) =
+        (plan.node(at)).downcast_ref::<logical::Join>().copied()
+    else {
+        return;
+    };
     let (rid, keyed) = match taken.scan {
         Some(scan) => {
             let Some(binding) = number(plan, scan) else {
@@ -590,14 +607,24 @@ fn rewrite(
             (key, true)
         }
     };
-    *plan.node_mut(at) =
-        Node::LinkJoin { child: taken.child, parent: taken.parent, kind, conditions, rid, keyed };
+    plan.replace_node(
+        at,
+        Box::new(logical::LinkJoin {
+            child: taken.child,
+            parent: taken.parent,
+            kind,
+            conditions,
+            rid,
+            keyed,
+        }) as Box<dyn brew_plan::LogicalOperator>,
+    );
 }
 
 /// The child's side of a join's one equality as a `BIGINT`, for a join that finds its parent by
 /// key. A key of a type that does not fit one is not a key an identity map can hold.
 fn child_key(plan: &mut Plan, parent: NodeRef, conditions: Slice) -> Option<ExprRef> {
-    let Node::Get { index, .. } = *plan.node(stored(plan, parent)) else { return None };
+    let logical::Get { index, .. } =
+        (plan.node(stored(plan, parent))).downcast_ref::<logical::Get>().copied()?;
     let &[condition] = plan.expr_list(conditions) else { return None };
     let Expr::Compare { op: CompareOp::Equal, left, right } = *plan.expr(condition) else {
         return None;
@@ -644,7 +671,9 @@ fn decided(
     consumers: &[Option<NodeRef>],
     context: &Context,
 ) -> (Why, Option<Taken>) {
-    let Node::Join { left, right, kind, conditions, .. } = *plan.node(at) else {
+    let Some(logical::Join { left, right, kind, conditions, .. }) =
+        (plan.node(at)).downcast_ref::<logical::Join>().copied()
+    else {
         return (Why::Key, None);
     };
     // Which input is the many side is not a free choice. An inner join is symmetric and may be read
@@ -704,7 +733,7 @@ fn reachable(plan: &Plan) -> Vec<bool> {
             continue;
         }
         *slot = true;
-        stack.extend(plan.node(at).children().into_iter().flatten());
+        stack.extend(plan.node(at).inputs());
     }
     seen
 }
@@ -717,7 +746,7 @@ fn reachable(plan: &Plan) -> Vec<bool> {
 pub(crate) fn consumers(plan: &Plan) -> Vec<Option<NodeRef>> {
     let mut consumers = vec![None; plan.node_count()];
     for node in 0..u32::try_from(plan.node_count()).unwrap_or(u32::MAX) {
-        for child in plan.node(node).children().into_iter().flatten() {
+        for child in plan.node(node).inputs() {
             if let Some(slot) = consumers.get_mut(child as usize) {
                 *slot = Some(node);
             }
@@ -740,22 +769,32 @@ pub(crate) fn absorbed(plan: &Plan, consumers: &[Option<NodeRef>], at: NodeRef) 
         let Some(above) = consumers.get(at as usize).copied().flatten() else {
             return false;
         };
-        match plan.node(above) {
-            Node::Project { .. } | Node::Aggregate { .. } => return true,
+        {
+            let matched_relation = plan.node(above);
+
+            if (matched_relation.is::<logical::Project>())
+                || (matched_relation.is::<logical::Aggregate>())
+            {
+                return true;
+            } else
             // Carries its input's columns through and adds nothing that depends on how many there
             // were, so the question is the same one asked one level higher.
-            Node::Filter { .. }
-            | Node::Sort { .. }
-            | Node::Limit { .. }
-            | Node::LimitPercent { .. }
-            | Node::LimitTies { .. }
-            | Node::TopN { .. }
-            | Node::Window { .. }
-            | Node::Join { .. }
-            | Node::LinkJoin { .. }
-            | Node::CrossProduct { .. }
-            | Node::DependentJoin { .. } => at = above,
-            _ => return false,
+            if (matched_relation.is::<logical::Filter>())
+                || (matched_relation.is::<logical::Sort>())
+                || (matched_relation.is::<logical::Limit>())
+                || (matched_relation.is::<logical::LimitPercent>())
+                || (matched_relation.is::<logical::LimitTies>())
+                || (matched_relation.is::<logical::TopN>())
+                || (matched_relation.is::<logical::Window>())
+                || (matched_relation.is::<logical::Join>())
+                || (matched_relation.is::<logical::LinkJoin>())
+                || (matched_relation.is::<logical::CrossProduct>())
+                || (matched_relation.is::<logical::DependentJoin>())
+            {
+                at = above
+            } else {
+                return false;
+            }
         }
     }
     false
@@ -776,7 +815,9 @@ struct Match {
 /// The scan under `parent`, through the filters a pushed down predicate leaves over it.
 fn stored(plan: &Plan, parent: NodeRef) -> NodeRef {
     let mut at = parent;
-    while let Node::Filter { input, .. } = *plan.node(at) {
+    while let Some(logical::Filter { input, .. }) =
+        (plan.node(at)).downcast_ref::<logical::Filter>().copied()
+    {
         at = input;
     }
     at
@@ -800,8 +841,8 @@ fn matched(
     // under nothing but filters. See the note at the top about what a filter here means.
     let scan = stored(plan, parent);
     let filtered = scan != parent;
-    let Node::Get { table: parent_name, index: parent_index, columns: projected, .. } =
-        *plan.node(scan)
+    let Some(logical::Get { table: parent_name, index: parent_index, columns: projected, .. }) =
+        (plan.node(scan)).downcast_ref::<logical::Get>().copied()
     else {
         return Err(Why::ParentNotStored);
     };
@@ -825,7 +866,9 @@ fn matched(
     let stored = scan_under(plan, child, child_index);
     let named =
         stored.or_else(|| get_under(plan, child, child_index)).ok_or(Why::ChildNotStored)?;
-    let Node::Get { table: child_name, columns: child_columns, .. } = *plan.node(named) else {
+    let Some(logical::Get { table: child_name, columns: child_columns, .. }) =
+        (plan.node(named)).downcast_ref::<logical::Get>().copied()
+    else {
         return Err(Why::ChildNotStored);
     };
     let (child_fields, parent_fields) =
@@ -863,9 +906,15 @@ fn matched(
 fn get_under(plan: &Plan, at: NodeRef, index: u32) -> Option<NodeRef> {
     let mut stack = vec![at];
     while let Some(node) = stack.pop() {
-        match *plan.node(node) {
-            Node::Get { index: found, .. } if found == index => return Some(node),
-            _ => stack.extend(plan.node(node).children().into_iter().flatten()),
+        {
+            if let Some(logical::Get { index: found, .. }) =
+                (plan.node(node)).downcast_ref::<logical::Get>().copied()
+                && (found == index)
+            {
+                return Some(node);
+            } else {
+                stack.extend(plan.node(node).inputs())
+            }
         }
     }
     None
@@ -979,15 +1028,33 @@ fn equalities(plan: &Plan, conditions: Slice) -> Option<Vec<[ColumnBinding; 2]>>
 /// A link join is walked through its child only, because its parent is never scanned and so
 /// has no row of its own to carry.
 fn scan_under(plan: &Plan, at: NodeRef, index: u32) -> Option<NodeRef> {
-    match *plan.node(at) {
-        Node::Get { index: found, .. } if found == index => Some(at),
-        Node::Filter { input, .. } | Node::LinkJoin { child: input, .. } => {
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Get { index: found, .. }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
+            && (found == index)
+        {
+            Some(at)
+        } else if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::Filter>()
+            .copied()
+            .map(|logical::Filter { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LinkJoin>()
+                    .copied()
+                    .map(|logical::LinkJoin { child: input, .. }| (input,))
+            })
+        {
             scan_under(plan, input, index)
-        }
-        Node::Join { left, right, .. } => {
+        } else if let Some(logical::Join { left, right, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
             scan_under(plan, left, index).or_else(|| scan_under(plan, right, index))
+        } else {
+            None
         }
-        _ => None,
     }
 }
 
@@ -1001,25 +1068,45 @@ fn scan_under(plan: &Plan, at: NodeRef, index: u32) -> Option<NodeRef> {
 /// would be null. TPC-H q21 is the case: `l1` is the build side of the anti and the semi join, and
 /// the join to `orders` above them built a hash table over 729,413 orders for 8,357 lines.
 fn valued(plan: &Plan, at: NodeRef, index: u32) -> bool {
-    match *plan.node(at) {
-        Node::Get { index: found, .. } => found == index,
-        Node::Filter { input, .. } | Node::LinkJoin { child: input, .. } => {
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Get { index: found, .. }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
+        {
+            found == index
+        } else if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::Filter>()
+            .copied()
+            .map(|logical::Filter { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LinkJoin>()
+                    .copied()
+                    .map(|logical::LinkJoin { child: input, .. }| (input,))
+            })
+        {
             valued(plan, input, index)
+        } else if let Some(logical::Join { left, right, kind, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            {
+                let (left_kept, right_kept) = match kind {
+                    JoinKind::Inner => (true, true),
+                    JoinKind::Left
+                    | JoinKind::Single
+                    | JoinKind::Semi
+                    | JoinKind::Anti
+                    | JoinKind::Mark => (true, false),
+                    JoinKind::Right => (false, true),
+                    JoinKind::Full | JoinKind::Positional => (false, false),
+                };
+                (left_kept && valued(plan, left, index))
+                    || (right_kept && valued(plan, right, index))
+            }
+        } else {
+            false
         }
-        Node::Join { left, right, kind, .. } => {
-            let (left_kept, right_kept) = match kind {
-                JoinKind::Inner => (true, true),
-                JoinKind::Left
-                | JoinKind::Single
-                | JoinKind::Semi
-                | JoinKind::Anti
-                | JoinKind::Mark => (true, false),
-                JoinKind::Right => (false, true),
-                JoinKind::Full | JoinKind::Positional => (false, false),
-            };
-            (left_kept && valued(plan, left, index)) || (right_kept && valued(plan, right, index))
-        }
-        _ => false,
     }
 }
 
@@ -1028,9 +1115,8 @@ fn valued(plan: &Plan, at: NodeRef, index: u32) -> bool {
 /// A scan that already produces one is read rather than widened, because two columns of that name
 /// would be two spellings of the same thing and the reader answers the last of them.
 fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
-    let Node::Get { index, columns, .. } = *plan.node(scan) else {
-        return None;
-    };
+    let logical::Get { index, columns, .. } =
+        (plan.node(scan)).downcast_ref::<logical::Get>().copied()?;
     let mut fields = plan.field_list(columns).to_vec();
     if let Some(at) = fields.iter().position(|field| field.name == FILE_ROW_NUMBER) {
         return Some(ColumnBinding::new(index, u32::try_from(at).ok()?));
@@ -1038,18 +1124,25 @@ fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
     let at = u32::try_from(fields.len()).ok()?;
     fields.push(Field::required(FILE_ROW_NUMBER.to_string(), LogicalType::BigInt));
     let widened = plan.add_fields(&fields);
-    match plan.node_mut(scan) {
-        Node::Get { columns, .. } => *columns = widened,
-        _ => return None,
+    {
+        if let Some(logical::Get { columns, .. }) =
+            (plan.node_mut(scan)).downcast_mut::<logical::Get>()
+        {
+            *columns = widened
+        } else {
+            return None;
+        }
     }
     Some(ColumnBinding::new(index, at))
 }
 
 #[cfg(test)]
 mod tests {
+    use brew_plan as logical;
+
     use std::sync::Arc;
 
-    use brew_plan::{Node, Plan};
+    use brew_plan::Plan;
 
     use super::{LinkJoinRewrite, Linked, Why};
     use crate::estimate::Facts;
@@ -1316,12 +1409,19 @@ mod tests {
         let text = rewritten(&mut plan, &context);
         assert!(text.contains("LinkJoin"), "the pass refused to swap the sides:\n{text}");
         let found = (0..u32::try_from(plan.node_count()).expect("a small plan"))
-            .find_map(|node| match *plan.node(node) {
-                Node::LinkJoin { child, .. } => Some(child),
-                _ => None,
+            .find_map(|node| {
+                if let Some(logical::LinkJoin { child, .. }) =
+                    (plan.node(node)).downcast_ref::<logical::LinkJoin>().copied()
+                {
+                    Some(child)
+                } else {
+                    None
+                }
             })
             .expect("the join is still a join of some kind");
-        let Node::Get { table, .. } = *plan.node(found) else {
+        let Some(logical::Get { table, .. }) =
+            (plan.node(found)).downcast_ref::<logical::Get>().copied()
+        else {
             panic!("the child is not a scan");
         };
         assert_eq!(
@@ -1374,15 +1474,19 @@ mod tests {
     #[test]
     fn a_join_no_longer_in_the_plan_does_not_widen_a_scan_that_still_is() {
         let mut plan = joined("INNER");
-        let Node::Project { index, exprs, names, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Project { index, exprs, names, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Project>().copied()
+        else {
             panic!("the plan is a projection over a join");
         };
         let scan = (0..u32::try_from(plan.node_count()).expect("a small plan"))
-            .find(|&node| matches!(*plan.node(node), Node::Get { index: 0, .. }))
+            .find(|&node| {
+                plan.node(node).downcast_ref::<logical::Get>().is_some_and(|get| get.index == 0)
+            })
             .expect("the child scan is in the plan");
         // The shape a pass leaves behind when it decides the join was not needed: the old
         // projection and the join under it are still in the node list and nothing reads them.
-        let kept = plan.add_node(Node::Project { input: scan, index, exprs, names });
+        let kept = plan.add_node(logical::Project { input: scan, index, exprs, names });
         plan.set_root(kept);
         let text = rewritten(&mut plan, &context(1_500_000));
         assert!(!text.contains("LinkJoin"), "a join nobody reads was rewritten:\n{text}");

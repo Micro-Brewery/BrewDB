@@ -67,6 +67,7 @@
 //! passing one through ends the walk with nothing, because a fact about a value says nothing about
 //! what an expression over it produces.
 
+use brew_plan as logical;
 use std::sync::{Arc, OnceLock};
 
 use brew_common::bounds::{Bound, Op};
@@ -74,7 +75,7 @@ use brew_common::{LogicalType, Result, SessionTimeZone};
 use brew_graph::link::Form;
 use brew_graph::{Adjacency, KeyMap, Link, PART_ROWS, Pushed, Rids, Spans};
 use brew_metrics::Reduced;
-use brew_plan::{BuildSide, ColumnBinding, Expr, ExprRef, JoinKind, Node, NodeRef, Plan};
+use brew_plan::{BuildSide, ColumnBinding, Expr, ExprRef, JoinKind, NodeRef, Plan};
 use brew_storage::{Blocked, Range};
 use brew_vector::members::Members;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
@@ -1218,22 +1219,47 @@ pub(crate) fn beneath(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Opt
     let mut at = node;
     let mut binding = binding;
     loop {
-        match *plan.node(at) {
-            Node::Get { index, .. } | Node::TableFunction { index, .. } => {
-                return (binding.table == index).then_some(binding);
-            }
-            Node::Filter { input, .. } => at = input,
-            Node::Project { input, index, exprs, .. } => {
-                if binding.table == index {
-                    let exprs = plan.expr_list(exprs);
-                    let at = exprs.get(binding.column as usize)?;
-                    let Expr::Column(inner) = *plan.expr(*at) else { return None };
-                    binding = inner;
+        {
+            let matched_relation = plan.node(at);
+
+            if let Some((index,)) = matched_relation
+                .downcast_ref::<logical::Get>()
+                .copied()
+                .map(|logical::Get { index, .. }| (index,))
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::TableFunction>()
+                        .copied()
+                        .map(|logical::TableFunction { index, .. }| (index,))
+                })
+            {
+                {
+                    return (binding.table == index).then_some(binding);
+                };
+            } else if let Some(logical::Filter { input, .. }) =
+                matched_relation.downcast_ref::<logical::Filter>().copied()
+            {
+                at = input
+            } else if let Some(logical::Project { input, index, exprs, .. }) =
+                matched_relation.downcast_ref::<logical::Project>().copied()
+            {
+                {
+                    if binding.table == index {
+                        let exprs = plan.expr_list(exprs);
+                        let at = exprs.get(binding.column as usize)?;
+                        let Expr::Column(inner) = *plan.expr(*at) else { return None };
+                        binding = inner;
+                    }
+                    at = input;
                 }
-                at = input;
+            } else if matched_relation.downcast_ref::<logical::Join>().is_some()
+                || matched_relation.downcast_ref::<logical::LinkJoin>().is_some()
+            {
+                let node = matched_relation;
+                at = through(node)?
+            } else {
+                return None;
             }
-            ref node @ (Node::Join { .. } | Node::LinkJoin { .. }) => at = through(node)?,
-            _ => return None,
         }
     }
 }
@@ -1259,15 +1285,28 @@ pub(crate) fn beneath(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Opt
 /// A link join streams its child and finds each row's parent, so an inner or a semi one passes the
 /// child's rows on unchanged and the child is its driving side. On TPC-H q18 that is the orders
 /// scan under the join to customer, which the semi join on the 57 big orders cuts to 57 rows.
-pub(crate) fn through(node: &Node) -> Option<NodeRef> {
-    match *node {
-        Node::Join { left, right, kind, build, .. } => match (kind, build) {
-            (JoinKind::Inner, BuildSide::Left) => Some(right),
-            (JoinKind::Inner | JoinKind::Semi, BuildSide::Right) => Some(left),
-            _ => None,
-        },
-        Node::LinkJoin { child, kind: JoinKind::Inner | JoinKind::Semi, .. } => Some(child),
-        _ => None,
+pub(crate) fn through(node: &dyn brew_plan::LogicalOperator) -> Option<NodeRef> {
+    {
+        let matched_relation = node;
+
+        if let Some(logical::Join { left, right, kind, build, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            match (kind, build) {
+                (JoinKind::Inner, BuildSide::Left) => Some(right),
+                (JoinKind::Inner | JoinKind::Semi, BuildSide::Right) => Some(left),
+                _ => None,
+            }
+        } else if let Some(logical::LinkJoin {
+            child,
+            kind: JoinKind::Inner | JoinKind::Semi,
+            ..
+        }) = matched_relation.downcast_ref::<logical::LinkJoin>().copied()
+        {
+            Some(child)
+        } else {
+            None
+        }
     }
 }
 

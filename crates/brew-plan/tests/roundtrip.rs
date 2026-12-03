@@ -8,8 +8,9 @@
 //! shapes that a real query produces, which is where the pieces have to agree with each other.
 
 use brew_common::{Field, LogicalType, Value};
+use brew_plan as logical;
 use brew_plan::{
-    Arm, Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, Node,
+    Arm, Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind,
     NodeRef, Plan, SetOpKind, Share, SortKey, StrRef, WindowBound, WindowExclude, WindowFrame,
     WindowUnit,
 };
@@ -55,7 +56,7 @@ fn get(plan: &mut Plan, table: &str, index: u32, columns: &[(&str, LogicalType)]
     let fields: Vec<Field> =
         columns.iter().map(|(field, ty)| Field::new(*field, ty.clone())).collect();
     let columns = plan.add_fields(&fields);
-    plan.add_node(Node::Get { catalog, schema, table: name, alias: name, index, columns })
+    plan.add_node(logical::Get { catalog, schema, table: name, alias: name, index, columns })
 }
 
 /// ClickBench Q13, which is the example in the crate documentation. The dump is asserted character
@@ -72,7 +73,7 @@ fn the_shape_of_a_grouped_top_n_survives_the_round_trip() {
         Expr::Compare { op: CompareOp::NotEqual, left: phrase, right: empty },
         LogicalType::Boolean,
     );
-    let filter = plan.add_node(Node::Filter { input: scan, predicate: not_empty });
+    let filter = plan.add_node(logical::Filter { input: scan, predicate: not_empty });
 
     let group = column(&mut plan, 0, 0, LogicalType::Varchar);
     let groups = plan.add_expr_list(&[group]);
@@ -83,20 +84,24 @@ fn the_shape_of_a_grouped_top_n_survives_the_round_trip() {
         LogicalType::BigInt,
     );
     let aggregates = plan.add_expr_list(&[count]);
-    let aggregate = plan.add_node(Node::Aggregate { input: filter, index: 1, groups, aggregates });
+    let aggregate =
+        plan.add_node(logical::Aggregate { input: filter, index: 1, groups, aggregates });
 
     let by_count = column(&mut plan, 1, 1, LogicalType::BigInt);
     let keys =
         plan.add_sort_keys(&[SortKey { expr: by_count, descending: true, nulls_first: false }]);
-    let sort = plan.add_node(Node::Sort { input: aggregate, keys });
-    let limit =
-        plan.add_node(Node::Limit { input: sort, count: Bound::Rows(10), offset: Bound::Rows(0) });
+    let sort = plan.add_node(logical::Sort { input: aggregate, keys });
+    let limit = plan.add_node(logical::Limit {
+        input: sort,
+        count: Bound::Rows(10),
+        offset: Bound::Rows(0),
+    });
 
     let out_phrase = column(&mut plan, 1, 0, LogicalType::Varchar);
     let out_count = column(&mut plan, 1, 1, LogicalType::BigInt);
     let exprs = plan.add_expr_list(&[out_phrase, out_count]);
     let labels = names(&mut plan, &["SearchPhrase", "c"]);
-    let project = plan.add_node(Node::Project { input: limit, index: 2, exprs, names: labels });
+    let project = plan.add_node(logical::Project { input: limit, index: 2, exprs, names: labels });
     plan.set_root(project);
 
     let expected = "\
@@ -155,8 +160,14 @@ fn a_complete_window_contract_survives_the_round_trip() {
         LogicalType::HugeInt,
     );
     let expressions = plan.add_expr_list(&[expression]);
-    let window =
-        plan.add_node(Node::Window { input: scan, index: 1, partition, order, frame, expressions });
+    let window = plan.add_node(logical::Window {
+        input: scan,
+        index: 1,
+        partition,
+        order,
+        frame,
+        expressions,
+    });
     plan.set_root(window);
 
     let expected = "\
@@ -203,7 +214,7 @@ fn a_three_way_join_survives_the_round_trip() {
         LogicalType::Boolean,
     );
     let conditions = plan.add_expr_list(&[on_order]);
-    let inner = plan.add_node(Node::Join {
+    let inner = plan.add_node(logical::Join {
         left: orders,
         right: lineitem,
         kind: JoinKind::Inner,
@@ -220,7 +231,7 @@ fn a_three_way_join_survives_the_round_trip() {
     let conditions = plan.add_expr_list(&[on_customer]);
     // The one join here that is not on the side the binder emits, so that the dump below has
     // both spellings in it: the flag printed and the flag left out.
-    let outer = plan.add_node(Node::Join {
+    let outer = plan.add_node(logical::Join {
         left: inner,
         right: customer,
         kind: JoinKind::Left,
@@ -255,7 +266,7 @@ fn a_three_way_join_survives_the_round_trip() {
         Expr::Conjunction { op: ConjunctionOp::And, children: both },
         LogicalType::Boolean,
     );
-    let filter = plan.add_node(Node::Filter { input: outer, predicate });
+    let filter = plan.add_node(logical::Filter { input: outer, predicate });
     plan.set_root(filter);
 
     let dump = round_trips(&plan);
@@ -303,7 +314,7 @@ fn every_kind_a_link_join_answers_survives_the_round_trip() {
         );
         let conditions = plan.add_expr_list(&[on]);
         let rid = column(&mut plan, 0, 2, LogicalType::BigInt);
-        let join = plan.add_node(Node::LinkJoin {
+        let join = plan.add_node(logical::LinkJoin {
             child: lineitem,
             parent: orders,
             kind,
@@ -345,7 +356,7 @@ fn values_and_case_survive_the_round_trip() {
         rows.push(plan.add_expr_list(&[n, text]));
     }
     let rows = plan.add_rows(&rows);
-    let values = plan.add_node(Node::Values { index: 0, columns, rows });
+    let values = plan.add_node(logical::Values { index: 0, columns, rows });
 
     let n = column(&mut plan, 0, 0, LogicalType::Integer);
     let one = plan.add_constant(Value::Integer(1));
@@ -371,7 +382,7 @@ fn values_and_case_survive_the_round_trip() {
 
     let exprs = plan.add_expr_list(&[widened, case, doubtful]);
     let labels = names(&mut plan, &["n", "ordinal", "maybe"]);
-    let project = plan.add_node(Node::Project { input: values, index: 1, exprs, names: labels });
+    let project = plan.add_node(logical::Project { input: values, index: 1, exprs, names: labels });
     plan.set_root(project);
 
     let dump = round_trips(&plan);
@@ -388,14 +399,14 @@ fn the_keyword_operators_survive_the_round_trip() {
     let left = get(&mut plan, "a", 0, &[("x", LogicalType::Integer)]);
     let right = get(&mut plan, "b", 1, &[("x", LogicalType::Integer)]);
     let union =
-        plan.add_node(Node::SetOp { left, right, kind: SetOpKind::Union, all: true, index: 2 });
+        plan.add_node(logical::SetOp { left, right, kind: SetOpKind::Union, all: true, index: 2 });
 
     let x = column(&mut plan, 2, 0, LogicalType::Integer);
     let on = plan.add_expr_list(&[x]);
-    let distinct = plan.add_node(Node::Distinct { input: union, on });
+    let distinct = plan.add_node(logical::Distinct { input: union, on });
 
     let other = get(&mut plan, "c", 3, &[("y", LogicalType::Integer)]);
-    let positional = plan.add_node(Node::Join {
+    let positional = plan.add_node(logical::Join {
         left: distinct,
         right: other,
         kind: JoinKind::Positional,
@@ -403,9 +414,12 @@ fn the_keyword_operators_survive_the_round_trip() {
         build: BuildSide::default(),
     });
     let cross = get(&mut plan, "d", 4, &[("z", LogicalType::Integer)]);
-    let product = plan.add_node(Node::CrossProduct { left: positional, right: cross });
-    let all =
-        plan.add_node(Node::Limit { input: product, count: Bound::All, offset: Bound::Rows(25) });
+    let product = plan.add_node(logical::CrossProduct { left: positional, right: cross });
+    let all = plan.add_node(logical::Limit {
+        input: product,
+        count: Bound::All,
+        offset: Bound::Rows(25),
+    });
     plan.set_root(all);
 
     let dump = round_trips(&plan);
@@ -429,7 +443,7 @@ fn a_percentage_limit_survives_the_round_trip() {
     ] {
         let mut plan = Plan::new();
         let scan = get(&mut plan, "a", 0, &[("x", LogicalType::Integer)]);
-        let limit = plan.add_node(Node::LimitPercent {
+        let limit = plan.add_node(logical::LimitPercent {
             input: scan,
             percent: Share::Percent(percent),
             offset: Bound::Rows(offset),
@@ -456,7 +470,7 @@ fn a_percentage_read_off_a_column_survives_the_round_trip() {
     );
     let share = column(&mut plan, 0, 1, LogicalType::Double);
     let offset = column(&mut plan, 0, 2, LogicalType::BigInt);
-    let limit = plan.add_node(Node::LimitPercent {
+    let limit = plan.add_node(logical::LimitPercent {
         input: scan,
         percent: Share::Read(share),
         offset: Bound::Read(offset),
@@ -485,7 +499,7 @@ fn a_limit_reading_its_ends_off_a_column_survives_the_round_trip() {
     );
     let count = column(&mut plan, 0, 1, LogicalType::BigInt);
     let offset = column(&mut plan, 0, 2, LogicalType::BigInt);
-    let limit = plan.add_node(Node::Limit {
+    let limit = plan.add_node(logical::Limit {
         input: scan,
         count: Bound::Read(count),
         offset: Bound::Read(offset),
@@ -502,7 +516,7 @@ fn a_limit_with_one_end_read_and_one_end_written_survives_the_round_trip() {
     let mut plan = Plan::new();
     let scan = get(&mut plan, "a", 0, &[("x", LogicalType::Integer), ("n", LogicalType::BigInt)]);
     let count = column(&mut plan, 0, 1, LogicalType::BigInt);
-    let limit = plan.add_node(Node::Limit {
+    let limit = plan.add_node(logical::Limit {
         input: scan,
         count: Bound::Read(count),
         offset: Bound::Rows(4),
@@ -561,7 +575,7 @@ fn a_distinct_aggregate_with_a_filter_survives_the_round_trip() {
 
     let aggregates = plan.add_expr_list(&[distinct_users, filtered_total]);
     let groups = plan.add_expr_list(&[]);
-    let aggregate = plan.add_node(Node::Aggregate { input: scan, index: 1, groups, aggregates });
+    let aggregate = plan.add_node(logical::Aggregate { input: scan, index: 1, groups, aggregates });
     plan.set_root(aggregate);
 
     let dump = round_trips(&plan);
@@ -581,7 +595,7 @@ fn a_distinct_aggregate_with_a_filter_survives_the_round_trip() {
 #[test]
 fn a_constant_of_every_shape_survives_the_round_trip() {
     let mut plan = Plan::new();
-    let dummy = plan.add_node(Node::Dummy);
+    let dummy = plan.add_node(logical::Dummy);
 
     let constants = [
         Value::Boolean(true),
@@ -660,7 +674,7 @@ fn a_constant_of_every_shape_survives_the_round_trip() {
 
     let exprs = plan.add_expr_list(&exprs);
     let names = plan.add_name_list(&labels);
-    let project = plan.add_node(Node::Project { input: dummy, index: 0, exprs, names });
+    let project = plan.add_node(logical::Project { input: dummy, index: 0, exprs, names });
     plan.set_root(project);
 
     let dump = round_trips(&plan);
@@ -686,7 +700,7 @@ Project #3 [#2.0::VARCHAR AS name, \"+\"(#2.1::BIGINT, 1::BIGINT)::BIGINT AS nex
 ",
     );
     assert_eq!(plan.node_count(), 6, "one node per line");
-    assert!(matches!(plan.node(plan.root()), Node::Project { .. }), "the root is the top line");
+    assert!({ (plan.node(plan.root())).is::<logical::Project>() }, "the root is the top line");
 }
 
 /// A plan is a tree and the indentation is the only thing that says which child is whose, so the
@@ -700,11 +714,37 @@ CrossProduct
   Get memory.main.b AS b #1 [y::INTEGER]
 ",
     );
-    let Node::CrossProduct { left, right } = *both_sides.node(both_sides.root()) else {
+    let Some(logical::CrossProduct { left, right }) =
+        (both_sides.node(both_sides.root())).downcast_ref::<logical::CrossProduct>().copied()
+    else {
         panic!("the root is a cross product");
     };
-    assert!(matches!(both_sides.node(left), Node::Get { index: 0, .. }), "the left is a");
-    assert!(matches!(both_sides.node(right), Node::Get { index: 1, .. }), "the right is b");
+    assert!(
+        {
+            'relation_result: {
+                if let Some(logical::Get { index: 0, .. }) =
+                    (both_sides.node(left)).downcast_ref::<logical::Get>()
+                {
+                    break 'relation_result true;
+                }
+                false
+            }
+        },
+        "the left is a"
+    );
+    assert!(
+        {
+            'relation_result: {
+                if let Some(logical::Get { index: 1, .. }) =
+                    (both_sides.node(right)).downcast_ref::<logical::Get>()
+                {
+                    break 'relation_result true;
+                }
+                false
+            }
+        },
+        "the right is b"
+    );
 
     let nested = reads_back(
         "\
@@ -715,11 +755,25 @@ CrossProduct
   Get memory.main.c AS c #2 [z::INTEGER]
 ",
     );
-    let Node::CrossProduct { left, right } = *nested.node(nested.root()) else {
+    let Some(logical::CrossProduct { left, right }) =
+        (nested.node(nested.root())).downcast_ref::<logical::CrossProduct>().copied()
+    else {
         panic!("the root is a cross product");
     };
-    assert!(matches!(nested.node(left), Node::CrossProduct { .. }), "the left is the pair");
-    assert!(matches!(nested.node(right), Node::Get { index: 2, .. }), "the right is c");
+    assert!({ (nested.node(left)).is::<logical::CrossProduct>() }, "the left is the pair");
+    assert!(
+        {
+            'relation_result: {
+                if let Some(logical::Get { index: 2, .. }) =
+                    (nested.node(right)).downcast_ref::<logical::Get>()
+                {
+                    break 'relation_result true;
+                }
+                false
+            }
+        },
+        "the right is c"
+    );
 }
 
 /// An aggregate and a scalar function print the same way, and the slot is what says which one it
@@ -736,9 +790,10 @@ Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]
   Get memory.main.a AS a #0 [x::INTEGER]
 ",
     );
-    let Node::Aggregate { aggregates, .. } =
-        *in_the_aggregate_list.node(in_the_aggregate_list.root())
-    else {
+    let Some(logical::Aggregate { aggregates, .. }) = (in_the_aggregate_list
+        .node(in_the_aggregate_list.root()))
+    .downcast_ref::<logical::Aggregate>()
+    .copied() else {
         panic!("the root is an aggregate");
     };
     let counted = in_the_aggregate_list.expr_list(aggregates)[0];
@@ -753,7 +808,9 @@ Project #1 [count_star()::BIGINT AS c]
   Get memory.main.a AS a #0 [x::INTEGER]
 ",
     );
-    let Node::Project { exprs, .. } = *in_a_projection.node(in_a_projection.root()) else {
+    let Some(logical::Project { exprs, .. }) =
+        (in_a_projection.node(in_a_projection.root())).downcast_ref::<logical::Project>().copied()
+    else {
         panic!("the root is a projection");
     };
     let called = in_a_projection.expr_list(exprs)[0];

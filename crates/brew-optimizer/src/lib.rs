@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+use brew_plan as logical;
 pub mod bounds;
 pub mod cluster;
 pub mod columns;
@@ -65,7 +66,7 @@ use std::time::Instant;
 
 use brew_common::rules::Rule;
 use brew_common::{Error, Result};
-use brew_plan::{JoinKind, Node, NodeRef, Plan};
+use brew_plan::{JoinKind, NodeRef, Plan};
 
 use crate::pass::{Context, Pass};
 
@@ -480,55 +481,169 @@ fn once(plan: &mut Plan, context: &Context, passes: &[&(dyn Pass + Sync)]) -> Re
 /// recursion is over the operators that pass their input's width through, so its depth is the
 /// nesting the binder already walked to build the plan.
 fn output_columns(plan: &Plan, reference: NodeRef) -> usize {
-    match *plan.node(reference) {
-        Node::Get { columns, .. }
-        | Node::Values { columns, .. }
-        | Node::TableFunction { columns, .. }
-        | Node::Fetch { columns, .. }
-        | Node::TableFetch { columns, .. }
-        | Node::CteScan { columns, .. }
-        | Node::RecursiveCte { columns, .. }
-        | Node::Consistent { columns, .. } => plan.field_list(columns).len(),
-        Node::Project { exprs, .. } => plan.expr_list(exprs).len(),
-        Node::Aggregate { groups, aggregates, .. } => {
+    {
+        let matched_relation = plan.node(reference);
+
+        if let Some((columns,)) = matched_relation
+            .downcast_ref::<logical::Get>()
+            .copied()
+            .map(|logical::Get { columns, .. }| (columns,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Values>()
+                    .copied()
+                    .map(|logical::Values { columns, .. }| (columns,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TableFunction>()
+                    .copied()
+                    .map(|logical::TableFunction { columns, .. }| (columns,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Fetch>()
+                    .copied()
+                    .map(|logical::Fetch { columns, .. }| (columns,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TableFetch>()
+                    .copied()
+                    .map(|logical::TableFetch { columns, .. }| (columns,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::CteScan>()
+                    .copied()
+                    .map(|logical::CteScan { columns, .. }| (columns,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::RecursiveCte>()
+                    .copied()
+                    .map(|logical::RecursiveCte { columns, .. }| (columns,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Consistent>()
+                    .copied()
+                    .map(|logical::Consistent { columns, .. }| (columns,))
+            })
+        {
+            plan.field_list(columns).len()
+        } else if let Some(logical::Project { exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            plan.expr_list(exprs).len()
+        } else if let Some(logical::Aggregate { groups, aggregates, .. }) =
+            matched_relation.downcast_ref::<logical::Aggregate>().copied()
+        {
             plan.expr_list(groups).len() + plan.expr_list(aggregates).len()
-        }
-        Node::Window { input, expressions, .. } => {
+        } else if let Some(logical::Window { input, expressions, .. }) =
+            matched_relation.downcast_ref::<logical::Window>().copied()
+        {
             output_columns(plan, input) + plan.expr_list(expressions).len()
-        }
-        Node::LateralFunction { input, columns, .. } => {
+        } else if let Some(logical::LateralFunction { input, columns, .. }) =
+            matched_relation.downcast_ref::<logical::LateralFunction>().copied()
+        {
             output_columns(plan, input) + plan.field_list(columns).len()
-        }
-        Node::Dummy => 0,
-        Node::Filter { input, .. }
-        | Node::Sort { input, .. }
-        | Node::Limit { input, .. }
-        | Node::LimitPercent { input, .. }
-        | Node::LimitTies { input, .. }
-        | Node::TopN { input, .. }
-        | Node::Distinct { input, .. } => output_columns(plan, input),
+        } else if matched_relation.is::<logical::Dummy>() {
+            0
+        } else if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::Filter>()
+            .copied()
+            .map(|logical::Filter { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Sort>()
+                    .copied()
+                    .map(|logical::Sort { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Limit>()
+                    .copied()
+                    .map(|logical::Limit { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LimitPercent>()
+                    .copied()
+                    .map(|logical::LimitPercent { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LimitTies>()
+                    .copied()
+                    .map(|logical::LimitTies { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TopN>()
+                    .copied()
+                    .map(|logical::TopN { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Distinct>()
+                    .copied()
+                    .map(|logical::Distinct { input, .. }| (input,))
+            })
+        {
+            output_columns(plan, input)
+        } else
         // A materialisation returns what the query that reads it returns. The held columns are not
         // part of that: they go to the reads of it and never past this node.
-        Node::MaterializedCte { body, .. } => output_columns(plan, body),
+        if let Some(logical::MaterializedCte { body, .. }) =
+            matched_relation.downcast_ref::<logical::MaterializedCte>().copied()
+        {
+            output_columns(plan, body)
+        } else
         // A set operation is as wide as either side, since the binder already required the two to
         // agree. A join and a cross product are as wide as the two together.
-        Node::SetOp { left, .. } => output_columns(plan, left),
-        Node::Join { left, right, .. }
-        | Node::DependentJoin { left, right, .. }
-        | Node::CrossProduct { left, right } => {
+        if let Some(logical::SetOp { left, .. }) =
+            matched_relation.downcast_ref::<logical::SetOp>().copied()
+        {
+            output_columns(plan, left)
+        } else if let Some((left, right)) = matched_relation
+            .downcast_ref::<logical::Join>()
+            .copied()
+            .map(|logical::Join { left, right, .. }| (left, right))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::DependentJoin>()
+                    .copied()
+                    .map(|logical::DependentJoin { left, right, .. }| (left, right))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::CrossProduct>()
+                    .copied()
+                    .map(|logical::CrossProduct { left, right }| (left, right))
+            })
+        {
             output_columns(plan, left) + output_columns(plan, right)
-        }
+        } else
         // A semi or anti link join never touches the parent, so its width is the child's. The
         // other two put the gathered parent columns after the child's and are as wide as both.
-        Node::LinkJoin { child, parent, kind, .. } => match kind {
-            JoinKind::Semi | JoinKind::Anti => output_columns(plan, child),
-            _ => output_columns(plan, child) + output_columns(plan, parent),
-        },
+        if let Some(logical::LinkJoin { child, parent, kind, .. }) =
+            matched_relation.downcast_ref::<logical::LinkJoin>().copied()
+        {
+            match kind {
+                JoinKind::Semi | JoinKind::Anti => output_columns(plan, child),
+                _ => output_columns(plan, child) + output_columns(plan, parent),
+            }
+        } else {
+            plan.node(reference).output_columns(plan).len()
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use brew_plan as logical;
+
     use super::*;
 
     use brew_catalog::Catalog;
@@ -684,10 +799,10 @@ mod tests {
 
         fn run(&self, plan: &mut Plan, _context: &Context) -> Result<()> {
             let root = plan.root();
-            if !matches!(*plan.node(root), Node::Limit { .. }) {
+            if !{ (plan.node(root)).is::<logical::Limit>() } {
                 return Ok(());
             }
-            let stacked = plan.add_node(Node::Limit {
+            let stacked = plan.add_node(logical::Limit {
                 input: root,
                 count: Bound::Rows(1),
                 offset: Bound::Rows(0),

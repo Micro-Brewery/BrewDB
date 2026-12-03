@@ -65,9 +65,10 @@
 
 use brew_common::Result;
 use brew_common::rules::Rule;
+use brew_plan as logical;
 use std::collections::HashMap;
 
-use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Node, NodeRef, Plan, Slice};
+use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice};
 
 use crate::domain::remap;
 use crate::link::{Linked, absorbed, consumers};
@@ -119,7 +120,8 @@ pub(crate) fn inner_joins(plan: &mut Plan, context: &Context) {
         return;
     }
     for at in 0..u32::try_from(plan.node_count()).unwrap_or(u32::MAX) {
-        let Node::Join { left, right, kind: JoinKind::Left, conditions, .. } = *plan.node(at)
+        let Some(logical::Join { left, right, kind: JoinKind::Left, conditions, .. }) =
+            (plan.node(at)).downcast_ref::<logical::Join>().copied()
         else {
             continue;
         };
@@ -127,7 +129,8 @@ pub(crate) fn inner_joins(plan: &mut Plan, context: &Context) {
             continue;
         };
         if verified(plan, left, right, keys, context)
-            && let Node::Join { kind, .. } = plan.node_mut(at)
+            && let Some(logical::Join { kind, .. }) =
+                (plan.node_mut(at)).downcast_mut::<logical::Join>()
         {
             *kind = JoinKind::Inner;
         }
@@ -136,7 +139,9 @@ pub(crate) fn inner_joins(plan: &mut Plan, context: &Context) {
 
 /// One join, deleted or narrowed if a certificate says the plan reads the same either way.
 fn rewrite(plan: &mut Plan, at: NodeRef, consumers: &[Option<NodeRef>], context: &Context) {
-    let Node::Join { left, right, kind, conditions, .. } = *plan.node(at) else {
+    let Some(logical::Join { left, right, kind, conditions, .. }) =
+        (plan.node(at)).downcast_ref::<logical::Join>().copied()
+    else {
         return;
     };
     let Some(keys) = equated_pair(plan, conditions) else {
@@ -169,7 +174,9 @@ fn rewrite(plan: &mut Plan, at: NodeRef, consumers: &[Option<NodeRef>], context:
             // Nothing to check above: a left join over a total relationship emits exactly the rows
             // an inner join over it emits, in the same columns, so this is a change of one field.
             JoinKind::Left => {
-                if let Node::Join { kind, .. } = plan.node_mut(at) {
+                if let Some(logical::Join { kind, .. }) =
+                    (plan.node_mut(at)).downcast_mut::<logical::Join>()
+                {
                     *kind = JoinKind::Inner;
                 }
             }
@@ -203,16 +210,11 @@ pub(crate) fn stand_in(
         }
         return;
     };
-    let rebuilt: Vec<NodeRef> = plan
-        .node(above)
-        .children()
-        .into_iter()
-        .flatten()
-        .map(|was| if was == at { child } else { was })
-        .collect();
-    let mut node = plan.node(above).clone();
-    walk::replace_children(&mut node, &rebuilt);
-    *plan.node_mut(above) = node;
+    let rebuilt: Vec<NodeRef> =
+        plan.node(above).inputs().map(|was| if was == at { child } else { was }).collect();
+    let mut node = plan.node(above).snapshot();
+    walk::replace_children(node.as_mut(), &rebuilt);
+    plan.replace_node(above, node);
 }
 
 /// Whether the file has verified that every row of the child side has exactly one parent row.
@@ -229,8 +231,8 @@ pub(crate) fn verified(
     keys: [ColumnBinding; 2],
     context: &Context,
 ) -> bool {
-    let Node::Get { table: parent_name, index: parent_index, columns: projected, .. } =
-        *plan.node(parent)
+    let Some(logical::Get { table: parent_name, index: parent_index, columns: projected, .. }) =
+        (plan.node(parent)).downcast_ref::<logical::Get>().copied()
     else {
         return false;
     };
@@ -243,7 +245,9 @@ pub(crate) fn verified(
     let Some((scan, child_key)) = walk::key_origin(plan, child, child_key) else {
         return false;
     };
-    let Node::Get { table: child_name, columns: child_columns, .. } = *plan.node(scan) else {
+    let Some(logical::Get { table: child_name, columns: child_columns, .. }) =
+        (plan.node(scan)).downcast_ref::<logical::Get>().copied()
+    else {
         return false;
     };
     let (Some(child_column), Some(parent_column)) = (
@@ -313,7 +317,9 @@ pub(crate) fn unread(plan: &Plan, parent: NodeRef, join: NodeRef) -> bool {
 /// Anything else that reads the key, a projection that hands it on included, leaves the plan as it
 /// was, and nothing is changed until every reader is known to take the rewrite.
 fn substituted(plan: &mut Plan, join: NodeRef, parent: NodeRef, conditions: Slice) -> bool {
-    let Node::Get { index, .. } = *plan.node(parent) else {
+    let Some(logical::Get { index, .. }) =
+        (plan.node(parent)).downcast_ref::<logical::Get>().copied()
+    else {
         return false;
     };
     let Some([one, other]) = equated_pair(plan, conditions) else {
@@ -341,31 +347,41 @@ fn substituted(plan: &mut Plan, join: NodeRef, parent: NodeRef, conditions: Slic
     let map = HashMap::from([(key, child_key)]);
     let mut rewritten = Vec::with_capacity(readers.len());
     for reader in readers {
-        let mut node = plan.node(reader).clone();
-        match &mut node {
-            Node::Join { conditions, .. } => {
-                let held = plan.expr_list(*conditions).to_vec();
-                let mut kept: Vec<ExprRef> = Vec::with_capacity(held.len());
-                for expr in held {
-                    let moved = remap(plan, expr, &map);
-                    // `an.person_id = n.id AND an.person_id = ci.person_id` is the same condition
-                    // twice once `n.id` is `ci.person_id`.
-                    if !kept.iter().any(|&seen| walk::same(plan, seen, moved)) {
-                        kept.push(moved);
+        let mut node = plan.node(reader).snapshot();
+        {
+            let matched_relation = &mut node;
+
+            if let Some(logical::Join { conditions, .. }) =
+                matched_relation.downcast_mut::<logical::Join>()
+            {
+                {
+                    let held = plan.expr_list(*conditions).to_vec();
+                    let mut kept: Vec<ExprRef> = Vec::with_capacity(held.len());
+                    for expr in held {
+                        let moved = remap(plan, expr, &map);
+                        // `an.person_id = n.id AND an.person_id = ci.person_id` is the same condition
+                        // twice once `n.id` is `ci.person_id`.
+                        if !kept.iter().any(|&seen| walk::same(plan, seen, moved)) {
+                            kept.push(moved);
+                        }
                     }
+                    if kept.iter().any(|&expr| equates_itself(plan, expr)) {
+                        return false;
+                    }
+                    *conditions = plan.add_expr_list(&kept);
                 }
-                if kept.iter().any(|&expr| equates_itself(plan, expr)) {
-                    return false;
-                }
-                *conditions = plan.add_expr_list(&kept);
+            } else if let Some(logical::Filter { predicate, .. }) =
+                matched_relation.downcast_mut::<logical::Filter>()
+            {
+                *predicate = remap(plan, *predicate, &map)
+            } else {
+                return false;
             }
-            Node::Filter { predicate, .. } => *predicate = remap(plan, *predicate, &map),
-            _ => return false,
         }
         rewritten.push((reader, node));
     }
     for (reader, node) in rewritten {
-        *plan.node_mut(reader) = node;
+        plan.replace_node(reader, node);
     }
     true
 }
@@ -409,7 +425,12 @@ fn key_readers(
             return None;
         }
         if reads_key {
-            let shaped = matches!(plan.node(node), Node::Join { .. } | Node::Filter { .. });
+            let shaped = {
+                let matched_relation = plan.node(node);
+
+                (matched_relation.is::<logical::Join>())
+                    || (matched_relation.is::<logical::Filter>())
+            };
             if !shaped || !path.contains(&node) {
                 return None;
             }
@@ -426,7 +447,7 @@ fn path_to(plan: &Plan, at: NodeRef, target: NodeRef, path: &mut Vec<NodeRef>) -
         return true;
     }
     path.push(at);
-    for child in plan.node(at).children().into_iter().flatten() {
+    for child in plan.node(at).inputs() {
         if path_to(plan, child, target, path) {
             return true;
         }
@@ -491,7 +512,7 @@ pub fn read_above(plan: &Plan, join: NodeRef, side: NodeRef) -> Option<Vec<Colum
         if !running.get(node as usize).copied().unwrap_or(false) {
             continue;
         }
-        for child in plan.node(node).children().into_iter().flatten() {
+        for child in plan.node(node).inputs() {
             if let Some(slot) = above.get_mut(child as usize) {
                 *slot = Some(node);
             }
@@ -509,7 +530,7 @@ pub(crate) fn indices(plan: &Plan, at: NodeRef, found: &mut Vec<u32>) {
             }
         }
     }
-    for child in plan.node(at).children().into_iter().flatten() {
+    for child in plan.node(at).inputs() {
         indices(plan, child, found);
     }
 }
@@ -519,7 +540,7 @@ fn mark(plan: &Plan, at: NodeRef, inside: &mut [bool]) {
     if let Some(slot) = inside.get_mut(at as usize) {
         *slot = true;
     }
-    for child in plan.node(at).children().into_iter().flatten() {
+    for child in plan.node(at).inputs() {
         mark(plan, child, inside);
     }
 }
@@ -601,9 +622,9 @@ mod tests {
     fn only_the_gathered_columns_something_above_reads_are_asked_for() {
         let read = |projected: &str| {
             let plan = joined("INNER", projected);
-            let join = plan.node(plan.root()).children().into_iter().flatten().next();
+            let join = plan.node(plan.root()).inputs().next();
             let join = join.expect("the projection is over the join");
-            let side = plan.node(join).children().into_iter().flatten().nth(1);
+            let side = plan.node(join).inputs().nth(1);
             read_above(&plan, join, side.expect("the join has a right side"))
         };
         assert_eq!(read("#1.1::VARCHAR AS n"), Some(vec![ColumnBinding::new(1, 1)]));
@@ -617,7 +638,7 @@ mod tests {
              Get memory.main.customer AS customer #1 [c_custkey::BIGINT, c_name::VARCHAR]\n";
         let plan =
             Plan::parse(text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"));
-        let side = plan.node(plan.root()).children().into_iter().flatten().nth(1);
+        let side = plan.node(plan.root()).inputs().nth(1);
         assert_eq!(read_above(&plan, plan.root(), side.expect("a right side")), None);
     }
 

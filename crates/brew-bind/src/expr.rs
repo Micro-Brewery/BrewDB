@@ -22,7 +22,8 @@ use brew_kernels::pgjson::JsonSet;
 use brew_kernels::pgregexp::Function;
 use brew_parser::ast::{self, BinaryOp, LiteralKind, UnaryOp};
 use brew_parser::{Ast, NONE};
-use brew_plan::{Arm, CompareOp, ConjunctionOp, Expr, ExprRef, Node, NodeRef, Plan};
+use brew_plan as logical;
+use brew_plan::{Arm, CompareOp, ConjunctionOp, Expr, ExprRef, NodeRef, Plan};
 
 use crate::binder::{AliasClause, Binder, PendingSubquery, WindowCall};
 use crate::fold;
@@ -76,13 +77,13 @@ impl Binder<'_> {
     /// is, so a value that is a query that finds several rows is refused in the same words.
     pub(crate) fn bind_variable_value(&mut self, ast: &Ast, expr: ast::ExprRef) -> Result<NodeRef> {
         let value = self.bind_setting_value(ast, expr)?;
-        let dummy = self.add_node(Node::Dummy);
+        let dummy = self.add_node(logical::Dummy);
         let input = self.attach_scalar_subqueries(dummy);
         let index = self.fresh_index();
         let exprs = self.plan_mut().add_expr_list(&[value]);
         let name = self.plan_mut().intern("value");
         let names = self.plan_mut().add_name_list(&[name]);
-        Ok(self.add_node(Node::Project { input, index, exprs, names }))
+        Ok(self.add_node(logical::Project { input, index, exprs, names }))
     }
 
     /// Binds one written expression against `scope`.
@@ -582,7 +583,7 @@ impl Binder<'_> {
             let aggregates = self.plan_mut().add_expr_list(&[gathered]);
             let groups = self.plan_mut().add_expr_list(&[]);
             let index = self.fresh_index();
-            node = self.add_node(Node::Aggregate { input: node, index, groups, aggregates });
+            node = self.add_node(logical::Aggregate { input: node, index, groups, aggregates });
             binding = brew_plan::ColumnBinding::new(index, 0);
         }
         let expr = self.add_expr(Expr::Column(binding), ty.clone());
@@ -676,18 +677,27 @@ impl Binder<'_> {
     /// The input of the sort at the top of a query, the expression the query's one column is over
     /// that input when a projection sits on the sort, and the sort's keys.
     fn sorted_top(&self, node: NodeRef) -> Option<(NodeRef, Option<ExprRef>, brew_plan::Slice)> {
-        match *self.plan().node(node) {
-            Node::Sort { input, keys } => Some((input, None, keys)),
-            Node::Project { input, exprs, .. } => {
-                let Node::Sort { input, keys } = *self.plan().node(input) else {
-                    return None;
-                };
-                let &[first] = self.plan().expr_list(exprs) else {
-                    return None;
-                };
-                Some((input, Some(first), keys))
+        {
+            let matched_relation = self.plan().node(node);
+
+            if let Some(logical::Sort { input, keys }) =
+                matched_relation.downcast_ref::<logical::Sort>().copied()
+            {
+                Some((input, None, keys))
+            } else if let Some(logical::Project { input, exprs, .. }) =
+                matched_relation.downcast_ref::<logical::Project>().copied()
+            {
+                {
+                    let logical::Sort { input, keys } =
+                        (self.plan().node(input)).downcast_ref::<logical::Sort>().copied()?;
+                    let &[first] = self.plan().expr_list(exprs) else {
+                        return None;
+                    };
+                    Some((input, Some(first), keys))
+                }
+            } else {
+                None
             }
-            _ => None,
         }
     }
 
@@ -700,7 +710,7 @@ impl Binder<'_> {
         outer: &Scope,
     ) -> Result<ExprRef> {
         let (node, _, correlations) = self.bind_isolated_subquery(ast, query, outer)?;
-        let node = self.add_node(Node::Limit {
+        let node = self.add_node(logical::Limit {
             input: node,
             count: brew_plan::Bound::Rows(1),
             offset: brew_plan::Bound::Rows(0),
@@ -710,7 +720,7 @@ impl Binder<'_> {
         let exprs = self.plan_mut().add_expr_list(&[marker]);
         let name = self.plan_mut().intern("exists");
         let names = self.plan_mut().add_name_list(&[name]);
-        let node = self.add_node(Node::Project { input: node, index, exprs, names });
+        let node = self.add_node(logical::Project { input: node, index, exprs, names });
         let marker = self
             .plan_mut()
             .add_expr(Expr::Column(brew_plan::ColumnBinding::new(index, 0)), LogicalType::Boolean);
@@ -1441,7 +1451,7 @@ impl Binder<'_> {
             .collect();
         let exprs = self.plan_mut().add_expr_list(&exprs);
         let names = self.plan_mut().add_name_list(&names);
-        let node = self.add_node(Node::Project { input: node, index: projected, exprs, names });
+        let node = self.add_node(logical::Project { input: node, index: projected, exprs, names });
         self.scalar_subqueries.push(PendingSubquery {
             node,
             kind: brew_plan::JoinKind::Single,
@@ -3188,7 +3198,7 @@ impl Binder<'_> {
         let candidate_name = self.plan_mut().intern(&candidate_name);
         let marker_name = self.plan_mut().intern("mark");
         let names = self.plan_mut().add_name_list(&[candidate_name, marker_name]);
-        let node = self.add_node(Node::Project { input: node, index: projected, exprs, names });
+        let node = self.add_node(logical::Project { input: node, index: projected, exprs, names });
         let candidate = self
             .plan_mut()
             .add_expr(Expr::Column(brew_plan::ColumnBinding::new(projected, 0)), candidate_type);
@@ -3237,7 +3247,7 @@ impl Binder<'_> {
         let list = self.plan_mut().add_expr_list(&exprs);
         let names = self.plan_mut().add_name_list(&names);
         let node =
-            self.add_node(Node::Project { input: node, index: projected, exprs: list, names });
+            self.add_node(logical::Project { input: node, index: projected, exprs: list, names });
         let candidates: Vec<ExprRef> = (0..row.len())
             .map(|at| {
                 let ty = inner.columns[at].ty.clone();
@@ -4920,20 +4930,32 @@ impl Binder<'_> {
                 Expr::Column(binding) => {
                     let column = binding.column as usize;
                     for node in 0..plan.node_count() {
-                        match plan.node(node as NodeRef) {
-                            Node::Project { index, exprs, .. } if *index == binding.table => {
-                                if let Some(&made) = plan.expr_list(*exprs).get(column) {
-                                    pending.push((made, ty.clone(), casts));
-                                }
-                            }
-                            Node::Values { index, rows, .. } if *index == binding.table => {
-                                for &row in plan.row_list(*rows) {
-                                    if let Some(&made) = plan.expr_list(row).get(column) {
+                        {
+                            let matched_relation = plan.node(node as NodeRef);
+
+                            if let Some(logical::Project { index, exprs, .. }) =
+                                matched_relation.downcast_ref::<logical::Project>()
+                                && (*index == binding.table)
+                            {
+                                {
+                                    if let Some(&made) = plan.expr_list(*exprs).get(column) {
                                         pending.push((made, ty.clone(), casts));
                                     }
                                 }
+                            } else if let Some(logical::Values { index, rows, .. }) =
+                                matched_relation.downcast_ref::<logical::Values>()
+                                && (*index == binding.table)
+                            {
+                                {
+                                    for &row in plan.row_list(*rows) {
+                                        if let Some(&made) = plan.expr_list(row).get(column) {
+                                            pending.push((made, ty.clone(), casts));
+                                        }
+                                    }
+                                }
+                            } else {
+                                {}
                             }
-                            _ => {}
                         }
                     }
                 }

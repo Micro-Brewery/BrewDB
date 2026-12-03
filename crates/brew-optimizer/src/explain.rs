@@ -55,12 +55,13 @@
 //! It is stable enough to commit as a test baseline within a minor version, which is what section
 //! 11.8's plan stability test is going to read.
 
+use brew_plan as logical;
 use std::fmt::Write as _;
 
 use brew_common::stat::{Class, Classes, Stat, Use};
 use brew_metrics::{Document, Operator, commas};
 use brew_plan::{
-    ColumnBinding, Keys, Node, NodeRef, OperatorRef, PipelineRef, Plan, Shape, keys_of, seams_of,
+    ColumnBinding, Keys, NodeRef, OperatorRef, PipelineRef, Plan, Shape, keys_of, seams_of,
 };
 use brew_seam::{Registries, SeamId, Settings};
 
@@ -124,7 +125,7 @@ impl<'a> Seams<'a> {
     }
 
     /// Whether everything this node does is a reference implementation.
-    fn all_reference(self, node: &Node) -> bool {
+    fn all_reference(self, node: &dyn brew_plan::LogicalOperator) -> bool {
         seams_of(node).iter().all(|seam| self.chosen(*seam).is_none_or(|(_, reference)| reference))
     }
 }
@@ -204,7 +205,11 @@ pub fn record_estimates(plan: &Plan, facts: &Facts, document: &mut Document) {
     // there compares a count of the table against a count of what survived a predicate, which is two
     // different questions and reads as an exact count that was wrong.
     for node in 0..u32::try_from(plan.node_count()).unwrap_or(u32::MAX) {
-        let Node::Filter { input, .. } = *plan.node(node) else { continue };
+        let Some(logical::Filter { input, .. }) =
+            (plan.node(node)).downcast_ref::<logical::Filter>().copied()
+        else {
+            continue;
+        };
         if crate::bounds::into_scan(plan, node).is_none() {
             continue;
         }
@@ -378,7 +383,11 @@ impl Printing<'_> {
 /// Nothing on any other kind of node, and nothing on an aggregate no pass wrote a number for, which
 /// is every aggregate over a table nobody counted.
 fn sized(plan: &Plan, node: NodeRef) -> String {
-    let Node::Aggregate { index, .. } = *plan.node(node) else { return String::new() };
+    let Some(logical::Aggregate { index, .. }) =
+        (plan.node(node)).downcast_ref::<logical::Aggregate>().copied()
+    else {
+        return String::new();
+    };
     let mut said = Vec::new();
     if let Some(groups) = plan.presized(index) {
         said.push(format!("room for {} groups", commas(groups)));
@@ -418,7 +427,7 @@ fn chosen(plan: &Plan, node: NodeRef, context: &Context) -> String {
     // plain join whose reason says the link should have been read is a plan the rewrite never saw,
     // which happens when somebody turned it off, and printing "reads the link" over a hash join
     // because the rule would have chosen one is the plan output lying about the plan.
-    let taken = matches!(plan.node(node), Node::LinkJoin { .. });
+    let taken = { (plan.node(node)).is::<logical::LinkJoin>() };
     match (taken, why.chosen()) {
         (true, _) if why == crate::link::Why::Keyed => {
             format!(" [reads the key map, because {why}]")
@@ -822,16 +831,24 @@ fn among(words: &[String], conjunction: &str) -> String {
 
 /// The children of a node, in the order they print.
 ///
-/// The relations a [`Node::Consistent`] reads are not its children as far as the plan is concerned,
+/// The relations a [`brew_plan::Consistent`] reads are not its children as far as the plan is concerned,
 /// because no pass should move them, but they are what it runs and a plan that left them out would
 /// hide every scan and every filter the query does. They print under it in the order they are
 /// scanned, which is children of the join tree before their parents.
 fn children(plan: &Plan, node: NodeRef) -> Vec<NodeRef> {
-    match *plan.node(node) {
-        Node::Consistent { reducer, .. } => {
+    {
+        let matched_relation = plan.node(node);
+
+        if let Some(logical::Consistent { reducer, .. }) =
+            matched_relation.downcast_ref::<logical::Consistent>().copied()
+        {
             plan.reducer(reducer).leaves.iter().map(|leaf| leaf.input).collect()
+        } else {
+            {
+                let other = matched_relation;
+                other.inputs().collect()
+            }
         }
-        ref other => other.children().into_iter().flatten().collect(),
     }
 }
 

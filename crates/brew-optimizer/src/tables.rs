@@ -13,9 +13,10 @@
 //! to every operator that introduces columns and not only to every table, so a query with seventy
 //! projections in it has a table index past sixty four and is not a query anybody would call large.
 
+use brew_plan as logical;
 use std::collections::HashMap;
 
-use brew_plan::{Expr, ExprRef, Node, NodeRef, Plan};
+use brew_plan::{Expr, ExprRef, NodeRef, Plan};
 
 /// A set of table indices.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -191,48 +192,183 @@ pub fn produced(plan: &Plan, at: NodeRef) -> TableSet {
 
 /// Adds what the subtree under `at` produces to `set`.
 fn collect(plan: &Plan, at: NodeRef, set: &mut TableSet) {
-    match *plan.node(at) {
-        Node::Get { index, .. }
-        | Node::Values { index, .. }
-        | Node::TableFunction { index, .. }
-        | Node::Project { index, .. }
-        | Node::Fetch { index, .. }
-        | Node::TableFetch { index, .. }
-        | Node::Aggregate { index, .. }
-        | Node::SetOp { index, .. }
-        | Node::RecursiveCte { index, .. }
-        | Node::CteScan { index, .. }
-        | Node::Consistent { index, .. } => set.insert(index),
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some((index,)) = matched_relation
+            .downcast_ref::<logical::Get>()
+            .copied()
+            .map(|logical::Get { index, .. }| (index,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Values>()
+                    .copied()
+                    .map(|logical::Values { index, .. }| (index,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TableFunction>()
+                    .copied()
+                    .map(|logical::TableFunction { index, .. }| (index,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Project>()
+                    .copied()
+                    .map(|logical::Project { index, .. }| (index,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Fetch>()
+                    .copied()
+                    .map(|logical::Fetch { index, .. }| (index,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TableFetch>()
+                    .copied()
+                    .map(|logical::TableFetch { index, .. }| (index,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Aggregate>()
+                    .copied()
+                    .map(|logical::Aggregate { index, .. }| (index,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::SetOp>()
+                    .copied()
+                    .map(|logical::SetOp { index, .. }| (index,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::RecursiveCte>()
+                    .copied()
+                    .map(|logical::RecursiveCte { index, .. }| (index,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::CteScan>()
+                    .copied()
+                    .map(|logical::CteScan { index, .. }| (index,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Consistent>()
+                    .copied()
+                    .map(|logical::Consistent { index, .. }| (index,))
+            })
+        {
+            set.insert(index)
+        } else
         // What a materialisation makes visible is what the body makes visible. The definition's
         // own indexes are not among them: nothing above can name a column of the held query except
         // through a read of it, and a read has an index of its own.
-        Node::MaterializedCte { body, .. } => collect(plan, body, set),
+        if let Some(logical::MaterializedCte { body, .. }) =
+            matched_relation.downcast_ref::<logical::MaterializedCte>().copied()
+        {
+            collect(plan, body, set)
+        } else
         // Both of these append their own columns to the row they were given rather than replacing
         // it, so what is in scope above them is their input's indexes and theirs.
-        Node::Window { input, index, .. } | Node::LateralFunction { input, index, .. } => {
-            collect(plan, input, set);
-            set.insert(index);
-        }
-        Node::Dummy => {}
-        Node::Filter { input, .. }
-        | Node::Sort { input, .. }
-        | Node::Limit { input, .. }
-        | Node::LimitPercent { input, .. }
-        | Node::LimitTies { input, .. }
-        | Node::TopN { input, .. }
-        | Node::Distinct { input, .. } => collect(plan, input, set),
-        Node::Join { left, right, .. }
-        | Node::LinkJoin { child: left, parent: right, .. }
-        | Node::DependentJoin { left, right, .. }
-        | Node::CrossProduct { left, right } => {
-            collect(plan, left, set);
-            collect(plan, right, set);
+        if let Some((index, input)) = matched_relation
+            .downcast_ref::<logical::Window>()
+            .copied()
+            .map(|logical::Window { input, index, .. }| (index, input))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LateralFunction>()
+                    .copied()
+                    .map(|logical::LateralFunction { input, index, .. }| (index, input))
+            })
+        {
+            {
+                collect(plan, input, set);
+                set.insert(index);
+            }
+        } else if matched_relation.is::<logical::Dummy>() {
+        } else if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::Filter>()
+            .copied()
+            .map(|logical::Filter { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Sort>()
+                    .copied()
+                    .map(|logical::Sort { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Limit>()
+                    .copied()
+                    .map(|logical::Limit { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LimitPercent>()
+                    .copied()
+                    .map(|logical::LimitPercent { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LimitTies>()
+                    .copied()
+                    .map(|logical::LimitTies { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TopN>()
+                    .copied()
+                    .map(|logical::TopN { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Distinct>()
+                    .copied()
+                    .map(|logical::Distinct { input, .. }| (input,))
+            })
+        {
+            collect(plan, input, set)
+        } else if let Some((left, right)) = matched_relation
+            .downcast_ref::<logical::Join>()
+            .copied()
+            .map(|logical::Join { left, right, .. }| (left, right))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LinkJoin>()
+                    .copied()
+                    .map(|logical::LinkJoin { child: left, parent: right, .. }| (left, right))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::DependentJoin>()
+                    .copied()
+                    .map(|logical::DependentJoin { left, right, .. }| (left, right))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::CrossProduct>()
+                    .copied()
+                    .map(|logical::CrossProduct { left, right }| (left, right))
+            })
+        {
+            {
+                collect(plan, left, set);
+                collect(plan, right, set);
+            }
+        } else {
+            for (binding, _ty) in matched_relation.output_columns(plan) {
+                set.insert(binding.table);
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use brew_plan as logical;
+
     use super::{TableSet, Tables, produced};
     use brew_plan::Plan;
 
@@ -280,9 +416,14 @@ Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
     #[test]
     fn a_condition_that_reads_both_sides_reads_both_table_indices() {
         let plan = Plan::parse(JOIN).expect("a join");
-        let condition = match *plan.node(plan.root()) {
-            brew_plan::Node::Join { conditions, .. } => plan.expr_list(conditions)[0],
-            _ => unreachable!("the root is the join"),
+        let condition = {
+            if let Some(logical::Join { conditions, .. }) =
+                (plan.node(plan.root())).downcast_ref::<logical::Join>().copied()
+            {
+                plan.expr_list(conditions)[0]
+            } else {
+                unreachable!("the root is the join")
+            }
         };
         let mut tables = Tables::new();
         let read = tables.of(&plan, condition);

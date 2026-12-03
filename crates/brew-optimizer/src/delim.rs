@@ -93,11 +93,12 @@
 //! arena's rule that a node may only point backwards still holds and nothing above has to be built
 //! again.
 
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_common::{Result, Value};
 use brew_plan::{
-    BuildSide, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Node, NodeRef, Plan, Slice,
+    BuildSide, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice,
 };
 
 use crate::domain::remap;
@@ -131,13 +132,16 @@ pub fn remove(plan: &mut Plan) {
         let moved: Vec<ExprRef> =
             held.into_iter().map(|condition| remap(plan, condition, &found.moved)).collect();
         let conditions = plan.add_expr_list(&moved);
-        *plan.node_mut(node) = Node::Join {
-            left: found.left,
-            right: found.right,
-            kind: found.kind,
-            conditions,
-            build: BuildSide::default(),
-        };
+        plan.replace_node(
+            node,
+            Box::new(logical::Join {
+                left: found.left,
+                right: found.right,
+                kind: found.kind,
+                conditions,
+                build: BuildSide::default(),
+            }) as Box<dyn brew_plan::LogicalOperator>,
+        );
     }
 }
 
@@ -162,17 +166,16 @@ struct Found {
 /// projection, the grouping that made the answers distinct, the join to the subquery's relation and
 /// the domain itself.
 fn matched(plan: &Plan, node: NodeRef) -> Option<Found> {
-    let Node::Filter { input, predicate } = *plan.node(node) else {
-        return None;
-    };
+    let logical::Filter { input, predicate } =
+        (plan.node(node)).downcast_ref::<logical::Filter>().copied()?;
     let (kind, tested) = asked(plan, predicate)?;
-    let Node::Join { left, right, kind: JoinKind::Single, conditions, .. } = *plan.node(input)
+    let logical::Join { left, right, kind: JoinKind::Single, conditions, .. } =
+        (plan.node(input)).downcast_ref::<logical::Join>().copied()?
     else {
         return None;
     };
-    let Node::Project { input: distinct, index: marker, exprs, .. } = *plan.node(right) else {
-        return None;
-    };
+    let logical::Project { input: distinct, index: marker, exprs, .. } =
+        (plan.node(right)).downcast_ref::<logical::Project>().copied()?;
     if tested != ColumnBinding::new(marker, 0) {
         return None;
     }
@@ -185,27 +188,18 @@ fn matched(plan: &Plan, node: NodeRef) -> Option<Found> {
         return None;
     }
 
-    let Node::Aggregate { input: answers, index: distinct_index, groups, aggregates } =
-        *plan.node(distinct)
-    else {
-        return None;
-    };
+    let logical::Aggregate { input: answers, index: distinct_index, groups, aggregates } =
+        (plan.node(distinct)).downcast_ref::<logical::Aggregate>().copied()?;
     if !plan.expr_list(aggregates).is_empty() || !columns(plan, carried, distinct_index) {
         return None;
     }
-    let Node::Join { left: domain, right: inner, kind: inside, conditions: correlated, .. } =
-        *plan.node(answers)
-    else {
-        return None;
-    };
+    let logical::Join { left: domain, right: inner, kind: inside, conditions: correlated, .. } =
+        (plan.node(answers)).downcast_ref::<logical::Join>().copied()?;
     if !matches!(inside, JoinKind::Inner | JoinKind::Semi) {
         return None;
     }
-    let Node::Aggregate { index: domain_index, groups: keys, aggregates: none, .. } =
-        *plan.node(domain)
-    else {
-        return None;
-    };
+    let logical::Aggregate { index: domain_index, groups: keys, aggregates: none, .. } =
+        (plan.node(domain)).downcast_ref::<logical::Aggregate>().copied()?;
     let grouped = plan.expr_list(groups).to_vec();
     if !plan.expr_list(none).is_empty() || !columns(plan, &grouped, domain_index) {
         return None;
@@ -245,17 +239,16 @@ fn matched(plan: &Plan, node: NodeRef) -> Option<Found> {
 /// rather than two because the conditions name the marker projection's columns and the group
 /// expressions name the relation's.
 fn flattened(plan: &Plan, node: NodeRef) -> Option<Found> {
-    let Node::Filter { input, predicate } = *plan.node(node) else {
-        return None;
-    };
+    let logical::Filter { input, predicate } =
+        (plan.node(node)).downcast_ref::<logical::Filter>().copied()?;
     let (kind, tested) = asked(plan, predicate)?;
-    let Node::Join { left, right, kind: JoinKind::Single, conditions, .. } = *plan.node(input)
+    let logical::Join { left, right, kind: JoinKind::Single, conditions, .. } =
+        (plan.node(input)).downcast_ref::<logical::Join>().copied()?
     else {
         return None;
     };
-    let Node::Project { input: distinct, index: marker, exprs, .. } = *plan.node(right) else {
-        return None;
-    };
+    let logical::Project { input: distinct, index: marker, exprs, .. } =
+        (plan.node(right)).downcast_ref::<logical::Project>().copied()?;
     if tested != ColumnBinding::new(marker, 0) {
         return None;
     }
@@ -268,11 +261,8 @@ fn flattened(plan: &Plan, node: NodeRef) -> Option<Found> {
         return None;
     }
 
-    let Node::Aggregate { input: answers, index: distinct_index, groups, aggregates } =
-        *plan.node(distinct)
-    else {
-        return None;
-    };
+    let logical::Aggregate { input: answers, index: distinct_index, groups, aggregates } =
+        (plan.node(distinct)).downcast_ref::<logical::Aggregate>().copied()?;
     if !plan.expr_list(aggregates).is_empty() || !columns(plan, carried, distinct_index) {
         return None;
     }
@@ -455,7 +445,7 @@ fn read_beside(plan: &Plan, distinct: u32, going: [NodeRef; 3]) -> bool {
 fn reads(plan: &Plan, at: NodeRef, outer: &TableSet) -> bool {
     let mut found = false;
     walk::node_columns(plan, at, &mut |_, binding| found |= outer.contains(binding.table));
-    found || plan.node(at).children().into_iter().flatten().any(|child| reads(plan, child, outer))
+    found || plan.node(at).inputs().any(|child| reads(plan, child, outer))
 }
 
 /// Whether anything but the filter and the join under it reads a column of the marker projection.

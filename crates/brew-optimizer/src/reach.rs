@@ -69,9 +69,8 @@
 //! on them.
 
 use brew_common::Result;
-use brew_plan::{
-    BuildSide, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Node, NodeRef, Plan,
-};
+use brew_plan as logical;
+use brew_plan::{BuildSide, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan};
 
 use crate::estimate::{self, Facts};
 use crate::keys::{copied, copyable, descent, renamed, scans};
@@ -166,7 +165,9 @@ struct Reach {
 /// underlying scan to those keys removes only rows that could not contribute a match. The copied
 /// source scans at most a tenth of the target's rows; a whole source table is not a restriction.
 fn semi_matched(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<Reach> {
-    let Node::Join { left, right, kind: JoinKind::Semi, conditions, .. } = *plan.node(node) else {
+    let logical::Join { left, right, kind: JoinKind::Semi, conditions, .. } =
+        (plan.node(node)).downcast_ref::<logical::Join>().copied()?
+    else {
         return None;
     };
     let near = produced(plan, left);
@@ -212,57 +213,74 @@ fn subject_scan(plan: &Plan, at: NodeRef, key: ColumnBinding) -> Option<(NodeRef
     // reader too. Check the whole path, rather than only the scan's immediate parents.
     let readers = top_down(plan)
         .into_iter()
-        .map(|node| {
-            plan.node(node).children().into_iter().flatten().filter(|&child| child == at).count()
-        })
+        .map(|node| plan.node(node).inputs().filter(|&child| child == at).count())
         .sum::<usize>();
     if readers != 1 {
         return None;
     }
-    match *plan.node(at) {
-        Node::Get { index, .. } => (index == key.table).then_some((at, key)),
-        Node::Filter { input, predicate } if !walk::volatile(plan, predicate) => {
-            let found = subject_scan(plan, input, key)?;
-            Some(if found.0 == input { (at, found.1) } else { found })
-        }
-        Node::Project { input, index, exprs, .. }
-            if plan.expr_list(exprs).iter().all(|&expr| !walk::volatile(plan, expr)) =>
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Get { index, .. }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
         {
-            if key.table != index {
-                return subject_scan(plan, input, key);
+            (index == key.table).then_some((at, key))
+        } else if let Some(logical::Filter { input, predicate }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+            && (!walk::volatile(plan, predicate))
+        {
+            {
+                let found = subject_scan(plan, input, key)?;
+                Some(if found.0 == input { (at, found.1) } else { found })
             }
-            let &expr = plan.expr_list(exprs).get(key.column as usize)?;
-            let Expr::Column(inner) = *plan.expr(expr) else { return None };
-            subject_scan(plan, input, inner)
-        }
-        Node::Join { left, right, kind: JoinKind::Inner, conditions, .. }
-            if plan.expr_list(conditions).iter().all(|&expr| !walk::volatile(plan, expr)) =>
+        } else if let Some(logical::Project { input, index, exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+            && (plan.expr_list(exprs).iter().all(|&expr| !walk::volatile(plan, expr)))
         {
-            let side = if produced(plan, left).contains(key.table) { left } else { right };
-            subject_scan(plan, side, key)
-        }
-        Node::Join { left, kind: JoinKind::Single, .. }
-            if produced(plan, left).contains(key.table) =>
+            {
+                if key.table != index {
+                    return subject_scan(plan, input, key);
+                }
+                let &expr = plan.expr_list(exprs).get(key.column as usize)?;
+                let Expr::Column(inner) = *plan.expr(expr) else { return None };
+                subject_scan(plan, input, inner)
+            }
+        } else if let Some(logical::Join { left, right, kind: JoinKind::Inner, conditions, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+            && (plan.expr_list(conditions).iter().all(|&expr| !walk::volatile(plan, expr)))
+        {
+            {
+                let side = if produced(plan, left).contains(key.table) { left } else { right };
+                subject_scan(plan, side, key)
+            }
+        } else if let Some(logical::Join { left, kind: JoinKind::Single, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+            && (produced(plan, left).contains(key.table))
         {
             subject_scan(plan, left, key)
-        }
-        Node::Join { left, kind: JoinKind::Semi, conditions, .. } => {
-            let mut tested = false;
-            for &condition in plan.expr_list(conditions) {
-                walk::columns(plan, condition, &mut |binding| tested |= binding == key);
+        } else if let Some(logical::Join { left, kind: JoinKind::Semi, conditions, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            {
+                let mut tested = false;
+                for &condition in plan.expr_list(conditions) {
+                    walk::columns(plan, condition, &mut |binding| tested |= binding == key);
+                }
+                if tested {
+                    return None;
+                }
+                subject_scan(plan, left, key)
             }
-            if tested {
-                return None;
-            }
-            subject_scan(plan, left, key)
+        } else {
+            None
         }
-        _ => None,
     }
 }
 
 /// What the join at `node` would let this pass write, or nothing.
 fn matched(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<Reach> {
-    let Node::Join { left, right, kind: JoinKind::Inner, conditions, build } = *plan.node(node)
+    let logical::Join { left, right, kind: JoinKind::Inner, conditions, build } =
+        (plan.node(node)).downcast_ref::<logical::Join>().copied()?
     else {
         return None;
     };
@@ -330,28 +348,58 @@ fn toward(
 fn reached(plan: &Plan, at: NodeRef, key: ColumnBinding) -> bool {
     let (mut at, mut key) = (at, key);
     loop {
-        match *plan.node(at) {
-            Node::Get { index, .. } | Node::TableFunction { index, .. } => {
-                return index == key.table;
-            }
-            Node::Filter { input, .. } => at = input,
-            Node::Project { input, index, exprs, .. } => {
-                if key.table == index {
-                    let Some(&expr) = plan.expr_list(exprs).get(key.column as usize) else {
-                        return false;
-                    };
-                    let Expr::Column(inner) = *plan.expr(expr) else { return false };
-                    key = inner;
+        {
+            let matched_relation = plan.node(at);
+
+            if let Some((index,)) = matched_relation
+                .downcast_ref::<logical::Get>()
+                .copied()
+                .map(|logical::Get { index, .. }| (index,))
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::TableFunction>()
+                        .copied()
+                        .map(|logical::TableFunction { index, .. }| (index,))
+                })
+            {
+                {
+                    return index == key.table;
+                };
+            } else if let Some(logical::Filter { input, .. }) =
+                matched_relation.downcast_ref::<logical::Filter>().copied()
+            {
+                at = input
+            } else if let Some(logical::Project { input, index, exprs, .. }) =
+                matched_relation.downcast_ref::<logical::Project>().copied()
+            {
+                {
+                    if key.table == index {
+                        let Some(&expr) = plan.expr_list(exprs).get(key.column as usize) else {
+                            return false;
+                        };
+                        let Expr::Column(inner) = *plan.expr(expr) else { return false };
+                        key = inner;
+                    }
+                    at = input;
                 }
-                at = input;
+            } else if let Some(logical::Join { left, right, kind, build, .. }) =
+                matched_relation.downcast_ref::<logical::Join>().copied()
+            {
+                match (kind, build) {
+                    (JoinKind::Inner, BuildSide::Left) => at = right,
+                    (JoinKind::Inner | JoinKind::Semi, BuildSide::Right) => at = left,
+                    _ => return false,
+                }
+            } else if let Some(logical::LinkJoin {
+                child,
+                kind: JoinKind::Inner | JoinKind::Semi,
+                ..
+            }) = matched_relation.downcast_ref::<logical::LinkJoin>().copied()
+            {
+                at = child
+            } else {
+                return false;
             }
-            Node::Join { left, right, kind, build, .. } => match (kind, build) {
-                (JoinKind::Inner, BuildSide::Left) => at = right,
-                (JoinKind::Inner | JoinKind::Semi, BuildSide::Right) => at = left,
-                _ => return false,
-            },
-            Node::LinkJoin { child, kind: JoinKind::Inner | JoinKind::Semi, .. } => at = child,
-            _ => return false,
         }
     }
 }
@@ -359,31 +407,50 @@ fn reached(plan: &Plan, at: NodeRef, key: ColumnBinding) -> bool {
 /// The scan `key` is read out of, with the filters right over it, and the key as that scan names
 /// it, through operators that keep the column's value and add no row.
 fn scanned(plan: &Plan, at: NodeRef, key: ColumnBinding) -> Option<(NodeRef, ColumnBinding)> {
-    match *plan.node(at) {
-        Node::Get { index, .. } => (index == key.table).then_some((at, key)),
-        Node::Filter { input, .. } => {
-            let found = scanned(plan, input, key)?;
-            // The filters over a scan are applied by the scan, so the semi join goes over them
-            // rather than between them and it.
-            Some(if found.0 == input { (at, found.1) } else { found })
-        }
-        Node::Project { input, index, exprs, .. } => {
-            if key.table != index {
-                return scanned(plan, input, key);
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Get { index, .. }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
+        {
+            (index == key.table).then_some((at, key))
+        } else if let Some(logical::Filter { input, .. }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            {
+                let found = scanned(plan, input, key)?;
+                // The filters over a scan are applied by the scan, so the semi join goes over them
+                // rather than between them and it.
+                Some(if found.0 == input { (at, found.1) } else { found })
             }
-            let &expr = plan.expr_list(exprs).get(usize::try_from(key.column).ok()?)?;
-            let Expr::Column(inner) = *plan.expr(expr) else { return None };
-            scanned(plan, input, inner)
+        } else if let Some(logical::Project { input, index, exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            {
+                if key.table != index {
+                    return scanned(plan, input, key);
+                }
+                let &expr = plan.expr_list(exprs).get(usize::try_from(key.column).ok()?)?;
+                let Expr::Column(inner) = *plan.expr(expr) else { return None };
+                scanned(plan, input, inner)
+            }
+        } else if let Some(logical::Join { left, right, kind: JoinKind::Inner, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            {
+                let side = if produced(plan, left).contains(key.table) { left } else { right };
+                scanned(plan, side, key)
+            }
+        } else if let Some(logical::Join { left, kind: JoinKind::Semi, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            {
+                let found = scanned(plan, left, key)?;
+                (found.0 != left).then_some(found)
+            }
+        } else {
+            None
         }
-        Node::Join { left, right, kind: JoinKind::Inner, .. } => {
-            let side = if produced(plan, left).contains(key.table) { left } else { right };
-            scanned(plan, side, key)
-        }
-        Node::Join { left, kind: JoinKind::Semi, .. } => {
-            let found = scanned(plan, left, key)?;
-            (found.0 != left).then_some(found)
-        }
-        _ => None,
     }
 }
 
@@ -400,7 +467,7 @@ fn written(plan: &mut Plan, reach: &Reach) -> Option<NodeRef> {
     let compare = Expr::Compare { op: CompareOp::Equal, left: key, right: against };
     let condition = plan.add_expr(compare, plan.expr_type(reach.condition).clone());
     let conditions = plan.add_expr_list(&[condition]);
-    Some(plan.add_node(Node::Join {
+    Some(plan.add_node(logical::Join {
         left: reach.scan,
         right: source,
         kind: JoinKind::Semi,
@@ -411,6 +478,8 @@ fn written(plan: &mut Plan, reach: &Reach) -> Option<NodeRef> {
 
 #[cfg(test)]
 mod tests {
+    use brew_plan as logical;
+
     use brew_plan::Plan;
 
     use super::{reach, reduce_semis};
@@ -579,15 +648,19 @@ mod tests {
     #[test]
     fn a_candidate_subtree_with_an_unrelated_reader_is_left_alone() {
         use brew_common::LogicalType;
-        use brew_plan::{ColumnBinding, Expr, Node};
+        use brew_plan::{ColumnBinding, Expr};
         for shared_projection in [false, true] {
             let mut plan = Plan::parse(scalar_candidates()).expect("candidate plan");
             let shared = (0..plan.node_count() as u32)
                 .find(|&at| {
                     if shared_projection {
-                        matches!(plan.node(at), Node::Project { index: 4, .. })
+                        plan.node(at)
+                            .downcast_ref::<logical::Project>()
+                            .is_some_and(|project| project.index == 4)
                     } else {
-                        matches!(plan.node(at), Node::Get { index: 1, .. })
+                        plan.node(at)
+                            .downcast_ref::<logical::Get>()
+                            .is_some_and(|get| get.index == 1)
                     }
                 })
                 .expect("shared candidate subtree");
@@ -597,8 +670,8 @@ mod tests {
             let exprs = plan.add_expr_list(&[key]);
             let name = plan.intern("k");
             let names = plan.add_name_list(&[name]);
-            let other = plan.add_node(Node::Project { input: shared, index: 6, exprs, names });
-            let root = plan.add_node(Node::CrossProduct { left: plan.root(), right: other });
+            let other = plan.add_node(logical::Project { input: shared, index: 6, exprs, names });
+            let root = plan.add_node(logical::CrossProduct { left: plan.root(), right: other });
             plan.set_root(root);
             plan.validate().expect("shared plan is valid");
             let before = plan.to_string();

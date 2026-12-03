@@ -9,11 +9,9 @@
 //!
 //! # Why it is here and not in the optimizer
 //!
-//! The same reason [`unique`](crate::unique) is here. A `match` over [`Node`] in this crate does not
-//! compile when a variant appears, so whoever adds an operator has to answer this question at the
-//! moment they add it. Written in `brew-optimizer` it would be a lookup with a default arm, and the
-//! default arm would eventually be the answer that was convenient rather than the answer that was
-//! true, on an analysis where the convenient answer is a wrong result rather than a slow one.
+//! This analysis is shared by planning and diagnostics. Built-in operators have explicit rules and
+//! the existing `xtask rids` gate requires each rule to be tested. Extension operators carry no
+//! proven row identity until a semantic rule establishes it; absence never licenses a rewrite.
 //!
 //! # What a row id is here
 //!
@@ -30,11 +28,12 @@
 //! preserves it for the side it streams rather than for the side it gathers. Both are statements
 //! about what the executor does today, and the day one of them changes, this changes with it.
 
+use crate as logical;
 use std::collections::BTreeSet;
 
 use crate::NodeRef;
-use crate::node::{BuildSide, JoinKind, Node};
 use crate::plan::Plan;
+use crate::types::{BuildSide, JoinKind};
 
 /// The scans whose row ids a node's output still carries.
 ///
@@ -100,7 +99,7 @@ pub fn rids_of(plan: &Plan) -> Vec<Carried> {
 
 /// The nodes under a root, children before parents.
 fn postorder(plan: &Plan, at: NodeRef, out: &mut Vec<NodeRef>) {
-    for child in plan.node(at).children().into_iter().flatten() {
+    for child in plan.node(at).inputs() {
         postorder(plan, child, out);
     }
     out.push(at);
@@ -109,83 +108,131 @@ fn postorder(plan: &Plan, at: NodeRef, out: &mut Vec<NodeRef>) {
 /// What one node's output carries, given what its inputs carry.
 fn compute(plan: &Plan, at: NodeRef, known: &[Carried]) -> Carried {
     let below = |node: NodeRef| known[node as usize].clone();
-    match *plan.node(at) {
+    {
+        let matched_relation = plan.node(at);
         // Where every row id in a plan comes from. A scan emits the rows of the table in stored
         // order, so the nth row it emits is row n, which is the whole of section 2.1's definition.
-        Node::Get { index, .. } => Carried::of(index),
 
         // A row read back by its table-wide ordinal is that row, which is what the node is for.
-        Node::TableFetch { index, .. } => Carried::of(index),
-
+        if let Some((index,)) = matched_relation
+            .downcast_ref::<logical::Get>()
+            .copied()
+            .map(|logical::Get { index, .. }| (index,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TableFetch>()
+                    .copied()
+                    .map(|logical::TableFetch { index, .. }| (index,))
+            })
+        {
+            Carried::of(index)
+        } else
         // Not the same claim. This one reads an ordinal inside a file, and a file is not a table
         // in append order: two scans of one Parquet file in one query can disagree about which row
         // is which, and there is no catalog table for a link to be declared against anyway.
-        Node::Fetch { .. } => Carried::none(),
+        if matched_relation.is::<logical::Fetch>() {
+            Carried::none()
+        } else
+        // A prefix of the rows, in the order they arrived.
 
-        // A selection is a list of positions, so what comes out of a filter is a subsequence of
-        // what went in and every row of it is still the row it was.
-        Node::Filter { input, .. } => below(input),
+        // A window appends columns to rows it does not reorder or remove.
 
         // A projection changes the columns and not the rows. The row id is not one of the columns,
         // so there is nothing for a projection to drop.
-        Node::Project { input, .. } => below(input),
 
-        // A window appends columns to rows it does not reorder or remove.
-        Node::Window { input, .. } => below(input),
-
-        // A prefix of the rows, in the order they arrived.
-        Node::Limit { input, .. }
-        | Node::LimitPercent { input, .. }
-        | Node::LimitTies { input, .. } => below(input),
-
+        // A selection is a list of positions, so what comes out of a filter is a subsequence of
+        // what went in and every row of it is still the row it was.
+        if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::Filter>()
+            .copied()
+            .map(|logical::Filter { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Project>()
+                    .copied()
+                    .map(|logical::Project { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Window>()
+                    .copied()
+                    .map(|logical::Window { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Limit>()
+                    .copied()
+                    .map(|logical::Limit { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LimitPercent>()
+                    .copied()
+                    .map(|logical::LimitPercent { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::LimitTies>()
+                    .copied()
+                    .map(|logical::LimitTies { input, .. }| (input,))
+            })
+        {
+            below(input)
+        } else
         // A materialisation produces the rows of its body.
-        Node::MaterializedCte { body, .. } => below(body),
+        if let Some(logical::MaterializedCte { body, .. }) =
+            matched_relation.downcast_ref::<logical::MaterializedCte>().copied()
+        {
+            below(body)
+        } else
+        // Has to be unnested before it can run, so nothing downstream of one is real yet.
+
+        // A cross product pairs every row with every row, so one side's rows repeat and the other
+        // side's do too. The streaming side's identity does survive, and this says nothing anyway,
+        // because a cross product has no side to stream written down the way a join does.
+
+        // Rows of several rounds, each of them a query of its own.
+
+        // Set operations renumber everything. Even a `UNION ALL`, which emits the rows of both
+        // sides untouched, emits them with two different tables' rows interleaved under one output
+        // schema, and a rewrite that took the left side's row ids would be reading them for rows
+        // that came from the right.
+
+        // Rows that were written down, rows a function made up, rows read back out of a
+        // materialisation and the one row of extremes a consistent node reads off its relations,
+        // none of which are rows of a base table.
+
+        // An aggregate's rows are groups. A group is not a row of anything.
+
+        // Which row of a duplicate group survived is not defined, so no row of the output is a
+        // particular row of the input.
 
         // A sort permutes the rows, and each row that comes out is still exactly one row that went
         // in, so this is a conservative no rather than a true one. Saying yes would require the row
         // id to travel through the sort as a column, which nothing materialises yet, and a row id
         // that is asserted rather than carried is the exact bug section 5.1 is about. A top n is a
         // sort with a limit fused into it and answers the same way.
-        Node::Sort { .. } | Node::TopN { .. } => Carried::none(),
-
-        // Which row of a duplicate group survived is not defined, so no row of the output is a
-        // particular row of the input.
-        Node::Distinct { .. } => Carried::none(),
-
-        // An aggregate's rows are groups. A group is not a row of anything.
-        Node::Aggregate { .. } => Carried::none(),
-
-        // Rows that were written down, rows a function made up, rows read back out of a
-        // materialisation and the one row of extremes a consistent node reads off its relations,
-        // none of which are rows of a base table.
-        Node::Dummy
-        | Node::Values { .. }
-        | Node::TableFunction { .. }
-        | Node::LateralFunction { .. }
-        | Node::CteScan { .. }
-        | Node::Consistent { .. } => Carried::none(),
-
-        // Set operations renumber everything. Even a `UNION ALL`, which emits the rows of both
-        // sides untouched, emits them with two different tables' rows interleaved under one output
-        // schema, and a rewrite that took the left side's row ids would be reading them for rows
-        // that came from the right.
-        Node::SetOp { .. } => Carried::none(),
-
-        // Rows of several rounds, each of them a query of its own.
-        Node::RecursiveCte { .. } => Carried::none(),
-
-        // A cross product pairs every row with every row, so one side's rows repeat and the other
-        // side's do too. The streaming side's identity does survive, and this says nothing anyway,
-        // because a cross product has no side to stream written down the way a join does.
-        Node::CrossProduct { .. } => Carried::none(),
-
-        // Has to be unnested before it can run, so nothing downstream of one is real yet.
-        Node::DependentJoin { .. } => Carried::none(),
-
-        Node::Join { left, right, kind, build, .. } => {
+        if (matched_relation.is::<logical::Sort>())
+            || (matched_relation.is::<logical::TopN>())
+            || (matched_relation.is::<logical::Distinct>())
+            || (matched_relation.is::<logical::Aggregate>())
+            || (matched_relation.is::<logical::Dummy>())
+            || (matched_relation.is::<logical::Values>())
+            || (matched_relation.is::<logical::TableFunction>())
+            || (matched_relation.is::<logical::LateralFunction>())
+            || (matched_relation.is::<logical::CteScan>())
+            || (matched_relation.is::<logical::Consistent>())
+            || (matched_relation.is::<logical::SetOp>())
+            || (matched_relation.is::<logical::RecursiveCte>())
+            || (matched_relation.is::<logical::CrossProduct>())
+            || (matched_relation.is::<logical::DependentJoin>())
+        {
+            Carried::none()
+        } else if let Some(logical::Join { left, right, kind, build, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
             joined(&below(left), &below(right), kind, build)
-        }
-
+        } else
         // The child, and only the child. This is the one join in the engine whose streaming side
         // is not a choice: section 5.2 scans the child and reads the link beside its columns, so
         // the child's rows arrive in order and a selection is all that happens to them, which is
@@ -197,7 +244,13 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Carried]) -> Carried {
         // anti join tests that sentinel, both of which are selections. A left join keeps them and
         // gathers null, which pads the parent side rather than the child side, so the child's
         // row ids survive all four kinds and the padding rule of `joined` never bites.
-        Node::LinkJoin { child, .. } => below(child),
+        if let Some(logical::LinkJoin { child, .. }) =
+            matched_relation.downcast_ref::<logical::LinkJoin>().copied()
+        {
+            below(child)
+        } else {
+            Carried::none()
+        }
     }
 }
 
@@ -250,15 +303,16 @@ enum Side {
 
 #[cfg(test)]
 mod tests {
+    use crate as logical;
     use brew_common::{Field, LogicalType, Value};
 
     use super::{Carried, rids_of};
     use crate::Slice;
-    use crate::node::{
-        Bound, BuildSide, JoinKind, Node, SetOpKind, Share, WindowBound, WindowExclude,
-        WindowFrame, WindowUnit,
-    };
     use crate::plan::Plan;
+    use crate::types::{
+        Bound, BuildSide, JoinKind, SetOpKind, Share, WindowBound, WindowExclude, WindowFrame,
+        WindowUnit,
+    };
     use brew_expr::{ColumnBinding, Expr};
 
     /// A scan of two integer columns bound against `index`.
@@ -268,7 +322,7 @@ mod tests {
             Field::new("b", LogicalType::Integer),
         ]);
         let name = plan.intern("t");
-        plan.add_node(Node::Get {
+        plan.add_node(logical::Get {
             catalog: name,
             schema: name,
             table: name,
@@ -310,14 +364,14 @@ mod tests {
         let mut plan = Plan::new();
         let input = scan(&mut plan, 0);
         let predicate = column(&mut plan, 0, 0);
-        let filter = plan.add_node(Node::Filter { input, predicate });
+        let filter = plan.add_node(logical::Filter { input, predicate });
         let exprs = plan.add_expr_list(&[predicate]);
         let a = plan.intern("a");
         let names = plan.add_name_list(&[a]);
-        let project = plan.add_node(Node::Project { input: filter, index: 1, exprs, names });
+        let project = plan.add_node(logical::Project { input: filter, index: 1, exprs, names });
         let empty = plan.add_expr_list(&[]);
         let order = plan.add_sort_keys(&[]);
-        let window = plan.add_node(Node::Window {
+        let window = plan.add_node(logical::Window {
             input: project,
             index: 2,
             partition: empty,
@@ -339,8 +393,8 @@ mod tests {
         let mut plan = Plan::new();
         let input = scan(&mut plan, 0);
         let limit =
-            plan.add_node(Node::Limit { input, count: Bound::Rows(10), offset: Bound::All });
-        let percent = plan.add_node(Node::LimitPercent {
+            plan.add_node(logical::Limit { input, count: Bound::Rows(10), offset: Bound::All });
+        let percent = plan.add_node(logical::LimitPercent {
             input: limit,
             percent: Share::Percent(30.0),
             offset: Bound::Rows(0),
@@ -354,7 +408,7 @@ mod tests {
         let mut plan = Plan::new();
         let input = scan(&mut plan, 0);
         let keys = plan.add_sort_keys(&[]);
-        let ties = plan.add_node(Node::LimitTies {
+        let ties = plan.add_node(logical::LimitTies {
             input,
             keys,
             count: Bound::Rows(10),
@@ -371,14 +425,14 @@ mod tests {
         let mut plan = Plan::new();
         let input = scan(&mut plan, 0);
         let keys = plan.add_sort_keys(&[]);
-        let sort = plan.add_node(Node::Sort { input, keys });
+        let sort = plan.add_node(logical::Sort { input, keys });
         plan.set_root(sort);
         assert!(root(&plan).is_empty());
 
         let mut plan = Plan::new();
         let input = scan(&mut plan, 0);
         let keys = plan.add_sort_keys(&[]);
-        let top = plan.add_node(Node::TopN { input, keys, count: 10, offset: 0 });
+        let top = plan.add_node(logical::TopN { input, keys, count: 10, offset: 0 });
         plan.set_root(top);
         assert!(root(&plan).is_empty());
     }
@@ -390,14 +444,14 @@ mod tests {
         let empty = plan.add_expr_list(&[]);
         let group = column(&mut plan, 0, 0);
         let groups = plan.add_expr_list(&[group]);
-        let node = plan.add_node(Node::Aggregate { input, index: 1, groups, aggregates: empty });
+        let node = plan.add_node(logical::Aggregate { input, index: 1, groups, aggregates: empty });
         plan.set_root(node);
         assert!(root(&plan).is_empty(), "a group is not a row of anything");
 
         let mut plan = Plan::new();
         let input = scan(&mut plan, 0);
         let on = plan.add_expr_list(&[]);
-        let node = plan.add_node(Node::Distinct { input, on });
+        let node = plan.add_node(logical::Distinct { input, on });
         plan.set_root(node);
         assert!(root(&plan).is_empty(), "which row of a duplicate group survived is not defined");
     }
@@ -405,7 +459,7 @@ mod tests {
     #[test]
     fn rows_that_were_never_a_table_carry_nothing() {
         let mut plan = Plan::new();
-        let node = plan.add_node(Node::Dummy);
+        let node = plan.add_node(logical::Dummy);
         plan.set_root(node);
         assert!(root(&plan).is_empty());
 
@@ -414,7 +468,7 @@ mod tests {
         let one = plan.add_constant(Value::Integer(1));
         let row = plan.add_expr_list(&[one]);
         let rows = plan.add_rows(&[row]);
-        let node = plan.add_node(Node::Values { index: 0, columns, rows });
+        let node = plan.add_node(logical::Values { index: 0, columns, rows });
         plan.set_root(node);
         assert!(root(&plan).is_empty(), "a literal row is not a row of a table");
 
@@ -422,7 +476,7 @@ mod tests {
         let columns = plan.add_fields(&[Field::new("a", LogicalType::Integer)]);
         let name = plan.intern("range");
         let empty = plan.add_expr_list(&[]);
-        let node = plan.add_node(Node::TableFunction {
+        let node = plan.add_node(logical::TableFunction {
             index: 0,
             function: name,
             args: empty,
@@ -437,7 +491,7 @@ mod tests {
         let mut plan = Plan::new();
         let columns = plan.add_fields(&[Field::new("a", LogicalType::Integer)]);
         let name = plan.intern("x");
-        let node = plan.add_node(Node::CteScan { index: 0, cte: 0, name, columns });
+        let node = plan.add_node(logical::CteScan { index: 0, cte: 0, name, columns });
         plan.set_root(node);
         assert!(root(&plan).is_empty(), "what it reads was computed rather than stored");
     }
@@ -466,7 +520,7 @@ mod tests {
             extremes: vec![crate::Extreme { leaf: 0, column: 1, max: false, fetch: None }],
         });
         let columns = plan.add_fields(&[Field::new("b", LogicalType::Integer)]);
-        let node = plan.add_node(Node::Consistent { index: 2, columns, reducer });
+        let node = plan.add_node(logical::Consistent { index: 2, columns, reducer });
         plan.set_root(node);
         assert!(root(&plan).is_empty(), "an extreme is computed rather than stored");
     }
@@ -478,7 +532,7 @@ mod tests {
         let columns = plan.add_fields(&[Field::new("a", LogicalType::Integer)]);
         let name = plan.intern("unnest");
         let empty = plan.add_expr_list(&[]);
-        let node = plan.add_node(Node::LateralFunction {
+        let node = plan.add_node(logical::LateralFunction {
             input,
             index: 1,
             function: name,
@@ -499,7 +553,7 @@ mod tests {
         let row = column(&mut plan, 0, 0);
         let columns = plan.add_fields(&[Field::new("a", LogicalType::Integer)]);
         let name = plan.intern("t");
-        let node = plan.add_node(Node::TableFetch {
+        let node = plan.add_node(logical::TableFetch {
             input,
             index: 3,
             catalog: name,
@@ -516,7 +570,7 @@ mod tests {
         let row = column(&mut plan, 0, 0);
         let columns = plan.add_fields(&[Field::new("a", LogicalType::Integer)]);
         let args = plan.add_expr_list(&[]);
-        let node = plan.add_node(Node::Fetch { input, index: 3, args, columns, row });
+        let node = plan.add_node(logical::Fetch { input, index: 3, args, columns, row });
         plan.set_root(node);
         assert!(root(&plan).is_empty(), "an ordinal in a file is not a row id of a table");
     }
@@ -528,15 +582,21 @@ mod tests {
         let body = scan(&mut plan, 1);
         let name = plan.intern("x");
         let columns = plan.add_fields(&[Field::new("a", LogicalType::Integer)]);
-        let node = plan.add_node(Node::MaterializedCte { definition, body, name, cte: 0, columns });
+        let node =
+            plan.add_node(logical::MaterializedCte { definition, body, name, cte: 0, columns });
         plan.set_root(node);
         assert_eq!(carried(&plan), vec![1], "the rows are the body's, not the definition's");
 
         let mut plan = Plan::new();
         let left = scan(&mut plan, 0);
         let right = scan(&mut plan, 1);
-        let node =
-            plan.add_node(Node::SetOp { left, right, kind: SetOpKind::Union, all: true, index: 2 });
+        let node = plan.add_node(logical::SetOp {
+            left,
+            right,
+            kind: SetOpKind::Union,
+            all: true,
+            index: 2,
+        });
         plan.set_root(node);
         assert!(root(&plan).is_empty(), "two tables' rows under one schema are neither table's");
     }
@@ -550,7 +610,7 @@ mod tests {
         let recursive = scan(&mut plan, 1);
         let name = plan.intern("x");
         let columns = plan.add_fields(&[Field::new("a", LogicalType::Integer)]);
-        let node = plan.add_node(Node::RecursiveCte {
+        let node = plan.add_node(logical::RecursiveCte {
             anchor,
             recursive,
             index: 2,
@@ -573,7 +633,7 @@ mod tests {
         let mut plan = Plan::new();
         let left = scan(&mut plan, 0);
         let right = scan(&mut plan, 1);
-        let node = plan.add_node(Node::CrossProduct { left, right });
+        let node = plan.add_node(logical::CrossProduct { left, right });
         plan.set_root(node);
         assert!(root(&plan).is_empty());
 
@@ -581,8 +641,12 @@ mod tests {
         let left = scan(&mut plan, 0);
         let right = scan(&mut plan, 1);
         let conditions = plan.add_expr_list(&[]);
-        let node =
-            plan.add_node(Node::DependentJoin { left, right, kind: JoinKind::Inner, conditions });
+        let node = plan.add_node(logical::DependentJoin {
+            left,
+            right,
+            kind: JoinKind::Inner,
+            conditions,
+        });
         plan.set_root(node);
         assert!(root(&plan).is_empty(), "it has to be unnested before it can run at all");
     }
@@ -593,7 +657,7 @@ mod tests {
         let left = scan(&mut plan, 0);
         let right = scan(&mut plan, 1);
         let conditions = plan.add_expr_list(&[]);
-        let node = plan.add_node(Node::Join { left, right, kind, conditions, build });
+        let node = plan.add_node(logical::Join { left, right, kind, conditions, build });
         plan.set_root(node);
         plan
     }
@@ -664,7 +728,7 @@ mod tests {
             let parent = scan(&mut plan, 5);
             let conditions = plan.add_expr_list(&[]);
             let rid = column(&mut plan, 4, 0);
-            let node = plan.add_node(Node::LinkJoin {
+            let node = plan.add_node(logical::LinkJoin {
                 child,
                 parent,
                 kind,
@@ -685,14 +749,14 @@ mod tests {
         let mut plan = Plan::new();
         let orders = scan(&mut plan, 0);
         let predicate = column(&mut plan, 0, 0);
-        let filter = plan.add_node(Node::Filter { input: orders, predicate });
+        let filter = plan.add_node(logical::Filter { input: orders, predicate });
         let exprs = plan.add_expr_list(&[predicate]);
         let a = plan.intern("a");
         let names = plan.add_name_list(&[a]);
-        let project = plan.add_node(Node::Project { input: filter, index: 1, exprs, names });
+        let project = plan.add_node(logical::Project { input: filter, index: 1, exprs, names });
         let lineitem = scan(&mut plan, 2);
         let conditions = plan.add_expr_list(&[]);
-        let node = plan.add_node(Node::Join {
+        let node = plan.add_node(logical::Join {
             left: lineitem,
             right: project,
             kind: JoinKind::Inner,

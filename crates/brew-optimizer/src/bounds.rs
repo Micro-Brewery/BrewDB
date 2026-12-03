@@ -27,7 +27,8 @@
 //! estimator, and neither of those is a wrong answer.
 
 use brew_common::bounds::{Bound, Op};
-use brew_plan::{ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, Node, Plan};
+use brew_plan as logical;
+use brew_plan::{ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, Plan};
 
 /// One conjunct read as a test, with the column named the way the plan names it.
 ///
@@ -96,12 +97,13 @@ pub struct Moved {
 /// conjunct to read left the whole predicate running above the scan for the sake of a shortcut that
 /// would not have fired on it anyway.
 ///
-/// Only [`Node::Get`]. A `read_parquet` wants the same thing and reads its rows through a different
+/// Only [`brew_plan::Get`]. A `read_parquet` wants the same thing and reads its rows through a different
 /// loop, so it is its own piece of work rather than a second arm here.
 #[must_use]
 pub fn into_scan(plan: &Plan, filter: brew_plan::NodeRef) -> Option<Moved> {
-    let Node::Filter { input, predicate } = *plan.node(filter) else { return None };
-    if !matches!(*plan.node(input), Node::Get { .. }) {
+    let logical::Filter { input, predicate } =
+        (plan.node(filter)).downcast_ref::<logical::Filter>().copied()?;
+    if !{ (plan.node(input)).is::<logical::Get>() } {
         return None;
     }
     let index = scanned(plan, input)?;
@@ -189,15 +191,25 @@ pub fn pieces(pattern: &str) -> Vec<Vec<u8>> {
 /// The table index of a scan, or `None` for a node that has no bounds to ask about.
 #[must_use]
 pub fn scanned(plan: &Plan, node: brew_plan::NodeRef) -> Option<u32> {
-    match *plan.node(node) {
-        Node::TableFunction { index, function, .. } => {
-            let name = plan.string(function);
-            (brew_functions::TableFunction::lookup(name)
-                == Some(brew_functions::TableFunction::ReadParquet))
-            .then_some(index)
+    {
+        let matched_relation = plan.node(node);
+
+        if let Some(logical::TableFunction { index, function, .. }) =
+            matched_relation.downcast_ref::<logical::TableFunction>().copied()
+        {
+            {
+                let name = plan.string(function);
+                (brew_functions::TableFunction::lookup(name)
+                    == Some(brew_functions::TableFunction::ReadParquet))
+                .then_some(index)
+            }
+        } else if let Some(logical::Get { index, .. }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
+        {
+            Some(index)
+        } else {
+            None
         }
-        Node::Get { index, .. } => Some(index),
-        _ => None,
     }
 }
 
@@ -279,6 +291,8 @@ fn comparison(
 
 #[cfg(test)]
 mod tests {
+    use brew_plan as logical;
+
     use brew_common::bounds::{Bound, Op};
     use brew_plan::Plan;
 
@@ -290,7 +304,9 @@ mod tests {
             format!("Filter {predicate}\n  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n");
         let plan =
             Plan::parse(&text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"));
-        let brew_plan::Node::Filter { input, predicate } = *plan.node(plan.root()) else {
+        let Some(logical::Filter { input, predicate }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Filter>().copied()
+        else {
             panic!("the root is the filter");
         };
         of(&plan, input, predicate)
@@ -354,7 +370,9 @@ mod tests {
     fn a_node_that_is_not_a_scan_has_no_bounds_to_ask_about() {
         let text = "Filter (#0.0::INTEGER < 5::INTEGER)::BOOLEAN\n  Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n    Get memory.main.t AS t #0 [a::INTEGER]\n";
         let plan = Plan::parse(text).expect("parses");
-        let brew_plan::Node::Filter { input, predicate } = *plan.node(plan.root()) else {
+        let Some(logical::Filter { input, predicate }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Filter>().copied()
+        else {
             panic!("the root is the filter");
         };
         assert_eq!(of(&plan, input, predicate), Vec::new());
@@ -382,7 +400,9 @@ mod tests {
         );
         let plan =
             Plan::parse(&text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"));
-        let brew_plan::Node::Filter { input, predicate } = *plan.node(plan.root()) else {
+        let Some(logical::Filter { input, predicate }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Filter>().copied()
+        else {
             panic!("the root is the filter");
         };
         needles(&plan, input, predicate)

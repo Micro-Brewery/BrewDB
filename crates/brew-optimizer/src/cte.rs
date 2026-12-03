@@ -17,7 +17,8 @@
 //! then drop `a` on a second run, which is the fixed sequence not settling.
 
 use brew_common::Result;
-use brew_plan::{Node, NodeRef, Plan};
+use brew_plan as logical;
+use brew_plan::{NodeRef, Plan};
 
 use crate::pass::{Context, Pass};
 use crate::walk::restack;
@@ -41,7 +42,8 @@ impl Pass for UnusedMaterialization {
 pub fn drop_unread(plan: &mut Plan) {
     let mut changed = false;
     let root = restack(plan, plan.root(), &mut changed, &mut |plan, at| {
-        let Node::MaterializedCte { body, cte, .. } = *plan.node(at) else { return None };
+        let logical::MaterializedCte { body, cte, .. } =
+            (plan.node(at)).downcast_ref::<logical::MaterializedCte>().copied()?;
         if reads(plan, body, cte) {
             return None;
         }
@@ -55,10 +57,12 @@ pub fn drop_unread(plan: &mut Plan) {
 /// The number rather than the name, because the name is what was written and two materialisations
 /// in one plan are allowed to have been written with the same one.
 fn reads(plan: &Plan, at: NodeRef, cte: u32) -> bool {
-    if let Node::CteScan { cte: read, .. } = *plan.node(at) {
+    if let Some(logical::CteScan { cte: read, .. }) =
+        (plan.node(at)).downcast_ref::<logical::CteScan>().copied()
+    {
         return read == cte;
     }
-    plan.node(at).children().into_iter().flatten().any(|child| reads(plan, child, cte))
+    plan.node(at).inputs().any(|child| reads(plan, child, cte))
 }
 
 #[cfg(test)]

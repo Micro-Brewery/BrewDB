@@ -274,7 +274,7 @@ pub fn explain(plan: &Plan, catalog: &Catalog) -> Result<String> {
                     "Legacy {} [logical={root}, reason={reason:?}]",
                     plan.node(root).keyword()
                 );
-                for child in plan.node(root).children().into_iter().flatten() {
+                for child in plan.node(root).inputs() {
                     append(plan, child, sources, out)?;
                 }
             }
@@ -288,6 +288,8 @@ pub fn explain(plan: &Plan, catalog: &Catalog) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use brew_plan as logical;
+
     use std::cell::RefCell;
 
     use super::*;
@@ -324,8 +326,8 @@ mod tests {
         ];
         for (text, expected_rows) in cases {
             let plan = Plan::parse(&text).expect("logical plan");
-            let expected_roots = if matches!(plan.node(plan.root()), Node::Join { .. }) {
-                plan.node(plan.root()).children().into_iter().flatten().collect::<Vec<_>>()
+            let expected_roots = if (plan.node(plan.root())).is::<logical::Join>() {
+                plan.node(plan.root()).inputs().collect::<Vec<_>>()
             } else {
                 vec![plan.root()]
             };
@@ -443,8 +445,7 @@ mod tests {
             .rows_mut()
             .append_rows(&[vec![Value::Integer(7)], vec![Value::Integer(9)]])?;
         let mut sources = CatalogSources { catalog: &catalog, tables: vec![] };
-        let input =
-            plan.node(plan.root()).children().into_iter().flatten().next().expect("limit input");
+        let input = plan.node(plan.root()).inputs().next().expect("limit input");
         let PlanAttempt::Planned(scan) = brew_physical_planner::plan(&plan, input, &mut sources)?
         else {
             panic!("stored scan");

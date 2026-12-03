@@ -10,10 +10,11 @@
 //! where 34 read the counts of the column's values. At least one key stays, since a grouping by
 //! constants alone has no group at all over no rows where a grouping by nothing has one.
 
+use brew_plan as logical;
 use std::collections::HashMap;
 
 use brew_common::Result;
-use brew_plan::{ColumnBinding, Expr, ExprRef, Node, NodeRef, Plan};
+use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan};
 
 use crate::pass::{Context, Pass};
 use crate::walk;
@@ -41,7 +42,8 @@ fn remove(plan: &mut Plan) {
 }
 
 fn rewrite(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
-    let Node::Aggregate { input, index, groups, aggregates } = *plan.node(at) else { return None };
+    let logical::Aggregate { input, index, groups, aggregates } =
+        (plan.node(at)).downcast_ref::<logical::Aggregate>().copied()?;
     let keys = plan.expr_list(groups).to_vec();
     if keys.len() < 2 {
         return None;
@@ -77,7 +79,7 @@ fn rewrite(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     let staged = walk::fresh_index(plan);
     let kept_slice = plan.add_expr_list(&kept);
     let inner =
-        plan.add_node(Node::Aggregate { input, index: staged, groups: kept_slice, aggregates });
+        plan.add_node(logical::Aggregate { input, index: staged, groups: kept_slice, aggregates });
 
     let mut base_outputs = HashMap::new();
     for (output, &key) in kept.iter().enumerate() {
@@ -104,7 +106,7 @@ fn rewrite(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
         (0..projected.len()).map(|position| plan.intern(&format!("column{position}"))).collect();
     let exprs = plan.add_expr_list(&projected);
     let names = plan.add_name_list(&names);
-    Some(plan.add_node(Node::Project { input: inner, index, exprs, names }))
+    Some(plan.add_node(logical::Project { input: inner, index, exprs, names }))
 }
 
 fn column(plan: &mut Plan, table: u32, position: usize, source: ExprRef) -> ExprRef {

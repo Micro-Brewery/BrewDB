@@ -7,6 +7,7 @@
 //! own business, and the four here mean four different things by it, which is why the type carries
 //! numbers and not rows.
 
+use brew_plan as logical;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -32,7 +33,7 @@ use brew_metrics::Counters;
 use brew_native::{Reader as NativeReader, RunProjectionPart, RunProjectionScan};
 use brew_parquet::{Bound, Op, Reader, Test, skips_with_nan};
 use brew_pipeline::{Compaction, Gauge, Morsel, Progress, Source, narrow};
-use brew_plan::{CompareOp, ConjunctionOp, Expr, ExprRef, Node, NodeRef, Plan, Slice};
+use brew_plan::{CompareOp, ConjunctionOp, Expr, ExprRef, NodeRef, Plan, Slice};
 use brew_seam::{Context, SeamId, Settings};
 use brew_storage::Probe;
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
@@ -677,7 +678,7 @@ fn read_above(plan: &Plan, filter: NodeRef, schema: &Schema) -> Option<Vec<bool>
         if !seen.insert(at) {
             continue;
         }
-        for child in plan.node(at).children().into_iter().flatten() {
+        for child in plan.node(at).inputs() {
             parents.entry(child).or_default().push(at);
             stack.push(child);
         }
@@ -691,30 +692,59 @@ fn read_above(plan: &Plan, filter: NodeRef, schema: &Schema) -> Option<Vec<bool>
         });
     };
     let mut here = filter;
-    loop {
+    'read_above_loop: loop {
         let [parent] = parents.get(&here)?.as_slice() else { return None };
-        match *plan.node(*parent) {
-            Node::Aggregate { groups, aggregates, .. } => {
-                for slice in [groups, aggregates] {
-                    plan.expr_list(slice).iter().for_each(|&expr| read(expr));
+        {
+            let matched_relation = plan.node(*parent);
+
+            if let Some(logical::Aggregate { groups, aggregates, .. }) =
+                matched_relation.downcast_ref::<logical::Aggregate>().copied()
+            {
+                {
+                    for slice in [groups, aggregates] {
+                        plan.expr_list(slice).iter().for_each(|&expr| read(expr));
+                    }
+                    break 'read_above_loop;
+                };
+            } else if let Some(logical::Project { exprs, .. }) =
+                matched_relation.downcast_ref::<logical::Project>().copied()
+            {
+                {
+                    plan.expr_list(exprs).iter().for_each(|&expr| read(expr));
+                    break 'read_above_loop;
+                };
+            } else if let Some(logical::Filter { predicate, .. }) =
+                matched_relation.downcast_ref::<logical::Filter>().copied()
+            {
+                read(predicate)
+            } else if let Some(logical::Join { conditions, .. }) =
+                matched_relation.downcast_ref::<logical::Join>().copied()
+            {
+                {
+                    plan.expr_list(conditions).iter().for_each(|&expr| read(expr));
                 }
-                break;
+            } else if matched_relation.is::<logical::CrossProduct>() {
+            } else if let Some((keys,)) = matched_relation
+                .downcast_ref::<logical::Sort>()
+                .copied()
+                .map(|logical::Sort { keys, .. }| (keys,))
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::TopN>()
+                        .copied()
+                        .map(|logical::TopN { keys, .. }| (keys,))
+                })
+            {
+                {
+                    plan.sort_key_list(keys).iter().for_each(|key| read(key.expr));
+                }
+            } else if let Some(logical::Limit { count, offset, .. }) =
+                matched_relation.downcast_ref::<logical::Limit>().copied()
+                && (count.read().is_none() && offset.read().is_none())
+            {
+            } else {
+                return None;
             }
-            Node::Project { exprs, .. } => {
-                plan.expr_list(exprs).iter().for_each(|&expr| read(expr));
-                break;
-            }
-            Node::Filter { predicate, .. } => read(predicate),
-            Node::Join { conditions, .. } => {
-                plan.expr_list(conditions).iter().for_each(|&expr| read(expr));
-            }
-            Node::CrossProduct { .. } => {}
-            Node::Sort { keys, .. } | Node::TopN { keys, .. } => {
-                plan.sort_key_list(keys).iter().for_each(|key| read(key.expr));
-            }
-            Node::Limit { count, offset, .. }
-                if count.read().is_none() && offset.read().is_none() => {}
-            _ => return None,
         }
         here = *parent;
     }
@@ -3357,7 +3387,7 @@ pub(crate) struct Values {
 }
 
 impl Values {
-    /// The rows of a [`Node::Values`](brew_plan::Node::Values), already evaluated.
+    /// The rows of a [`brew_plan::Values`](brew_plan::Values), already evaluated.
     ///
     /// # Errors
     ///
@@ -3451,7 +3481,7 @@ pub(crate) struct Series {
 const RUN: u64 = 16 * VECTOR_SIZE as u64;
 
 impl Series {
-    /// The rows of a [`Node::TableFunction`](brew_plan::Node::TableFunction).
+    /// The rows of a [`brew_plan::TableFunction`](brew_plan::TableFunction).
     ///
     /// A null in any argument gives no rows at all, which is DuckDB's answer and is not the same
     /// as an error. The three defaults are the three that make a one argument call mean what
@@ -5071,6 +5101,8 @@ impl Source for Values {
 
 #[cfg(test)]
 mod tests {
+    use brew_plan as logical;
+
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -5079,7 +5111,7 @@ mod tests {
     use brew_functions::TableFunction;
     use brew_metrics::Counters;
     use brew_pipeline::{Progress, Source};
-    use brew_plan::{ColumnBinding, Node, Plan};
+    use brew_plan::{ColumnBinding, Plan};
     use brew_storage::Blocked;
     use brew_vector::{Chunk, Data, Vector};
 
@@ -5221,7 +5253,9 @@ mod tests {
     fn scan_of(table: &Table) -> Scan<'_> {
         let plan = Plan::parse("Get memory.main.items AS items #0 [id::INTEGER]")
             .expect("the plan text round trips");
-        let Node::Get { index, columns, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Get { index, columns, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Get>().copied()
+        else {
             panic!("the plan is a get");
         };
         Scan::new(
@@ -5302,7 +5336,9 @@ mod tests {
     fn pruned_scan(table: &Table, tests: Vec<(usize, Op, Bound)>) -> Scan<'_> {
         let plan = Plan::parse("Get memory.main.items AS items #0 [id::INTEGER]")
             .expect("the plan text round trips");
-        let Node::Get { index, columns, .. } = *plan.node(plan.root()) else {
+        let Some(logical::Get { index, columns, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Get>().copied()
+        else {
             panic!("the plan is a get");
         };
         Scan::new(
@@ -5489,8 +5525,8 @@ mod tests {
             "TableFunction read_parquet args=['{path}'::VARCHAR] #0 [a::INTEGER, b::BIGINT]"
         );
         let plan = Plan::parse(&text).expect("the plan text round trips");
-        let Node::TableFunction { index, args, options, settings, columns, .. } =
-            *plan.node(plan.root())
+        let Some(logical::TableFunction { index, args, options, settings, columns, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::TableFunction>().copied()
         else {
             panic!("the plan is a table function");
         };
@@ -5675,10 +5711,14 @@ mod tests {
         let plan =
             Plan::parse(&format!("Filter {predicate}\n  Get memory.main.t AS t #0 [n::INTEGER]"))
                 .expect("the plan text round trips");
-        let Node::Filter { input, predicate } = *plan.node(plan.root()) else {
+        let Some(logical::Filter { input, predicate }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Filter>().copied()
+        else {
             panic!("the plan is a filter");
         };
-        let Node::Get { index, columns, .. } = *plan.node(input) else {
+        let Some(logical::Get { index, columns, .. }) =
+            (plan.node(input)).downcast_ref::<logical::Get>().copied()
+        else {
             panic!("under a get");
         };
         let moved = brew_optimizer::bounds::into_scan(&plan, plan.root())
@@ -5724,10 +5764,16 @@ mod tests {
                 "Filter {predicate}\n  Get memory.main.t AS t #0 [name::VARCHAR, kind::VARCHAR]"
             ))
             .expect("the plan text round trips");
-            let Node::Filter { input, predicate } = *plan.node(plan.root()) else {
+            let Some(logical::Filter { input, predicate }) =
+                (plan.node(plan.root())).downcast_ref::<logical::Filter>().copied()
+            else {
                 panic!("the plan is a filter");
             };
-            let Node::Get { index, columns, .. } = *plan.node(input) else { panic!("under a get") };
+            let Some(logical::Get { index, columns, .. }) =
+                (plan.node(input)).downcast_ref::<logical::Get>().copied()
+            else {
+                panic!("under a get")
+            };
             let moved = brew_optimizer::bounds::into_scan(&plan, plan.root())
                 .expect("a filter over a stored table");
             let pushdown = Pushdown {
@@ -5803,10 +5849,16 @@ mod tests {
             "Filter (\"~~\"(#0.0::VARCHAR, '%google%'::VARCHAR)::BOOLEAN AND (#0.1::VARCHAR <> ''::VARCHAR)::BOOLEAN)::BOOLEAN\n  Get memory.main.t AS t #0 [URL::VARCHAR, SearchPhrase::VARCHAR]",
         )
         .expect("the plan text round trips");
-        let Node::Filter { input, predicate } = *plan.node(plan.root()) else {
+        let Some(logical::Filter { input, predicate }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Filter>().copied()
+        else {
             panic!("the plan is a filter");
         };
-        let Node::Get { index, columns, .. } = *plan.node(input) else { panic!("under a get") };
+        let Some(logical::Get { index, columns, .. }) =
+            (plan.node(input)).downcast_ref::<logical::Get>().copied()
+        else {
+            panic!("under a get")
+        };
         let moved = brew_optimizer::bounds::into_scan(&plan, plan.root())
             .expect("a filter over a stored table");
         let pushdown = Pushdown {

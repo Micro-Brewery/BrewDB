@@ -18,7 +18,8 @@
 //! not need to run.
 
 use brew_common::Result;
-use brew_plan::{ColumnBinding, Expr, ExprRef, Node, NodeRef, Plan, SortKey};
+use brew_plan as logical;
+use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan, SortKey};
 
 use crate::pass::{Context, Pass};
 use crate::walk;
@@ -49,7 +50,7 @@ pub fn drop_all(plan: &mut Plan) {
 
 /// What stands in for the sort at `at` once its constant keys are gone.
 fn drop_keys(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
-    let Node::Sort { input, keys } = *plan.node(at) else { return None };
+    let logical::Sort { input, keys } = (plan.node(at)).downcast_ref::<logical::Sort>().copied()?;
     let all = plan.sort_key_list(keys).to_vec();
     let kept: Vec<SortKey> =
         all.iter().filter(|key| !constant(plan, input, key.expr)).cloned().collect();
@@ -61,7 +62,7 @@ fn drop_keys(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     }
     let keys = plan.add_sort_keys(&kept);
     let span = plan.node_span(at);
-    Some(plan.add_node_at(Node::Sort { input, keys }, span))
+    Some(plan.add_node_at(logical::Sort { input, keys }, span))
 }
 
 /// Whether `expr`, read over the output of `below`, is the same value on every row.
@@ -76,16 +77,43 @@ fn constant(plan: &Plan, below: NodeRef, expr: ExprRef) -> bool {
 
 /// Whether the column `binding` names is written as a constant by a projection under `at`.
 fn written(plan: &Plan, at: NodeRef, binding: ColumnBinding) -> bool {
-    match *plan.node(at) {
-        Node::Project { input, index, exprs, .. } if index == binding.table => plan
-            .expr_list(exprs)
-            .get(binding.column as usize)
-            .is_some_and(|&expr| constant(plan, input, expr)),
-        Node::Filter { input, .. }
-        | Node::Sort { input, .. }
-        | Node::Limit { input, .. }
-        | Node::TopN { input, .. } => written(plan, input, binding),
-        _ => false,
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Project { input, index, exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+            && (index == binding.table)
+        {
+            plan.expr_list(exprs)
+                .get(binding.column as usize)
+                .is_some_and(|&expr| constant(plan, input, expr))
+        } else if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::Filter>()
+            .copied()
+            .map(|logical::Filter { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Sort>()
+                    .copied()
+                    .map(|logical::Sort { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Limit>()
+                    .copied()
+                    .map(|logical::Limit { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TopN>()
+                    .copied()
+                    .map(|logical::TopN { input, .. }| (input,))
+            })
+        {
+            written(plan, input, binding)
+        } else {
+            false
+        }
     }
 }
 

@@ -23,7 +23,8 @@ use brew_common::{
 };
 use brew_parser::ast::{self, Ast};
 use brew_parser::{NONE, deparse, parse_ast};
-use brew_plan::{Arm, Expr, ExprRef, Node, Plan, SortKey};
+use brew_plan as logical;
+use brew_plan::{Arm, Expr, ExprRef, Plan, SortKey};
 
 use crate::binder::{Binder, missing_relation};
 use crate::parameters::{BindingContext, Parameters, Placeholders};
@@ -2392,7 +2393,7 @@ fn bind_checks_context(
     let exprs = binder.plan_mut().add_expr_list(&exprs);
     let names = binder.plan_mut().add_name_list(&names);
     let index = binder.fresh_index();
-    let root = binder.plan_mut().add_node(Node::Project { input: root, index, exprs, names });
+    let root = binder.plan_mut().add_node(logical::Project { input: root, index, exprs, names });
     let messages = table
         .checks()
         .iter()
@@ -2956,7 +2957,7 @@ fn table_rewrite(
     let exprs = binder.plan_mut().add_expr_list(&exprs);
     let names = binder.plan_mut().add_name_list(&names);
     let index = binder.fresh_index();
-    let root = binder.plan_mut().add_node(Node::Project { input: root, index, exprs, names });
+    let root = binder.plan_mut().add_node(logical::Project { input: root, index, exprs, names });
     finish(binder, root)
 }
 
@@ -3546,7 +3547,7 @@ fn clustered(
         return Ok(input);
     }
     let keys = binder.plan_mut().add_sort_keys(&keys);
-    Ok(binder.plan_mut().add_node(Node::Sort { input, keys }))
+    Ok(binder.plan_mut().add_node(logical::Sort { input, keys }))
 }
 
 /// The declaration with an automatic width turned into the bucket the incoming rows ask for.
@@ -3721,7 +3722,7 @@ fn insert(
     let (root, scope) = if written.source == NONE {
         // `DEFAULT VALUES` is one row with nothing in it, and the projection below fills every
         // column with its default.
-        (binder.plan_mut().add_node(Node::Dummy), crate::scope::Scope::empty())
+        (binder.plan_mut().add_node(logical::Dummy), crate::scope::Scope::empty())
     } else {
         // A `DEFAULT` item of a `VALUES` row is the default of the column it lands in, which only
         // this statement knows, so the `VALUES` right under it is told.
@@ -3854,7 +3855,7 @@ fn insert(
     let exprs = binder.plan_mut().add_expr_list(&exprs);
     let names = binder.plan_mut().add_name_list(&names);
     let index = binder.fresh_index();
-    let root = binder.plan_mut().add_node(Node::Project { input: root, index, exprs, names });
+    let root = binder.plan_mut().add_node(logical::Project { input: root, index, exprs, names });
     let root = generate(&mut binder, (root, index), &fields, target, 0)?;
     let source = finish(binder, root)?;
     excluded_returning(ast, written.returning)?;
@@ -3895,7 +3896,9 @@ fn generate(
     }
     let width = fields.len() + extra;
     let types: Vec<LogicalType> = {
-        let Node::Project { exprs, .. } = *binder.plan().node(root) else {
+        let Some(logical::Project { exprs, .. }) =
+            (binder.plan().node(root)).downcast_ref::<logical::Project>().copied()
+        else {
             return Err(Error::internal("a write of generated columns that is not a projection"));
         };
         let list = binder.plan().expr_list(exprs);
@@ -3957,7 +3960,7 @@ fn generate(
         let exprs = binder.plan_mut().add_expr_list(&exprs);
         let names = binder.plan_mut().add_name_list(&names);
         index = binder.fresh_index();
-        root = binder.plan_mut().add_node(Node::Project { input: root, index, exprs, names });
+        root = binder.plan_mut().add_node(logical::Project { input: root, index, exprs, names });
     }
     Ok(root)
 }
@@ -4019,7 +4022,7 @@ fn regenerate(
     let exprs = binder.plan_mut().add_expr_list(&exprs);
     let names = binder.plan_mut().add_name_list(&names);
     let index = binder.fresh_index();
-    let root = binder.plan_mut().add_node(Node::Project { input: root, index, exprs, names });
+    let root = binder.plan_mut().add_node(logical::Project { input: root, index, exprs, names });
     let root = generate(&mut binder, (root, index), fields, table, 0)?;
     finish(binder, root)
 }
@@ -4185,7 +4188,7 @@ fn bind_conflict(
             let names = binder.plan_mut().add_name_list(&names);
             let index = binder.fresh_index();
             let root =
-                binder.plan_mut().add_node(Node::Project { input: root, index, exprs, names });
+                binder.plan_mut().add_node(logical::Project { input: root, index, exprs, names });
             let plan = Box::new(finish(binder, root)?);
             let generate = if table.has_generated() {
                 Some(Box::new(regenerate(ast, (catalog, parameters, session), name)?))
@@ -4480,7 +4483,7 @@ fn change(
     let exprs = binder.plan_mut().add_expr_list(&exprs);
     let names = binder.plan_mut().add_name_list(&names);
     let index = binder.fresh_index();
-    let root = binder.plan_mut().add_node(Node::Project { input: root, index, exprs, names });
+    let root = binder.plan_mut().add_node(logical::Project { input: root, index, exprs, names });
     let root = if delete { root } else { generate(&mut binder, (root, index), &fields, table, 1)? };
     let source = finish(binder, root)?;
     let write = if delete { Write::Delete } else { Write::Update };
@@ -4502,7 +4505,11 @@ fn change(
 /// a second time could pick a row the flag did not. `count` is how many columns the source has,
 /// and a root that is not the projection of them is left alone.
 fn picked_first(binder: &mut Binder<'_>, root: brew_plan::NodeRef, width: usize, count: usize) {
-    let Node::Project { exprs, .. } = *binder.plan().node(root) else { return };
+    let Some(logical::Project { exprs, .. }) =
+        (binder.plan().node(root)).downcast_ref::<logical::Project>().copied()
+    else {
+        return;
+    };
     let mut values = binder.plan().expr_list(exprs).to_vec();
     let Some(&hit) = values.get(width).filter(|_| values.len() == count) else { return };
     let plan = binder.plan();
@@ -4521,7 +4528,9 @@ fn picked_first(binder: &mut Binder<'_>, root: brew_plan::NodeRef, width: usize,
     }
     if changed {
         let list = binder.plan_mut().add_expr_list(&values);
-        if let Node::Project { exprs, .. } = binder.plan_mut().node_mut(root) {
+        if let Some(logical::Project { exprs, .. }) =
+            (binder.plan_mut().node_mut(root)).downcast_mut::<logical::Project>()
+        {
             *exprs = list;
         }
     }

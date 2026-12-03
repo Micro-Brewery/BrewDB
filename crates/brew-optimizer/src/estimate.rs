@@ -2,7 +2,7 @@
 //!
 //! `docs/specs/09-optimizer.md` section 9.3 puts cardinality estimation under join ordering, and join
 //! ordering is not here yet. This arrives before it because two smaller things need it first: the
-//! build side flag on [`Node::Join`], which is a choice between two numbers, and `EXPLAIN`, which
+//! build side flag on [`brew_plan::Join`], which is a choice between two numbers, and `EXPLAIN`, which
 //! has to print something next to each operator. Both of those want the same function and neither
 //! of them wants a search.
 //!
@@ -34,6 +34,7 @@
 //! part `docs/specs/09-optimizer.md` section 9.3 actually specifies and it needs the facts that
 //! M3's storage layer collects, so it waits for them.
 
+use brew_plan as logical;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -42,8 +43,8 @@ use brew_common::bounds::{Bound, Frequencies, Op, Spread, Test, Zones};
 use brew_common::stat::{Class, Direction, Provenance, Stat, Use};
 use brew_common::{Field, Value};
 use brew_plan::{
-    ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, Node, NodeRef, Plan,
-    SetOpKind, Slice,
+    ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef, Plan, SetOpKind,
+    Slice,
 };
 
 use crate::pass::producer;
@@ -104,7 +105,7 @@ pub enum Key<'a> {
 /// counted rather than sampled or guessed, the estimates are what this module makes out of them,
 /// and the two want different names or a reader has to work out which one a variable holds.
 ///
-/// A side table rather than a field on [`Node::Get`], and a plain count rather than a handle on the
+/// A side table rather than a field on [`brew_plan::Get`], and a plain count rather than a handle on the
 /// catalog. Both of those are so that a plan stays a value: the optimizer's own tests build plans
 /// out of text with no database anywhere near them, `Plan::parse` of a printed plan gives back the
 /// plan it was printed from, and neither of those survives a node that carries a number only a
@@ -370,35 +371,83 @@ pub fn rows(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<u64> {
 /// ordering pass decides one thing on the first run and another on the second.
 #[must_use]
 pub fn unfiltered(plan: &Plan, node: NodeRef, stats: &Facts) -> Stat<u64> {
-    match *plan.node(node) {
+    {
+        let matched_relation = plan.node(node);
         // The whole point: the rows it was given rather than the rows it kept.
-        Node::Filter { input, .. } => unfiltered(plan, input, stats),
-        Node::Project { input, .. }
-        | Node::Window { input, .. }
-        | Node::Sort { input, .. }
-        | Node::Fetch { input, .. }
-        | Node::TableFetch { input, .. } => unfiltered(plan, input, stats),
+        if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::Filter>()
+            .copied()
+            .map(|logical::Filter { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Project>()
+                    .copied()
+                    .map(|logical::Project { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Window>()
+                    .copied()
+                    .map(|logical::Window { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Sort>()
+                    .copied()
+                    .map(|logical::Sort { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Fetch>()
+                    .copied()
+                    .map(|logical::Fetch { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TableFetch>()
+                    .copied()
+                    .map(|logical::TableFetch { input, .. }| (input,))
+            })
+        {
+            unfiltered(plan, input, stats)
+        } else
+        // A join of two unfiltered sides, which is the containment reading with nothing scaled.
+
         // A semi join and an anti join keep some of the rows their left side gave them and add
         // nothing, which is what a filter does, so the unfiltered side is the one underneath. They
         // are walked through rather than estimated for the same reason a filter is, and without
         // this a plan where a semi join has been pushed under one estimates the side at what the
         // semi join kept and a plan where it has not estimates the same side at the whole table.
-        Node::Join { left, kind: JoinKind::Semi | JoinKind::Anti, .. } => {
+        if let Some(logical::Join { left, kind: JoinKind::Semi | JoinKind::Anti, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
             unfiltered(plan, left, stats)
+        } else if let Some(logical::Join {
+            left,
+            right,
+            kind: kind @ JoinKind::Inner,
+            conditions,
+            ..
+        }) = matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            join(
+                both(unfiltered(plan, left, stats)),
+                both(unfiltered(plan, right, stats)),
+                kind,
+                plan.expr_list(conditions).len(),
+                keyspace(plan, conditions, stats, &mut Vec::new()),
+                (None, None),
+            )
+        } else if let Some(logical::CrossProduct { left, right }) =
+            matched_relation.downcast_ref::<logical::CrossProduct>().copied()
+        {
+            {
+                unfiltered(plan, left, stats)
+                    .zip(unfiltered(plan, right, stats), u64::saturating_mul)
+            }
+        } else {
+            rows_stat(plan, node, stats)
         }
-        // A join of two unfiltered sides, which is the containment reading with nothing scaled.
-        Node::Join { left, right, kind: kind @ JoinKind::Inner, conditions, .. } => join(
-            both(unfiltered(plan, left, stats)),
-            both(unfiltered(plan, right, stats)),
-            kind,
-            plan.expr_list(conditions).len(),
-            keyspace(plan, conditions, stats, &mut Vec::new()),
-            (None, None),
-        ),
-        Node::CrossProduct { left, right } => {
-            unfiltered(plan, left, stats).zip(unfiltered(plan, right, stats), u64::saturating_mul)
-        }
-        _ => rows_stat(plan, node, stats),
     }
 }
 
@@ -488,192 +537,290 @@ pub fn rows_stat_into(
     reads: &mut Vec<Stat<u64>>,
 ) -> Stat<u64> {
     let of = |child: NodeRef| rows_stat(plan, child, stats);
-    match *plan.node(node) {
+    {
+        let matched_relation = plan.node(node);
         // One row with no columns, which is what a `SELECT` with no `FROM` is bound against.
-        Node::Dummy => Stat::exact(1, Provenance::RowCount),
+        if matched_relation.is::<logical::Dummy>() {
+            Stat::exact(1, Provenance::RowCount)
+        } else
         // The catalog counted these rather than estimating them, so the count is the count. That
         // is the one exact number a plan starts from today and it is why the histogram does not
         // read all unknown: a scan knows, and everything above it stops knowing.
-        Node::Get { catalog, schema, table, .. } => stats.get(&Key::Rows {
-            catalog: plan.string(catalog),
-            schema: plan.string(schema),
-            table: plan.string(table),
-        }),
+        if let Some(logical::Get { catalog, schema, table, .. }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
+        {
+            stats.get(&Key::Rows {
+                catalog: plan.string(catalog),
+                schema: plan.string(schema),
+                table: plan.string(table),
+            })
+        } else
         // Counted rather than guessed. A literal row list is the one place in a plan where the
         // number of rows is written down.
-        Node::Values { rows: list, .. } => u64::try_from(plan.row_list(list).len())
-            .map_or(Stat::Unknown, |rows| Stat::exact(rows, Provenance::RowCount)),
+        if let Some(logical::Values { rows: list, .. }) =
+            matched_relation.downcast_ref::<logical::Values>().copied()
+        {
+            u64::try_from(plan.row_list(list).len())
+                .map_or(Stat::Unknown, |rows| Stat::exact(rows, Provenance::RowCount))
+        } else
         // Whatever the binder measured, which for a Parquet read is the sum of the footers and is
         // exact, and for every other table function is unknown. The answer comes from the binder
         // because the binder is the only thing in the chain with the file open, and it is read from
         // the plan rather than worked out here because a function nobody taught this about has to
         // stay unknown. Guessing on behalf of all of them is the failure mode this module exists to
         // avoid.
-        Node::TableFunction { index, .. } => plan.measured(index),
+        if let Some(logical::TableFunction { index, .. }) =
+            matched_relation.downcast_ref::<logical::TableFunction>().copied()
+        {
+            plan.measured(index)
+        } else
         // Once per row of whatever is on its left, and nothing here knows how many rows that is or
         // how many the call gives back for each of them.
-        Node::LateralFunction { .. } => Stat::Unknown,
-        Node::Filter { input, predicate } => {
-            if let Some(count) = evaluated(plan, input, predicate) {
-                return Stat::exact(count, Provenance::Evaluated);
+        if matched_relation.is::<logical::LateralFunction>() {
+            Stat::Unknown
+        } else if let Some(logical::Filter { input, predicate }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            {
+                if let Some(count) = evaluated(plan, input, predicate) {
+                    return Stat::exact(count, Provenance::Evaluated);
+                }
+                let (kept, from) = kept(plan, input, predicate, stats, reads);
+                // The bounds are a ceiling over the guess and not a new thing to guess about. A store
+                // that keeps a minimum and a maximum per part can say which parts this filter rules
+                // out, and the rows in the parts that survive is a number no answer to this filter can
+                // exceed. So the guess runs exactly as it always did and the ceiling is applied to it,
+                // which is the one composition that cannot be worse than the guess alone: the ceiling
+                // is never below the truth, so it replaces the guess only where the guess was above
+                // the truth and it lands no further from it than the guess was.
+                //
+                // Taking the ceiling as the estimate instead, or taking a fifth of it, both measured
+                // better on the fourteen predicates in the pull request that added this and neither is
+                // safe in general. A fifth of a ceiling that is already tight is a number below the
+                // truth, which is the direction that picks the wrong build side, and a ceiling read as
+                // an estimate is above the guess on any predicate the bounds barely narrow.
+                match surviving(plan, input, predicate) {
+                    // Provably none. Every part is ruled out by bounds that cannot be wrong in this
+                    // direction, so this is a fact and not an estimate, and it is the one answer here
+                    // that is allowed below the one row floor `guess` puts in.
+                    Some(0) => Stat::exact(0, Provenance::ZoneMap),
+                    Some(ceiling) => capped(guess_from(of(input), kept, from), ceiling),
+                    None => guess_from(of(input), kept, from),
+                }
             }
-            let (kept, from) = kept(plan, input, predicate, stats, reads);
-            // The bounds are a ceiling over the guess and not a new thing to guess about. A store
-            // that keeps a minimum and a maximum per part can say which parts this filter rules
-            // out, and the rows in the parts that survive is a number no answer to this filter can
-            // exceed. So the guess runs exactly as it always did and the ceiling is applied to it,
-            // which is the one composition that cannot be worse than the guess alone: the ceiling
-            // is never below the truth, so it replaces the guess only where the guess was above
-            // the truth and it lands no further from it than the guess was.
-            //
-            // Taking the ceiling as the estimate instead, or taking a fifth of it, both measured
-            // better on the fourteen predicates in the pull request that added this and neither is
-            // safe in general. A fifth of a ceiling that is already tight is a number below the
-            // truth, which is the direction that picks the wrong build side, and a ceiling read as
-            // an estimate is above the guess on any predicate the bounds barely narrow.
-            match surviving(plan, input, predicate) {
-                // Provably none. Every part is ruled out by bounds that cannot be wrong in this
-                // direction, so this is a fact and not an estimate, and it is the one answer here
-                // that is allowed below the one row floor `guess` puts in.
-                Some(0) => Stat::exact(0, Provenance::ZoneMap),
-                Some(ceiling) => capped(guess_from(of(input), kept, from), ceiling),
-                None => guess_from(of(input), kept, from),
-            }
-        }
+        } else
         // A projection changes the width and not the height, and a sort changes neither.
         // A fetch reads a column of each row it is handed, so it is as tall as its input too.
-        Node::Project { input, .. }
-        | Node::Window { input, .. }
-        | Node::Sort { input, .. }
-        | Node::Fetch { input, .. }
-        | Node::TableFetch { input, .. } => of(input),
-        Node::Aggregate { input, groups, .. } => {
-            // An aggregate with no group keys produces exactly one row, over an empty input as
-            // much as over a billion, which is the one case here that is a fact rather than a
-            // guess. `empty_result_pullup` stops at this node for the same reason.
-            if plan.expr_list(groups).is_empty() {
-                return Stat::exact(1, Provenance::RowCount);
+        if let Some((input,)) = matched_relation
+            .downcast_ref::<logical::Project>()
+            .copied()
+            .map(|logical::Project { input, .. }| (input,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Window>()
+                    .copied()
+                    .map(|logical::Window { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Sort>()
+                    .copied()
+                    .map(|logical::Sort { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::Fetch>()
+                    .copied()
+                    .map(|logical::Fetch { input, .. }| (input,))
+            })
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TableFetch>()
+                    .copied()
+                    .map(|logical::TableFetch { input, .. }| (input,))
+            })
+        {
+            of(input)
+        } else if let Some(logical::Aggregate { input, groups, .. }) =
+            matched_relation.downcast_ref::<logical::Aggregate>().copied()
+        {
+            {
+                // An aggregate with no group keys produces exactly one row, over an empty input as
+                // much as over a billion, which is the one case here that is a fact rather than a
+                // guess. `empty_result_pullup` stops at this node for the same reason.
+                if plan.expr_list(groups).is_empty() {
+                    return Stat::exact(1, Provenance::RowCount);
+                }
+                collapsed(plan, input, of(input), keyed(plan, plan.expr_list(groups)), stats, reads)
             }
-            collapsed(plan, input, of(input), keyed(plan, plan.expr_list(groups)), stats, reads)
-        }
+        } else
         // The same shape as a group by on those columns, because that is what it is.
-        Node::Distinct { input, on } => {
-            let keys = plan.expr_list(on);
-            // Plain `DISTINCT` is every column of the row rather than a list of them, so the keys
-            // are whatever the input produces. A projection is the input that can be read from
-            // here, and it is also the input every `SELECT DISTINCT a, b` has.
-            let keys = if keys.is_empty() { produced(plan, input) } else { keyed(plan, keys) };
-            collapsed(plan, input, of(input), keys, stats, reads)
-        }
-        Node::Limit { input, count, offset } => {
-            let input = of(input);
-            // An offset that is read off the rows while the query runs is a number nobody has
-            // here, so nothing is taken away. That is the safe direction, because every answer in
-            // this arm is an upper bound and subtracting too little keeps it one.
-            let offset = offset.rows().unwrap_or(0);
-            match count.rows() {
-                // `OFFSET` with no `LIMIT` takes rows away and cannot add any, and taking a known
-                // number of rows off a counted one leaves a counted one. A limit read while the
-                // query runs is here too, for the same reason the offset above is.
-                None => input.map(|n| n.saturating_sub(offset)),
-                // A limit is a ceiling even when the input is unknown, which is the one place in
-                // this module where an unknown input still gives an answer. It is an upper bound
-                // rather than an estimate, and for the callers here that is the useful direction:
-                // a side that cannot produce more than ten rows is the small side whatever feeds
-                // it. An input that was counted keeps its class, because the smaller of two known
-                // numbers is known.
-                Some(count) => match input {
-                    Stat::Unknown => {
-                        Stat::Known { value: count, class: CEILING, provenance: FROM_A_CONSTANT }
-                    }
-                    known => known.map(|n| n.saturating_sub(offset).min(count)),
-                },
+        if let Some(logical::Distinct { input, on }) =
+            matched_relation.downcast_ref::<logical::Distinct>().copied()
+        {
+            {
+                let keys = plan.expr_list(on);
+                // Plain `DISTINCT` is every column of the row rather than a list of them, so the keys
+                // are whatever the input produces. A projection is the input that can be read from
+                // here, and it is also the input every `SELECT DISTINCT a, b` has.
+                let keys = if keys.is_empty() { produced(plan, input) } else { keyed(plan, keys) };
+                collapsed(plan, input, of(input), keys, stats, reads)
             }
-        }
+        } else if let Some(logical::Limit { input, count, offset }) =
+            matched_relation.downcast_ref::<logical::Limit>().copied()
+        {
+            {
+                let input = of(input);
+                // An offset that is read off the rows while the query runs is a number nobody has
+                // here, so nothing is taken away. That is the safe direction, because every answer in
+                // this arm is an upper bound and subtracting too little keeps it one.
+                let offset = offset.rows().unwrap_or(0);
+                match count.rows() {
+                    // `OFFSET` with no `LIMIT` takes rows away and cannot add any, and taking a known
+                    // number of rows off a counted one leaves a counted one. A limit read while the
+                    // query runs is here too, for the same reason the offset above is.
+                    None => input.map(|n| n.saturating_sub(offset)),
+                    // A limit is a ceiling even when the input is unknown, which is the one place in
+                    // this module where an unknown input still gives an answer. It is an upper bound
+                    // rather than an estimate, and for the callers here that is the useful direction:
+                    // a side that cannot produce more than ten rows is the small side whatever feeds
+                    // it. An input that was counted keeps its class, because the smaller of two known
+                    // numbers is known.
+                    Some(count) => match input {
+                        Stat::Unknown => Stat::Known {
+                            value: count,
+                            class: CEILING,
+                            provenance: FROM_A_CONSTANT,
+                        },
+                        known => known.map(|n| n.saturating_sub(offset).min(count)),
+                    },
+                }
+            }
+        } else
         // Ties can add any number of rows past the count, so the input less the offset is the only
         // ceiling there is.
-        Node::LimitTies { input, offset, .. } => {
+        if let Some(logical::LimitTies { input, offset, .. }) =
+            matched_relation.downcast_ref::<logical::LimitTies>().copied()
+        {
             of(input).map(|n| n.saturating_sub(offset.rows().unwrap_or(0)))
-        }
+        } else
         // A share of an unknown number of rows is still unknown, which is the difference from the
         // arm above: a row count is a ceiling whatever feeds it and a percentage is not.
-        Node::LimitPercent { input, percent, offset } => of(input).map(|n| {
-            // A share or an offset read off the rows is a number nobody has yet, and the widest
-            // one it could be is the honest guess, so the estimate stays an upper bound.
-            let share = percent.percent().unwrap_or(100.0) / 100.0 * n as f64;
-            (share as u64).saturating_sub(offset.rows().unwrap_or(0))
-        }),
-        Node::TopN { input, count, offset, .. } => match of(input) {
-            Stat::Unknown => {
-                Stat::Known { value: count, class: CEILING, provenance: FROM_A_CONSTANT }
-            }
-            known => known.map(|n| n.saturating_sub(offset).min(count)),
-        },
-        Node::Join { left, right, kind, conditions, .. } => {
-            let tested = plan.expr_list(conditions);
-            // Only an inner or a semi join, where the shares are what the join keeps. An outer join
-            // keeps its preserved side whatever a filter on the other one named.
-            let named = match kind {
-                JoinKind::Inner | JoinKind::Semi => {
-                    (named(plan, left, tested), named(plan, right, tested))
+        if let Some(logical::LimitPercent { input, percent, offset }) =
+            matched_relation.downcast_ref::<logical::LimitPercent>().copied()
+        {
+            of(input).map(|n| {
+                // A share or an offset read off the rows is a number nobody has yet, and the widest
+                // one it could be is the honest guess, so the estimate stays an upper bound.
+                let share = percent.percent().unwrap_or(100.0) / 100.0 * n as f64;
+                (share as u64).saturating_sub(offset.rows().unwrap_or(0))
+            })
+        } else if let Some(logical::TopN { input, count, offset, .. }) =
+            matched_relation.downcast_ref::<logical::TopN>().copied()
+        {
+            match of(input) {
+                Stat::Unknown => {
+                    Stat::Known { value: count, class: CEILING, provenance: FROM_A_CONSTANT }
                 }
-                _ => (None, None),
-            };
-            let rows = (of(left), of(right));
-            let joined = join(
-                Both { rows: rows.0, base: unfiltered(plan, left, stats) },
-                Both { rows: rows.1, base: unfiltered(plan, right, stats) },
-                kind,
-                tested.len(),
-                keyspace(plan, conditions, stats, reads),
-                named,
-            );
-            // A semi join keeps no more than the inner join of the same sides makes, so the one cap
-            // holds both of them.
-            match (kind, rows.0.value(), rows.1.value()) {
-                (JoinKind::Inner | JoinKind::Semi, Some(&near), Some(&far)) => {
-                    held_under(joined, most_matched(plan, (left, right), tested, (near, far)))
-                }
-                _ => joined,
+                known => known.map(|n| n.saturating_sub(offset).min(count)),
             }
-        }
+        } else if let Some(logical::Join { left, right, kind, conditions, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            {
+                let tested = plan.expr_list(conditions);
+                // Only an inner or a semi join, where the shares are what the join keeps. An outer join
+                // keeps its preserved side whatever a filter on the other one named.
+                let named = match kind {
+                    JoinKind::Inner | JoinKind::Semi => {
+                        (named(plan, left, tested), named(plan, right, tested))
+                    }
+                    _ => (None, None),
+                };
+                let rows = (of(left), of(right));
+                let joined = join(
+                    Both { rows: rows.0, base: unfiltered(plan, left, stats) },
+                    Both { rows: rows.1, base: unfiltered(plan, right, stats) },
+                    kind,
+                    tested.len(),
+                    keyspace(plan, conditions, stats, reads),
+                    named,
+                );
+                // A semi join keeps no more than the inner join of the same sides makes, so the one cap
+                // holds both of them.
+                match (kind, rows.0.value(), rows.1.value()) {
+                    (JoinKind::Inner | JoinKind::Semi, Some(&near), Some(&far)) => {
+                        held_under(joined, most_matched(plan, (left, right), tested, (near, far)))
+                    }
+                    _ => joined,
+                }
+            }
+        } else
         // The one join in the engine whose shape is known before any number is. A forward link
         // answers at most one parent per child row, so the child's count is the answer rather than
         // a number to take a constant fraction of: a left join emits exactly the child's rows, and
         // inner, semi and anti emit the ones whose link is not the no parent sentinel, which is a
         // subset of them. Nothing here guesses a selectivity, and an estimate that does not have to
         // guess is most of why section 6.4 prefers this shape where it can have it.
-        Node::LinkJoin { child, kind: JoinKind::Left, .. } => of(child),
-        Node::LinkJoin { child, .. } => ceiling(of(child)),
+        if let Some(logical::LinkJoin { child, kind: JoinKind::Left, .. }) =
+            matched_relation.downcast_ref::<logical::LinkJoin>().copied()
+        {
+            of(child)
+        } else if let Some(logical::LinkJoin { child, .. }) =
+            matched_relation.downcast_ref::<logical::LinkJoin>().copied()
+        {
+            ceiling(of(child))
+        } else
         // The right cardinality is a function of each left row until decorrelation, so treating it
         // as one independently measured input would be a made-up estimate.
-        Node::DependentJoin { .. } => Stat::Unknown,
+        if matched_relation.is::<logical::DependentJoin>() {
+            Stat::Unknown
+        } else
         // Two counted sides multiply to a counted answer. Nothing is guessed here at all.
-        Node::CrossProduct { left, right } => of(left).zip(of(right), u64::saturating_mul),
+        if let Some(logical::CrossProduct { left, right }) =
+            matched_relation.downcast_ref::<logical::CrossProduct>().copied()
+        {
+            of(left).zip(of(right), u64::saturating_mul)
+        } else
         // Every set operation is bounded above by both sides together, and `UNION ALL` reaches it.
         // The deduplicating ones and `EXCEPT` are somewhere below it and nothing here knows where,
         // so the bound is what they get, and the bound is what their class says they got.
         // Holding rows does not change how many there are, so a materialisation is as tall as the
         // query that reads it and the definition it holds is counted where it is read.
-        Node::MaterializedCte { body, .. } => of(body),
+        if let Some(logical::MaterializedCte { body, .. }) =
+            matched_relation.downcast_ref::<logical::MaterializedCte>().copied()
+        {
+            of(body)
+        } else
+        // How many rounds a recursion runs is a property of the data, so nothing here can count it.
+
         // What a read produces is what the definition produced, and the definition is above this
         // node rather than under it, which is the one place in a plan where that is true. A walk
         // that only sees the subtree cannot reach it, so this says so rather than guessing. Giving
         // a real answer takes the count being recorded when the definition is walked, which is
         // worth doing when something asks a question this would change the answer to.
-        Node::CteScan { .. } => Stat::Unknown,
-        // How many rounds a recursion runs is a property of the data, so nothing here can count it.
-        Node::RecursiveCte { .. } => Stat::Unknown,
+        if (matched_relation.is::<logical::CteScan>())
+            || (matched_relation.is::<logical::RecursiveCte>())
+        {
+            Stat::Unknown
+        } else
         // One row, always, the same as an aggregate with no groups, which is what it stands for.
-        Node::Consistent { .. } => Stat::exact(1, Provenance::RowCount),
-        Node::SetOp { left, right, kind, all, .. } => {
-            let total = of(left).zip(of(right), u64::saturating_add);
-            match (kind, all) {
-                // `UNION ALL` emits both sides and reaches the bound, so two counted sides give a
-                // counted answer.
-                (SetOpKind::Union, true) => total,
-                _ => ceiling(total),
+        if matched_relation.is::<logical::Consistent>() {
+            Stat::exact(1, Provenance::RowCount)
+        } else if let Some(logical::SetOp { left, right, kind, all, .. }) =
+            matched_relation.downcast_ref::<logical::SetOp>().copied()
+        {
+            {
+                let total = of(left).zip(of(right), u64::saturating_add);
+                match (kind, all) {
+                    // `UNION ALL` emits both sides and reaches the bound, so two counted sides give a
+                    // counted answer.
+                    (SetOpKind::Union, true) => total,
+                    _ => ceiling(total),
+                }
             }
+        } else {
+            Stat::Unknown
         }
     }
 }
@@ -1070,9 +1217,14 @@ fn condition(
     if binding.table != index {
         return None;
     }
-    let names = match *plan.node(input) {
-        Node::Get { columns, .. } => plan.field_list(columns),
-        _ => return None,
+    let names = {
+        if let Some(logical::Get { columns, .. }) =
+            (plan.node(input)).downcast_ref::<logical::Get>().copied()
+        {
+            plan.field_list(columns)
+        } else {
+            return None;
+        }
     };
     let zones = plan.zones(index)?;
     let column = zones.column(&names.get(binding.column as usize)?.name)?;
@@ -1189,9 +1341,8 @@ pub(crate) fn keyed(plan: &Plan, keys: &[ExprRef]) -> Option<Vec<ColumnBinding>>
 /// else needs the output width of an arbitrary operator, and the one place that is written down is
 /// the binder. `None` leaves the grouping on the constant, which is where every one of them was.
 fn produced(plan: &Plan, input: NodeRef) -> Option<Vec<ColumnBinding>> {
-    let Node::Project { index, exprs, .. } = *plan.node(input) else {
-        return None;
-    };
+    let logical::Project { index, exprs, .. } =
+        (plan.node(input)).downcast_ref::<logical::Project>().copied()?;
     let width = u32::try_from(plan.expr_list(exprs).len()).ok()?;
     Some((0..width).map(|column| ColumnBinding { table: index, column }).collect())
 }
@@ -1279,12 +1430,26 @@ fn held_by(plan: &Plan, binding: ColumnBinding, stats: &Facts) -> Option<u64> {
     let mut binding = binding;
     for _ in 0..16 {
         let at = producer(plan, binding.table)?;
-        let carried = match *plan.node(at) {
-            Node::Get { .. } => return rows_stat(plan, at, stats).value().copied(),
-            Node::Project { exprs: list, .. } | Node::Aggregate { groups: list, .. } => {
+        let carried = {
+            let matched_relation = plan.node(at);
+
+            if matched_relation.is::<logical::Get>() {
+                return rows_stat(plan, at, stats).value().copied();
+            } else if let Some((list,)) = matched_relation
+                .downcast_ref::<logical::Project>()
+                .copied()
+                .map(|logical::Project { exprs: list, .. }| (list,))
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::Aggregate>()
+                        .copied()
+                        .map(|logical::Aggregate { groups: list, .. }| (list,))
+                })
+            {
                 *plan.expr_list(list).get(binding.column as usize)?
+            } else {
+                return None;
             }
-            _ => return None,
         };
         let &Expr::Column(carried) = plan.expr(carried) else { return None };
         binding = carried;
@@ -1302,11 +1467,11 @@ fn held_by(plan: &Plan, binding: ColumnBinding, stats: &Facts) -> Option<u64> {
 fn scanned_rows(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<u64> {
     let mut at = node;
     for _ in 0..16 {
-        if matches!(*plan.node(at), Node::Get { .. }) {
+        if (plan.node(at)).is::<logical::Get>() {
             return rows_stat(plan, at, stats).value().copied();
         }
-        match plan.node(at).children() {
-            [Some(input), None] => at = input,
+        match (plan.node(at).arity(), plan.node(at).input(0)) {
+            (1, Some(input)) => at = input,
             _ => return None,
         }
     }
@@ -1357,11 +1522,24 @@ fn landed_on(values: u64, rows: u64, total: u64) -> u64 {
 /// because a projection renames columns and the name is what a store is asked by, and following one
 /// through would be a second place that has to agree with the first about what a column is called.
 fn scanned_fields(plan: &Plan, input: NodeRef) -> Option<&[Field]> {
-    match *plan.node(input) {
-        Node::Get { columns, .. } | Node::TableFunction { columns, .. } => {
+    {
+        let matched_relation = plan.node(input);
+
+        if let Some((columns,)) = matched_relation
+            .downcast_ref::<logical::Get>()
+            .copied()
+            .map(|logical::Get { columns, .. }| (columns,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TableFunction>()
+                    .copied()
+                    .map(|logical::TableFunction { columns, .. }| (columns,))
+            })
+        {
             Some(plan.field_list(columns))
+        } else {
+            None
         }
-        _ => None,
     }
 }
 
@@ -1429,20 +1607,63 @@ pub(crate) fn never_null(plan: &Plan, input: NodeRef, binding: ColumnBinding) ->
 /// projection that computes the column rather than passing it on.
 fn passed_on(plan: &Plan, input: NodeRef, binding: ColumnBinding) -> (NodeRef, ColumnBinding) {
     fn project(plan: &Plan, at: NodeRef, table: u32) -> Option<NodeRef> {
-        match *plan.node(at) {
-            Node::Project { index, .. } if index == table => Some(at),
-            Node::Filter { input, .. } => project(plan, input, table),
-            Node::Join { left, right, kind: JoinKind::Inner, .. }
-            | Node::LinkJoin { child: left, parent: right, kind: JoinKind::Inner, .. }
-            | Node::CrossProduct { left, right } => {
+        {
+            let matched_relation = plan.node(at);
+
+            if let Some(logical::Project { index, .. }) =
+                matched_relation.downcast_ref::<logical::Project>().copied()
+                && (index == table)
+            {
+                Some(at)
+            } else if let Some(logical::Filter { input, .. }) =
+                matched_relation.downcast_ref::<logical::Filter>().copied()
+            {
+                project(plan, input, table)
+            } else if let Some((left, right)) = matched_relation
+                .downcast_ref::<logical::Join>()
+                .copied()
+                .and_then(|operator| {
+                    let logical::Join { left, right, kind: JoinKind::Inner, .. } = operator else {
+                        return None;
+                    };
+                    Some((left, right))
+                })
+                .or_else(|| {
+                    matched_relation.downcast_ref::<logical::LinkJoin>().copied().and_then(
+                        |operator| {
+                            let logical::LinkJoin {
+                                child: left,
+                                parent: right,
+                                kind: JoinKind::Inner,
+                                ..
+                            } = operator
+                            else {
+                                return None;
+                            };
+                            Some((left, right))
+                        },
+                    )
+                })
+                .or_else(|| {
+                    matched_relation
+                        .downcast_ref::<logical::CrossProduct>()
+                        .copied()
+                        .map(|logical::CrossProduct { left, right }| (left, right))
+                })
+            {
                 project(plan, left, table).or_else(|| project(plan, right, table))
+            } else {
+                None
             }
-            _ => None,
         }
     }
     let (mut input, mut binding) = (input, binding);
     while let Some(at) = project(plan, input, binding.table) {
-        let Node::Project { input: below, exprs, .. } = *plan.node(at) else { break };
+        let Some(logical::Project { input: below, exprs, .. }) =
+            (plan.node(at)).downcast_ref::<logical::Project>().copied()
+        else {
+            break;
+        };
         let Some(&expr) = plan.expr_list(exprs).get(binding.column as usize) else { break };
         let Expr::Column(inner) = *plan.expr(expr) else { break };
         (input, binding) = (below, inner);
@@ -1771,9 +1992,24 @@ fn asked<'a>(
 ) -> Option<(&'a Arc<dyn Zones>, Vec<Test>)> {
     let index = bounds::scanned(plan, input)?;
     let zones = plan.zones(index)?;
-    let names = match *plan.node(input) {
-        Node::Get { columns, .. } | Node::TableFunction { columns, .. } => plan.field_list(columns),
-        _ => return None,
+    let names = {
+        let matched_relation = plan.node(input);
+
+        if let Some((columns,)) = matched_relation
+            .downcast_ref::<logical::Get>()
+            .copied()
+            .map(|logical::Get { columns, .. }| (columns,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::TableFunction>()
+                    .copied()
+                    .map(|logical::TableFunction { columns, .. }| (columns,))
+            })
+        {
+            plan.field_list(columns)
+        } else {
+            return None;
+        }
     };
     let mut tests = Vec::new();
     for predicate in predicates {
@@ -1852,63 +2088,80 @@ fn follow(
     let Some(at) = producer(plan, binding.table) else {
         return Stat::Unknown;
     };
-    match *plan.node(at) {
-        Node::Get { catalog, schema, table, index, columns, .. } => {
-            let Some(field) = plan.field_list(columns).get(position) else {
-                return Stat::Unknown;
-            };
-            let catalog = plan.string(catalog);
-            let schema = plan.string(schema);
-            let table = plan.string(table);
-            let distinct =
-                stats.get(&Key::Distinct { catalog, schema, table, column: &field.name });
-            if matches!(distinct, Stat::Known { .. }) {
-                return distinct;
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Get { catalog, schema, table, index, columns, .. }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
+        {
+            {
+                let Some(field) = plan.field_list(columns).get(position) else {
+                    return Stat::Unknown;
+                };
+                let catalog = plan.string(catalog);
+                let schema = plan.string(schema);
+                let table = plan.string(table);
+                let distinct =
+                    stats.get(&Key::Distinct { catalog, schema, table, column: &field.name });
+                if matches!(distinct, Stat::Known { .. }) {
+                    return distinct;
+                }
+                // What the store said about itself, which for a native table is the dictionary for
+                // a string column and the span between the two ends for an integer one. Second to
+                // `ANALYZE`, because `ANALYZE` counted the column and this bounds it.
+                let measured = plan.distinct_measured(index, &field.name);
+                if matches!(measured, Stat::Known { .. }) {
+                    return measured;
+                }
+                if !rows {
+                    return Stat::Unknown;
+                }
+                ceiling(stats.get(&Key::Rows { catalog, schema, table }))
             }
-            // What the store said about itself, which for a native table is the dictionary for
-            // a string column and the span between the two ends for an integer one. Second to
-            // `ANALYZE`, because `ANALYZE` counted the column and this bounds it.
-            let measured = plan.distinct_measured(index, &field.name);
-            if matches!(measured, Stat::Known { .. }) {
-                return measured;
+        } else if let Some(logical::TableFunction { index, columns, .. }) =
+            matched_relation.downcast_ref::<logical::TableFunction>().copied()
+        {
+            {
+                let Some(field) = plan.field_list(columns).get(position) else {
+                    return Stat::Unknown;
+                };
+                let distinct = plan.distinct_measured(index, &field.name);
+                if matches!(distinct, Stat::Known { .. }) {
+                    return distinct;
+                }
+                if rows { ceiling(plan.measured(index)) } else { Stat::Unknown }
             }
-            if !rows {
-                return Stat::Unknown;
+        } else if let Some(logical::Project { exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            {
+                let Some(&carried) = plan.expr_list(exprs).get(position) else {
+                    return Stat::Unknown;
+                };
+                let &Expr::Column(carried) = plan.expr(carried) else {
+                    return Stat::Unknown;
+                };
+                follow(plan, carried, stats, missing, depth)
             }
-            ceiling(stats.get(&Key::Rows { catalog, schema, table }))
-        }
-        Node::TableFunction { index, columns, .. } => {
-            let Some(field) = plan.field_list(columns).get(position) else {
-                return Stat::Unknown;
-            };
-            let distinct = plan.distinct_measured(index, &field.name);
-            if matches!(distinct, Stat::Known { .. }) {
-                return distinct;
-            }
-            if rows { ceiling(plan.measured(index)) } else { Stat::Unknown }
-        }
-        Node::Project { exprs, .. } => {
-            let Some(&carried) = plan.expr_list(exprs).get(position) else {
-                return Stat::Unknown;
-            };
-            let &Expr::Column(carried) = plan.expr(carried) else {
-                return Stat::Unknown;
-            };
-            follow(plan, carried, stats, missing, depth)
-        }
+        } else
         // A group key holds no value the column it groups did not, so that column's count bounds
         // it. A join over an eager aggregation reads its key here, and without this it had no count
         // on that side and fell back to the constant.
-        Node::Aggregate { groups, .. } => {
-            let Some(&grouped) = plan.expr_list(groups).get(position) else {
-                return Stat::Unknown;
-            };
-            let &Expr::Column(grouped) = plan.expr(grouped) else {
-                return Stat::Unknown;
-            };
-            follow(plan, grouped, stats, missing, depth)
+        if let Some(logical::Aggregate { groups, .. }) =
+            matched_relation.downcast_ref::<logical::Aggregate>().copied()
+        {
+            {
+                let Some(&grouped) = plan.expr_list(groups).get(position) else {
+                    return Stat::Unknown;
+                };
+                let &Expr::Column(grouped) = plan.expr(grouped) else {
+                    return Stat::Unknown;
+                };
+                follow(plan, grouped, stats, missing, depth)
+            }
+        } else {
+            Stat::Unknown
         }
-        _ => Stat::Unknown,
     }
 }
 
@@ -2141,14 +2394,24 @@ const NAMED: usize = 64;
 pub fn named(plan: &Plan, near: NodeRef, conditions: &[ExprRef]) -> Option<(f64, Provenance)> {
     let mut at = near;
     let mut predicates = Vec::new();
-    let (index, columns) = loop {
-        match *plan.node(at) {
-            Node::Filter { input, predicate } => {
-                predicates.push(predicate);
-                at = input;
+    let (index, columns) = 'named_loop: loop {
+        {
+            let matched_relation = plan.node(at);
+
+            if let Some(logical::Filter { input, predicate }) =
+                matched_relation.downcast_ref::<logical::Filter>().copied()
+            {
+                {
+                    predicates.push(predicate);
+                    at = input;
+                }
+            } else if let Some(logical::Get { index, columns, .. }) =
+                matched_relation.downcast_ref::<logical::Get>().copied()
+            {
+                break 'named_loop (index, columns);
+            } else {
+                return None;
             }
-            Node::Get { index, columns, .. } => break (index, columns),
-            _ => return None,
         }
     };
     if predicates.is_empty() {
@@ -2175,9 +2438,8 @@ pub fn named(plan: &Plan, near: NodeRef, conditions: &[ExprRef]) -> Option<(f64,
     }
     let (key, far) = pair?;
     let key = &plan.field_list(columns).get(key.column as usize)?.name;
-    let Node::Get { columns: held, .. } = *plan.node(producer(plan, far.table)?) else {
-        return None;
-    };
+    let logical::Get { columns: held, .. } =
+        (plan.node(producer(plan, far.table)?)).downcast_ref::<logical::Get>().copied()?;
     let column = &plan.field_list(held).get(far.column as usize)?.name;
     let mut kept: Option<Vec<Bound>> = None;
     for &predicate in &predicates {
@@ -2288,54 +2550,78 @@ fn split(
 /// A projection carries a column through as it found it. Anything else is `None`.
 fn degree(plan: &Plan, at: NodeRef, column: ColumnBinding, depth: u32) -> Option<u64> {
     let depth = depth.checked_sub(1)?;
-    match *plan.node(at) {
-        Node::Filter { input, .. } => degree(plan, input, column, depth),
-        Node::Get { index, columns, .. } if index == column.table => {
-            let name = &plan.field_list(columns).get(column.column as usize)?.name;
-            let frequencies = plan.frequencies(index)?;
-            frequencies.most(frequencies.column(name)?)
-        }
-        Node::Join { left, kind: JoinKind::Semi | JoinKind::Anti, .. } => {
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Filter { input, .. }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            degree(plan, input, column, depth)
+        } else if let Some(logical::Get { index, columns, .. }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
+            && (index == column.table)
+        {
+            {
+                let name = &plan.field_list(columns).get(column.column as usize)?.name;
+                let frequencies = plan.frequencies(index)?;
+                frequencies.most(frequencies.column(name)?)
+            }
+        } else if let Some(logical::Join { left, kind: JoinKind::Semi | JoinKind::Anti, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
             degree(plan, left, column, depth)
-        }
-        Node::Join { left, right, kind: JoinKind::Inner, conditions, .. } => {
-            let held = (tables::produced(plan, left), tables::produced(plan, right));
-            let (near, far, held) = if held.0.contains(column.table) {
-                (left, right, held)
-            } else {
-                (right, left, (held.1, held.0))
-            };
-            let own = degree(plan, near, column, depth)?;
-            let mut fanout: Option<u64> = None;
-            for &condition in plan.expr_list(conditions) {
-                let Some((_, other)) = split(plan, condition, &held) else {
-                    continue;
+        } else if let Some(logical::Join {
+            left, right, kind: JoinKind::Inner, conditions, ..
+        }) = matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            {
+                let held = (tables::produced(plan, left), tables::produced(plan, right));
+                let (near, far, held) = if held.0.contains(column.table) {
+                    (left, right, held)
+                } else {
+                    (right, left, (held.1, held.0))
                 };
-                if let Some(most) = degree(plan, far, other, depth) {
-                    fanout = Some(fanout.map_or(most, |held| held.min(most)));
+                let own = degree(plan, near, column, depth)?;
+                let mut fanout: Option<u64> = None;
+                for &condition in plan.expr_list(conditions) {
+                    let Some((_, other)) = split(plan, condition, &held) else {
+                        continue;
+                    };
+                    if let Some(most) = degree(plan, far, other, depth) {
+                        fanout = Some(fanout.map_or(most, |held| held.min(most)));
+                    }
                 }
+                Some(own.saturating_mul(fanout?))
             }
-            Some(own.saturating_mul(fanout?))
-        }
-        Node::Aggregate { input, index, groups, .. } if index == column.table => {
-            let groups = plan.expr_list(groups);
-            let group = *groups.get(column.column as usize)?;
-            if groups.len() == 1 {
-                return Some(1);
+        } else if let Some(logical::Aggregate { input, index, groups, .. }) =
+            matched_relation.downcast_ref::<logical::Aggregate>().copied()
+            && (index == column.table)
+        {
+            {
+                let groups = plan.expr_list(groups);
+                let group = *groups.get(column.column as usize)?;
+                if groups.len() == 1 {
+                    return Some(1);
+                }
+                let &Expr::Column(under) = plan.expr(group) else {
+                    return None;
+                };
+                degree(plan, input, under, depth)
             }
-            let &Expr::Column(under) = plan.expr(group) else {
-                return None;
-            };
-            degree(plan, input, under, depth)
+        } else if let Some(logical::Project { input, index, exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+            && (index == column.table)
+        {
+            {
+                let carried = *plan.expr_list(exprs).get(column.column as usize)?;
+                let &Expr::Column(carried) = plan.expr(carried) else {
+                    return None;
+                };
+                degree(plan, input, carried, depth)
+            }
+        } else {
+            None
         }
-        Node::Project { input, index, exprs, .. } if index == column.table => {
-            let carried = *plan.expr_list(exprs).get(column.column as usize)?;
-            let &Expr::Column(carried) = plan.expr(carried) else {
-                return None;
-            };
-            degree(plan, input, carried, depth)
-        }
-        _ => None,
     }
 }
 

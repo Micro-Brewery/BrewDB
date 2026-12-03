@@ -59,7 +59,8 @@
 
 use brew_common::rules::Rule;
 use brew_common::{PhysicalType, Result};
-use brew_plan::{Expr, Node, Plan};
+use brew_plan as logical;
+use brew_plan::{Expr, Plan};
 
 use crate::estimate::{self, DISTINCT, Facts};
 use crate::extremes;
@@ -123,7 +124,9 @@ impl Pass for AggregateDense {
 fn densify(plan: &mut Plan, stats: &Facts) {
     let mut found = Vec::new();
     for node in top_down(plan) {
-        let Node::Aggregate { input, index, groups, aggregates } = *plan.node(node) else {
+        let Some(logical::Aggregate { input, index, groups, aggregates }) =
+            (plan.node(node)).downcast_ref::<logical::Aggregate>().copied()
+        else {
             continue;
         };
         // One column and one only, for the reason in the module doc.

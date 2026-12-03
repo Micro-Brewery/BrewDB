@@ -10,12 +10,13 @@
 //! means: a relation with a reference name and column names, the expressions an operator computes,
 //! or the left input a set operation renames.
 
+use brew_plan as logical;
 use std::collections::{HashMap, HashSet};
 
 use brew_common::{LogicalType, Value};
 use brew_pgtypes::keywords::quote_identifier;
 use brew_pgtypes::{OutputSettings, format_type_with_typmod, oid, pg_type, text_values};
-use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, Node, NodeRef, Plan};
+use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, NodeRef, Plan};
 use brew_vector::Vector;
 
 /// The kernels the binder writes for a PostgreSQL operator whose rule differs from DuckDB's, and
@@ -107,87 +108,158 @@ impl Names {
         let column_names = |columns| -> Vec<String> {
             plan.field_list(columns).iter().map(|field| field.name.clone()).collect()
         };
-        match *plan.node(at) {
-            Node::Get { table, alias, index, columns, .. } => {
-                let name = if plan.string(alias).is_empty() { table } else { alias };
-                let refname = unique(plan.string(name), used);
-                self.relation(index, refname, column_names(columns));
+        {
+            let matched_relation = plan.node(at);
+
+            if let Some(logical::Get { table, alias, index, columns, .. }) =
+                matched_relation.downcast_ref::<logical::Get>().copied()
+            {
+                {
+                    let name = if plan.string(alias).is_empty() { table } else { alias };
+                    let refname = unique(plan.string(name), used);
+                    self.relation(index, refname, column_names(columns));
+                }
+            } else if let Some(logical::Values { index, columns, .. }) =
+                matched_relation.downcast_ref::<logical::Values>().copied()
+            {
+                {
+                    let width = plan.field_list(columns).len();
+                    let refname = unique("*VALUES*", used);
+                    self.relation(
+                        index,
+                        refname,
+                        (1..=width).map(|n| format!("column{n}")).collect(),
+                    );
+                }
+            } else if let Some(logical::TableFunction { index, function, columns, .. }) =
+                matched_relation.downcast_ref::<logical::TableFunction>().copied()
+            {
+                {
+                    let refname = unique(function_name(plan.string(function)), used);
+                    self.relation(index, refname, column_names(columns));
+                }
+            } else if let Some((columns, index, name)) = matched_relation
+                .downcast_ref::<logical::CteScan>()
+                .copied()
+                .map(|logical::CteScan { index, name, columns, .. }| (columns, index, name))
+                .or_else(|| {
+                    matched_relation.downcast_ref::<logical::RecursiveCte>().copied().map(
+                        |logical::RecursiveCte { index, name, columns, .. }| (columns, index, name),
+                    )
+                })
+            {
+                {
+                    let refname = unique(plan.string(name), used);
+                    self.relation(index, refname, column_names(columns));
+                }
+            } else if let Some(logical::Consistent { index, columns, .. }) =
+                matched_relation.downcast_ref::<logical::Consistent>().copied()
+            {
+                {
+                    let refname = unique("consistent", used);
+                    self.relation(index, refname, column_names(columns));
+                }
+            } else {
+                {}
             }
-            Node::Values { index, columns, .. } => {
-                let width = plan.field_list(columns).len();
-                let refname = unique("*VALUES*", used);
-                self.relation(index, refname, (1..=width).map(|n| format!("column{n}")).collect());
-            }
-            Node::TableFunction { index, function, columns, .. } => {
-                let refname = unique(function_name(plan.string(function)), used);
-                self.relation(index, refname, column_names(columns));
-            }
-            Node::CteScan { index, name, columns, .. }
-            | Node::RecursiveCte { index, name, columns, .. } => {
-                let refname = unique(plan.string(name), used);
-                self.relation(index, refname, column_names(columns));
-            }
-            Node::Consistent { index, columns, .. } => {
-                let refname = unique("consistent", used);
-                self.relation(index, refname, column_names(columns));
-            }
-            _ => {}
         }
-        match *plan.node(at) {
-            Node::MaterializedCte { definition, body, .. } => {
-                self.walk(plan, body, used);
-                match *plan.node(definition) {
-                    // A recursive definition is written as its union, which is not a relation
-                    // and takes no name from the scans.
-                    Node::RecursiveCte { index, name, columns, .. } => {
-                        self.relation(index, plan.string(name).to_owned(), column_names(columns));
-                        for child in super::inputs(plan, definition) {
+        {
+            if let Some(logical::MaterializedCte { definition, body, .. }) =
+                (plan.node(at)).downcast_ref::<logical::MaterializedCte>().copied()
+            {
+                {
+                    self.walk(plan, body, used);
+                    {
+                        // A recursive definition is written as its union, which is not a relation
+                        // and takes no name from the scans.
+                        if let Some(logical::RecursiveCte { index, name, columns, .. }) =
+                            (plan.node(definition)).downcast_ref::<logical::RecursiveCte>().copied()
+                        {
+                            {
+                                self.relation(
+                                    index,
+                                    plan.string(name).to_owned(),
+                                    column_names(columns),
+                                );
+                                for child in super::inputs(plan, definition) {
+                                    self.walk(plan, child, used);
+                                }
+                            }
+                        } else {
+                            self.walk(plan, definition, used)
+                        }
+                    }
+                }
+            } else {
+                {
+                    {
+                        for child in super::inputs(plan, at) {
                             self.walk(plan, child, used);
                         }
                     }
-                    _ => self.walk(plan, definition, used),
-                }
-            }
-            _ => {
-                for child in super::inputs(plan, at) {
-                    self.walk(plan, child, used);
                 }
             }
         }
-        match *plan.node(at) {
-            Node::TableFetch { table, index, columns, .. } => {
-                let refname = unique(plan.string(table), used);
-                self.relation(index, refname, column_names(columns));
-            }
-            Node::LateralFunction { index, function, columns, .. } => {
-                let refname = unique(function_name(plan.string(function)), used);
-                self.relation(index, refname, column_names(columns));
-            }
-            Node::Fetch { index, columns, .. } => {
-                let refname = unique("fetch", used);
-                self.relation(index, refname, column_names(columns));
-            }
-            Node::Project { index, exprs, .. } => {
-                self.sources.insert(index, Source::Computed(plan.expr_list(exprs).to_vec()));
-            }
-            Node::Aggregate { index, groups, aggregates, .. } => {
-                let mut computed = plan.expr_list(groups).to_vec();
-                computed.extend_from_slice(plan.expr_list(aggregates));
-                self.sources.insert(index, Source::Computed(computed));
-            }
-            Node::Window { index, expressions, .. } => {
-                let name = format!("w{}", self.window_nodes.len() + 1);
-                for &expr in plan.expr_list(expressions) {
-                    self.windows.insert(expr, name.clone());
+        {
+            let matched_relation = plan.node(at);
+
+            if let Some(logical::TableFetch { table, index, columns, .. }) =
+                matched_relation.downcast_ref::<logical::TableFetch>().copied()
+            {
+                {
+                    let refname = unique(plan.string(table), used);
+                    self.relation(index, refname, column_names(columns));
                 }
-                self.window_nodes.insert(at, name);
-                self.sources.insert(index, Source::Computed(plan.expr_list(expressions).to_vec()));
+            } else if let Some(logical::LateralFunction { index, function, columns, .. }) =
+                matched_relation.downcast_ref::<logical::LateralFunction>().copied()
+            {
+                {
+                    let refname = unique(function_name(plan.string(function)), used);
+                    self.relation(index, refname, column_names(columns));
+                }
+            } else if let Some(logical::Fetch { index, columns, .. }) =
+                matched_relation.downcast_ref::<logical::Fetch>().copied()
+            {
+                {
+                    let refname = unique("fetch", used);
+                    self.relation(index, refname, column_names(columns));
+                }
+            } else if let Some(logical::Project { index, exprs, .. }) =
+                matched_relation.downcast_ref::<logical::Project>().copied()
+            {
+                {
+                    self.sources.insert(index, Source::Computed(plan.expr_list(exprs).to_vec()));
+                }
+            } else if let Some(logical::Aggregate { index, groups, aggregates, .. }) =
+                matched_relation.downcast_ref::<logical::Aggregate>().copied()
+            {
+                {
+                    let mut computed = plan.expr_list(groups).to_vec();
+                    computed.extend_from_slice(plan.expr_list(aggregates));
+                    self.sources.insert(index, Source::Computed(computed));
+                }
+            } else if let Some(logical::Window { index, expressions, .. }) =
+                matched_relation.downcast_ref::<logical::Window>().copied()
+            {
+                {
+                    let name = format!("w{}", self.window_nodes.len() + 1);
+                    for &expr in plan.expr_list(expressions) {
+                        self.windows.insert(expr, name.clone());
+                    }
+                    self.window_nodes.insert(at, name);
+                    self.sources
+                        .insert(index, Source::Computed(plan.expr_list(expressions).to_vec()));
+                }
+            } else if let Some(logical::SetOp { left, index, .. }) =
+                matched_relation.downcast_ref::<logical::SetOp>().copied()
+            {
+                {
+                    let renamed = super::outputs(plan, left).into_iter().map(|(b, _)| b).collect();
+                    self.sources.insert(index, Source::Renamed(renamed));
+                }
+            } else {
+                {}
             }
-            Node::SetOp { left, index, .. } => {
-                let renamed = super::outputs(plan, left).into_iter().map(|(b, _)| b).collect();
-                self.sources.insert(index, Source::Renamed(renamed));
-            }
-            _ => {}
         }
     }
 

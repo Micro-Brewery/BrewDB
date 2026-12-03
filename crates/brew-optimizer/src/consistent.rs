@@ -18,7 +18,7 @@
 //! of millions of intermediate ones to get there.
 //!
 //! This pass decides whether an aggregate is one it can answer, and if so writes the tree down as a
-//! [`Node::Consistent`] in the aggregate's place. The executor runs the sweeps.
+//! [`brew_plan::Consistent`] in the aggregate's place. The executor runs the sweeps.
 //!
 //! # What it takes
 //!
@@ -70,6 +70,7 @@
 //! scanned in each of its classes. The answer is the same, since every row of the join has a
 //! partner in that copy, and the copy is empty exactly when the relation is. See `shadowed`.
 
+use brew_plan as logical;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use brew_common::bounds::{Bound, Reach, Test, Zones};
@@ -78,14 +79,14 @@ use brew_common::{Field, LogicalType, Result};
 use brew_functions::FILE_ROW_NUMBER;
 use brew_plan::{
     ColumnBinding, CompareOp, ConjunctionOp, Edge, Expr, ExprRef, Extreme, JoinKind, Key, Leaf,
-    Node, NodeRef, Plan, Reducer,
+    NodeRef, Plan, Reducer,
 };
 
 use crate::estimate::{self, Facts};
 use crate::pass::{Context, Pass};
 use crate::walk;
 
-/// Rewrites an ungrouped MIN and MAX over an acyclic equi-join into a [`Node::Consistent`].
+/// Rewrites an ungrouped MIN and MAX over an acyclic equi-join into a [`brew_plan::Consistent`].
 #[derive(Debug, Clone, Copy)]
 pub struct ConsistentExtremes;
 
@@ -114,9 +115,14 @@ impl Pass for ConsistentExtremes {
             Ok(done) => Some(done),
             Err(Declined::Silently) => None,
             Err(Declined::Because(reason)) => {
-                let index = match *plan.node(at) {
-                    Node::Aggregate { index, .. } => index,
-                    _ => 0,
+                let index = {
+                    if let Some(logical::Aggregate { index, .. }) =
+                        (plan.node(at)).downcast_ref::<logical::Aggregate>().copied()
+                    {
+                        index
+                    } else {
+                        0
+                    }
                 };
                 plan.note_declined(format!("aggregate #{index} {reason}"));
                 None
@@ -162,7 +168,11 @@ type Place = (usize, u32);
 /// which are the parts its scan reads. One where the store cannot say.
 fn opened(plan: &Plan, relation: &Relation) -> f64 {
     let Some(zones) = plan.zones(relation.index) else { return 1.0 };
-    let Node::Get { columns, .. } = *plan.node(relation.get) else { return 1.0 };
+    let Some(logical::Get { columns, .. }) =
+        (plan.node(relation.get)).downcast_ref::<logical::Get>().copied()
+    else {
+        return 1.0;
+    };
     let names = plan.field_list(columns);
     let mut tests = Vec::new();
     for &predicate in &relation.local {
@@ -194,7 +204,9 @@ fn rewrite(
     skewing: bool,
     dropping: bool,
 ) -> std::result::Result<NodeRef, Declined> {
-    let Node::Aggregate { input, index, groups, aggregates } = *plan.node(at) else {
+    let Some(logical::Aggregate { input, index, groups, aggregates }) =
+        (plan.node(at)).downcast_ref::<logical::Aggregate>().copied()
+    else {
         return Err(Declined::Silently);
     };
 
@@ -204,17 +216,27 @@ fn rewrite(
     let mut above: Vec<ExprRef> = Vec::new();
     let mut projections: HashMap<u32, NodeRef> = HashMap::new();
     let mut region = input;
-    loop {
-        match *plan.node(region) {
-            Node::Filter { input, predicate } => {
-                conjuncts(plan, predicate, &mut above);
-                region = input;
+    'rewrite_loop: loop {
+        {
+            let matched_relation = plan.node(region);
+
+            if let Some(logical::Filter { input, predicate }) =
+                matched_relation.downcast_ref::<logical::Filter>().copied()
+            {
+                {
+                    conjuncts(plan, predicate, &mut above);
+                    region = input;
+                }
+            } else if let Some(logical::Project { input, index, .. }) =
+                matched_relation.downcast_ref::<logical::Project>().copied()
+            {
+                {
+                    projections.insert(index, region);
+                    region = input;
+                }
+            } else {
+                break 'rewrite_loop;
             }
-            Node::Project { input, index, .. } => {
-                projections.insert(index, region);
-                region = input;
-            }
-            _ => break,
         }
     }
     if !is_join(plan.node(region)) {
@@ -632,7 +654,7 @@ fn rewrite(
     let reducer = plan.add_reducer(reducer);
     let columns = plan.add_fields(&fields);
     let span = plan.node_span(at);
-    Ok(plan.add_node_at(Node::Consistent { index, columns, reducer }, span))
+    Ok(plan.add_node_at(logical::Consistent { index, columns, reducer }, span))
 }
 
 /// The relations left once every relation the others only look up is taken out.
@@ -680,7 +702,11 @@ fn without_parents(
         {
             continue;
         }
-        let Node::Get { table, .. } = *plan.node(relation.get) else { continue };
+        let Some(logical::Get { table, .. }) =
+            (plan.node(relation.get)).downcast_ref::<logical::Get>().copied()
+        else {
+            continue;
+        };
         let name = plan.string(table);
         let Some(zones) = plan.zones(relation.index) else { continue };
         let Some(generation) = zones.generation() else { continue };
@@ -734,14 +760,15 @@ fn without_parents(
 }
 
 /// Whether a node is a join of any kind, which is what makes an aggregate over it a candidate.
-fn is_join(node: &Node) -> bool {
-    matches!(
-        node,
-        Node::Join { .. }
-            | Node::CrossProduct { .. }
-            | Node::LinkJoin { .. }
-            | Node::DependentJoin { .. }
-    )
+fn is_join(node: &dyn brew_plan::LogicalOperator) -> bool {
+    {
+        let matched_relation = node;
+
+        (matched_relation.is::<logical::Join>())
+            || ((matched_relation.is::<logical::CrossProduct>())
+                || ((matched_relation.is::<logical::LinkJoin>())
+                    || (matched_relation.is::<logical::DependentJoin>())))
+    }
 }
 
 /// The relations and the predicates of a region of inner joins and cross products.
@@ -755,24 +782,43 @@ fn gather(
     bottoms: &mut Vec<NodeRef>,
     conditions: &mut Vec<ExprRef>,
 ) -> std::result::Result<(), Declined> {
-    match *plan.node(at) {
-        Node::CrossProduct { left, right } => {
-            gather(plan, left, bottoms, conditions)?;
-            gather(plan, right, bottoms, conditions)
-        }
-        Node::Join { left, right, kind: JoinKind::Inner, conditions: list, .. } => {
-            for &condition in plan.expr_list(list) {
-                conjuncts(plan, condition, conditions);
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::CrossProduct { left, right }) =
+            matched_relation.downcast_ref::<logical::CrossProduct>().copied()
+        {
+            {
+                gather(plan, left, bottoms, conditions)?;
+                gather(plan, right, bottoms, conditions)
             }
-            gather(plan, left, bottoms, conditions)?;
-            gather(plan, right, bottoms, conditions)
-        }
-        Node::Join { .. } | Node::DependentJoin { .. } | Node::LinkJoin { .. } => {
+        } else if let Some(logical::Join {
+            left,
+            right,
+            kind: JoinKind::Inner,
+            conditions: list,
+            ..
+        }) = matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            {
+                for &condition in plan.expr_list(list) {
+                    conjuncts(plan, condition, conditions);
+                }
+                gather(plan, left, bottoms, conditions)?;
+                gather(plan, right, bottoms, conditions)
+            }
+        } else if (matched_relation.is::<logical::Join>())
+            || (matched_relation.is::<logical::DependentJoin>())
+            || (matched_relation.is::<logical::LinkJoin>())
+        {
             because("is over a join that is not an inner join")
-        }
-        _ => {
-            bottoms.push(at);
-            Ok(())
+        } else {
+            {
+                {
+                    bottoms.push(at);
+                    Ok(())
+                }
+            }
         }
     }
 }
@@ -794,17 +840,30 @@ fn relation(plan: &Plan, top: NodeRef) -> std::result::Result<Relation, Declined
     let mut local = Vec::new();
     let mut at = top;
     loop {
-        match *plan.node(at) {
-            Node::Filter { input, predicate } => {
-                conjuncts(plan, predicate, &mut local);
-                at = input;
-            }
-            Node::Get { index, .. } => return Ok(Relation { get: at, index, local, top }),
-            ref other => {
-                return because(format!(
-                    "joins a relation that is a {} rather than a table scan",
-                    other.keyword()
-                ));
+        {
+            let matched_relation = plan.node(at);
+
+            if let Some(logical::Filter { input, predicate }) =
+                matched_relation.downcast_ref::<logical::Filter>().copied()
+            {
+                {
+                    conjuncts(plan, predicate, &mut local);
+                    at = input;
+                }
+            } else if let Some(logical::Get { index, .. }) =
+                matched_relation.downcast_ref::<logical::Get>().copied()
+            {
+                return Ok(Relation { get: at, index, local, top });
+            } else {
+                {
+                    let other = matched_relation;
+                    {
+                        return because(format!(
+                            "joins a relation that is a {} rather than a table scan",
+                            other.keyword()
+                        ));
+                    }
+                }
             }
         }
     }
@@ -812,7 +871,9 @@ fn relation(plan: &Plan, top: NodeRef) -> std::result::Result<Relation, Declined
 
 /// The field of the scan a column of a relation is read from.
 fn field<'a>(plan: &'a Plan, relations: &[Relation], (relation, column): Place) -> &'a Field {
-    let Node::Get { columns, .. } = *plan.node(relations[relation].get) else {
+    let Some(logical::Get { columns, .. }) =
+        (plan.node(relations[relation].get)).downcast_ref::<logical::Get>().copied()
+    else {
         unreachable!("a relation is a scan, which `relation` checked")
     };
     &plan.field_list(columns)[column as usize]
@@ -833,7 +894,8 @@ impl Resolver<'_> {
             return Some((relation, binding.column));
         }
         let &projection = self.projections.get(&binding.table)?;
-        let Node::Project { exprs, .. } = *plan.node(projection) else { return None };
+        let logical::Project { exprs, .. } =
+            (plan.node(projection)).downcast_ref::<logical::Project>().copied()?;
         let &expr = plan.expr_list(exprs).get(binding.column as usize)?;
         self.plain(plan, expr)
     }
@@ -2042,7 +2104,9 @@ fn narrow(
     moved: &HashMap<u32, u32>,
     find: &Resolver<'_>,
 ) -> NodeRef {
-    let Node::Get { catalog, schema, table, alias, columns, .. } = *plan.node(relation.get) else {
+    let Some(logical::Get { catalog, schema, table, alias, columns, .. }) =
+        (plan.node(relation.get)).downcast_ref::<logical::Get>().copied()
+    else {
         unreachable!("a relation is a scan, which `relation` checked")
     };
     let mut kept: Vec<Field> =
@@ -2053,7 +2117,7 @@ fn narrow(
     let kept = plan.add_fields(&kept);
     let span = plan.node_span(relation.get);
     let scan = plan.add_node_at(
-        Node::Get { catalog, schema, table, alias, index: fresh, columns: kept },
+        logical::Get { catalog, schema, table, alias, index: fresh, columns: kept },
         span,
     );
     // What the stores said follows the scan to its new index, since it is looked up by it and the
@@ -2080,7 +2144,7 @@ fn narrow(
             )
         }
     };
-    plan.add_node(Node::Filter { input: scan, predicate })
+    plan.add_node(logical::Filter { input: scan, predicate })
 }
 
 /// A copy of a predicate that reads the narrowed scan instead of whatever it read before.

@@ -58,7 +58,8 @@
 //! run again after it.
 
 use brew_common::{Class, LogicalType, Result, Stat, Value};
-use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Node, NodeRef, Plan, Slice};
+use brew_plan as logical;
+use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice};
 
 use crate::columns;
 use crate::estimate::{self, Facts, Key};
@@ -119,7 +120,8 @@ pub fn project_all(plan: &mut Plan, stats: &Facts) -> bool {
 
 /// The projection `at` is, when it is an aggregate whose every group is one row.
 fn project(plan: &mut Plan, at: NodeRef, stats: &Facts) -> Option<NodeRef> {
-    let Node::Aggregate { input, index, groups, aggregates } = *plan.node(at) else { return None };
+    let logical::Aggregate { input, index, groups, aggregates } =
+        (plan.node(at)).downcast_ref::<logical::Aggregate>().copied()?;
     let keys = plan.expr_list(groups).to_vec();
     let calls = plan.expr_list(aggregates).to_vec();
     if !keys.iter().any(|&key| distinct(plan, input, key, stats)) {
@@ -133,7 +135,7 @@ fn project(plan: &mut Plan, at: NodeRef, stats: &Facts) -> Option<NodeRef> {
         (0..outputs.len()).map(|position| plan.intern(&format!("column{position}"))).collect();
     let exprs = plan.add_expr_list(&outputs);
     let names = plan.add_name_list(&names);
-    Some(plan.add_node(Node::Project { input, index, exprs, names }))
+    Some(plan.add_node(logical::Project { input, index, exprs, names }))
 }
 
 /// Whether `key` is a column under `input` that no two rows hold the same value of.
@@ -151,44 +153,66 @@ fn distinct(plan: &Plan, input: NodeRef, key: ExprRef, stats: &Facts) -> bool {
 /// aggregate with one key is one row per value by construction, a null included. Joins are in the
 /// module comment.
 fn unique(plan: &Plan, at: NodeRef, binding: ColumnBinding, stats: &Facts) -> bool {
-    match *plan.node(at) {
-        Node::Get { index, .. } if index == binding.table => counted(plan, at, binding, stats),
-        Node::Filter { input, .. } => unique(plan, input, binding, stats),
-        Node::Project { input, index, exprs, .. } if index == binding.table => {
-            let Some(&expr) = plan.expr_list(exprs).get(binding.column as usize) else {
-                return false;
-            };
-            let Expr::Column(inner) = *plan.expr(expr) else { return false };
-            unique(plan, input, inner, stats)
-        }
-        Node::Aggregate { index, groups, .. } if index == binding.table => {
-            binding.column == 0 && plan.expr_list(groups).len() == 1
-        }
-        Node::Join { left, right, kind, conditions, .. } => {
-            let from_left = produces(plan, left, binding);
-            match kind {
-                JoinKind::Semi | JoinKind::Anti | JoinKind::Mark | JoinKind::Single => {
-                    from_left && unique(plan, left, binding, stats)
-                }
-                JoinKind::Inner | JoinKind::Left => {
-                    let (mine, other) = if from_left { (left, right) } else { (right, left) };
-                    if !from_left && kind == JoinKind::Left {
-                        return false;
-                    }
-                    (from_left || produces(plan, right, binding))
-                        && unique(plan, mine, binding, stats)
-                        && once(plan, conditions, other, stats)
-                }
-                _ => false,
+    {
+        let matched_relation = plan.node(at);
+
+        if let Some(logical::Get { index, .. }) =
+            matched_relation.downcast_ref::<logical::Get>().copied()
+            && (index == binding.table)
+        {
+            counted(plan, at, binding, stats)
+        } else if let Some(logical::Filter { input, .. }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            unique(plan, input, binding, stats)
+        } else if let Some(logical::Project { input, index, exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+            && (index == binding.table)
+        {
+            {
+                let Some(&expr) = plan.expr_list(exprs).get(binding.column as usize) else {
+                    return false;
+                };
+                let Expr::Column(inner) = *plan.expr(expr) else { return false };
+                unique(plan, input, inner, stats)
             }
+        } else if let Some(logical::Aggregate { index, groups, .. }) =
+            matched_relation.downcast_ref::<logical::Aggregate>().copied()
+            && (index == binding.table)
+        {
+            binding.column == 0 && plan.expr_list(groups).len() == 1
+        } else if let Some(logical::Join { left, right, kind, conditions, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            {
+                let from_left = produces(plan, left, binding);
+                match kind {
+                    JoinKind::Semi | JoinKind::Anti | JoinKind::Mark | JoinKind::Single => {
+                        from_left && unique(plan, left, binding, stats)
+                    }
+                    JoinKind::Inner | JoinKind::Left => {
+                        let (mine, other) = if from_left { (left, right) } else { (right, left) };
+                        if !from_left && kind == JoinKind::Left {
+                            return false;
+                        }
+                        (from_left || produces(plan, right, binding))
+                            && unique(plan, mine, binding, stats)
+                            && once(plan, conditions, other, stats)
+                    }
+                    _ => false,
+                }
+            }
+        } else {
+            false
         }
-        _ => false,
     }
 }
 
 /// Whether the scan `at` holds every value of `binding` once and no null, by exact counts.
 pub(crate) fn counted(plan: &Plan, at: NodeRef, binding: ColumnBinding, stats: &Facts) -> bool {
-    let Node::Get { catalog, schema, table, columns, .. } = *plan.node(at) else {
+    let Some(logical::Get { catalog, schema, table, columns, .. }) =
+        (plan.node(at)).downcast_ref::<logical::Get>().copied()
+    else {
         return false;
     };
     let Some(field) = plan.field_list(columns).get(binding.column as usize) else {

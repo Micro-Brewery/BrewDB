@@ -19,13 +19,14 @@
 //! serializable at its snapshot as it is: every commit that wrote is placed at its commit, where
 //! its reads still hold.
 
+use brew_plan as logical;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use brew_catalog::{Catalog, QualifiedName, Table};
 use brew_common::{Error, Field, Result, Value};
 use brew_exec::Schema;
-use brew_plan::{ExprRef, Node, NodeRef, Plan};
+use brew_plan::{ExprRef, NodeRef, Plan};
 use brew_vector::{Chunk, Selection};
 
 use crate::txn::Marks;
@@ -134,24 +135,36 @@ enum Step {
 /// The reads of `plan`, one for each table it scans.
 fn reading(plan: &Plan, catalog: &Catalog, change: bool) -> Vec<Read> {
     let mut scans = Vec::new();
-    match *plan.node(plan.root()) {
-        Node::Project { input, exprs, .. } if change => {
-            let above = plan.expr_list(exprs).last().map(|&flag| Step::Keep(flag));
-            scans_of(plan, input, above.into_iter().collect(), &mut scans);
+    {
+        if let Some(logical::Project { input, exprs, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::Project>().copied()
+            && (change)
+        {
+            {
+                let above = plan.expr_list(exprs).last().map(|&flag| Step::Keep(flag));
+                scans_of(plan, input, above.into_iter().collect(), &mut scans);
+            }
+        } else {
+            scans_of(plan, plan.root(), Vec::new(), &mut scans)
         }
-        _ => scans_of(plan, plan.root(), Vec::new(), &mut scans),
     }
     let mut shared: Option<Arc<Plan>> = None;
     let mut reads = Vec::new();
-    for (scan, mut above) in scans {
-        let (catalog_name, schema, table, index, columns) = match *plan.node(scan) {
-            Node::Get { catalog, schema, table, index, columns, .. } => {
+    'reading_loop: for (scan, mut above) in scans {
+        let (catalog_name, schema, table, index, columns) = {
+            let matched_relation = plan.node(scan);
+
+            if let Some(logical::Get { catalog, schema, table, index, columns, .. }) =
+                matched_relation.downcast_ref::<logical::Get>().copied()
+            {
                 (catalog, schema, table, Some(index), columns)
-            }
-            Node::TableFetch { catalog, schema, table, columns, .. } => {
+            } else if let Some(logical::TableFetch { catalog, schema, table, columns, .. }) =
+                matched_relation.downcast_ref::<logical::TableFetch>().copied()
+            {
                 (catalog, schema, table, None, columns)
+            } else {
+                continue 'reading_loop;
             }
-            _ => continue,
         };
         let name =
             QualifiedName::new(plan.string(catalog_name), plan.string(schema), plan.string(table));
@@ -183,29 +196,50 @@ fn scans_of(
     mut above: Vec<Step>,
     scans: &mut Vec<(NodeRef, Vec<Step>)>,
 ) {
-    match *plan.node(node) {
-        Node::Get { .. } => scans.push((node, above)),
-        Node::Filter { input, predicate } => {
-            above.push(Step::Keep(predicate));
-            scans_of(plan, input, above, scans);
-        }
-        Node::Project { input, index, exprs, .. } => {
-            above.push(Step::Make { index, exprs: plan.expr_list(exprs).to_vec() });
-            scans_of(plan, input, above, scans);
-        }
-        // Rows read back by number are rows of the whole table as far as this can tell.
-        Node::TableFetch { input, .. } => {
-            scans.push((node, Vec::new()));
-            scans_of(plan, input, Vec::new(), scans);
-        }
-        Node::Consistent { reducer, .. } => {
-            for leaf in &plan.reducer(reducer).leaves {
-                scans_of(plan, leaf.input, Vec::new(), scans);
+    {
+        let matched_relation = plan.node(node);
+
+        if matched_relation.is::<logical::Get>() {
+            scans.push((node, above))
+        } else if let Some(logical::Filter { input, predicate }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            {
+                above.push(Step::Keep(predicate));
+                scans_of(plan, input, above, scans);
             }
-        }
-        ref other => {
-            for child in other.children().into_iter().flatten() {
-                scans_of(plan, child, Vec::new(), scans);
+        } else if let Some(logical::Project { input, index, exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            {
+                above.push(Step::Make { index, exprs: plan.expr_list(exprs).to_vec() });
+                scans_of(plan, input, above, scans);
+            }
+        } else
+        // Rows read back by number are rows of the whole table as far as this can tell.
+        if let Some(logical::TableFetch { input, .. }) =
+            matched_relation.downcast_ref::<logical::TableFetch>().copied()
+        {
+            {
+                scans.push((node, Vec::new()));
+                scans_of(plan, input, Vec::new(), scans);
+            }
+        } else if let Some(logical::Consistent { reducer, .. }) =
+            matched_relation.downcast_ref::<logical::Consistent>().copied()
+        {
+            {
+                for leaf in &plan.reducer(reducer).leaves {
+                    scans_of(plan, leaf.input, Vec::new(), scans);
+                }
+            }
+        } else {
+            {
+                let other = matched_relation;
+                {
+                    for child in other.inputs() {
+                        scans_of(plan, child, Vec::new(), scans);
+                    }
+                }
             }
         }
     }

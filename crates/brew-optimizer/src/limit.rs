@@ -59,7 +59,8 @@
 //! rather than a worse one.
 
 use brew_common::Result;
-use brew_plan::{Bound, Node, NodeRef, Plan};
+use brew_plan as logical;
+use brew_plan::{Bound, NodeRef, Plan};
 
 use crate::pass::{Context, Pass, top_down};
 use crate::walk;
@@ -84,13 +85,16 @@ impl Pass for LimitPushdown {
 /// limit reads, see the module.
 pub fn bound_recursions(plan: &mut Plan) {
     for node in top_down(plan) {
-        let Node::MaterializedCte { definition, body, cte, .. } = *plan.node(node) else {
+        let Some(logical::MaterializedCte { definition, body, cte, .. }) =
+            (plan.node(node)).downcast_ref::<logical::MaterializedCte>().copied()
+        else {
             continue;
         };
         let Some(read) = limit_over(plan, body, cte) else { continue };
         // A recursion with a key replaces rows it already made, so the first rows produced are
         // not the rows it ends with.
-        if let Node::RecursiveCte { key, wanted, .. } = plan.node_mut(definition)
+        if let Some(logical::RecursiveCte { key, wanted, .. }) =
+            (plan.node_mut(definition)).downcast_mut::<logical::RecursiveCte>()
             && key.is_empty()
         {
             *wanted = Some(read);
@@ -107,7 +111,7 @@ fn limit_over(plan: &Plan, body: NodeRef, cte: u32) -> Option<u64> {
     let mut parents: Vec<(NodeRef, Vec<NodeRef>)> = vec![(body, Vec::new())];
     let mut pending = vec![body];
     while let Some(node) = pending.pop() {
-        for child in plan.node(node).children().into_iter().flatten() {
+        for child in plan.node(node).inputs() {
             match parents.iter_mut().find(|(seen, _)| *seen == child) {
                 Some((_, readers)) => readers.push(node),
                 None => {
@@ -117,9 +121,16 @@ fn limit_over(plan: &Plan, body: NodeRef, cte: u32) -> Option<u64> {
             }
         }
     }
-    let mut scans = parents.iter().filter(
-        |(node, _)| matches!(*plan.node(*node), Node::CteScan { cte: read, .. } if read == cte),
-    );
+    let mut scans = parents.iter().filter(|(node, _)| {
+        if let Some(logical::CteScan { cte: read, .. }) =
+            (plan.node(*node)).downcast_ref::<logical::CteScan>().copied()
+            && (read == cte)
+        {
+            true
+        } else {
+            false
+        }
+    });
     let (scan, _) = scans.next()?;
     if scans.next().is_some() {
         return None;
@@ -130,22 +141,30 @@ fn limit_over(plan: &Plan, body: NodeRef, cte: u32) -> Option<u64> {
     };
     let mut at = reader(*scan)?;
     loop {
-        match *plan.node(at) {
+        {
+            let matched_relation = plan.node(at);
             // A projection under the limit has to make one row of each row it reads.
-            Node::Project { exprs, .. }
-                if plan.expr_list(exprs).iter().all(|&expr| walk::elementwise(plan, expr)) =>
+            if let Some(logical::Project { exprs, .. }) =
+                matched_relation.downcast_ref::<logical::Project>().copied()
+                && (plan.expr_list(exprs).iter().all(|&expr| walk::elementwise(plan, expr)))
             {
-                at = reader(at)?;
-            }
-            Node::Limit { count, offset, .. } => {
-                let skipped = match offset {
-                    Bound::All => 0,
-                    Bound::Rows(rows) => rows,
-                    Bound::Read(_) => return None,
+                {
+                    at = reader(at)?;
+                }
+            } else if let Some(logical::Limit { count, offset, .. }) =
+                matched_relation.downcast_ref::<logical::Limit>().copied()
+            {
+                {
+                    let skipped = match offset {
+                        Bound::All => 0,
+                        Bound::Rows(rows) => rows,
+                        Bound::Read(_) => return None,
+                    };
+                    return count.rows()?.checked_add(skipped);
                 };
-                return count.rows()?.checked_add(skipped);
+            } else {
+                return None;
             }
-            _ => return None,
         }
     }
 }
@@ -175,18 +194,16 @@ pub fn push_computing(plan: &mut Plan, skipped: bool) {
 /// `None` when there is nothing to do, which is anything that is not a limit over a projection, and
 /// a projection something other than this limit also points at.
 fn swap(plan: &mut Plan, at: NodeRef, shared: &[NodeRef], skipped: bool) -> Option<NodeRef> {
-    let Node::Limit { input, count, offset } = *plan.node(at) else {
-        return None;
-    };
+    let logical::Limit { input, count, offset } =
+        (plan.node(at)).downcast_ref::<logical::Limit>().copied()?;
     // A limit that reads its count off a column stays where it is. The column comes from the
     // projection it would be traded with, or from the query joined in under that, so the trade
     // would leave the limit above the only place the number can be read from.
     if count.read().is_some() || offset.read().is_some() {
         return None;
     }
-    let Node::Project { input: under, index, exprs, names } = *plan.node(input) else {
-        return None;
-    };
+    let logical::Project { input: under, index, exprs, names } =
+        (plan.node(input)).downcast_ref::<logical::Project>().copied()?;
     if shared.contains(&input) {
         return None;
     }
@@ -202,8 +219,16 @@ fn swap(plan: &mut Plan, at: NodeRef, shared: &[NodeRef], skipped: bool) -> Opti
     {
         return None;
     }
-    *plan.node_mut(input) = Node::Limit { input: under, count, offset };
-    *plan.node_mut(at) = Node::Project { input, index, exprs, names };
+    plan.replace_node(
+        input,
+        Box::new(logical::Limit { input: under, count, offset })
+            as Box<dyn brew_plan::LogicalOperator>,
+    );
+    plan.replace_node(
+        at,
+        Box::new(logical::Project { input, index, exprs, names })
+            as Box<dyn brew_plan::LogicalOperator>,
+    );
     Some(input)
 }
 
@@ -216,7 +241,7 @@ fn shared(plan: &Plan) -> Vec<NodeRef> {
     let mut seen = Vec::new();
     let mut twice = Vec::new();
     for node in top_down(plan) {
-        for child in plan.node(node).children().into_iter().flatten() {
+        for child in plan.node(node).inputs() {
             if seen.contains(&child) {
                 twice.push(child);
             } else {
@@ -229,7 +254,9 @@ fn shared(plan: &Plan) -> Vec<NodeRef> {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan::{Bound, BuildSide, JoinKind, Node, Plan, Slice};
+    use brew_plan as logical;
+
+    use brew_plan::{Bound, BuildSide, JoinKind, Plan, Slice};
 
     use super::push;
 
@@ -329,19 +356,19 @@ mod tests {
     fn a_projection_something_else_is_also_reading_is_left_alone() {
         let mut plan = Plan::new();
         let leaf =
-            plan.add_node(Node::Values { index: 0, columns: Slice::EMPTY, rows: Slice::EMPTY });
-        let project = plan.add_node(Node::Project {
+            plan.add_node(logical::Values { index: 0, columns: Slice::EMPTY, rows: Slice::EMPTY });
+        let project = plan.add_node(logical::Project {
             input: leaf,
             index: 1,
             exprs: Slice::EMPTY,
             names: Slice::EMPTY,
         });
-        let limit = plan.add_node(Node::Limit {
+        let limit = plan.add_node(logical::Limit {
             input: project,
             count: Bound::Rows(10),
             offset: Bound::Rows(0),
         });
-        let join = plan.add_node(Node::Join {
+        let join = plan.add_node(logical::Join {
             left: limit,
             right: project,
             kind: JoinKind::Inner,

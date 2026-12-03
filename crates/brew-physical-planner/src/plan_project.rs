@@ -2,7 +2,8 @@
 
 use brew_common::{Error, Field, Result};
 use brew_physical_plan::{InputBindings, Operator, PhysicalOperator, Project, Schema};
-use brew_plan::{Node, NodeRef, Plan};
+use brew_plan as logical;
+use brew_plan::{NodeRef, Plan};
 use std::sync::Arc;
 
 pub(super) fn plan_project(
@@ -10,7 +11,9 @@ pub(super) fn plan_project(
     reference: NodeRef,
     operators: &[Operator],
 ) -> Result<Arc<dyn PhysicalOperator>> {
-    let Node::Project { index, exprs, names, .. } = *plan.node(reference) else {
+    let Some(logical::Project { index, exprs, names, .. }) =
+        (plan.node(reference)).downcast_ref::<logical::Project>().copied()
+    else {
         unreachable!("Project generation is dispatched only for a logical Project");
     };
     let input = operators

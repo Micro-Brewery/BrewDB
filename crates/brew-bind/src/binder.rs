@@ -12,6 +12,7 @@
 //! the plan as [`Expr::Cast`] nodes, so an executor never has to decide what a comparison between
 //! an `INTEGER` and a `BIGINT` does.
 
+use brew_plan as logical;
 use std::sync::Arc;
 
 use brew_catalog::{Catalog, DETACHED, Entry, FileStamp, QualifiedName, Table, same_name};
@@ -35,8 +36,8 @@ use brew_kernels::json::scan;
 use brew_parser::ast::{self, Ast, Distinct, LiteralKind, Nulls, Order, Quantifier, SetOp};
 use brew_parser::{NONE, identifier_parts, parse_ast_with_case};
 use brew_plan::{
-    Arm, Bound, BuildSide, ColumnBinding, ConjunctionOp, Expr, ExprRef, JoinKind, Node, NodeRef,
-    Plan, SetOpKind, Share, SortKey, WindowBound, WindowExclude, WindowFrame, WindowUnit,
+    Arm, Bound, BuildSide, ColumnBinding, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef, Plan,
+    SetOpKind, Share, SortKey, WindowBound, WindowExclude, WindowFrame, WindowUnit,
 };
 
 use crate::expr::{describe, postgres_oid, written_oid};
@@ -767,7 +768,7 @@ impl<'a> Binder<'a> {
         self.plan.add_expr_at(Expr::Constant(reference), ty, self.current_span)
     }
 
-    pub(crate) fn add_node(&mut self, node: Node) -> NodeRef {
+    pub(crate) fn add_node(&mut self, node: impl brew_plan::InsertOperator) -> NodeRef {
         self.plan.add_node_at(node, self.current_span)
     }
 
@@ -818,7 +819,7 @@ impl<'a> Binder<'a> {
             inside_aggregate: _,
         } = pending;
         if kind == JoinKind::Single && !self.semantics.scalar_subquery_error_on_multiple_rows() {
-            right = self.add_node(Node::Limit {
+            right = self.add_node(logical::Limit {
                 input: right,
                 count: Bound::Rows(1),
                 offset: Bound::Rows(0),
@@ -826,9 +827,9 @@ impl<'a> Binder<'a> {
         }
         let conditions = self.plan.add_expr_list(&conditions);
         if dependent {
-            self.add_node(Node::DependentJoin { left: input, right, kind, conditions })
+            self.add_node(logical::DependentJoin { left: input, right, kind, conditions })
         } else {
-            self.add_node(Node::Join {
+            self.add_node(logical::Join {
                 left: input,
                 right,
                 kind,
@@ -904,8 +905,13 @@ impl<'a> Binder<'a> {
             let fields = entry.fields.clone();
             let name = self.plan.intern(&name);
             let columns = self.plan.add_fields(&fields);
-            node =
-                self.add_node(Node::MaterializedCte { definition, body: node, name, cte, columns });
+            node = self.add_node(logical::MaterializedCte {
+                definition,
+                body: node,
+                name,
+                cte,
+                columns,
+            });
         }
         Ok((node, scope))
     }
@@ -1000,7 +1006,7 @@ impl<'a> Binder<'a> {
         }
         let exprs = self.plan.add_expr_list(&exprs);
         let names = self.plan.add_name_list(&names);
-        let node = self.add_node(Node::Project { input: node, index: table, exprs, names });
+        let node = self.add_node(logical::Project { input: node, index: table, exprs, names });
         let cte = self.next_cte;
         self.next_cte += 1;
         let fields = scope.fields();
@@ -1064,7 +1070,7 @@ impl<'a> Binder<'a> {
         }
         let held = self.plan.add_fields(&columns);
         let table = self.fresh_index();
-        let node = self.add_node(Node::Values { index: table, columns: held, rows });
+        let node = self.add_node(logical::Values { index: table, columns: held, rows });
         let mut scope = Scope::empty();
         for (at, field) in fields.iter().enumerate() {
             scope.push(Visible {
@@ -1217,7 +1223,7 @@ impl<'a> Binder<'a> {
         let into: Vec<u32> =
             folds.iter().flat_map(|fold| [fold.into, fold.args.len() as u32]).collect();
         let folds = self.plan.add_positions(&into);
-        Ok(self.add_node(Node::RecursiveCte {
+        Ok(self.add_node(logical::RecursiveCte {
             anchor,
             recursive,
             index: node_index,
@@ -1457,7 +1463,7 @@ impl<'a> Binder<'a> {
         }
         let exprs = self.plan.add_expr_list(&exprs);
         let names = self.plan.add_name_list(&names);
-        let node = self.add_node(Node::Project { input: node, index: table, exprs, names });
+        let node = self.add_node(logical::Project { input: node, index: table, exprs, names });
         Ok((node, over))
     }
 
@@ -1480,7 +1486,7 @@ impl<'a> Binder<'a> {
         }
         let exprs = self.plan.add_expr_list(&exprs);
         let names = self.plan.add_name_list(&names);
-        self.add_node(Node::Project { input: node, index: table, exprs, names })
+        self.add_node(logical::Project { input: node, index: table, exprs, names })
     }
 
     fn bind_body(&mut self, ast: &Ast, written: &ast::Query) -> Result<(NodeRef, Scope)> {
@@ -1537,7 +1543,7 @@ impl<'a> Binder<'a> {
         let rows = self.plan.add_rows(&[row]);
         let columns = self.plan.add_fields(std::slice::from_ref(&field));
         let index = self.fresh_index();
-        let node = self.add_node(Node::Values { index, columns, rows });
+        let node = self.add_node(logical::Values { index, columns, rows });
         let mut scope = Scope::empty();
         scope.push(Visible {
             table: String::new(),
@@ -1614,7 +1620,7 @@ impl<'a> Binder<'a> {
         let rows = self.plan.add_rows(&slices);
         let columns = self.plan.add_fields(&fields);
         let index = self.fresh_index();
-        let mut node = self.add_node(Node::Values { index, columns, rows });
+        let mut node = self.add_node(logical::Values { index, columns, rows });
         let mut scope = Scope::empty();
         for (at, field) in fields.iter().enumerate() {
             scope.push(Visible {
@@ -1635,7 +1641,7 @@ impl<'a> Binder<'a> {
         let keys = self.sort_keys(ast, query, &scope, &[])?;
         if !keys.is_empty() {
             let keys = self.plan.add_sort_keys(&keys);
-            node = self.add_node(Node::Sort { input: node, keys });
+            node = self.add_node(logical::Sort { input: node, keys });
         }
         node = self.apply_limit(ast, query, node, &mut scope)?;
         Ok((node, scope))
@@ -1842,27 +1848,27 @@ impl<'a> Binder<'a> {
             if !slices.is_empty() {
                 let rows = self.plan.add_rows(&std::mem::take(&mut slices));
                 let index = self.fresh_index();
-                parts.push((self.add_node(Node::Values { index, columns, rows }), index));
+                parts.push((self.add_node(logical::Values { index, columns, rows }), index));
             }
-            let mut input = self.add_node(Node::Dummy);
+            let mut input = self.add_node(logical::Dummy);
             for pending in pending {
                 input = self.attach_subquery(input, pending);
             }
             let exprs = self.plan.add_expr_list(&items);
             let index = self.fresh_index();
-            parts.push((self.add_node(Node::Project { input, index, exprs, names }), index));
+            parts.push((self.add_node(logical::Project { input, index, exprs, names }), index));
         }
         if !slices.is_empty() || parts.is_empty() {
             let rows = self.plan.add_rows(&slices);
             let index = self.fresh_index();
-            parts.push((self.add_node(Node::Values { index, columns, rows }), index));
+            parts.push((self.add_node(logical::Values { index, columns, rows }), index));
         }
         let mut parts = parts.into_iter();
         let (mut node, mut index) = parts.next().expect("a VALUES has a part");
         for (right, _) in parts {
             index = self.fresh_index();
             let (kind, all) = (SetOpKind::Union, true);
-            node = self.add_node(Node::SetOp { left: node, right, kind, all, index });
+            node = self.add_node(logical::SetOp { left: node, right, kind, all, index });
         }
         let mut scope = Scope::empty();
         for (at, field) in fields.iter().enumerate() {
@@ -1884,7 +1890,7 @@ impl<'a> Binder<'a> {
         let keys = self.sort_keys(ast, query, &scope, &[])?;
         if !keys.is_empty() {
             let keys = self.plan.add_sort_keys(&keys);
-            node = self.add_node(Node::Sort { input: node, keys });
+            node = self.add_node(logical::Sort { input: node, keys });
         }
         node = self.apply_limit(ast, query, node, &mut scope)?;
         Ok((node, scope))
@@ -1960,9 +1966,13 @@ impl<'a> Binder<'a> {
         // unwritten quantifier and ALL disagree.
         let mut node = match self.collated_set_op(kind, all, index, sides, &columns)? {
             Some(node) => node,
-            None => {
-                self.add_node(Node::SetOp { left: left_node, right: right_node, kind, all, index })
-            }
+            None => self.add_node(logical::SetOp {
+                left: left_node,
+                right: right_node,
+                kind,
+                all,
+                index,
+            }),
         };
         let mut scope = Scope::empty();
         for (at, column) in merged.iter().enumerate() {
@@ -1989,7 +1999,7 @@ impl<'a> Binder<'a> {
         let keys = self.sort_keys(ast, query, &scope, &[])?;
         if !keys.is_empty() {
             let keys = self.plan.add_sort_keys(&keys);
-            node = self.add_node(Node::Sort { input: node, keys });
+            node = self.add_node(logical::Sort { input: node, keys });
         }
         node = self.apply_limit(ast, query, node, &mut scope)?;
         Ok((node, scope))
@@ -2073,14 +2083,20 @@ impl<'a> Binder<'a> {
                 // value read in its place. Under an `ORDER BY` or a `LIMIT` the side is cast to
                 // the type in `conform`, which gives the same value.
                 let binding = scope.columns[at].binding;
-                let Node::Project { index, exprs, .. } = *self.plan.node(*node) else { continue };
+                let Some(logical::Project { index, exprs, .. }) =
+                    (self.plan.node(*node)).downcast_ref::<logical::Project>().copied()
+                else {
+                    continue;
+                };
                 if index != binding.table {
                     continue;
                 }
                 let mut list = self.plan.expr_list(exprs).to_vec();
                 list[binding.column as usize] = value;
                 let list = self.plan.add_expr_list(&list);
-                if let Node::Project { exprs, .. } = self.plan.node_mut(*node) {
+                if let Some(logical::Project { exprs, .. }) =
+                    (self.plan.node_mut(*node)).downcast_mut::<logical::Project>()
+                {
                     *exprs = list;
                 }
                 scope.columns[at].ty = target.clone();
@@ -2129,7 +2145,7 @@ impl<'a> Binder<'a> {
         }
         let exprs = self.plan.add_expr_list(&exprs);
         let names = self.plan.add_name_list(&names);
-        Ok(self.add_node(Node::Project { input: node, index, exprs, names }))
+        Ok(self.add_node(logical::Project { input: node, index, exprs, names }))
     }
 
     /// The columns `conform` left `before` with as `after`, which are the columns of the
@@ -2143,7 +2159,8 @@ impl<'a> Binder<'a> {
         left: bool,
     ) -> Vec<ColumnBinding> {
         if before != after
-            && let Node::Project { index, .. } = *self.plan.node(after)
+            && let Some(logical::Project { index, .. }) =
+                (self.plan.node(after)).downcast_ref::<logical::Project>().copied()
         {
             return (0..merged.len()).map(|at| ColumnBinding::new(index, at as u32)).collect();
         }
@@ -2239,7 +2256,7 @@ impl<'a> Binder<'a> {
                 self.as_boolean(ast, written.filter, predicate, "WHERE")?
             };
             node = self.attach_scalar_subqueries(node);
-            node = self.add_node(Node::Filter { input: node, predicate });
+            node = self.add_node(logical::Filter { input: node, predicate });
         }
         self.alias_clause(AliasClause::None);
 
@@ -2437,7 +2454,7 @@ impl<'a> Binder<'a> {
             let index = aggregation.index;
             let groups = self.plan.add_expr_list(&aggregation.groups);
             let aggregates = self.plan.add_expr_list(&aggregation.aggregates);
-            node = self.add_node(Node::Aggregate { input: node, index, groups, aggregates });
+            node = self.add_node(logical::Aggregate { input: node, index, groups, aggregates });
         }
         if !above.is_empty() {
             debug_assert!(self.scalar_subqueries.is_empty(), "a query is waiting to be joined");
@@ -2445,7 +2462,7 @@ impl<'a> Binder<'a> {
             node = self.attach_scalar_subqueries(node);
         }
         if let Some(predicate) = having {
-            node = self.add_node(Node::Filter { input: node, predicate });
+            node = self.add_node(logical::Filter { input: node, predicate });
         }
 
         // After the grouping and after `HAVING`, which is where the reference binary puts it:
@@ -2459,7 +2476,7 @@ impl<'a> Binder<'a> {
             let partition = self.plan.add_expr_list(&run.partition);
             let order = self.plan.add_sort_keys(&run.order);
             let expressions = self.plan.add_expr_list(&run.calls);
-            node = self.add_node(Node::Window {
+            node = self.add_node(logical::Window {
                 input: node,
                 index: run.index,
                 partition,
@@ -2474,7 +2491,7 @@ impl<'a> Binder<'a> {
             self.scalar_subqueries = below;
         }
         if let Some(predicate) = qualify {
-            node = self.add_node(Node::Filter { input: node, predicate });
+            node = self.add_node(logical::Filter { input: node, predicate });
         }
         // After the windows, which is also the pin's order: `SELECT unnest([1, 2]), count(*) OVER
         // ()` counts one row and then makes two of it.
@@ -2501,7 +2518,7 @@ impl<'a> Binder<'a> {
         let interned: Vec<u32> = names.iter().map(|name| self.plan.intern(name)).collect();
         let exprs_slice = self.plan.add_expr_list(&exprs);
         let names_slice = self.plan.add_name_list(&interned);
-        node = self.add_node(Node::Project {
+        node = self.add_node(logical::Project {
             input: node,
             index: project,
             exprs: exprs_slice,
@@ -2516,15 +2533,15 @@ impl<'a> Binder<'a> {
             // makes no difference.
             if !on.is_empty() && !keys.is_empty() {
                 let keys = self.plan.add_sort_keys(&std::mem::take(&mut keys));
-                node = self.add_node(Node::Sort { input: node, keys });
+                node = self.add_node(logical::Sort { input: node, keys });
             }
             let on = self.collate_distinct(on, &output.columns[..visible])?;
             let on = self.plan.add_expr_list(&on);
-            node = self.add_node(Node::Distinct { input: node, on });
+            node = self.add_node(logical::Distinct { input: node, on });
         }
         if !keys.is_empty() {
             let keys = self.plan.add_sort_keys(&keys);
-            node = self.add_node(Node::Sort { input: node, keys });
+            node = self.add_node(logical::Sort { input: node, keys });
         }
         node = self.apply_limit(ast, query, node, &mut output)?;
         let mut skipped = None;
@@ -2579,9 +2596,9 @@ impl<'a> Binder<'a> {
         }
         let exprs = self.plan.add_expr_list(&kept);
         let names = self.plan.add_name_list(&kept_names);
-        node = self.add_node(Node::Project { input: node, index, exprs, names });
+        node = self.add_node(logical::Project { input: node, index, exprs, names });
         if let Some(offset) = skipped {
-            node = self.add_node(Node::Limit { input: node, count: Bound::All, offset });
+            node = self.add_node(logical::Limit { input: node, count: Bound::All, offset });
         }
         Ok((node, scope))
     }
@@ -2679,7 +2696,8 @@ impl<'a> Binder<'a> {
     /// so the limit under it keeps the rows it skips and a limit over the target skips them. A
     /// bound read from the rows stays as it was.
     fn split_offset(&mut self, node: NodeRef) -> (NodeRef, Option<Bound>) {
-        let Node::Limit { input, count, offset: Bound::Rows(offset) } = *self.plan.node(node)
+        let Some(logical::Limit { input, count, offset: Bound::Rows(offset) }) =
+            (self.plan.node(node)).downcast_ref::<logical::Limit>().copied()
         else {
             return (node, None);
         };
@@ -2690,7 +2708,7 @@ impl<'a> Binder<'a> {
             Bound::All => (input, Some(Bound::Rows(offset))),
             Bound::Rows(count) => {
                 let count = Bound::Rows(count.saturating_add(offset));
-                let kept = self.add_node(Node::Limit { input, count, offset: Bound::Rows(0) });
+                let kept = self.add_node(logical::Limit { input, count, offset: Bound::Rows(0) });
                 (kept, Some(Bound::Rows(offset)))
             }
             _ => (node, None),
@@ -3569,7 +3587,7 @@ impl<'a> Binder<'a> {
             let percent = self.share(ast, query.limit)?;
             let offset = self.skipped(ast, query.offset)?;
             let node = |binder: &mut Self, input| match percent {
-                Some(percent) => binder.add_node(Node::LimitPercent { input, percent, offset }),
+                Some(percent) => binder.add_node(logical::LimitPercent { input, percent, offset }),
                 // A null share is no limit at all, the same as a null row count, so what is left
                 // is whatever the offset asked for.
                 None => binder.limited(input, Bound::All, offset),
@@ -3584,7 +3602,7 @@ impl<'a> Binder<'a> {
                 // A count that is null when the plan is built is every row, and then no row is
                 // left over to tie with the last one.
                 Bound::All => binder.limited(input, Bound::All, offset),
-                count => binder.add_node(Node::LimitTies { input, keys, count, offset }),
+                count => binder.add_node(logical::LimitTies { input, keys, count, offset }),
             };
             return self.over_subqueries(waiting, input, scope, node);
         }
@@ -3601,13 +3619,28 @@ impl<'a> Binder<'a> {
     /// `ORDER BY` that left no key, which is one of constants only, is no keys at all, and then
     /// every row ties with every other one.
     fn tied_on(&self, input: NodeRef) -> brew_plan::Slice {
-        match self.plan.node(input) {
-            Node::Sort { keys, .. } => *keys,
-            Node::Distinct { input, .. } => match self.plan.node(*input) {
-                Node::Sort { keys, .. } => *keys,
-                _ => brew_plan::Slice::default(),
-            },
-            _ => brew_plan::Slice::default(),
+        {
+            let matched_relation = self.plan.node(input);
+
+            if let Some(logical::Sort { keys, .. }) =
+                matched_relation.downcast_ref::<logical::Sort>()
+            {
+                *keys
+            } else if let Some(logical::Distinct { input, .. }) =
+                matched_relation.downcast_ref::<logical::Distinct>()
+            {
+                {
+                    if let Some(logical::Sort { keys, .. }) =
+                        (self.plan.node(*input)).downcast_ref::<logical::Sort>()
+                    {
+                        *keys
+                    } else {
+                        brew_plan::Slice::default()
+                    }
+                }
+            } else {
+                brew_plan::Slice::default()
+            }
         }
     }
 
@@ -3653,7 +3686,7 @@ impl<'a> Binder<'a> {
         if count == Bound::All && offset == Bound::Rows(0) {
             return input;
         }
-        self.add_node(Node::Limit { input, count, offset })
+        self.add_node(logical::Limit { input, count, offset })
     }
 
     /// A projection over `node` handing back exactly the columns `scope` names.
@@ -3675,7 +3708,7 @@ impl<'a> Binder<'a> {
         self.carry_rowids(scope, 0..usize::MAX, index, &mut exprs, &mut names);
         let exprs = self.plan.add_expr_list(&exprs);
         let names = self.plan.add_name_list(&names);
-        self.add_node(Node::Project { input: node, index, exprs, names })
+        self.add_node(logical::Project { input: node, index, exprs, names })
     }
 
     /// The share of the input a `LIMIT n PERCENT` names.
@@ -3805,17 +3838,17 @@ impl<'a> Binder<'a> {
         let Some((first, rest)) = sources.split_first() else {
             // No FROM clause is one row of no columns, which is what SELECT 1 sits on. Not an
             // empty table: an empty table would make SELECT 1 return nothing.
-            return Ok((self.add_node(Node::Dummy), Scope::empty()));
+            return Ok((self.add_node(logical::Dummy), Scope::empty()));
         };
         let (mut node, mut scope) = self.bind_source(ast, *first)?;
         for (at, source) in rest.iter().enumerate() {
             let (right, right_scope, correlations) = self.bind_lateral(ast, *source, &scope)?;
             self.distinct_table_names(ast, &sources[..=at], *source)?;
             node = if correlations.is_empty() {
-                self.add_node(Node::CrossProduct { left: node, right })
+                self.add_node(logical::CrossProduct { left: node, right })
             } else {
                 let conditions = self.plan.add_expr_list(&[]);
-                self.add_node(Node::DependentJoin {
+                self.add_node(logical::DependentJoin {
                     left: node,
                     right,
                     kind: JoinKind::Inner,
@@ -4189,7 +4222,7 @@ impl<'a> Binder<'a> {
             scope.rename(&names, &label)?;
         }
         let columns = self.plan.add_fields(&fields);
-        let node = self.add_node(Node::CteScan { index, cte, name, columns });
+        let node = self.add_node(logical::CteScan { index, cte, name, columns });
         Ok((node, scope))
     }
 
@@ -4321,7 +4354,7 @@ impl<'a> Binder<'a> {
             let names = [resolved.catalog.as_str(), &resolved.schema, &resolved.table];
             self.plan.note_table(index, names, self.want_ascending);
         }
-        let node = self.add_node(Node::Get {
+        let node = self.add_node(logical::Get {
             catalog: catalog_name,
             schema,
             table: table_name,
@@ -4364,14 +4397,20 @@ impl<'a> Binder<'a> {
     /// Has the scan `node` produce its row number, as the column after its last, once a `rowid`
     /// reads it.
     pub(crate) fn number_scan(&mut self, node: NodeRef) {
-        let Node::Get { columns, .. } = *self.plan.node(node) else { return };
+        let Some(logical::Get { columns, .. }) =
+            (self.plan.node(node)).downcast_ref::<logical::Get>().copied()
+        else {
+            return;
+        };
         let mut fields = self.plan.field_list(columns).to_vec();
         if fields.last().is_some_and(|field| field.name == FILE_ROW_NUMBER) {
             return;
         }
         fields.push(Field::required(FILE_ROW_NUMBER.to_string(), LogicalType::BigInt));
         let widened = self.plan.add_fields(&fields);
-        if let Node::Get { columns, .. } = self.plan.node_mut(node) {
+        if let Some(logical::Get { columns, .. }) =
+            (self.plan.node_mut(node)).downcast_mut::<logical::Get>()
+        {
             *columns = widened;
         }
     }
@@ -4830,8 +4869,15 @@ impl<'a> Binder<'a> {
         if self.scalar_subqueries.len() <= waiting {
             return node;
         }
-        let Node::TableFunction { index, function, args, options, settings, columns, ordinality } =
-            self.plan.node(node).clone()
+        let Some(logical::TableFunction {
+            index,
+            function,
+            args,
+            options,
+            settings,
+            columns,
+            ordinality,
+        }) = (self.plan.node(node).snapshot()).downcast_ref::<logical::TableFunction>().copied()
         else {
             return node;
         };
@@ -4848,11 +4894,11 @@ impl<'a> Binder<'a> {
         if !series {
             return node;
         }
-        let mut input = self.add_node(Node::Dummy);
+        let mut input = self.add_node(logical::Dummy);
         for pending in self.scalar_subqueries.split_off(waiting) {
             input = self.attach_subquery(input, pending);
         }
-        self.add_node(Node::LateralFunction {
+        self.add_node(logical::LateralFunction {
             input,
             index,
             function,
@@ -5054,7 +5100,7 @@ impl<'a> Binder<'a> {
         let rows = self.plan.add_rows(&rows);
         let held = self.plan.add_fields(fields);
         let index = self.fresh_index();
-        let node = self.add_node(Node::Values { index, columns: held, rows });
+        let node = self.add_node(logical::Values { index, columns: held, rows });
         let label =
             if alias == NONE { function.name().to_string() } else { ast.string(alias).to_string() };
         let mut scope = Scope::empty();
@@ -5680,7 +5726,7 @@ impl<'a> Binder<'a> {
         let options = self.plan.add_name_list(&named);
         let settings = self.plan.add_expr_list(&settings);
         let columns = self.plan.add_fields(&fields);
-        let node = self.add_node(Node::TableFunction {
+        let node = self.add_node(logical::TableFunction {
             index,
             function,
             args,
@@ -5961,7 +6007,7 @@ impl<'a> Binder<'a> {
             for pending in pair {
                 node = self.attach_subquery(node, pending);
             }
-            let node = self.add_node(Node::Filter { input: node, predicate });
+            let node = self.add_node(logical::Filter { input: node, predicate });
             // The filtered side is a relation of its own under a projection, the way a lateral
             // subquery would be written, and its columns are read from there. A semi or an anti
             // join reads none of them, so it keeps one constant.
@@ -5987,7 +6033,7 @@ impl<'a> Binder<'a> {
             }
             let exprs = self.plan.add_expr_list(&exprs);
             let names = self.plan.add_name_list(&names);
-            let node = self.add_node(Node::Project { input: node, index, exprs, names });
+            let node = self.add_node(logical::Project { input: node, index, exprs, names });
             let kind = match kind {
                 ast::JoinKind::Semi => JoinKind::Semi,
                 ast::JoinKind::Anti => JoinKind::Anti,
@@ -5995,14 +6041,14 @@ impl<'a> Binder<'a> {
             };
             let conditions = self.plan.add_expr_list(&[]);
             let node =
-                self.add_node(Node::DependentJoin { left: kept, right: node, kind, conditions });
+                self.add_node(logical::DependentJoin { left: kept, right: node, kind, conditions });
             return Ok((node, scope));
         }
-        let mut node = self.add_node(Node::CrossProduct { left, right });
+        let mut node = self.add_node(logical::CrossProduct { left, right });
         for pending in pair {
             node = self.attach_subquery(node, pending);
         }
-        let node = self.add_node(Node::Filter { input: node, predicate });
+        let node = self.add_node(logical::Filter { input: node, predicate });
         Ok((node, scope))
     }
 
@@ -6071,12 +6117,12 @@ impl<'a> Binder<'a> {
         for (side, exprs) in sides.iter_mut().zip([kept, padded]) {
             let index = self.fresh_index();
             let exprs = self.plan.add_expr_list(&exprs);
-            *side = self.add_node(Node::Project { input: *side, index, exprs, names });
+            *side = self.add_node(logical::Project { input: *side, index, exprs, names });
         }
         let index = self.fresh_index();
         let [left, right] = sides;
         let node =
-            self.add_node(Node::SetOp { left, right, kind: SetOpKind::Union, all: true, index });
+            self.add_node(logical::SetOp { left, right, kind: SetOpKind::Union, all: true, index });
         let mut scope = scope;
         for (at, column) in scope.columns.iter_mut().enumerate() {
             column.binding = ColumnBinding::new(index, at as u32);
@@ -6111,8 +6157,13 @@ impl<'a> Binder<'a> {
         let (mut node, scope) = result?;
         for side in definitions.into_iter().rev() {
             let HeldSide { definition, cte, name, columns } = side;
-            node =
-                self.add_node(Node::MaterializedCte { definition, body: node, name, cte, columns });
+            node = self.add_node(logical::MaterializedCte {
+                definition,
+                body: node,
+                name,
+                cte,
+                columns,
+            });
         }
         Ok((node, scope))
     }
@@ -6148,7 +6199,8 @@ impl<'a> Binder<'a> {
                 self.carry_rowids(&mut scope, 0..usize::MAX, index, &mut exprs, &mut names);
                 let exprs = self.plan.add_expr_list(&exprs);
                 let names = self.plan.add_name_list(&names);
-                let definition = self.add_node(Node::Project { input: node, index, exprs, names });
+                let definition =
+                    self.add_node(logical::Project { input: node, index, exprs, names });
                 let cte = self.next_cte;
                 self.next_cte += 1;
                 let name = self.plan.intern("pair_side");
@@ -6170,7 +6222,7 @@ impl<'a> Binder<'a> {
         };
         let index = self.fresh_index();
         let HeldSide { cte, name, columns, .. } = side;
-        let node = self.add_node(Node::CteScan { index, cte, name, columns });
+        let node = self.add_node(logical::CteScan { index, cte, name, columns });
         let mut scope = scope;
         for (at, column) in scope.columns.iter_mut().enumerate() {
             column.binding = ColumnBinding::new(index, at as u32);
@@ -6451,7 +6503,7 @@ impl<'a> Binder<'a> {
             && conditions.is_empty()
             && matches!(kind, ast::JoinKind::Cross | ast::JoinKind::Inner)
         {
-            let node = self.add_node(Node::CrossProduct { left: left_node, right: right_node });
+            let node = self.add_node(logical::CrossProduct { left: left_node, right: right_node });
             return Ok((node, scope));
         }
         let swap = matches!(kind, ast::JoinKind::RightSemi | ast::JoinKind::RightAnti);
@@ -6474,7 +6526,7 @@ impl<'a> Binder<'a> {
             if swap { (right_node, left_node) } else { (left_node, right_node) };
         let conditions = self.plan.add_expr_list(&conditions);
         let node = if correlated.is_empty() {
-            self.add_node(Node::Join {
+            self.add_node(logical::Join {
                 left: left_node,
                 right: right_node,
                 kind,
@@ -6482,7 +6534,7 @@ impl<'a> Binder<'a> {
                 build: BuildSide::default(),
             })
         } else {
-            self.add_node(Node::DependentJoin {
+            self.add_node(logical::DependentJoin {
                 left: left_node,
                 right: right_node,
                 kind,
@@ -6532,7 +6584,7 @@ impl<'a> Binder<'a> {
         names.push(self.plan.intern(&marker.name));
         let exprs = self.plan.add_expr_list(&exprs);
         let names = self.plan.add_name_list(&names);
-        let node = self.add_node(Node::Project { input: node, index, exprs, names });
+        let node = self.add_node(logical::Project { input: node, index, exprs, names });
         (node, scope, marker)
     }
 
@@ -6687,7 +6739,7 @@ impl<'a> Binder<'a> {
             self.carry_rowids(scope, 0..usize::MAX, index, &mut exprs, &mut names);
             let exprs = self.plan.add_expr_list(&exprs);
             let names = self.plan.add_name_list(&names);
-            node = self.add_node(Node::Project { input: node, index, exprs, names });
+            node = self.add_node(logical::Project { input: node, index, exprs, names });
         }
         let mut computed = computed.into_iter();
         let mut made = Vec::with_capacity(pairs.len());
@@ -7370,7 +7422,7 @@ impl<'a> Binder<'a> {
 
     /// Binds a window call, files it under the run it belongs to, and hands back its column.
     ///
-    /// The result is a column of a [`Node::Window`] rather than the call itself, for the reason the
+    /// The result is a column of a [`brew_plan::Window`] rather than the call itself, for the reason the
     /// aggregate path returns a column too: the operator produces the value and everything above it
     /// reads the value, so a target that wraps a window in arithmetic is arithmetic over a column.
     ///
@@ -8628,16 +8680,46 @@ fn groups_everything(ast: &Ast, select: &ast::Select) -> Result<bool> {
 /// everything under those. See [`Binder::bind_held_side`].
 fn volatile_node(plan: &Plan, node: NodeRef) -> bool {
     let any = |slice| plan.expr_list(slice).iter().any(|&expr| crate::expr::volatile(plan, expr));
-    let here = match *plan.node(node) {
-        Node::Project { exprs, .. } => any(exprs),
-        Node::Filter { predicate, .. } => crate::expr::volatile(plan, predicate),
-        Node::Aggregate { groups, aggregates, .. } => any(groups) || any(aggregates),
-        Node::Values { rows, .. } => plan.row_list(rows).iter().any(|&row| any(row)),
-        Node::TableFunction { args, .. } => any(args),
-        Node::Join { conditions, .. } | Node::DependentJoin { conditions, .. } => any(conditions),
-        _ => false,
+    let here = {
+        let matched_relation = plan.node(node);
+
+        if let Some(logical::Project { exprs, .. }) =
+            matched_relation.downcast_ref::<logical::Project>().copied()
+        {
+            any(exprs)
+        } else if let Some(logical::Filter { predicate, .. }) =
+            matched_relation.downcast_ref::<logical::Filter>().copied()
+        {
+            crate::expr::volatile(plan, predicate)
+        } else if let Some(logical::Aggregate { groups, aggregates, .. }) =
+            matched_relation.downcast_ref::<logical::Aggregate>().copied()
+        {
+            any(groups) || any(aggregates)
+        } else if let Some(logical::Values { rows, .. }) =
+            matched_relation.downcast_ref::<logical::Values>().copied()
+        {
+            plan.row_list(rows).iter().any(|&row| any(row))
+        } else if let Some(logical::TableFunction { args, .. }) =
+            matched_relation.downcast_ref::<logical::TableFunction>().copied()
+        {
+            any(args)
+        } else if let Some((conditions,)) = matched_relation
+            .downcast_ref::<logical::Join>()
+            .copied()
+            .map(|logical::Join { conditions, .. }| (conditions,))
+            .or_else(|| {
+                matched_relation
+                    .downcast_ref::<logical::DependentJoin>()
+                    .copied()
+                    .map(|logical::DependentJoin { conditions, .. }| (conditions,))
+            })
+        {
+            any(conditions)
+        } else {
+            false
+        }
     };
-    here || plan.node(node).children().into_iter().flatten().any(|child| volatile_node(plan, child))
+    here || plan.node(node).inputs().any(|child| volatile_node(plan, child))
 }
 
 /// What a `JOIN BY (TYPE MARK)` whose condition a mark join cannot answer says, in the corpus's

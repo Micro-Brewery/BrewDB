@@ -3,7 +3,8 @@
 use brew_common::{Field, Result};
 use brew_expr::{Expr, ExprRef};
 use brew_physical_plan::{Operator, PhysicalPlan, SourceBinding, TableReference};
-use brew_plan::{Node, NodeRef, Plan};
+use brew_plan as logical;
+use brew_plan::{NodeRef, Plan};
 
 use crate::{plan_filter::plan_filter, plan_get::plan_get, plan_project::plan_project};
 
@@ -51,32 +52,56 @@ pub fn plan(plan: &Plan, root: NodeRef, resolver: &mut impl SourceResolver) -> R
     plan.validate_logical_expressions()?;
     let mut chain = Vec::new();
     let mut at = root;
-    loop {
+    'plan_loop: loop {
         chain.push(at);
-        match *plan.node(at) {
-            Node::Get { .. } => break,
-            Node::Filter { input, predicate } => {
-                if !scalar_scope(plan, predicate) {
-                    return Ok(PlanAttempt::Legacy { root, reason: LegacyReason::ExpressionScope });
+        {
+            let matched_relation = plan.node(at);
+
+            if matched_relation.is::<logical::Get>() {
+                break 'plan_loop;
+            } else if let Some(logical::Filter { input, predicate }) =
+                matched_relation.downcast_ref::<logical::Filter>().copied()
+            {
+                {
+                    if !scalar_scope(plan, predicate) {
+                        return Ok(PlanAttempt::Legacy {
+                            root,
+                            reason: LegacyReason::ExpressionScope,
+                        });
+                    }
+                    at = input;
                 }
-                at = input;
-            }
-            Node::Project { input, exprs, .. } => {
-                if !plan.expr_list(exprs).iter().all(|&expr| scalar_scope(plan, expr)) {
-                    return Ok(PlanAttempt::Legacy { root, reason: LegacyReason::ExpressionScope });
+            } else if let Some(logical::Project { input, exprs, .. }) =
+                matched_relation.downcast_ref::<logical::Project>().copied()
+            {
+                {
+                    if !plan.expr_list(exprs).iter().all(|&expr| scalar_scope(plan, expr)) {
+                        return Ok(PlanAttempt::Legacy {
+                            root,
+                            reason: LegacyReason::ExpressionScope,
+                        });
+                    }
+                    at = input;
                 }
-                at = input;
+            } else {
+                return Ok(PlanAttempt::Legacy { root, reason: LegacyReason::Relation });
             }
-            _ => return Ok(PlanAttempt::Legacy { root, reason: LegacyReason::Relation }),
         }
     }
     let mut operators = Vec::with_capacity(chain.len());
     for &reference in chain.iter().rev() {
-        let node = match plan.node(reference) {
-            Node::Get { .. } => plan_get(plan, reference, resolver)?,
-            Node::Filter { .. } => plan_filter(plan, reference, &mut operators)?,
-            Node::Project { .. } => plan_project(plan, reference, &operators)?,
-            _ => unreachable!("the logical subtree was checked before source resolution"),
+        let node = {
+            let matched_relation = plan.node(reference);
+
+            if matched_relation.is::<logical::Get>() {
+                plan_get(plan, reference, resolver)?
+            } else if matched_relation.is::<logical::Filter>() {
+                plan_filter(plan, reference, &mut operators)?
+            } else if matched_relation.is::<logical::Project>() {
+                plan_project(plan, reference, &operators)?
+            } else {
+                unreachable!("the logical subtree was checked before source resolution")
+            }
         };
         operators.push(Operator { logical: reference, node });
     }

@@ -11,15 +11,16 @@
 //! `DATE` or the unscaled part of a `DECIMAL(6,2)` depending on what comes after it, and none of
 //! that has to be guessed from the digits.
 
+use crate as logical;
 use std::ops::Range;
 
 use brew_common::{Error, Field, LogicalType, Result, Value};
 
-use crate::node::{
-    Bound, BuildSide, JoinKind, Node, SetOpKind, Share, WindowBound, WindowExclude, WindowFrame,
+use crate::plan::Plan;
+use crate::types::{
+    Bound, BuildSide, JoinKind, SetOpKind, Share, WindowBound, WindowExclude, WindowFrame,
     WindowUnit,
 };
-use crate::plan::Plan;
 use crate::{ExprRef, NodeRef, Slice};
 use brew_expr::{Arm, ColumnBinding, CompareOp, ConjunctionOp, Expr, SortKey};
 
@@ -137,10 +138,13 @@ impl Reader<'_> {
     fn arguments(&mut self, keyword: &str, c: &mut Cursor<'_>) -> Result<Built> {
         let plan = &mut self.plan;
         match keyword {
-            "Dummy" => Ok(Built::leaf(Node::Dummy)),
+            "Dummy" => Ok(Built::leaf(Box::new(logical::Dummy) as Box<dyn crate::LogicalOperator>)),
             "CrossProduct" => Ok(Built {
                 arity: 2,
-                assemble: Box::new(|left, right| Node::CrossProduct { left, right }),
+                assemble: Box::new(|left, right| {
+                    Box::new(logical::CrossProduct { left, right })
+                        as Box<dyn crate::LogicalOperator>
+                }),
             }),
             "Get" => {
                 let catalog = read_name(plan, c)?;
@@ -152,7 +156,14 @@ impl Reader<'_> {
                 let alias = read_name(plan, c)?;
                 let index = read_table_index(c)?;
                 let columns = read_schema(plan, c)?;
-                Ok(Built::leaf(Node::Get { catalog, schema, table, alias, index, columns }))
+                Ok(Built::leaf(Box::new(logical::Get {
+                    catalog,
+                    schema,
+                    table,
+                    alias,
+                    index,
+                    columns,
+                }) as Box<dyn crate::LogicalOperator>))
             }
             "Values" => {
                 let index = read_table_index(c)?;
@@ -171,7 +182,8 @@ impl Reader<'_> {
                     c.expect("]")?;
                 }
                 let rows = plan.add_rows(&rows);
-                Ok(Built::leaf(Node::Values { index, columns, rows }))
+                Ok(Built::leaf(Box::new(logical::Values { index, columns, rows })
+                    as Box<dyn crate::LogicalOperator>))
             }
             "TableFunction" => {
                 let function = read_name(plan, c)?;
@@ -182,7 +194,7 @@ impl Reader<'_> {
                 let index = read_table_index(c)?;
                 let columns = read_schema(plan, c)?;
                 let ordinality = c.eat_word("ordinality");
-                Ok(Built::leaf(Node::TableFunction {
+                Ok(Built::leaf(Box::new(logical::TableFunction {
                     index,
                     function,
                     args,
@@ -190,7 +202,7 @@ impl Reader<'_> {
                     settings,
                     columns,
                     ordinality,
-                }))
+                }) as Box<dyn crate::LogicalOperator>))
             }
             "LateralFunction" => {
                 let function = read_name(plan, c)?;
@@ -201,15 +213,17 @@ impl Reader<'_> {
                 let index = read_table_index(c)?;
                 let columns = read_schema(plan, c)?;
                 let ordinality = c.eat_word("ordinality");
-                Ok(Built::unary(move |input| Node::LateralFunction {
-                    input,
-                    index,
-                    function,
-                    args,
-                    options,
-                    settings,
-                    columns,
-                    ordinality,
+                Ok(Built::unary(move |input| {
+                    Box::new(logical::LateralFunction {
+                        input,
+                        index,
+                        function,
+                        args,
+                        options,
+                        settings,
+                        columns,
+                        ordinality,
+                    }) as Box<dyn crate::LogicalOperator>
                 }))
             }
             "Fetch" => {
@@ -221,7 +235,10 @@ impl Reader<'_> {
                 let row = read_expr(plan, c)?;
                 let index = read_table_index(c)?;
                 let columns = read_schema(plan, c)?;
-                Ok(Built::unary(move |input| Node::Fetch { input, index, args, columns, row }))
+                Ok(Built::unary(move |input| {
+                    Box::new(logical::Fetch { input, index, args, columns, row })
+                        as Box<dyn crate::LogicalOperator>
+                }))
             }
             "TableFetch" => {
                 let catalog = read_name(plan, c)?;
@@ -234,19 +251,24 @@ impl Reader<'_> {
                 let row = read_expr(plan, c)?;
                 let index = read_table_index(c)?;
                 let columns = read_schema(plan, c)?;
-                Ok(Built::unary(move |input| Node::TableFetch {
-                    input,
-                    index,
-                    catalog,
-                    schema,
-                    table,
-                    columns,
-                    row,
+                Ok(Built::unary(move |input| {
+                    Box::new(logical::TableFetch {
+                        input,
+                        index,
+                        catalog,
+                        schema,
+                        table,
+                        columns,
+                        row,
+                    }) as Box<dyn crate::LogicalOperator>
                 }))
             }
             "Filter" => {
                 let predicate = read_expr(plan, c)?;
-                Ok(Built::unary(move |input| Node::Filter { input, predicate }))
+                Ok(Built::unary(move |input| {
+                    Box::new(logical::Filter { input, predicate })
+                        as Box<dyn crate::LogicalOperator>
+                }))
             }
             "Project" => {
                 let index = read_table_index(c)?;
@@ -266,7 +288,10 @@ impl Reader<'_> {
                 }
                 let exprs = plan.add_expr_list(&exprs);
                 let names = plan.add_name_list(&names);
-                Ok(Built::unary(move |input| Node::Project { input, index, exprs, names }))
+                Ok(Built::unary(move |input| {
+                    Box::new(logical::Project { input, index, exprs, names })
+                        as Box<dyn crate::LogicalOperator>
+                }))
             }
             "Aggregate" => {
                 let index = read_table_index(c)?;
@@ -276,7 +301,10 @@ impl Reader<'_> {
                 c.expect_word("aggregates")?;
                 c.expect("=")?;
                 let aggregates = read_aggregate_list(plan, c)?;
-                Ok(Built::unary(move |input| Node::Aggregate { input, index, groups, aggregates }))
+                Ok(Built::unary(move |input| {
+                    Box::new(logical::Aggregate { input, index, groups, aggregates })
+                        as Box<dyn crate::LogicalOperator>
+                }))
             }
             "Window" => {
                 let index = read_table_index(c)?;
@@ -292,24 +320,25 @@ impl Reader<'_> {
                 c.expect_word("expressions")?;
                 c.expect("=")?;
                 let expressions = read_window_list(plan, c)?;
-                Ok(Built::unary(move |input| Node::Window {
-                    input,
-                    index,
-                    partition,
-                    order,
-                    frame,
-                    expressions,
+                Ok(Built::unary(move |input| {
+                    Box::new(logical::Window { input, index, partition, order, frame, expressions })
+                        as Box<dyn crate::LogicalOperator>
                 }))
             }
             "Sort" => {
                 let keys = read_sort_keys(plan, c)?;
-                Ok(Built::unary(move |input| Node::Sort { input, keys }))
+                Ok(Built::unary(move |input| {
+                    Box::new(logical::Sort { input, keys }) as Box<dyn crate::LogicalOperator>
+                }))
             }
             "Limit" => {
                 let count = read_bound(plan, c)?;
                 c.expect_word("offset")?;
                 let offset = read_bound(plan, c)?;
-                Ok(Built::unary(move |input| Node::Limit { input, count, offset }))
+                Ok(Built::unary(move |input| {
+                    Box::new(logical::Limit { input, count, offset })
+                        as Box<dyn crate::LogicalOperator>
+                }))
             }
             "LimitTies" => {
                 let keys = read_sort_keys(plan, c)?;
@@ -317,26 +346,37 @@ impl Reader<'_> {
                 let count = read_bound(plan, c)?;
                 c.expect_word("offset")?;
                 let offset = read_bound(plan, c)?;
-                Ok(Built::unary(move |input| Node::LimitTies { input, keys, count, offset }))
+                Ok(Built::unary(move |input| {
+                    Box::new(logical::LimitTies { input, keys, count, offset })
+                        as Box<dyn crate::LogicalOperator>
+                }))
             }
             "LimitPercent" => {
                 let percent = read_share(plan, c)?;
                 c.expect_word("offset")?;
                 let offset = read_bound(plan, c)?;
-                Ok(Built::unary(move |input| Node::LimitPercent { input, percent, offset }))
+                Ok(Built::unary(move |input| {
+                    Box::new(logical::LimitPercent { input, percent, offset })
+                        as Box<dyn crate::LogicalOperator>
+                }))
             }
             "TopN" => {
                 let count = read_count(c)?;
                 c.expect_word("offset")?;
                 let offset = read_count(c)?;
                 let keys = read_sort_keys(plan, c)?;
-                Ok(Built::unary(move |input| Node::TopN { input, keys, count, offset }))
+                Ok(Built::unary(move |input| {
+                    Box::new(logical::TopN { input, keys, count, offset })
+                        as Box<dyn crate::LogicalOperator>
+                }))
             }
             "Distinct" => {
                 c.expect_word("on")?;
                 c.expect("=")?;
                 let on = read_expr_list(plan, c)?;
-                Ok(Built::unary(move |input| Node::Distinct { input, on }))
+                Ok(Built::unary(move |input| {
+                    Box::new(logical::Distinct { input, on }) as Box<dyn crate::LogicalOperator>
+                }))
             }
             // The child first and the parent second, which is the order the printer writes the
             // inputs in and the order `children` hands them back. There is no build side to read
@@ -354,13 +394,9 @@ impl Reader<'_> {
                 let rid = read_expr(plan, c)?;
                 Ok(Built {
                     arity: 2,
-                    assemble: Box::new(move |child, parent| Node::LinkJoin {
-                        child,
-                        parent,
-                        kind,
-                        conditions,
-                        rid,
-                        keyed,
+                    assemble: Box::new(move |child, parent| {
+                        Box::new(logical::LinkJoin { child, parent, kind, conditions, rid, keyed })
+                            as Box<dyn crate::LogicalOperator>
                     }),
                 })
             }
@@ -381,9 +417,11 @@ impl Reader<'_> {
                     arity: 2,
                     assemble: Box::new(move |left, right| {
                         if dependent {
-                            Node::DependentJoin { left, right, kind, conditions }
+                            Box::new(logical::DependentJoin { left, right, kind, conditions })
+                                as Box<dyn crate::LogicalOperator>
                         } else {
-                            Node::Join { left, right, kind, conditions, build }
+                            Box::new(logical::Join { left, right, kind, conditions, build })
+                                as Box<dyn crate::LogicalOperator>
                         }
                     }),
                 })
@@ -394,12 +432,9 @@ impl Reader<'_> {
                 let columns = read_schema(plan, c)?;
                 Ok(Built {
                     arity: 2,
-                    assemble: Box::new(move |definition, body| Node::MaterializedCte {
-                        definition,
-                        body,
-                        name,
-                        cte,
-                        columns,
+                    assemble: Box::new(move |definition, body| {
+                        Box::new(logical::MaterializedCte { definition, body, name, cte, columns })
+                            as Box<dyn crate::LogicalOperator>
                     }),
                 })
             }
@@ -408,7 +443,8 @@ impl Reader<'_> {
                 let cte = read_cte_index(c)?;
                 let index = read_table_index(c)?;
                 let columns = read_schema(plan, c)?;
-                Ok(Built::leaf(Node::CteScan { index, cte, name, columns }))
+                Ok(Built::leaf(Box::new(logical::CteScan { index, cte, name, columns })
+                    as Box<dyn crate::LogicalOperator>))
             }
             "RecursiveCte" => {
                 let name = read_name(plan, c)?;
@@ -455,19 +491,21 @@ impl Reader<'_> {
                 let columns = read_schema(plan, c)?;
                 Ok(Built {
                     arity: 2,
-                    assemble: Box::new(move |anchor, recursive| Node::RecursiveCte {
-                        anchor,
-                        recursive,
-                        index,
-                        cte,
-                        name,
-                        all,
-                        columns,
-                        recurring,
-                        key,
-                        aggregates,
-                        folds,
-                        wanted,
+                    assemble: Box::new(move |anchor, recursive| {
+                        Box::new(logical::RecursiveCte {
+                            anchor,
+                            recursive,
+                            index,
+                            cte,
+                            name,
+                            all,
+                            columns,
+                            recurring,
+                            key,
+                            aggregates,
+                            folds,
+                            wanted,
+                        }) as Box<dyn crate::LogicalOperator>
                     }),
                 })
             }
@@ -483,12 +521,9 @@ impl Reader<'_> {
                 let index = read_table_index(c)?;
                 Ok(Built {
                     arity: 2,
-                    assemble: Box::new(move |left, right| Node::SetOp {
-                        left,
-                        right,
-                        kind,
-                        all,
-                        index,
+                    assemble: Box::new(move |left, right| {
+                        Box::new(logical::SetOp { left, right, kind, all, index })
+                            as Box<dyn crate::LogicalOperator>
                     }),
                 })
             }
@@ -500,15 +535,15 @@ impl Reader<'_> {
 /// An operator whose arguments have been read and whose inputs have not.
 struct Built {
     arity: usize,
-    assemble: Box<dyn FnOnce(NodeRef, NodeRef) -> Node>,
+    assemble: Box<dyn FnOnce(NodeRef, NodeRef) -> Box<dyn crate::LogicalOperator>>,
 }
 
 impl Built {
-    fn leaf(node: Node) -> Self {
+    fn leaf(node: Box<dyn crate::LogicalOperator>) -> Self {
         Self { arity: 0, assemble: Box::new(move |_, _| node) }
     }
 
-    fn unary(make: impl FnOnce(NodeRef) -> Node + 'static) -> Self {
+    fn unary(make: impl FnOnce(NodeRef) -> Box<dyn crate::LogicalOperator> + 'static) -> Self {
         Self { arity: 1, assemble: Box::new(move |input, _| make(input)) }
     }
 }
@@ -1549,6 +1584,8 @@ impl<'a> Cursor<'a> {
 
 #[cfg(test)]
 mod tests {
+    use crate as logical;
+
     use super::*;
     use crate::print::{RESERVED, is_plain_identifier};
 
@@ -1727,7 +1764,7 @@ mod tests {
             "    Dummy\n",
         );
         let plan = Plan::parse(text).expect("the dependent join reads");
-        assert!(matches!(plan.node(plan.root()), Node::DependentJoin { .. }));
+        assert!({ (plan.node(plan.root())).is::<logical::DependentJoin>() });
         assert_eq!(plan.to_string(), text);
     }
 
