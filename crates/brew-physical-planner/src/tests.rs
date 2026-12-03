@@ -1,6 +1,6 @@
 use brew_common::{Field, Result};
 use brew_expr::{Expr, ExprAccess};
-use brew_physical_plan::{FilterMode, PhysicalNode, SourceBinding, SourceId, TableReference};
+use brew_physical_plan::{Filter, FilterMode, Project, SourceBinding, SourceId, TableReference};
 use brew_plan::Plan;
 
 use crate::{LegacyReason, PlanAttempt, SourceResolver, plan_fragment};
@@ -28,13 +28,12 @@ fn planned_scan_filter_project_has_one_source_resolution_and_fixed_slots() {
     };
     assert_eq!(sources.calls, 1);
     assert_eq!(physical.operators().len(), 3);
-    assert!(matches!(
-        physical.operators()[1].node,
-        PhysicalNode::Filter { mode: FilterMode::Scan, .. }
-    ));
-    let PhysicalNode::Project { exprs, inputs, .. } = &physical.operators()[2].node else {
-        panic!("project")
-    };
+    assert_eq!(
+        physical.operators()[1].node.downcast_ref::<Filter>().expect("filter").mode,
+        FilterMode::Scan
+    );
+    let project = physical.operators()[2].node.downcast_ref::<Project>().expect("project");
+    let (exprs, inputs) = (&project.exprs, &project.bindings);
     let view = inputs.expressions(&plan);
     assert_eq!(view.expr(exprs[0]), &Expr::Input(1));
     assert_eq!(view.expr(exprs[1]), &Expr::Input(0));
@@ -52,12 +51,11 @@ fn a_filter_above_reordered_projection_stays_a_stream() {
     else {
         panic!("physical fragment")
     };
-    let PhysicalNode::Filter { mode, inputs, predicate, .. } = &physical.operators()[2].node else {
-        panic!("filter")
-    };
-    assert_eq!(*mode, FilterMode::Stream);
-    let view = inputs.expressions(&plan);
-    let Expr::Compare { left, .. } = *view.expr(*predicate) else { panic!("comparison") };
+    let filter = physical.operators()[2].node.downcast_ref::<Filter>().expect("filter");
+    assert_eq!(filter.mode, FilterMode::Stream);
+    let predicate = filter.predicate;
+    let view = filter.bindings.expressions(&plan);
+    let Expr::Compare { left, .. } = *view.expr(predicate) else { panic!("comparison") };
     assert_eq!(view.expr(left), &Expr::Input(0));
 }
 
@@ -82,4 +80,55 @@ fn physical_slots_are_rejected_before_logical_optimization_or_source_lookup() {
     let mut sources = Sources::default();
     assert!(plan_fragment(&plan, plan.root(), &mut sources).is_err());
     assert_eq!(sources.calls, 0);
+}
+
+#[test]
+fn rewriting_a_fused_predicate_invalidates_its_old_pruning_proofs() {
+    let mut plan = Plan::parse(
+        "Filter (#0.0::INTEGER > 0::INTEGER)::BOOLEAN\n  Get memory.main.t AS t #0 [a::INTEGER]",
+    )
+    .expect("logical");
+    let replacement = plan.add_constant(brew_common::Value::Boolean(false));
+    let PlanAttempt::Planned(physical) =
+        plan_fragment(&plan, plan.root(), &mut Sources::default()).expect("physical")
+    else {
+        panic!("physical")
+    };
+    let scan =
+        physical.operators()[0].node.downcast_ref::<brew_physical_plan::Scan>().expect("scan");
+    assert!(!scan.pruning.is_empty());
+    assert!(scan.predicate.as_ref().expect("predicate").whole);
+    let rewritten = physical
+        .rewrite(&plan, &mut |node, context| {
+            if node.downcast_ref::<brew_physical_plan::Scan>().is_some() {
+                node.with_new_expressions(&[replacement], context)
+            } else {
+                node.with_new_expressions(node.expressions(), context)
+            }
+        })
+        .expect("predicate rewrite");
+    let scan =
+        rewritten.operators()[0].node.downcast_ref::<brew_physical_plan::Scan>().expect("scan");
+    let predicate = scan.predicate.as_ref().expect("predicate");
+    assert!(scan.pruning.is_empty());
+    assert!(scan.needles.is_empty());
+    assert!(predicate.tests.is_empty());
+    assert!(!predicate.whole);
+    assert!(predicate.conjuncts.is_empty());
+    assert_eq!(predicate.predicate, replacement);
+    let filter = rewritten.operators()[1].node.downcast_ref::<Filter>().expect("filter");
+    assert_eq!(filter.predicate, replacement);
+    // A numeric replacement cannot be accepted as a Boolean filter, even through a node rewrite.
+    let numeric = plan.add_constant(brew_common::Value::Integer(7));
+    assert!(
+        physical
+            .rewrite(&plan, &mut |node, context| {
+                if node.downcast_ref::<brew_physical_plan::Scan>().is_some() {
+                    node.with_new_expressions(&[numeric], context)
+                } else {
+                    node.with_new_expressions(node.expressions(), context)
+                }
+            })
+            .is_err()
+    );
 }

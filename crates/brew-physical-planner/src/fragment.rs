@@ -3,10 +3,11 @@
 use brew_common::{Error, Field, Result};
 use brew_expr::{Expr, ExprRef};
 use brew_physical_plan::{
-    FilterMode, InputBindings, Operator, PhysicalNode, PhysicalPlan, Scan, ScanPredicate, Schema,
-    SourceBinding, TableReference,
+    Filter, FilterMode, InputBindings, Operator, PhysicalNode, PhysicalPlan, Project, Scan,
+    ScanPredicate, Schema, SourceBinding, TableReference,
 };
 use brew_plan::{Node, NodeRef, Plan};
+use std::sync::Arc;
 
 /// The narrow source lookup needed by initial physical planning.
 ///
@@ -78,7 +79,7 @@ pub fn plan_fragment(
     let mut operators: Vec<Operator> = Vec::with_capacity(chain.len());
     for &reference in chain.iter().rev() {
         let input = operators.len().checked_sub(1);
-        let (node, output) = match *plan.node(reference) {
+        let node: PhysicalNode = match *plan.node(reference) {
             Node::Get { catalog, schema, table, index, columns, .. } => {
                 let table = TableReference {
                     catalog: plan.string(catalog).to_owned(),
@@ -88,26 +89,25 @@ pub fn plan_fragment(
                 let fields = plan.field_list(columns).to_vec();
                 let binding = resolver.resolve(&table, &fields)?;
                 let output = Schema::numbered(fields, index);
-                (
-                    PhysicalNode::Scan(Scan {
-                        binding,
-                        table,
-                        index,
-                        pruning: Vec::new(),
-                        needles: Vec::new(),
-                        predicate: None,
-                    }),
+                Arc::new(Scan {
+                    binding,
+                    table,
+                    index,
+                    pruning: Vec::new(),
+                    needles: Vec::new(),
+                    predicate: None,
                     output,
-                )
+                })
             }
             Node::Filter { input: logical_input, predicate } => {
                 let input = input.ok_or_else(|| Error::internal("physical filter has no input"))?;
-                let output = operators[input].output.clone();
+                let output = operators[input].output().clone();
                 let inputs = InputBindings::resolve(plan, &[predicate], &output)?;
                 let moved = brew_optimizer::bounds::into_scan(plan, reference);
-                let mode = if let (PhysicalNode::Scan(scan), Some(moved)) =
-                    (&mut operators[input].node, moved)
+                let mode = if let (Some(scan), Some(moved)) =
+                    (operators[input].node.downcast_ref::<Scan>(), moved)
                 {
+                    let mut scan = scan.clone();
                     scan.pruning = brew_optimizer::bounds::of(plan, logical_input, predicate);
                     scan.needles = brew_optimizer::bounds::needles(plan, logical_input, predicate);
                     scan.predicate = Some(ScanPredicate {
@@ -118,11 +118,19 @@ pub fn plan_fragment(
                         whole: moved.whole,
                         conjuncts: moved.conjuncts,
                     });
+                    operators[input].node = Arc::new(scan);
                     FilterMode::Scan
                 } else {
                     FilterMode::Stream
                 };
-                (PhysicalNode::Filter { input, predicate, inputs, mode }, output)
+                Arc::new(Filter {
+                    input,
+                    predicate,
+                    bindings: inputs,
+                    mode,
+                    output,
+                    provided: operators[input].node.properties(),
+                })
             }
             Node::Project { index, exprs, names, .. } => {
                 let input =
@@ -134,7 +142,7 @@ pub fn plan_fragment(
                         "physical projection has different expression and name counts",
                     ));
                 }
-                let inputs = InputBindings::resolve(plan, &exprs, &operators[input].output)?;
+                let inputs = InputBindings::resolve(plan, &exprs, operators[input].output())?;
                 let fields = exprs
                     .iter()
                     .zip(names)
@@ -142,11 +150,17 @@ pub fn plan_fragment(
                         Field::new(plan.string(name), plan.expr_type(expr).clone())
                     })
                     .collect();
-                (PhysicalNode::Project { input, exprs, inputs }, Schema::numbered(fields, index))
+                Arc::new(Project {
+                    input,
+                    exprs,
+                    bindings: inputs,
+                    output: Schema::numbered(fields, index),
+                    provided: operators[input].node.properties(),
+                })
             }
             _ => unreachable!("the complete fragment was checked before source resolution"),
         };
-        operators.push(Operator { logical: reference, node, output });
+        operators.push(Operator { logical: reference, node });
     }
     Ok(PlanAttempt::Planned(PhysicalPlan::new(operators, plan)?))
 }

@@ -1,8 +1,9 @@
 use brew_common::{Field, LogicalType};
 use brew_expr::{ColumnBinding, Expr, ExprAccess, ExprArena};
+use std::sync::Arc;
 
 use crate::{
-    InputBindings, Operator, PhysicalNode, PhysicalPlan, Scan, Schema, SourceBinding, SourceId,
+    InputBindings, Operator, PhysicalPlan, Project, Scan, Schema, SourceBinding, SourceId,
     TableReference,
 };
 
@@ -55,7 +56,8 @@ fn a_layout_rewrite_must_update_its_executable_slots() {
         InputBindings::resolve(&arena, &[expr], &layout(&[a, b])).expect("original layout");
     let scan = Operator {
         logical: 0,
-        node: PhysicalNode::Scan(Scan {
+        node: Arc::new(Scan {
+            output: layout(&[b, a]),
             binding: SourceBinding { source: SourceId(0), columns: vec![Some(1), Some(0)] },
             table: TableReference {
                 catalog: "memory".into(),
@@ -67,13 +69,108 @@ fn a_layout_rewrite_must_update_its_executable_slots() {
             needles: Vec::new(),
             predicate: None,
         }),
-        output: layout(&[b, a]),
     };
     let project = Operator {
         logical: 1,
-        node: PhysicalNode::Project { input: 0, exprs: vec![expr], inputs },
-        output: Schema::numbered(vec![Field::new("a", LogicalType::Integer)], 2),
+        node: Arc::new(Project {
+            input: 0,
+            exprs: vec![expr],
+            bindings: inputs,
+            output: Schema::numbered(vec![Field::new("a", LogicalType::Integer)], 2),
+            provided: scan.node.properties(),
+        }),
     };
     let error = PhysicalPlan::new(vec![scan, project], &arena).expect_err("stale input slot");
     assert!(error.message().contains("stale"), "{error}");
+}
+
+#[test]
+fn replacing_a_scan_layout_rebinds_downstream_projection_slots() {
+    let mut arena = ExprArena::default();
+    let a = ColumnBinding::new(1, 0);
+    let b = ColumnBinding::new(1, 1);
+    let expr = arena.add_expr(Expr::Column(a), LogicalType::Integer);
+    let scan = Scan {
+        output: layout(&[a, b]),
+        binding: SourceBinding { source: SourceId(0), columns: vec![Some(0), Some(1)] },
+        table: TableReference {
+            catalog: "memory".into(),
+            schema: "main".into(),
+            table: "t".into(),
+        },
+        index: 1,
+        pruning: vec![],
+        needles: vec![],
+        predicate: None,
+    };
+    let project = Project {
+        input: 0,
+        exprs: vec![expr],
+        bindings: InputBindings::resolve(&arena, &[expr], &scan.output).expect("bindings"),
+        output: Schema::numbered(vec![Field::new("a", LogicalType::Integer)], 2),
+        provided: crate::PhysicalOperator::properties(&scan),
+    };
+    let plan = PhysicalPlan::new(
+        vec![
+            Operator { logical: 0, node: Arc::new(scan) },
+            Operator { logical: 1, node: Arc::new(project) },
+        ],
+        &arena,
+    )
+    .expect("plan");
+    let rewritten = plan
+        .rewrite(&arena, &mut |node, context| {
+            if let Some(scan) = node.downcast_ref::<Scan>() {
+                let mut scan = scan.clone();
+                scan.output = layout(&[b, a]);
+                scan.binding.columns = vec![Some(1), Some(0)];
+                Ok(Arc::new(scan))
+            } else {
+                node.with_new_expressions(node.expressions(), context)
+            }
+        })
+        .expect("rewrite");
+    let project = rewritten.operators()[1].node.downcast_ref::<Project>().expect("project");
+    assert_eq!(project.bindings.expressions(&arena).expr(expr), &Expr::Input(1));
+    let original = plan.operators()[1].node.downcast_ref::<Project>().expect("original");
+    assert_eq!(original.bindings.expressions(&arena).expr(expr), &Expr::Input(0));
+    assert_eq!(arena.expr(expr), &Expr::Column(a));
+}
+
+#[test]
+fn forward_inputs_and_unreachable_operators_are_rejected() {
+    let mut arena = ExprArena::default();
+    let column = ColumnBinding::new(1, 0);
+    let expr = arena.add_expr(Expr::Column(column), LogicalType::Integer);
+    let output = layout(&[column]);
+    let scan = Scan {
+        output: output.clone(),
+        binding: SourceBinding { source: SourceId(0), columns: vec![Some(0)] },
+        table: TableReference {
+            catalog: "memory".into(),
+            schema: "main".into(),
+            table: "t".into(),
+        },
+        index: 1,
+        pruning: vec![],
+        needles: vec![],
+        predicate: None,
+    };
+    let provided = crate::PhysicalOperator::properties(&scan);
+    let source = Operator { logical: 0, node: Arc::new(scan) };
+    let project = Operator {
+        logical: 1,
+        node: Arc::new(Project {
+            input: 1,
+            exprs: vec![expr],
+            bindings: InputBindings::resolve(&arena, &[expr], &output).expect("binding"),
+            output,
+            provided,
+        }),
+    };
+    let error = PhysicalPlan::new(vec![source.clone(), project], &arena).expect_err("self input");
+    assert!(error.message().contains("forwards"), "{error}");
+    let error =
+        PhysicalPlan::new(vec![source.clone(), source], &arena).expect_err("unreachable source");
+    assert!(error.message().contains("unreachable"), "{error}");
 }
