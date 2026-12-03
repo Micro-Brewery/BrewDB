@@ -102,10 +102,7 @@ impl LogicalOperator for Join {
     ) {
         self.conditions = crate::expressions::list(plan, self.conditions, rewrite);
     }
-    fn output_columns(
-        &self,
-        plan: &crate::Plan,
-    ) -> Vec<(crate::ColumnBinding, brew_common::LogicalType)> {
+    fn output_columns(&self, plan: &crate::Plan) -> Vec<(crate::ColumnBinding, LogicalType)> {
         let mut found = plan.node(self.left).output_columns(plan);
         if !matches!(self.kind, JoinKind::Semi | JoinKind::Anti) {
             found.extend(plan.node(self.right).output_columns(plan));

@@ -19,7 +19,7 @@ use brew_common::LogicalType;
 use brew_common::Value;
 
 use crate::plan::Plan;
-use crate::types::{Bound, BuildSide, Share, WindowBound, WindowExclude, WindowFrame, WindowUnit};
+use crate::types::{Bound, WindowBound, WindowExclude, WindowFrame, WindowUnit};
 use crate::{ExprRef, NodeRef, Slice};
 use brew_expr::Expr;
 

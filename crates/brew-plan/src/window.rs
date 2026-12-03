@@ -118,8 +118,7 @@ impl LogicalOperator for Window {
             visit(key.expr, crate::ExpressionScope::Scalar);
         }
         for bound in [self.frame.start, self.frame.end] {
-            if let crate::WindowBound::Preceding(expr) | crate::WindowBound::Following(expr) = bound
-            {
+            if let WindowBound::Preceding(expr) | WindowBound::Following(expr) = bound {
                 visit(expr, crate::ExpressionScope::Scalar);
             }
         }

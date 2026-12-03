@@ -116,10 +116,7 @@ impl LogicalOperator for Fetch {
         self.args = crate::expressions::list(plan, self.args, rewrite);
         self.row = rewrite(plan, self.row);
     }
-    fn output_columns(
-        &self,
-        plan: &crate::Plan,
-    ) -> Vec<(crate::ColumnBinding, brew_common::LogicalType)> {
+    fn output_columns(&self, plan: &crate::Plan) -> Vec<(crate::ColumnBinding, LogicalType)> {
         let Fetch { index, columns, .. } = *self;
 
         plan.field_list(columns)

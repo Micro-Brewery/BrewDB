@@ -9,7 +9,6 @@ use brew_common::bounds::{Frequencies, Zones};
 use brew_common::{ColumnFacts, Error, Field, LogicalType, Origin, Result, Span, Stat, Value};
 
 use crate::reducer::Reducer;
-use crate::types::{Bound, JoinKind, WindowBound};
 use crate::{ExprRef, NodeRef, Slice, StrRef, ValueRef};
 use brew_expr::{Arm, ColumnBinding, Expr, SortKey};
 
@@ -1380,6 +1379,7 @@ impl brew_expr::ExprAccess for Plan {
 #[cfg(test)]
 mod tests {
     use crate as logical;
+    use crate::JoinKind;
 
     use super::*;
     use brew_expr::{ColumnBinding, CompareOp};

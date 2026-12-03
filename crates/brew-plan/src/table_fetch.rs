@@ -95,10 +95,7 @@ impl LogicalOperator for TableFetch {
     ) {
         self.row = rewrite(plan, self.row);
     }
-    fn output_columns(
-        &self,
-        plan: &crate::Plan,
-    ) -> Vec<(crate::ColumnBinding, brew_common::LogicalType)> {
+    fn output_columns(&self, plan: &crate::Plan) -> Vec<(crate::ColumnBinding, LogicalType)> {
         let TableFetch { index, columns, .. } = *self;
 
         plan.field_list(columns)

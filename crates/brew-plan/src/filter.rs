@@ -81,10 +81,7 @@ impl LogicalOperator for Filter {
     ) {
         self.predicate = rewrite(plan, self.predicate);
     }
-    fn output_columns(
-        &self,
-        plan: &crate::Plan,
-    ) -> Vec<(crate::ColumnBinding, brew_common::LogicalType)> {
+    fn output_columns(&self, plan: &crate::Plan) -> Vec<(crate::ColumnBinding, LogicalType)> {
         let Filter { input, .. } = *self;
         crate::schema::outputs(plan, input)
     }
