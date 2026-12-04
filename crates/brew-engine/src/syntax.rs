@@ -10,8 +10,9 @@
 //! `brew-parser` for a tokenizer was the counterexample. Every reach it had is answered here.
 
 use brew_common::{Error, Result};
-use brew_parser::ast::Statement as Parsed;
-use brew_parser_duckdb::{parse, parse_ast};
+use brew_parser::dialect::{ParseMode, SqlDialect};
+use brew_parser::statement::SelectStatement;
+use brew_parser_duckdb::{DuckDbDialect, parse};
 
 /// Whether the rows a statement produces come back in an order it asked for.
 ///
@@ -40,16 +41,14 @@ pub enum RowOrder {
 /// that matters: there is no order to preserve.
 #[must_use]
 pub fn row_order(sql: &str) -> RowOrder {
-    let Ok(ast) = parse_ast(sql) else {
+    let Ok(batch) = DuckDbDialect::new().parse_statements(sql, ParseMode::Strict) else {
         return RowOrder::Unknown;
     };
-    let declared = ast.statements.iter().any(|statement| match statement {
-        Parsed::Query(at) => {
-            let query = ast.query(*at);
+    let declared = batch.statements.iter().any(|statement| {
+        statement.downcast_ref::<SelectStatement>().is_some_and(|select| {
+            let query = select.ast.query(select.query);
             query.order_by_all || !query.order_by.is_empty()
-        }
-        // Nothing else returns rows, so nothing else has an order to preserve.
-        _ => false,
+        })
     });
     if declared { RowOrder::Declared } else { RowOrder::Unspecified }
 }

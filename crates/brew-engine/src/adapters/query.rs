@@ -10,7 +10,7 @@ use brew_catalog::Catalog;
 use brew_common::stat::Provenance;
 use brew_common::{Error, LogicalType, Result, Rule, Session};
 use brew_common::metrics::Span;
-use brew_parser::ast::Ast;
+use brew_parser::statement::SqlStatement;
 use brew_plan::Plan;
 
 use crate::result::QueryResult;
@@ -199,11 +199,11 @@ impl Shared {
     pub(crate) fn remember_native_aggregate(
         &self,
         sql: &str,
-        ast: &Ast,
+        stmt: &dyn SqlStatement,
         plan: &Plan,
         catalog: &Catalog,
     ) {
-        if !is_native_summary_aggregate(ast, plan, catalog)
+        if !is_native_summary_aggregate(stmt, plan, catalog)
             || brew_common::notice::raised()
             || self.has_local()
         {
@@ -260,13 +260,13 @@ impl Shared {
     pub(crate) fn remember_simple(
         &self,
         sql: &str,
-        ast: &Ast,
+        stmt: &dyn SqlStatement,
         plan: &Plan,
         catalog: &Catalog,
         session: &Session,
     ) {
         // A hit does not parse, so a statement with notices of the parse is parsed each time.
-        if !simple_cacheable(ast, plan, catalog, session) || brew_common::notice::raised() {
+        if !simple_cacheable(stmt, plan, catalog, session) || brew_common::notice::raised() {
             return;
         }
 
@@ -295,10 +295,10 @@ impl Shared {
         noted: &mut Noted,
     ) -> Result<QueryResult> {
         let session = cancel.session(self.session());
-        let (ast, parse_ns) = timed(|| parse_statement(&session, sql))?;
+        let (stmts, parse_ns) = timed(|| parse_client_statements(&session, sql))?;
         noted.parse_ns = parse_ns;
-        let parameters = plain_parameters(&session, &ast)?;
-        self.read_mirrored(&ast, sql, &parameters, cancel, parse_ns, true, noted)
+        let parameters = plain_parameters_for(&session, &stmts)?;
+        self.read_mirrored(&stmts, sql, &parameters, cancel, parse_ns, true, noted)
     }
 }
 
@@ -313,7 +313,7 @@ impl Shared {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_mirrored(
         &self,
-        ast: &Ast,
+        stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
         cancel: &crate::query::Query<'_>,
@@ -321,6 +321,7 @@ impl Shared {
         mirror: bool,
         noted: &mut Noted,
     ) -> Result<QueryResult> {
+        let stmt = single_statement(stmts)?;
         let catalog = self.read();
         let seams = self.seams(sql)?;
         let context = self.optimizer(&catalog)?;
@@ -339,9 +340,9 @@ impl Shared {
                 return Ok(Bound::Query(plan));
             }
             if outlined {
-                self.bind_outlined(ast, &catalog, parameters, &session)
+                self.bind_sql_statement_outlined(stmt, &catalog, parameters, &session)
             } else {
-                self.bind_statement(ast, &catalog, parameters, &session)
+                self.bind_sql_statement(stmt, &catalog, parameters, &session)
             }
         })?;
         noted.bind_ns = bind_ns;
@@ -355,7 +356,7 @@ impl Shared {
                 drop(bound);
                 drop(catalog);
                 self.mirror(&wanted);
-                return self.read_mirrored(ast, sql, parameters, cancel, parse_ns, false, noted);
+                return self.read_mirrored(stmts, sql, parameters, cancel, parse_ns, false, noted);
             }
         }
         if let (Some(kept), Bound::Query(plan)) = (kept, &mut bound) {
@@ -365,8 +366,8 @@ impl Shared {
             Bound::Query(mut plan) => {
                 let (optimize_ns, rewrite_ns) = optimized(&mut plan, &context)?;
                 if parameters.is_empty() {
-                    self.remember_native_aggregate(sql, ast, &plan, &catalog);
-                    self.remember_simple(sql, ast, &plan, &catalog, &session);
+                    self.remember_native_aggregate(sql, stmt, &plan, &catalog);
+                    self.remember_simple(sql, stmt, &plan, &catalog, &session);
                 }
                 let budget = self.budget();
                 let under = Under::new(budget, context.facts(), &seams, &session, Rows::ForACaller)
@@ -794,11 +795,32 @@ pub(crate) fn optimized(
 /// by [`parse_statement`], which raises them.
 /// The values of the parameters of a statement sent with none, which are the variables of the
 /// named ones, as [`supply_parameters`] finds them.
-pub(crate) fn plain_parameters(session: &Session, ast: &Ast) -> Result<Parameters> {
+/// Validates that `stmts` contains exactly one [`SqlStatement`].
+pub(crate) fn single_statement(stmts: &[Box<dyn SqlStatement>]) -> Result<&dyn SqlStatement> {
+    match stmts {
+        [stmt] => Ok(stmt.as_ref()),
+        [] => Err(Error::binder("no statement to bind")),
+        _ => Err(Error::not_implemented("a script of more than one statement")),
+    }
+}
+
+/// Collects parameter placeholder names across a parsed statement batch.
+pub(crate) fn statement_parameters(stmts: &[Box<dyn SqlStatement>]) -> Vec<String> {
+    stmts
+        .first()
+        .map(|stmt| stmt.parameters().into_iter().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn plain_parameters_for(
+    session: &Session,
+    stmts: &[Box<dyn SqlStatement>],
+) -> Result<Parameters> {
     let mut parameters = Parameters::new();
-    // PostgreSQL has no variables and says a parameter is missing the way its binder does.
-    if session.postgres().is_none() {
-        let names = ast.parameters();
+    if session.postgres().is_none()
+        && let Some(stmt) = stmts.first()
+    {
+        let names = stmt.parameters();
         if !names.is_empty() {
             supply_parameters(session, &names, &mut parameters)?;
         }
@@ -807,10 +829,7 @@ pub(crate) fn plain_parameters(session: &Session, ast: &Ast) -> Result<Parameter
 }
 
 /// Gives each named parameter with no value the variable `SET VARIABLE` left under its name, and
-/// refuses the statement when a parameter is still without one, which the pin does before it
-/// binds, so this error comes before any the binder would raise. A parameter that is a number
-/// never reads a variable, so `SET VARIABLE "1"` does not answer `$1`. The pin lists the missing
-/// ones by where each was declared, which for numbered ones is the order of their numbers.
+/// refuses the statement when a parameter is still without one.
 pub(crate) fn supply_parameters(
     session: &Session,
     names: &[impl AsRef<str>],
@@ -825,7 +844,6 @@ pub(crate) fn supply_parameters(
         if name.starts_with(|first: char| !first.is_ascii_digit())
             && let Some(variable) = session.variable(name)
         {
-            // A null keeps the type of the expression it was set from, as `typeof` shows.
             if variable.value.is_null() && variable.ty != LogicalType::Null {
                 parameters.type_null(name, variable.ty.clone());
             }
@@ -844,27 +862,32 @@ pub(crate) fn supply_parameters(
     )))
 }
 
-pub(crate) fn parse(session: &Session, sql: &str) -> Result<Ast> {
+pub(crate) fn parse_statements(
+    session: &Session,
+    sql: &str,
+) -> Result<Vec<Box<dyn SqlStatement>>> {
     crate::dialects::for_session(session)
-        .parse_with_case(
+        .parse_statements_with_case(
             sql,
             brew_parser::dialect::ParseMode::Strict,
             session.semantics().identifier_case(),
         )
-        .map(|output| output.ast)
+        .map(|batch| batch.statements)
 }
 
-/// [`parse`] of a text that the client sent, which raises the notices of the grammar, such as the
-/// one for an identifier that is too long. A text that the engine made or kept, such as the body
-/// of a trigger, is parsed by [`parse`], because PostgreSQL does not read it again.
-pub(crate) fn parse_statement(session: &Session, sql: &str) -> Result<Ast> {
-    let output = crate::dialects::for_session(session).parse_with_case(
+/// Parses client-supplied SQL into open [`SqlStatement`] trait objects and raises any dialect
+/// notices.
+pub(crate) fn parse_client_statements(
+    session: &Session,
+    sql: &str,
+) -> Result<Vec<Box<dyn SqlStatement>>> {
+    let batch = crate::dialects::for_session(session).parse_statements_with_case(
         sql,
         brew_parser::dialect::ParseMode::Strict,
         session.semantics().identifier_case(),
     )?;
-    output.notices.into_iter().for_each(brew_common::notice::raise);
-    Ok(output.ast)
+    batch.notices.into_iter().for_each(brew_common::notice::raise);
+    Ok(batch.statements)
 }
 
 /// Run something and say how long it took, in wall nanoseconds.

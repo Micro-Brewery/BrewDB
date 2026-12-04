@@ -14,6 +14,8 @@
 //! types, with the casts and the nulls for unmentioned columns already in it, so appending is a
 //! loop over chunks.
 
+use std::sync::{Arc, OnceLock};
+
 use brew_catalog::{Catalog, Entry, QualifiedName, duplicate_check, same_name};
 use brew_common::bounds::End;
 use brew_common::{
@@ -22,6 +24,15 @@ use brew_common::{
     SequenceOwners, Session, Span, SqlState, Stat, TypeNames, UnknownTypes, Value, Width,
 };
 use brew_parser::ast::{self, Ast};
+use brew_parser::statement::{
+    AlterStatement, AttachStatement, CheckpointStatement, CopyStatement, CreateTableStatement,
+    CreateViewStatement, DeallocateStatement, DeleteStatement, DetachStatement, DispatchContext,
+    DropStatement, ExecuteStatement, ExplainStatement, IndexStatement, InsertStatement,
+    MacroStatement, PrepareStatement, ResetStatement, SchemaStatement, ScopedStatementDispatcher,
+    ScopedStatementHandler, SelectStatement, SequenceStatement, SetStatement, SqlStatement,
+    TransactionStatement, TriggerStatement, TypeStatement, UpdateStatement, VacuumStatement,
+    from_ast,
+};
 use brew_parser::{NONE, deparse};
 use brew_parser_duckdb::parse_ast;
 use brew_plan as logical;
@@ -698,6 +709,430 @@ pub(crate) fn bind_one(
     )
 }
 
+/// Marker context for [`ScopedStatementDispatcher`] when binding [`SqlStatement`] values.
+#[derive(Debug, Clone, Copy)]
+pub struct BindDispatchContext;
+
+/// Borrowed per-statement binding inputs passed into each [`ScopedStatementHandler`].
+#[derive(Debug)]
+pub struct BindRequest<'a> {
+    /// Catalog snapshot against which names are resolved.
+    pub catalog: &'a Catalog,
+    /// Parameter values, placeholder tracker, and function snapshot.
+    pub(crate) parameters: &'a BindingContext<'a>,
+    /// Active session semantics and settings.
+    pub session: &'a Session,
+    /// Whether Parquet scans may bind from file outlines before mirrors are built.
+    pub outlined: bool,
+}
+
+impl<'a> BindRequest<'a> {
+    /// Returns the statement's bound parameter values.
+    #[must_use]
+    pub fn parameters(&self) -> &'a Parameters {
+        self.parameters.parameters
+    }
+}
+
+impl DispatchContext for BindDispatchContext {
+    type Input<'a> = BindRequest<'a>;
+}
+
+macro_rules! define_statement_binder {
+    ($handler:ident, $stmt:ty, |$s:ident, $req:ident| $body:block) => {
+        #[derive(Debug)]
+        struct $handler;
+
+        impl ScopedStatementHandler<BindDispatchContext, Bound> for $handler {
+            fn handle(&self, stmt: &dyn SqlStatement, $req: &mut BindRequest<'_>) -> Result<Bound> {
+                let $s = stmt.downcast_ref::<$stmt>().ok_or_else(|| {
+                    Error::internal(concat!(
+                        "statement dispatcher type mismatch for ",
+                        stringify!($stmt)
+                    ))
+                })?;
+                $body
+            }
+        }
+    };
+}
+
+define_statement_binder!(SelectBinder, SelectStatement, |stmt, req| {
+    let ast = &stmt.ast;
+    let query = stmt.query;
+    if let Some(call) = call(ast, req.catalog, req.parameters, req.session, query)? {
+        return Ok(Bound::Call(call));
+    }
+    let mut binder = Binder::with_context(req.catalog, req.parameters, req.session);
+    binder.outlined = req.outlined;
+    let (root, scope) = binder.bind_query(ast, query)?;
+    if let Some(placeholders) = req.parameters.placeholders() {
+        placeholders.answer(scope.fields());
+        placeholders.answer_origins(scope.origins());
+    }
+    let mut plan = finish(binder, root)?;
+    plan.set_origins(scope.origins());
+    if req.session.semantics().plan_errors() == PlanErrors::Postgres {
+        match req.parameters.placeholders() {
+            Some(placeholders) if placeholders.none() => {
+                placeholders.plan_error(crate::fold::planned(&plan).err());
+            }
+            Some(_) => {}
+            None => crate::fold::planned(&plan)?,
+        }
+    }
+    Ok(Bound::Query(plan))
+});
+
+define_statement_binder!(CreateTableBinder, CreateTableStatement, |stmt, req| {
+    create_table(&stmt.ast, req.catalog, req.parameters, req.session, stmt.create_table)
+});
+
+define_statement_binder!(CreateViewBinder, CreateViewStatement, |stmt, req| {
+    create_view(&stmt.ast, req.catalog, req.parameters, req.session, stmt.create_view)
+});
+
+define_statement_binder!(DropBinder, DropStatement, |stmt, req| {
+    drop_table(&stmt.ast, req.catalog, stmt.drop_table)
+});
+
+define_statement_binder!(SchemaBinder, SchemaStatement, |stmt, req| {
+    let ast = &stmt.ast;
+    let written = ast.schema(stmt.schema);
+    if written.temporary {
+        return Err(Error::binder("Temporary schemas are not supported"));
+    }
+    let parts: Vec<&str> = ast.name(written.name).collect();
+    let (catalog, name) = req.catalog.schema_name(&parts)?;
+    Ok(Bound::Schema(SchemaChange {
+        catalog,
+        name,
+        drop: written.drop,
+        quiet: written.quiet,
+        or_replace: written.or_replace,
+        cascade: written.cascade,
+    }))
+});
+
+define_statement_binder!(SequenceBinder, SequenceStatement, |stmt, req| {
+    let ast = &stmt.ast;
+    let written = ast.sequence(stmt.sequence);
+    let parts: Vec<&str> = ast.name(written.name).collect();
+    let alter = !written.owner.is_empty();
+    let mut owner = None;
+    let mut missing = None;
+    let name = if written.drop || alter {
+        match req.catalog.resolve_sequence(&parts) {
+            Ok(name) => Some(name),
+            Err(_) if written.quiet => {
+                missing = written.drop.then(|| parts.join("."));
+                None
+            }
+            Err(error) => return Err(error),
+        }
+    } else if written.temporary {
+        Some(req.catalog.resolve_for_create_temporary(&parts)?)
+    } else {
+        Some(req.catalog.resolve_for_create(&parts)?)
+    };
+    if alter && name.is_some() {
+        let mut parts: Vec<&str> = ast.name(written.owner).collect();
+        let column = match req.session.semantics().sequence_owners() {
+            SequenceOwners::Column if parts.len() > 1 => parts.pop(),
+            _ => None,
+        };
+        let held = req.catalog.resolve_owner(&parts)?;
+        if let Some(column) = column
+            && !req.catalog.table(&held).is_ok_and(|table| {
+                let compare = req.session.semantics().identifier_compare();
+                table.columns().iter().any(|field| compare.same(&field.name, column))
+            })
+        {
+            return Err(Error::binder(format!(
+                "column \"{column}\" of relation \"{}\" does not exist",
+                held.table
+            ))
+            .state(SqlState::UNDEFINED_COLUMN));
+        }
+        owner = Some(held);
+    }
+    Ok(Bound::Sequence(SequenceChange {
+        name,
+        drop: written.drop,
+        if_not_exists: written.quiet,
+        or_replace: written.or_replace,
+        cascade: written.cascade,
+        options: written.options,
+        owner,
+        missing,
+    }))
+});
+
+define_statement_binder!(TypeBinder, TypeStatement, |stmt, req| {
+    let ast = &stmt.ast;
+    let written = ast.type_def(stmt.user_type);
+    let parts: Vec<&str> = ast.name(written.name).collect();
+    let mut labels = None;
+    let (name, ty, uses) = if written.drop {
+        let name = req.catalog.resolve_type(&parts).map(|made| made.name().clone());
+        if name.is_none() && !written.quiet {
+            return Err(Error::catalog(format!(
+                "Type with name {} does not exist!",
+                parts.last().copied().unwrap_or_default()
+            )));
+        }
+        (name, None, Vec::new())
+    } else {
+        let name = if written.temporary {
+            req.catalog.resolve_for_create_temporary(&parts)?
+        } else {
+            req.catalog.resolve_for_create(&parts)?
+        };
+        if written.query != NONE {
+            let mut binder = Binder::with_context(req.catalog, req.parameters, req.session);
+            let (root, scope) = binder.bind_query(ast, written.query)?;
+            if scope.columns.len() != 1 {
+                return Err(Error::binder("The query must return a single column"));
+            }
+            labels = Some(finish(binder, root)?);
+            (Some(name), None, Vec::new())
+        } else {
+            let (ty, uses) = written_type(req.catalog, ast.string(written.ty))?;
+            (Some(name), Some(ty), uses)
+        }
+    };
+    Ok(Bound::Type(TypeChange {
+        name,
+        ty,
+        uses,
+        if_not_exists: written.quiet,
+        or_replace: written.or_replace,
+        cascade: written.cascade,
+        labels,
+    }))
+});
+
+define_statement_binder!(TriggerBinder, TriggerStatement, |stmt, req| {
+    trigger(&stmt.ast, req.catalog, req.parameters, req.session, stmt.trigger)
+});
+
+define_statement_binder!(MacroBinder, MacroStatement, |stmt, req| {
+    crate::macros::statement(&stmt.ast, req.catalog, req.parameters, req.session, stmt.macro_def)
+});
+
+define_statement_binder!(AlterBinder, AlterStatement, |stmt, req| {
+    alter(&stmt.ast, req.catalog, req.parameters, req.session, stmt.alter)
+});
+
+define_statement_binder!(IndexBinder, IndexStatement, |stmt, req| {
+    create_index(&stmt.ast, req.catalog, req.parameters, req.session, stmt.index)
+});
+
+define_statement_binder!(InsertBinder, InsertStatement, |stmt, req| {
+    insert(&stmt.ast, req.catalog, req.parameters, req.session, stmt.insert)
+});
+
+define_statement_binder!(UpdateBinder, UpdateStatement, |stmt, req| {
+    change(&stmt.ast, req.catalog, req.parameters, req.session, stmt.update, false)
+});
+
+define_statement_binder!(DeleteBinder, DeleteStatement, |stmt, req| {
+    change(&stmt.ast, req.catalog, req.parameters, req.session, stmt.delete, true)
+});
+
+define_statement_binder!(SetBinder, SetStatement, |stmt, req| {
+    setting(&stmt.ast, req.catalog, req.parameters, req.session, stmt.setting)
+});
+
+define_statement_binder!(ResetBinder, ResetStatement, |stmt, req| {
+    setting(&stmt.ast, req.catalog, req.parameters, req.session, stmt.setting)
+});
+
+define_statement_binder!(CheckpointBinder, CheckpointStatement, |stmt, _req| {
+    Ok(Bound::Checkpoint(stmt.database.clone()))
+});
+
+define_statement_binder!(AttachBinder, AttachStatement, |stmt, req| {
+    attach(&stmt.ast, req.catalog, req.parameters, req.session, stmt.attach)
+});
+
+define_statement_binder!(DetachBinder, DetachStatement, |stmt, _req| {
+    Ok(Bound::Detach { name: stmt.name.clone(), if_exists: stmt.if_exists })
+});
+
+define_statement_binder!(TransactionBinder, TransactionStatement, |stmt, _req| {
+    Ok(Bound::Transaction(stmt.action))
+});
+
+define_statement_binder!(ExplainBinder, ExplainStatement, |stmt, req| {
+    let ast = &stmt.ast;
+    let postgres = req.session.semantics().explain_output() == ExplainOutput::Postgres;
+    let described;
+    let described_context;
+    let parameters = if postgres
+        && req.parameters.placeholders().is_none()
+        && crate::explain::generic(ast, stmt.options)
+    {
+        let names = ast.parameters().into_iter().map(|name| (name.to_owned(), None));
+        described = Parameters::describing(Placeholders::new(names.collect()));
+        described_context = BindingContext::new(&described, req.parameters.functions.clone());
+        &described_context
+    } else {
+        req.parameters
+    };
+    let mut binder = Binder::with_context(req.catalog, parameters, req.session);
+    let (root, _) = binder.bind_query(ast, stmt.query)?;
+    let plan = finish(binder, root)?;
+    let postgres = match req.session.semantics().explain_output() {
+        ExplainOutput::Pin => None,
+        ExplainOutput::Postgres => {
+            Some(crate::explain::options(ast, stmt.options, stmt.analyze)?)
+        }
+    };
+    let analyze = postgres.map_or(stmt.analyze, |options| options.analyze);
+    Ok(Bound::Explain {
+        plan,
+        analyze,
+        statistics: stmt.statistics,
+        codegen: stmt.codegen,
+        postgres,
+    })
+});
+
+define_statement_binder!(CopyBinder, CopyStatement, |stmt, req| {
+    let ast = &stmt.ast;
+    let copy = &ast.copies[stmt.copy_to as usize];
+    let mut binder = Binder::with_context(req.catalog, req.parameters, req.session);
+    let (root, scope) = binder.bind_query(ast, copy.query)?;
+    let plan = finish(binder, root)?;
+    let typed = copy_values(ast, copy, req.catalog, req.parameters, req.session);
+    let (names, types): (Vec<_>, Vec<_>) =
+        scope.columns.into_iter().map(|column| (column.name, column.ty)).unzip();
+    copy_to(copy, &typed, &names, &types, plan).map(Bound::CopyTo)
+});
+
+define_statement_binder!(VacuumBinder, VacuumStatement, |stmt, req| {
+    crate::vacuum::vacuum(&stmt.ast, &stmt.ast.vacuums[stmt.vacuum as usize], req.catalog, req.session)
+        .map(Bound::Vacuum)
+});
+
+define_statement_binder!(PrepareBinder, PrepareStatement, |_stmt, _req| {
+    Err(Error::not_implemented("PREPARE, EXECUTE and DEALLOCATE outside of a connection"))
+});
+
+define_statement_binder!(ExecuteBinder, ExecuteStatement, |_stmt, _req| {
+    Err(Error::not_implemented("PREPARE, EXECUTE and DEALLOCATE outside of a connection"))
+});
+
+define_statement_binder!(DeallocateBinder, DeallocateStatement, |_stmt, _req| {
+    Err(Error::not_implemented("PREPARE, EXECUTE and DEALLOCATE outside of a connection"))
+});
+
+/// Builds a fresh statement binder dispatcher pre-populated with all built-in SQL statement
+/// handlers. Callers and extensions may register additional custom [`SqlStatement`] handlers on
+/// the returned dispatcher.
+#[must_use]
+pub fn new_statement_dispatcher() -> ScopedStatementDispatcher<BindDispatchContext, Bound> {
+    let mut dispatcher = ScopedStatementDispatcher::new();
+    dispatcher.register::<SelectStatement>(Arc::new(SelectBinder));
+    dispatcher.register::<CreateTableStatement>(Arc::new(CreateTableBinder));
+    dispatcher.register::<CreateViewStatement>(Arc::new(CreateViewBinder));
+    dispatcher.register::<DropStatement>(Arc::new(DropBinder));
+    dispatcher.register::<SchemaStatement>(Arc::new(SchemaBinder));
+    dispatcher.register::<SequenceStatement>(Arc::new(SequenceBinder));
+    dispatcher.register::<TypeStatement>(Arc::new(TypeBinder));
+    dispatcher.register::<TriggerStatement>(Arc::new(TriggerBinder));
+    dispatcher.register::<MacroStatement>(Arc::new(MacroBinder));
+    dispatcher.register::<AlterStatement>(Arc::new(AlterBinder));
+    dispatcher.register::<IndexStatement>(Arc::new(IndexBinder));
+    dispatcher.register::<InsertStatement>(Arc::new(InsertBinder));
+    dispatcher.register::<UpdateStatement>(Arc::new(UpdateBinder));
+    dispatcher.register::<DeleteStatement>(Arc::new(DeleteBinder));
+    dispatcher.register::<SetStatement>(Arc::new(SetBinder));
+    dispatcher.register::<ResetStatement>(Arc::new(ResetBinder));
+    dispatcher.register::<CheckpointStatement>(Arc::new(CheckpointBinder));
+    dispatcher.register::<AttachStatement>(Arc::new(AttachBinder));
+    dispatcher.register::<DetachStatement>(Arc::new(DetachBinder));
+    dispatcher.register::<TransactionStatement>(Arc::new(TransactionBinder));
+    dispatcher.register::<ExplainStatement>(Arc::new(ExplainBinder));
+    dispatcher.register::<CopyStatement>(Arc::new(CopyBinder));
+    dispatcher.register::<VacuumStatement>(Arc::new(VacuumBinder));
+    dispatcher.register::<PrepareStatement>(Arc::new(PrepareBinder));
+    dispatcher.register::<ExecuteStatement>(Arc::new(ExecuteBinder));
+    dispatcher.register::<DeallocateStatement>(Arc::new(DeallocateBinder));
+    dispatcher
+}
+
+/// Returns the default process-wide statement binder dispatcher.
+#[must_use]
+pub fn default_statement_dispatcher() -> &'static ScopedStatementDispatcher<BindDispatchContext, Bound> {
+    static DISPATCHER: OnceLock<ScopedStatementDispatcher<BindDispatchContext, Bound>> =
+        OnceLock::new();
+    DISPATCHER.get_or_init(new_statement_dispatcher)
+}
+
+/// Binds an open [`SqlStatement`] through [`default_statement_dispatcher`].
+///
+/// # Errors
+/// Returns any binding error or `NotImplemented` if no handler is registered for `stmt`.
+pub fn bind_sql_statement(
+    stmt: &dyn SqlStatement,
+    catalog: &Catalog,
+    parameters: &Parameters,
+    session: &Session,
+) -> Result<Bound> {
+    bind_sql_statement_functions(
+        stmt,
+        catalog,
+        parameters,
+        session,
+        parameters.functions().cloned().unwrap_or_default(),
+        false,
+    )
+}
+
+/// Binds an open [`SqlStatement`] with an owner-selected function snapshot through
+/// [`default_statement_dispatcher`].
+///
+/// # Errors
+/// Returns any binding error or `NotImplemented` if no handler is registered for `stmt`.
+pub fn bind_sql_statement_functions(
+    stmt: &dyn SqlStatement,
+    catalog: &Catalog,
+    parameters: &Parameters,
+    session: &Session,
+    functions: brew_expr::function::FunctionView,
+    outlined: bool,
+) -> Result<Bound> {
+    bind_sql_statement_with_dispatcher(
+        stmt,
+        catalog,
+        parameters,
+        session,
+        functions,
+        outlined,
+        default_statement_dispatcher(),
+    )
+}
+
+/// Binds an open [`SqlStatement`] through an explicit extensible [`ScopedStatementDispatcher`].
+///
+/// # Errors
+/// Returns any binding error or `NotImplemented` if no handler is registered for `stmt`.
+pub fn bind_sql_statement_with_dispatcher(
+    stmt: &dyn SqlStatement,
+    catalog: &Catalog,
+    parameters: &Parameters,
+    session: &Session,
+    functions: brew_expr::function::FunctionView,
+    outlined: bool,
+    dispatcher: &ScopedStatementDispatcher<BindDispatchContext, Bound>,
+) -> Result<Bound> {
+    let context = BindingContext::new(parameters, functions);
+    let mut req = BindRequest { catalog, parameters: &context, session, outlined };
+    dispatcher.dispatch(stmt, &mut req)
+}
+
 fn bind_one_context(
     ast: &Ast,
     catalog: &Catalog,
@@ -705,222 +1140,87 @@ fn bind_one_context(
     session: &Session,
     outlined: bool,
 ) -> Result<Bound> {
-    let statement = match ast.statements.as_slice() {
-        [statement] => *statement,
-        [] => return Err(Error::binder("no statement to bind")),
+    match ast.statements.len() {
+        0 => return Err(Error::binder("no statement to bind")),
+        1 => {}
         _ => return Err(Error::not_implemented("a script of more than one statement")),
-    };
-    match statement {
-        ast::Statement::Query(query) => {
-            if let Some(call) = call(ast, catalog, parameters, session, query)? {
-                return Ok(Bound::Call(call));
-            }
-            let mut binder = Binder::with_context(catalog, parameters, session);
-            binder.outlined = outlined;
-            let (root, scope) = binder.bind_query(ast, query)?;
-            if let Some(placeholders) = parameters.placeholders() {
-                placeholders.answer(scope.fields());
-                placeholders.answer_origins(scope.origins());
-            }
-            let mut plan = finish(binder, root)?;
-            plan.set_origins(scope.origins());
-            if session.semantics().plan_errors() == PlanErrors::Postgres {
-                match parameters.placeholders() {
-                    // A parameter is a null while a statement is described, and its value can
-                    // change what folds.
-                    Some(placeholders) if placeholders.none() => {
-                        placeholders.plan_error(crate::fold::planned(&plan).err());
-                    }
-                    Some(_) => {}
-                    None => crate::fold::planned(&plan)?,
-                }
-            }
-            Ok(Bound::Query(plan))
+    }
+    let stmts = from_ast(ast.clone());
+    let mut req = BindRequest { catalog, parameters, session, outlined };
+    default_statement_dispatcher().dispatch(stmts[0].as_ref(), &mut req)
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    use brew_parser::statement::{StatementKind, StatementProperties};
+
+    #[derive(Debug, Clone)]
+    struct CustomPingStatement {
+        db: Option<String>,
+    }
+
+    impl SqlStatement for CustomPingStatement {
+        fn kind(&self) -> StatementKind {
+            StatementKind::Custom("ping")
         }
-        ast::Statement::CreateTable(index) => {
-            create_table(ast, catalog, parameters, session, index)
+
+        fn span(&self) -> Span {
+            Span::new(0, 4)
         }
-        ast::Statement::CreateView(index) => create_view(ast, catalog, parameters, session, index),
-        ast::Statement::DropTable(index) => drop_table(ast, catalog, index),
-        ast::Statement::Schema(index) => {
-            let written = ast.schema(index);
-            if written.temporary {
-                return Err(Error::binder("Temporary schemas are not supported"));
-            }
-            let parts: Vec<&str> = ast.name(written.name).collect();
-            let (catalog, name) = catalog.schema_name(&parts)?;
-            Ok(Bound::Schema(SchemaChange {
-                catalog,
-                name,
-                drop: written.drop,
-                quiet: written.quiet,
-                or_replace: written.or_replace,
-                cascade: written.cascade,
-            }))
+
+        fn properties(&self) -> StatementProperties {
+            StatementProperties::session_control()
         }
-        ast::Statement::Sequence(index) => {
-            let written = ast.sequence(index);
-            let parts: Vec<&str> = ast.name(written.name).collect();
-            let alter = !written.owner.is_empty();
-            let mut owner = None;
-            let mut missing = None;
-            let name = if written.drop || alter {
-                match catalog.resolve_sequence(&parts) {
-                    Ok(name) => Some(name),
-                    Err(_) if written.quiet => {
-                        missing = written.drop.then(|| parts.join("."));
-                        None
-                    }
-                    Err(error) => return Err(error),
-                }
-            } else if written.temporary {
-                Some(catalog.resolve_for_create_temporary(&parts)?)
-            } else {
-                Some(catalog.resolve_for_create(&parts)?)
-            };
-            if alter && name.is_some() {
-                let mut parts: Vec<&str> = ast.name(written.owner).collect();
-                // PostgreSQL names a column of the owner, and the table owns the sequence here.
-                let column = match session.semantics().sequence_owners() {
-                    SequenceOwners::Column if parts.len() > 1 => parts.pop(),
-                    _ => None,
-                };
-                let held = catalog.resolve_owner(&parts)?;
-                if let Some(column) = column
-                    && !catalog.table(&held).is_ok_and(|table| {
-                        let compare = session.semantics().identifier_compare();
-                        table.columns().iter().any(|field| compare.same(&field.name, column))
-                    })
-                {
-                    return Err(Error::binder(format!(
-                        "column \"{column}\" of relation \"{}\" does not exist",
-                        held.table
-                    ))
-                    .state(SqlState::UNDEFINED_COLUMN));
-                }
-                owner = Some(held);
-            }
-            Ok(Bound::Sequence(SequenceChange {
-                name,
-                drop: written.drop,
-                if_not_exists: written.quiet,
-                or_replace: written.or_replace,
-                cascade: written.cascade,
-                options: written.options,
-                owner,
-                missing,
-            }))
+
+        fn source_text(&self) -> &str {
+            "PING"
         }
-        ast::Statement::Type(index) => {
-            let written = ast.type_def(index);
-            let parts: Vec<&str> = ast.name(written.name).collect();
-            let mut labels = None;
-            let (name, ty, uses) = if written.drop {
-                let name = catalog.resolve_type(&parts).map(|made| made.name().clone());
-                if name.is_none() && !written.quiet {
-                    return Err(Error::catalog(format!(
-                        "Type with name {} does not exist!",
-                        parts.last().copied().unwrap_or_default()
-                    )));
-                }
-                (name, None, Vec::new())
-            } else {
-                let name = if written.temporary {
-                    catalog.resolve_for_create_temporary(&parts)?
-                } else {
-                    catalog.resolve_for_create(&parts)?
-                };
-                if written.query != NONE {
-                    let mut binder = Binder::with_context(catalog, parameters, session);
-                    let (root, scope) = binder.bind_query(ast, written.query)?;
-                    if scope.columns.len() != 1 {
-                        return Err(Error::binder("The query must return a single column"));
-                    }
-                    labels = Some(finish(binder, root)?);
-                    (Some(name), None, Vec::new())
-                } else {
-                    let (ty, uses) = written_type(catalog, ast.string(written.ty))?;
-                    (Some(name), Some(ty), uses)
-                }
-            };
-            Ok(Bound::Type(TypeChange {
-                name,
-                ty,
-                uses,
-                if_not_exists: written.quiet,
-                or_replace: written.or_replace,
-                cascade: written.cascade,
-                labels,
-            }))
+
+        fn clone_statement(&self) -> Box<dyn SqlStatement> {
+            Box::new(self.clone())
         }
-        ast::Statement::Trigger(index) => trigger(ast, catalog, parameters, session, index),
-        ast::Statement::Macro(index) => {
-            crate::macros::statement(ast, catalog, parameters, session, index)
+
+        fn deparse(&self) -> String {
+            "PING".to_string()
         }
-        ast::Statement::Alter(index) => alter(ast, catalog, parameters, session, index),
-        ast::Statement::Index(index) => create_index(ast, catalog, parameters, session, index),
-        ast::Statement::Insert(index) => insert(ast, catalog, parameters, session, index),
-        ast::Statement::Update(index) => change(ast, catalog, parameters, session, index, false),
-        ast::Statement::Delete(index) => change(ast, catalog, parameters, session, index, true),
-        ast::Statement::Set(index) | ast::Statement::Reset(index) => {
-            setting(ast, catalog, parameters, session, index)
+    }
+
+    #[derive(Debug)]
+    struct CustomPingBinder;
+
+    impl ScopedStatementHandler<BindDispatchContext, Bound> for CustomPingBinder {
+        fn handle(&self, stmt: &dyn SqlStatement, _ctx: &mut BindRequest<'_>) -> Result<Bound> {
+            let ping = stmt
+                .downcast_ref::<CustomPingStatement>()
+                .ok_or_else(|| Error::internal("expected CustomPingStatement"))?;
+            Ok(Bound::Checkpoint(ping.db.clone()))
         }
-        ast::Statement::Checkpoint(name) => {
-            Ok(Bound::Checkpoint((name != NONE).then(|| ast.string(name).to_string())))
-        }
-        ast::Statement::Attach(index) => attach(ast, catalog, parameters, session, index),
-        ast::Statement::Detach { name, if_exists } => {
-            Ok(Bound::Detach { name: ast.string(name).to_string(), if_exists })
-        }
-        ast::Statement::Transaction(kind) => Ok(Bound::Transaction(kind)),
-        ast::Statement::Explain { query, analyze, statistics, codegen, options } => {
-            let postgres = session.semantics().explain_output() == ExplainOutput::Postgres;
-            let described;
-            let described_context;
-            let parameters = if postgres
-                && parameters.placeholders().is_none()
-                && crate::explain::generic(ast, options)
-            {
-                let names = ast.parameters().into_iter().map(|name| (name.to_owned(), None));
-                described = Parameters::describing(Placeholders::new(names.collect()));
-                described_context = BindingContext::new(&described, parameters.functions.clone());
-                &described_context
-            } else {
-                parameters
-            };
-            let mut binder = Binder::with_context(catalog, parameters, session);
-            let (root, _) = binder.bind_query(ast, query)?;
-            let plan = finish(binder, root)?;
-            // PostgreSQL reads the options after the query is bound, so a wrong column is reported
-            // before a wrong option.
-            let postgres = match session.semantics().explain_output() {
-                ExplainOutput::Pin => None,
-                ExplainOutput::Postgres => Some(crate::explain::options(ast, options, analyze)?),
-            };
-            let analyze = postgres.map_or(analyze, |options| options.analyze);
-            Ok(Bound::Explain { plan, analyze, statistics, codegen, postgres })
-        }
-        ast::Statement::CopyTo(index) => {
-            let copy = &ast.copies[index as usize];
-            let mut binder = Binder::with_context(catalog, parameters, session);
-            let (root, scope) = binder.bind_query(ast, copy.query)?;
-            let plan = finish(binder, root)?;
-            let typed = copy_values(ast, copy, catalog, parameters, session);
-            let (names, types): (Vec<_>, Vec<_>) =
-                scope.columns.into_iter().map(|column| (column.name, column.ty)).unzip();
-            copy_to(copy, &typed, &names, &types, plan).map(Bound::CopyTo)
-        }
-        ast::Statement::Vacuum(index) => {
-            crate::vacuum::vacuum(ast, &ast.vacuums[index as usize], catalog, session)
-                .map(Bound::Vacuum)
-        }
-        // The connection holds prepared statements, so the database runs these three itself and
-        // only a caller that hands one straight to the binder gets here.
-        ast::Statement::Prepare { .. }
-        | ast::Statement::Execute { .. }
-        | ast::Statement::Deallocate(_) => {
-            Err(Error::not_implemented("PREPARE, EXECUTE and DEALLOCATE outside of a connection"))
-        }
+    }
+
+    #[test]
+    fn custom_sql_statement_dispatches_without_modifying_ast_enum() {
+        let mut dispatcher = new_statement_dispatcher();
+        dispatcher.register::<CustomPingStatement>(Arc::new(CustomPingBinder));
+
+        let stmt = CustomPingStatement { db: Some("ext_db".to_string()) };
+        assert!(dispatcher.supports(&stmt));
+        assert!(!default_statement_dispatcher().supports(&stmt));
+
+        let catalog = Catalog::bare();
+        let params = Parameters::new();
+        let session = Session::new();
+        let bound = bind_sql_statement_with_dispatcher(
+            &stmt,
+            &catalog,
+            &params,
+            &session,
+            Default::default(),
+            false,
+            &dispatcher,
+        )
+        .expect("custom statement binds via extensible dispatcher");
+        assert!(matches!(bound, Bound::Checkpoint(Some(ref name)) if name == "ext_db"));
     }
 }
 
