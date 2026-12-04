@@ -471,7 +471,7 @@ impl Shared {
     /// hint that is quietly ignored is a measurement of the wrong thing.
     pub(crate) fn seams(&self, sql: &str) -> Result<brew_common::seam::Settings> {
         let mut seams = self.inner.settings.seams();
-        for hint in brew_parser::hints(sql)? {
+        for hint in crate::dialects::duckdb().hints(sql)? {
             seams.hint(hint)?;
         }
         Ok(seams)
@@ -845,23 +845,26 @@ pub(crate) fn supply_parameters(
 }
 
 pub(crate) fn parse(session: &Session, sql: &str) -> Result<Ast> {
-    if session.postgres().is_some() {
-        brew_pgparser::transform::parse_ast(sql).map(|(ast, _)| ast)
-    } else {
-        brew_parser::parse_ast_with_case(sql, session.semantics().identifier_case())
-    }
+    crate::dialects::for_session(session)
+        .parse_with_case(
+            sql,
+            brew_parser::dialect::ParseMode::Strict,
+            session.semantics().identifier_case(),
+        )
+        .map(|output| output.ast)
 }
 
 /// [`parse`] of a text that the client sent, which raises the notices of the grammar, such as the
 /// one for an identifier that is too long. A text that the engine made or kept, such as the body
 /// of a trigger, is parsed by [`parse`], because PostgreSQL does not read it again.
 pub(crate) fn parse_statement(session: &Session, sql: &str) -> Result<Ast> {
-    if session.postgres().is_none() {
-        return parse(session, sql);
-    }
-    let (ast, notices) = brew_pgparser::transform::parse_ast(sql)?;
-    notices.into_iter().for_each(brew_common::notice::raise);
-    Ok(ast)
+    let output = crate::dialects::for_session(session).parse_with_case(
+        sql,
+        brew_parser::dialect::ParseMode::Strict,
+        session.semantics().identifier_case(),
+    )?;
+    output.notices.into_iter().for_each(brew_common::notice::raise);
+    Ok(output.ast)
 }
 
 /// Run something and say how long it took, in wall nanoseconds.

@@ -19,6 +19,7 @@ brew-catalog = { path = "../crates/brew-catalog", optional = true }
 brew-common = { path = "../crates/brew-common", optional = true }
 brew-optimizer = { path = "../crates/brew-optimizer", optional = true }
 brew-parser = { path = "../crates/brew-parser", optional = true }
+brew-parser-duckdb = { path = "../crates/brew-parser-duckdb", optional = true }
 brew-pgwire = { path = "../crates/brew-pgwire" }
 
 # The targets of the front end need the engine, and a build of the engine with the sanitizer
@@ -26,7 +27,7 @@ brew-pgwire = { path = "../crates/brew-pgwire" }
 # so they build with `--no-default-features`.
 [features]
 default = ["front-end"]
-front-end = ["dep:brew-bind", "dep:brew-catalog", "dep:brew-common", "dep:brew-optimizer", "dep:brew-parser"]
+front-end = ["dep:brew-bind", "dep:brew-catalog", "dep:brew-common", "dep:brew-optimizer", "dep:brew-parser", "dep:brew-parser-duckdb"]
 
 [[bin]]
 name = "tokenize"

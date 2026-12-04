@@ -19,7 +19,7 @@
 
 use brew_common::{Error, IdentifierCase, Result, Span, SqlState, Value};
 
-use crate::ast::{
+use brew_parser::ast::{
     AlterAction, Ast, Attach, BinaryOp, CaseArm, ColumnDef, Conflict, ConflictAction, Constraint,
     CopyTo, CreateTable, CreateView, Cte, Distinct, DropTable, Expr, ExprRef, Index, Insert,
     JoinKind, LiteralKind, MacroDef, MacroOverload, Nulls, OptionArg, Order, OrderItem, Overriding,
@@ -28,10 +28,10 @@ use crate::ast::{
     TriggerEvent, TriggerTiming, Truncate, UnaryOp, UtilityOption, Vacuum, VacuumTarget,
     WindowBound, WindowExclude, WindowRef, WindowSpec, WindowUnit,
 };
-use crate::build::{Change, Interner};
+use brew_parser::build::{Change, Interner};
 use crate::generated::rules::PROGRAM;
 use crate::matcher::{NONE, Tree, parse_tokens};
-use crate::parameters::{self, Arranged, Refilled, Slot};
+use brew_parser::parameters::{self, Arranged, Refilled, Slot};
 use crate::token::{Flags, Kind, Token};
 use crate::tokenize::{quoted, tokenize};
 
@@ -47,16 +47,16 @@ pub fn parse_ast(query: &str) -> Result<Ast> {
 /// Parse a script while folding its unquoted identifiers for this session.
 pub fn parse_ast_with_case(query: &str, identifier_case: IdentifierCase) -> Result<Ast> {
     let mut tokens = tokenize(query)?;
-    crate::dialect::isolation_levels(query, &mut tokens);
+    crate::pg_compat::isolation_levels(query, &mut tokens);
     let tree = parse_tokens(query, &tokens, PROGRAM, true)?;
     transform_with_case(query, &tokens, &tree, identifier_case)
 }
 
-/// Parse a script that a PostgreSQL session sent, see [`crate::dialect::postgres_tokens`].
+/// Parse a script that a PostgreSQL session sent, see [`crate::pg_compat::postgres_tokens`].
 pub fn parse_ast_postgres(query: &str, identifier_case: IdentifierCase) -> Result<Ast> {
     let mut tokens = tokenize(query)?;
-    crate::dialect::postgres_tokens(query, &mut tokens);
-    crate::dialect::isolation_levels(query, &mut tokens);
+    crate::pg_compat::postgres_tokens(query, &mut tokens);
+    crate::pg_compat::isolation_levels(query, &mut tokens);
     let tree = parse_tokens(query, &tokens, PROGRAM, true)?;
     transform_dialect(query, &tokens, &tree, identifier_case, true)
 }
@@ -575,11 +575,11 @@ impl<'a> Transform<'a> {
                     "PIVOT statements with pivot elements extracted from the data cannot have \
                      parameters in their source.\nIn order to use parameters the PIVOT values must \
                      be manually specified, e.g.:\nPIVOT ... ON {} IN (val1, val2, ...)",
-                    crate::deparse::expression(&self.ast, made.column)
+                    brew_parser::deparse::expression(&self.ast, made.column)
                 )));
             }
             let name = self.part_slice(vec![made.name]);
-            let statement = self.type_statement(crate::ast::TypeDef {
+            let statement = self.type_statement(brew_parser::ast::TypeDef {
                 name,
                 drop: false,
                 quiet: false,
@@ -597,7 +597,7 @@ impl<'a> Transform<'a> {
     /// The tables after the first one in a `TRUNCATE a, b, c` that a PostgreSQL session sent, and
     /// the options of the statement.
     ///
-    /// [`crate::dialect::postgres_tokens`] takes `, b, c` and the options after them out of the
+    /// [`crate::pg_compat::postgres_tokens`] takes `, b, c` and the options after them out of the
     /// tokens, so the statement parses as `TRUNCATE a`, and the names and the options are read
     /// back here from the text between the end of the statement and the next token. Each table is
     /// truncated by its own statement, in the order they were written. `None` for any other
@@ -647,7 +647,7 @@ impl<'a> Transform<'a> {
         Some((names, options))
     }
 
-    /// The words that [`crate::dialect::postgres_tokens`] took out of the tokens of `node`, from
+    /// The words that [`crate::pg_compat::postgres_tokens`] took out of the tokens of `node`, from
     /// the text between its tokens and the text between its last token and the next one.
     fn dropped(&self, node: u32) -> Vec<&'a str> {
         if !self.postgres {
@@ -677,12 +677,12 @@ impl<'a> Transform<'a> {
     }
 
     /// The `GENERATED ... AS IDENTITY` of a column definition, read back from the words that
-    /// [`crate::dialect::postgres_tokens`] took out.
+    /// [`crate::pg_compat::postgres_tokens`] took out.
     ///
     /// The options are read by the rules of `CREATE SEQUENCE`, so they are settled and refused the
     /// same way. `SEQUENCE NAME` names the sequence, and `CACHE` changes nothing in brew, so both
     /// are taken out before that.
-    fn identity(&mut self, node: u32) -> Result<Option<crate::ast::Identity>> {
+    fn identity(&mut self, node: u32) -> Result<Option<brew_parser::ast::Identity>> {
         let words = self.dropped(node);
         let Some(at) = words.iter().position(|word| word.eq_ignore_ascii_case("generated")) else {
             return Ok(None);
@@ -722,11 +722,11 @@ impl<'a> Transform<'a> {
         };
         let options = made.sequence(index).options;
         let sequence = self.part_slice(sequence);
-        Ok(Some(crate::ast::Identity { always, options, sequence }))
+        Ok(Some(brew_parser::ast::Identity { always, options, sequence }))
     }
 
     /// The `OVERRIDING` of an `INSERT`, read back from the words that
-    /// [`crate::dialect::postgres_tokens`] took out.
+    /// [`crate::pg_compat::postgres_tokens`] took out.
     fn overriding(&self, node: u32) -> Overriding {
         let words = self.dropped(node);
         match words.iter().position(|word| word.eq_ignore_ascii_case("overriding")) {
@@ -1342,7 +1342,7 @@ impl<'a> Transform<'a> {
             "CreateSchemaStmt" => {
                 let name = self.name_parts(self.find(inner, "QualifiedName"));
                 let quiet = self.find(inner, "IfNotExists") != NONE;
-                let schema = crate::ast::Schema {
+                let schema = brew_parser::ast::Schema {
                     name,
                     drop: false,
                     quiet,
@@ -1367,7 +1367,7 @@ impl<'a> Transform<'a> {
                     }
                     _ => return self.unsupported(made),
                 };
-                let made = crate::ast::TypeDef {
+                let made = brew_parser::ast::TypeDef {
                     name: self.name_parts(self.find(inner, "QualifiedName")),
                     drop: false,
                     quiet: self.find(inner, "IfNotExists") != NONE,
@@ -1572,7 +1572,7 @@ impl<'a> Transform<'a> {
                 options.start, options.max
             )));
         }
-        let sequence = crate::ast::Sequence {
+        let sequence = brew_parser::ast::Sequence {
             name,
             drop: false,
             quiet,
@@ -1665,7 +1665,7 @@ impl<'a> Transform<'a> {
             "AlterViewStmt" => {
                 let to =
                     self.identifier(self.find(self.find(stmt, "RenameAlter"), "ColIdOrString"));
-                let alter = crate::ast::Alter {
+                let alter = brew_parser::ast::Alter {
                     name: self.name_parts(self.find(stmt, "BaseTableName")),
                     quiet: self.find(stmt, "IfExists") != NONE,
                     view: true,
@@ -1699,7 +1699,7 @@ impl<'a> Transform<'a> {
         let Some(owner) = owner else {
             return Err(Error::not_implemented("ALTER SEQUENCE option not yet supported"));
         };
-        let sequence = crate::ast::Sequence {
+        let sequence = brew_parser::ast::Sequence {
             name: self.name_parts(self.find(stmt, "QualifiedSequenceName")),
             drop: false,
             quiet: self.find(stmt, "IfExists") != NONE,
@@ -1804,7 +1804,7 @@ impl<'a> Transform<'a> {
             }
             _ => return self.unsupported(option),
         };
-        let alter = crate::ast::Alter {
+        let alter = brew_parser::ast::Alter {
             name: self.name_parts(self.find(stmt, "BaseTableName")),
             quiet: self.find(stmt, "IfExists") != NONE,
             view: false,
@@ -1972,19 +1972,19 @@ impl<'a> Transform<'a> {
         })
     }
 
-    fn alter_entry(&mut self, alter: crate::ast::Alter) -> Statement {
+    fn alter_entry(&mut self, alter: brew_parser::ast::Alter) -> Statement {
         let index = self.ast.alters.len() as u32;
         self.ast.alters.push(alter);
         Statement::Alter(index)
     }
 
-    fn type_statement(&mut self, made: crate::ast::TypeDef) -> Statement {
+    fn type_statement(&mut self, made: brew_parser::ast::TypeDef) -> Statement {
         let index = self.ast.types.len() as u32;
         self.ast.types.push(made);
         Statement::Type(index)
     }
 
-    fn sequence_statement(&mut self, sequence: crate::ast::Sequence) -> Statement {
+    fn sequence_statement(&mut self, sequence: brew_parser::ast::Sequence) -> Statement {
         let index = self.ast.sequences.len() as u32;
         self.ast.sequences.push(sequence);
         Statement::Sequence(index)
@@ -2569,7 +2569,7 @@ impl<'a> Transform<'a> {
             let [name] = names[..] else {
                 return Err(Error::not_implemented("Can only drop one object at a time"));
             };
-            let schema = crate::ast::Schema {
+            let schema = brew_parser::ast::Schema {
                 name: self.name_parts(name),
                 drop: true,
                 quiet: self.find(inner, "IfExists") != NONE,
@@ -2585,7 +2585,7 @@ impl<'a> Transform<'a> {
             let [name] = names[..] else {
                 return Err(Error::not_implemented("Can only drop one object at a time"));
             };
-            let sequence = crate::ast::Sequence {
+            let sequence = brew_parser::ast::Sequence {
                 name: self.name_parts(name),
                 drop: true,
                 quiet: self.find(inner, "IfExists") != NONE,
@@ -2603,7 +2603,7 @@ impl<'a> Transform<'a> {
             let [name] = names[..] else {
                 return Err(Error::not_implemented("Can only drop one object at a time"));
             };
-            let made = crate::ast::TypeDef {
+            let made = brew_parser::ast::TypeDef {
                 name: self.name_parts(name),
                 drop: true,
                 quiet: self.find(inner, "IfExists") != NONE,
@@ -2719,10 +2719,10 @@ impl<'a> Transform<'a> {
                 let name = self.identifier(self.first(parameter));
                 let name = self.ast.string(name).to_string();
                 let ty = self.find(parameter, "Type");
-                let ty = (ty != NONE).then(|| crate::deparse::typename(self.text(ty)));
+                let ty = (ty != NONE).then(|| brew_parser::deparse::typename(self.text(ty)));
                 let default = if self.name(parameter) == "NamedParameter" {
                     let value = self.expr(self.find(parameter, "Expression"))?;
-                    Some(crate::deparse::expression(&self.ast, value))
+                    Some(brew_parser::deparse::expression(&self.ast, value))
                 } else {
                     None
                 };
@@ -2741,10 +2741,10 @@ impl<'a> Transform<'a> {
             let body = self.first(self.find(definition, "MacroDefinitionBody"));
             let (table, body) = if self.name(body) == "TableMacroDefinition" {
                 let query = self.query(self.find(body, "SelectStatementInternal"))?;
-                (true, crate::deparse::query(&self.ast, query))
+                (true, brew_parser::deparse::query(&self.ast, query))
             } else {
                 let expr = self.expr(self.find(body, "Expression"))?;
-                (false, crate::deparse::expression(&self.ast, expr))
+                (false, brew_parser::deparse::expression(&self.ast, expr))
             };
             self.no_pivot_enums("macro")?;
             overloads.push(MacroOverload { parameters, table, body });
@@ -2876,14 +2876,14 @@ impl<'a> Transform<'a> {
     /// The text a row trigger's body runs as, which reads the changed rows under the name `NEW`
     /// for an insert and `OLD` for a delete.
     ///
-    /// The rows come from a relation named [`crate::TRIGGER_ROWS`] that the database hands the
+    /// The rows come from a relation named [`brew_parser::TRIGGER_ROWS`] that the database hands the
     /// statement when it fires. The values of an `INSERT` are run once for each of those rows,
     /// through a lateral join, and the condition of a `DELETE` holds for a row it reaches when it
     /// holds for any of them. The pin runs a row trigger over the whole batch at once in the same
     /// way, which is why each firing sees every row the statement changed.
     fn trigger_fired(&self, node: u32, event: TriggerEvent) -> String {
         let alias = if event == TriggerEvent::Delete { "old" } else { "new" };
-        let rows = format!("\"{}\" AS \"{alias}\"", crate::TRIGGER_ROWS);
+        let rows = format!("\"{}\" AS \"{alias}\"", brew_parser::TRIGGER_ROWS);
         let (piece, before, after) = match self.name(node) {
             "InsertStatement" => (
                 self.find(node, "InsertValues"),
@@ -2918,7 +2918,7 @@ impl<'a> Transform<'a> {
     }
 
     /// Every `NEW.x` and `OLD.x` under `node`, each with the text it becomes, which names the
-    /// column of the trigger's rows by [`crate::trigger_column`].
+    /// column of the trigger's rows by [`brew_parser::trigger_column`].
     fn row_columns(&self, node: u32, edits: &mut Vec<(usize, usize, String)>) {
         if self.name(node) == "ColumnReference" {
             let mut leaves = Vec::new();
@@ -2933,7 +2933,7 @@ impl<'a> Transform<'a> {
                 && (first.eq_ignore_ascii_case("new") || first.eq_ignore_ascii_case("old"))
             {
                 let span = self.span(node);
-                let column = crate::trigger_column(column).replace('"', "\"\"");
+                let column = brew_parser::trigger_column(column).replace('"', "\"\"");
                 let text = format!("{}.\"{column}\"", quoted(first));
                 edits.push((span.start as usize, span.end as usize, text));
             }
@@ -2979,7 +2979,7 @@ impl<'a> Transform<'a> {
                 if insert.source == NONE {
                     out += " DEFAULT VALUES";
                 } else {
-                    let query = crate::deparse::query(&self.ast, insert.source);
+                    let query = brew_parser::deparse::query(&self.ast, insert.source);
                     match query
                         .strip_prefix("SELECT * FROM (VALUES ")
                         .and_then(|rest| rest.strip_suffix(") AS valueslist"))
@@ -3044,7 +3044,7 @@ impl<'a> Transform<'a> {
             let mut targets = Vec::new();
             for kid in self.kids(self.find(clause, "TargetList")).collect::<Vec<_>>() {
                 let target = self.target(kid)?;
-                let mut written = crate::deparse::expression(&self.ast, target.expr);
+                let mut written = brew_parser::deparse::expression(&self.ast, target.expr);
                 if target.alias != NONE {
                     written += &format!(" AS {}", quoted(self.ast.string(target.alias)));
                 }
@@ -3058,7 +3058,7 @@ impl<'a> Transform<'a> {
     /// The `SET` of an `UPDATE` the way the pin prints it.
     fn written_sets(&self, sets: &[(StrRef, ExprRef)]) -> String {
         let sets = sets.iter().map(|&(column, value)| {
-            let value = crate::deparse::expression(&self.ast, value);
+            let value = brew_parser::deparse::expression(&self.ast, value);
             format!("{} = {value}", quoted(self.ast.string(column)))
         });
         sets.collect::<Vec<_>>().join(", ")
@@ -3071,10 +3071,10 @@ impl<'a> Transform<'a> {
             return Ok(String::new());
         }
         let condition = self.expr(self.first(filter))?;
-        Ok(format!(" WHERE {}", crate::deparse::expression(&self.ast, condition)))
+        Ok(format!(" WHERE {}", brew_parser::deparse::expression(&self.ast, condition)))
     }
 
-    fn schema_statement(&mut self, schema: crate::ast::Schema) -> Statement {
+    fn schema_statement(&mut self, schema: brew_parser::ast::Schema) -> Statement {
         let index = self.ast.schemas.len() as u32;
         self.ast.schemas.push(schema);
         Statement::Schema(index)
@@ -3712,7 +3712,7 @@ impl<'a> Transform<'a> {
         self.changed_rows(node, name, alias, Vec::new(), true)
     }
 
-    /// An `UPDATE` or a `DELETE`, held as [`crate::build::Change`] tells.
+    /// An `UPDATE` or a `DELETE`, held as [`brew_parser::build::Change`] tells.
     fn changed_rows(
         &mut self,
         node: u32,
@@ -5205,13 +5205,13 @@ impl<'a> Transform<'a> {
                 if self.scalar(expr) {
                     return Err(Error::parser(format!(
                         "Cannot pivot on constant value \"{}\"",
-                        crate::deparse::expression(&self.ast, expr)
+                        brew_parser::deparse::expression(&self.ast, expr)
                     )));
                 }
                 if self.subquery_in(expr) {
                     return Err(Error::parser(format!(
                         "Cannot pivot on subquery \"{}\"",
-                        crate::deparse::expression(&self.ast, expr)
+                        brew_parser::deparse::expression(&self.ast, expr)
                     )));
                 }
             }
@@ -5373,7 +5373,7 @@ impl<'a> Transform<'a> {
     /// has no statement to run before it to make the type the values come from.
     fn no_pivot_enums(&mut self, what: &str) -> Result<()> {
         let Some(made) = self.pivot_enums.first() else { return Ok(()) };
-        let column = crate::deparse::expression(&self.ast, made.column);
+        let column = brew_parser::deparse::expression(&self.ast, made.column);
         Err(Error::parser(format!(
             "PIVOT statements with pivot elements extracted from the data cannot be used in \
              {what}s.\nIn order to use PIVOT in a {what} the PIVOT values must be manually \
@@ -5707,7 +5707,7 @@ impl<'a> Transform<'a> {
         }
         let text = self.text(node);
         let upper = text.to_ascii_uppercase();
-        if let Some(op) = crate::build::symbol_op(&upper) {
+        if let Some(op) = brew_parser::build::symbol_op(&upper) {
             return Ok(op);
         }
         let op = match upper.as_str() {
@@ -6432,7 +6432,7 @@ impl<'a> Transform<'a> {
                     Err(Refilled { named, parameter }) => {
                         return Err(Error::binder(format!(
                             "Named argument '{}' cannot be used for parameter '\"{parameter}\"' because it has already been provided as a positional argument in function call to '\"{function}\"'",
-                            crate::deparse::expression(&self.ast, values[named])
+                            brew_parser::deparse::expression(&self.ast, values[named])
                         )));
                     }
                     Ok(Arranged::Slots(slots)) => {
@@ -7073,7 +7073,7 @@ impl<'a> Transform<'a> {
             // one spelling that keyword has. `EXTRACT(seconds FROM t)` and `EXTRACT(SECOND FROM t)`
             // are both `date_part('SECOND', t)`, which was measured, and it shows up in the column
             // name as well as in the deparse, since an unaliased column is named after the call.
-            "ExtractDatePartArgument" => crate::build::date_part(self.text(argument)),
+            "ExtractDatePartArgument" => brew_parser::build::date_part(self.text(argument)),
             // An identifier, taken as written. Which specifier names are legal is not a question
             // about syntax, so the answer to it lives with the function.
             "ExtractIdentifierArgument" => self.text(argument).to_string(),

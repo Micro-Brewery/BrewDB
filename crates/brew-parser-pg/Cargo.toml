@@ -1,6 +1,6 @@
 [package]
 name = "brew-parser-pg"
-description = "PostgreSQL SQL dialect parser implementing brew-parser's SqlDialect contract."
+description = "PostgreSQL SQL dialect parser: LALR(1) grammar tables from gram.y, AST transform and SqlDialect implementation."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,7 +15,7 @@ readme.workspace = true
 [dependencies]
 brew-common.workspace = true
 brew-parser.workspace = true
-brew-pgparser.workspace = true
+brew-parser-duckdb.workspace = true
 
 [lints]
 workspace = true

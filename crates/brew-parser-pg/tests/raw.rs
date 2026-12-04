@@ -7,8 +7,8 @@
 //! a line `HINT` when the error has them. The trees and errors are committed PostgreSQL 19
 //! oracle fixtures; this test reads `raw.txt` and does not require an external server.
 
-use brew_pgparser::nodes::list_text;
-use brew_pgparser::{Error, parse};
+use brew_parser_pg::nodes::list_text;
+use brew_parser_pg::{Error, parse};
 
 /// The text of an error in `raw.txt`.
 fn error_text(error: &Error, text: &str) -> String {

@@ -196,7 +196,7 @@ fn usage() {
     println!("  pg-check the vendored PostgreSQL files match VENDOR and the generated files match");
     println!("           what their generators write today");
     println!(
-        "  pg-grammar  bison makes the same parse tables as brew-pgparser has, entry by entry"
+        "  pg-grammar  bison makes the same parse tables as brew-parser-pg has, entry by entry"
     );
     println!("  icu-tz-vendor <release>  build the time zones of an IANA release in the rearguard");
     println!("           form, which is what DuckDB's ICU holds, from the release tarball");
@@ -359,7 +359,7 @@ fn usage() {
     println!("                         far needed a million, so this takes a file you downloaded");
     println!();
     println!(
-        "  vendor-grammar [ref]   refetch DuckDB's PEG grammar, writing crates/brew-parser/grammar"
+        "  vendor-grammar [ref]   refetch DuckDB's PEG grammar, writing crates/brew-parser-duckdb/grammar"
     );
     println!("                         not part of the gate, because it needs the network");
 }

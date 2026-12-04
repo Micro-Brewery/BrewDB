@@ -1426,7 +1426,7 @@ mod tests {
         }
         assert!(
             Direct::of(
-                &brew_parser::parse_ast("SELECT ?").expect("parses"),
+                &brew_parser_duckdb::parse_ast("SELECT ?").expect("parses"),
                 brew_common::IdentifierCompare::default()
             )
             .is_none()

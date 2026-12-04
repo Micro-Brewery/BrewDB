@@ -11,7 +11,7 @@
 
 use brew_common::{Error, Result};
 use brew_parser::ast::Statement as Parsed;
-use brew_parser::{parse, parse_ast};
+use brew_parser_duckdb::{parse, parse_ast};
 
 /// Whether the rows a statement produces come back in an order it asked for.
 ///
@@ -113,7 +113,7 @@ pub fn split(text: &str) -> Result<Vec<String>> {
 /// bare expression a statement, and it is one of the thirty six rather than a special case.
 #[must_use]
 pub fn statement_kinds() -> Vec<&'static str> {
-    brew_parser::alternatives("Statement")
+    brew_parser_duckdb::alternatives("Statement")
 }
 
 /// Which kind of statement a piece of text is, by the name of the alternative that matched.

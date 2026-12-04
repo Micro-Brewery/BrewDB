@@ -20,7 +20,13 @@ pub(crate) fn planned(
     session: &Session,
     functions: brew_expr::function::FunctionView,
 ) -> Result<Plan> {
-    let ast = brew_parser::parse_ast_with_case(sql, session.semantics().identifier_case())?;
+    let ast = crate::dialects::duckdb()
+        .parse_with_case(
+            sql,
+            brew_parser::dialect::ParseMode::Strict,
+            session.semantics().identifier_case(),
+        )?
+        .ast;
     let parameters = brew_bind::Parameters::new().with_functions(functions);
     let mut plan = brew_bind::bind_with(&ast, catalog, &parameters, session)?;
     brew_optimizer::optimize_with(&mut plan, context)?;

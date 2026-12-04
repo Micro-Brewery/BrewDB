@@ -21,7 +21,8 @@ use std::sync::Arc;
 
 use brew_common::Span;
 
-use crate::matcher::NONE;
+/// Sentinel index for an absent AST or parse-tree node (`u32::MAX`).
+pub const NONE: u32 = u32::MAX;
 
 /// A run of items in one of the side vectors.
 ///

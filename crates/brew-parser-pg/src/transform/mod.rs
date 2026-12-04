@@ -117,7 +117,7 @@ pub fn parse_ast(text: &str) -> Result<(Ast, Vec<Notice>), Error> {
     let notices = notices.into_iter().map(noted).collect();
     let ast = match transform_list(text, &list) {
         Ok(ast) => ast,
-        Err(Refused::NotYet(_)) => brew_parser::parse_ast_postgres(text, IdentifierCase::Lower)?,
+        Err(Refused::NotYet(_)) => brew_parser_duckdb::parse_ast_postgres(text, IdentifierCase::Lower)?,
         Err(Refused::Syntax(error)) => return Err(error.into()),
         Err(Refused::Error(error)) => return Err(error),
     };

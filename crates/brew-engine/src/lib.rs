@@ -8,6 +8,7 @@ mod adapters;
 mod config;
 mod connection;
 mod database;
+mod dialects;
 mod embedding;
 mod export;
 mod foreign;

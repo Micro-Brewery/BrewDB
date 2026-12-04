@@ -862,7 +862,7 @@ impl Database {
     /// Answers supported read-only aggregates directly from certified native synopses.
     /// Other statements return `None` so the caller can use a regular database connection.
     pub fn query_native_once(path: &str, sql: &str) -> Result<Option<QueryResult>> {
-        let ast = brew_parser::parse_ast(sql)?;
+        let ast = brew_parser_duckdb::parse_ast(sql)?;
         let nonzero = native_nonzero_shape(&ast);
         let three = native_three_aggregate_shape(&ast);
         let average = native_single_average_shape(&ast);

@@ -50,7 +50,7 @@ fn sql_binding_passes_literal_facts_and_retains_the_inferred_return_field() {
     let parameters = brew_bind::Parameters::new().with_functions(registry.view());
     let catalog = brew_catalog::Catalog::new();
     let ast =
-        brew_parser::parse_ast("SELECT literal_result('text'), literal_result('integer')").unwrap();
+        brew_parser_duckdb::parse_ast("SELECT literal_result('text'), literal_result('integer')").unwrap();
     let plan = brew_bind::bind_with(&ast, &catalog, &parameters, &Session::default()).unwrap();
     let mut found = Vec::new();
     for at in 0..plan.expr_count() {

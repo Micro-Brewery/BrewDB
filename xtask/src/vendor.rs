@@ -1,7 +1,7 @@
 //! Fetching DuckDB's PEG grammar and writing it into the tree.
 //!
 //! `docs/specs/20-the-grammar.md` is the argument for why the grammar is vendored rather than
-//! transcribed. This is the only thing allowed to write into `crates/brew-parser/grammar/`, and
+//! transcribed. This is the only thing allowed to write into `crates/brew-parser-duckdb/grammar/`, and
 //! [`verify`] is the check that says nobody wrote there by hand.
 //!
 //! In Rust rather than in a shell script for one reason that is not style: CI runs this check on
@@ -25,7 +25,7 @@ const DEFAULT_REF: &str = "v2.0.0";
 /// v2.0 commit are two claims about two different databases.
 const BINARY: &str = "built from source at this commit, see scripts/oracle";
 /// Where the vendored tree lives, relative to the workspace root.
-pub(crate) const DEST: &str = "crates/brew-parser/grammar";
+pub(crate) const DEST: &str = "crates/brew-parser-duckdb/grammar";
 
 /// Fetches the grammar at `reference` and rewrites the vendored tree from it.
 ///

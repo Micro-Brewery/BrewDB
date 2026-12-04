@@ -23,8 +23,8 @@
 //! what PostgreSQL does and not what folding here would give.
 
 use brew_common::{Error, Result, Span};
+pub use brew_parser::identifier::{classes, identifier_parts, lookup, quoted};
 
-use crate::generated::keywords::{KEYWORDS, LONGEST};
 use crate::token::{Flags, Kind, NOT_A_KEYWORD, Token};
 
 /// Split `query` into tokens, ending with exactly one [`Kind::EndOfInput`].
@@ -553,110 +553,6 @@ impl<'a> Tokenizer<'a> {
     fn error(&self, message: impl Into<String>, at: usize) -> Error {
         Error::parser(message).with_span(Span::new(at as u32, self.bytes.len() as u32))
     }
-}
-
-/// The index of `word` in the generated keyword table, or [`NOT_A_KEYWORD`].
-///
-/// ASCII folded into a fixed buffer, because every keyword is a plain ASCII word and the longest
-/// is 15 bytes, so a longer candidate cannot be one and never touches the table.
-pub fn lookup(word: &str) -> u16 {
-    if word.len() > LONGEST {
-        return NOT_A_KEYWORD;
-    }
-    let mut folded = [0u8; LONGEST];
-    for (slot, byte) in folded.iter_mut().zip(word.bytes()) {
-        *slot = byte.to_ascii_lowercase();
-    }
-    let folded = &folded[..word.len()];
-    // The table is sorted, so this is one binary search over 514 entries, which is nine
-    // comparisons and fits in a handful of cache lines.
-    match KEYWORDS.binary_search_by(|(candidate, _)| candidate.as_bytes().cmp(folded)) {
-        Ok(at) => at as u16,
-        Err(_) => NOT_A_KEYWORD,
-    }
-}
-
-/// The classes `word` belongs to, or zero.
-///
-/// Zero for a word that is in the table with no class, which is one of the 15 soft words, and
-/// zero for a word that is not in the table at all. Those two are the same answer to the only
-/// question this function is asked, which is whether the word blocks an identifier here.
-pub fn classes(keyword: u16) -> u8 {
-    if keyword == NOT_A_KEYWORD { 0 } else { KEYWORDS[keyword as usize].1 }
-}
-
-/// An identifier as DuckDB's deparser writes it, quoted when it has to be.
-///
-/// Two grounds for quoting. One is that the word is a keyword in a class, so a column called `name`
-/// comes back as `"name"` while one called `alias` comes back bare, since `alias` is spelled by a
-/// grammar rule and is in no class. The other is that the text is not one word the tokenizer above
-/// would read back, so `my col`, `9x` and `é` keep their quotes.
-///
-/// Case is not a ground. `UserID` comes back exactly like that even though reading it again folds
-/// it, which is the whole reason ClickBench's column names agree between the two engines.
-///
-/// Here rather than in the binder because two callers want the same rule: a generated column name
-/// and the `sql` column of `duckdb_tables()`, which are both a deparser writing an identifier back
-/// out for somebody to read.
-#[must_use]
-pub fn quoted(text: &str) -> String {
-    let mut bytes = text.bytes();
-    let plain = matches!(bytes.next(), Some(byte) if byte.is_ascii_alphabetic() || byte == b'_')
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-    if plain && classes(lookup(text)) == 0 {
-        return text.to_string();
-    }
-    format!("\"{}\"", text.replace('"', "\"\""))
-}
-
-/// A dotted name split into its parts, with the quoting taken off each one.
-///
-/// The inverse of [`quoted`] over a whole name rather than over one identifier, and the reason it
-/// is here is that the two rules have to be the same rule. `pragma_table_info('main.t')` is a table
-/// name that arrived as a string rather than as a name the parser read, so somebody has to decide
-/// where the parts of it end, and the only right answer is wherever the tokenizer would have said
-/// they end. A table created as `"a.b"` is one part and a table written `a.b` is two.
-///
-/// Quoting is per part. `"a.b".c` is `a.b` and `c`, a doubled quote inside a quoted part is one
-/// quote, and a part with no quotes keeps whatever case it was written in, because nothing in this
-/// crate folds a name. An unterminated quote takes the rest of the text, which is the same thing
-/// the tokenizer does with one.
-///
-/// The empty string is one empty part rather than no parts at all. That is what makes an empty name
-/// a name the catalog can say it does not have, and upstream is worth being plain about here: the
-/// pinned binary answers `Invalid Error: cannot create std::vector larger than max_size()` for
-/// `pragma_table_info('')`, which is historical DuckDB report #5, while `pragma_table_info('.')` on the same
-/// build is an ordinary catalog error about a table with no name. The two are the same name, so
-/// this returns the same parts for both and the catalog gives the same answer to each.
-#[must_use]
-pub fn identifier_parts(text: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut part = String::new();
-    let mut rest = text.chars().peekable();
-    while let Some(c) = rest.next() {
-        match c {
-            '.' => parts.push(std::mem::take(&mut part)),
-            '"' => {
-                while let Some(inside) = rest.next() {
-                    if inside != '"' {
-                        part.push(inside);
-                        continue;
-                    }
-                    // A doubled quote is one quote and the part carries on, and a single one ends
-                    // the part, which is the tokenizer's rule for a quoted identifier.
-                    if rest.peek() == Some(&'"') {
-                        rest.next();
-                        part.push('"');
-                    } else {
-                        break;
-                    }
-                }
-            }
-            _ => part.push(c),
-        }
-    }
-    parts.push(part);
-    parts
 }
 
 const fn is_space(c: u8) -> bool {

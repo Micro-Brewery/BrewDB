@@ -1,13 +1,42 @@
-//! DuckDB SQL dialect implementation of [`brew_parser::dialect::SqlDialect`].
+//! DuckDB SQL dialect parser implementing [`brew_parser::dialect::SqlDialect`].
 //!
-//! During the `codex/arch-v2` migration, this crate establishes the dedicated DuckDB dialect
-//! boundary before the vendored DuckDB PEG grammar and transformer move out of `brew-parser`.
+//! Rank 2 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
+//!
+//! The grammar under `grammar/` is DuckDB's own PEG grammar, vendored verbatim and checked by
+//! `cargo xtask grammar`. Everything derived from it lands in `generated` and is written by
+//! `cargo xtask gen-grammar`.
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod corpus;
+pub mod generate;
+pub mod generated;
+pub mod matcher;
+pub mod pg_compat;
+mod reloptions;
+pub mod rules;
+pub mod token;
+pub mod tokenize;
+pub mod transform;
+
 use brew_common::Result;
+use brew_common::session::IdentifierCase;
 use brew_parser::dialect::{IdentifierRules, ParseMode, ParseOutput, SqlDialect, StatementSpan};
-use brew_parser::token::Kind;
+
+pub use brew_parser::Ast;
+pub use brew_parser::identifier::{NOT_A_KEYWORD, classes, identifier_parts, lookup, quoted};
+pub use generate::{Catalog, Generator, Table};
+pub use generated::keywords::{
+    COLUMN_NAME, FUNC_NAME, KEYWORDS, LONGEST, RESERVED, TYPE_NAME, UNRESERVED,
+};
+pub use matcher::{NONE, ParseNode, Tree, parse, parse_from, parse_tokens};
+pub use rules::{Node, Op, Rule, Suggestion, alternatives, rule, token_key};
+pub use token::{Flags, Kind, Token};
+pub use tokenize::{hints, tokenize};
+pub use transform::{
+    parse_ast, parse_ast_postgres, parse_ast_with_case, transform, transform_with_case,
+};
 
 /// DuckDB SQL dialect parser.
 #[derive(Debug, Default, Clone, Copy)]
@@ -31,38 +60,56 @@ impl SqlDialect for DuckDbDialect {
     }
 
     fn parse(&self, sql: &str, _mode: ParseMode) -> Result<ParseOutput> {
-        let ast = brew_parser::parse_ast(sql)?;
+        let ast = parse_ast(sql)?;
+        Ok(ParseOutput { ast, notices: Vec::new() })
+    }
+
+    fn parse_with_case(
+        &self,
+        sql: &str,
+        _mode: ParseMode,
+        case: IdentifierCase,
+    ) -> Result<ParseOutput> {
+        let ast = parse_ast_with_case(sql, case)?;
         Ok(ParseOutput { ast, notices: Vec::new() })
     }
 
     fn split_statements(&self, script: &str) -> Result<Vec<StatementSpan>> {
-        let tokens = brew_parser::tokenize(script)?;
+        let tokens = tokenize(script)?;
         let mut spans = Vec::new();
         let mut start: Option<usize> = None;
         let mut last_end = 0usize;
 
         for token in &tokens {
-            if matches!(token.kind, Kind::EndOfInput) {
-                break;
-            }
-            if matches!(token.kind, Kind::Terminator) {
+            if matches!(token.kind, Kind::Terminator | Kind::EndOfInput) {
                 if let Some(stmt_start) = start.take() {
                     spans.push(StatementSpan { start: stmt_start, end: last_end });
                 }
             } else {
-                let span = token.span();
-                let tok_start = usize::try_from(span.start).unwrap_or(0);
-                let tok_end = usize::try_from(span.end).unwrap_or(tok_start);
+                let tok_start = token.start as usize;
+                let tok_end = token.end as usize;
                 if start.is_none() {
                     start = Some(tok_start);
                 }
                 last_end = tok_end;
             }
         }
-        if let Some(stmt_start) = start {
-            spans.push(StatementSpan { start: stmt_start, end: last_end });
-        }
         Ok(spans)
+    }
+
+    fn is_complete(&self, script: &str) -> bool {
+        let Ok(tokens) = tokenize(script) else {
+            return false;
+        };
+        tokens
+            .iter()
+            .rev()
+            .find(|token| !matches!(token.kind, Kind::EndOfInput))
+            .is_none_or(|token| matches!(token.kind, Kind::Terminator))
+    }
+
+    fn hints<'a>(&self, sql: &'a str) -> Result<Vec<&'a str>> {
+        hints(sql)
     }
 }
 
@@ -71,7 +118,9 @@ mod tests {
     use std::sync::Arc;
 
     use brew_parser::dialect::DialectRegistry;
-    use brew_parser::statement::{SelectStatement, StatementKind};
+    use brew_parser::statement::{
+        CreateTableStatement, SelectStatement, SetStatement, StatementKind,
+    };
 
     use super::*;
 
@@ -81,14 +130,26 @@ mod tests {
         registry.register(Arc::new(DuckDbDialect::new()));
 
         let dialect = registry.get("DuckDB").expect("duckdb dialect registered");
-        let batch =
-            dialect.parse_statements("SELECT 1 + 2 AS total", ParseMode::Strict).expect("parse");
-        assert_eq!(batch.statements.len(), 1);
+        let batch = dialect
+            .parse_statements(
+                "SELECT 1 + 2 AS total; CREATE TABLE t (a INT); SET threads = 4;",
+                ParseMode::Strict,
+            )
+            .expect("parse");
+        assert_eq!(batch.statements.len(), 3);
         assert_eq!(batch.statements[0].kind(), StatementKind::Select);
         assert!(batch.statements[0].is::<SelectStatement>());
         assert!(batch.statements[0].properties().is_read_only());
+        assert_eq!(batch.statements[1].kind(), StatementKind::Create);
+        assert!(batch.statements[1].is::<CreateTableStatement>());
+        assert!(batch.statements[1].properties().modifies_catalog);
+        assert_eq!(batch.statements[2].kind(), StatementKind::Set);
+        assert!(batch.statements[2].is::<SetStatement>());
+        assert!(!batch.statements[2].properties().requires_valid_transaction);
 
         let spans = dialect.split_statements("SELECT 1; SELECT 2;").expect("split");
         assert_eq!(spans.len(), 2);
+        assert!(dialect.is_complete("SELECT 1;"));
+        assert!(!dialect.is_complete("SELECT 1"));
     }
 }

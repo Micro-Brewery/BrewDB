@@ -1,7 +1,6 @@
 //! Splitting a script into the statements it holds.
 
 use brew_common::Result;
-use brew_parser::{Kind, tokenize};
 
 /// One statement out of a script, and where it started.
 ///
@@ -51,26 +50,11 @@ impl<'a> Statement<'a> {
 ///
 /// A tokenizer error, which is an unterminated string or a byte that cannot start a token.
 pub fn statements(script: &str) -> Result<Vec<Statement<'_>>> {
-    let tokens = tokenize(script)?;
-    let mut found = Vec::new();
-    let mut start: Option<usize> = None;
-    let mut end = 0usize;
-    for token in tokens {
-        match token.kind {
-            Kind::Terminator | Kind::EndOfInput => {
-                if let Some(at) = start.take() {
-                    found.push(Statement { sql: &script[at..end], offset: at });
-                }
-            }
-            _ => {
-                if start.is_none() {
-                    start = Some(token.start as usize);
-                }
-                end = token.end as usize;
-            }
-        }
-    }
-    Ok(found)
+    Ok(crate::dialects::duckdb()
+        .split_statements(script)?
+        .into_iter()
+        .map(|span| Statement { sql: &script[span.start..span.end], offset: span.start })
+        .collect())
 }
 
 /// [`statements`] of a script that a PostgreSQL session sent. The PostgreSQL grammar reads all of
@@ -81,9 +65,10 @@ pub fn statements(script: &str) -> Result<Vec<Statement<'_>>> {
 ///
 /// The error of the PostgreSQL grammar.
 pub(crate) fn postgres_statements(script: &str) -> Result<Vec<Statement<'_>>> {
-    Ok(brew_pgparser::transform::statements(script)?
+    Ok(crate::dialects::postgres()
+        .split_statements(script)?
         .into_iter()
-        .map(|range| Statement { sql: &script[range.clone()], offset: range.start })
+        .map(|span| Statement { sql: &script[span.start..span.end], offset: span.start })
         .collect())
 }
 
@@ -100,14 +85,7 @@ pub(crate) fn postgres_statements(script: &str) -> Result<Vec<Statement<'_>>> {
 /// is nothing to wait for.
 #[must_use]
 pub fn is_complete(script: &str) -> bool {
-    let Ok(tokens) = tokenize(script) else {
-        return false;
-    };
-    tokens
-        .iter()
-        .rev()
-        .find(|token| !matches!(token.kind, Kind::EndOfInput))
-        .is_none_or(|token| matches!(token.kind, Kind::Terminator))
+    crate::dialects::duckdb().is_complete(script)
 }
 
 #[cfg(test)]

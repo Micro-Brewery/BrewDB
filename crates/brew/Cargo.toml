@@ -19,6 +19,7 @@ brew-engine.workspace = true
 brew-common.workspace = true
 brew-catalog.workspace = true
 brew-parser.workspace = true
+brew-parser-duckdb.workspace = true
 brew-optimizer.workspace = true
 brew-qc.workspace = true
 brew-vector.workspace = true

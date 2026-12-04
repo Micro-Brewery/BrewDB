@@ -213,7 +213,7 @@ fn a_bound_plan_retains_its_selected_implementation_after_the_registry_owner_is_
     let db = Database::new();
     register(&db, "leased_add", LogicalType::BigInt, 9, true, false);
     let parameters = brew_bind::Parameters::new().with_functions(db.functions());
-    let ast = brew_parser::parse_ast("SELECT leased_add(1::BIGINT)").unwrap();
+    let ast = brew_parser_duckdb::parse_ast("SELECT leased_add(1::BIGINT)").unwrap();
     let catalog = brew_catalog::Catalog::new();
     let plan =
         brew_bind::bind_with(&ast, &catalog, &parameters, &brew_common::Session::new()).unwrap();
@@ -282,7 +282,7 @@ fn unsupported_or_mismatched_execution_families_fail_during_binding() {
             panic!("an unsupported execution family must not execute");
         }
     }
-    let ast = brew_parser::parse_ast("SELECT not_a_scalar(1::BIGINT)").unwrap();
+    let ast = brew_parser_duckdb::parse_ast("SELECT not_a_scalar(1::BIGINT)").unwrap();
     let catalog = brew_catalog::Catalog::new();
     let mut descriptor =
         FunctionDescriptor::scalar("not_a_scalar", vec![LogicalType::BigInt], LogicalType::BigInt);

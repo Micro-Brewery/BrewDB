@@ -22,6 +22,7 @@ brew-expr.workspace = true
 brew-common.workspace = true
 brew-vector.workspace = true
 brew-parser.workspace = true
+brew-parser-duckdb.workspace = true
 brew-kernels.workspace = true
 brew-regex.workspace = true
 brew-plan.workspace = true

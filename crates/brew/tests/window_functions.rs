@@ -5,7 +5,7 @@ use brew::{Database, Value};
 fn a_partial_registry_keeps_builtin_windows_and_their_aggregate_neighbors() {
     let parameters =
         brew_bind::Parameters::new().with_functions(brew::functions::FunctionView::default());
-    let ast = brew_parser::parse_ast(
+    let ast = brew_parser_duckdb::parse_ast(
         "SELECT rank_dense() OVER (ORDER BY i), lag(i) OVER (ORDER BY i), sum(i) OVER () FROM range(4) t(i)",
     ).unwrap();
     let plan = brew_bind::bind_with(

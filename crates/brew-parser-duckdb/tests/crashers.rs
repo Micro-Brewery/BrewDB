@@ -35,7 +35,7 @@ fn every_input_the_fuzzer_found_stays_fixed() {
     // Empty until the fuzzer finds something, which is the state this starts in and the state it
     // is meant to stay in. The directory is read rather than listed in code so that committing an
     // artifact is the whole of the work of adding a regression case.
-    for file in files_in(&root().join("crates/brew-parser/tests/crashers")) {
+    for file in files_in(&root().join("crates/brew-parser-duckdb/tests/crashers")) {
         let bytes = std::fs::read(&file)
             .unwrap_or_else(|why| panic!("cannot read {}: {why}", file.display()));
         // A crasher arrives as bytes and not as text, because the target takes bytes. One that is

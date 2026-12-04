@@ -92,7 +92,6 @@ brew-parser-duckdb = { version = "=0.10.16", path = "crates/brew-parser-duckdb" 
 brew-parser-pg = { version = "=0.10.16", path = "crates/brew-parser-pg" }
 brew-pgwire = { version = "=0.10.16", path = "crates/brew-pgwire" }
 brew-pgtypes = { version = "=0.10.16", path = "crates/brew-pgtypes" }
-brew-pgparser = { version = "=0.10.16", path = "crates/brew-pgparser" }
 brew-physical-plan = { version = "=0.10.16", path = "crates/brew-physical-plan" }
 brew-pipeline = { version = "=0.10.16", path = "crates/brew-pipeline" }
 brew-plan = { version = "=0.10.16", path = "crates/brew-plan" }

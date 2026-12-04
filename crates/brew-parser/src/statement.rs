@@ -15,10 +15,9 @@ use brew_common::{Error, Result, Span};
 
 use crate::ast::{
     AlterRef, Ast, AttachRef, CopyToRef, CreateTableRef, CreateViewRef, DropTableRef, IndexRef,
-    InsertRef, MacroRef, QueryRef, SchemaRef, SequenceRef, SettingRef, Slice, Statement,
+    InsertRef, MacroRef, NONE, QueryRef, SchemaRef, SequenceRef, SettingRef, Slice, Statement,
     Transaction, TriggerRef, TypeRef, VacuumRef,
 };
-use crate::matcher::NONE;
 
 /// High-level statement classification open to dialect and extension statements via [`Self::Custom`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -870,8 +869,11 @@ mod tests {
 
     #[test]
     fn converts_ast_into_typed_sql_statements_with_properties() {
-        let ast = crate::parse_ast("SELECT 1 + 2; CREATE TABLE t (a INT); SET threads = 4;")
-            .expect("parse");
+        let mut ast = Ast::default();
+        ast.source = Arc::from("SELECT 1; CREATE TABLE t (a INT); SET threads = 4;");
+        ast.statements.push(Statement::Query(0));
+        ast.statements.push(Statement::CreateTable(0));
+        ast.statements.push(Statement::Set(0));
         let stmts = from_ast(ast);
         assert_eq!(stmts.len(), 3);
 

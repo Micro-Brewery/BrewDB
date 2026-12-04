@@ -25,8 +25,8 @@
 use std::hint::black_box;
 use std::path::Path;
 
-use brew_parser::generated::rules::PROGRAM;
-use brew_parser::{Token, Tree, parse_ast, parse_tokens, tokenize, transform};
+use brew_parser_duckdb::generated::rules::PROGRAM;
+use brew_parser_duckdb::{Token, Tree, parse_ast, parse_tokens, tokenize, transform};
 
 use crate::timing::{Number, build_line, rebuild, shared_caveats, show, time};
 
@@ -229,7 +229,7 @@ mod tests {
         let failed: Vec<String> = WORKLOAD
             .iter()
             .filter_map(|&(name, sql)| {
-                brew_parser::parse_ast(sql).err().map(|e| format!("{name}: {e}"))
+                brew_parser_duckdb::parse_ast(sql).err().map(|e| format!("{name}: {e}"))
             })
             .collect();
         assert!(failed.is_empty(), "the benchmark workload does not reach an AST:\n{failed:#?}");
