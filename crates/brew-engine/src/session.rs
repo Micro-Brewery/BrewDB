@@ -18,7 +18,7 @@ use brew_parser::statement::{
 };
 use brew_plan::Plan;
 use brew_storage::ReadMostly;
-use brew_txn::log::CommitSync;
+use brew_storage::txn::log::CommitSync;
 
 use crate::journal::Journal;
 use crate::result::QueryResult;

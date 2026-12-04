@@ -53,7 +53,7 @@ use brew_common::bounds::{self, Bound};
 use brew_common::stat::Class;
 use brew_common::{LogicalType, Result, Value};
 use brew_vector::encoding::sketch::{DEFAULT_K, Sketch};
-use brew_stats::{Order, STRIPE_K, Sketches, Summary, sketches::HEADER_BYTES as SKETCH_HEADER};
+use brew_storage::stats::{Order, STRIPE_K, Sketches, Summary, sketches::HEADER_BYTES as SKETCH_HEADER};
 use brew_storage::count::{Counts, countable};
 use brew_vector::{Data, Form, StringColumn, Validity, Vector};
 
@@ -147,7 +147,7 @@ pub fn build_summary(reader: &Reader, column: usize) -> Result<Stats> {
 ///
 /// The extra sketches cost no extra hashing. Each stripe is counted into its own [`Counts`] at the
 /// column's k, the merged sketch is the union of those, which is exact because they are all at the
-/// same k, and each one is written down at [`brew_stats::STRIPE_K`] through [`Sketch::narrowed`],
+/// same k, and each one is written down at [`brew_storage::stats::STRIPE_K`] through [`Sketch::narrowed`],
 /// which is exact because a bottom-k of a bottom-k is a bottom-k. So the column is read once and
 /// hashed once either way, and the difference between a promoted column and an ordinary one is
 /// where the counting is reset and how much of it is written.

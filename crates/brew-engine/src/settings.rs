@@ -73,7 +73,7 @@ use brew_functions::{
 use brew_parser::ast::Scope;
 use brew_common::seam::SEAM_PREFIX;
 use brew_storage::ReadMostly;
-use brew_txn::log::CommitSync;
+use brew_storage::txn::log::CommitSync;
 
 /// The values `lambda_syntax` takes, in the order the pin declares them.
 const LAMBDA_SYNTAXES: [&str; 3] = ["DEFAULT", "ENABLE_SINGLE_ARROW", "DISABLE_SINGLE_ARROW"];

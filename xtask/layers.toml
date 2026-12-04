@@ -39,6 +39,8 @@ brew-expr = 2
 brew-functions = 3
 # Pure morsel-driven pipeline execution runtime and state contracts, decoupled from concrete operators.
 brew-pipeline = 3
+# Unified storage contracts, in-memory storage, MVCC WAL, key indexes, and column synopses.
+brew-storage = 3
 brew-qc-interp = 3
 # The query compiler's second tier, which lowers QIR through Cranelift. Rank 3, beside the
 # interpreter, because it reads the IR and writes bytes and relocations and nothing else: the code
@@ -55,7 +57,6 @@ brew-qc-rt = 4
 
 # Storage and the format readers. None of these depends on the execution engine, which is what
 # keeps each of them usable and testable on its own.
-brew-storage = 5
 # The graph layer's structures, per docs/specs/graph/02-the-data-model.md. Rank 5 because a row id, a key
 # map and a relationship are facts about a table's own columns and nothing else: this crate knows
 # what a `rid` is and how to turn a key into one, and it deliberately does not know what a file, a
@@ -63,23 +64,10 @@ brew-storage = 5
 # round. A key map that could see the format would be a key map that could only be tested through
 # one.
 brew-graph = 5
-# The statistics layer's payloads, per docs/specs/stats/03-the-file-format.md. Rank 5 for the same reason
-# `brew-graph` is: a column summary and a sketch are facts about a table's own columns, this crate
-# knows what they say and how two of them fold together, and it deliberately does not know what a
-# file or a plan is. `brew-native` at rank 6 is what puts one on disk and `brew-optimizer` at rank 11 is
-# what reads one to choose a plan.
-brew-stats = 5
-# The key index of notes/Spec/2140/engine-v4/11-indexes-and-keys.md: normalized keys, the in-memory
-# level and the sorted runs under it. Rank 5 beside `brew-graph`, because an index entry is a key and
-# a row id and nothing about a file or a plan. `brew-native` above is what puts its runs in a file,
-# and the catalog above that is what keeps one per key.
-brew-index = 5
 brew-native = 6
 brew-arrow = 5
-# CSV still uses legacy date parsing, so it must remain above kernels.
 brew-csv = 6
 brew-parquet = 5
-brew-txn = 6
 brew-storage-native = 7
 brew-formats = 7
 

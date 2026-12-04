@@ -35,7 +35,7 @@ use std::time::Duration;
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_io::{Filesystem, RealFilesystem};
 use brew_native::{LaneStart, LogAnchor};
-use brew_txn::log::{
+use brew_storage::txn::log::{
     Block, Checkpointed, CommitSync, Cut, Kind, Lane, Options, Payload, SEGMENT_BYTES,
     SEGMENT_HEADER, lanes, remove_spare, replay, segments, spares,
 };
@@ -1847,7 +1847,7 @@ fn mismatch(tag: u8, ty: &LogicalType) -> Error {
 #[cfg(test)]
 mod tests {
     use brew_common::{Field, LogicalType, Value};
-    use brew_txn::log::Kind;
+    use brew_storage::txn::log::Kind;
     use brew_vector::{Chunk, Vector};
 
     use super::{
@@ -1860,7 +1860,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         use brew_io::SimFilesystem;
-        use brew_txn::log::{Block, Lane, Options};
+        use brew_storage::txn::log::{Block, Lane, Options};
 
         let fs = Arc::new(SimFilesystem::new());
         let lane = Lane::open(fs, std::path::Path::new("/log"), Options::new(1)).unwrap();

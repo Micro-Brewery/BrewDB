@@ -4,7 +4,7 @@
 //! A checkpoint writes one section of kind [`section::KEY_RUNS`] for each key and plain unique index
 //! of a table with at least [`FEWEST_ROWS`] rows, under the id [`id`] gives its columns. The payload
 //! is, little endian, the rows of the file the run covers as a `u64`, the count of the key's columns
-//! as a `u32` and each column as a `u32`, then the run (see `brew_index::run`). Each entry is the
+//! as a `u32` and each column as a `u32`, then the run (see `brew_storage::index::run`). Each entry is the
 //! normalized key of one row with the row's place in the file as its rid. A row gone when the run
 //! was written has no entry, and neither has a row with a null in its key.
 //!
@@ -14,7 +14,7 @@
 //! quarter of the table, the next checkpoint writes the run again.
 
 use brew_common::{LogicalType, Result, Value};
-use brew_index::{Hit, Run, RunWriter, normalize};
+use brew_storage::index::{Hit, Run, RunWriter, normalize};
 use brew_native::{Reader, section};
 
 use crate::gone::Gone;
@@ -39,7 +39,7 @@ pub fn id(columns: &[usize]) -> u64 {
     hash
 }
 
-/// The normalized key of one `INTEGER` or `BIGINT`, the bytes `brew_index::key::push` writes for it.
+/// The normalized key of one `INTEGER` or `BIGINT`, the bytes `brew_storage::index::key::push` writes for it.
 fn int_key(key: i64) -> [u8; 9] {
     let mut out = [1; 9];
     out[1..].copy_from_slice(&(key.cast_unsigned() ^ (1 << 63)).to_be_bytes());

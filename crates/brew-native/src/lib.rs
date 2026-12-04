@@ -4827,7 +4827,7 @@ impl Writer {
                 // A summary is a header the whole way down: there is nothing behind it a reader
                 // could decide not to read.
                 (*section::SUMMARY, summary, summary.len() as u32),
-                (*section::SKETCHES, sketches, brew_stats::sketches::HEADER_BYTES),
+                (*section::SKETCHES, sketches, brew_storage::stats::sketches::HEADER_BYTES),
             ];
             let wanted = 1 + usize::from(sketched);
             for (kind, bytes, header_bytes) in sections.into_iter().take(wanted) {
@@ -5611,7 +5611,7 @@ pub struct Reader {
     /// like `UserID` are most of a megabyte.
     frequency_heads: Arc<Vec<OnceLock<Arc<FrequencyHead>>>>,
     /// Each column's summary, the first time anything asks for it. See `stats::held_summary`.
-    summaries: Arc<Vec<OnceLock<Option<Arc<brew_stats::Summary>>>>>,
+    summaries: Arc<Vec<OnceLock<Option<Arc<brew_storage::stats::Summary>>>>>,
     /// The distinct counts, orders and widths the planner reads off the table, gathered the first
     /// time a plan asks. See [`facts`].
     facts: Arc<OnceLock<Arc<brew_common::ColumnFacts>>>,

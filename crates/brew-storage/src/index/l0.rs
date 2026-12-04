@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering as Memory, f
 
 use brew_common::{Error, Result};
 
-use crate::run::{Hit, Run, RunWriter};
+use crate::index::run::{Hit, Run, RunWriter};
 
 /// The bytes a node is sized to.
 const NODE: usize = 4096;
