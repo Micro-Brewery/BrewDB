@@ -21,7 +21,7 @@ use brew_common::Value;
 
 /// The path of the fixture, as a SQL string literal.
 fn fixture() -> String {
-    format!("'{}/../brew-parquet/testdata/mixed.parquet'", env!("CARGO_MANIFEST_DIR"))
+    format!("'{}/../brew-formats/testdata/parquet/mixed.parquet'", env!("CARGO_MANIFEST_DIR"))
 }
 
 /// `SELECT <what> FROM read_parquet(<fixture>)`, as one value.

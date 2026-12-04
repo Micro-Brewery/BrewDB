@@ -36,7 +36,7 @@ fn a_name_that_is_no_column_is_the_string_it_spells() {
             "{sql}"
         );
     }
-    let csv = format!("{}/../brew-csv/testdata/parts", env!("CARGO_MANIFEST_DIR"));
+    let csv = format!("{}/../brew-formats/testdata/csv/parts", env!("CARGO_MANIFEST_DIR"));
     let sql = format!("SELECT count(*) FROM read_csv(\"{csv}/c1.csv\")");
     assert_eq!(answered(&sql), answered(&sql.replace('"', "'")));
 }

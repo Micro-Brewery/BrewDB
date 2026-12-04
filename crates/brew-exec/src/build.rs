@@ -59,7 +59,7 @@ use brew_execution_common::{Pipeline, Watched, root, root_in_order};
 use brew_functions::TableFunction;
 use brew_functions::aggregate::Accumulator;
 use brew_common::metrics::{Counters, Driver, Report};
-use brew_parquet::{Bound, Op};
+use brew_formats::parquet::{Bound, Op};
 use brew_plan::{
     BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef,
     PipelineRef, Plan, ROOT, Shape, Slice, seams_of,

@@ -43,7 +43,7 @@ fn rows(count: usize, bad: Option<usize>) -> String {
 
 /// A database with `threads` threads and ranges small enough to cut these files into many.
 fn database(threads: usize) -> Database {
-    brew_csv::split::set_size(4096);
+    brew_formats::csv::split::set_size(4096);
     let database = Database::new();
     database.execute(&format!("SET threads = {threads}")).expect("sets the thread count");
     database

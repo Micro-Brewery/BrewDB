@@ -41,7 +41,7 @@ pub use statements::{Statement, is_complete, statements};
 pub use stream::{RowSink, streaming};
 /// Types returned by the compatibility Arrow adapter.
 pub mod arrow {
-    pub use brew_arrow::{Array, DataType, Field, RecordBatch, Schema, TimeUnit};
+    pub use brew_formats::arrow::{Array, DataType, Field, RecordBatch, Schema, TimeUnit};
 }
 /// Engine measurements.
 pub mod metrics {

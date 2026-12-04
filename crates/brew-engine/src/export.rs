@@ -54,7 +54,7 @@ pub(crate) struct Wrote {
     /// How many bytes a Parquet file's footer metadata takes, and 0 for the other formats.
     pub(crate) footer: u64,
     /// For a Parquet file, what each column holds.
-    pub(crate) columns: Vec<brew_parquet::ColumnStatistics>,
+    pub(crate) columns: Vec<brew_formats::parquet::ColumnStatistics>,
     /// For a Parquet file, how many row groups it has.
     pub(crate) row_groups: usize,
     /// The partition columns and their values cast to VARCHAR, for a partitioned `COPY`.
@@ -612,7 +612,7 @@ enum Body {
         moments: Moments,
     },
     Parquet {
-        writer: Box<brew_parquet::Writer<Counted>>,
+        writer: Box<brew_formats::parquet::Writer<Counted>>,
         /// The type each column is cast to before it is stored.
         stored: Vec<LogicalType>,
         /// The chunks of the row group not written yet, and how many rows they hold.
@@ -659,7 +659,7 @@ impl<'a> Sink<'a> {
             let mut fields = Vec::with_capacity(types.len());
             for (name, ty) in names.iter().zip(types) {
                 fields.push(Field::new(name.clone(), ty.clone()));
-                stored.push(brew_parquet::storage(ty)?);
+                stored.push(brew_formats::parquet::storage(ty)?);
             }
             let codec = match copy.compression.as_str() {
                 "snappy" => Codec::Snappy,
@@ -669,9 +669,9 @@ impl<'a> Sink<'a> {
                 "zstd" => Codec::Zstd,
                 _ => Codec::Uncompressed,
             };
-            let mut writer = brew_parquet::Writer::new(out, &fields, codec, CREATED_BY)?;
+            let mut writer = brew_formats::parquet::Writer::new(out, &fields, codec, CREATED_BY)?;
             writer.set_key_values(copy.kv_metadata.clone());
-            writer.set_limits(brew_parquet::Limits {
+            writer.set_limits(brew_formats::parquet::Limits {
                 dictionary: copy.dictionary_size_limit,
                 string_dictionary: copy.string_dictionary_page_size_limit,
                 data_page: copy.data_page_size_limit,

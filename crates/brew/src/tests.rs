@@ -6507,7 +6507,7 @@ fn an_aggregate_over_a_wide_result_keeps_every_chunk_as_its_own_batch() {
     let result = db.query(&format!("SELECT range FROM range({total})")).unwrap();
     let batches = result.to_arrow().unwrap();
     assert!(batches.len() > 1, "{total} rows is more than one chunk");
-    let rows: usize = batches.iter().map(brew_arrow::RecordBatch::len).sum();
+    let rows: usize = batches.iter().map(brew_formats::arrow::RecordBatch::len).sum();
     assert_eq!(rows, total);
     let bytes: usize = batches.iter().map(|batch| batch.column(0).unwrap().values().len()).sum();
     assert_eq!(bytes, total * 8);

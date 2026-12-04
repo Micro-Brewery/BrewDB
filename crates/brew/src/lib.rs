@@ -240,5 +240,5 @@ pub mod native {
 /// so do we, and two types called `Field` in one namespace is a worse trade than four extra
 /// characters at the call site.
 pub mod arrow {
-    pub use brew_arrow::{Array, DataType, Field, RecordBatch, Schema, TimeUnit};
+    pub use brew_formats::arrow::{Array, DataType, Field, RecordBatch, Schema, TimeUnit};
 }

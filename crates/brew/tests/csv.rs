@@ -13,7 +13,7 @@ use brew_common::Value;
 
 /// The path of a fixture, as a SQL string literal.
 fn fixture(name: &str) -> String {
-    format!("'{}/../brew-csv/testdata/{name}'", env!("CARGO_MANIFEST_DIR"))
+    format!("'{}/../brew-formats/testdata/csv/{name}'", env!("CARGO_MANIFEST_DIR"))
 }
 
 /// `SELECT <what> FROM read_csv(<mixed.csv>)`, as one value.

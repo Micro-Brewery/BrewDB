@@ -13,12 +13,12 @@ use brew_common::Value;
 
 /// A pattern over the Parquet fixtures, as a SQL string literal.
 fn parquet(pattern: &str) -> String {
-    format!("'{}/../brew-parquet/testdata/parts/{pattern}'", env!("CARGO_MANIFEST_DIR"))
+    format!("'{}/../brew-formats/testdata/parquet/parts/{pattern}'", env!("CARGO_MANIFEST_DIR"))
 }
 
 /// A pattern over the CSV fixtures, as a SQL string literal.
 fn csv(pattern: &str) -> String {
-    format!("'{}/../brew-csv/testdata/parts/{pattern}'", env!("CARGO_MANIFEST_DIR"))
+    format!("'{}/../brew-formats/testdata/csv/parts/{pattern}'", env!("CARGO_MANIFEST_DIR"))
 }
 
 /// `SELECT <what> FROM <from>`, as one value.
