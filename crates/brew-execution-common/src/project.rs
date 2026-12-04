@@ -1,0 +1,246 @@
+//! Streaming projection nodes with scoped executable bindings.
+
+use crate::validation::single_input;
+use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties, Schema};
+use brew_common::{Error, Result};
+use brew_expr::ExprRef;
+use std::sync::Arc;
+
+/// A selected projection; expressions and logical output identities retain their original owners.
+#[derive(Debug, Clone)]
+pub struct Project {
+    /// Child physical node.
+    pub input: usize,
+    /// Expression roots in output order.
+    pub exprs: Vec<ExprRef>,
+    /// Executable bindings for the child's layout.
+    pub bindings: InputBindings,
+    /// Output fields and logical identities.
+    pub output: Schema,
+    /// Finite-input proof inherited from its child.
+    pub provided: Properties,
+}
+impl PhysicalOperator for Project {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        Ok(crate::ExecutionCapabilities::STREAM)
+    }
+    fn create_state<'a>(
+        self: Arc<Self>,
+        context: &crate::PrepareContext<'_>,
+    ) -> Result<crate::OperatorStates<'a>> {
+        let input = context
+            .input
+            .ok_or_else(|| Error::internal("physical project has no execution input"))?;
+        let expressions = self.bindings.expressions(context.plan);
+        let prepared = Prepared::new(&expressions, &self.exprs, input)?;
+        Ok(crate::OperatorStates::stream(self.prepare_state(context, prepared)))
+    }
+
+    fn name(&self) -> &str {
+        "Project"
+    }
+    fn inputs(&self) -> &[usize] {
+        std::slice::from_ref(&self.input)
+    }
+    fn schema(&self) -> &Schema {
+        &self.output
+    }
+    fn properties(&self) -> Properties {
+        self.provided
+    }
+    fn expressions(&self) -> &[ExprRef] {
+        &self.exprs
+    }
+    fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
+        let child = context.input(self.input)?;
+        if self.exprs.len() != self.output.width()
+            || self
+                .exprs
+                .iter()
+                .zip(self.output.fields())
+                .any(|(&expr, field)| context.expressions.expr_type(expr) != &field.ty)
+        {
+            return Err(Error::internal(
+                "physical projection schema does not match its expressions",
+            ));
+        }
+        if self.provided != child.node.properties() {
+            return Err(Error::internal("physical projection properties disagree with its input"));
+        }
+        context.expressions.validate(&self.exprs, child.output(), &self.bindings)
+    }
+    fn with_new_inputs(
+        &self,
+        inputs: &[usize],
+        context: &OperatorContext<'_>,
+    ) -> Result<Arc<dyn PhysicalOperator>> {
+        let input = single_input(inputs)?;
+        let child = context.input(input)?;
+        let mut project = self.clone();
+        project.input = input;
+        project.provided = child.node.properties();
+        project.bindings = context.expressions.bind(&project.exprs, child.output())?;
+        project.validate(context)?;
+        Ok(Arc::new(project))
+    }
+    fn with_new_expressions(
+        &self,
+        roots: &[ExprRef],
+        context: &OperatorContext<'_>,
+    ) -> Result<Arc<dyn PhysicalOperator>> {
+        if roots.len() != self.output.width() {
+            return Err(Error::internal("physical projection rewrite changed its output arity"));
+        }
+        let mut project = self.clone();
+        project.exprs = roots.to_vec();
+        let mut fields = self.output.fields().to_vec();
+        for (field, &expr) in fields.iter_mut().zip(roots) {
+            field.ty = context.expressions.expr_type(expr).clone();
+        }
+        project.output = Schema::new(fields, self.output.bindings().to_vec())?;
+        project.bindings = context.expressions.bind(roots, context.input(self.input)?.output())?;
+        project.validate(context)?;
+        Ok(Arc::new(project))
+    }
+}
+
+use crate::Progress;
+use crate::{Prepared, Scratch};
+use brew_vector::{Chunk, Selection};
+
+/// Shared projection program and error policy for one execution of the original operator.
+#[derive(Debug)]
+pub struct ProjectState {
+    operator: Arc<Project>,
+    exprs: Prepared,
+    /// Whether a chunk with a row that fails hands on the rows before that row, as PostgreSQL
+    /// sends the rows it made before an error.
+    before: bool,
+}
+
+/// What one instance of a projection holds between two chunks.
+#[derive(Debug, Default)]
+pub struct Projecting {
+    scratch: Scratch,
+    /// The error of a row, held while the rows before it go on.
+    failed: Option<Error>,
+}
+
+impl Project {
+    /// Create shared state for one execution of this physical projection.
+    #[must_use]
+    pub fn prepare_state(
+        self: Arc<Self>,
+        context: &crate::PrepareContext<'_>,
+        exprs: Prepared,
+    ) -> Arc<ProjectState> {
+        let state = ProjectState {
+            operator: self,
+            exprs: exprs.in_session(context.session),
+            before: context.session.postgres().is_some(),
+        };
+        Arc::new(state)
+    }
+}
+impl ProjectState {
+    /// The rows of `chunk` before the first row that fails, and the error of that row.
+    ///
+    /// The steps run over longer and longer starts of the chunk, cut in half each time, so a chunk
+    /// of a thousand rows runs them about ten times. This is only done after a step failed.
+    fn before(
+        &self,
+        chunk: &Chunk,
+        scratch: &mut Scratch,
+        mut error: Error,
+    ) -> Result<(Option<Chunk>, Error)> {
+        let start = |rows: usize| chunk.clone().select(&Selection::identity(rows));
+        // The first `good` rows run, and the first `bad` rows do not.
+        let (mut good, mut bad) = (0, chunk.len());
+        while bad - good > 1 {
+            let middle = good + (bad - good) / 2;
+            match self.exprs.steps(&start(middle)?, scratch) {
+                Ok(()) => good = middle,
+                Err(failed) => (bad, error) = (middle, failed),
+            }
+        }
+        if good == 0 {
+            return Ok((None, error));
+        }
+        let mut columns = Vec::with_capacity(self.exprs.len());
+        self.exprs.evaluate(&start(good)?, scratch, &mut columns)?;
+        Ok((Some(Chunk::with_rows(columns, good)?), error))
+    }
+}
+
+impl Project {
+    fn create_local_state(&self, state: &ProjectState) -> Projecting {
+        Projecting { scratch: state.exprs.scratch(), failed: None }
+    }
+
+    fn execute(
+        &self,
+        state: &ProjectState,
+        chunk: &mut Chunk,
+        local: &mut Projecting,
+    ) -> Result<Progress> {
+        if let Some(error) = local.failed.take() {
+            return Err(error);
+        }
+        let mut columns = Vec::with_capacity(state.exprs.len());
+        let rows = chunk.len();
+        let taken = std::mem::replace(chunk, Chunk::with_rows(Vec::new(), 0)?);
+        if let Err(error) = state.exprs.steps(&taken, &mut local.scratch) {
+            if !state.before || taken.kept().is_some() {
+                return Err(error);
+            }
+            // The rows before the error go on, and the error comes at the next call, which is
+            // after those rows went through everything below. A limit below that has its rows by
+            // then stops the query, and the error is not seen, as in PostgreSQL.
+            let (rows, error) = state.before(&taken, &mut local.scratch, error)?;
+            let Some(rows) = rows else {
+                return Err(error);
+            };
+            *chunk = rows;
+            local.failed = Some(error);
+            return Ok(Progress::Again);
+        }
+        state.exprs.hand_over(taken, &mut local.scratch, &mut columns)?;
+        *chunk = Chunk::with_rows(columns, rows)?;
+        Ok(Progress::More)
+    }
+
+    /// A pass over the rows for every step that does anything to one. See [`Prepared::passes`].
+    ///
+    /// A projection that only names columns answers zero, which is what most of them are and what
+    /// the rule above the scan was calibrated against.
+    fn weight(&self, state: &ProjectState) -> usize {
+        state.exprs.passes()
+    }
+}
+
+impl crate::GlobalOperatorState for ProjectState {
+    fn local_state(&self) -> crate::OperatorState {
+        crate::OperatorState::new(self.operator.create_local_state(self))
+    }
+    fn parallel(&self) -> bool {
+        true
+    }
+    fn prepare_once(&self, _: &crate::Lease<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn drains_once(&self) -> bool {
+        false
+    }
+    fn may_stop(&self) -> bool {
+        false
+    }
+    fn drain_once(&self, _: &mut dyn FnMut(&mut Chunk) -> Result<Progress>) -> Result<()> {
+        Ok(())
+    }
+    fn push_state(&self, chunk: &mut Chunk, local: &mut crate::OperatorState) -> Result<Progress> {
+        self.operator.execute(self, chunk, local.downcast_mut::<Projecting>()?)
+    }
+    fn row_weight(&self) -> usize {
+        self.operator.weight(self)
+    }
+}

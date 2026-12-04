@@ -36,7 +36,7 @@ use std::mem::size_of;
 use std::sync::Mutex;
 
 use brew_common::{Error, LogicalType, Memory, PhysicalType, Reservation, Result, Stage, stage};
-use brew_pipeline::Lease;
+use brew_execution_common::Lease;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
 use crate::pairs::in_parallel;
@@ -576,7 +576,7 @@ fn poisoned<T>(_: T) -> Error {
 #[cfg(test)]
 mod tests {
     use brew_common::{LogicalType, Memory, Value};
-    use brew_pipeline::{Lease, Pool};
+    use brew_execution_common::{Lease, Pool};
     use brew_vector::Vector;
 
     use super::{Counted, Exchange, Local, PARALLEL_MERGE_FROM};

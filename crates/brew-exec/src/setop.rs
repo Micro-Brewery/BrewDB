@@ -21,7 +21,8 @@
 use std::sync::Mutex;
 
 use brew_common::{Error, Memory, Reservation, Result, Value};
-use brew_pipeline::{Lease, Progress, Sink};
+use brew_execution_common::legacy::Sink;
+use brew_execution_common::{Lease, Progress};
 use brew_plan::SetOpKind;
 use brew_vector::Chunk;
 

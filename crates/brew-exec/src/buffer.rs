@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use brew_common::{Error, Reservation, Result};
-use brew_pipeline::{Morsel, Progress, Source};
+use brew_execution_common::GlobalSourceState;
+use brew_execution_common::{Morsel, Progress};
 use brew_vector::Chunk;
 
 /// A list of finished chunks.
@@ -147,7 +148,7 @@ impl Buffered {
     }
 }
 
-impl Source for Buffered {
+impl GlobalSourceState for Buffered {
     fn morsel(&self) -> Option<Morsel> {
         let chunks = self.shared.chunks.lock().ok()?.len() as u64;
         let index = self.handed.fetch_add(1, Ordering::Relaxed);
@@ -200,7 +201,7 @@ mod tests {
     use brew_common::{LogicalType, Value};
     use brew_vector::{Data, Vector};
 
-    use super::{Buffered, Chunk, Morsel, Progress, Source};
+    use super::{Buffered, Chunk, GlobalSourceState, Morsel, Progress};
 
     fn chunk(values: &[i32]) -> Chunk {
         let column = Vector::flat(LogicalType::Integer, Data::Int32(values.to_vec().into()))

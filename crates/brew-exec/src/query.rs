@@ -27,7 +27,8 @@ use std::sync::Arc;
 use brew_common::{Cancel, Error, Result};
 use brew_metrics::Driver;
 
-use brew_pipeline::{Executor, Lease, Pipeline, Pool, RootReader};
+use brew_execution_common::{Executor, Pipeline, RootReader};
+use brew_execution_common::{Lease, Pool};
 use brew_vector::Chunk;
 
 use crate::schema::Schema;

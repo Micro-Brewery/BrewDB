@@ -24,7 +24,8 @@
 //! would otherwise show up as two values in one result set.
 
 use brew_common::{Error, Field, Result, Value};
-use brew_pipeline::{Morsel, Progress, Source};
+use brew_execution_common::GlobalSourceState;
+use brew_execution_common::{Morsel, Progress};
 use brew_plan::{Plan, Slice};
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
@@ -102,7 +103,7 @@ impl Metadata {
     }
 }
 
-impl Source for Metadata {
+impl GlobalSourceState for Metadata {
     fn morsel(&self) -> Option<Morsel> {
         self.handout.take()
     }

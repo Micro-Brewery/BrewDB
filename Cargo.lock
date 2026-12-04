@@ -208,6 +208,7 @@ dependencies = [
  "brew-compress",
  "brew-csv",
  "brew-exec",
+ "brew-execution-common",
  "brew-expr",
  "brew-functions",
  "brew-functions-aggregate",
@@ -225,7 +226,6 @@ dependencies = [
  "brew-parser",
  "brew-pgparser",
  "brew-pgtypes",
- "brew-pipeline",
  "brew-plan",
  "brew-qc",
  "brew-seam",
@@ -243,6 +243,7 @@ dependencies = [
  "brew-common",
  "brew-csv",
  "brew-encoding",
+ "brew-execution-common",
  "brew-expr",
  "brew-functions",
  "brew-functions-aggregate",
@@ -257,13 +258,26 @@ dependencies = [
  "brew-optimizer",
  "brew-parquet",
  "brew-parser",
- "brew-physical-plan",
- "brew-physical-planner",
- "brew-pipeline",
  "brew-plan",
  "brew-seam",
  "brew-storage",
  "brew-txn",
+ "brew-vector",
+]
+
+[[package]]
+name = "brew-execution-common"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
+ "brew-expr",
+ "brew-functions-common",
+ "brew-functions-nested",
+ "brew-kernels",
+ "brew-metrics",
+ "brew-optimizer",
+ "brew-plan",
+ "brew-seam",
  "brew-vector",
 ]
 
@@ -499,42 +513,6 @@ name = "brew-pgwire"
 version = "0.10.16"
 
 [[package]]
-name = "brew-physical-plan"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-expr",
- "brew-functions-common",
- "brew-functions-nested",
- "brew-kernels",
- "brew-pipeline",
- "brew-plan",
- "brew-seam",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-physical-planner"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-expr",
- "brew-optimizer",
- "brew-physical-plan",
- "brew-plan",
-]
-
-[[package]]
-name = "brew-pipeline"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-metrics",
- "brew-seam",
- "brew-vector",
-]
-
-[[package]]
 name = "brew-plan"
 version = "0.10.16"
 dependencies = [
@@ -557,9 +535,9 @@ dependencies = [
  "brew-catalog",
  "brew-common",
  "brew-exec",
+ "brew-execution-common",
  "brew-functions-common",
  "brew-kernels",
- "brew-pipeline",
  "brew-plan",
  "brew-qc-clif",
  "brew-qc-direct",

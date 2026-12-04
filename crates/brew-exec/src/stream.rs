@@ -1,8 +1,9 @@
 //! Legacy LIMIT execution; migrated to its physical operator in R20E.
 use brew_common::{Result, Session, Value};
+use brew_execution_common::Progress;
+use brew_execution_common::legacy::Stream;
+use brew_execution_common::{Prepared, Scratch};
 use brew_functions_common::row_count;
-use brew_physical_plan::{Prepared, Scratch};
-use brew_pipeline::{Progress, Stream};
 use brew_vector::{Chunk, Selection};
 
 /// Skips `offset` rows and then emits at most `count` of them.

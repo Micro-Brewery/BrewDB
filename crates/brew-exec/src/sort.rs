@@ -110,7 +110,8 @@ use std::sync::atomic::{AtomicUsize, Ordering as Atomic};
 use std::sync::{Arc, Mutex, RwLock};
 
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Session, TieOrder, Value};
-use brew_pipeline::{Lease, Progress, Sink};
+use brew_execution_common::legacy::Sink;
+use brew_execution_common::{Lease, Progress};
 use brew_plan::{Plan, Slice, SortKey};
 use brew_vector::{
     Buffer, Chunk, Data, VECTOR_SIZE, Validity, Vector, interleave_placed, placed_string_rows,
@@ -125,7 +126,7 @@ use crate::rows;
 use crate::runs::Runs;
 use crate::schema::Schema;
 use crate::ties::{self, Leading};
-use brew_physical_plan::{Prepared, Scratch};
+use brew_execution_common::{Prepared, Scratch};
 
 /// One row on its way through a sort: the values of its keys, where it arrived, and where it is.
 ///
@@ -926,7 +927,7 @@ impl Sink for Sort {
         }
     }
 
-    fn at(&self, morsel: &brew_pipeline::Morsel, local: &mut Gathered) -> Result<()> {
+    fn at(&self, morsel: &brew_execution_common::Morsel, local: &mut Gathered) -> Result<()> {
         local.place.start(morsel.index());
         Ok(())
     }
@@ -1753,7 +1754,7 @@ fn poisoned<T>(_: T) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use brew_pipeline::{Lease, Pool};
+    use brew_execution_common::{Lease, Pool};
     use brew_vector::VECTOR_SIZE;
 
     use std::sync::Arc;

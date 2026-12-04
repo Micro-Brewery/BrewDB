@@ -4,9 +4,8 @@
 //! families gain physical plans; it contains no separate batch algorithms.
 
 use super::*;
-use brew_physical_plan::{
-    Boundedness, ExecutionContext, Filter, FilterMode, InputBindings, Project, Properties,
-};
+use brew_execution_common::{Boundedness, InputBindings, PrepareContext, Properties};
+use brew_execution_common::{Filter, FilterMode, Project};
 
 pub(super) fn filter(
     plan: &Plan,
@@ -16,7 +15,7 @@ pub(super) fn filter(
     seams: &Settings,
     session: &Session,
     marking: bool,
-) -> Result<brew_pipeline::StreamBinding<Filter>> {
+) -> Result<Arc<dyn GlobalOperatorState>> {
     let prepared = Prepared::one(plan, predicate, input)?;
     let operator = Arc::new(Filter {
         input: 0,
@@ -26,10 +25,10 @@ pub(super) fn filter(
         output: input.clone(),
         provided: Properties { boundedness: Boundedness::Unknown },
     });
-    operator.bind(
-        &ExecutionContext { plan, logical: node, input: Some(input), seams, session, marking },
+    Ok(operator.prepare_state(
+        &PrepareContext { plan, logical: node, input: Some(input), seams, session, marking },
         prepared,
-    )
+    )?)
 }
 
 pub(super) fn project(
@@ -39,7 +38,7 @@ pub(super) fn project(
     output: Schema,
     seams: &Settings,
     session: &Session,
-) -> Result<brew_pipeline::StreamBinding<Project>> {
+) -> Result<Arc<dyn GlobalOperatorState>> {
     let project = plan
         .node(node)
         .downcast_ref::<logical::Project>()
@@ -53,15 +52,8 @@ pub(super) fn project(
         output,
         provided: Properties { boundedness: Boundedness::Unknown },
     });
-    Ok(operator.bind(
-        &ExecutionContext {
-            plan,
-            logical: node,
-            input: Some(input),
-            seams,
-            session,
-            marking: false,
-        },
+    Ok(operator.prepare_state(
+        &PrepareContext { plan, logical: node, input: Some(input), seams, session, marking: false },
         prepared,
     ))
 }

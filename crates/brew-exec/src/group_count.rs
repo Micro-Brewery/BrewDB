@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Stage, Value, stage};
-use brew_pipeline::Lease;
+use brew_execution_common::Lease;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Vector};
 
 use crate::group::largest;

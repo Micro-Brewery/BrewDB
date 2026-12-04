@@ -66,11 +66,11 @@ use brew_common::{
     Result, Rules, Session, ShowBehavior, Value, Variable, human, looks_like_rule,
     parse_clustering, rule_names,
 };
+use brew_execution_common::Pool;
 use brew_functions::{
     Behaviour, Kept, LOCAL, SettingEntry, UNSET, every_setting, unknown_enum_value,
 };
 use brew_parser::ast::Scope;
-use brew_pipeline::Pool;
 use brew_seam::SEAM_PREFIX;
 use brew_storage::ReadMostly;
 use brew_txn::log::CommitSync;
@@ -2494,8 +2494,8 @@ mod tests {
     use super::{Catalog, Local, Settings, bytes_of, zone_in};
     use crate::config::Config;
     use brew_common::{Memory, Value};
+    use brew_execution_common::Pool;
     use brew_parser::ast::Scope;
-    use brew_pipeline::Pool;
 
     /// A settings object over a database opened with no limit at all.
     ///

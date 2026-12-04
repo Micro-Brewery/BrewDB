@@ -116,7 +116,8 @@ use brew_functions_common::{
     Comparison, compare as compare_vectors, rank_at, rank_within, select_against_rank, selection,
 };
 
-use brew_pipeline::{Lease, Progress, Sink};
+use brew_execution_common::legacy::Sink;
+use brew_execution_common::{Lease, Progress};
 use brew_plan::{Plan, Slice, SortKey};
 use brew_vector::{Chunk, Selection, Vector};
 
@@ -125,7 +126,7 @@ use crate::cutoff::Cutoff;
 use crate::rows;
 use crate::schema::Schema;
 use crate::sort::{Place, rank};
-use brew_physical_plan::{Prepared, Scratch};
+use brew_execution_common::{Prepared, Scratch};
 
 /// Above this bound, moving a sorted candidate array costs more than trimming in batches.
 const SORTED_BOUND: usize = 64;
@@ -585,7 +586,7 @@ impl Sink for TopN {
         }
     }
 
-    fn at(&self, morsel: &brew_pipeline::Morsel, local: &mut Running) -> Result<()> {
+    fn at(&self, morsel: &brew_execution_common::Morsel, local: &mut Running) -> Result<()> {
         local.place.start(morsel.index());
         Ok(())
     }

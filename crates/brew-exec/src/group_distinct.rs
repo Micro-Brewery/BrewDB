@@ -25,7 +25,7 @@ use std::mem::size_of;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Stage, Value, stage};
-use brew_pipeline::Lease;
+use brew_execution_common::Lease;
 use brew_vector::{Chunk, Vector};
 
 use crate::group::signed_value;
