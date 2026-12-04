@@ -57,6 +57,7 @@
 #![forbid(unsafe_code)]
 
 mod aggregate;
+pub mod api;
 mod arena;
 mod consistent;
 mod cross_product;

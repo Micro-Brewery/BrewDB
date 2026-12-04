@@ -24,6 +24,7 @@ mod db_role_settings;
 mod hba;
 mod locale;
 mod poll;
+pub mod protocol;
 mod roles;
 mod server;
 mod session;

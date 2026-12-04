@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 pub mod alter;
+pub mod api;
 pub mod catalog;
 pub mod gone;
 pub mod held;

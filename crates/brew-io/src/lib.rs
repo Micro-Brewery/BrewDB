@@ -51,6 +51,7 @@ pub mod pool;
 pub mod real;
 pub mod sim;
 pub mod submit;
+pub mod vfs;
 pub mod writeback;
 
 #[cfg(test)]

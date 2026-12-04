@@ -1,8 +1,122 @@
-//! SQL parser dialects installed in this build.
+//! SQL parser dialects installed in this build and the dialect-neutral [`SqlDialect`] contract.
 //!
-//! The registry has one entry today because the vendored grammar is DuckDB's grammar. Keeping the
-//! name here rather than in the settings layer makes `current_dialect` a lookup whose behavior
-//! changes when another parser is registered, not a string special case that has to be replaced.
+//! Concrete dialect crates (`brew-parser-duckdb`, `brew-parser-pg`) implement [`SqlDialect`] and
+//! register into [`DialectRegistry`], allowing planning and engine layers to remain independent of
+//! concrete grammars.
+
+use std::collections::BTreeMap;
+use std::fmt::Debug;
+use std::sync::{Arc, RwLock};
+
+use brew_common::notice::Notice;
+use brew_common::Result;
+
+use crate::Ast;
+
+/// Parsing strictness mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseMode {
+    /// Strict query execution parsing: fails at the first syntax error.
+    Strict,
+    /// Editor/tooling parsing: may recover to collect diagnostics.
+    Tooling,
+}
+
+/// Byte offset range of a single top-level SQL statement within a script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatementSpan {
+    /// Inclusive start byte offset in the original script.
+    pub start: usize,
+    /// Exclusive end byte offset in the original script.
+    pub end: usize,
+}
+
+/// Identifier case folding and matching rules owned by a SQL dialect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdentifierRules {
+    /// Whether unquoted identifiers fold to lowercase (true in PostgreSQL, false in DuckDB).
+    pub fold_unquoted_to_lowercase: bool,
+    /// Whether identifier lookup is case-insensitive (true in DuckDB, false in PostgreSQL).
+    pub case_insensitive_lookup: bool,
+}
+
+/// Result of parsing SQL text into the dialect-neutral [`Ast`].
+#[derive(Debug, Clone)]
+pub struct ParseOutput {
+    /// Dialect-neutral syntax tree.
+    pub ast: Ast,
+    /// Non-fatal notices emitted during parsing.
+    pub notices: Vec<Notice>,
+}
+
+/// Pluggable SQL dialect parser contract implemented by `brew-parser-duckdb` and `brew-parser-pg`.
+pub trait SqlDialect: Debug + Send + Sync {
+    /// Canonical lowercase dialect identifier (for example `"duckdb"` or `"postgres"`).
+    fn name(&self) -> &'static str;
+
+    /// Identifier folding and comparison rules for this dialect.
+    fn identifier_rules(&self) -> IdentifierRules;
+
+    /// Parses one SQL statement into the unified [`Ast`].
+    ///
+    /// # Errors
+    /// Returns a parser error with dialect-appropriate message, SQLSTATE, and span.
+    fn parse(&self, sql: &str, mode: ParseMode) -> Result<ParseOutput>;
+
+    /// Splits a multi-statement SQL script into top-level statement byte spans.
+    ///
+    /// # Errors
+    /// Returns a parser error if lexing fails on unterminated tokens.
+    fn split_statements(&self, script: &str) -> Result<Vec<StatementSpan>>;
+
+    /// Formats an [`Ast`] back into SQL text in this dialect.
+    fn deparse(&self, ast: &Ast) -> String {
+        crate::deparse::prepared(ast, &ast.source)
+    }
+}
+
+/// Thread-safe registry of installed [`SqlDialect`] implementations.
+#[derive(Debug, Default)]
+pub struct DialectRegistry {
+    dialects: RwLock<BTreeMap<String, Arc<dyn SqlDialect>>>,
+}
+
+impl DialectRegistry {
+    /// Creates an empty dialect registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a SQL dialect under its canonical lowercase name.
+    ///
+    /// # Panics
+    /// Panics if the internal registry lock is poisoned.
+    pub fn register(&self, dialect: Arc<dyn SqlDialect>) {
+        let mut guard = self.dialects.write().expect("dialect registry lock poisoned");
+        guard.insert(dialect.name().to_ascii_lowercase(), dialect);
+    }
+
+    /// Looks up a registered dialect case-insensitively.
+    ///
+    /// # Panics
+    /// Panics if the internal registry lock is poisoned.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<Arc<dyn SqlDialect>> {
+        let guard = self.dialects.read().expect("dialect registry lock poisoned");
+        guard.get(&name.to_ascii_lowercase()).cloned()
+    }
+
+    /// Returns all registered dialect names in sorted order.
+    ///
+    /// # Panics
+    /// Panics if the internal registry lock is poisoned.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        let guard = self.dialects.read().expect("dialect registry lock poisoned");
+        guard.keys().cloned().collect()
+    }
+}
 
 /// One installed SQL parser dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

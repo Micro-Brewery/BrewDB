@@ -1,0 +1,21 @@
+[package]
+name = "brew-protocol-pg"
+description = "PostgreSQL wire protocol handler implementing brew-server's ProtocolHandler contract."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+
+[dependencies]
+brew-common.workspace = true
+brew-pgwire.workspace = true
+brew-server.workspace = true
+
+[lints]
+workspace = true

@@ -112,20 +112,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "brew-c-api"
-version = "0.10.16"
-dependencies = [
- "brew",
- "brew-common",
- "brew-extension",
-]
-
-[[package]]
 name = "brew-catalog"
 version = "0.10.16"
 dependencies = [
  "brew-common",
  "brew-encoding",
+ "brew-expr",
  "brew-functions",
  "brew-index",
  "brew-native",
@@ -166,26 +158,6 @@ dependencies = [
  "brew-functions-common",
  "brew-io",
  "brew-kernels",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-delta"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-io",
- "brew-parquet",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-duckdb-format"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-encoding",
- "brew-io",
  "brew-vector",
 ]
 
@@ -266,6 +238,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "brew-exec-compiled"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
+ "brew-expr",
+ "brew-physical-plan",
+ "brew-pipeline",
+ "brew-vector",
+]
+
+[[package]]
+name = "brew-exec-vectorized"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
+ "brew-expr",
+ "brew-physical-plan",
+ "brew-pipeline",
+ "brew-vector",
+]
+
+[[package]]
 name = "brew-execution-common"
 version = "0.10.16"
 dependencies = [
@@ -290,11 +284,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "brew-extension"
+name = "brew-ffi"
 version = "0.10.16"
 dependencies = [
  "brew",
  "brew-common",
+]
+
+[[package]]
+name = "brew-formats"
+version = "0.10.16"
+dependencies = [
+ "brew-arrow",
+ "brew-common",
+ "brew-csv",
+ "brew-expr",
+ "brew-io",
+ "brew-parquet",
+ "brew-storage",
+ "brew-vector",
 ]
 
 [[package]]
@@ -385,16 +393,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "brew-iceberg"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-io",
- "brew-parquet",
- "brew-vector",
-]
-
-[[package]]
 name = "brew-index"
 version = "0.10.16"
 dependencies = [
@@ -406,15 +404,6 @@ name = "brew-io"
 version = "0.10.16"
 dependencies = [
  "brew-common",
-]
-
-[[package]]
-name = "brew-json"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-io",
- "brew-vector",
 ]
 
 [[package]]
@@ -493,6 +482,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "brew-parser-duckdb"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
+ "brew-parser",
+]
+
+[[package]]
+name = "brew-parser-pg"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
+ "brew-parser",
+ "brew-pgparser",
+]
+
+[[package]]
 name = "brew-pgparser"
 version = "0.10.16"
 dependencies = [
@@ -513,6 +519,26 @@ name = "brew-pgwire"
 version = "0.10.16"
 
 [[package]]
+name = "brew-physical-plan"
+version = "0.10.16"
+dependencies = [
+ "brew-catalog",
+ "brew-common",
+ "brew-expr",
+ "brew-plan",
+ "brew-storage",
+]
+
+[[package]]
+name = "brew-pipeline"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
+ "brew-expr",
+ "brew-vector",
+]
+
+[[package]]
 name = "brew-plan"
 version = "0.10.16"
 dependencies = [
@@ -522,10 +548,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "brew-projection"
+name = "brew-protocol-pg"
 version = "0.10.16"
 dependencies = [
- "brew-native",
+ "brew-common",
+ "brew-pgwire",
+ "brew-server",
 ]
 
 [[package]]
@@ -672,9 +700,22 @@ version = "0.10.16"
 dependencies = [
  "brew-common",
  "brew-encoding",
+ "brew-expr",
  "brew-io",
  "brew-vector",
  "libm",
+]
+
+[[package]]
+name = "brew-storage-native"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
+ "brew-expr",
+ "brew-io",
+ "brew-native",
+ "brew-storage",
+ "brew-vector",
 ]
 
 [[package]]

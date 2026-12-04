@@ -47,10 +47,14 @@ brew-seam = 2
 # reads the catalog. The deparser prints bound trees, so it is in brew-pgcatalog and not here.
 brew-pgtypes = 2
 brew-pgparser = 2
+brew-parser-duckdb = 2
+brew-parser-pg = 3
 brew-expr = 2
 # Shared computation reads encoded vectors and PostgreSQL conversions at rank 2.
 # Function implementations depend on it and expr; common never imports either family or registry.
 brew-functions-common = 3
+# Pure morsel-driven pipeline execution runtime and state contracts, decoupled from concrete operators.
+brew-pipeline = 3
 brew-functions-scalar = 4
 brew-functions-nested = 4
 brew-functions-aggregate = 4
@@ -96,12 +100,10 @@ brew-native = 6
 brew-arrow = 5
 # CSV still uses legacy date parsing, so it must remain above kernels.
 brew-csv = 6
-brew-json = 5
 brew-parquet = 5
-brew-duckdb-format = 5
 brew-txn = 6
-brew-iceberg = 6
-brew-delta = 6
+brew-storage-native = 7
+brew-formats = 7
 
 # Catalog, planning and execution.
 brew-functions = 7
@@ -115,8 +117,13 @@ brew-optimizer = 11
 # brew-pgcatalog = 11, which goes in with the crate.
 # Shared physical execution contracts, pipelines, drivers and resources for both backends.
 brew-execution-common = 12
+# Pure immutable physical plan and extensible PhysicalPlanner shared by vectorized and compiled backends.
+brew-physical-plan = 12
 # Vectorized pipeline construction consumes the common physical planner and executable operators.
 brew-exec = 13
+# Equal sibling execution backends lowering brew-physical-plan into brew-pipeline MetaPipelines.
+brew-exec-vectorized = 14
+brew-exec-compiled = 14
 
 # The compiled engine above the planner, per docs/specs/compiler/19-crate-layout.md. The physical plan
 # reads the optimized plan and must never be called by the optimizer, the pipelines read the
@@ -130,13 +137,10 @@ brew-qc = 15
 # that owner, followed by extensions and client protocols.
 brew-engine = 16
 brew = 17
-brew-extension = 18
-brew-c-api = 19
+brew-ffi = 19
 brew-cli = 19
-# The PostgreSQL server: listeners, sessions, TLS, authentication and cancel. Rank 19 beside the
-# shell, because it depends on brew and may load extensions, and neither of the two depends on the
-# other. It is the only crate that knows a socket exists.
+# The protocol-agnostic server host: listeners, sessions, TLS, authentication and cancel. Rank 19
+# beside the shell, because it depends on brew and neither of the two depends on the other.
 brew-server = 19
-# A command line tool over the native format that builds a file's optional sorted projections. It is
-# a surface like the shell, so it sits with them rather than beside the format it writes.
-brew-projection = 18
+# PostgreSQL wire protocol handler plugin above brew-server and brew-pgwire.
+brew-protocol-pg = 20
