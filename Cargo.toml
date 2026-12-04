@@ -76,7 +76,6 @@ brew-expr = { version = "=0.10.16", path = "crates/brew-expr" }
 brew-formats = { version = "=0.10.16", path = "crates/brew-formats" }
 brew-functions = { version = "=0.10.16", path = "crates/brew-functions" }
 brew-graph = { version = "=0.10.16", path = "crates/brew-graph" }
-brew-index = { version = "=0.10.16", path = "crates/brew-index" }
 brew-io = { version = "=0.10.16", path = "crates/brew-io" }
 brew-native = { version = "=0.10.16", path = "crates/brew-native" }
 brew-optimizer = { version = "=0.10.16", path = "crates/brew-optimizer" }
@@ -100,10 +99,8 @@ brew-qc-plan = { version = "=0.10.16", path = "crates/brew-qc-plan" }
 brew-qc-pipe = { version = "=0.10.16", path = "crates/brew-qc-pipe" }
 brew-qc-gen = { version = "=0.10.16", path = "crates/brew-qc-gen" }
 brew-qc = { version = "=0.10.16", path = "crates/brew-qc" }
-brew-stats = { version = "=0.10.16", path = "crates/brew-stats" }
 brew-storage = { version = "=0.10.16", path = "crates/brew-storage" }
 brew-storage-native = { version = "=0.10.16", path = "crates/brew-storage-native" }
-brew-txn = { version = "=0.10.16", path = "crates/brew-txn" }
 brew-vector = { version = "=0.10.16", path = "crates/brew-vector" }
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 ring = "0.17.14"

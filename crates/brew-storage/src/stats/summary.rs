@@ -91,7 +91,7 @@ pub struct Summary {
     /// be wider.
     ///
     /// A bound that is too wide skips a stripe correctly and answers a `MIN` wrongly, so this is the
-    /// difference between the two, and it is the same distinction `brew_storage::zone::Range` draws
+    /// difference between the two, and it is the same distinction `crate::zone::Range` draws
     /// for the same reason.
     pub ends_exact: bool,
     /// How many distinct non-null values there are.

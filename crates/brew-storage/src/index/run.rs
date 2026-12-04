@@ -20,7 +20,7 @@ use std::ops::Bound;
 
 use brew_common::{Error, Result};
 
-use crate::bloom::{self, Bloom};
+use crate::index::bloom::{self, Bloom};
 
 /// The bytes a block holds at most, unless one entry alone is longer.
 pub const BLOCK: usize = 4096;

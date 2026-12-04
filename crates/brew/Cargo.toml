@@ -40,7 +40,7 @@ brew-csv.workspace = true
 brew-functions.workspace = true
 brew-graph.workspace = true
 brew-io.workspace = true
-brew-txn.workspace = true
+brew-storage.workspace = true
 
 [lints]
 workspace = true

@@ -361,7 +361,7 @@ pub fn ascending(reader: &Reader) -> Vec<String> {
         .enumerate()
         .filter(|&(at, _)| {
             crate::stats::held_summary(reader, at).is_some_and(|summary| {
-                summary.nulls == 0 && summary.order == brew_stats::summary::Order::Ascending
+                summary.nulls == 0 && summary.order == brew_storage::stats::summary::Order::Ascending
             })
         })
         .map(|(_, field)| field.name.clone())

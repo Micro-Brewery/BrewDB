@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use brew_common::{Error, LogicalType, Result, Value};
-use brew_index::normalize;
+use brew_storage::index::normalize;
 use brew_vector::Chunk;
 
 use crate::keys::{Encoded, Key, encode, push};
@@ -109,7 +109,7 @@ pub(crate) struct Located {
     normal: OnceLock<Option<Normal>>,
 }
 
-/// The keys of [`Located`] as `brew_index::normalize` writes them, each with its row's number, in
+/// The keys of [`Located`] as `brew_storage::index::normalize` writes them, each with its row's number, in
 /// runs the way [`Ordered`] holds them, oldest first. A run is in the order of the key and then of
 /// the number, and holds a key once for each row that holds it, so this serves an index that is
 /// not unique as well as a key.
@@ -121,7 +121,7 @@ pub(crate) struct Located {
 #[derive(Debug, Clone, Default)]
 struct Normal(Vec<Arc<Vec<NormalKey>>>);
 
-/// A key as `brew_index::normalize` writes it, with its row's number.
+/// A key as `brew_storage::index::normalize` writes it, with its row's number.
 type NormalKey = (Box<[u8]>, u64);
 
 impl Normal {
@@ -935,7 +935,7 @@ fn pick<'a, T, K: Ord + Copy, P>(
 #[derive(Debug, Default)]
 pub(crate) struct Appending(Vec<(usize, Vec<Noted>, Option<Normalized>)>);
 
-/// The keys of rows about to be appended as `brew_index::normalize` writes them, in the rows'
+/// The keys of rows about to be appended as `brew_storage::index::normalize` writes them, in the rows'
 /// order.
 type Normalized = Vec<Box<[u8]>>;
 

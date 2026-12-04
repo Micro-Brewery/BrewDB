@@ -22,7 +22,6 @@ brew-io.workspace = true
 brew-execution-common.workspace = true
 brew-vector.workspace = true
 brew-storage.workspace = true
-brew-txn.workspace = true
 brew-catalog.workspace = true
 brew-plan.workspace = true
 brew-optimizer.workspace = true

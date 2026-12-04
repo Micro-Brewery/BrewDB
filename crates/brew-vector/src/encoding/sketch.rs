@@ -413,7 +413,7 @@ impl Sketch {
     /// indistinguishable from a sketch of 256 built over the same column from the start. Going the
     /// other way, pouring small sketches into a larger one, gives a sketch that never fills and so
     /// claims to be exact about a column it only saw a slice of, which is the failure
-    /// `brew_stats::Sketches` is arranged around.
+    /// `brew_storage::stats::Sketches` is arranged around.
     ///
     /// This is how a column that is sketched once at the default k gets written down per stripe at
     /// the smaller k a stripe sketch keeps, without the column being hashed a second time.
