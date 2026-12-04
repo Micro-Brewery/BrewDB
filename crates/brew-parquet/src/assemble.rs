@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use brew_common::{Error, LogicalType, Result, Value};
-use brew_compress::Codec;
+use brew_vector::compress::Codec;
 use brew_io::File;
 use brew_vector::Vector;
 

@@ -65,7 +65,7 @@ use brew_execution_common::{Compaction, Gauge, narrow};
 use brew_execution_common::{Lease, Progress};
 use brew_graph::{Link, NO_PARENT, Rid};
 use brew_plan::{ExprRef, JoinKind, Plan};
-use brew_seam::{Context, SeamId, Settings};
+use brew_common::seam::{Context, SeamId, Settings};
 use brew_vector::{Chunk, Data, NO_ROW, Selection, Vector};
 
 use crate::register::compaction;
@@ -530,7 +530,7 @@ mod tests {
     use brew_execution_common::legacy::Stream;
     use brew_graph::{Link, NO_PARENT};
     use brew_plan::{ColumnBinding, CompareOp, Expr, JoinKind, Plan};
-    use brew_seam::Settings;
+    use brew_common::seam::Settings;
     use brew_storage::MemoryTable;
     use brew_vector::{Chunk, Vector};
 

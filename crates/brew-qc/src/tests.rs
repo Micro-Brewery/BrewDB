@@ -286,7 +286,7 @@ fn answer(text: &str, options: Options) -> Result<Answer> {
     let compiled = compile_over(&plan, Some(&catalog), &cancel, options)
         .expect("the compiled engine takes it");
     let memory = Memory::unlimited();
-    let seams = brew_seam::Settings::new();
+    let seams = brew_common::seam::Settings::new();
     let session = Session::new();
     let under = Under {
         catalog: &catalog,
@@ -372,7 +372,7 @@ fn a_guard_that_fails_in_a_body_sends_the_morsel_back_and_is_given_up_after_thre
     let plan = Plan::parse(text).expect("a well formed plan");
     let cancel = Cancel::new();
     let (pool, memory, seams, session) =
-        (Pool::default(), Memory::unlimited(), brew_seam::Settings::new(), Session::new());
+        (Pool::default(), Memory::unlimited(), brew_common::seam::Settings::new(), Session::new());
     let under = Under {
         catalog: &catalog,
         execution: brew_execution_common::Execution {
@@ -740,7 +740,7 @@ fn a_morsel_past_the_ranges_the_code_was_made_for_runs_the_version_that_checks()
             .collect(&cancel, &Pool::default())
             .expect_err("the vectorized engine fails");
         let (pool, memory, seams, session) =
-            (Pool::default(), Memory::unlimited(), brew_seam::Settings::new(), Session::new());
+            (Pool::default(), Memory::unlimited(), brew_common::seam::Settings::new(), Session::new());
         let under = Under {
             catalog: &catalog,
             execution: brew_execution_common::Execution {
@@ -831,7 +831,7 @@ fn a_value_the_statistics_did_not_have_when_the_code_was_made_goes_through_the_h
                 .expect("the vectorized engine runs"),
         );
         let (pool, memory, seams, session) =
-            (Pool::default(), Memory::unlimited(), brew_seam::Settings::new(), Session::new());
+            (Pool::default(), Memory::unlimited(), brew_common::seam::Settings::new(), Session::new());
         let under = Under {
             catalog: &catalog,
             execution: brew_execution_common::Execution {

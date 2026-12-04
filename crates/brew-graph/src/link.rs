@@ -50,7 +50,7 @@
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
-use brew_encoding::bitpack;
+use brew_vector::encoding::bitpack;
 
 use crate::bits::BitVector;
 use crate::rid::{NO_PARENT, PART_ROWS, Rid};

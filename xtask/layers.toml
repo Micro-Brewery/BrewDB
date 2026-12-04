@@ -18,14 +18,12 @@ brew-parser = 1
 # column, which is exactly why it can sit next to `brew-io` rather than above `brew-encoding`: the
 # thing above it that wants a decompressed page is at rank 5, and everything between the two is
 # free to not know this crate exists.
-brew-compress = 1
 # Rank 1 for the same reason. A regular expression engine turns text into positions. It knows
 # nothing about a vector or a type, and the kernel that calls it is at rank 3.
 brew-regex = 1
 # The metrics document. Rank 1 because everything that has a number to report is above it, starting
 # with physical computation and shared execution instrumentation, and a crate that collects from
 # the whole engine has to sit under its reporters rather than beside one of them.
-brew-metrics = 1
 # The PostgreSQL wire codec, per notes/Spec/2140/compat/postgres/16-crate-layout.md section 16.2.
 # Rank 1 because it needs only the error type. It takes bytes and returns messages and knows
 # nothing about a socket, so brew-postgres can drive it without a server. SCRAM is generic over a
@@ -34,14 +32,12 @@ brew-pgwire = 1
 
 # Data representation. The encoding layer sits above vectors and below everything that consumes
 # them, so a new encoding from a paper is a module here and nothing above changes.
-brew-encoding = 2
 # The query compiler's IR, per docs/specs/compiler/06-qir.md. Rank 2 because it knows nothing but its own
 # types: a backend at rank 3 reads it, and the generator far above writes it.
 brew-qc-ir = 2
 # The seam machinery. Rank 2 so that it can see a vector when F1 gives `Context` the forms field,
 # and no higher, because everything from the kernels upward has a seam in it and a registry that
 # sits above its own users is a registry nobody below can reach.
-brew-seam = 2
 # The PostgreSQL types and the PostgreSQL grammar, per the same section. Rank 2 because the types
 # read vectors and write PostgreSQL bytes, and the grammar builds the AST of brew-parser. Neither
 # reads the catalog. The deparser prints bound trees, so it is in brew-pgcatalog and not here.

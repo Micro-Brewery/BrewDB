@@ -20,7 +20,7 @@ use brew_common::{
     Error, Field, LogicalType, PlanErrors, Result, Session, SessionTimeZone, SqlState, Value,
 };
 use brew_csv::{Part, Reader as CsvReader, Split};
-use brew_encoding::sequence::Sequence;
+use brew_vector::encoding::sequence::Sequence;
 use brew_execution_common::GlobalSourceState;
 use brew_execution_common::ScanCursor;
 use brew_execution_common::{Compaction, Gauge, narrow};
@@ -33,11 +33,11 @@ use brew_functions_common::cast;
 use brew_graph::{NO_PARENT, Rid, Rids};
 use brew_kernels::json::scan;
 use brew_kernels::{Stepping, moment_steps, zoned_steps};
-use brew_metrics::Counters;
+use brew_common::metrics::Counters;
 use brew_native::{Reader as NativeReader, RunProjectionPart, RunProjectionScan};
 use brew_parquet::{Bound, Op, Reader, Test, skips_with_nan};
 use brew_plan::{CompareOp, ConjunctionOp, Expr, ExprRef, NodeRef, Plan, Slice};
-use brew_seam::{Context, SeamId, Settings};
+use brew_common::seam::{Context, SeamId, Settings};
 use brew_storage::Probe;
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
 
@@ -2103,7 +2103,7 @@ impl<'a> NativeScanCursor<'a> {
     /// Reads a part whose filter is a `LIKE` only that filter reads, asking the column's pages which
     /// rows pass rather than reading the strings.
     ///
-    /// A compressed text page answers on its codes, see [`brew_encoding::sequence`], and the column
+    /// A compressed text page answers on its codes, see [`brew_vector::encoding::sequence`], and the column
     /// comes back as nulls the way a column only the filter reads always does after narrowing. In
     /// TPC-H q13 the orders scan decompressed every comment, laid it out and checked it was text to
     /// search it for two words and then threw it away. A part the pages cannot answer, a join that
@@ -5115,7 +5115,7 @@ mod tests {
     use brew_execution_common::GlobalSourceState;
     use brew_execution_common::Progress;
     use brew_functions::TableFunction;
-    use brew_metrics::Counters;
+    use brew_common::metrics::Counters;
     use brew_plan::{ColumnBinding, Plan};
     use brew_storage::Blocked;
     use brew_vector::{Chunk, Data, Vector};

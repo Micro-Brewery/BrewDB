@@ -7629,7 +7629,7 @@ fn brew_strategies_takes_no_arguments() {
 }
 
 /// The operator of this kind, for a test that wants to look at one.
-fn operator<'a>(metrics: &'a brew_metrics::Document, kind: &str) -> &'a brew_metrics::Operator {
+fn operator<'a>(metrics: &'a brew_common::metrics::Document, kind: &str) -> &'a brew_common::metrics::Operator {
     metrics
         .operators
         .iter()
@@ -7925,12 +7925,12 @@ fn a_join_says_what_it_built_and_what_it_chose() {
     let result = db.query("SELECT t.x FROM t JOIN t AS u ON t.x = u.x").unwrap();
     let metrics = result.metrics().expect("a query that ran has metrics");
     let joined = operator(metrics, "Probe").joined.clone().expect("a join reports what it did");
-    assert_eq!(joined.algorithm, brew_metrics::Algorithm::Hash);
+    assert_eq!(joined.algorithm, brew_common::metrics::Algorithm::Hash);
     assert_eq!(joined.build_rows, 4, "the whole gathered side went into the table");
     assert!(joined.build_bytes > 0, "a table that holds four rows cost something to hold them");
     let declined = &joined.declined;
     assert_eq!(declined.len(), 1, "the nested loop was the only other answer");
-    assert_eq!(declined[0].algorithm, brew_metrics::Algorithm::Loop);
+    assert_eq!(declined[0].algorithm, brew_common::metrics::Algorithm::Loop);
     assert!(declined[0].reason.contains("equality"), "{}", declined[0].reason);
 }
 
@@ -7943,10 +7943,10 @@ fn a_join_with_no_lookup_says_why_it_had_to_walk_every_pair() {
     let result = db.query("SELECT t.x FROM t JOIN t AS u ON t.x < u.x").unwrap();
     let metrics = result.metrics().expect("a query that ran has metrics");
     let joined = operator(metrics, "Join").joined.clone().expect("a join reports what it did");
-    assert_eq!(joined.algorithm, brew_metrics::Algorithm::Loop);
+    assert_eq!(joined.algorithm, brew_common::metrics::Algorithm::Loop);
     assert_eq!(joined.build_rows, 4, "the gathered side is walked once per driving row");
     assert_eq!(joined.declined.len(), 1, "the table was the only other answer");
-    assert_eq!(joined.declined[0].algorithm, brew_metrics::Algorithm::Hash);
+    assert_eq!(joined.declined[0].algorithm, brew_common::metrics::Algorithm::Hash);
     assert!(joined.declined[0].reason.contains("no conjunct"), "{}", joined.declined[0].reason);
 }
 
@@ -8200,7 +8200,7 @@ fn a_query_on_several_threads_says_so_in_its_metrics() {
     assert_eq!(metrics.settings.threads, 8, "the document says what the query was allowed");
     let widest = metrics.pipelines.iter().map(|pipeline| pipeline.instances).max().unwrap();
     assert_eq!(widest, 8, "and the scan says it used all of them");
-    if brew_metrics::thread_cpu_ns().is_some() {
+    if brew_common::metrics::thread_cpu_ns().is_some() {
         assert!(metrics.resource.cpu_ns > 0);
     }
 }

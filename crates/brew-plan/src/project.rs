@@ -108,8 +108,8 @@ impl LogicalOperator for Project {
         let Project { index, exprs, .. } = *self;
         crate::schema::listed(plan, index, 0, exprs)
     }
-    fn seams(&self) -> &'static [brew_seam::SeamId] {
-        use brew_seam::SeamId;
+    fn seams(&self) -> &'static [brew_common::seam::SeamId] {
+        use brew_common::seam::SeamId;
         &[SeamId::ExprEval]
     }
 }

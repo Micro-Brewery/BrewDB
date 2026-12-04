@@ -6,7 +6,7 @@
 //!
 //! # Why a KMV sketch and not a HyperLogLog
 //!
-//! `brew_encoding::sketch` argues this at length for the encoding chooser and the argument carries
+//! `brew_vector::encoding::sketch` argues this at length for the encoding chooser and the argument carries
 //! over unchanged: a HyperLogLog register holds a leading zero count rather than a value, so two of
 //! them merge into a count of the union and cannot say which values the union kept. Intersection
 //! and Jaccard are both needed here, the first for join selectivity and the second for deciding
@@ -46,13 +46,13 @@
 //! # The hash is in the header
 //!
 //! A sketch built by one hash and merged with a sketch built by another is silently wrong, not
-//! merely worse. So every stored sketch carries [`brew_encoding::sketch::HASH_IDENTITY`] and a
+//! merely worse. So every stored sketch carries [`brew_vector::encoding::sketch::HASH_IDENTITY`] and a
 //! reader that meets a different one declines the section, which is the ordinary missing statistic
 //! case. This is a file format that will outlive a hash choice, and the cost of being wrong about
 //! that is a confident wrong answer.
 
 use brew_common::{Error, Result};
-use brew_encoding::sketch::{DEFAULT_K, HASH_IDENTITY, Sketch};
+use brew_vector::encoding::sketch::{DEFAULT_K, HASH_IDENTITY, Sketch};
 
 /// What layout the bytes are in.
 const LAYOUT: u8 = 1;

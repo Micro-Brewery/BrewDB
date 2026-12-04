@@ -1565,7 +1565,7 @@ impl Session {
     ///
     /// The text and not the parsed form, for the reason [`Session::links`] carries text: the pins
     /// live in `brew-seam`, which is above this crate, and a session is read from below it. A hint
-    /// body rather than a format of its own because `brew_seam::Settings` already writes one and
+    /// body rather than a format of its own because `brew_common::seam::Settings` already writes one and
     /// already parses one, so the spelling of a pin cannot come to mean two things.
     pub fn set_seams(&mut self, seams: impl Into<String>) {
         self.seams = seams.into();

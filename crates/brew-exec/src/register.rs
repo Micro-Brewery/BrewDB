@@ -14,7 +14,7 @@
 //! One seam of the twenty seven. `chunk.compaction` has three implementations in `brew-pipeline`
 //! and this is where they are put in front of the engine. The other twenty six are named in
 //! `SeamId` with the milestone that owes them written on each, which
-//! [`SeamId::milestone`](brew_seam::SeamId) answers and `brew_strategies()` prints, so that table
+//! [`SeamId::milestone`](brew_common::seam::SeamId) answers and `brew_strategies()` prints, so that table
 //! reads as a list of what is planned rather than as an empty one.
 //!
 //! A seam that is registered here is also a seam a query can pin, which means the typed registry
@@ -24,7 +24,7 @@
 use std::sync::{Arc, OnceLock};
 
 use brew_execution_common::Compaction;
-use brew_seam::{Registries, Registry};
+use brew_common::seam::{Registries, Registry};
 
 /// Every registry in the process, assembled the first time somebody asks.
 ///

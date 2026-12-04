@@ -94,7 +94,7 @@ use brew_functions_common::{Connective, combine, is_true};
 
 use brew_execution_common::legacy::{Sink, Stream};
 use brew_execution_common::{Lease, Progress};
-use brew_metrics::{Algorithm, Counters, Declined, Joined};
+use brew_common::metrics::{Algorithm, Counters, Declined, Joined};
 use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Plan, Slice};
 use brew_vector::{Chunk, Data, Selection, VECTOR_SIZE, Validity, Vector};
 

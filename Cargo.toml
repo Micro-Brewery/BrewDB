@@ -68,9 +68,7 @@ brew-ffi = { version = "=0.10.16", path = "crates/brew-ffi" }
 brew-catalog = { version = "=0.10.16", path = "crates/brew-catalog" }
 brew-cli = { version = "=0.10.16", path = "crates/brew-cli" }
 brew-common = { version = "=0.10.16", path = "crates/brew-common" }
-brew-compress = { version = "=0.10.16", path = "crates/brew-compress" }
 brew-csv = { version = "=0.10.16", path = "crates/brew-csv" }
-brew-encoding = { version = "=0.10.16", path = "crates/brew-encoding" }
 brew-exec = { version = "=0.10.16", path = "crates/brew-exec" }
 brew-exec-compiled = { version = "=0.10.16", path = "crates/brew-exec-compiled" }
 brew-exec-vectorized = { version = "=0.10.16", path = "crates/brew-exec-vectorized" }
@@ -86,7 +84,6 @@ brew-graph = { version = "=0.10.16", path = "crates/brew-graph" }
 brew-index = { version = "=0.10.16", path = "crates/brew-index" }
 brew-io = { version = "=0.10.16", path = "crates/brew-io" }
 brew-kernels = { version = "=0.10.16", path = "crates/brew-kernels" }
-brew-metrics = { version = "=0.10.16", path = "crates/brew-metrics" }
 brew-native = { version = "=0.10.16", path = "crates/brew-native" }
 brew-optimizer = { version = "=0.10.16", path = "crates/brew-optimizer" }
 brew-parquet = { version = "=0.10.16", path = "crates/brew-parquet" }
@@ -111,7 +108,6 @@ brew-qc-pipe = { version = "=0.10.16", path = "crates/brew-qc-pipe" }
 brew-qc-gen = { version = "=0.10.16", path = "crates/brew-qc-gen" }
 brew-qc = { version = "=0.10.16", path = "crates/brew-qc" }
 brew-regex = { version = "=0.10.16", path = "crates/brew-regex" }
-brew-seam = { version = "=0.10.16", path = "crates/brew-seam" }
 brew-stats = { version = "=0.10.16", path = "crates/brew-stats" }
 brew-storage = { version = "=0.10.16", path = "crates/brew-storage" }
 brew-storage-native = { version = "=0.10.16", path = "crates/brew-storage-native" }

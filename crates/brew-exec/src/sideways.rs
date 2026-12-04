@@ -74,7 +74,7 @@ use brew_common::bounds::{Bound, Op};
 use brew_common::{LogicalType, Result, SessionTimeZone};
 use brew_graph::link::Form;
 use brew_graph::{Adjacency, KeyMap, Link, PART_ROWS, Pushed, Rids, Spans};
-use brew_metrics::Reduced;
+use brew_common::metrics::Reduced;
 use brew_plan::{BuildSide, ColumnBinding, Expr, ExprRef, JoinKind, NodeRef, Plan};
 use brew_storage::{Blocked, Range};
 use brew_vector::members::Members;

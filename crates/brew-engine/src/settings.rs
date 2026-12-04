@@ -71,7 +71,7 @@ use brew_functions::{
     Behaviour, Kept, LOCAL, SettingEntry, UNSET, every_setting, unknown_enum_value,
 };
 use brew_parser::ast::Scope;
-use brew_seam::SEAM_PREFIX;
+use brew_common::seam::SEAM_PREFIX;
 use brew_storage::ReadMostly;
 use brew_txn::log::CommitSync;
 
@@ -277,7 +277,7 @@ pub(crate) struct Settings {
     /// is a value a program copies. The session settings are the middle of the three surfaces in
     /// `docs/specs/17-milestones.md`: the process flag sets them by running a `SET` at startup, and a
     /// per query hint is this with the query's own pins laid over a copy.
-    seams: RwLock<brew_seam::Settings>,
+    seams: RwLock<brew_common::seam::Settings>,
     /// Which optimization rules may fire, as `SET stats.<name>` and `SET graph.sections` have left
     /// them.
     ///
@@ -466,7 +466,7 @@ impl Settings {
                 INVALIDATION_POLICIES[0].to_string(),
             ),
             carried: RwLock::new(BTreeMap::new()),
-            seams: RwLock::new(brew_seam::Settings::new()),
+            seams: RwLock::new(brew_common::seam::Settings::new()),
             rules: RwLock::new(Rules::new()),
             links: RwLock::new(String::new()),
             sizes: RwLock::new(brew_optimizer::link::Sizes::default()),
@@ -523,7 +523,7 @@ impl Settings {
     /// A copy, because a statement reads them once at plan time and a reference would be a lock
     /// held for the length of the query. Twenty seven seams is a small map and most sessions pin
     /// none of them, so the copy is a copy of nothing much.
-    pub(crate) fn seams(&self) -> brew_seam::Settings {
+    pub(crate) fn seams(&self) -> brew_common::seam::Settings {
         self.seams.read().unwrap_or_else(|held| held.into_inner()).clone()
     }
 
@@ -1835,7 +1835,7 @@ fn is_seam(name: &str) -> bool {
     if brew_functions::setting_named(name).is_some() {
         return false;
     }
-    name.starts_with(SEAM_PREFIX) || brew_seam::seam_named(name).is_some()
+    name.starts_with(SEAM_PREFIX) || brew_common::seam::seam_named(name).is_some()
 }
 
 /// The engine a query runs on when nothing says otherwise.

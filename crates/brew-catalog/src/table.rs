@@ -10,7 +10,7 @@ use brew_common::{
     Clustering, ColumnFacts, DeclaredType, Error, Field, IdentifierCompare, LogicalType, Result,
     SqlState, Value,
 };
-use brew_encoding::sequence::Sequence;
+use brew_vector::encoding::sequence::Sequence;
 use brew_native::{
     Common, FrequencyCodes, FrequencyOccurrences, FrequencyPrefix, PairFrequencyCounts,
     Reader as NativeReader, StoredPart, Stripes,
@@ -355,7 +355,7 @@ impl Rows {
     /// distinct hash there was rather than estimating from the ones it kept.
     ///
     /// `None` means whoever asked has to count the rows the ordinary way. For a memory table that is
-    /// a column with at least `brew_encoding::sketch::DEFAULT_K` distinct values in it, and
+    /// a column with at least `brew_vector::encoding::sketch::DEFAULT_K` distinct values in it, and
     /// [`Rows::distincts`] is where the estimate for one of those comes out.
     pub fn distinct_values(&self, column: usize) -> Result<Option<u64>> {
         match self {

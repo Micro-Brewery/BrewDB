@@ -4,7 +4,7 @@
 //! TPC-H q13 that walk was half of the query. A string that holds a piece holds every run of three
 //! bytes in it, so a row whose word lacks one of the piece's bits is answered without its string
 //! being looked at, and the walk is paid only by the rows that might match. The sketch is
-//! [`brew_encoding::sequence::grams`], and the reader side is [`crate::Reader::rows_holding`].
+//! [`brew_vector::encoding::sequence::grams`], and the reader side is [`crate::Reader::rows_holding`].
 //!
 //! Built at checkpoint for every `VARCHAR` column whose values average [`SHORTEST`] bytes or more,
 //! out of its own share of the table's column bytes, and the same for every table: which queries
@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use brew_common::{LogicalType, Result};
-use brew_encoding::sequence::grams;
+use brew_vector::encoding::sequence::grams;
 use brew_vector::{Validity, Vector};
 
 use crate::graph::{BUDGET_FLOOR, by_part, each_part};
@@ -361,7 +361,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use brew_common::{Field, Value};
-    use brew_encoding::sequence::Sequence;
+    use brew_vector::encoding::sequence::Sequence;
     use brew_vector::{Chunk, Vector};
 
     use super::*;

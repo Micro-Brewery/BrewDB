@@ -5,7 +5,7 @@ use crate::{GlobalOperatorState, GlobalSinkState, GlobalSourceState};
 use crate::{Morsel, Progress};
 use brew_common::{Result, Session};
 use brew_plan::{NodeRef, Plan};
-use brew_seam::Settings;
+use brew_common::seam::Settings;
 use brew_vector::Chunk;
 use std::{fmt::Debug, sync::Arc};
 

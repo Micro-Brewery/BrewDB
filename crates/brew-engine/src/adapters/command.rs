@@ -1705,7 +1705,7 @@ impl Shared {
         &self,
         sql: &str,
         catalog: &mut Catalog,
-        (cancel, seams, session): (&crate::query::Query<'_>, &brew_seam::Settings, &Session),
+        (cancel, seams, session): (&crate::query::Query<'_>, &brew_common::seam::Settings, &Session),
         name: &QualifiedName,
         checks: &mut brew_bind::Checks,
         rows: &[Chunk],
@@ -1749,7 +1749,7 @@ impl Shared {
         &self,
         sql: &str,
         catalog: &mut Catalog,
-        (cancel, seams, session): (&crate::query::Query<'_>, &brew_seam::Settings, &Session),
+        (cancel, seams, session): (&crate::query::Query<'_>, &brew_common::seam::Settings, &Session),
         name: &QualifiedName,
         (conflict, checks): (brew_bind::Conflict, Option<&mut brew_bind::Checks>),
         chunks: Vec<Chunk>,
@@ -1904,7 +1904,7 @@ pub(crate) fn create_table(
     cancel: &crate::query::Query<'_>,
     budget: Budget<'_>,
     context: &brew_optimizer::pass::Context,
-    seams: &brew_seam::Settings,
+    seams: &brew_common::seam::Settings,
     session: &Session,
 ) -> Result<Option<usize>> {
     if create.if_not_exists && catalog.entry(&create.name).is_ok() {

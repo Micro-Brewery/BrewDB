@@ -15,9 +15,7 @@ readme.workspace = true
 [dependencies]
 brew-common.workspace = true
 brew-io.workspace = true
-brew-encoding.workspace = true
 brew-graph.workspace = true
-brew-metrics.workspace = true
 brew-stats.workspace = true
 brew-storage.workspace = true
 brew-vector.workspace = true

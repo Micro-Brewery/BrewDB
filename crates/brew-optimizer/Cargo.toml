@@ -15,8 +15,6 @@ readme.workspace = true
 [dependencies]
 libm.workspace = true
 brew-common.workspace = true
-brew-metrics.workspace = true
-brew-seam.workspace = true
 brew-plan.workspace = true
 brew-pgtypes.workspace = true
 brew-vector.workspace = true

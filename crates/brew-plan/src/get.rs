@@ -104,8 +104,8 @@ impl LogicalOperator for Get {
             .map(|(position, field)| (crate::schema::binding(index, position), field.ty.clone()))
             .collect()
     }
-    fn seams(&self) -> &'static [brew_seam::SeamId] {
-        use brew_seam::SeamId;
+    fn seams(&self) -> &'static [brew_common::seam::SeamId] {
+        use brew_common::seam::SeamId;
         &[SeamId::VectorForm, SeamId::ScanMaterialisation]
     }
 }

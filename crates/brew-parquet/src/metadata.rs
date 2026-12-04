@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use brew_common::bounds::End;
 use brew_common::{Error, Field, LogicalType, Result};
-use brew_compress::Codec;
+use brew_vector::compress::Codec;
 use brew_io::File;
 
 use crate::thrift::{Kind, Reader};
@@ -1285,7 +1285,7 @@ pub(crate) fn read_stats(reader: &mut Reader<'_>) -> Result<Stats> {
 
 /// The codec with this wire value.
 ///
-/// `brew_compress::Codec` rather than a second enum here, because a codec read out of a footer
+/// `brew_vector::compress::Codec` rather than a second enum here, because a codec read out of a footer
 /// and a codec handed to a decompressor are the same thing, and two enums that have to agree is
 /// one more than the number worth having.
 fn codec(wire: i64) -> Result<Codec> {

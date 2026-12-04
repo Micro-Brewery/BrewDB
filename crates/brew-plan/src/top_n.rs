@@ -102,8 +102,8 @@ impl LogicalOperator for TopN {
         let TopN { input, .. } = *self;
         crate::schema::outputs(plan, input)
     }
-    fn seams(&self) -> &'static [brew_seam::SeamId] {
-        use brew_seam::SeamId;
+    fn seams(&self) -> &'static [brew_common::seam::SeamId] {
+        use brew_common::seam::SeamId;
         &[SeamId::TopK]
     }
 }

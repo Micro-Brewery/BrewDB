@@ -45,6 +45,8 @@ pub mod assemble;
 pub mod buffer;
 pub mod bytes;
 pub mod chunk;
+pub mod compress;
+pub mod encoding;
 pub mod fsst;
 mod lanes;
 mod layout;

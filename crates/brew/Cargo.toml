@@ -19,12 +19,10 @@ brew-engine.workspace = true
 brew-common.workspace = true
 brew-catalog.workspace = true
 brew-parser.workspace = true
-brew-seam.workspace = true
 brew-optimizer.workspace = true
 brew-qc.workspace = true
 brew-vector.workspace = true
 brew-kernels.workspace = true
-brew-metrics.workspace = true
 brew-native.workspace = true
 brew-arrow.workspace = true
 

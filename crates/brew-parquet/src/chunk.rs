@@ -27,7 +27,7 @@
 
 use brew_common::stage::{Stage, Timing};
 use brew_common::{Error, Result};
-use brew_compress::Codec;
+use brew_vector::compress::Codec;
 
 use crate::hybrid::{Hybrid, width_for};
 use crate::metadata::Encoding;
@@ -422,7 +422,7 @@ impl Iterator for Pages<'_> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use brew_compress::Codec;
+    use brew_vector::compress::Codec;
     use brew_io::{File, Filesystem, OpenMode, RealFilesystem};
 
     use super::{Page, Pages};

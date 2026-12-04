@@ -404,7 +404,7 @@ mod tests {
             columns: vec![ColumnChunk {
                 column: 0,
                 physical: Physical::Int32,
-                compression: brew_compress::Codec::Uncompressed,
+                compression: brew_vector::compress::Codec::Uncompressed,
                 encodings: vec![Encoding::Plain],
                 values: 100,
                 compressed_size: 400,

@@ -179,7 +179,7 @@ pub fn optimizers() -> Vec<&'static str> {
 /// each seam and `Settings` in `brew-cli` is how a result is printed, and a name that has to be
 /// read in context is a name worth qualifying. [`Database::seams`] is what hands one back.
 pub mod seam {
-    pub use brew_seam::{
+    pub use brew_common::seam::{
         ChoiceReason, Determinism, Policy, PolicyMode, Provenance, SEAM_PREFIX, SeamId, Settings,
     };
 }
@@ -191,7 +191,7 @@ pub mod seam {
 /// telling apart at a call site. The shell writes [`metrics::Document::render`] out under
 /// `--metrics` for per-operator analysis. Querybrew currently reads shell timers instead.
 pub mod metrics {
-    pub use brew_metrics::{Document, Operator, Pipeline};
+    pub use brew_common::metrics::{Document, Operator, Pipeline};
 }
 
 /// Which kernel calls took the row at a time path, and on which pair of physical forms.

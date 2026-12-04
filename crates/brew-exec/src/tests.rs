@@ -15,7 +15,7 @@ use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Cancel, Field, LogicalType, Memory, Value};
 use brew_execution_common::Pool;
 use brew_plan::Plan;
-use brew_seam::Settings;
+use brew_common::seam::Settings;
 use brew_vector::VECTOR_SIZE;
 
 use crate::{build, build_with};
@@ -903,7 +903,7 @@ fn every_seam_has_a_row_in_the_strategies_table() {
     let mut listed: Vec<Value> = rows.iter().map(|row| row[0].clone()).collect();
     listed.dedup();
     let seams: Vec<Value> =
-        brew_seam::SeamId::ALL.iter().map(|seam| text(seam.name())).collect::<Vec<_>>();
+        brew_common::seam::SeamId::ALL.iter().map(|seam| text(seam.name())).collect::<Vec<_>>();
     assert_eq!(listed, seams, "in the order the design lists them");
 }
 
@@ -1288,7 +1288,7 @@ fn the_ids_the_builder_tags_its_counters_with_are_the_ones_the_plan_says() {
     );
     let plan = Plan::parse(text).expect("the plan parses");
     let shape = brew_plan::Shape::of(&plan);
-    let report = brew_metrics::Report::new();
+    let report = brew_common::metrics::Report::new();
     let catalog = catalog();
     let query = crate::build_measured(
         &plan,
@@ -1301,7 +1301,7 @@ fn the_ids_the_builder_tags_its_counters_with_are_the_ones_the_plan_says() {
     )
     .expect("the query builds");
     query.collect(&Cancel::new(), &Pool::default()).expect("the query runs");
-    let mut document = brew_metrics::Document::new(text);
+    let mut document = brew_common::metrics::Document::new(text);
     report.fill(&mut document);
     let ids: Vec<u32> = document.operators.iter().map(|operator| operator.id).collect();
     assert_eq!(ids, (0..shape.operators()).collect::<Vec<_>>(), "every id and no other");

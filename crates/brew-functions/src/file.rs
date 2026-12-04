@@ -29,7 +29,7 @@ use std::sync::Arc;
 use brew_common::bounds::Zones;
 use brew_common::stat::Direction;
 use brew_common::{Error, Field, LogicalType, Provenance, Result, Stat, Value};
-use brew_compress::{gzip, zstd};
+use brew_vector::compress::{gzip, zstd};
 use brew_csv::{Given, Reader as CsvReader, Retype};
 use brew_io::glob::has_magic;
 use brew_io::{File, Filesystem, OpenMode, RealFilesystem, expand};
