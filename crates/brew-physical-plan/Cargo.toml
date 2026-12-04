@@ -1,6 +1,6 @@
 [package]
 name = "brew-physical-plan"
-description = "Physical operator descriptions, input layouts and bound expression views."
+description = "Executable physical operators, input layouts and per-execution expression state."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,12 @@ readme.workspace = true
 brew-common.workspace = true
 brew-expr.workspace = true
 brew-plan.workspace = true
+brew-vector.workspace = true
+brew-functions-common.workspace = true
+brew-functions-nested.workspace = true
+brew-kernels.workspace = true
+brew-pipeline.workspace = true
+brew-seam.workspace = true
 
 [lints]
 workspace = true

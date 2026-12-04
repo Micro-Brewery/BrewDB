@@ -50,12 +50,12 @@ use crate::group_sum;
 use crate::key::{BigIntSet, Key, RowSet, mix, spread};
 use crate::pairs::{self, together};
 use crate::places::Places;
-use crate::prepared::{Prepared, Scratch};
 use crate::rows;
 use crate::schema::Schema;
 use crate::signed::SignedBlock;
 use crate::spill::{Reader, Spill};
 use crate::table::{Origin, Probe, Table, Walk, held_at, slot_at};
+use brew_physical_plan::{Prepared, Scratch};
 
 /// One aggregate call, taken apart once when the operator is built.
 #[derive(Debug, Clone)]

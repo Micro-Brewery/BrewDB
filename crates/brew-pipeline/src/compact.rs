@@ -363,6 +363,14 @@ impl Compaction for LearnedGain {
     }
 }
 
+/// The process-wide compaction registry shared by execution and diagnostics.
+#[must_use]
+pub fn compaction_registry() -> &'static std::sync::Arc<Registry<dyn Compaction>> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Arc<Registry<dyn Compaction>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Arc::new(compaction()))
+}
+
 #[cfg(test)]
 mod tests {
     use brew_common::{Field, LogicalType, Value};

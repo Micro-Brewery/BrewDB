@@ -121,11 +121,11 @@ use crate::key::Digest;
 use crate::merged::{KEY, ORDER, Run, Sorted, Stretch, order_of, ordering};
 use crate::normal::{self, Normal};
 use crate::pairs::in_parallel;
-use crate::prepared::{Prepared, Scratch};
 use crate::rows;
 use crate::runs::Runs;
 use crate::schema::Schema;
 use crate::ties::{self, Leading};
+use brew_physical_plan::{Prepared, Scratch};
 
 /// One row on its way through a sort: the values of its keys, where it arrived, and where it is.
 ///

@@ -66,9 +66,9 @@ use brew_plan::{ExprRef, JoinKind, Plan};
 use brew_seam::{Context, SeamId, Settings};
 use brew_vector::{Chunk, Data, NO_ROW, Selection, Vector};
 
-use crate::prepared::{Prepared, Scratch};
 use crate::register::compaction;
 use crate::schema::Schema;
+use brew_physical_plan::{Prepared, Scratch};
 
 /// How a link join finds the parent row of a child row.
 #[derive(Debug)]
@@ -533,8 +533,8 @@ mod tests {
     use brew_vector::{Chunk, Vector};
 
     use super::{LinkJoin, Resolve, Tested};
-    use crate::prepared::Prepared;
     use crate::schema::Schema;
+    use brew_physical_plan::Prepared;
 
     /// A parent of `rows` rows whose one column is its own row number, so that a gathered value
     /// says which parent row it came from and a wrong link shows up as a wrong number.

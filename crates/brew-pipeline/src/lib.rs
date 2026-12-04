@@ -79,8 +79,10 @@
 
 #![deny(unsafe_code)]
 
+mod binding;
 mod compact;
 mod dynamic;
+mod executor;
 mod hold;
 mod morsel;
 mod pages;
@@ -97,8 +99,10 @@ mod watch;
 #[cfg(test)]
 mod tests;
 
-pub use compact::{Compaction, Copied, Gauge, compaction, narrow};
+pub use binding::{SourceBinding, SourceOperator, StreamBinding, StreamOperator};
+pub use compact::{Compaction, Copied, Gauge, compaction, compaction_registry, narrow};
 pub use dynamic::{DynSink, DynStream, LocalState};
+pub use executor::Executor;
 pub use morsel::Morsel;
 pub use pages::keep_pages;
 pub use parallel::{Spread, run_parallel};
@@ -109,4 +113,4 @@ pub use resources::{Budget, Execution};
 pub use root::{RootPlace, RootReader, RootSink, root, root_in_order};
 pub use serial::run_serial;
 pub use traits::{Sink, Source, Stream};
-pub use watch::{Resumed, Watched};
+pub use watch::{Resumed, Watched, watch_source, watch_stream};

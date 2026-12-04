@@ -21,7 +21,7 @@
 //! allowed to do what nothing above it is.
 //!
 //! It is also why the cutoff cannot travel the way a pushed down filter travels.
-//! [`crate::source::Scan::testing`] settles its tests on the first call and keeps them, because a
+//! [`crate::source::NativeScanCursor::testing`] settles its tests on the first call and keeps them, because a
 //! filter that answered one thing while the morsels were cut and another while they were read would
 //! be a scan whose work was divided by one set of rows and done over a different one. A cutoff is
 //! the opposite: it is worth nothing until rows have been read and it only tightens afterwards. So
@@ -79,9 +79,9 @@ use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan, Slice, SortKey};
 use brew_storage::zone::Range;
 use brew_vector::{Chunk, Vector};
 
-use crate::prepared::Prepared;
 use crate::schema::Schema;
 use crate::sideways;
+use brew_physical_plan::Prepared;
 
 /// The cutoff one top N shares with the scan under it.
 ///

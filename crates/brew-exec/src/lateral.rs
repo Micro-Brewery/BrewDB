@@ -24,10 +24,10 @@ use brew_pipeline::{Progress, Stream};
 use brew_plan::{ExprRef, Plan, Slice};
 use brew_vector::{Chunk, VECTOR_SIZE};
 
-use crate::prepared::{Prepared, Scratch};
 use crate::rows;
 use crate::schema::Schema;
 use crate::source::moments;
+use brew_physical_plan::{Prepared, Scratch};
 
 /// One call of a series function per input row, with the input row beside every value it produced.
 #[derive(Debug)]

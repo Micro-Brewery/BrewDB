@@ -21,6 +21,22 @@ pub struct Project {
     pub provided: Properties,
 }
 impl PhysicalOperator for Project {
+    fn execution_kind(&self) -> Result<crate::ExecutionKind> {
+        Ok(crate::ExecutionKind::Stream)
+    }
+    fn create_execution<'a>(
+        self: Arc<Self>,
+        context: &crate::ExecutionContext<'_>,
+        _sources: &mut dyn crate::ScanProvider<'a>,
+    ) -> Result<crate::ExecutionRole<'a>> {
+        let input = context
+            .input
+            .ok_or_else(|| Error::internal("physical project has no execution input"))?;
+        let expressions = self.bindings.expressions(context.plan);
+        let prepared = Prepared::new(&expressions, &self.exprs, input)?;
+        Ok(crate::ExecutionRole::Stream(Arc::new(self.bind(context, prepared))))
+    }
+
     fn name(&self) -> &str {
         "Project"
     }
@@ -86,5 +102,119 @@ impl PhysicalOperator for Project {
         project.bindings = context.expressions.bind(roots, context.input(self.input)?.output())?;
         project.validate(context)?;
         Ok(Arc::new(project))
+    }
+}
+
+use crate::{Prepared, Scratch};
+use brew_pipeline::Progress;
+use brew_vector::{Chunk, Selection};
+
+#[derive(Debug)]
+pub struct ProjectState {
+    exprs: Prepared,
+    /// Whether a chunk with a row that fails hands on the rows before that row, as PostgreSQL
+    /// sends the rows it made before an error.
+    before: bool,
+}
+
+/// What one instance of a projection holds between two chunks.
+#[derive(Debug, Default)]
+pub struct Projecting {
+    scratch: Scratch,
+    /// The error of a row, held while the rows before it go on.
+    failed: Option<Error>,
+}
+
+impl Project {
+    /// Bind this same operator to a prepared program for one execution.
+    #[must_use]
+    pub fn bind(
+        self: Arc<Self>,
+        context: &crate::ExecutionContext<'_>,
+        exprs: Prepared,
+    ) -> brew_pipeline::StreamBinding<Self> {
+        let state = ProjectState {
+            exprs: exprs.in_session(context.session),
+            before: context.session.postgres().is_some(),
+        };
+        brew_pipeline::StreamBinding::new(self, state)
+    }
+}
+impl ProjectState {
+    /// The rows of `chunk` before the first row that fails, and the error of that row.
+    ///
+    /// The steps run over longer and longer starts of the chunk, cut in half each time, so a chunk
+    /// of a thousand rows runs them about ten times. This is only done after a step failed.
+    fn before(
+        &self,
+        chunk: &Chunk,
+        scratch: &mut Scratch,
+        mut error: Error,
+    ) -> Result<(Option<Chunk>, Error)> {
+        let start = |rows: usize| chunk.clone().select(&Selection::identity(rows));
+        // The first `good` rows run, and the first `bad` rows do not.
+        let (mut good, mut bad) = (0, chunk.len());
+        while bad - good > 1 {
+            let middle = good + (bad - good) / 2;
+            match self.exprs.steps(&start(middle)?, scratch) {
+                Ok(()) => good = middle,
+                Err(failed) => (bad, error) = (middle, failed),
+            }
+        }
+        if good == 0 {
+            return Ok((None, error));
+        }
+        let mut columns = Vec::with_capacity(self.exprs.len());
+        self.exprs.evaluate(&start(good)?, scratch, &mut columns)?;
+        Ok((Some(Chunk::with_rows(columns, good)?), error))
+    }
+}
+
+impl brew_pipeline::StreamOperator for Project {
+    type State = ProjectState;
+    type Local = Projecting;
+
+    fn local(&self, state: &ProjectState) -> Projecting {
+        Projecting { scratch: state.exprs.scratch(), failed: None }
+    }
+
+    fn push(
+        &self,
+        state: &ProjectState,
+        chunk: &mut Chunk,
+        local: &mut Projecting,
+    ) -> Result<Progress> {
+        if let Some(error) = local.failed.take() {
+            return Err(error);
+        }
+        let mut columns = Vec::with_capacity(state.exprs.len());
+        let rows = chunk.len();
+        let taken = std::mem::replace(chunk, Chunk::with_rows(Vec::new(), 0)?);
+        if let Err(error) = state.exprs.steps(&taken, &mut local.scratch) {
+            if !state.before || taken.kept().is_some() {
+                return Err(error);
+            }
+            // The rows before the error go on, and the error comes at the next call, which is
+            // after those rows went through everything below. A limit below that has its rows by
+            // then stops the query, and the error is not seen, as in PostgreSQL.
+            let (rows, error) = state.before(&taken, &mut local.scratch, error)?;
+            let Some(rows) = rows else {
+                return Err(error);
+            };
+            *chunk = rows;
+            local.failed = Some(error);
+            return Ok(Progress::Again);
+        }
+        state.exprs.hand_over(taken, &mut local.scratch, &mut columns)?;
+        *chunk = Chunk::with_rows(columns, rows)?;
+        Ok(Progress::More)
+    }
+
+    /// A pass over the rows for every step that does anything to one. See [`Prepared::passes`].
+    ///
+    /// A projection that only names columns answers zero, which is what most of them are and what
+    /// the rule above the scan was calibrated against.
+    fn weight(&self, state: &ProjectState) -> usize {
+        state.exprs.passes()
     }
 }

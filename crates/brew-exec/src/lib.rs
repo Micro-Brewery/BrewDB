@@ -89,11 +89,9 @@ mod cutoff;
 mod devicecard;
 mod enginenames;
 mod entrynames;
-mod expr;
 mod extents;
 mod fetch;
 mod functionnames;
-mod fused;
 mod gather;
 mod group;
 mod group_count;
@@ -105,7 +103,6 @@ mod join;
 mod jsonwalk;
 mod key;
 mod keywords;
-mod lambda;
 mod lateral;
 mod linkjoin;
 mod links;
@@ -113,11 +110,9 @@ mod lookup;
 mod merged;
 mod metadata;
 mod normal;
-mod ordering;
 mod pairs;
 mod percent;
 mod places;
-mod prepared;
 mod query;
 mod recursive;
 mod register;
@@ -143,20 +138,19 @@ mod typenames;
 mod unnest;
 mod window;
 mod writemetrics;
-mod written;
 
 #[cfg(test)]
 mod tests;
 
+pub use brew_physical_plan::written;
+pub use brew_physical_plan::{Prepared, Scratch};
+pub use brew_physical_plan::{evaluate, evaluate_all};
 pub use build::{
     Handoff, TopCut, build, build_cut_into, build_execution, build_handed_into, build_measured,
     build_measured_into, build_pruned_into, build_with, physical_explain, sibling_reads,
     summarized, walks_siblings,
 };
-pub use expr::{evaluate, evaluate_all};
 pub use links::{declared, known};
-pub use prepared::{Prepared, Scratch};
 pub use query::Query;
 pub use register::registries;
 pub use schema::Schema;
-pub use written::written;

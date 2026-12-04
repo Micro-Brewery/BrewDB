@@ -31,9 +31,9 @@ use brew_pipeline::{Progress, Stream};
 use brew_plan::{ExprRef, Plan, Slice};
 use brew_vector::{Chunk, Data};
 
-use crate::prepared::{Prepared, Scratch};
 use crate::schema::Schema;
 use crate::source::{file_arguments, positions};
+use brew_physical_plan::{Prepared, Scratch};
 
 /// Reads the rows its input names out of one Parquet file.
 #[derive(Debug)]

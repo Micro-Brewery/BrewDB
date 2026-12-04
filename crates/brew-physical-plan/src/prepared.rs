@@ -386,7 +386,7 @@ impl Prepared {
     }
 
     /// Prepares expressions whose caller can evaluate a shared expression graph as one unit.
-    pub(crate) fn shared(
+    pub fn shared(
         plan: &impl brew_expr::ExprAccess,
         exprs: &[ExprRef],
         schema: &Schema,

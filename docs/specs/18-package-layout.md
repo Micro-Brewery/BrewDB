@@ -48,15 +48,15 @@ The failure mode being avoided is a crate tree that looks modular and is not: fo
 
 `brew-plan` owns the bound logical relation tree, its textual form, relational validation and the existing Shape mapping for operator/pipeline identities. It embeds the common expression arena. Physical input slots are rejected at logical optimization entry points.
 
-`brew-physical-plan` owns the shared Schema, Scan/Filter/Project descriptors, operator-scoped expression input bindings, layout validation and physical/logical source mapping at rank 10. `brew-physical-planner` selects this initial family at rank 12 through a narrow source resolver and existing predicate analysis. Both crates remain independent of catalog, native, engine and concrete execution backends. [Physical scan/filter/project planning](31-physical-scan-filter-project.md) specifies implemented coverage and remaining adapters.
+`brew-physical-plan` owns reusable executable Scan/Filter/Project operators, Schema, input bindings, layout validation and the shared Prepared/Step implementation at rank 10. Its operators bind to per-execution state through lower-level pipeline protocols. `brew-physical-planner` selects this initial family at rank 12 through a narrow source resolver and existing predicate analysis. Both remain independent of native, catalog and engine implementations. [The physical operator contract](32-physical-operator-contract.md) specifies implemented roles and remaining adapters.
 
 `brew-optimizer`, the rewrite passes, cardinality estimation, join ordering, RPT, layout adaptation. Each pass is a module with a uniform interface, which is what makes document 9.1's per-pass disabling and document 14.2's automatic bisection possible.
 
 **Execution.**
 
-`brew-pipeline`, the push operator interface, the pipeline, and the single threaded driver. Source, stream and sink, the four reasons an operator can be blocked, the one pull adapter at the root of the query, and the instrumentation shim that wraps an operator of any of the three kinds so that measuring one is not something an operator can forget to do. Rank 4, because it is plumbing over chunks and knows nothing about a schema, a plan or a binding, which is what lets an operator be tested with a source made of two literal chunks and no planner anywhere in the picture. Depends on `brew-common`, `brew-vector` and `brew-metrics`.
+`brew-pipeline` owns Source/Stream/Sink protocols, typed operator-state bindings, pipelines, serial/parallel drivers, instrumentation and the basic Executor at rank 4. Executor validates ordered dependencies and drives them on the existing Pool/Lease; ready-queue and Blocked wakeup scheduling remain later work. The database retains the resource root. Pipeline knows chunks, not schemas, plans, catalog or native readers. It depends on brew-common, brew-vector, brew-metrics and brew-seam.
 
-`brew-exec` owns vectorized operators, preparation, sorting and spilling at rank 13. Stored Scan/Filter/Project fragments consume the common physical choice and input layouts, then prepare the original runtime objects and state. Other families retain their existing builders during migration. The instrumentation shim and operator/pipeline IDs continue to use the Shape mapping from brew-plan. The public brew_exec::Schema path re-exports the shared physical layout.
+`brew-exec` builds vectorized pipelines from executable physical operators at rank 13. Stored Scan/Filter/Project fragments retain those same operator Arcs, with no matching runtime operator hierarchy or type-handler conversion. Query owns result delivery and delegates driving to brew-pipeline::Executor. Unmigrated families, sorting/spilling and native resource adapters retain their existing ownership until their migrations. Shape/Counters identities remain stable. Public brew_exec paths re-export the shared Schema and expression execution implementations.
 
 `brew-qc-ir` and the other `brew-qc-*` crates, the compiled engine of `docs/specs/compiler/`. Their ranks and what each may depend on are in `docs/specs/compiler/19-crate-layout.md`. They replace `brew-ir` and `brew-jit`, which were nine line scaffolds for the four tier design of document 8.
 
@@ -86,7 +86,7 @@ The failure mode being avoided is a crate tree that looks modular and is not: fo
 
 **Dependencies point downward only, and it is checked in CI by a graph tool, not by convention.** A cycle is a build failure.
 
-**Execution orchestration belongs above `brew-exec`, in `brew-engine` and the compiled engine.** In particular no format crate depends on an executor, no encoding crate does, and no storage crate does. This keeps format readers usable standalone and keeps the encoding layer from acquiring an execution dependency. The brew facade depends on brew-engine rather than directly on brew-exec.
+**Backend selection and query lifecycle belong in `brew-engine`.** Vectorized pipeline construction belongs in `brew-exec`, and dependency driving belongs in `brew-pipeline::Executor`. In particular no format crate depends on an executor, no encoding crate does, and no storage crate does. This keeps format readers usable standalone and keeps the encoding layer from acquiring an execution dependency. The brew facade depends on brew-engine rather than directly on brew-exec.
 
 **`brew-vector` is depended on by almost everything and depends on almost nothing.** Its interface is specified before the operators are written and changed only by RFC, per document 7.1.
 
@@ -112,7 +112,7 @@ The claim in document 00 is that the crate structure lets modern work be adopted
 
 **A new encoding.** A module in `brew-encoding`, a row in the candidate table, kernels generated. Nothing above changes. This is the case the tree is most optimized for because it is the case that recurs most often.
 
-**A new operator algorithm**, a different hash table or a different join strategy. A module in `brew-exec` behind the existing operator interface, plus a runtime switch. Nothing else changes.
+**A new operator algorithm** belongs to the corresponding executable physical operator and its planner selection. Unmigrated families remain in brew-exec until their physical migration; extensions implement the common operator and execution roles. A separate vectorized operator tree is not introduced.
 
 **A new optimizer rewrite.** A pass module in `brew-optimizer` with the uniform interface, automatically getting per-pass disabling and automatic bisection.
 

@@ -232,7 +232,11 @@ pub fn evaluate_all(
 }
 
 /// Evaluates a list of expressions using the parsed zone of the query session.
-pub(crate) fn evaluate_all_in_time_zone(
+/// Evaluate expressions with the execution session's time zone.
+///
+/// # Errors
+/// Returns the first expression evaluation error.
+pub fn evaluate_all_in_time_zone(
     plan: &Plan,
     exprs: &[ExprRef],
     schema: &Schema,

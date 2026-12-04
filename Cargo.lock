@@ -504,7 +504,13 @@ version = "0.10.16"
 dependencies = [
  "brew-common",
  "brew-expr",
+ "brew-functions-common",
+ "brew-functions-nested",
+ "brew-kernels",
+ "brew-pipeline",
  "brew-plan",
+ "brew-seam",
+ "brew-vector",
 ]
 
 [[package]]

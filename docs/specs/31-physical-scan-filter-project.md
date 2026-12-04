@@ -1,6 +1,6 @@
 # Physical scan, filter and project planning
 
-`brew-physical-plan` describes stored scans and streaming filters/projections. `brew-physical-planner` selects these plans before the vectorized backend prepares them. `brew-plan::Node` remains the bound logical relation tree. Other relation families still use their existing builders.
+`brew-physical-plan` owns executable stored scans and streaming filters/projections. `brew-physical-planner` selects these plans before the vectorized backend prepares them. `brew-plan::LogicalOperator` remains the bound logical relation contract. Other relation families still use their existing builders.
 
 ## Expressions and input layouts
 
@@ -14,17 +14,17 @@ There is one bound expression vocabulary in `brew-expr`. `Expr::Column(ColumnBin
 
 ## Physical choices and preparation
 
-Scan, Filter and Project each implement the shared [PhysicalOperator contract](32-physical-operator-contract.md). Validation, rewrites and EXPLAIN consume this contract; vectorized preparation uses a concrete-type handler registry.
+Scan, Filter and Project each implement the shared [executable PhysicalOperator contract](32-physical-operator-contract.md). Validation, rewrites and EXPLAIN consume this contract; vectorized preparation binds the same operator Arcs to fresh state through their execution factories.
 
 The query path binds a logical plan, optimizes it, then routes it to an execution backend. In the vectorized backend, `Building::node` tries common physical planning for stored Get/Filter/Project subtrees before entering the legacy node dispatch. A successfully planned subtree is prepared immediately; a named Legacy result lets the existing builder handle the node and visit its children. The initial implementation has no separate physical-optimizer pass.
 
 `brew_physical_planner::plan` produces Scan/Filter/Project operators in child-before-parent order. The planner entry point checks subtree support and dispatches generation to `plan_get.rs`, `plan_filter.rs` and `plan_project.rs`; each module owns the physical generation for its logical node. It selects zone bounds, LIKE needles and filter placement with the existing predicate analysis. A filter immediately above a stored scan remains fused into that scan; a filter above a projection remains a streaming filter. SQL semantics and evaluation order are preserved.
 
-The narrow `SourceResolver` resolves a source and its stored projection once during planning. The temporary `CatalogSources` adapter holds the current catalog/table borrows outside the descriptors. `SourceId` is local to that preparation context; it is not a persistent table or snapshot identity. Provider snapshots have not been introduced by this change.
+The narrow `SourceResolver` resolves a source and its stored projection once during planning. The temporary `CatalogSources` adapter holds the current catalog/table borrows outside the operators. `SourceId` is local to that preparation context; it is not a persistent table or snapshot identity. Provider snapshots have not been introduced by this change.
 
-The vectorized builder consumes selected descriptors without resolving table names or stored column positions again. It prepares the existing Scan, Filter, Project and Prepared/Step implementations. Scan cursors, working buffers, compaction policy, expression scratch and local/shared execution state remain in the existing runtime objects. Dictionary evaluation, decimal fusion, residual predicates, runtime filters, cutoff and native scan loops retain their implementations.
+The vectorized pipeline_builder consumes selected operators without resolving table names or stored column positions again. Physical Filter and Project own their batch algorithms and prepare fresh programs/scratch for each execution. Physical Scan binds its source role to a fresh native cursor through ScanProvider. The native cursor owns storage decoding, stripe work and fused storage fast paths, and no longer implements a pipeline Source. Prepared/Step, decimal fusion and private expression evaluation have one implementation in physical-plan. Native/catalog dependencies stay in the adapter. Dictionary/probe setup remains lazy until dependencies finish; residual predicates, runtime filters, cutoff and late materialization retain their behavior.
 
-Descriptors carry output schemas. Stored scans are finite; ordering and vector representation are unspecified. This initial family does not establish general required/provided property rules.
+Physical operators carry output schemas. Stored scans are finite; ordering and vector representation are unspecified. This initial family does not establish general required/provided property rules.
 
 ## Explanation and migration boundaries
 
@@ -32,10 +32,12 @@ Ordinary EXPLAIN appends vectorized physical plans using the same planner as exe
 
 Unmigrated relation families and lambda scopes return explicit `PlanAttempt::Legacy` reasons. Their child scan subtrees can still use physical planning; inherited predicates must remain applied. The existing compiled pruning-only handoff is a separate adapter because it deliberately performs pruning without predicate evaluation. Specialized summary, graph and fetch paths retain their existing ownership until their respective migrations.
 
-The two new crates depend on lower-level expression/plan contracts. They do not depend on catalog, native, engine or a concrete execution backend. No second public PhysicalExpr hierarchy, runtime owner, scheduler, transport codec or distributed execution path is introduced.
+These crates depend on lower-level expression/plan contracts. They do not depend on catalog, native, engine or a concrete execution backend. No second public PhysicalExpr hierarchy, runtime owner, scheduler, transport codec or distributed execution path is introduced.
 
 ## Validation
 
 See [physical framework measurements](perf/198-physical-scan-filter-project.md) for the exact candidate, complete regression and paired performance evidence. Tests cover operator-scoped bindings, stale layouts, incorrect scopes/types, logical-stage rejection, fixed filter placement, repeated preparation, reordered/empty projections and the lambda/scan adapter boundary. A test-only observer records successful lowering through the normal build entry, covering each supported root and stored scans below a legacy join. The regression checks this path separately from EXPLAIN and row counts; returning the same rows through the legacy builder cannot satisfy it. The observer adds no production instrumentation.
 
 The generation-module layout, direct PhysicalOperator interfaces and current-candidate validation are recorded in [physical generation measurements](perf/200-physical-generation-modules.md).
+
+Executable state boundaries, the common pipeline executor and current-candidate evidence are recorded in [the executable-operator measurements](perf/203-executable-physical-operators.md).

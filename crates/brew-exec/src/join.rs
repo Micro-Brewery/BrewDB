@@ -98,7 +98,6 @@ use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Plan, Slice};
 use brew_vector::{Chunk, Data, Selection, VECTOR_SIZE, Validity, Vector};
 
 use crate::buffer::Buffered;
-use crate::expr::evaluate_all_in_time_zone;
 use crate::extents::{Extents, Spread};
 use crate::gather::{self, Gathering};
 use crate::lookup::{Lookup, MISS, NONE, Scratch};
@@ -107,6 +106,7 @@ use crate::rows;
 use crate::schema::Schema;
 use crate::side::{Build, PAD, laid_out};
 use crate::sideways::{Domain, Sideways};
+use brew_physical_plan::evaluate_all_in_time_zone;
 
 /// Why a join that found a key did not walk every pair, for the metrics document.
 const KEYED: &str = "a conjunct of the condition is an equality with one side's columns on each \
