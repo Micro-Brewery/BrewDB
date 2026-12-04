@@ -986,7 +986,7 @@ impl Reader {
             return Ok(brew_common::Value::Varchar(text.to_string()));
         }
         let value = brew_common::Value::Varchar(text.to_string());
-        match brew_functions_common::cast_value(&value, &field.ty, false) {
+        match brew_functions::common::cast_value(&value, &field.ty, false) {
             Ok(converted) => Ok(converted),
             Err(_) => Err(Error::conversion(self.conversion_error(text, original, at, line))),
         }

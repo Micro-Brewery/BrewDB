@@ -127,7 +127,7 @@ fn given(
 /// The id a value of `FIELD_IDS` gives, cast to an integer the way the pin casts it, which makes
 /// a NULL zero, and refused if an earlier column has it.
 fn integer(value: &Value, seen: &mut HashSet<u32>) -> Result<i32> {
-    let id = match brew_functions_common::cast::cast_value(value, &LogicalType::Integer, false) {
+    let id = match brew_functions::common::cast::cast_value(value, &LogicalType::Integer, false) {
         Ok(Value::Integer(id)) => Some(id),
         Ok(_) => None,
         Err(error) => {

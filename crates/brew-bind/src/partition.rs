@@ -315,7 +315,7 @@ fn flag(name: &str, text: Option<&str>, written: Option<&Written>) -> Result<boo
         Some((ty, value)) if *ty != LogicalType::Varchar => (ty.clone(), value.clone()),
         _ => (LogicalType::Varchar, Value::Varchar(text.trim_matches('\'').into())),
     };
-    match brew_functions_common::cast_value(&value, &LogicalType::Boolean, true) {
+    match brew_functions::common::cast_value(&value, &LogicalType::Boolean, true) {
         Ok(Value::Boolean(on)) => Ok(on),
         _ => Err(Error::invalid_input(format!(
             "Copy option \"{name}\" expected an argument of type BOOLEAN - the argument \
@@ -326,7 +326,7 @@ fn flag(name: &str, text: Option<&str>, written: Option<&Written>) -> Result<boo
 
 /// A value cast to an unsigned 64 bit number, if it is one.
 fn cast_unsigned(value: &Value) -> Option<u64> {
-    match brew_functions_common::cast_value(value, &LogicalType::UBigInt, true) {
+    match brew_functions::common::cast_value(value, &LogicalType::UBigInt, true) {
         Ok(Value::UBigInt(number)) => Some(number),
         _ => None,
     }

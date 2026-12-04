@@ -7,6 +7,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod file;
+pub mod hive;
+
+pub use brew_csv::{Given, Retype};
+pub use file::{
+    Footers, MAIN_FILE, TYPES_SET, content_files, csv_candidates, csv_columns, csv_fields,
+    csv_given, csv_types, files, is_file, is_pattern, json_text, open_csv, open_parquet,
+    parquet_bloom_excludes, parquet_footer, parquet_footers, parquet_outline, union_fields,
+};
+pub use hive::{Extras, add_extras, extras, filename_column, hive_value, partitions};
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
@@ -16,7 +27,23 @@ use brew_expr::table_function::{
     TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
 };
 use brew_io::vfs::SequentialWriter;
+use brew_parquet::MetadataTable;
 use brew_storage::api::{CopyFormat, CopyWriter};
+
+/// Maps a Parquet metadata [`brew_functions::TableFunction`] to its [`MetadataTable`] kind.
+#[must_use]
+pub const fn parquet_metadata_table(
+    function: brew_functions::TableFunction,
+) -> Option<MetadataTable> {
+    match function {
+        brew_functions::TableFunction::ParquetMetadata => Some(MetadataTable::Columns),
+        brew_functions::TableFunction::ParquetSchema => Some(MetadataTable::Schema),
+        brew_functions::TableFunction::ParquetKvMetadata => Some(MetadataTable::KeyValue),
+        brew_functions::TableFunction::ParquetFileMetadata => Some(MetadataTable::File),
+        brew_functions::TableFunction::ParquetFullMetadata => Some(MetadataTable::Full),
+        _ => None,
+    }
+}
 
 /// Built-in Parquet scan table function (`read_parquet`).
 #[derive(Debug, Default, Clone, Copy)]

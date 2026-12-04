@@ -61,10 +61,10 @@ pub(crate) fn treated_window(written: &str) -> Option<Error> {
 pub(crate) fn refuses_treatment(written: &str) -> bool {
     kind_of(written) == Some(FunctionKind::Window)
         && !matches!(
-            brew_functions_window::kind::Kind::of(written),
+            brew_functions::window::kind::Kind::of(written),
             Some(
-                brew_functions_window::kind::Kind::Picked(_)
-                    | brew_functions_window::kind::Kind::Shifted(_)
+                brew_functions::window::kind::Kind::Picked(_)
+                    | brew_functions::window::kind::Kind::Shifted(_)
             )
         )
 }

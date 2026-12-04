@@ -21,7 +21,7 @@ use brew_common::{Cancel, Error, LogicalType, Result, Session, SessionTimeZone, 
 use brew_execution_common::Progress;
 use brew_execution_common::legacy::Stream;
 use brew_functions::{TableFunction, series_length};
-use brew_kernels::Stepping;
+use brew_functions::kernels::Stepping;
 use brew_plan::{ExprRef, Plan, Slice};
 use brew_vector::{Chunk, VECTOR_SIZE};
 

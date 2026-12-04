@@ -1971,7 +1971,7 @@ pub fn unknown_setting(name: &str) -> String {
 #[must_use]
 pub fn unknown_enum_value(written: &str, enum_name: &str, values: &[&str]) -> String {
     let mut scored: Vec<(f64, &str)> =
-        values.iter().map(|value| (brew_kernels::jaro_winkler(value, written), *value)).collect();
+        values.iter().map(|value| (crate::kernels::jaro_winkler(value, written), *value)).collect();
     scored.sort_by(|left, right| left.1.cmp(right.1));
     scored.sort_by(|left, right| right.0.total_cmp(&left.0));
     let near: Vec<String> = scored

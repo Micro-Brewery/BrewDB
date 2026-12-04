@@ -10,7 +10,7 @@ use brew_common::{Cancel, Error, LogicalType, Result, Session, Value};
 use brew_execution_common::Progress;
 use brew_execution_common::legacy::Stream;
 use brew_functions::{TableFunction, json_walk_fields};
-use brew_kernels::json::{Entry, entries};
+use brew_functions::kernels::json::{Entry, entries};
 use brew_plan::{ExprRef, Plan, Slice};
 use brew_vector::{Chunk, VECTOR_SIZE};
 

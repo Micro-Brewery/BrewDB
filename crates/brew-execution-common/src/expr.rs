@@ -21,7 +21,7 @@
 //! disagree.
 
 use brew_common::{Error, Result, SessionTimeZone, Value};
-use brew_functions_common::{cast_in_time_zone, combine, compare, is_true};
+use brew_functions::common::{cast_in_time_zone, combine, compare, is_true};
 
 use brew_plan::{Expr, ExprRef, Plan};
 use brew_vector::{Chunk, Vector};
@@ -146,17 +146,17 @@ pub(crate) fn evaluate_in_time_zone(
             }
             // `random()`, the UUID makers and the kernels of `pg_proc` with no argument have no
             // argument to take a row count from, so they are given the chunk's.
-            if brew_kernels::needs_rows(plan.string(name)) && plan.expr_list(args).is_empty() {
-                return brew_kernels::call_rows(plan.string(name), &ty, chunk.len());
+            if brew_functions::kernels::needs_rows(plan.string(name)) && plan.expr_list(args).is_empty() {
+                return brew_functions::kernels::call_rows(plan.string(name), &ty, chunk.len());
             }
             let args =
                 evaluate_all_in_time_zone(plan, plan.expr_list(args), schema, chunk, time_zone)?;
             // The renderer runs only if a kernel asks for it, which is only on the row that divides
             // by zero, so a chunk that computes nothing but answers pays nothing for it.
             let name = plan.string(name);
-            match brew_kernels::call_in_time_zone(name, &args, &ty, time_zone) {
+            match brew_functions::kernels::call_in_time_zone(name, &args, &ty, time_zone) {
                 Some(answer) => answer,
-                None => brew_kernels::call(name, &args, &ty, Some(&|| written(plan, expr, schema))),
+                None => brew_functions::kernels::call(name, &args, &ty, Some(&|| written(plan, expr, schema))),
             }
         }
         Expr::Aggregate { name, .. } => Err(Error::internal(format!(

@@ -50,7 +50,7 @@ use brew_common::{
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::encoding::{bitpack, chooser, integer, string};
 use brew_io::{Filesystem, Mapped, OpenMode, RealFilesystem};
-use brew_kernels::Recipe;
+use brew_functions::kernels::Recipe;
 use brew_common::metrics::{LoadProfile, Stage};
 use brew_storage::sieve::Sieve;
 use brew_storage::{Probe, Range};
@@ -7893,7 +7893,7 @@ fn passing(values: &Vector, function: &str, pattern: &str, recipe: &Recipe) -> O
     let pattern =
         Vector::constant(LogicalType::Varchar, Value::Varchar(pattern.into()), values.len());
     let passed =
-        brew_kernels::call_prepared(recipe, &[values, &pattern], &LogicalType::Boolean, None)
+        brew_functions::kernels::call_prepared(recipe, &[values, &pattern], &LogicalType::Boolean, None)
             .ok()?;
     Some((0..passed.len()).map(|row| passed.value_at(row) == Value::Boolean(true)).collect())
 }
@@ -22317,7 +22317,7 @@ mod tests {
             .with_validity(Validity::from_run(&valid));
 
         let resting = dictionary.footprint();
-        let lens = brew_kernels::call("length", &[&rows], &LogicalType::BigInt, None)
+        let lens = brew_functions::kernels::call("length", &[&rows], &LogicalType::BigInt, None)
             .expect("length reads");
         let counted = dictionary.footprint() - resting;
         let blocks = dictionary.len().div_ceil(TEXT_PAYLOAD_VALUES);
@@ -22384,7 +22384,7 @@ mod tests {
         // reading every value this often makes worth building. A block is tens of bytes a value.
         let resting = starved.footprint();
         let ends = spellings.len() * size_of::<u32>();
-        let lowered = brew_kernels::call("lower", &[&rows], &LogicalType::Varchar, None)
+        let lowered = brew_functions::kernels::call("lower", &[&rows], &LogicalType::Varchar, None)
             .expect("lower reads");
         assert_eq!(answers(&lowered), expected(&|text| text.to_lowercase()), "lower");
         assert!(starved.footprint() <= resting + ends, "lower kept a block it read");
@@ -22392,7 +22392,7 @@ mod tests {
         let start = Vector::constant(LogicalType::BigInt, Value::BigInt(3), rows.len());
         let length = Vector::constant(LogicalType::BigInt, Value::BigInt(9), rows.len());
         let cut =
-            brew_kernels::call("substring", &[&rows, &start, &length], &LogicalType::Varchar, None)
+            brew_functions::kernels::call("substring", &[&rows, &start, &length], &LogicalType::Varchar, None)
                 .expect("substring reads");
         let cut_of = |text: &str| text.chars().skip(2).take(9).collect::<String>();
         assert_eq!(answers(&cut), expected(&cut_of), "substring");
@@ -22400,7 +22400,7 @@ mod tests {
 
         // Every block has been read twice now and dropped the second time as well, which is a
         // column's worth dropped for want of a budget, so the next visit keeps what it reads.
-        let raised = brew_kernels::call("upper", &[&rows], &LogicalType::Varchar, None)
+        let raised = brew_functions::kernels::call("upper", &[&rows], &LogicalType::Varchar, None)
             .expect("upper reads");
         assert_eq!(answers(&raised), expected(&|text| text.to_uppercase()), "upper");
         let payload = spellings.iter().map(String::len).sum::<usize>();
@@ -22408,7 +22408,7 @@ mod tests {
             starved.footprint() >= resting + payload,
             "a visit that has dropped a column's worth of blocks keeps what it reads"
         );
-        let again = brew_kernels::call("upper", &[&rows], &LogicalType::Varchar, None)
+        let again = brew_functions::kernels::call("upper", &[&rows], &LogicalType::Varchar, None)
             .expect("upper reads kept blocks");
         assert_eq!(answers(&again), answers(&raised), "the kept blocks answer the same");
         fs::remove_file(path).expect("remove scratch file");

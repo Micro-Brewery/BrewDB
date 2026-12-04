@@ -4,14 +4,14 @@
 //! those two, a list of keys or of values, a list of key and value structs, one value or a list of
 //! at most one. That is a template the signature table does not express, so these are settled here
 //! the same way `struct_pack` and `list_aggr` are, and the plan records the call with the type it
-//! works out. Map type templates and computation belong to `brew_functions_nested`.
+//! works out. Map type templates and computation belong to `brew_functions::nested`.
 
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_plan::ExprRef;
 
 use crate::binder::Binder;
 
-use brew_functions_nested::map_signature::{parts, resolve};
+use brew_functions::nested::map_signature::{parts, resolve};
 
 /// The pin's refusal of a call that fits none of the ways it can be written.
 pub(crate) fn no_match(written: &str, types: &[LogicalType], candidates: &[&str]) -> Error {

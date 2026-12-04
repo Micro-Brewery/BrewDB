@@ -22,8 +22,8 @@ use brew_plan::{ColumnBinding, Expr, ExprRef};
 use crate::binder::Binder;
 use crate::scope::Scope;
 
-use brew_functions_nested::lambda::LAMBDA_FUNCTIONS;
-pub(crate) use brew_functions_nested::lambda::{FILTER, INVOKE, REDUCE, TRANSFORM};
+use brew_functions::nested::lambda::LAMBDA_FUNCTIONS;
+pub(crate) use brew_functions::nested::lambda::{FILTER, INVOKE, REDUCE, TRANSFORM};
 
 /// The name the plan records for a name written in a call, if it is a function that takes a lambda.
 pub(crate) fn lambda_function(written: &str) -> Option<&'static str> {

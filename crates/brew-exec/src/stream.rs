@@ -3,7 +3,7 @@ use brew_common::{Result, Session, Value};
 use brew_execution_common::Progress;
 use brew_execution_common::legacy::Stream;
 use brew_execution_common::{Prepared, Scratch};
-use brew_functions_common::row_count;
+use brew_functions::common::row_count;
 use brew_vector::{Chunk, Selection};
 
 /// Skips `offset` rows and then emits at most `count` of them.
@@ -229,7 +229,7 @@ impl Stream for Limit {
 /// in a window.
 fn same(left: &[Value], right: &[Value]) -> Result<bool> {
     for (left, right) in left.iter().zip(right) {
-        if brew_functions_common::order_with_nulls(left, right, false)? != std::cmp::Ordering::Equal
+        if brew_functions::common::order_with_nulls(left, right, false)? != std::cmp::Ordering::Equal
         {
             return Ok(false);
         }

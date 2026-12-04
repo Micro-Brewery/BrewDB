@@ -23,15 +23,18 @@ use brew_common::{
     Origin, RecursiveUnion, Result, Semantics, Session, ShowBehavior, SortOperators, SortedTargets,
     Span, SqlState, Stat, StateKey, TableNames, UnknownTypes, Value, ValuesNames, WindowOrder,
 };
-use brew_functions::{
-    Columns, Extras, FILE_ROW_NUMBER, Footers, FunctionKind, Given, MAIN_FILE, Resolved, Retype,
-    TYPES_SET, TableFunction, add_extras, content_files, csv_candidates, csv_columns, csv_fields,
-    csv_given, csv_types, extras, files, is_file, is_pattern, json_text, kind_of, open_csv,
-    open_parquet, parquet_footers, parquet_outline, resolve, resolve_pragma, resolve_table,
-    union_fields,
+use brew_formats::{
+    Extras, Footers, Given, MAIN_FILE, Retype, TYPES_SET, add_extras, content_files,
+    csv_candidates, csv_columns, csv_fields, csv_given, csv_types, extras, files, is_file,
+    is_pattern, json_text, open_csv, open_parquet, parquet_footers, parquet_metadata_table,
+    parquet_outline, union_fields,
 };
-use brew_functions_common::{percentage, row_count};
-use brew_kernels::json::scan;
+use brew_functions::{
+    Columns, FILE_ROW_NUMBER, FunctionKind, Resolved, TableFunction, kind_of, resolve,
+    resolve_pragma, resolve_table,
+};
+use brew_functions::common::{percentage, row_count};
+use brew_functions::kernels::json::scan;
 
 use brew_parser::ast::{self, Ast, Distinct, LiteralKind, Nulls, Order, Quantifier, SetOp};
 use brew_parser::{NONE, identifier_parts};
@@ -4629,7 +4632,7 @@ impl<'a> Binder<'a> {
         };
         if let Some(proc) = series
             && !ENGINE_SERIES.contains(&proc.src)
-            && let Some(array) = brew_kernels::pgproc::rows_of(proc.src)
+            && let Some(array) = brew_functions::kernels::pgproc::rows_of(proc.src)
             && let Some(returns) = brew_pgtypes::logical_type(proc.result)
         {
             let list = self.pgproc_kernel(array, &bound, LogicalType::List(Box::new(returns)))?;
@@ -4685,10 +4688,12 @@ impl<'a> Binder<'a> {
             }
             // The footer tables take their patterns the way the file readers do, a pattern that
             // matches nothing included, which is an error here and no rows for `read_text`.
-            Columns::Fixed(fields) if resolved.function.parquet_table().is_some() => {
+            Columns::ParquetMetadata => {
                 let paths = self.footer_paths(cast[0])?;
                 cast = paths.iter().map(|path| self.path_constant(path)).collect();
-                fields
+                parquet_metadata_table(resolved.function)
+                    .ok_or_else(|| Error::internal("a parquet metadata call with no table kind"))?
+                    .fields()
             }
             Columns::Fixed(fields) => fields,
             columns => {
@@ -5378,7 +5383,7 @@ impl<'a> Binder<'a> {
         }
         // Anything else is cast to the type the parameter wants, so `header=0` is false and
         // `delim=1` is the string `1`, as the pin casts it.
-        match brew_functions_common::cast_value(&value, wanted, false) {
+        match brew_functions::common::cast_value(&value, wanted, false) {
             Ok(value) => {
                 let at = self.plan.add_value(value.clone());
                 let cast = self.plan.add_expr(Expr::Constant(at), wanted.clone());
@@ -7024,18 +7029,18 @@ impl<'a> Binder<'a> {
             // An ordered call keeps its rows until the end whatever the aggregate is, so its state
             // is those rows, though the aggregate still has to be one that has a state at all.
             let mut layout =
-                brew_functions_aggregate::state_layout(resolved.name, &arguments, &ty)?;
+                brew_functions::aggregate::state_layout(resolved.name, &arguments, &ty)?;
             if !order.is_empty() {
-                layout = brew_functions_aggregate::ordered_layout(&columns);
+                layout = brew_functions::aggregate::ordered_layout(&columns);
             }
             columns.truncate(given);
-            let from = brew_functions_aggregate::state_constants(resolved.name);
+            let from = brew_functions::aggregate::state_constants(resolved.name);
             let mut constants = Vec::with_capacity(given);
             for (at, &arg) in cast[..given].iter().enumerate() {
                 constants.push(if at >= from { fold::value_of(&self.plan, arg)? } else { None });
             }
             ty = LogicalType::aggregate_state(resolved.name, columns, ty, layout, constants, order);
-            name.push_str(brew_functions_aggregate::EXPORTED);
+            name.push_str(brew_functions::aggregate::EXPORTED);
         }
         // PostgreSQL takes the mean of an integer or a decimal as a `numeric`: `int8_avg` and
         // `numeric_avg` divide the exact sum by the count with `numeric_div`. The sum and the count
@@ -7073,7 +7078,7 @@ impl<'a> Binder<'a> {
     /// exact `numeric` sums and answers a `numeric`, and of a `real` or a `double precision` in the
     /// state of `float8_accum` and answers a `double precision`, where the pin answers a DOUBLE
     /// from a Welford state for both. The calls take the names of PostgreSQL's final functions,
-    /// which are the states of [`brew_kernels`] that keep them. `corr`, the covariances and the
+    /// which are the states of [`brew_functions::kernels`] that keep them. `corr`, the covariances and the
     /// `regr_*` family keep the state of `float8_regr_accum` under the names of their final
     /// functions too, which answers null for a constant column where the pin answers NaN. Any
     /// other call is as resolved.
@@ -7416,7 +7421,7 @@ impl<'a> Binder<'a> {
         if order.is_empty() {
             return (name.to_string(), Vec::new());
         }
-        (brew_functions_aggregate::ordered_name(name, given, &order), order)
+        (brew_functions::aggregate::ordered_name(name, given, &order), order)
     }
 
     // ----------------------------------------------------------------- windows
@@ -7595,7 +7600,7 @@ impl<'a> Binder<'a> {
             let order = if parts.inner.is_empty() { &parts.order } else { &parts.inner };
             let keys: Vec<LogicalType> =
                 order.iter().map(|key| self.plan.expr_type(key.expr).clone()).collect();
-            brew_functions_window::signature::validate_fill(&types[0], &keys, distinct, treated)?;
+            brew_functions::window::signature::validate_fill(&types[0], &keys, distinct, treated)?;
         }
         // Upstream's sentence, doubled quotes and all. A DISTINCT over an aggregate inside an OVER
         // is ordinary and answered, and a DISTINCT over a ranking window is refused there, because

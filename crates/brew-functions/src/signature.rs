@@ -8,8 +8,8 @@
 #[cfg(test)]
 use brew_common::MAX_DECIMAL_WIDTH;
 use brew_common::{Error, LogicalType, Result};
-pub use brew_functions_scalar::family_signature::json_text_at;
-use brew_functions_scalar::family_signature::{
+pub use crate::scalar::family_signature::json_text_at;
+use crate::scalar::family_signature::{
     JSON_NAMES, JSONED, READ_OFF, every_match, filename, jsoned, printed, temporal,
 };
 
@@ -305,7 +305,7 @@ const TABLE: &[Entry] = &[
 /// aggregates only take this reading when a bit string is among their arguments, and leave the
 /// whole numbers to the rule they already have.
 fn bitstring(name: &str, arguments: &[LogicalType]) -> Option<(Vec<LogicalType>, LogicalType)> {
-    brew_functions_scalar::signature::bitstring(name, arguments)
+    crate::scalar::signature::bitstring(name, arguments)
 }
 
 /// Whether a name is a function at all, and which kind.
@@ -382,20 +382,20 @@ fn unvaried(name: &str, arguments: &[LogicalType]) -> Option<Result<Resolved>> {
     let computed = entry.kind == FunctionKind::Scalar
         && match entry.shape {
             Shape::Migrated(at) => {
-                brew_functions_scalar::signature::definitions()[at].computes_variant()
+                crate::scalar::signature::definitions()[at].computes_variant()
             }
             Shape::Family(at) => {
-                brew_functions_scalar::family_signature::definitions()[at].computes_variant()
+                crate::scalar::family_signature::definitions()[at].computes_variant()
             }
             Shape::Nested(at) => {
-                brew_functions_nested::signature::definitions()[at].computes_variant()
+                crate::nested::signature::definitions()[at].computes_variant()
             }
             Shape::Promoted | Shape::FixedTo(..) | Shape::Widened(..) => true,
             _ => false,
         };
     // An aggregate that reads a number reads a variant as one, so `sum` of variants is a `HUGEINT`.
     let counted = entry.kind == FunctionKind::Aggregate
-        && matches!(entry.shape,Shape::Aggregate(at) if brew_functions_aggregate::signature::definitions()[at].computes_variant());
+        && matches!(entry.shape,Shape::Aggregate(at) if crate::aggregate::signature::definitions()[at].computes_variant());
     // The ones that pick an argument rather than compute from it keep the variant, since the
     // common type of a variant and anything else is a variant.
     let picks = matches!(entry.name, "coalesce" | "greatest" | "least");
@@ -435,7 +435,7 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
         return Err(no_match(entry.name, arguments));
     }
     if let Shape::Window(at) = entry.shape {
-        let signature = brew_functions_window::signature::definitions()[at].resolve(arguments)?;
+        let signature = crate::window::signature::definitions()[at].resolve(arguments)?;
         return Ok(Resolved {
             name: entry.name,
             kind: entry.kind,
@@ -444,7 +444,7 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
         });
     }
     if let Shape::Aggregate(at) = entry.shape {
-        let signature = brew_functions_aggregate::signature::resolve(at, arguments)?;
+        let signature = crate::aggregate::signature::resolve(at, arguments)?;
         return Ok(Resolved {
             name: entry.name,
             kind: entry.kind,
@@ -461,7 +461,7 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
         {
             return resolve("list_contains", arguments);
         }
-        let signature = brew_functions_nested::signature::resolve(at, arguments)?;
+        let signature = crate::nested::signature::resolve(at, arguments)?;
         return Ok(Resolved {
             name: entry.name,
             kind: entry.kind,
@@ -496,7 +496,7 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
         let returns = LogicalType::Varchar;
         return Ok(Resolved { name: entry.name, kind: entry.kind, arguments: cast_to, returns });
     }
-    if let Some(read) = brew_functions_scalar::family_signature::rewritten(entry.name, arguments)
+    if let Some(read) = crate::scalar::family_signature::rewritten(entry.name, arguments)
         .or_else(|| rewritten(entry.name, arguments))
     {
         let (cast_to, returns) = read?;
@@ -509,7 +509,7 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
         return Ok(Resolved { name: entry.name, kind: entry.kind, arguments: cast_to, returns });
     }
     if let Shape::Family(at) = entry.shape {
-        let signature = brew_functions_scalar::family_signature::resolve(at, arguments)?;
+        let signature = crate::scalar::family_signature::resolve(at, arguments)?;
         return Ok(Resolved {
             name: entry.name,
             kind: entry.kind,
@@ -518,7 +518,7 @@ fn resolved(name: &str, arguments: &[LogicalType]) -> Result<Resolved> {
         });
     }
     if let Shape::Migrated(at) = entry.shape {
-        let signature = brew_functions_scalar::signature::resolve(at, arguments)?;
+        let signature = crate::scalar::signature::resolve(at, arguments)?;
         return Ok(Resolved {
             name: entry.name,
             kind: entry.kind,
@@ -714,10 +714,10 @@ fn no_match_spelled(name: &str, types: &str) -> Error {
         .iter()
         .chain(SETTLED)
         .chain(JSONED)
-        .chain(brew_functions_scalar::signature::candidates())
-        .chain(brew_functions_scalar::family_signature::CANDIDATES)
-        .chain(brew_functions_nested::signature::CANDIDATES)
-        .chain(brew_functions_aggregate::signature::CANDIDATES);
+        .chain(crate::scalar::signature::candidates())
+        .chain(crate::scalar::family_signature::CANDIDATES)
+        .chain(crate::nested::signature::CANDIDATES)
+        .chain(crate::aggregate::signature::CANDIDATES);
     if let Some((_, overloads)) = known.find(|(entry, _)| *entry == name) {
         message.push_str("\n\tCandidate functions:");
         for overload in *overloads {
@@ -932,7 +932,7 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
         .chain(
             WINDOW
                 .get_or_init(|| {
-                    brew_functions_window::signature::definitions()
+                    crate::window::signature::definitions()
                         .iter()
                         .enumerate()
                         .map(|(at, definition)| Entry {
@@ -949,7 +949,7 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
         .chain(
             MIGRATED
                 .get_or_init(|| {
-                    brew_functions_scalar::signature::definitions()
+                    crate::scalar::signature::definitions()
                         .iter()
                         .enumerate()
                         .map(|(at, d)| Entry {
@@ -966,7 +966,7 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
         .chain(
             FAMILY
                 .get_or_init(|| {
-                    brew_functions_scalar::family_signature::definitions()
+                    crate::scalar::family_signature::definitions()
                         .iter()
                         .enumerate()
                         .map(|(at, d)| Entry {
@@ -983,7 +983,7 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
         .chain(
             NESTED
                 .get_or_init(|| {
-                    brew_functions_nested::signature::definitions()
+                    crate::nested::signature::definitions()
                         .iter()
                         .enumerate()
                         .map(|(at, d)| Entry {
@@ -1000,7 +1000,7 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
         .chain(
             AGGREGATE
                 .get_or_init(|| {
-                    brew_functions_aggregate::signature::definitions()
+                    crate::aggregate::signature::definitions()
                         .iter()
                         .enumerate()
                         .map(|(at, d)| Entry {
@@ -1087,11 +1087,11 @@ pub fn function_rows() -> Vec<FunctionRow> {
     // with the name it resolves to, which is how this crate's list was read off in the first place.
     for (alias, real) in ALIASES
         .iter()
-        .chain(brew_functions_scalar::signature::aliases())
-        .chain(brew_functions_scalar::family_signature::ALIASES)
-        .chain(brew_functions_nested::signature::ALIASES)
-        .chain(brew_functions_aggregate::signature::ALIASES)
-        .chain(brew_functions_window::signature::ALIASES)
+        .chain(crate::scalar::signature::aliases())
+        .chain(crate::scalar::family_signature::ALIASES)
+        .chain(crate::nested::signature::ALIASES)
+        .chain(crate::aggregate::signature::ALIASES)
+        .chain(crate::window::signature::ALIASES)
     {
         let mut aliased: Vec<FunctionRow> = rows
             .iter()
@@ -1174,17 +1174,17 @@ impl Shape {
             (0..count).map(|at| if at < taken { first } else { rest }).collect::<Vec<_>>()
         };
         match self {
-            Self::Window(at) => brew_functions_window::signature::definitions()[at].declared(count),
+            Self::Window(at) => crate::window::signature::definitions()[at].declared(count),
             Self::Promoted | Self::PromotedToFirst => (all(SAME), SAME),
             Self::Aggregate(at) => {
-                brew_functions_aggregate::signature::definitions()[at].declared(count)
+                crate::aggregate::signature::definitions()[at].declared(count)
             }
-            Self::Nested(at) => brew_functions_nested::signature::definitions()[at].declared(count),
+            Self::Nested(at) => crate::nested::signature::definitions()[at].declared(count),
             Self::Family(at) => {
-                brew_functions_scalar::family_signature::definitions()[at].declared(count)
+                crate::scalar::family_signature::definitions()[at].declared(count)
             }
             Self::Migrated(at) => {
-                brew_functions_scalar::signature::definitions()[at].declared(count)
+                crate::scalar::signature::definitions()[at].declared(count)
             }
             // Promoting says `T` and the result is that same `T`, exactly.
             Self::FixedTo(from, to) | Self::Widened(from, to) => (all(from.name()), to.name()),
@@ -1222,11 +1222,11 @@ impl Shape {
 fn canonical(name: &str) -> &str {
     ALIASES
         .iter()
-        .chain(brew_functions_scalar::signature::aliases())
-        .chain(brew_functions_scalar::family_signature::ALIASES)
-        .chain(brew_functions_nested::signature::ALIASES)
-        .chain(brew_functions_aggregate::signature::ALIASES)
-        .chain(brew_functions_window::signature::ALIASES)
+        .chain(crate::scalar::signature::aliases())
+        .chain(crate::scalar::family_signature::ALIASES)
+        .chain(crate::nested::signature::ALIASES)
+        .chain(crate::aggregate::signature::ALIASES)
+        .chain(crate::window::signature::ALIASES)
         .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
         .map_or(name, |(_, real)| *real)
 }
@@ -1245,21 +1245,21 @@ fn canonical(name: &str) -> &str {
 /// What that costs is the same thing every row below costs: the message names the canonical spelling
 /// and not the written one, so `list_slice(1, 2, 3)` says `array_slice` here where upstream says
 /// `list_slice`, exactly as `len(1)` says `length`.
-const ALIASES: &[(&str, &str)] = brew_functions_window::signature::ALIASES;
+const ALIASES: &[(&str, &str)] = crate::window::signature::ALIASES;
 
 impl Entry {
     fn properties(&self) -> brew_expr::function::FunctionProperties {
         let mut properties = match self.shape {
-            Shape::Migrated(at) => brew_functions_scalar::signature::definitions()[at].properties(),
+            Shape::Migrated(at) => crate::scalar::signature::definitions()[at].properties(),
             Shape::Family(at) => {
-                brew_functions_scalar::family_signature::definitions()[at].properties()
+                crate::scalar::family_signature::definitions()[at].properties()
             }
-            Shape::Nested(at) => brew_functions_nested::signature::definitions()[at].properties(),
+            Shape::Nested(at) => crate::nested::signature::definitions()[at].properties(),
             Shape::Aggregate(at) => {
-                brew_functions_aggregate::signature::definitions()[at].properties()
+                crate::aggregate::signature::definitions()[at].properties()
             }
-            Shape::Window(at) => brew_functions_window::signature::definitions()[at].properties(),
-            _ => brew_functions_scalar::properties::named(self.name),
+            Shape::Window(at) => crate::window::signature::definitions()[at].properties(),
+            _ => crate::scalar::properties::named(self.name),
         };
         if self.kind != FunctionKind::Scalar {
             properties.errors = brew_expr::function::ErrorBehavior::ExecutionOnly;
@@ -1273,10 +1273,10 @@ mod tests {
     use super::*;
     // Exercise every migrated definition at every accepted arity through the real facade resolver.
     fn nested_arguments(
-        definition: &brew_functions_nested::signature::Definition,
+        definition: &crate::nested::signature::Definition,
         count: usize,
     ) -> Vec<LogicalType> {
-        use brew_functions_nested::signature::Shape as Nested;
+        use crate::nested::signature::Shape as Nested;
         let strings = || LogicalType::list(LogicalType::Varchar);
         let mut args = match definition.shape {
             Nested::Exact(argument, _) => vec![argument.ty(); count],
@@ -1482,11 +1482,11 @@ mod tests {
     fn an_alias_resolves_to_the_function_it_is_an_alias_of() {
         for (alias, real) in ALIASES
             .iter()
-            .chain(brew_functions_scalar::signature::aliases())
-            .chain(brew_functions_scalar::family_signature::ALIASES)
-            .chain(brew_functions_nested::signature::ALIASES)
-            .chain(brew_functions_aggregate::signature::ALIASES)
-            .chain(brew_functions_window::signature::ALIASES)
+            .chain(crate::scalar::signature::aliases())
+            .chain(crate::scalar::family_signature::ALIASES)
+            .chain(crate::nested::signature::ALIASES)
+            .chain(crate::aggregate::signature::ALIASES)
+            .chain(crate::window::signature::ALIASES)
         {
             assert_eq!(canonical(alias), *real);
             assert_eq!(canonical(&alias.to_uppercase()), *real);
@@ -1502,11 +1502,11 @@ mod tests {
     fn every_alias_points_at_a_real_function() {
         for (alias, real) in ALIASES
             .iter()
-            .chain(brew_functions_scalar::signature::aliases())
-            .chain(brew_functions_scalar::family_signature::ALIASES)
-            .chain(brew_functions_nested::signature::ALIASES)
-            .chain(brew_functions_aggregate::signature::ALIASES)
-            .chain(brew_functions_window::signature::ALIASES)
+            .chain(crate::scalar::signature::aliases())
+            .chain(crate::scalar::family_signature::ALIASES)
+            .chain(crate::nested::signature::ALIASES)
+            .chain(crate::aggregate::signature::ALIASES)
+            .chain(crate::window::signature::ALIASES)
         {
             assert!(
                 entries().any(|entry| entry.name == *real),
@@ -1755,7 +1755,7 @@ mod tests {
             // The one row that is meant not to resolve, because the binder answers the call before
             // it gets here and the only way here is the case upstream refuses. It has a test of its
             // own below rather than an exception with nothing behind it.
-            if matches!(entry.shape,Shape::Family(at) if matches!(brew_functions_scalar::family_signature::definitions()[at].shape,brew_functions_scalar::family_signature::Shape::Setting))
+            if matches!(entry.shape,Shape::Family(at) if matches!(crate::scalar::family_signature::definitions()[at].shape,crate::scalar::family_signature::Shape::Setting))
             {
                 continue;
             }
@@ -1769,8 +1769,8 @@ mod tests {
                 // INTEGER and refuses a string the way upstream does.
                 let ty = match (entry.numeric_only, entry.shape) {
                     (_, Shape::Family(at)) => {
-                        use brew_functions_scalar::family_signature::Shape as Family;
-                        match brew_functions_scalar::family_signature::definitions()[at].shape {
+                        use crate::scalar::family_signature::Shape as Family;
+                        match crate::scalar::family_signature::definitions()[at].shape {
                             Family::Exact(t, _)
                             | Family::Widened(t, _)
                             | Family::WidenedTogether(t, _) => t.ty(),
@@ -1779,8 +1779,8 @@ mod tests {
                         }
                     }
                     (_, Shape::Aggregate(at)) => {
-                        use brew_functions_aggregate::signature::Shape as A;
-                        match brew_functions_aggregate::signature::definitions()[at].shape {
+                        use crate::aggregate::signature::Shape as A;
+                        match crate::aggregate::signature::definitions()[at].shape {
                             A::Widened(t, _) => t.ty(),
                             A::Bitwise => LogicalType::Integer,
                             _ if entry.numeric_only => LogicalType::Integer,
@@ -1794,7 +1794,7 @@ mod tests {
                 };
                 let mut arguments = match entry.shape {
                     Shape::Nested(at) => nested_arguments(
-                        &brew_functions_nested::signature::definitions()[at],
+                        &crate::nested::signature::definitions()[at],
                         count,
                     ),
                     _ => vec![ty; count],
@@ -1805,8 +1805,8 @@ mod tests {
                 // asserting it accepts.
                 let leading = match entry.shape {
                     Shape::Family(at) => {
-                        use brew_functions_scalar::family_signature::Shape as Family;
-                        match brew_functions_scalar::family_signature::definitions()[at].shape {
+                        use crate::scalar::family_signature::Shape as Family;
+                        match crate::scalar::family_signature::definitions()[at].shape {
                             Family::TextThenIndex(n, _) => n,
                             Family::TextThenCutoff => 2,
                             _ => count,
@@ -1823,33 +1823,33 @@ mod tests {
                     Shape::Ranged => arguments = vec![LogicalType::BigInt; count],
                     Shape::Aggregate(at)
                         if matches!(
-                            brew_functions_aggregate::signature::definitions()[at].shape,
-                            brew_functions_aggregate::signature::Shape::Continuous
-                                | brew_functions_aggregate::signature::Shape::Deviation
+                            crate::aggregate::signature::definitions()[at].shape,
+                            crate::aggregate::signature::Shape::Continuous
+                                | crate::aggregate::signature::Shape::Deviation
                         ) =>
                     {
                         arguments = vec![LogicalType::Double; count];
                     }
                     Shape::Aggregate(at)
                         if matches!(
-                            brew_functions_aggregate::signature::definitions()[at].shape,
-                            brew_functions_aggregate::signature::Shape::Digested
+                            crate::aggregate::signature::definitions()[at].shape,
+                            crate::aggregate::signature::Shape::Digested
                         ) =>
                     {
                         arguments = vec![LogicalType::Double, LogicalType::Float]
                     }
                     Shape::Aggregate(at)
                         if matches!(
-                            brew_functions_aggregate::signature::definitions()[at].shape,
-                            brew_functions_aggregate::signature::Shape::Topped
+                            crate::aggregate::signature::definitions()[at].shape,
+                            crate::aggregate::signature::Shape::Topped
                         ) =>
                     {
                         arguments = vec![LogicalType::Double, LogicalType::BigInt]
                     }
                     Shape::Aggregate(at)
                         if matches!(
-                            brew_functions_aggregate::signature::definitions()[at].shape,
-                            brew_functions_aggregate::signature::Shape::Plotted
+                            crate::aggregate::signature::definitions()[at].shape,
+                            crate::aggregate::signature::Shape::Plotted
                         ) =>
                     {
                         arguments =
@@ -1865,8 +1865,8 @@ mod tests {
                     }
                     Shape::Aggregate(at)
                         if matches!(
-                            brew_functions_aggregate::signature::definitions()[at].shape,
-                            brew_functions_aggregate::signature::Shape::Sampled
+                            crate::aggregate::signature::definitions()[at].shape,
+                            crate::aggregate::signature::Shape::Sampled
                         ) =>
                     {
                         arguments = vec![LogicalType::Double; count];
@@ -1875,7 +1875,7 @@ mod tests {
                         }
                     }
                     Shape::Migrated(at)
-                        if brew_functions_scalar::signature::definitions()[at]
+                        if crate::scalar::signature::definitions()[at]
                             .shape
                             .bit_string() =>
                     {
@@ -1934,16 +1934,16 @@ mod tests {
                     }
                     Shape::Aggregate(at)
                         if matches!(
-                            brew_functions_aggregate::signature::definitions()[at].shape,
-                            brew_functions_aggregate::signature::Shape::Histogram
+                            crate::aggregate::signature::definitions()[at].shape,
+                            crate::aggregate::signature::Shape::Histogram
                         ) && count == 2 =>
                     {
                         arguments[1] = strings()
                     }
                     Shape::Aggregate(at)
                         if matches!(
-                            brew_functions_aggregate::signature::definitions()[at].shape,
-                            brew_functions_aggregate::signature::Shape::Bits
+                            crate::aggregate::signature::definitions()[at].shape,
+                            crate::aggregate::signature::Shape::Bits
                         ) =>
                     {
                         arguments = match entry.name {
@@ -2003,7 +2003,7 @@ mod tests {
     fn nothing_that_promotes_accepts_no_arguments() {
         for entry in entries() {
             let promotes = matches!(entry.shape, Shape::Promoted)
-                || matches!(entry.shape, Shape::Aggregate(at) if brew_functions_aggregate::signature::definitions()[at].computes_variant());
+                || matches!(entry.shape, Shape::Aggregate(at) if crate::aggregate::signature::definitions()[at].computes_variant());
             assert!(
                 !(promotes && entry.arity.least() == 0),
                 "{} promotes over its arguments and takes none",

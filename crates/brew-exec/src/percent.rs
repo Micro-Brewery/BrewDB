@@ -40,7 +40,7 @@ use std::sync::Mutex;
 use brew_common::{Error, Memory, Reservation, Result, Session};
 use brew_execution_common::legacy::Sink;
 use brew_execution_common::{Lease, Progress};
-use brew_functions_common::percentage;
+use brew_functions::common::percentage;
 use brew_vector::{Chunk, Selection};
 
 use crate::buffer::Buffered;

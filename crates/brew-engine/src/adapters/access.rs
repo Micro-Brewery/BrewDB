@@ -173,7 +173,7 @@ impl Shared {
                         if *ty == LogicalType::BigInt {
                             next
                         } else {
-                            brew_functions_common::cast::cast_value(&next, ty, false)?
+                            brew_functions::common::cast::cast_value(&next, ty, false)?
                         }
                     }
                     Fill::Now => {
@@ -575,7 +575,7 @@ impl Shared {
             } else if value.is_null() || value.is_of(ty) {
                 Some(value)
             } else if widens(&value.logical_type(), ty) {
-                brew_functions_common::cast::cast_value(&value, ty, false).ok()
+                brew_functions::common::cast::cast_value(&value, ty, false).ok()
             } else {
                 None
             }
@@ -766,7 +766,7 @@ impl Shared {
                     } else if value.is_null() || value.is_of(ty) {
                         value
                     } else if widens(&value.logical_type(), ty) {
-                        brew_functions_common::cast::cast_value(&value, ty, false).ok()?
+                        brew_functions::common::cast::cast_value(&value, ty, false).ok()?
                     } else {
                         return None;
                     }
@@ -1078,7 +1078,7 @@ pub(crate) fn typed_row(
         } else if value.is_of(ty) {
             value
         } else if widens(&value.logical_type(), ty) {
-            brew_functions_common::cast::cast_value(&value, ty, false).ok()?
+            brew_functions::common::cast::cast_value(&value, ty, false).ok()?
         } else {
             return None;
         };
@@ -1274,7 +1274,7 @@ pub(crate) fn fill_of(
     } else if value.is_of(&field.ty) {
         value
     } else if widens(&value.logical_type(), &field.ty) {
-        brew_functions_common::cast::cast_value(&value, &field.ty, false).ok()?
+        brew_functions::common::cast::cast_value(&value, &field.ty, false).ok()?
     } else {
         return None;
     };

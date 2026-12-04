@@ -408,7 +408,7 @@ fn compare(lefts: &[Key], left: usize, rights: &[Key], right: usize) -> Ordering
                 // Two values of one column always compare, so an error here is a column of two
                 // types, and calling them equal leaves the rows in the order they came in.
                 (Key::Values(ones), Key::Values(others)) => {
-                    brew_functions_common::order(&ones[left], &others[right])
+                    brew_functions::common::order(&ones[left], &others[right])
                         .unwrap_or(Ordering::Equal)
                 }
                 _ => Ordering::Equal,

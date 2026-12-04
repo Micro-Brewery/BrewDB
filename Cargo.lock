@@ -65,10 +65,8 @@ dependencies = [
  "brew-exec",
  "brew-expr",
  "brew-functions",
- "brew-functions-common",
  "brew-graph",
  "brew-io",
- "brew-kernels",
  "brew-native",
  "brew-optimizer",
  "brew-parser",
@@ -94,19 +92,13 @@ dependencies = [
  "brew-catalog",
  "brew-common",
  "brew-expr",
+ "brew-formats",
  "brew-functions",
- "brew-functions-aggregate",
- "brew-functions-common",
- "brew-functions-nested",
- "brew-functions-scalar",
- "brew-functions-window",
- "brew-kernels",
  "brew-parquet",
  "brew-parser",
  "brew-parser-duckdb",
  "brew-pgtypes",
  "brew-plan",
- "brew-regex",
  "brew-vector",
 ]
 
@@ -146,9 +138,8 @@ name = "brew-csv"
 version = "0.10.16"
 dependencies = [
  "brew-common",
- "brew-functions-common",
+ "brew-functions",
  "brew-io",
- "brew-kernels",
  "brew-vector",
 ]
 
@@ -164,15 +155,10 @@ dependencies = [
  "brew-exec",
  "brew-execution-common",
  "brew-expr",
+ "brew-formats",
  "brew-functions",
- "brew-functions-aggregate",
- "brew-functions-common",
- "brew-functions-nested",
- "brew-functions-scalar",
- "brew-functions-window",
  "brew-graph",
  "brew-io",
- "brew-kernels",
  "brew-native",
  "brew-optimizer",
  "brew-parquet",
@@ -197,14 +183,10 @@ dependencies = [
  "brew-csv",
  "brew-execution-common",
  "brew-expr",
+ "brew-formats",
  "brew-functions",
- "brew-functions-aggregate",
- "brew-functions-common",
- "brew-functions-nested",
- "brew-functions-window",
  "brew-graph",
  "brew-io",
- "brew-kernels",
  "brew-native",
  "brew-optimizer",
  "brew-parquet",
@@ -244,9 +226,7 @@ version = "0.10.16"
 dependencies = [
  "brew-common",
  "brew-expr",
- "brew-functions-common",
- "brew-functions-nested",
- "brew-kernels",
+ "brew-functions",
  "brew-optimizer",
  "brew-plan",
  "brew-vector",
@@ -276,6 +256,7 @@ dependencies = [
  "brew-common",
  "brew-csv",
  "brew-expr",
+ "brew-functions",
  "brew-io",
  "brew-parquet",
  "brew-storage",
@@ -287,74 +268,12 @@ name = "brew-functions"
 version = "0.10.16"
 dependencies = [
  "brew-common",
- "brew-csv",
  "brew-expr",
- "brew-functions-aggregate",
- "brew-functions-common",
- "brew-functions-nested",
- "brew-functions-scalar",
- "brew-functions-window",
- "brew-io",
- "brew-kernels",
- "brew-parquet",
  "brew-parser",
  "brew-pgtypes",
  "brew-vector",
-]
-
-[[package]]
-name = "brew-functions-aggregate"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-expr",
- "brew-functions-common",
- "brew-pgtypes",
- "brew-vector",
- "libm",
-]
-
-[[package]]
-name = "brew-functions-common"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-pgtypes",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-functions-nested"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-expr",
- "brew-functions-common",
- "brew-pgtypes",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-functions-scalar"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-expr",
- "brew-functions-common",
- "brew-pgtypes",
- "brew-regex",
- "brew-vector",
  "libm",
  "memchr",
-]
-
-[[package]]
-name = "brew-functions-window"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-expr",
- "brew-vector",
 ]
 
 [[package]]
@@ -380,30 +299,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "brew-kernels"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-functions-aggregate",
- "brew-functions-common",
- "brew-functions-nested",
- "brew-functions-scalar",
- "brew-functions-window",
- "brew-pgtypes",
- "brew-regex",
- "brew-vector",
- "libm",
- "memchr",
-]
-
-[[package]]
 name = "brew-native"
 version = "0.10.16"
 dependencies = [
  "brew-common",
+ "brew-functions",
  "brew-graph",
  "brew-io",
- "brew-kernels",
  "brew-stats",
  "brew-storage",
  "brew-vector",
@@ -514,8 +416,7 @@ dependencies = [
  "brew-common",
  "brew-exec",
  "brew-execution-common",
- "brew-functions-common",
- "brew-kernels",
+ "brew-functions",
  "brew-plan",
  "brew-qc-clif",
  "brew-qc-direct",
@@ -551,7 +452,7 @@ version = "0.10.16"
 dependencies = [
  "brew-common",
  "brew-expr",
- "brew-kernels",
+ "brew-functions",
  "brew-plan",
  "brew-qc-interp",
  "brew-qc-ir",
@@ -597,17 +498,10 @@ name = "brew-qc-rt"
 version = "0.10.16"
 dependencies = [
  "brew-common",
+ "brew-functions",
  "brew-qc-interp",
  "brew-qc-ir",
- "brew-regex",
  "memchr",
-]
-
-[[package]]
-name = "brew-regex"
-version = "0.10.16"
-dependencies = [
- "brew-common",
 ]
 
 [[package]]
@@ -617,9 +511,9 @@ dependencies = [
  "aws-lc-rs",
  "brew",
  "brew-common",
+ "brew-functions",
  "brew-pgtypes",
  "brew-pgwire",
- "brew-regex",
  "chrono",
  "libc",
  "memchr",
@@ -1478,9 +1372,8 @@ dependencies = [
  "brew",
  "brew-common",
  "brew-exec",
- "brew-functions-common",
+ "brew-functions",
  "brew-io",
- "brew-kernels",
  "brew-native",
  "brew-parquet",
  "brew-parser",

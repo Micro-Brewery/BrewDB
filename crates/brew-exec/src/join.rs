@@ -90,7 +90,7 @@ use brew_common::{
     Cancel, Error, LogicalType, Memory, Reservation, Result, Session, SessionTimeZone, SqlState,
     Value,
 };
-use brew_functions_common::{Connective, combine, is_true};
+use brew_functions::common::{Connective, combine, is_true};
 
 use brew_execution_common::legacy::{Sink, Stream};
 use brew_execution_common::{Lease, Progress};

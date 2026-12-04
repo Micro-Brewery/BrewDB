@@ -1742,7 +1742,7 @@ pub(crate) fn rank(left: &Value, right: &Value, key: SortKey) -> Result<Ordering
         (true, false) => Ok(if key.nulls_first { Ordering::Less } else { Ordering::Greater }),
         (false, true) => Ok(if key.nulls_first { Ordering::Greater } else { Ordering::Less }),
         (false, false) => {
-            let ordering = brew_functions_common::order(left, right)?;
+            let ordering = brew_functions::common::order(left, right)?;
             Ok(if key.descending { ordering.reverse() } else { ordering })
         }
     }

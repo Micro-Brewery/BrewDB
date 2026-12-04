@@ -1169,7 +1169,7 @@ fn parquet_limits(copy: &ast::CopyTo, typed: &[Option<Written>], out: &mut CopyT
             Some(Written { ty, value: Some(value), .. }) => (value.clone(), ty.clone()),
             _ => (Value::Varchar(text.clone()), LogicalType::Varchar),
         };
-        let number = match brew_functions_common::cast::cast_value(&value, &ty, false) {
+        let number = match brew_functions::common::cast::cast_value(&value, &ty, false) {
             Ok(Value::BigInt(number)) => i128::from(number),
             Ok(Value::UBigInt(number)) => i128::from(number),
             Ok(Value::Boolean(on)) => {
@@ -1262,7 +1262,7 @@ fn kv_metadata(copy: &ast::CopyTo, typed: &[Option<Written>]) -> Result<Vec<(Str
                 Value::Blob(bytes) => bytes.clone(),
                 Value::Null => b"NULL".to_vec(),
                 other => {
-                    match brew_functions_common::cast::cast_value(
+                    match brew_functions::common::cast::cast_value(
                         other,
                         &LogicalType::Varchar,
                         false,
@@ -1466,7 +1466,7 @@ fn json_format(name: &str, value: &Option<String>) -> Result<String> {
             "COPY (FORMAT JSON) parameter \"{name}\" cannot be NULL."
         )));
     }
-    brew_kernels::strftime::Format::parse(format)?;
+    brew_functions::kernels::strftime::Format::parse(format)?;
     Ok(format.clone())
 }
 

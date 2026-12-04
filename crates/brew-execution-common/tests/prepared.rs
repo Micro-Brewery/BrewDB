@@ -1,7 +1,7 @@
 use brew_plan as logical;
 
 use brew_common::{Field, LogicalType, Value};
-use brew_functions_common::is_true;
+use brew_functions::common::is_true;
 use brew_plan::{ExprRef, Plan};
 use brew_vector::{Chunk, Selection, Vector};
 
@@ -750,7 +750,7 @@ fn registered_builtin_like_reads_only_survivors_and_untagged_calls_stay_opaque()
         ) -> brew_common::Result<Vector> {
             let brew_expr::function::ScalarFunctionArgs { arguments, rows, .. } = call;
             self.rows.fetch_add(rows, Ordering::Relaxed);
-            brew_kernels::call("~~", arguments, &LogicalType::Boolean, None)
+            brew_functions::kernels::call("~~", arguments, &LogicalType::Boolean, None)
         }
         fn handles_strict_nulls(&self) -> bool {
             true

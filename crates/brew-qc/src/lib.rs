@@ -25,7 +25,7 @@
 //! The breakers between pipelines are run here over the rows the pipeline before them produced,
 //! and so is the fetch that reads whole rows back once a top N has picked them. A sort reads its
 //! keys as numbers or bytes where their type orders that way, and as values compared by
-//! `brew_functions_common::compare` where it does not.
+//! `brew_functions::common::compare` where it does not.
 
 #![allow(unsafe_code)]
 

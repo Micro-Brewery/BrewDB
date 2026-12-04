@@ -82,7 +82,7 @@ const VENDORS: [Vendor; 6] = [
         ],
     },
     Vendor {
-        dir: "crates/brew-kernels/vendor",
+        dir: "crates/brew-functions/vendor",
         files: &[
             ("src/include/common/unicode_norm_table.h", "unicode_norm_table.h"),
             ("src/include/common/unicode_case_table.h", "unicode_case_table.h"),
@@ -212,16 +212,16 @@ const GENERATED: [Generated; 18] = [
         generate: |texts| pgcollation(&texts[0]),
     },
     Generated {
-        output: "crates/brew-functions-scalar/src/pgnormalize/table.rs",
-        inputs: &["crates/brew-kernels/vendor/unicode_norm_table.h"],
+        output: "crates/brew-functions/src/scalar/pgnormalize/table.rs",
+        inputs: &["crates/brew-functions/vendor/unicode_norm_table.h"],
         generate: norm::tables,
     },
     Generated {
-        output: "crates/brew-functions-scalar/src/pgunicode/table.rs",
+        output: "crates/brew-functions/src/scalar/pgunicode/table.rs",
         inputs: &[
-            "crates/brew-kernels/vendor/unicode_case_table.h",
-            "crates/brew-kernels/vendor/unicode_category_table.h",
-            "crates/brew-kernels/vendor/unicode_category.h",
+            "crates/brew-functions/vendor/unicode_case_table.h",
+            "crates/brew-functions/vendor/unicode_category_table.h",
+            "crates/brew-functions/vendor/unicode_category.h",
         ],
         generate: unicode::tables,
     },

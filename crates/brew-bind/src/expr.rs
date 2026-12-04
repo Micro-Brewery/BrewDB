@@ -18,8 +18,8 @@ use brew_common::{
     UnknownTypes, Value, is_clustering_setting, looks_like_rule, rule_names,
 };
 use brew_functions::{FunctionKind, kind_of, part_type, resolve};
-use brew_kernels::pgjson::JsonSet;
-use brew_kernels::pgregexp::Function;
+use brew_functions::kernels::pgjson::JsonSet;
+use brew_functions::kernels::pgregexp::Function;
 use brew_parser::ast::{self, BinaryOp, LiteralKind, UnaryOp};
 use brew_parser::{Ast, NONE};
 use brew_plan as logical;
@@ -507,7 +507,7 @@ impl Binder<'_> {
                 .with_span(self.current_span));
         }
         let Some(proc) = brew_pgtypes::cast_function(source, target)
-            .filter(|proc| brew_kernels::pgproc::cast(proc.src))
+            .filter(|proc| brew_functions::kernels::pgproc::cast(proc.src))
         else {
             return Ok(None);
         };
@@ -571,7 +571,7 @@ impl Binder<'_> {
                         column,
                     })
                     .collect();
-                name = brew_functions_aggregate::ordered_name(&name, 1, &flags);
+                name = brew_functions::aggregate::ordered_name(&name, 1, &flags);
             }
             ty = resolved.returns;
             let name = self.aggregate_name(&name, &args, &ty)?;
@@ -2292,7 +2292,7 @@ impl Binder<'_> {
             }
         }
         if let Some(&builder) =
-            brew_kernels::json::BUILDERS.iter().find(|name| brew_catalog::same_name(&written, name))
+            brew_functions::kernels::json::BUILDERS.iter().find(|name| brew_catalog::same_name(&written, name))
         {
             self.json_builder(ast, builder, &arguments, &bound, scope)?;
         }
@@ -2567,7 +2567,7 @@ impl Binder<'_> {
             let at = usize::from(*self.plan().expr_type(bound[0]) != LogicalType::Varchar);
             match fold::value_of(self.plan(), bound[at]) {
                 Ok(Some(Value::Varchar(format))) => {
-                    brew_kernels::strftime::Format::parse(&format)?;
+                    brew_functions::kernels::strftime::Format::parse(&format)?;
                 }
                 Ok(Some(_)) => {}
                 _ => {
@@ -2585,7 +2585,7 @@ impl Binder<'_> {
         if let (Some(name), [_, format]) = (reads, bound.as_slice()) {
             match fold::value_of(self.plan(), *format) {
                 Ok(Some(format)) => {
-                    brew_kernels::strptime::Formats::from_value(&format)?;
+                    brew_functions::kernels::strptime::Formats::from_value(&format)?;
                 }
                 _ => {
                     return Err(Error::binder(format!(
@@ -3606,10 +3606,10 @@ impl Binder<'_> {
             returns => self.narrowed_part(resolved.name, &cast, returns),
         };
         let returns = match cast.as_slice() {
-            [_, path] if brew_kernels::json::NAMES.contains(&resolved.name) => {
+            [_, path] if brew_functions::kernels::json::NAMES.contains(&resolved.name) => {
                 self.json_path(resolved.name, *path, returns)?
             }
-            [_, structure] if brew_kernels::json::TRANSFORMS.contains(&resolved.name) => {
+            [_, structure] if brew_functions::kernels::json::TRANSFORMS.contains(&resolved.name) => {
                 self.json_shape(resolved.name, *structure)?
             }
             _ => returns,
@@ -3682,7 +3682,7 @@ impl Binder<'_> {
     fn json_path(&self, name: &str, path: ExprRef, returns: LogicalType) -> Result<LogicalType> {
         let types = [LogicalType::Varchar, self.plan().expr_type(path).clone()];
         let literals = [None, fold::value_of(self.plan(), path).ok().flatten()];
-        brew_functions_scalar::return_type::json_path(
+        brew_functions::scalar::return_type::json_path(
             name,
             brew_expr::function::FunctionBindArgs {
                 types: &types,
@@ -3703,7 +3703,7 @@ impl Binder<'_> {
             )));
         };
         let Value::Varchar(text) = constant else { return Ok(LogicalType::Null) };
-        brew_kernels::json::structure_type(&text, &mut |written| {
+        brew_functions::kernels::json::structure_type(&text, &mut |written| {
             crate::statement::read_type(self.catalog(), written)
         })
     }
@@ -3877,7 +3877,7 @@ impl Binder<'_> {
             bound[at] = self.add_constant(Value::Varchar(sort_modifier(&modifier)?.to_string()));
             let ty = self.plan().expr_type(bound[at - 1]).clone();
             width = width
-                .zip(brew_functions_common::sortkey::fixed_width(&ty))
+                .zip(brew_functions::common::sortkey::fixed_width(&ty))
                 .map(|(sum, one)| sum + one);
             fields.push(Field::new(format!("k{}", at / 2), ty));
         }
@@ -4479,7 +4479,7 @@ impl Binder<'_> {
         if matches!(name, "strptime" | "try_strptime") {
             let Some(&format) = args.get(1) else { return returns };
             let Ok(Some(format)) = fold::value_of(self.plan(), format) else { return returns };
-            return match brew_kernels::strptime::Formats::from_value(&format) {
+            return match brew_functions::kernels::strptime::Formats::from_value(&format) {
                 Ok(Some(formats)) => formats.returns(),
                 _ => returns,
             };
@@ -4585,8 +4585,8 @@ impl Binder<'_> {
             Some(Ok(Some(Value::Varchar(spelling)))) => spelling,
             _ => String::new(),
         };
-        let options = brew_regex::Options::parse(&spelling)?;
-        let regex = brew_regex::Regex::with_options(&pattern, options).map_err(|error| {
+        let options = brew_functions::regex::Options::parse(&spelling)?;
+        let regex = brew_functions::regex::Regex::with_options(&pattern, options).map_err(|error| {
             Error::binder(format!("Pattern failed to parse: {}", error.message()))
         })?;
         if regex.groups() < fields.len() {
@@ -5914,7 +5914,7 @@ fn negate_comparison(op: CompareOp) -> CompareOp {
 /// The kernel of a float operator of PostgreSQL, which checks the range of the result, for the
 /// operators that have one.
 fn pg_float_operator(op: BinaryOp) -> Option<&'static str> {
-    use brew_kernels::scalar::{
+    use brew_functions::kernels::scalar::{
         PG_FLOAT_ADD, PG_FLOAT_DIVIDE, PG_FLOAT_MULTIPLY, PG_FLOAT_SUBTRACT,
     };
     Some(match op {

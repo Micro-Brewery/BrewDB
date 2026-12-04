@@ -1113,7 +1113,7 @@ impl Shared {
                             if value.is_null() {
                                 continue;
                             }
-                            let text = match brew_functions_common::cast::cast_value(
+                            let text = match brew_functions::common::cast::cast_value(
                                 &value,
                                 &LogicalType::Varchar,
                                 false,

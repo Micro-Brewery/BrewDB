@@ -1,5 +1,5 @@
 use super::{Ordering, WINDOW, Window};
-use brew_functions_common::Connective;
+use brew_functions::common::Connective;
 
 impl Ordering {
     /// The order the operands are run in.

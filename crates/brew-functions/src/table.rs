@@ -66,8 +66,7 @@
 //! `brew_exec` knows either name.
 
 use brew_common::{Error, Field, LogicalType, Result, SqlState};
-use brew_kernels::json::scan;
-use brew_parquet::MetadataTable;
+use crate::kernels::json::scan;
 
 use crate::entrycatalog::{
     column_fields, constraint_fields, database_fields, dependency_fields, index_fields,
@@ -446,18 +445,17 @@ impl TableFunction {
         matches!(self, Self::ReadText | Self::ReadBlob | Self::Glob)
     }
 
-    /// Which footer table this prints, and `None` for a function that does not print a Parquet
-    /// footer.
+    /// Whether this function prints a Parquet footer metadata table.
     #[must_use]
-    pub const fn parquet_table(self) -> Option<MetadataTable> {
-        match self {
-            Self::ParquetMetadata => Some(MetadataTable::Columns),
-            Self::ParquetSchema => Some(MetadataTable::Schema),
-            Self::ParquetKvMetadata => Some(MetadataTable::KeyValue),
-            Self::ParquetFileMetadata => Some(MetadataTable::File),
-            Self::ParquetFullMetadata => Some(MetadataTable::Full),
-            _ => None,
-        }
+    pub const fn is_parquet_metadata(self) -> bool {
+        matches!(
+            self,
+            Self::ParquetMetadata
+                | Self::ParquetSchema
+                | Self::ParquetKvMetadata
+                | Self::ParquetFileMetadata
+                | Self::ParquetFullMetadata
+        )
     }
 
     /// Which of the JSON readers this is, and `None` for a function that is not one.
@@ -649,6 +647,8 @@ pub enum Columns {
     Fixed(Vec<Field>),
     /// The columns of the Parquet file the first argument names.
     Parquet,
+    /// The fixed columns of a Parquet metadata table (resolved by `brew-formats`).
+    ParquetMetadata,
     /// The columns of the CSV file the first argument names, which are sniffed out of its front.
     Csv,
     /// The columns of the JSON files the first argument names, which are detected from a sample of
@@ -970,9 +970,7 @@ fn file_columns(function: TableFunction) -> Option<Columns> {
         | TableFunction::ParquetSchema
         | TableFunction::ParquetKvMetadata
         | TableFunction::ParquetFileMetadata
-        | TableFunction::ParquetFullMetadata => {
-            function.parquet_table().map(|table| Columns::Fixed(table.fields()))
-        }
+        | TableFunction::ParquetFullMetadata => Some(Columns::ParquetMetadata),
         TableFunction::ReadText
         | TableFunction::ReadBlob
         | TableFunction::Glob
@@ -1666,7 +1664,7 @@ pub fn keyword_categories(classes: u8) -> Vec<&'static str> {
 fn no_overload(function: TableFunction, arguments: &[LogicalType]) -> Error {
     let written: Vec<String> = arguments.iter().map(ToString::to_string).collect();
     let name = function.name();
-    let candidates = if function.parquet_table().is_some() {
+    let candidates = if function.is_parquet_metadata() {
         ["VARCHAR", "ANY[]", "VARIANT"].map(|first| format!("\t\"{name}\"({first})\n")).concat()
     } else {
         format!("\t{name}(VARCHAR)\n\t{name}(VARCHAR[])\n")
@@ -1824,7 +1822,7 @@ mod tests {
     fn fixed(resolved: &ResolvedTable) -> &[Field] {
         match &resolved.columns {
             Columns::Fixed(fields) => fields,
-            Columns::Parquet | Columns::Csv | Columns::Json => {
+            Columns::Parquet | Columns::ParquetMetadata | Columns::Csv | Columns::Json => {
                 panic!("{} resolves to a file", resolved.function.name())
             }
         }

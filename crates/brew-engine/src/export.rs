@@ -34,9 +34,9 @@ use std::rc::Rc;
 use brew_bind::{CopyTo, Existing, NamePiece};
 use brew_common::{Error, Field, LogicalType, Memory, Result, SessionTimeZone, Value};
 use brew_vector::compress::Codec;
-use brew_functions_common::cast::{cast_in_time_zone, cast_value};
-use brew_functions_common::compare::order_with_nulls;
-use brew_kernels::strftime::Format;
+use brew_functions::common::cast::{cast_in_time_zone, cast_value};
+use brew_functions::common::compare::order_with_nulls;
+use brew_functions::kernels::strftime::Format;
 use brew_vector::{Chunk, Vector};
 
 use crate::QueryResult;
@@ -578,7 +578,7 @@ fn file_name(pattern: &[NamePiece], number: usize, context: FileNames<'_>) -> Re
             NamePiece::Offset => out.push_str(&number.to_string()),
             NamePiece::Uuid | NamePiece::Uuid7 => {
                 let kind = if *piece == NamePiece::Uuid { "uuidv4" } else { "uuidv7" };
-                let drawn = brew_kernels::drawn(context.random, kind, 1)?;
+                let drawn = brew_functions::kernels::drawn(context.random, kind, 1)?;
                 let value = drawn.try_value_at(0)?;
                 out.push_str(&text(&value, &LogicalType::Uuid, zone)?.unwrap_or_default());
             }

@@ -316,7 +316,7 @@ impl Binder<'_> {
         if let Expr::Constant(held) = *self.plan().expr(key) {
             let value = self.plan().value(held).clone();
             let index =
-                brew_functions_common::cast::cast_value(&value, &LogicalType::UInteger, true);
+                brew_functions::common::cast::cast_value(&value, &LogicalType::UInteger, true);
             let path = match (&value, index) {
                 (Value::Null, _) => None,
                 (_, Ok(Value::UInteger(index))) if element => Some(format!("$[{index}]")),
@@ -529,7 +529,7 @@ impl Binder<'_> {
     /// `struct_indexof`, and `list_zip` with its spelling `array_zip`, or `None` for any other call.
     ///
     /// Each answers a type made out of the fields of its arguments, so the type is worked out here
-    /// and the kernel in `brew_kernels::structs` puts the values where the type says they go.
+    /// and the kernel in `brew_functions::kernels::structs` puts the values where the type says they go.
     pub(crate) fn struct_call(
         &mut self,
         written: &str,
