@@ -1,5 +1,7 @@
 [package]
 name = "brew-execution-common"
+# These unit modules retain access to private implementation details.
+autotests = false
 description = "Physical planning, operators, pipelines and execution resources shared by both backends."
 version.workspace = true
 edition.workspace = true

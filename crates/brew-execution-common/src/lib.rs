@@ -51,10 +51,13 @@ mod watch;
 mod written;
 
 #[cfg(test)]
+#[path = "../tests/physical_plan.rs"]
 mod physical_plan_tests;
 #[cfg(test)]
+#[path = "../tests/physical_planner.rs"]
 mod physical_planner_tests;
 #[cfg(test)]
+#[path = "../tests/pipeline.rs"]
 mod tests;
 
 pub use compact::{Compaction, Copied, Gauge, compaction, compaction_registry, narrow};
