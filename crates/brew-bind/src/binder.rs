@@ -34,7 +34,8 @@ use brew_functions_common::{percentage, row_count};
 use brew_kernels::json::scan;
 
 use brew_parser::ast::{self, Ast, Distinct, LiteralKind, Nulls, Order, Quantifier, SetOp};
-use brew_parser::{NONE, identifier_parts, parse_ast_with_case};
+use brew_parser::{NONE, identifier_parts};
+use brew_parser_duckdb::parse_ast_with_case;
 use brew_plan::{
     Arm, Bound, BuildSide, ColumnBinding, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef, Plan,
     SetOpKind, Share, SortKey, WindowBound, WindowExclude, WindowFrame, WindowUnit,
@@ -1655,7 +1656,7 @@ impl<'a> Binder<'a> {
             let value = self.plan.add_value(Value::Null);
             return Ok(self.plan.add_expr(Expr::Constant(value), ty.clone()));
         };
-        let ast = brew_parser::parse_ast(&format!("SELECT {text}"))?;
+        let ast = brew_parser_duckdb::parse_ast(&format!("SELECT {text}"))?;
         let found = match ast.statements.first() {
             Some(&ast::Statement::Query(query)) => match ast.query(query).body {
                 ast::QueryBody::Select(select) => {

@@ -14,7 +14,7 @@
 /// A query that does not parse is the ordinary outcome and not a failure, so each stage stops on
 /// its own error. What is being asked is whether any of them can be made to panic instead.
 pub(crate) fn exercise(query: &str) {
-    let Ok(tokens) = brew_parser::tokenize(query) else {
+    let Ok(tokens) = brew_parser_duckdb::tokenize(query) else {
         return;
     };
     // The spans are a promise the tokenizer makes to everything above it: they arrive in order,
@@ -31,8 +31,8 @@ pub(crate) fn exercise(query: &str) {
         assert!(query.is_char_boundary(end), "a token ends in the middle of a character");
         previous = end;
     }
-    if brew_parser::parse(query).is_err() {
+    if brew_parser_duckdb::parse(query).is_err() {
         return;
     }
-    let _ = brew_parser::parse_ast(query);
+    let _ = brew_parser_duckdb::parse_ast(query);
 }

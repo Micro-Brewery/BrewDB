@@ -10,11 +10,7 @@
 
 use brew_common::Span;
 
-/// A word is not a keyword.
-///
-/// `u16::MAX` rather than an `Option<u16>`, which would be four bytes and would put a branch on
-/// the path that reads the keyword out. There are 514 keywords and there is no prospect of 65,535.
-pub const NOT_A_KEYWORD: u16 = u16::MAX;
+pub use brew_parser::NOT_A_KEYWORD;
 
 /// What a token is.
 ///
@@ -71,7 +67,7 @@ impl Flags {
     /// string reaches the matcher this way; the other unterminated forms are errors.
     pub const UNTERMINATED: Flags = Flags(1 << 2);
     /// On the `BEGIN` or `START` of a transaction that asked for `ISOLATION LEVEL SERIALIZABLE`, a
-    /// clause [`crate::dialect::isolation_levels`] took out before the grammar saw it.
+    /// clause [`crate::pg_compat::isolation_levels`] took out before the grammar saw it.
     pub const SERIALIZABLE: Flags = Flags(1 << 3);
 
     /// Whether every flag in `other` is set here.

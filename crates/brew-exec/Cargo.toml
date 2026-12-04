@@ -21,6 +21,7 @@ brew-expr.workspace = true
 brew-common.workspace = true
 # For the keyword table behind `duckdb_keywords()`, which is generated from the vendored grammar.
 brew-parser.workspace = true
+brew-parser-duckdb.workspace = true
 brew-io.workspace = true
 brew-execution-common.workspace = true
 brew-vector.workspace = true

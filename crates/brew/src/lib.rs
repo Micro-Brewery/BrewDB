@@ -221,7 +221,7 @@ pub mod fallback {
 /// could only reach by depending on an internal crate would be a generator that teaches us nothing
 /// about the boundary.
 pub mod generate {
-    pub use brew_parser::generate::{Catalog, Generator, Table};
+    pub use brew_parser_duckdb::generate::{Catalog, Generator, Table};
 }
 
 /// What a native file holds beside its rows, for a tool that checks a file without it.

@@ -72,6 +72,7 @@ dependencies = [
  "brew-native",
  "brew-optimizer",
  "brew-parser",
+ "brew-parser-duckdb",
  "brew-plan",
  "brew-qc",
  "brew-txn",
@@ -102,6 +103,7 @@ dependencies = [
  "brew-kernels",
  "brew-parquet",
  "brew-parser",
+ "brew-parser-duckdb",
  "brew-pgtypes",
  "brew-plan",
  "brew-regex",
@@ -175,7 +177,8 @@ dependencies = [
  "brew-optimizer",
  "brew-parquet",
  "brew-parser",
- "brew-pgparser",
+ "brew-parser-duckdb",
+ "brew-parser-pg",
  "brew-pgtypes",
  "brew-plan",
  "brew-qc",
@@ -206,6 +209,7 @@ dependencies = [
  "brew-optimizer",
  "brew-parquet",
  "brew-parser",
+ "brew-parser-duckdb",
  "brew-plan",
  "brew-storage",
  "brew-txn",
@@ -450,15 +454,7 @@ version = "0.10.16"
 dependencies = [
  "brew-common",
  "brew-parser",
- "brew-pgparser",
-]
-
-[[package]]
-name = "brew-pgparser"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-parser",
+ "brew-parser-duckdb",
 ]
 
 [[package]]
@@ -1488,6 +1484,7 @@ dependencies = [
  "brew-native",
  "brew-parquet",
  "brew-parser",
+ "brew-parser-duckdb",
  "brew-plan",
  "brew-vector",
 ]

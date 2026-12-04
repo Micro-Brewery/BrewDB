@@ -11,10 +11,9 @@ use brew_common::Span;
 
 use crate::ast::{
     Ast, BinaryOp, CaseArm, ColumnDef, ConflictAction, Expr, ExprRef, Index, Insert, JoinKind,
-    LiteralKind, OrderItem, Overriding, Query, QueryBody, QueryRef, Select, SelectRef, Slice,
+    LiteralKind, NONE, OrderItem, Overriding, Query, QueryBody, QueryRef, Select, SelectRef, Slice,
     Source, SourceRef, Statement, StrRef, Target, Truncate, WindowRef, WindowSpec,
 };
-use crate::matcher::NONE;
 
 /// The strings already in an [`Ast`], so that one text is held once.
 #[derive(Debug, Default)]

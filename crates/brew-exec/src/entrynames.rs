@@ -48,7 +48,8 @@ use brew_functions::{
     index_fields, numeric_facts, schema_fields, sequence_fields, show_database_fields,
     show_expanded_fields, show_table_fields, table_fields, trigger_fields, type_oid, view_fields,
 };
-use brew_parser::{Kind, quoted, tokenize};
+use brew_parser::quoted;
+use brew_parser_duckdb::{Kind, tokenize};
 use brew_plan::{Plan, Slice};
 
 use crate::metadata::{Metadata, text};

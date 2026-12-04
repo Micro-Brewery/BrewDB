@@ -809,7 +809,7 @@ mod tests {
     #[test]
     fn cold_extrema_shape_accepts_only_direct_bounds() {
         let parsed =
-            brew_parser::parse_ast("SELECT MIN(EventDate), MAX(EventDate) FROM hits").unwrap();
+            brew_parser_duckdb::parse_ast("SELECT MIN(EventDate), MAX(EventDate) FROM hits").unwrap();
         assert_eq!(
             native_extrema_shape(&parsed),
             Some(("hits", "EventDate", ["min(EventDate)".into(), "max(EventDate)".into()]))
@@ -821,7 +821,7 @@ mod tests {
             "SELECT MIN(EventDate), MAX(OtherDate) FROM hits",
             "SELECT MIN(DISTINCT EventDate), MAX(EventDate) FROM hits",
         ] {
-            let parsed = brew_parser::parse_ast(sql).unwrap();
+            let parsed = brew_parser_duckdb::parse_ast(sql).unwrap();
             assert_eq!(native_extrema_shape(&parsed), None, "{sql}");
         }
     }
@@ -894,7 +894,7 @@ mod tests {
 
     #[test]
     fn cold_distinct_shape_accepts_only_a_direct_count() {
-        let parsed = brew_parser::parse_ast("SELECT COUNT(DISTINCT UserID) FROM hits").unwrap();
+        let parsed = brew_parser_duckdb::parse_ast("SELECT COUNT(DISTINCT UserID) FROM hits").unwrap();
         assert_eq!(
             native_single_distinct_shape(&parsed),
             Some(("hits", "UserID", "count(DISTINCT UserID)".into()))
@@ -906,7 +906,7 @@ mod tests {
             "SELECT COUNT(DISTINCT UserID) FROM hits LIMIT 1",
             "SELECT COUNT(DISTINCT UserID) FROM hits GROUP BY RegionID",
         ] {
-            let parsed = brew_parser::parse_ast(sql).unwrap();
+            let parsed = brew_parser_duckdb::parse_ast(sql).unwrap();
             assert_eq!(native_single_distinct_shape(&parsed), None, "{sql}");
         }
     }
@@ -969,12 +969,12 @@ mod tests {
 
     #[test]
     fn cold_average_shape_accepts_only_a_direct_aggregate() {
-        let parsed = brew_parser::parse_ast("SELECT AVG(UserID) FROM hits").unwrap();
+        let parsed = brew_parser_duckdb::parse_ast("SELECT AVG(UserID) FROM hits").unwrap();
         assert_eq!(
             native_single_average_shape(&parsed),
             Some(("hits", "UserID", "avg(UserID)".into()))
         );
-        let aliased = brew_parser::parse_ast("SELECT AVG(UserID) AS mean_user FROM hits").unwrap();
+        let aliased = brew_parser_duckdb::parse_ast("SELECT AVG(UserID) AS mean_user FROM hits").unwrap();
         assert_eq!(
             native_single_average_shape(&aliased),
             Some(("hits", "UserID", "mean_user".into()))
@@ -986,7 +986,7 @@ mod tests {
             "SELECT AVG(UserID) FROM hits LIMIT 1",
             "SELECT AVG(UserID) FROM hits GROUP BY RegionID",
         ] {
-            let parsed = brew_parser::parse_ast(sql).unwrap();
+            let parsed = brew_parser_duckdb::parse_ast(sql).unwrap();
             assert_eq!(native_single_average_shape(&parsed), None, "{sql}");
         }
     }
@@ -1046,7 +1046,7 @@ mod tests {
 
     #[test]
     fn cold_three_aggregate_shape_accepts_only_the_certified_query() {
-        let parsed = brew_parser::parse_ast(
+        let parsed = brew_parser_duckdb::parse_ast(
             "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits",
         )
         .unwrap();
@@ -1065,7 +1065,7 @@ mod tests {
             "SELECT SUM(DISTINCT AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits",
             "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits GROUP BY RegionID",
         ] {
-            let parsed = brew_parser::parse_ast(sql).unwrap();
+            let parsed = brew_parser_duckdb::parse_ast(sql).unwrap();
             assert_eq!(native_three_aggregate_shape(&parsed), None, "{sql}");
         }
     }
@@ -1159,7 +1159,7 @@ mod tests {
 
     #[test]
     fn cold_count_shape_accepts_only_the_certified_query() {
-        let parsed = brew_parser::parse_ast("SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0")
+        let parsed = brew_parser_duckdb::parse_ast("SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0")
             .expect("query parses");
         assert_eq!(native_nonzero_shape(&parsed), Some(("hits", "AdvEngineID", "count_star()")));
         for sql in [
@@ -1168,7 +1168,7 @@ mod tests {
             "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0 AND RegionID = 1",
             "SELECT COUNT(DISTINCT AdvEngineID) FROM hits WHERE AdvEngineID <> 0",
         ] {
-            let parsed = brew_parser::parse_ast(sql).expect("query parses");
+            let parsed = brew_parser_duckdb::parse_ast(sql).expect("query parses");
             assert_eq!(native_nonzero_shape(&parsed), None, "{sql}");
         }
     }

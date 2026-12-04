@@ -11,7 +11,7 @@
 
 use brew_common::session::IdentifierCase;
 use brew_parser::shape;
-use brew_pgparser::transform::{Refused, transform};
+use brew_parser_pg::transform::{Refused, transform};
 
 const SAME: &[&str] = &[
     "select 1, 'a', 1.5, null, true, false, -1, -1.5, +2, - a, 10000000000",
@@ -95,7 +95,7 @@ const SAME: &[&str] = &[
 
 /// The shape of the tree of each transform, or the error of each.
 fn shapes(sql: &str) -> (String, Result<String, Refused>) {
-    let old = match brew_parser::parse_ast_postgres(sql, IdentifierCase::Lower) {
+    let old = match brew_parser_duckdb::parse_ast_postgres(sql, IdentifierCase::Lower) {
         Ok(ast) => shape::script(&ast),
         Err(error) => format!("error: {error}"),
     };

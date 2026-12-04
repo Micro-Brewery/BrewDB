@@ -42,7 +42,6 @@ brew-qc-ir = 2
 # read vectors and write PostgreSQL bytes, and the grammar builds the AST of brew-parser. Neither
 # reads the catalog. The deparser prints bound trees, so it is in brew-pgcatalog and not here.
 brew-pgtypes = 2
-brew-pgparser = 2
 brew-parser-duckdb = 2
 brew-parser-pg = 3
 brew-expr = 2

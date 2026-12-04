@@ -10,7 +10,8 @@
 
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_parser::ast::{self, LiteralKind};
-use brew_parser::{Ast, NONE, parse_ast_with_case};
+use brew_parser::{Ast, NONE};
+use brew_parser_duckdb::parse_ast_with_case;
 use brew_plan::NodeRef;
 
 use crate::binder::Binder;

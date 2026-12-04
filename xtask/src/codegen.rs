@@ -22,7 +22,7 @@ use crate::ruletable::{self, Op, Table};
 
 /// Where the generated files go. Each is under a `src/generated` directory so that `@generated`
 /// is a property of a path rather than a thing you have to check per file.
-const DEST: &str = "crates/brew-parser/src/generated";
+const DEST: &str = "crates/brew-parser-duckdb/src/generated";
 
 /// Where the keyword table goes, which is below the parser so that printing a type can see it.
 const KEYWORDS: &str = "crates/brew-common/src/generated";

@@ -1185,7 +1185,7 @@ fn a_writing_statement_refuses_a_window_or_an_aggregate_in_a_clause_of_one_row()
             "Aggregate functions are not supported here",
         ),
     ] {
-        let ast = brew_parser::parse_ast(sql).expect("a statement that parses");
+        let ast = brew_parser_duckdb::parse_ast(sql).expect("a statement that parses");
         match crate::bind_statement(&ast, &catalog()) {
             Ok(_) => panic!("{sql} should not bind"),
             Err(error) => assert_eq!(error.message(), message, "{sql}"),

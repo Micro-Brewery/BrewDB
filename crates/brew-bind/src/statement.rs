@@ -22,7 +22,8 @@ use brew_common::{
     SequenceOwners, Session, Span, SqlState, Stat, TypeNames, UnknownTypes, Value, Width,
 };
 use brew_parser::ast::{self, Ast};
-use brew_parser::{NONE, deparse, parse_ast};
+use brew_parser::{NONE, deparse};
+use brew_parser_duckdb::parse_ast;
 use brew_plan as logical;
 use brew_plan::{Arm, Expr, ExprRef, Plan, SortKey};
 
@@ -3187,7 +3188,7 @@ fn trigger(
         ));
     }
     let fired = ast.string(written.fired).to_string();
-    let body = brew_parser::parse_ast_with_case(&fired, session.semantics().identifier_case())?;
+    let body = brew_parser_duckdb::parse_ast_with_case(&fired, session.semantics().identifier_case())?;
     let (writes, does) = match body.statements.as_slice() {
         [ast::Statement::Insert(at)] => (body.inserts[*at as usize].name, Event::Insert),
         [ast::Statement::Update(at)] => (body.inserts[*at as usize].name, Event::Update),

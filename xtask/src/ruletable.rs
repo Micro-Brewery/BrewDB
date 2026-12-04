@@ -773,7 +773,7 @@ mod tests {
     /// catch the failure that matters, which is the generator emitting a variant name the parser
     /// crate does not define, or the two disagreeing about the order of the discriminants.
     fn variants(file: &str, name: &str) -> Vec<String> {
-        let path = crate::root().join("crates/brew-parser/src").join(file);
+        let path = crate::root().join("crates/brew-parser-duckdb/src").join(file);
         let text = std::fs::read_to_string(&path).expect("the parser crate is not there");
         let start = text.find(&format!("pub enum {name} {{")).expect("the enum is not there");
         let body = &text[start..];

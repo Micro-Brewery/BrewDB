@@ -173,7 +173,7 @@ mod tests {
         let prepared = db.prepare("INSERT INTO cancelled VALUES (?)").expect("prepares");
         let scope = db.shared.scope(prepared.sql(), Cancel::after(Duration::ZERO));
         let given = [Value::BigInt(1)];
-        let ast = brew_parser::parse_ast(prepared.sql()).expect("parses");
+        let ast = brew_parser_duckdb::parse_ast(prepared.sql()).expect("parses");
         let short = crate::prepared::Short::of(&ast, Default::default());
         let failed = short
             .run(&db.shared, crate::prepared::Given::Positional(&given), prepared.sql(), &scope)

@@ -21,7 +21,8 @@
 
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_parser::ast;
-use brew_parser::{Ast, NONE, parse_ast_with_case};
+use brew_parser::{Ast, NONE};
+use brew_parser_duckdb::parse_ast_with_case;
 use brew_plan as logical;
 use brew_plan::{ColumnBinding, Expr, NodeRef};
 
