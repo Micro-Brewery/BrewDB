@@ -61,3 +61,18 @@ The unchanged baseline reproduces the roughly 20 ms slow state without a profile
 The implementation changes ownership and preparation state while preserving batch algorithms, code-generation granularity, pool ownership and driver policy. It adds no per-row dispatch, per-batch state allocation or second runtime. The new unsupported-combined-capability test checks rejection before opening native resources; existing repeated/concurrent execution, original Arc retention and resume tests remain.
 
 Remaining work includes unmigrated physical families, common compiled-plan consumption, provider snapshot ownership and ready/Blocked scheduling. The inherited optimizer predicate-analysis dependency still reaches catalog/native transitively. Remote PR CI has no corresponding environment and was waived by the user; local full regression is the validation reported here.
+
+## Test directory follow-up before merging
+
+Candidate 9a305aced477c42ec2d2a38594c6fa724d29bfea moves all 168 execution-common tests and their inspection helpers into ten files directly under tests/. cfg(test) module paths preserve private access, and autotests=false prevents treating these files as independent integration crates. Test names and assertions are retained. The source checks now see two deliberate scalar-reference comparison loops in the moved file; their existing purpose is documented with the required row-loop annotations. No source-check exclusion is added.
+
+The final candidate again passed the complete gate: 7,806 passed, zero failed, three existing ignored, actual Rust 1.88 MSRV and corpus 7/7. Its release SHA-256 is 6fe7de3267f57e5ff2795d659d4ab59d1e08e830f6fe56d04ff786a49df1455f. The archived source has 2,054 tracked files and no uncommitted inputs. Exact commands, artifact/linkage checks and the earlier row-loop failures are retained under target/r20a4-operator-state/final-tests/.
+
+The final default-path comparison reran both complete suites sequentially against the same merge base, data and settings. All 130 records succeeded. Per-query medians, IQRs, samples and identities are under target/querybrew/r20a4-operator-state/final-tests/.
+
+| Suite | Baseline, ms | Final candidate, ms | Change |
+| --- | ---: | ---: | ---: |
+| ClickBench | 2834.9195 | 2845.8885 | +0.39% |
+| TPC-H SF10 | 773.4940 | 781.0730 | +0.98% |
+
+q15 measured 27.234 versus 29.880 ms in this pair. The earlier approximately 20 ms process-sensitive slow state remains documented above. Compiled-mode numbers above belong to runtime 3290599 and were not repeated for this test-layout-only follow-up. The user authorized merging after the disclosed performance findings on 2026-12-04; that authorization is not a claim that q15 variability has been fixed.
