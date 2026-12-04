@@ -929,7 +929,7 @@ impl Settings {
             // statement somebody just typed, so it is refused where they can see it rather than
             // carried to a checkpoint that quietly builds nothing.
             let written = value.map_or_else(String::new, text_of);
-            brew_graph::parse_links(&written)?;
+            brew_storage_native::graph_model::parse_links(&written)?;
             *self.links.write().unwrap_or_else(|held| held.into_inner()) = written;
             return Ok(());
         }

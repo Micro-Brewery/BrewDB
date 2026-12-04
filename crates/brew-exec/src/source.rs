@@ -30,11 +30,11 @@ use brew_formats::{
 };
 use brew_functions::{FILE_ROW_NUMBER, TableFunction, series_length};
 use brew_functions::common::cast;
-use brew_graph::{NO_PARENT, Rid, Rids};
+use brew_storage_native::graph_model::{NO_PARENT, Rid, Rids};
 use brew_functions::kernels::json::scan;
 use brew_functions::kernels::{Stepping, moment_steps, zoned_steps};
 use brew_common::metrics::Counters;
-use brew_native::{Reader as NativeReader, RunProjectionPart, RunProjectionScan};
+use brew_storage_native::{Reader as NativeReader, RunProjectionPart, RunProjectionScan};
 use brew_parquet::{Bound, Op, Reader, Test, skips_with_nan};
 use brew_plan::{CompareOp, ConjunctionOp, Expr, ExprRef, NodeRef, Plan, Slice};
 use brew_common::seam::{Context, SeamId, Settings};
@@ -988,7 +988,7 @@ struct Working {
 /// with the exact rows a join hands down, so a filter that keeps a few percent of a table reads a
 /// few percent of it. On JOB `cast_info.note IN (...)` keeps 2.4 of 36 million rows and the scan
 /// used to decode every code to find them. The filter still runs over what is read, so the rows only
-/// ever say where to look. See `brew_native::postings`.
+/// ever say where to look. See `brew_storage_native::postings`.
 #[derive(Debug)]
 struct Valued {
     input: usize,
@@ -2756,7 +2756,7 @@ impl<'a> NativeScanCursor<'a> {
             let Some(column) = self.columns[one.input] else { continue };
             let Ok(Some(dictionary)) = reader.global_dictionary(column) else { continue };
             // A file written before the builder left these columns out still holds their rows.
-            if dictionary.len().saturating_mul(brew_native::postings::FEWEST_ROWS_PER_VALUE) > rows
+            if dictionary.len().saturating_mul(brew_storage_native::postings::FEWEST_ROWS_PER_VALUE) > rows
             {
                 continue;
             }
@@ -5232,7 +5232,7 @@ mod tests {
             .as_nanos();
         let path = std::env::temp_dir()
             .join(format!("brew-exec-{label}-{}-{stamp}.rdb", std::process::id()));
-        let mut writer = brew_native::Writer::create(
+        let mut writer = brew_storage_native::Writer::create(
             &path,
             "items",
             vec![Field::required("id", LogicalType::Integer)],
@@ -5248,7 +5248,7 @@ mod tests {
             writer.append(&chunk).expect("one part");
         }
         writer.finish().expect("commit");
-        let reader = brew_native::Reader::open(&path).expect("reopen from disk");
+        let reader = brew_storage_native::Reader::open(&path).expect("reopen from disk");
         let table = Table::native(QualifiedName::new("memory", "main", "items"), reader)
             .expect("a native table");
         (table, path)
@@ -6156,7 +6156,7 @@ mod tests {
         let kept: Vec<u64> = (2 * size + 5..2 * size + 15).chain([4 * size + 7]).collect();
         let sideways = Sideways::new();
         sideways.about(ColumnBinding::new(0, 0));
-        let rows = brew_graph::Rids::from_sorted(5 * size, kept).expect("in order");
+        let rows = brew_storage_native::graph_model::Rids::from_sorted(5 * size, kept).expect("in order");
         sideways.found(Found::exactly(None, rows));
         let mut scan = scanning(&table, Vec::new());
         scan.sideways = Some(sideways);

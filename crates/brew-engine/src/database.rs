@@ -142,7 +142,7 @@ pub(crate) struct Inner {
     pub(crate) pool: Pool,
     /// The pages every table of the file keeps between queries. One per database, and handed to
     /// the catalog each checkpoint opens, so a checkpoint does not start a second budget.
-    pub(crate) pages: brew_native::PagePool,
+    pub(crate) pages: brew_storage_native::PagePool,
     /// The counts the last statement planned from, kept for the next one.
     ///
     /// What is stored carries the catalog generation it was read at, so the next statement can tell
@@ -300,7 +300,7 @@ impl Database {
             settings,
             memory,
             pool,
-            pages: brew_native::PagePool::default(),
+            pages: brew_storage_native::PagePool::default(),
             facts: Mutex::default(),
             relationships: Mutex::default(),
             declined: Mutex::default(),
@@ -376,7 +376,7 @@ impl Database {
         }
         let path = PathBuf::from(path);
         let mut catalog = Catalog::new();
-        let pages = brew_native::PagePool::new(page_budget(config.memory_limit()));
+        let pages = brew_storage_native::PagePool::new(page_budget(config.memory_limit()));
         let writable = !config.read_only();
         let anchor = restore_catalog(&mut catalog, &path, &pages)?;
         let journal = recover_database(&mut catalog, &path, anchor.as_ref(), writable)?;
@@ -741,7 +741,7 @@ mod tests {
             )
             .unwrap();
         drop(database);
-        brew_native::build_run_projection(name, "events", "person", "zone").unwrap();
+        brew_storage_native::build_run_projection(name, "events", "person", "zone").unwrap();
 
         let database = Database::open(name).unwrap();
         let plain = "SELECT zone, COUNT(DISTINCT person) FROM events GROUP BY zone ORDER BY zone";

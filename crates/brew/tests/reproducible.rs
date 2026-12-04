@@ -17,7 +17,7 @@
 use brew::Database;
 use brew_catalog::QualifiedName;
 use brew_catalog::table::Rows;
-use brew_native::Reads;
+use brew_storage_native::Reads;
 
 /// Queries with enough shape in them that a cardinality estimate could move a plan if anything let
 /// it. A join has a build side to choose, a group by and a sort are both above a filter, and the

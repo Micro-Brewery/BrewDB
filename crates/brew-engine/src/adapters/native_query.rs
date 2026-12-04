@@ -537,7 +537,7 @@ impl Database {
     /// null statistics when the statement runs.
     pub fn query_native_nonzero_value_once(path: &str, sql: &str) -> Result<Option<i64>> {
         let Some((table, column)) = native_simple_nonzero_statement(sql) else { return Ok(None) };
-        let native = brew_native::Catalog::open(path)?;
+        let native = brew_storage_native::Catalog::open(path)?;
         let Some(table) = native.names().find(|name| name.eq_ignore_ascii_case(table)) else {
             return Ok(None);
         };
@@ -574,7 +574,7 @@ impl Database {
         let Some((table, column)) = native_simple_group_count_statement(sql) else {
             return Ok(None);
         };
-        let catalog = brew_native::Catalog::open(path)?;
+        let catalog = brew_storage_native::Catalog::open(path)?;
         let Some(name) = catalog.names().find(|name| name.eq_ignore_ascii_case(table)) else {
             return Ok(None);
         };
@@ -603,7 +603,7 @@ impl Database {
             return Ok(None);
         }
         let mut dense = match catalog.integer_extremes(name, index)? {
-            Some(brew_native::IntegerExtremes::Values { low, high })
+            Some(brew_storage_native::IntegerExtremes::Values { low, high })
                 if (0..=4096).contains(&(high - low)) =>
             {
                 Some((low, vec![0_u64; usize::try_from(high - low + 1).unwrap_or(0)]))
@@ -739,7 +739,7 @@ impl Database {
         let Some((table_name, sum_column, avg_column)) = native_simple_three_statement(sql) else {
             return Ok(None);
         };
-        let catalog = brew_native::Catalog::open(path)?;
+        let catalog = brew_storage_native::Catalog::open(path)?;
         let Some(name) = catalog.names().find(|name| name.eq_ignore_ascii_case(table_name)) else {
             return Ok(None);
         };
@@ -775,7 +775,7 @@ impl Database {
         let Some((table, column)) = native_simple_average_statement(sql) else {
             return Ok(None);
         };
-        let catalog = brew_native::Catalog::open(path)?;
+        let catalog = brew_storage_native::Catalog::open(path)?;
         let Some(name) = catalog.names().find(|name| name.eq_ignore_ascii_case(table)) else {
             return Ok(None);
         };
@@ -802,7 +802,7 @@ impl Database {
         let Some((table, column)) = native_simple_distinct_statement(sql) else {
             return Ok(None);
         };
-        let catalog = brew_native::Catalog::open(path)?;
+        let catalog = brew_storage_native::Catalog::open(path)?;
         let Some(name) = catalog.names().find(|name| name.eq_ignore_ascii_case(table)) else {
             return Ok(None);
         };
@@ -828,7 +828,7 @@ impl Database {
         let Some((table, column)) = native_simple_extrema_statement(sql) else {
             return Ok(None);
         };
-        let catalog = brew_native::Catalog::open(path)?;
+        let catalog = brew_storage_native::Catalog::open(path)?;
         let Some(name) = catalog.names().find(|name| name.eq_ignore_ascii_case(table)) else {
             return Ok(None);
         };
@@ -837,7 +837,7 @@ impl Database {
         else {
             return Ok(None);
         };
-        let Some(brew_native::IntegerExtremes::Values { low, high }) =
+        let Some(brew_storage_native::IntegerExtremes::Values { low, high }) =
             catalog.integer_extremes(name, index)?
         else {
             return Ok(None);
@@ -877,7 +877,7 @@ impl Database {
         else {
             return Ok(None);
         };
-        let native = brew_native::Catalog::open(path)?;
+        let native = brew_storage_native::Catalog::open(path)?;
         let Some((stored_name, fields)) = native
             .names()
             .find(|stored| stored.eq_ignore_ascii_case(table))
@@ -959,8 +959,8 @@ impl Database {
             };
             let ty = fields[index].ty.clone();
             let (low, high) = match ends {
-                brew_native::IntegerExtremes::Null => (Value::Null, Value::Null),
-                brew_native::IntegerExtremes::Values { low, high } => {
+                brew_storage_native::IntegerExtremes::Null => (Value::Null, Value::Null),
+                brew_storage_native::IntegerExtremes::Values { low, high } => {
                     let Some(low) = native_integer_value(&ty, low) else { return Ok(None) };
                     let Some(high) = native_integer_value(&ty, high) else { return Ok(None) };
                     (low, high)

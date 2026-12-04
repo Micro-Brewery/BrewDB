@@ -230,8 +230,8 @@ pub mod generate {
 /// show that an answer does not depend on a graph or statistics section, which the settings that
 /// turn those off cannot show because they only keep a plan from using one.
 pub mod native {
-    pub use brew_native::section::{GRAPH_KINDS, LINK_COUNTS, STATISTICS_KINDS};
-    pub use brew_native::strip_sections;
+    pub use brew_storage_native::section::{GRAPH_KINDS, LINK_COUNTS, STATISTICS_KINDS};
+    pub use brew_storage_native::strip_sections;
 }
 
 /// Arrow interchange, which is what [`QueryResult::to_arrow`] hands back.

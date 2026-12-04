@@ -32,7 +32,7 @@ fn directory() -> Option<PathBuf> {
 ///
 /// Everything document 33 lists goes in: the path, the stamp, the options, and the footer, which is
 /// the part a tool that restores a modification time cannot make agree with different contents.
-/// The native format is folded in by [`brew_native::content_name`].
+/// The native format is folded in by [`brew_storage_native::content_name`].
 fn key(path: &str, binary_as_string: bool, stamp: FileStamp) -> Result<u128> {
     let file = File::open(path)
         .map_err(|error| Error::io(format!("could not open {path} to mirror it: {error}")))?;
@@ -48,7 +48,7 @@ fn key(path: &str, binary_as_string: bool, stamp: FileStamp) -> Result<u128> {
     if length + 12 > stamp.size {
         return Err(Error::io(format!("{path} states a footer longer than itself")));
     }
-    let mut namer = brew_native::ContentNamer::default();
+    let mut namer = brew_storage_native::ContentNamer::default();
     namer.update(path.as_bytes());
     namer.update(&[0, u8::from(binary_as_string)]);
     namer.update(&stamp.device.to_le_bytes());
@@ -101,8 +101,8 @@ pub(crate) fn ensure(
     path: &str,
     binary_as_string: bool,
     config: Config,
-    pages: &brew_native::PagePool,
-) -> Result<Option<(FileStamp, brew_native::Reader)>> {
+    pages: &brew_storage_native::PagePool,
+) -> Result<Option<(FileStamp, brew_storage_native::Reader)>> {
     let Some(directory) = directory() else { return Ok(None) };
     let Some(stamp) = FileStamp::of(Path::new(path)) else { return Ok(None) };
     let name = key(path, binary_as_string, stamp)?;
@@ -117,7 +117,7 @@ pub(crate) fn ensure(
             return Ok(None);
         }
     }
-    let native = brew_native::Catalog::open_in(&mirror, &brew_native::PagePool::following(pages))?;
+    let native = brew_storage_native::Catalog::open_in(&mirror, &brew_storage_native::PagePool::following(pages))?;
     Ok(Some((stamp, native.table(TABLE)?)))
 }
 

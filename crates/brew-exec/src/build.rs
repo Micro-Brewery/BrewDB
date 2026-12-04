@@ -1458,7 +1458,7 @@ struct Anchored<'a> {
     types: Vec<LogicalType>,
     stored: Vec<usize>,
     prepared: Prepared,
-    occurrences: brew_native::FrequencyOccurrences,
+    occurrences: brew_storage_native::FrequencyOccurrences,
 }
 
 impl<'a> Anchored<'a> {
@@ -1636,7 +1636,7 @@ fn exact(
         let (parent_table, parent_columns) = scanned(plan, catalog, parent, key.table).ok()??;
         let parent_rows = parent_table.rows().stored()?;
         let parent_column = stored_column(plan, parent_table, key.table, parent_columns, key)?;
-        brew_native::graph::holds_key_map(parent_rows, parent_column)
+        brew_storage_native::graph::holds_key_map(parent_rows, parent_column)
             .then_some((parent_table, parent_column))
     });
     let Some((parent_table, parent_column)) =
@@ -1645,7 +1645,7 @@ fn exact(
         // A build side that is not a stored parent, joined to the driving table's own unique key,
         // is turned into driving rows by that key's map. See `sideways::owned`.
         let child_rows = child_table.rows().stored()?;
-        return (parent.is_some() && brew_native::graph::holds_key_map(child_rows, child_column))
+        return (parent.is_some() && brew_storage_native::graph::holds_key_map(child_rows, child_column))
             .then(|| Exact::own(child_rows.clone(), child_column));
     };
     let parent_rows = parent_table.rows().stored()?;
@@ -1654,7 +1654,7 @@ fn exact(
     // the file, and neither is one for a child that is not one committed file. Both are read when
     // the build side first asks, see `sideways::Exact`.
     let child = child_table.rows().stored().map(|child_rows| {
-        let edge = brew_native::graph::Edge {
+        let edge = brew_storage_native::graph::Edge {
             child: child_table.name().table.clone(),
             child_column,
             parent: parent_table.name().table.clone(),
@@ -1690,13 +1690,13 @@ fn linked_parent<'a>(
     child_column: usize,
 ) -> Option<(&'a Table, usize)> {
     let rows = child.rows().stored()?;
-    let (name, column) = brew_native::graph::link_parent(rows, child_column)
-        .or_else(|| brew_native::graph::adjacency_parent(rows, child_column))?;
+    let (name, column) = brew_storage_native::graph::link_parent(rows, child_column)
+        .or_else(|| brew_storage_native::graph::adjacency_parent(rows, child_column))?;
     let owner = child.name();
     let parent = catalog
         .table(&QualifiedName::new(owner.catalog.clone(), owner.schema.clone(), name))
         .ok()?;
-    brew_native::graph::holds_key_map(parent.rows().stored()?, column).then_some((parent, column))
+    brew_storage_native::graph::holds_key_map(parent.rows().stored()?, column).then_some((parent, column))
 }
 
 /// The most children one parent may have for a join to walk to its siblings.
@@ -1730,7 +1730,7 @@ pub fn walks_siblings(plan: &Plan, catalog: &Catalog) -> bool {
 /// The walk reads the columns its tests read and never the key it follows, which the link and the
 /// key map answer. A page pool told the columns a statement reads twice holds a decoded part for
 /// the second read, and counted off the plan alone the order key of TPC-H q21 is read three times
-/// when it is read once. See `brew_native::PagePool::rereads`.
+/// when it is read once. See `brew_storage_native::PagePool::rereads`.
 #[must_use]
 pub fn sibling_reads(plan: &Plan, catalog: &Catalog, session: &Session) -> Vec<(u32, Vec<String>)> {
     fn reads(plan: &Plan, catalog: &Catalog, node: NodeRef, out: &mut Vec<(u32, Vec<String>)>) {
@@ -1812,26 +1812,26 @@ fn walk(
     })?;
     let (parent, parent_column) = linked_parent(catalog, table, child_column)?;
     let parent_rows = parent.rows().stored()?;
-    let edge = brew_native::graph::Edge {
+    let edge = brew_storage_native::graph::Edge {
         child: table.name().table.clone(),
         child_column,
         parent: parent.name().table.clone(),
         parent_column,
     };
-    let link = brew_native::graph::shared_link(rows, parent_rows, &edge)?;
+    let link = brew_storage_native::graph::shared_link(rows, parent_rows, &edge)?;
     if link.linked() != link.children() {
         return None;
     }
     // No pair is made when there is nothing to test, so a parent with many children costs nothing.
-    if !bare && brew_native::graph::stored_degrees(rows, child_column)?.highest() > MOST_SIBLINGS {
+    if !bare && brew_storage_native::graph::stored_degrees(rows, child_column)?.highest() > MOST_SIBLINGS {
         return None;
     }
-    let children = if link.form() == brew_graph::link::Form::Monotone {
+    let children = if link.form() == brew_storage_native::graph_model::link::Form::Monotone {
         Children::Runs(link)
     } else {
-        Children::Listed(brew_native::graph::shared_adjacency(rows, parent_rows, &edge)?)
+        Children::Listed(brew_storage_native::graph::shared_adjacency(rows, parent_rows, &edge)?)
     };
-    let keys = brew_native::graph::shared_key_map(parent_rows, parent_column)?;
+    let keys = brew_storage_native::graph::shared_key_map(parent_rows, parent_column)?;
     tests.extend(conditions.iter().enumerate().filter(|&(other, _)| other != at).map(|(_, &c)| c));
     // The columns of the table the tests read, each once, in the order they are first read.
     let fields = plan.field_list(columns);
@@ -2262,7 +2262,7 @@ fn covering_grouped_distinct<'a>(
     input: NodeRef,
     groups: Slice,
     aggregates: Slice,
-) -> Result<Option<(&'a brew_native::Reader, usize, usize, LogicalType)>> {
+) -> Result<Option<(&'a brew_storage_native::Reader, usize, usize, LogicalType)>> {
     let Some((table, index, columns)) = whole_table(plan, catalog, input)? else {
         return Ok(None);
     };
@@ -3358,7 +3358,7 @@ impl<'a> Building<'a, '_> {
     /// `Plan::check` insists on one equality per key column. Each equality names two columns, each
     /// of them a binding into a table index, and a table index reaches the `Get` that introduced
     /// it, and a `Get` names a stored table whose columns have positions. So the four fields of the
-    /// [`brew_native::graph::Edge`] a stored link is looked up by are read out of the plan rather
+    /// [`brew_storage_native::graph::Edge`] a stored link is looked up by are read out of the plan rather
     /// than written into it, and there is no second spelling of the relationship that could
     /// disagree with the first.
     ///
@@ -3501,9 +3501,9 @@ impl<'a> Building<'a, '_> {
                 .ok_or_else(|| refuse("a parent key that is not a stored column"))?;
         let rows =
             parent_table.rows().stored().ok_or_else(|| refuse("a parent not in one file"))?;
-        let map = brew_native::graph::shared_key_map(rows, column)
+        let map = brew_storage_native::graph::shared_key_map(rows, column)
             .ok_or_else(|| refuse("a parent with no key map"))?;
-        let (base, count) = (map.form() == brew_graph::keymap::Form::Identity)
+        let (base, count) = (map.form() == brew_storage_native::graph_model::keymap::Form::Identity)
             .then(|| map.span())
             .flatten()
             .ok_or_else(|| refuse("a parent whose key map is not the identity"))?;
@@ -3554,11 +3554,11 @@ impl<'a> Building<'a, '_> {
             );
         }
         let edge = |child_at: &[usize], parent_at: &[usize]| {
-            Some(brew_native::graph::Edge {
+            Some(brew_storage_native::graph::Edge {
                 child: child_table.name().table.clone(),
-                child_column: brew_native::graph::key_of(child_at)?,
+                child_column: brew_storage_native::graph::key_of(child_at)?,
                 parent: parent_table.name().table.clone(),
-                parent_column: brew_native::graph::key_of(parent_at)?,
+                parent_column: brew_storage_native::graph::key_of(parent_at)?,
             })
         };
         let mut edges = vec![edge(&child_at, &parent_at)];
@@ -3570,7 +3570,7 @@ impl<'a> Building<'a, '_> {
         let link = edges
             .into_iter()
             .flatten()
-            .find_map(|edge| brew_native::graph::shared_link(child_rows, parent_rows, &edge))
+            .find_map(|edge| brew_storage_native::graph::shared_link(child_rows, parent_rows, &edge))
             .ok_or_else(|| refuse("a relationship the child's file has no link for"))?;
         Ok(Resolve::Link(link))
     }
@@ -4528,18 +4528,18 @@ fn listing(
     let (child_table, child_columns) = scanned(plan, catalog, input, binding.table).ok()??;
     let child_rows = child_table.rows().stored()?;
     let child_column = stored_column(plan, child_table, binding.table, child_columns, binding)?;
-    if brew_native::graph::holds_key_map(child_rows, child_column) {
+    if brew_storage_native::graph::holds_key_map(child_rows, child_column) {
         return Some(Exact::own(child_rows.clone(), child_column));
     }
-    let (parent, parent_column) = brew_native::graph::adjacency_parent(child_rows, child_column)?;
+    let (parent, parent_column) = brew_storage_native::graph::adjacency_parent(child_rows, child_column)?;
     let filtered = filters(plan, input);
     let mut name = child_table.name().clone();
     name.table = parent;
     let parent_rows = catalog.table(&name).ok()?.rows().stored()?;
-    if !brew_native::graph::holds_key_map(parent_rows, parent_column) {
+    if !brew_storage_native::graph::holds_key_map(parent_rows, parent_column) {
         return None;
     }
-    let edge = brew_native::graph::Edge {
+    let edge = brew_storage_native::graph::Edge {
         child: child_table.name().table.clone(),
         child_column,
         parent: name.table.clone(),
@@ -4607,7 +4607,7 @@ mod tests {
             Field::required("id", LogicalType::BigInt),
             Field::required("phrase", LogicalType::Varchar),
         ];
-        let mut writer = brew_native::Writer::create(&path, "items", fields).expect("new file");
+        let mut writer = brew_storage_native::Writer::create(&path, "items", fields).expect("new file");
         for rows in rows.chunks(VECTOR_SIZE) {
             let ids = rows.iter().map(|(id, _)| Value::BigInt(*id)).collect::<Vec<_>>();
             let phrases =
@@ -4620,7 +4620,7 @@ mod tests {
             writer.append(&chunk).expect("rows");
         }
         writer.finish().expect("commit");
-        let native = brew_native::Catalog::open(&path).expect("reopen");
+        let native = brew_storage_native::Catalog::open(&path).expect("reopen");
         let mut catalog = Catalog::new();
         catalog.create_native_table(native.table("items").expect("stored table")).expect("attach");
         (path, catalog)

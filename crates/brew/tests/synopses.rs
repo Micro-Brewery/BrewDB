@@ -40,7 +40,7 @@ impl Drop for File {
 
 /// The distinct count the file holds for column `column` of `table`, and its rows.
 fn distinct(path: &Path, table: &str, column: usize) -> (Option<u64>, usize) {
-    let native = brew_native::Catalog::open(path).expect("opens the file");
+    let native = brew_storage_native::Catalog::open(path).expect("opens the file");
     let reader = native.table(table).expect("opens the table");
     (reader.distinct_values(column).expect("a column"), reader.table().rows())
 }

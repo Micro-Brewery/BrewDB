@@ -35,9 +35,9 @@ use std::ops::ControlFlow;
 
 use brew_common::{Error, Result};
 
-use crate::bits::BitVector;
-use crate::link::Link;
-use crate::rid::{NO_PARENT, PART_ROWS, Rid};
+use crate::graph_model::bits::BitVector;
+use crate::graph_model::link::Link;
+use crate::graph_model::rid::{NO_PARENT, PART_ROWS, Rid};
 
 /// Below one member in this many rows, a set is held as a sorted list rather than a bitmap.
 ///
@@ -53,7 +53,7 @@ use crate::rid::{NO_PARENT, PART_ROWS, Rid};
 pub const SPARSE_RATIO: u64 = 256;
 
 /// Parents apart past which a push finds the next held parent's run with a select rather than by
-/// reading on through the link, as [`crate::adjacency`] does for the same reason.
+/// reading on through the link, as [`crate::graph_model::adjacency`] does for the same reason.
 ///
 /// Reading on costs a word for every sixty four bits passed, which is a parent and its children,
 /// and a select is a few hundred instructions. A thousand parents of four children each is about
@@ -870,7 +870,7 @@ pub(crate) fn past_zeros(bits: &[u64], mut at: usize, n: u64) -> Option<usize> {
         let found = u64::from(zeros.count_ones());
         if found > left {
             #[expect(clippy::cast_possible_truncation, reason = "under the zeros in one word")]
-            let within = crate::bits::nth_set(zeros, left as u32) as usize;
+            let within = crate::graph_model::bits::nth_set(zeros, left as u32) as usize;
             return Some(at + within + 1);
         }
         left -= found;
@@ -936,8 +936,8 @@ fn index(rows: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{Form, Rids, SPARSE_RATIO, STOP_AFTER};
-    use crate::link::Link;
-    use crate::rid::{NO_PARENT, PART_ROWS, Rid};
+    use crate::graph_model::link::Link;
+    use crate::graph_model::rid::{NO_PARENT, PART_ROWS, Rid};
 
     /// The members of a set, the slow way, for comparing against.
     fn members(rids: &Rids) -> Vec<Rid> {
@@ -1180,7 +1180,7 @@ mod tests {
             (0..parents).flat_map(|p| std::iter::repeat_n(p, index(sizes[index(p)]))).collect();
         let children = count(of.len());
         let link = Link::build(&of, parents).expect("a link");
-        assert_eq!(link.form(), crate::link::Form::Monotone);
+        assert_eq!(link.form(), crate::graph_model::link::Form::Monotone);
         for set in [
             Rids::none(parents),
             Rids::from_sorted(parents, vec![0, 42, 1999]).expect("sorted"),
@@ -1217,7 +1217,7 @@ mod tests {
             (0..parents).flat_map(|p| std::iter::repeat_n(p, index(sizes[index(p)]))).collect();
         let children = count(of.len());
         let link = Link::build(&of, parents).expect("a link");
-        assert_eq!(link.form(), crate::link::Form::Monotone);
+        assert_eq!(link.form(), crate::graph_model::link::Form::Monotone);
         let set =
             Rids::from_sorted(parents, vec![0, 5, 42, 7042, 7043, parents - 1]).expect("sorted");
         assert_eq!(set.form(), Form::Sparse);

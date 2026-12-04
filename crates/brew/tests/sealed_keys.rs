@@ -26,12 +26,12 @@ fn open(path: &Path) -> Database {
 
 /// The rows covered by each key run in the file at `path`, by table.
 fn runs(path: &Path) -> Vec<(String, u64)> {
-    let native = brew_native::Catalog::open(path).expect("opens the file");
+    let native = brew_storage_native::Catalog::open(path).expect("opens the file");
     let mut runs = Vec::new();
     for name in native.names().map(str::to_owned).collect::<Vec<_>>() {
         let reader = native.table(&name).expect("opens the table");
         for held in reader.table().sections() {
-            if held.kind == *brew_native::section::KEY_RUNS
+            if held.kind == *brew_storage_native::section::KEY_RUNS
                 && held.usable(reader.table().generation())
             {
                 let head = reader.payload_head(held, 8).expect("reads the head");

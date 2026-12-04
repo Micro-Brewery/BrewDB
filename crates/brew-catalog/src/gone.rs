@@ -136,12 +136,12 @@ impl Gone {
         }
     }
 
-    /// The rows a file of `parts` parts records as gone, see [`brew_native::GoneRows`].
+    /// The rows a file of `parts` parts records as gone, see [`brew_storage_native::GoneRows`].
     ///
     /// # Errors
     ///
     /// If the record names a part past the file's.
-    pub fn stored(parts: usize, stored: &brew_native::GoneRows) -> Result<Self> {
+    pub fn stored(parts: usize, stored: &brew_storage_native::GoneRows) -> Result<Self> {
         let mut gone = Self::none(parts);
         for (part, bits) in &stored.parts {
             let held = gone
@@ -164,9 +164,9 @@ impl Gone {
         Ok(gone)
     }
 
-    /// The record of these rows the file keeps, see [`brew_native::GoneRows`].
+    /// The record of these rows the file keeps, see [`brew_storage_native::GoneRows`].
     #[must_use]
-    pub fn marks(&self) -> brew_native::GoneRows {
+    pub fn marks(&self) -> brew_storage_native::GoneRows {
         let parts = self
             .parts
             .iter()
@@ -178,14 +178,14 @@ impl Gone {
             .iter()
             .enumerate()
             .filter_map(|(part, patch)| {
-                patch.as_ref().map(|patch| brew_native::PatchedRows {
+                patch.as_ref().map(|patch| brew_storage_native::PatchedRows {
                     part,
                     slots: patch.slots.clone(),
                     columns: patch.rows.columns().to_vec(),
                 })
             })
             .collect();
-        brew_native::GoneRows {
+        brew_storage_native::GoneRows {
             parts,
             total: self.total,
             sums: Vec::new(),

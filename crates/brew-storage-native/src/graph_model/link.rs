@@ -52,9 +52,9 @@ use std::sync::Arc;
 use brew_common::{Error, Result};
 use brew_vector::encoding::bitpack;
 
-use crate::bits::BitVector;
-use crate::rid::{NO_PARENT, PART_ROWS, Rid};
-use crate::tail::{Held, Tail};
+use crate::graph_model::bits::BitVector;
+use crate::graph_model::rid::{NO_PARENT, PART_ROWS, Rid};
+use crate::graph_model::tail::{Held, Tail};
 
 /// The payload layout version. See the same constant in `wire.rs` for why it is belt and braces.
 const LAYOUT: u8 = 1;
@@ -185,7 +185,7 @@ fn kth_zero(words: &[u64], start: usize, k: u64) -> Option<usize> {
         let here = u64::from(zeros.count_ones());
         if left < here {
             // Under sixty four, since it is under the count of one word.
-            return Some(word * 64 + crate::bits::nth_set(zeros, left as u32) as usize);
+            return Some(word * 64 + crate::graph_model::bits::nth_set(zeros, left as u32) as usize);
         }
         left -= here;
         word += 1;
@@ -267,7 +267,7 @@ impl Link {
     /// each, or `None` for the packed form.
     ///
     /// For a push that wants whole parents at a time rather than one child at a time, see
-    /// [`crate::rids::Rids::forward`].
+    /// [`crate::graph_model::rids::Rids::forward`].
     pub(crate) fn runs(&self) -> Option<&BitVector> {
         match &self.body {
             Body::Monotone { vector } => Some(vector),
@@ -449,7 +449,7 @@ impl Link {
                     let within = if step == 1 {
                         rest.trailing_zeros()
                     } else {
-                        crate::bits::nth_set(rest, (step - 1) as u32)
+                        crate::graph_model::bits::nth_set(rest, (step - 1) as u32)
                     };
                     (last, at) = (child, at / 64 * 64 + within as usize);
                     out.push(count(at) - child);
@@ -461,7 +461,7 @@ impl Link {
             }
             let parent = match vector.word_holding(child, from) {
                 Some((word, within)) => {
-                    at = word * 64 + crate::bits::nth_set(words[word], within) as usize;
+                    at = word * 64 + crate::graph_model::bits::nth_set(words[word], within) as usize;
                     (last, from) = (child, word);
                     count(at) - child
                 }

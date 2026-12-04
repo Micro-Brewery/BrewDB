@@ -427,7 +427,7 @@ pub(crate) fn aggregates_a_table(plan: &Plan, node: NodeRef) -> bool {
 }
 
 /// The columns two scans in `plan` both read, as the table and the column, whose parts a read holds
-/// for the other scan inside one statement. See [`brew_native::PagePool::rereads`].
+/// for the other scan inside one statement. See [`brew_storage_native::PagePool::rereads`].
 ///
 /// A scan in `walked` is one the vectorized engine answers by walking to each row's siblings, which
 /// reads the columns listed there rather than the ones the scan lists. A table read twice is not a
