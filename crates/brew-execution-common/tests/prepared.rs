@@ -113,9 +113,9 @@ fn agrees(exprs: &str) {
     let mut scratch = prepared.scratch();
     let mut fast = Vec::new();
     prepared.evaluate(&chunk, &mut scratch, &mut fast).expect("the prepared form runs");
-    // row at a time: compare the prepared evaluator with the scalar reference at every row.
     for (at, &expr) in list.iter().enumerate() {
         let slow = evaluate(&plan, expr, &schema, &chunk).expect("the tree walk runs");
+        // row at a time: compare the prepared evaluator with the scalar reference at every row.
         for row in 0..chunk.len() {
             assert_eq!(
                 fast[at].value_at(row),
