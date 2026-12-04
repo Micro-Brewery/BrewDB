@@ -22,6 +22,7 @@ pub mod parameters;
 mod reloptions;
 pub mod rules;
 pub mod shape;
+pub mod statement;
 pub mod token;
 pub mod tokenize;
 pub mod transform;

@@ -12,6 +12,7 @@ use brew_common::notice::Notice;
 use brew_common::Result;
 
 use crate::Ast;
+use crate::statement::{SqlStatement, from_ast};
 
 /// Parsing strictness mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,15 @@ pub struct ParseOutput {
     pub notices: Vec<Notice>,
 }
 
+/// Result of parsing SQL text into open [`SqlStatement`] trait objects.
+#[derive(Debug)]
+pub struct ParsedBatch {
+    /// Parsed SQL statements implementing [`SqlStatement`].
+    pub statements: Vec<Box<dyn SqlStatement>>,
+    /// Non-fatal notices emitted during parsing.
+    pub notices: Vec<Notice>,
+}
+
 /// Pluggable SQL dialect parser contract implemented by `brew-parser-duckdb` and `brew-parser-pg`.
 pub trait SqlDialect: Debug + Send + Sync {
     /// Canonical lowercase dialect identifier (for example `"duckdb"` or `"postgres"`).
@@ -57,11 +67,20 @@ pub trait SqlDialect: Debug + Send + Sync {
     /// Identifier folding and comparison rules for this dialect.
     fn identifier_rules(&self) -> IdentifierRules;
 
-    /// Parses one SQL statement into the unified [`Ast`].
+    /// Parses one SQL statement or script into the legacy [`Ast`].
     ///
     /// # Errors
     /// Returns a parser error with dialect-appropriate message, SQLSTATE, and span.
     fn parse(&self, sql: &str, mode: ParseMode) -> Result<ParseOutput>;
+
+    /// Parses SQL text into open [`SqlStatement`] trait objects with [`StatementProperties`].
+    ///
+    /// # Errors
+    /// Returns a parser error with dialect-appropriate message, SQLSTATE, and span.
+    fn parse_statements(&self, sql: &str, mode: ParseMode) -> Result<ParsedBatch> {
+        let output = self.parse(sql, mode)?;
+        Ok(ParsedBatch { statements: from_ast(output.ast), notices: output.notices })
+    }
 
     /// Splits a multi-statement SQL script into top-level statement byte spans.
     ///

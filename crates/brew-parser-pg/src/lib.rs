@@ -48,6 +48,7 @@ mod tests {
     use std::sync::Arc;
 
     use brew_parser::dialect::DialectRegistry;
+    use brew_parser::statement::{SelectStatement, StatementKind};
 
     use super::*;
 
@@ -57,8 +58,12 @@ mod tests {
         registry.register(Arc::new(PostgresDialect::new()));
 
         let dialect = registry.get("postgres").expect("postgres dialect registered");
-        let output = dialect.parse("SELECT 1::int4 AS n", ParseMode::Strict).expect("parse");
-        assert!(!output.ast.statements.is_empty());
+        let batch =
+            dialect.parse_statements("SELECT 1::int4 AS n", ParseMode::Strict).expect("parse");
+        assert_eq!(batch.statements.len(), 1);
+        assert_eq!(batch.statements[0].kind(), StatementKind::Select);
+        assert!(batch.statements[0].is::<SelectStatement>());
+        assert!(batch.statements[0].properties().is_read_only());
 
         let spans = dialect.split_statements("SELECT 1; SELECT 2;").expect("split");
         assert_eq!(spans.len(), 2);
