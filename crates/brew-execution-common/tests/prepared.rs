@@ -113,6 +113,7 @@ fn agrees(exprs: &str) {
     let mut scratch = prepared.scratch();
     let mut fast = Vec::new();
     prepared.evaluate(&chunk, &mut scratch, &mut fast).expect("the prepared form runs");
+    // row at a time: compare the prepared evaluator with the scalar reference at every row.
     for (at, &expr) in list.iter().enumerate() {
         let slow = evaluate(&plan, expr, &schema, &chunk).expect("the tree walk runs");
         for row in 0..chunk.len() {
@@ -212,6 +213,7 @@ fn a_timestamp_plus_whole_seconds_agrees_with_the_interval_it_stands_for() {
     let mut fast = Vec::new();
     prepared.evaluate(&chunk, &mut scratch, &mut fast).expect("the prepared form runs");
     let slow = evaluate(&plan, list[0], &schema, &chunk).expect("the tree walk runs");
+    // row at a time: check timestamp conversion against the scalar reference for each row.
     for row in 0..chunk.len() {
         assert_eq!(fast[0].value_at(row), slow.value_at(row), "row {row}");
     }
