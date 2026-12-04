@@ -9,13 +9,13 @@
 //! Three things, and all three were decided at F0 rather than here. A source is one object that
 //! every instance calls, so handing out work is an atomic on a counter and not a queue somebody has
 //! to own. A stream and a sink take `&self` with their mutable state passed in, so N instances are
-//! N local states and one operator. And [`Sink::combine`](crate::Sink::combine) takes that state by
+//! N local states and one operator. And [`Sink::combine`](brew_physical_plan::legacy::Sink::combine) takes that state by
 //! value, so putting one instance's work into the global state consumes it and cannot happen twice.
 //!
 //! # What is not here yet
 //!
 //! Work stealing, which needs a queue rather than a counter. Parking, because nothing returns
-//! [`Progress::Blocked`](crate::Progress::Blocked) yet and the arm that would park is still the arm
+//! [`Progress::Blocked`](brew_execution::Progress::Blocked) yet and the arm that would park is still the arm
 //! that reports. And a pipeline running while another pipeline of the same query runs, since
 //! [`Query::run`](https://docs.rs/brew-exec) still takes them one at a time and the dependency edges
 //! are what would decide which may overlap.
@@ -27,10 +27,10 @@ use std::time::Instant;
 use brew_common::{Cancel, Error, Result};
 use brew_metrics::Span;
 
-use crate::dynamic::LocalState;
 use crate::pipeline::Pipeline;
-use crate::pool::Lease;
 use crate::serial::{Stop, drain, instance, run_serial};
+use brew_execution::Lease;
+use brew_physical_plan::OperatorState;
 
 /// What a parallel run cost that the thread which started it cannot see for itself.
 ///
@@ -248,7 +248,7 @@ fn keep(failure: &Mutex<Option<Error>>, ran: Result<()>) {
 /// built lets an operator put two instances together while a third pair is being put together
 /// beside it, and the aggregate does exactly that.
 ///
-/// It is safe for the same reason [`Sink::combine`](crate::Sink::combine) taking its state by value
+/// It is safe for the same reason [`Sink::combine`](brew_physical_plan::legacy::Sink::combine) taking its state by value
 /// is safe. A local state belongs to one instance and nothing else reads it, so combining one while
 /// another is still being filled touches nothing the other thread can see. What the combines share
 /// is the operator's own global state, and an operator that said it would run as more than one
@@ -274,7 +274,7 @@ fn one(
     cancel: &Cancel,
     stop: &Stop,
     failed: &AtomicBool,
-) -> Result<Option<Vec<LocalState>>> {
+) -> Result<Option<Vec<OperatorState>>> {
     let mut locals = pipeline.locals();
     let ran = match instance(pipeline, cancel, stop, &mut locals) {
         Ok(()) if failed.load(Ordering::Relaxed) => return Ok(None),

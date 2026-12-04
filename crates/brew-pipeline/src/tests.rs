@@ -7,16 +7,17 @@ use brew_common::{Cancel, Cause, ErrorCode, LogicalType, Value, slow};
 use brew_metrics::{Counters, thread_cpu_ns};
 use brew_vector::{Chunk, Vector};
 
-use crate::dynamic::{DynSink, DynStream, LocalState};
-use crate::morsel::Morsel;
 use crate::parallel::run_parallel;
 use crate::pipeline::Pipeline;
-use crate::pool::Pool;
-use crate::progress::{Blocked, BlockedReason, BufferId, IoToken, PipelineId, Progress};
 use crate::root::{root, root_in_order};
 use crate::serial::run_serial;
-use crate::traits::{Sink, Source, Stream};
 use crate::watch::Watched;
+use brew_execution::Morsel;
+use brew_execution::Pool;
+use brew_execution::{Blocked, BlockedReason, BufferId, IoToken, PipelineId, Progress};
+use brew_physical_plan::GlobalSourceState;
+use brew_physical_plan::legacy::{Sink, Stream};
+use brew_physical_plan::{GlobalOperatorState, GlobalSinkState, OperatorState};
 
 /// A source over a list of integers, handing out one morsel per group of `per_morsel` values and
 /// reading them out `per_chunk` at a time, so that the repeated read of one morsel is exercised
@@ -36,7 +37,7 @@ impl Counting {
     }
 }
 
-impl Source for Counting {
+impl GlobalSourceState for Counting {
     fn morsels(&self, _threads: usize, _weight: usize) -> Option<usize> {
         Some(usize::try_from((self.values.len() as u64).div_ceil(self.per_morsel)).unwrap_or(1))
     }
@@ -73,7 +74,7 @@ struct Asked {
     calls: AtomicUsize,
 }
 
-impl Source for Asked {
+impl GlobalSourceState for Asked {
     fn morsels(&self, threads: usize, _weight: usize) -> Option<usize> {
         self.told.store(threads, Ordering::Relaxed);
         self.calls.fetch_add(1, Ordering::Relaxed);
@@ -136,7 +137,7 @@ impl Stream for Prepares {
 
     fn local(&self) {}
 
-    fn prepare(&self, threads: &crate::Lease<'_>) -> brew_common::Result<()> {
+    fn prepare(&self, threads: &brew_execution::Lease<'_>) -> brew_common::Result<()> {
         self.0.prepared.fetch_add(1, Ordering::Relaxed);
         self.0.offered.store(threads.degree(), Ordering::Relaxed);
         Ok(())
@@ -245,7 +246,7 @@ impl Sink for Total {
         Ok(())
     }
 
-    fn finalize(&self, _threads: &crate::Lease<'_>) -> brew_common::Result<()> {
+    fn finalize(&self, _threads: &brew_execution::Lease<'_>) -> brew_common::Result<()> {
         self.finalizes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -277,7 +278,7 @@ impl Sink for WideFinish {
         Ok(())
     }
 
-    fn finalize(&self, threads: &crate::Lease<'_>) -> brew_common::Result<()> {
+    fn finalize(&self, threads: &brew_execution::Lease<'_>) -> brew_common::Result<()> {
         self.finished_on.store(threads.degree(), Ordering::Relaxed);
         Ok(())
     }
@@ -287,7 +288,7 @@ impl Sink for WideFinish {
 #[derive(Debug)]
 struct AlwaysBlocked;
 
-impl Source for AlwaysBlocked {
+impl GlobalSourceState for AlwaysBlocked {
     fn morsel(&self) -> Option<Morsel> {
         Some(Morsel::new(0, 0, 1))
     }
@@ -297,8 +298,11 @@ impl Source for AlwaysBlocked {
     }
 }
 
-fn pipeline<S: DynSink + 'static>(source: Arc<dyn Source>, sink: Arc<S>) -> Pipeline<'static> {
-    Pipeline::new(PipelineId(0), source, sink as Arc<dyn DynSink>)
+fn pipeline<S: GlobalSinkState + 'static>(
+    source: Arc<dyn GlobalSourceState>,
+    sink: Arc<S>,
+) -> Pipeline<'static> {
+    Pipeline::new(PipelineId(0), source, sink as Arc<dyn GlobalSinkState>)
 }
 
 #[test]
@@ -318,7 +322,7 @@ fn a_pipeline_with_one_source_and_one_sink_runs() {
 fn one_morsel_is_read_many_times_when_it_is_wider_than_a_chunk() {
     let source = Arc::new(Counting::new((1..=12).collect(), 12, 3));
     let sink = Arc::new(Total::default());
-    let built = pipeline(Arc::clone(&source) as Arc<dyn Source>, Arc::clone(&sink));
+    let built = pipeline(Arc::clone(&source) as Arc<dyn GlobalSourceState>, Arc::clone(&sink));
 
     run_serial(&built, &Cancel::new()).unwrap();
 
@@ -330,7 +334,8 @@ fn one_morsel_is_read_many_times_when_it_is_wider_than_a_chunk() {
 fn a_stream_runs_between_the_source_and_the_sink() {
     let source = Arc::new(Counting::new((1..=10).collect(), 10, 10));
     let sink = Arc::new(Total::default());
-    let built = pipeline(source, Arc::clone(&sink)).then(Arc::new(Evens) as Arc<dyn DynStream>);
+    let built =
+        pipeline(source, Arc::clone(&sink)).then(Arc::new(Evens) as Arc<dyn GlobalOperatorState>);
 
     run_serial(&built, &Cancel::new()).unwrap();
 
@@ -342,8 +347,8 @@ fn streams_run_in_the_order_they_were_added() {
     let source = Arc::new(Counting::new((1..=10).collect(), 10, 10));
     let sink = Arc::new(Total::default());
     let built = pipeline(source, Arc::clone(&sink))
-        .then(Arc::new(Evens) as Arc<dyn DynStream>)
-        .then(Arc::new(Evens) as Arc<dyn DynStream>);
+        .then(Arc::new(Evens) as Arc<dyn GlobalOperatorState>)
+        .then(Arc::new(Evens) as Arc<dyn GlobalOperatorState>);
 
     run_serial(&built, &Cancel::new()).unwrap();
 
@@ -370,8 +375,8 @@ fn two_stacked_streams_that_both_ask_again_each_get_their_turn() {
     let source = Arc::new(Counting::new((1..=10).collect(), 10, 10));
     let sink = Arc::new(Total::default());
     let built = pipeline(source, Arc::clone(&sink))
-        .then(Arc::new(Repeating { copies: 2 }) as Arc<dyn DynStream>)
-        .then(Arc::new(Repeating { copies: 3 }) as Arc<dyn DynStream>);
+        .then(Arc::new(Repeating { copies: 2 }) as Arc<dyn GlobalOperatorState>)
+        .then(Arc::new(Repeating { copies: 3 }) as Arc<dyn GlobalOperatorState>);
 
     run_serial(&built, &Cancel::new()).unwrap();
 
@@ -383,7 +388,7 @@ fn a_stream_that_says_done_stops_the_whole_pipeline() {
     let source = Arc::new(Counting::new((1..=100).collect(), 10, 10));
     let sink = Arc::new(Total::default());
     let built = pipeline(source, Arc::clone(&sink))
-        .then(Arc::new(StopAfter { limit: 10 }) as Arc<dyn DynStream>);
+        .then(Arc::new(StopAfter { limit: 10 }) as Arc<dyn GlobalOperatorState>);
 
     run_serial(&built, &Cancel::new()).unwrap();
 
@@ -423,8 +428,8 @@ fn the_serial_driver_names_the_reason_it_cannot_park() {
     let sink = Arc::new(Total::default());
     let built = Pipeline::new(
         PipelineId(3),
-        Arc::new(AlwaysBlocked) as Arc<dyn Source>,
-        Arc::clone(&sink) as Arc<dyn DynSink>,
+        Arc::new(AlwaysBlocked) as Arc<dyn GlobalSourceState>,
+        Arc::clone(&sink) as Arc<dyn GlobalSinkState>,
     );
 
     let error = run_serial(&built, &Cancel::new()).unwrap_err();
@@ -439,13 +444,13 @@ fn a_pipeline_records_what_it_waits_for() {
     let sink = Arc::new(Total::default());
     let first = Pipeline::new(
         PipelineId(0),
-        Arc::new(Counting::new(vec![1], 1, 1)) as Arc<dyn Source>,
-        Arc::clone(&sink) as Arc<dyn DynSink>,
+        Arc::new(Counting::new(vec![1], 1, 1)) as Arc<dyn GlobalSourceState>,
+        Arc::clone(&sink) as Arc<dyn GlobalSinkState>,
     );
     let second = Pipeline::new(
         PipelineId(1),
-        Arc::new(Counting::new(vec![1], 1, 1)) as Arc<dyn Source>,
-        sink as Arc<dyn DynSink>,
+        Arc::new(Counting::new(vec![1], 1, 1)) as Arc<dyn GlobalSourceState>,
+        sink as Arc<dyn GlobalSinkState>,
     )
     .after(first.id());
 
@@ -457,8 +462,11 @@ fn a_pipeline_records_what_it_waits_for() {
 fn the_root_hands_chunks_to_a_caller_outside_the_engine() {
     let (sink, reader) = root(BufferId(0), None);
     let source = Arc::new(Counting::new((1..=9).collect(), 3, 3));
-    let built =
-        Pipeline::new(PipelineId(0), source as Arc<dyn Source>, Arc::new(sink) as Arc<dyn DynSink>);
+    let built = Pipeline::new(
+        PipelineId(0),
+        source as Arc<dyn GlobalSourceState>,
+        Arc::new(sink) as Arc<dyn GlobalSinkState>,
+    );
 
     assert!(!reader.is_finished());
     run_serial(&built, &Cancel::new()).unwrap();
@@ -476,7 +484,8 @@ fn the_root_hands_chunks_to_a_caller_outside_the_engine() {
 fn sparse_chunks_reach_the_sink_together_and_in_order() {
     let (sink, reader) = root(BufferId(0), None);
     let source = Arc::new(Counting::new((1..=100).collect(), 50, 10));
-    let built = pipeline(source, Arc::new(sink)).then(Arc::new(Evens) as Arc<dyn DynStream>);
+    let built =
+        pipeline(source, Arc::new(sink)).then(Arc::new(Evens) as Arc<dyn GlobalOperatorState>);
 
     run_serial(&built, &Cancel::new()).unwrap();
 
@@ -506,8 +515,8 @@ fn rows_held_below_an_operator_that_stopped_still_arrive() {
     let source = Arc::new(Counting::new((1..=100).collect(), 100, 10));
     let sink = Arc::new(Total::default());
     let built = pipeline(source, Arc::clone(&sink))
-        .then(Arc::new(StopAfter { limit: 30 }) as Arc<dyn DynStream>)
-        .then(Arc::new(Evens) as Arc<dyn DynStream>);
+        .then(Arc::new(StopAfter { limit: 30 }) as Arc<dyn GlobalOperatorState>)
+        .then(Arc::new(Evens) as Arc<dyn GlobalOperatorState>);
 
     run_serial(&built, &Cancel::new()).unwrap();
 
@@ -519,7 +528,8 @@ fn rows_held_below_an_operator_that_stopped_still_arrive() {
 fn every_instance_lets_go_of_what_it_held() {
     let source = Arc::new(Counting::new((1..=10_000).collect(), 1000, 10));
     let sink = Arc::new(Total::default());
-    let built = pipeline(source, Arc::clone(&sink)).then(Arc::new(Evens) as Arc<dyn DynStream>);
+    let built =
+        pipeline(source, Arc::clone(&sink)).then(Arc::new(Evens) as Arc<dyn GlobalOperatorState>);
 
     run_parallel(&built, &Cancel::new(), &Pool::new(4).lease(4), 4).unwrap();
 
@@ -552,7 +562,7 @@ impl Sink for Sizes {
         Ok(())
     }
 
-    fn finalize(&self, _threads: &crate::Lease<'_>) -> brew_common::Result<()> {
+    fn finalize(&self, _threads: &brew_execution::Lease<'_>) -> brew_common::Result<()> {
         Ok(())
     }
 
@@ -568,7 +578,8 @@ impl Sink for Sizes {
 fn a_sink_that_wants_sparse_chunks_gets_them_as_they_came() {
     let source = Arc::new(Counting::new((1..=6000).collect(), 6000, 1500));
     let sink = Arc::new(Sizes::default());
-    let built = pipeline(source, Arc::clone(&sink)).then(Arc::new(Evens) as Arc<dyn DynStream>);
+    let built =
+        pipeline(source, Arc::clone(&sink)).then(Arc::new(Evens) as Arc<dyn GlobalOperatorState>);
 
     run_serial(&built, &Cancel::new()).unwrap();
 
@@ -616,8 +627,11 @@ fn a_full_root_queue_reports_backpressure_through_the_same_four_reasons() {
     let (sink, reader) = root(BufferId(4), Some(1));
     // Chunks full enough that the driver hands each one on as it comes rather than holding it.
     let source = Arc::new(Counting::new((1..=6000).collect(), 2000, 2000));
-    let built =
-        Pipeline::new(PipelineId(0), source as Arc<dyn Source>, Arc::new(sink) as Arc<dyn DynSink>);
+    let built = Pipeline::new(
+        PipelineId(0),
+        source as Arc<dyn GlobalSourceState>,
+        Arc::new(sink) as Arc<dyn GlobalSinkState>,
+    );
 
     let error = run_serial(&built, &Cancel::new()).unwrap_err();
 
@@ -654,7 +668,7 @@ fn rows(chunks: &[Chunk]) -> Vec<i64> {
 #[test]
 fn an_ordered_root_puts_the_morsels_back_the_way_the_source_cut_them() {
     let (sink, reader) = root_in_order(BufferId(0), None);
-    let sink: Arc<dyn DynSink> = Arc::new(sink);
+    let sink: Arc<dyn GlobalSinkState> = Arc::new(sink);
     let mut first = sink.local_state();
     let mut second = sink.local_state();
 
@@ -668,7 +682,7 @@ fn an_ordered_root_puts_the_morsels_back_the_way_the_source_cut_them() {
     sink.sink_state(&numbers(&[10]), &mut first).unwrap();
     sink.sink_state(&numbers(&[20]), &mut first).unwrap();
     sink.combine_state(first).unwrap();
-    sink.finalize_state(&crate::Lease::alone()).unwrap();
+    sink.finalize_state(&brew_execution::Lease::alone()).unwrap();
 
     assert_eq!(rows(&reader.drain().unwrap()), vec![10, 20, 30, 40]);
 }
@@ -679,7 +693,7 @@ fn an_ordered_root_puts_the_morsels_back_the_way_the_source_cut_them() {
 #[test]
 fn an_ordered_root_waits_for_a_morsel_that_was_taken_but_not_registered() {
     let (sink, reader) = root_in_order(BufferId(0), None);
-    let sink: Arc<dyn DynSink> = Arc::new(sink);
+    let sink: Arc<dyn GlobalSinkState> = Arc::new(sink);
     let mut later = sink.local_state();
 
     sink.at_state(&Morsel::new(1, 1, 2), &mut later).unwrap();
@@ -694,7 +708,7 @@ fn an_ordered_root_waits_for_a_morsel_that_was_taken_but_not_registered() {
     sink.combine_state(first).unwrap();
     sink.sink_state(&numbers(&[30]), &mut later).unwrap();
     sink.combine_state(later).unwrap();
-    sink.finalize_state(&crate::Lease::alone()).unwrap();
+    sink.finalize_state(&brew_execution::Lease::alone()).unwrap();
 
     assert_eq!(rows(&reader.drain().unwrap()), vec![10, 20, 30]);
 }
@@ -705,7 +719,7 @@ fn an_ordered_root_waits_for_a_morsel_that_was_taken_but_not_registered() {
 #[test]
 fn a_plain_root_hands_chunks_on_in_the_order_they_arrive() {
     let (sink, reader) = root(BufferId(0), None);
-    let sink: Arc<dyn DynSink> = Arc::new(sink);
+    let sink: Arc<dyn GlobalSinkState> = Arc::new(sink);
     let mut first = sink.local_state();
     let mut second = sink.local_state();
 
@@ -716,7 +730,7 @@ fn a_plain_root_hands_chunks_on_in_the_order_they_arrive() {
     sink.combine_state(second).unwrap();
     sink.sink_state(&numbers(&[10, 20]), &mut first).unwrap();
     sink.combine_state(first).unwrap();
-    sink.finalize_state(&crate::Lease::alone()).unwrap();
+    sink.finalize_state(&brew_execution::Lease::alone()).unwrap();
 
     assert_eq!(rows(&reader.drain().unwrap()), vec![30, 40, 10, 20]);
 }
@@ -727,8 +741,11 @@ fn a_plain_root_hands_chunks_on_in_the_order_they_arrive() {
 fn chunks_from_one_morsel_keep_the_order_they_were_read_in() {
     let (sink, reader) = root_in_order(BufferId(0), None);
     let source = Arc::new(Counting::new((1..=12).collect(), 12, 3));
-    let built =
-        Pipeline::new(PipelineId(0), source as Arc<dyn Source>, Arc::new(sink) as Arc<dyn DynSink>);
+    let built = Pipeline::new(
+        PipelineId(0),
+        source as Arc<dyn GlobalSourceState>,
+        Arc::new(sink) as Arc<dyn GlobalSinkState>,
+    );
 
     run_serial(&built, &Cancel::new()).unwrap();
 
@@ -742,8 +759,11 @@ fn chunks_from_one_morsel_keep_the_order_they_were_read_in() {
 fn an_ordered_root_over_an_empty_source_finishes_with_nothing_held() {
     let (sink, reader) = root_in_order(BufferId(0), None);
     let source = Arc::new(Counting::new(Vec::new(), 4, 4));
-    let built =
-        Pipeline::new(PipelineId(0), source as Arc<dyn Source>, Arc::new(sink) as Arc<dyn DynSink>);
+    let built = Pipeline::new(
+        PipelineId(0),
+        source as Arc<dyn GlobalSourceState>,
+        Arc::new(sink) as Arc<dyn GlobalSinkState>,
+    );
 
     run_serial(&built, &Cancel::new()).unwrap();
 
@@ -767,7 +787,7 @@ fn an_ordered_root_refuses_a_driver_that_does_not_say_where_a_chunk_came_from() 
 #[test]
 fn the_earliest_morsel_is_never_told_to_wait_for_the_ones_behind_it() {
     let (sink, reader) = root_in_order(BufferId(4), Some(1));
-    let sink: Arc<dyn DynSink> = Arc::new(sink);
+    let sink: Arc<dyn GlobalSinkState> = Arc::new(sink);
     let mut first = sink.local_state();
     let mut second = sink.local_state();
 
@@ -786,7 +806,7 @@ fn the_earliest_morsel_is_never_told_to_wait_for_the_ones_behind_it() {
     // Morsel one is the earliest being read now, so the chunk it was told to wait with goes through.
     assert_eq!(sink.sink_state(&numbers(&[40]), &mut second).unwrap(), Progress::More);
     sink.combine_state(second).unwrap();
-    sink.finalize_state(&crate::Lease::alone()).unwrap();
+    sink.finalize_state(&brew_execution::Lease::alone()).unwrap();
 
     assert_eq!(rows(&reader.drain().unwrap()), vec![30, 40]);
 }
@@ -817,20 +837,20 @@ fn an_empty_morsel_is_drained_from_the_start() {
 
 #[test]
 fn wrong_local_state_is_reported_rather_than_panicked_on() {
-    let mut state = LocalState::new(7_usize);
+    let mut state = OperatorState::new(7_usize);
     assert_eq!(*state.downcast_mut::<usize>().unwrap(), 7);
 
     let error = state.downcast_mut::<String>().unwrap_err();
     assert_eq!(error.code(), ErrorCode::Internal);
 
-    let error = LocalState::new(7_usize).downcast::<String>().unwrap_err();
+    let error = OperatorState::new(7_usize).downcast::<String>().unwrap_err();
     assert_eq!(error.code(), ErrorCode::Internal);
 }
 
 #[test]
 fn an_operator_handed_another_operators_state_says_so() {
-    let stream: Arc<dyn DynStream> = Arc::new(Evens);
-    let sink: Arc<dyn DynSink> = Arc::new(Total::default());
+    let stream: Arc<dyn GlobalOperatorState> = Arc::new(Evens);
+    let sink: Arc<dyn GlobalSinkState> = Arc::new(Total::default());
     let mut wrong = sink.local_state();
     let mut chunk =
         Chunk::new(vec![Vector::from_values(LogicalType::BigInt, &[Value::BigInt(1)]).unwrap()])
@@ -859,8 +879,8 @@ fn a_watched_pipeline_counts_the_rows_and_the_time_at_every_operator() {
     let source = Arc::new(Watched::new(Counting::new((1..=10).collect(), 4, 4), Arc::clone(&scan)));
     let stream = Arc::new(Watched::new(Evens, Arc::clone(&filter)));
     let sink = Arc::new(Watched::new(Total::default(), Arc::clone(&total)));
-    let built = Pipeline::new(PipelineId(0), source, sink as Arc<dyn DynSink>)
-        .then(stream as Arc<dyn DynStream>);
+    let built = Pipeline::new(PipelineId(0), source, sink as Arc<dyn GlobalSinkState>)
+        .then(stream as Arc<dyn GlobalOperatorState>);
 
     run_serial(&built, &Cancel::new()).expect("the pipeline runs");
 
@@ -886,7 +906,8 @@ fn a_stream_asked_again_is_not_charged_for_the_chunk_it_is_resumed_with() {
         let repeats = Arc::new(Counters::new(1, 0, "Repeating"));
         let source = Counting::new((1..=10).collect(), 4, 4);
         let stream = Repeating { copies: 3 };
-        let (source, stream): (Arc<dyn Source>, Arc<dyn DynStream>) = if erased {
+        let (source, stream): (Arc<dyn GlobalSourceState>, Arc<dyn GlobalOperatorState>) = if erased
+        {
             (
                 crate::watch_source(Arc::new(source), Arc::clone(&scan)),
                 crate::watch_stream(Arc::new(stream), Arc::clone(&repeats)),
@@ -898,7 +919,8 @@ fn a_stream_asked_again_is_not_charged_for_the_chunk_it_is_resumed_with() {
             )
         };
         let sink = Arc::new(Total::default());
-        let built = Pipeline::new(PipelineId(0), source, sink as Arc<dyn DynSink>).then(stream);
+        let built =
+            Pipeline::new(PipelineId(0), source, sink as Arc<dyn GlobalSinkState>).then(stream);
         run_serial(&built, &Cancel::new()).expect("the pipeline runs");
         let read = scan.snapshot();
         let repeated = repeats.snapshot();
@@ -916,10 +938,10 @@ fn an_operator_is_prepared_once_before_anything_is_pushed_at_it() {
     let ready = Arc::new(Preparing::default());
     let sink = Arc::new(Total::default());
     let built = pipeline(
-        Arc::new(Counting::new((1..=10).collect(), 4, 4)) as Arc<dyn Source>,
+        Arc::new(Counting::new((1..=10).collect(), 4, 4)) as Arc<dyn GlobalSourceState>,
         Arc::clone(&sink),
     )
-    .then(Arc::new(Prepares(Arc::clone(&ready))) as Arc<dyn DynStream>);
+    .then(Arc::new(Prepares(Arc::clone(&ready))) as Arc<dyn GlobalOperatorState>);
 
     run_serial(&built, &Cancel::new()).expect("the pipeline runs");
 
@@ -933,10 +955,10 @@ fn the_parallel_driver_prepares_once_for_all_its_instances_and_offers_them_all()
     let ready = Arc::new(Preparing::default());
     let sink = Arc::new(Total::default());
     let built = pipeline(
-        Arc::new(Counting::new((1..=10_000).collect(), 100, 100)) as Arc<dyn Source>,
+        Arc::new(Counting::new((1..=10_000).collect(), 100, 100)) as Arc<dyn GlobalSourceState>,
         Arc::clone(&sink),
     )
-    .then(Arc::new(Prepares(Arc::clone(&ready))) as Arc<dyn DynStream>);
+    .then(Arc::new(Prepares(Arc::clone(&ready))) as Arc<dyn GlobalOperatorState>);
 
     run_parallel(&built, &Cancel::new(), &Pool::new(4).lease(4), usize::MAX)
         .expect("the pipeline runs");
@@ -965,10 +987,10 @@ fn the_watching_wrapper_passes_the_preparing_on() {
     let watched = Arc::new(Watched::new(Prepares(Arc::clone(&ready)), Arc::clone(&counters)));
     let sink = Arc::new(Total::default());
     let built = pipeline(
-        Arc::new(Counting::new((1..=10).collect(), 4, 4)) as Arc<dyn Source>,
+        Arc::new(Counting::new((1..=10).collect(), 4, 4)) as Arc<dyn GlobalSourceState>,
         Arc::clone(&sink),
     )
-    .then(watched as Arc<dyn DynStream>);
+    .then(watched as Arc<dyn GlobalOperatorState>);
 
     run_serial(&built, &Cancel::new()).expect("the pipeline runs");
 
@@ -994,7 +1016,7 @@ fn only_an_operator_that_asked_for_a_cpu_column_is_timed_on_the_thread_clock() {
             Arc::clone(counters),
         ));
         let sink = Arc::new(Total::default());
-        let built = pipeline(source as Arc<dyn Source>, sink);
+        let built = pipeline(source as Arc<dyn GlobalSourceState>, sink);
         run_serial(&built, &Cancel::new()).expect("the pipeline runs");
     }
 
@@ -1035,8 +1057,8 @@ fn falling_back_is_charged_to_the_operator_that_did_it_and_to_no_other() {
     let source = Arc::new(Watched::new(Counting::new((1..=10).collect(), 4, 4), Arc::clone(&scan)));
     let stream = Arc::new(Watched::new(GivesUp, Arc::clone(&giving_up)));
     let sink = Arc::new(Watched::new(Total::default(), Arc::clone(&total)));
-    let built = Pipeline::new(PipelineId(0), source, sink as Arc<dyn DynSink>)
-        .then(stream as Arc<dyn DynStream>);
+    let built = Pipeline::new(PipelineId(0), source, sink as Arc<dyn GlobalSinkState>)
+        .then(stream as Arc<dyn GlobalOperatorState>);
 
     run_serial(&built, &Cancel::new()).expect("the pipeline runs");
 
@@ -1055,7 +1077,7 @@ fn falling_back_is_charged_to_the_operator_that_did_it_and_to_no_other() {
 fn a_call_that_produced_no_rows_is_still_measured() {
     let counters = Arc::new(Counters::new(0, 0, "AlwaysBlocked"));
     let source = Arc::new(Watched::new(AlwaysBlocked, Arc::clone(&counters)));
-    let sink: Arc<dyn DynSink> = Arc::new(Total::default());
+    let sink: Arc<dyn GlobalSinkState> = Arc::new(Total::default());
     let built = Pipeline::new(PipelineId(0), source, sink);
 
     let error = run_serial(&built, &Cancel::new()).expect_err("a blocked source has nowhere to go");
@@ -1148,7 +1170,7 @@ fn a_pool_of_one_lends_one_however_many_are_asked_for() {
 
 #[test]
 fn a_lease_of_nobody_runs_the_caller_and_starts_nothing() {
-    let alone = crate::Lease::alone();
+    let alone = brew_execution::Lease::alone();
     assert_eq!(alone.degree(), 1, "a caller with no pool to ask is still a thread");
     let ran = AtomicUsize::new(0);
     let (mine, panicked) = alone.scatter(
@@ -1187,7 +1209,7 @@ fn a_scatter_takes_no_more_threads_than_the_work_has_pieces() {
 fn the_degree_of_a_pipeline_is_the_smaller_of_the_ceiling_and_the_work() {
     let source = Arc::new(Counting::new((1..=100).collect(), 10, 4));
     let sink = Arc::new(Total::default());
-    let built = pipeline(source as Arc<dyn Source>, sink);
+    let built = pipeline(source as Arc<dyn GlobalSourceState>, sink);
 
     assert_eq!(built.degree(4), 4, "ten morsels is more than enough for four threads");
     assert_eq!(built.degree(32), 10, "and not enough for thirty two");
@@ -1201,7 +1223,8 @@ fn a_source_is_told_how_many_workers_are_coming_even_when_the_answer_is_one() {
     // not, and the second kind is one it cannot walk ruled out parts inside of, which made a
     // single threaded point lookup pay for every part it had already proved held nothing.
     let source = Arc::new(Asked::default());
-    let built = pipeline(Arc::clone(&source) as Arc<dyn Source>, Arc::new(Total::default()));
+    let built =
+        pipeline(Arc::clone(&source) as Arc<dyn GlobalSourceState>, Arc::new(Total::default()));
 
     assert_eq!(built.degree(1), 1, "one worker, however much work the source says it has");
     assert_eq!(source.calls.load(Ordering::Relaxed), 1, "and it was asked rather than assumed");
@@ -1221,7 +1244,10 @@ fn the_two_widths_a_run_needs_come_from_one_question_to_the_source() {
     // before a row was read, and it made the ruled out parts count double, so a scan that could
     // reach nothing said 1466 of 1466 parts skipped on a table that has 733.
     let source = Arc::new(Asked::default());
-    let built = pipeline(Arc::clone(&source) as Arc<dyn Source>, Arc::new(WideFinish::default()));
+    let built = pipeline(
+        Arc::clone(&source) as Arc<dyn GlobalSourceState>,
+        Arc::new(WideFinish::default()),
+    );
 
     let (degree, lease) = built.widths(8);
     assert_eq!(source.calls.load(Ordering::Relaxed), 1, "asked once and not once per number");
@@ -1237,10 +1263,10 @@ fn a_source_under_an_operator_that_refuses_instances_is_told_one_rather_than_the
     let source = Arc::new(Asked::default());
     let built = Pipeline::new(
         PipelineId(0),
-        Arc::clone(&source) as Arc<dyn Source>,
-        Arc::new(Total::default()) as Arc<dyn DynSink>,
+        Arc::clone(&source) as Arc<dyn GlobalSourceState>,
+        Arc::new(Total::default()) as Arc<dyn GlobalSinkState>,
     )
-    .then(Arc::new(OnlyOnce) as Arc<dyn DynStream>);
+    .then(Arc::new(OnlyOnce) as Arc<dyn GlobalOperatorState>);
 
     assert!(!built.parallel());
     assert_eq!(built.degree(32), 1);
@@ -1253,10 +1279,10 @@ fn one_operator_that_refuses_a_second_instance_keeps_the_whole_pipeline_on_one_t
     let sink = Arc::new(Total::default());
     let built = Pipeline::new(
         PipelineId(0),
-        source as Arc<dyn Source>,
-        Arc::clone(&sink) as Arc<dyn DynSink>,
+        source as Arc<dyn GlobalSourceState>,
+        Arc::clone(&sink) as Arc<dyn GlobalSinkState>,
     )
-    .then(Arc::new(OnlyOnce) as Arc<dyn DynStream>);
+    .then(Arc::new(OnlyOnce) as Arc<dyn GlobalOperatorState>);
 
     assert!(!built.parallel());
     assert_eq!(built.degree(32), 1);
@@ -1269,7 +1295,7 @@ fn the_parallel_driver_answers_what_the_serial_one_answers() {
 
     let sink = Arc::new(Total::default());
     let built = pipeline(
-        Arc::new(Counting::new(values.clone(), 100, 32)) as Arc<dyn Source>,
+        Arc::new(Counting::new(values.clone(), 100, 32)) as Arc<dyn GlobalSourceState>,
         Arc::clone(&sink),
     );
     run_parallel(&built, &Cancel::new(), &Pool::new(8).lease(8), usize::MAX).expect("it runs");
@@ -1288,7 +1314,7 @@ fn a_sink_that_finishes_wider_than_its_source_gets_the_threads_without_the_insta
     // morsels.
     let sink = Arc::new(WideFinish::default());
     let built = pipeline(
-        Arc::new(Counting::new((1..=30).collect(), 10, 3)) as Arc<dyn Source>,
+        Arc::new(Counting::new((1..=30).collect(), 10, 3)) as Arc<dyn GlobalSourceState>,
         Arc::clone(&sink),
     );
 
@@ -1312,7 +1338,7 @@ fn a_watched_sink_is_still_asked_how_wide_it_finishes() {
     let counters = Arc::new(Counters::new(0, 0, "WideFinish"));
     let sink = Arc::new(Watched::new(WideFinish::default(), counters));
     let built = pipeline(
-        Arc::new(Counting::new((1..=30).collect(), 10, 3)) as Arc<dyn Source>,
+        Arc::new(Counting::new((1..=30).collect(), 10, 3)) as Arc<dyn GlobalSourceState>,
         Arc::clone(&sink),
     );
 
@@ -1324,7 +1350,7 @@ fn a_watched_sink_is_still_asked_how_wide_it_finishes() {
 fn a_sink_that_says_nothing_about_finishing_leaves_the_lease_to_its_source() {
     let sink = Arc::new(Total::default());
     let built = pipeline(
-        Arc::new(Counting::new((1..=30).collect(), 10, 3)) as Arc<dyn Source>,
+        Arc::new(Counting::new((1..=30).collect(), 10, 3)) as Arc<dyn GlobalSourceState>,
         Arc::clone(&sink),
     );
     assert_eq!(built.lease_degree(8), built.degree(8), "the default finish is one thread");
@@ -1334,7 +1360,7 @@ fn a_sink_that_says_nothing_about_finishing_leaves_the_lease_to_its_source() {
 fn every_morsel_is_read_once_however_many_threads_read_them() {
     let source = Arc::new(Counting::new((1..=10_000).collect(), 100, 100));
     let sink = Arc::new(Total::default());
-    let built = pipeline(Arc::clone(&source) as Arc<dyn Source>, Arc::clone(&sink));
+    let built = pipeline(Arc::clone(&source) as Arc<dyn GlobalSourceState>, Arc::clone(&sink));
 
     run_parallel(&built, &Cancel::new(), &Pool::new(8).lease(8), usize::MAX).expect("it runs");
 
@@ -1345,7 +1371,7 @@ fn every_morsel_is_read_once_however_many_threads_read_them() {
 fn a_degree_of_one_is_the_serial_driver() {
     let sink = Arc::new(Total::default());
     let built = pipeline(
-        Arc::new(Counting::new((1..=10).collect(), 4, 4)) as Arc<dyn Source>,
+        Arc::new(Counting::new((1..=10).collect(), 4, 4)) as Arc<dyn GlobalSourceState>,
         Arc::clone(&sink),
     );
 
@@ -1361,7 +1387,8 @@ fn a_degree_of_one_is_the_serial_driver() {
 fn the_parallel_driver_reports_what_its_workers_burned() {
     let sink = Arc::new(Total::default());
     let built = pipeline(
-        Arc::new(Counting::new((1..=200_000).collect(), 1_000, 1_000)) as Arc<dyn Source>,
+        Arc::new(Counting::new((1..=200_000).collect(), 1_000, 1_000))
+            as Arc<dyn GlobalSourceState>,
         Arc::clone(&sink),
     );
 
@@ -1385,10 +1412,10 @@ fn an_instance_that_fails_stops_the_others_and_the_query_says_why() {
     let sink = Arc::new(Total::default());
     let built = Pipeline::new(
         PipelineId(0),
-        Arc::new(Counting::new((1..=10_000).collect(), 10, 10)) as Arc<dyn Source>,
-        Arc::clone(&sink) as Arc<dyn DynSink>,
+        Arc::new(Counting::new((1..=10_000).collect(), 10, 10)) as Arc<dyn GlobalSourceState>,
+        Arc::clone(&sink) as Arc<dyn GlobalSinkState>,
     )
-    .then(Arc::new(Breaks) as Arc<dyn DynStream>);
+    .then(Arc::new(Breaks) as Arc<dyn GlobalOperatorState>);
 
     let error =
         run_parallel(&built, &Cancel::new(), &Pool::new(4).lease(4), usize::MAX).unwrap_err();
@@ -1405,7 +1432,7 @@ fn the_pool_starts_its_workers_once_and_keeps_them_for_the_next_query() {
     for _ in 0..3 {
         let sink = Arc::new(Total::default());
         let built = pipeline(
-            Arc::new(Counting::new((1..=10_000).collect(), 100, 32)) as Arc<dyn Source>,
+            Arc::new(Counting::new((1..=10_000).collect(), 100, 32)) as Arc<dyn GlobalSourceState>,
             Arc::clone(&sink),
         );
         run_parallel(&built, &Cancel::new(), &pool.lease(4), usize::MAX).expect("it runs");
@@ -1425,10 +1452,10 @@ fn a_worker_that_panics_fails_the_query_rather_than_leaving_it_waiting() {
     let sink = Arc::new(Total::default());
     let built = Pipeline::new(
         PipelineId(0),
-        Arc::new(Counting::new((1..=10_000).collect(), 10, 10)) as Arc<dyn Source>,
-        Arc::clone(&sink) as Arc<dyn DynSink>,
+        Arc::new(Counting::new((1..=10_000).collect(), 10, 10)) as Arc<dyn GlobalSourceState>,
+        Arc::clone(&sink) as Arc<dyn GlobalSinkState>,
     )
-    .then(Arc::new(Panics { caller: std::thread::current().id() }) as Arc<dyn DynStream>);
+    .then(Arc::new(Panics { caller: std::thread::current().id() }) as Arc<dyn GlobalOperatorState>);
 
     let error =
         run_parallel(&built, &Cancel::new(), &Pool::new(4).lease(4), usize::MAX).unwrap_err();
@@ -1436,24 +1463,6 @@ fn a_worker_that_panics_fails_the_query_rather_than_leaving_it_waiting() {
     std::panic::set_hook(hook);
     assert_eq!(error.message(), "a thread running part of this query panicked");
     assert_eq!(sink.finalizes.load(Ordering::Relaxed), 0, "a failed pipeline has no answer");
-}
-
-#[test]
-fn the_runnable_count_is_read_off_the_fourth_field_of_loadavg() {
-    assert_eq!(crate::pool::runnable("34.03 31.59 29.48 36/708 2154999\n"), Some(36));
-    assert_eq!(crate::pool::runnable("0.00 0.01 0.05 1/120 77"), Some(1));
-    assert_eq!(crate::pool::runnable("0.00 0.01 0.05"), None);
-    assert_eq!(crate::pool::runnable(""), None);
-}
-
-#[test]
-fn a_shared_machine_lends_the_cores_a_thread_on_each_would_get_and_never_none() {
-    assert_eq!(crate::pool::shared(6, 0), 6);
-    assert_eq!(crate::pool::shared(6, 5), 3);
-    assert_eq!(crate::pool::shared(6, 27), 1);
-    assert_eq!(crate::pool::shared(16, 4), 12);
-    assert_eq!(crate::pool::shared(1, 4), 1);
-    assert_eq!(crate::pool::shared(0, 0), 1);
 }
 
 #[test]

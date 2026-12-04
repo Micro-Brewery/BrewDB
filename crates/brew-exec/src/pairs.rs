@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use brew_common::{Error, Memory, Reservation, Result, Spent, Stage, stage};
 
-use brew_pipeline::Lease;
+use brew_execution::Lease;
 
 use crate::key::{mix, spread};
 

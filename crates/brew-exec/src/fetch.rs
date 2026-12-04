@@ -23,11 +23,12 @@ use std::sync::Arc;
 
 use brew_catalog::Table;
 use brew_common::{Error, Field, LogicalType, Result, Session};
+use brew_execution::Progress;
 use brew_functions::open_parquet;
 use brew_functions_common::cast;
 use brew_metrics::Counters;
 use brew_parquet::Reader;
-use brew_pipeline::{Progress, Stream};
+use brew_physical_plan::legacy::Stream;
 use brew_plan::{ExprRef, Plan, Slice};
 use brew_vector::{Chunk, Data};
 

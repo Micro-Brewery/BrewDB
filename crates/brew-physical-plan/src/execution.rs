@@ -1,38 +1,90 @@
 //! Execution preparation for the same physical operators held by a plan.
 
-use crate::{Scan, Schema};
+use crate::Schema;
+use crate::{GlobalOperatorState, GlobalSinkState, GlobalSourceState};
 use brew_common::{Result, Session};
-use brew_pipeline::{DynStream, Morsel, Progress, Source};
+use brew_execution::{Morsel, Progress};
 use brew_plan::{NodeRef, Plan};
 use brew_seam::Settings;
 use brew_vector::Chunk;
 use std::{fmt::Debug, sync::Arc};
 
-/// The pipeline role of an operator, checked before opening any execution resources.
+/// Execution capabilities, checked before acquiring resources. One operator may combine roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecutionKind {
-    /// Starts a pipeline by producing chunks.
-    Source,
-    /// Transforms one input's chunks.
-    Stream,
+pub struct ExecutionCapabilities(u8);
+
+impl ExecutionCapabilities {
+    /// Produce chunks.
+    pub const SOURCE: Self = Self(1);
+    /// Transform input chunks.
+    pub const STREAM: Self = Self(2);
+    /// Consume chunks and finalize shared output.
+    pub const SINK: Self = Self(4);
     /// A marker whose work is already performed by its input.
-    PassThrough,
+    pub const PASS_THROUGH: Self = Self(8);
+
+    /// Whether all requested capabilities are available.
+    #[must_use]
+    pub const fn contains(self, requested: Self) -> bool {
+        self.0 & requested.0 == requested.0
+    }
 }
 
-/// Prepared driver access to one physical operator and its fresh execution state.
-#[derive(Debug)]
-pub enum ExecutionRole<'a> {
-    /// A bound source role.
-    Source(Arc<dyn Source + 'a>),
-    /// A bound streaming role.
-    Stream(Arc<dyn DynStream + 'a>),
+impl std::ops::BitOr for ExecutionCapabilities {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+/// Fresh execution state of the same physical operator, exposing any supported combination.
+#[derive(Debug, Default)]
+pub struct OperatorStates<'a> {
+    /// Shared source progress and read resources.
+    pub source: Option<Arc<dyn GlobalSourceState + 'a>>,
+    /// Shared streaming preparation; worker scratch is created from it.
+    pub stream: Option<Arc<dyn GlobalOperatorState + 'a>>,
+    /// Shared sink output and finalization state.
+    pub sink: Option<Arc<dyn GlobalSinkState + 'a>>,
     /// No additional execution, for a fused predicate marker.
-    PassThrough,
+    pub pass_through: bool,
+}
+
+impl<'a> OperatorStates<'a> {
+    /// State for a source capability.
+    #[must_use]
+    pub fn source(source: Arc<dyn GlobalSourceState + 'a>) -> Self {
+        Self { source: Some(source), ..Self::default() }
+    }
+
+    /// State for a streaming capability.
+    #[must_use]
+    pub fn stream(stream: Arc<dyn GlobalOperatorState + 'a>) -> Self {
+        Self { stream: Some(stream), ..Self::default() }
+    }
+
+    /// A fused marker with no independent evaluation.
+    #[must_use]
+    pub fn pass_through() -> Self {
+        Self { pass_through: true, ..Self::default() }
+    }
+
+    /// Capabilities actually prepared; checked against the operator's declaration.
+    #[must_use]
+    pub fn capabilities(&self) -> ExecutionCapabilities {
+        ExecutionCapabilities(
+            u8::from(self.source.is_some())
+                | (u8::from(self.stream.is_some()) << 1)
+                | (u8::from(self.sink.is_some()) << 2)
+                | (u8::from(self.pass_through) << 3),
+        )
+    }
 }
 
 /// Borrowed preparation inputs; none of these are retained by a reusable operator.
 #[derive(Debug)]
-pub struct ExecutionContext<'a> {
+pub struct PrepareContext<'a> {
     /// Original expression owner.
     pub plan: &'a Plan,
     /// Logical identity for metrics and existing compaction policy.
@@ -65,13 +117,4 @@ pub trait ScanCursor: Debug + Send + Sync {
     fn read(&self, morsel: &mut Morsel, out: &mut Chunk) -> Result<Progress>;
     /// Cost of fused processing beyond the storage read.
     fn weight(&self) -> usize;
-}
-
-/// Supplies the storage cursor for a resolved physical scan.
-pub trait ScanProvider<'a> {
-    /// Open one execution's cursor using the selected source and layout.
-    ///
-    /// # Errors
-    /// Returns source availability, layout or preparation errors.
-    fn open(&mut self, scan: &Scan) -> Result<Box<dyn ScanCursor + 'a>>;
 }

@@ -27,10 +27,10 @@
 //!
 //! They live in `brew-pipeline`. The table scan, the dummy scan, the series, the file scan, the
 //! values list, the strategies table and the buffer a breaker finalises into are
-//! [`Source`](brew_pipeline::Source) implementations, the filter, the projection, the limit, the
-//! fetch and the cross product are [`Stream`](brew_pipeline::Stream) implementations, and the sort,
+//! [`GlobalSourceState`](brew_physical_plan::GlobalSourceState) implementations, the filter, the projection, the limit, the
+//! fetch and the cross product are [`Stream`](brew_physical_plan::legacy::Stream) implementations, and the sort,
 //! the top N, the distinct, the set operations, the aggregate and the join are
-//! [`Sink`](brew_pipeline::Sink) implementations. All of them take `&self` and are handed the mutable
+//! [`Sink`](brew_physical_plan::legacy::Sink) implementations. All of them take `&self` and are handed the mutable
 //! part separately, so one of them can be instantiated on as many threads as the scheduler wants
 //! without copying its predicate or its key list.
 //!
@@ -56,7 +56,7 @@
 //! table goes.
 //!
 //! The cross product sits on that edge too, and it is the operator that made `brew-pipeline` grow a
-//! [`Progress::Again`](brew_pipeline::Progress::Again). One of its input chunks becomes as many
+//! [`Progress::Again`](brew_execution::Progress::Again). One of its input chunks becomes as many
 //! output chunks as its right side has, which a stream could not say and a sink could only answer by
 //! holding the whole product. Its right side is kept as chunks rather than rows, by the other sink
 //! in `gather`, because it replays them as they stand. Unlike every other two input operator it does

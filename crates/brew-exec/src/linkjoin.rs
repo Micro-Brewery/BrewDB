@@ -60,8 +60,10 @@ use std::sync::{Arc, Mutex};
 
 use brew_catalog::Parent;
 use brew_common::{Cancel, Error, LogicalType, Memory, Reservation, Result, Session, Value};
+use brew_execution::{Lease, Progress};
 use brew_graph::{Link, NO_PARENT, Rid};
-use brew_pipeline::{Compaction, Gauge, Lease, Progress, Stream, narrow};
+use brew_physical_plan::legacy::Stream;
+use brew_physical_plan::{Compaction, Gauge, narrow};
 use brew_plan::{ExprRef, JoinKind, Plan};
 use brew_seam::{Context, SeamId, Settings};
 use brew_vector::{Chunk, Data, NO_ROW, Selection, Vector};
@@ -526,7 +528,7 @@ mod tests {
     use brew_catalog::{Parent, Rows};
     use brew_common::{Cancel, Field, LogicalType, Memory, Session, Value};
     use brew_graph::{Link, NO_PARENT};
-    use brew_pipeline::Stream;
+    use brew_physical_plan::legacy::Stream;
     use brew_plan::{ColumnBinding, CompareOp, Expr, JoinKind, Plan};
     use brew_seam::Settings;
     use brew_storage::MemoryTable;

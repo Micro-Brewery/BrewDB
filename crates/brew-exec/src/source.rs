@@ -1,8 +1,8 @@
 //! The operators that produce rows without an input: the scan, the dummy and the literal rows.
 //!
-//! These are the bottom of every pipeline and they are all [`Source`] implementations, which is a
+//! These are the bottom of every pipeline and they are all [`GlobalSourceState`] implementations, which is a
 //! different shape from the operators above them. A source is shared rather than owned: one object
-//! answers [`Source::morsel`] for every thread running the pipeline, so the position it is up to
+//! answers [`GlobalSourceState::morsel`] for every thread running the pipeline, so the position it is up to
 //! lives in an atomic rather than in a field somebody mutates. What a morsel covers is the source's
 //! own business, and the four here mean four different things by it, which is why the type carries
 //! numbers and not rows.
@@ -21,6 +21,7 @@ use brew_common::{
 };
 use brew_csv::{Part, Reader as CsvReader, Split};
 use brew_encoding::sequence::Sequence;
+use brew_execution::{Morsel, Progress};
 use brew_functions::{
     FILE_ROW_NUMBER, Given, TableFunction, csv_given, hive_value, json_text, open_csv,
     open_parquet, partitions, series_length,
@@ -33,7 +34,7 @@ use brew_metrics::Counters;
 use brew_native::{Reader as NativeReader, RunProjectionPart, RunProjectionScan};
 use brew_parquet::{Bound, Op, Reader, Test, skips_with_nan};
 use brew_physical_plan::ScanCursor;
-use brew_pipeline::{Compaction, Gauge, Morsel, Progress, Source, narrow};
+use brew_physical_plan::{Compaction, Gauge, GlobalSourceState, narrow};
 use brew_plan::{CompareOp, ConjunctionOp, Expr, ExprRef, NodeRef, Plan, Slice};
 use brew_seam::{Context, SeamId, Settings};
 use brew_storage::Probe;
@@ -160,7 +161,7 @@ impl Frequencies {
     }
 }
 
-impl Source for Frequencies {
+impl GlobalSourceState for Frequencies {
     fn morsel(&self) -> Option<Morsel> {
         self.handout.take()
     }
@@ -249,7 +250,7 @@ impl<'a> ProjectionDistinct<'a> {
     }
 }
 
-impl Source for ProjectionDistinct<'_> {
+impl GlobalSourceState for ProjectionDistinct<'_> {
     fn morsel(&self) -> Option<Morsel> {
         self.handout.take().filter(|morsel| {
             usize::try_from(morsel.index()).unwrap_or(usize::MAX)
@@ -374,7 +375,7 @@ impl Summary {
     }
 }
 
-impl Source for Summary {
+impl GlobalSourceState for Summary {
     fn morsel(&self) -> Option<Morsel> {
         self.handout.take()
     }
@@ -446,9 +447,9 @@ pub(crate) struct NativeScanCursor<'a> {
     ///
     /// Once rather than per chunk, and lazily rather than at construction, because the one moment
     /// both are known is after the pipeline this one depends on has finished and before this one has
-    /// started. That is [`Source::morsels`], and every read is after it.
+    /// started. That is [`GlobalSourceState::morsels`], and every read is after it.
     testing: OnceLock<Vec<Probe>>,
-    /// The rows every join above that handed rows down holds between them. See [`Source::reduced`].
+    /// The rows every join above that handed rows down holds between them. See [`GlobalSourceState::reduced`].
     exact: OnceLock<Option<Rids>>,
     /// The workers the scan was offered, kept for [`Valued::passing`], which runs before any of them
     /// has a row to read.
@@ -475,7 +476,7 @@ pub(crate) struct NativeScanCursor<'a> {
     waved: AtomicUsize,
     /// The runs of parts a morsel covers, used instead of `chunks` once it is there.
     ///
-    /// Empty until [`Source::morsels`] fills it, which is the one moment the scan knows how many
+    /// Empty until [`GlobalSourceState::morsels`] fills it, which is the one moment the scan knows how many
     /// workers it will face and so the one moment it can decide how finely to cut.
     spread: OnceLock<Spread>,
     skipped: AtomicUsize,
@@ -851,7 +852,7 @@ thread_local! {
 const ALONGSIDE: u64 = 32;
 
 /// A part whose exact rows keep one row in this many or fewer is read at those rows alone. See
-/// [`Source::read_reduced`].
+/// [`GlobalSourceState::read_reduced`].
 const SPARSE_READ: usize = 8;
 
 /// The rows in both `held` and `rows`, or `rows` when nothing was held before.
@@ -951,7 +952,7 @@ struct Pushed {
     settles: Option<Vec<Option<Vec<Probe>>>>,
     /// Working space kept per reader rather than in one free list they all queue for.
     ///
-    /// A [`Source`] has no per instance state to keep this in, which a [`Stream`] does, so the scan
+    /// A [`GlobalSourceState`] has no per instance state to keep this in, which a [`Stream`] does, so the scan
     /// keeps the slots itself and each reader goes to the one its thread was given. It was a single
     /// free list behind a single lock to begin with, and that is a lock taken twice per chunk by
     /// every thread in the pipeline, on every chunk the comparison runs on. Uncontended that is tens
@@ -967,7 +968,7 @@ struct Pushed {
     /// allocations of a vector per step of the predicate on a call a scan makes a hundred thousand
     /// times.
     ///
-    /// [`Stream`]: brew_pipeline::Stream
+    /// [`Stream`]: brew_physical_plan::legacy::Stream
     spare: Vec<Mutex<Option<Working>>>,
 }
 
@@ -1609,14 +1610,14 @@ impl<'a> NativeScanCursor<'a> {
     /// proves every row passes is handed on as it was read, with no comparison, no selection and no
     /// narrowing. A chunk the zone cannot decide is compared, which is what a filter above the scan
     /// would have done to every chunk of the table. The third answer, that the chunk holds nothing at
-    /// all, was settled before this: [`Source::read`] walks past it and never reads it.
+    /// all, was settled before this: [`GlobalSourceState::read`] walks past it and never reads it.
     ///
     /// On a predicate that keeps most of a clustered column this is most of the chunks. The bounds
     /// note in `brew-common` has the case: `l_shipdate <= '1998-09-02'` keeps ninety eight percent of
     /// TPC-H lineitem, so nearly every chunk of it is one where the comparison was going to keep
     /// every row and the only thing it produced was the knowledge that it had.
     ///
-    /// The exact rows a join above handed down go into the same narrowing, see [`Source::reduce`].
+    /// The exact rows a join above handed down go into the same narrowing, see [`GlobalSourceState::reduce`].
     ///
     /// # Errors
     ///
@@ -2886,7 +2887,7 @@ impl<'a> NativeScanCursor<'a> {
 
     /// The parts no morsel covers, which are the ones ruled out before any worker started.
     ///
-    /// Counted here and not in [`Source::read`] because a part outside every run is never visited,
+    /// Counted here and not in [`GlobalSourceState::read`] because a part outside every run is never visited,
     /// so the walk has no chance to see it. Between this and the walk, every part of the table is
     /// counted exactly once, which is the invariant the test at the bottom of this file checks.
     fn unreached(&self, runs: &[Range<usize>]) {
@@ -3330,7 +3331,7 @@ fn more(morsel: &Morsel) -> Progress {
 /// not about the query, so nothing the operators say should move it.
 ///
 /// Ordinary work is a weight of 1 and gives back exactly the rule that was measured. See
-/// [`Stream::weight`](brew_pipeline::Stream::weight) for what an operator is answering.
+/// [`Stream::weight`](brew_physical_plan::legacy::Stream::weight) for what an operator is answering.
 fn instances_for(rows: usize, weight: usize) -> usize {
     let small = rows.saturating_mul(weight.max(1)).div_ceil(25_000).min(8);
     let large = rows.div_ceil(62_500);
@@ -3358,7 +3359,7 @@ impl Dummy {
     }
 }
 
-impl Source for Dummy {
+impl GlobalSourceState for Dummy {
     fn morsel(&self) -> Option<Morsel> {
         self.one.take()
     }
@@ -3617,7 +3618,7 @@ impl Series {
     }
 }
 
-impl Source for Series {
+impl GlobalSourceState for Series {
     fn morsel(&self) -> Option<Morsel> {
         let index = self.morsels.fetch_add(1, Ordering::Relaxed);
         let start = index.saturating_mul(RUN);
@@ -3864,7 +3865,7 @@ const MORSEL_ROWS: usize = 32_768;
 /// load into a native file pays far more, because that sink never lets a stripe span two morsels.
 /// It writes eight thousand row stripes one at a time behind the writer's lock, and loading the
 /// sample took 73.6 s against 22.2 s for the same rows in 81 groups, with 1,203 writes waiting a
-/// summed 961 s. So a sink that pays for a boundary asks through [`Source::gather`] and the groups
+/// summed 961 s. So a sink that pays for a boundary asks through [`GlobalSourceState::gather`] and the groups
 /// are gathered until the next would take the run past what it asked for, and never so far that
 /// there are fewer morsels than threads. A group that large or larger is handed out alone.
 ///
@@ -4010,7 +4011,7 @@ fn aim(cutting: &mut Cutting) {
     cutting.pieces = pieces(reader, cutting.cut, cutting.gather);
 }
 
-/// How many morsels a whole file comes to, which is what [`Source::morsels`] answers with.
+/// How many morsels a whole file comes to, which is what [`GlobalSourceState::morsels`] answers with.
 fn pieces(reader: &FileReader, target: usize, gather: usize) -> usize {
     let FileReader::Parquet(reader) = reader else { return 1 };
     let rows: Vec<usize> = reader
@@ -4069,13 +4070,13 @@ struct Cutting {
     asked: usize,
     /// How many threads the scheduler said it would lend, which is one until it says otherwise.
     ///
-    /// [`Source::morsels`] is asked before any instance starts and is given the ceiling, so this is
+    /// [`GlobalSourceState::morsels`] is asked before any instance starts and is given the ceiling, so this is
     /// set by the time the cutting matters. One until then, which means no cutting, because a scan
     /// nobody told is a scan that should not be inventing work.
     threads: usize,
     /// How many morsels the whole of the file being cut comes to.
     ///
-    /// Worked out once when the file is opened, because [`Source::morsels`] is asked before any of
+    /// Worked out once when the file is opened, because [`GlobalSourceState::morsels`] is asked before any of
     /// them is handed out and it is asked to decide how many instances of a pipeline to build.
     pieces: usize,
     /// [`FileScan::tests`] against the column numbers of the file being cut.
@@ -4109,7 +4110,7 @@ struct Piece {
     reader: Option<FileReader>,
     /// What went wrong cutting this morsel, if anything.
     ///
-    /// [`Source::morsel`] hands back an `Option` and has nowhere to put an error, and a file that
+    /// [`GlobalSourceState::morsel`] hands back an `Option` and has nowhere to put an error, and a file that
     /// cannot be opened half way through a scan has to be reported rather than read past. So the
     /// handout queues a morsel that covers nothing and carries the error, and the read reports it.
     failure: Option<Error>,
@@ -4630,7 +4631,7 @@ impl<'a> FileScan<'a> {
     }
 }
 
-impl Source for FileScan<'_> {
+impl GlobalSourceState for FileScan<'_> {
     fn morsel(&self) -> Option<Morsel> {
         let mut cutting = self.cutting.lock().ok()?;
         loop {
@@ -4670,7 +4671,7 @@ impl Source for FileScan<'_> {
         Some(cutting.pieces.max(1).saturating_mul(self.paths.len().max(1)))
     }
 
-    /// Remembered for [`aim`], which [`Source::morsels`] calls next.
+    /// Remembered for [`aim`], which [`GlobalSourceState::morsels`] calls next.
     fn gather(&self, rows: usize) {
         if let Ok(mut cutting) = self.cutting.lock() {
             cutting.asked = rows;
@@ -5081,7 +5082,7 @@ pub(crate) fn positions(
     Ok(positions)
 }
 
-impl Source for Values {
+impl GlobalSourceState for Values {
     fn morsel(&self) -> Option<Morsel> {
         self.handout.take()
     }
@@ -5110,9 +5111,10 @@ mod tests {
 
     use brew_catalog::{QualifiedName, Table};
     use brew_common::{Field, LogicalType, Value};
+    use brew_execution::Progress;
     use brew_functions::TableFunction;
     use brew_metrics::Counters;
-    use brew_pipeline::{Progress, Source};
+    use brew_physical_plan::GlobalSourceState;
     use brew_plan::{ColumnBinding, Plan};
     use brew_storage::Blocked;
     use brew_vector::{Chunk, Data, Vector};
@@ -5968,8 +5970,8 @@ mod tests {
     ///
     /// The invariant matters because the two numbers go on the operator row as "n of m parts
     /// skipped", and an m that is not the table is a sentence that reads as true and is not. There
-    /// are two places a part can be ruled out, the walk in [`Source::read`] and the runs
-    /// [`Source::morsels`] hands out, and the easy mistake is to count one of them.
+    /// are two places a part can be ruled out, the walk in [`GlobalSourceState::read`] and the runs
+    /// [`GlobalSourceState::morsels`] hands out, and the easy mistake is to count one of them.
     #[test]
     fn the_two_part_counts_add_up_to_the_table() {
         let table = counted(VECTOR_SIZE * 5);

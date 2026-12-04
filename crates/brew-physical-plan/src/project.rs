@@ -21,20 +21,19 @@ pub struct Project {
     pub provided: Properties,
 }
 impl PhysicalOperator for Project {
-    fn execution_kind(&self) -> Result<crate::ExecutionKind> {
-        Ok(crate::ExecutionKind::Stream)
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        Ok(crate::ExecutionCapabilities::STREAM)
     }
-    fn create_execution<'a>(
+    fn create_state<'a>(
         self: Arc<Self>,
-        context: &crate::ExecutionContext<'_>,
-        _sources: &mut dyn crate::ScanProvider<'a>,
-    ) -> Result<crate::ExecutionRole<'a>> {
+        context: &crate::PrepareContext<'_>,
+    ) -> Result<crate::OperatorStates<'a>> {
         let input = context
             .input
             .ok_or_else(|| Error::internal("physical project has no execution input"))?;
         let expressions = self.bindings.expressions(context.plan);
         let prepared = Prepared::new(&expressions, &self.exprs, input)?;
-        Ok(crate::ExecutionRole::Stream(Arc::new(self.bind(context, prepared))))
+        Ok(crate::OperatorStates::stream(self.prepare_state(context, prepared)))
     }
 
     fn name(&self) -> &str {
@@ -106,11 +105,13 @@ impl PhysicalOperator for Project {
 }
 
 use crate::{Prepared, Scratch};
-use brew_pipeline::Progress;
+use brew_execution::Progress;
 use brew_vector::{Chunk, Selection};
 
+/// Shared projection program and error policy for one execution of the original operator.
 #[derive(Debug)]
 pub struct ProjectState {
+    operator: Arc<Project>,
     exprs: Prepared,
     /// Whether a chunk with a row that fails hands on the rows before that row, as PostgreSQL
     /// sends the rows it made before an error.
@@ -126,18 +127,19 @@ pub struct Projecting {
 }
 
 impl Project {
-    /// Bind this same operator to a prepared program for one execution.
+    /// Create shared state for one execution of this physical projection.
     #[must_use]
-    pub fn bind(
+    pub fn prepare_state(
         self: Arc<Self>,
-        context: &crate::ExecutionContext<'_>,
+        context: &crate::PrepareContext<'_>,
         exprs: Prepared,
-    ) -> brew_pipeline::StreamBinding<Self> {
+    ) -> Arc<ProjectState> {
         let state = ProjectState {
+            operator: self,
             exprs: exprs.in_session(context.session),
             before: context.session.postgres().is_some(),
         };
-        brew_pipeline::StreamBinding::new(self, state)
+        Arc::new(state)
     }
 }
 impl ProjectState {
@@ -170,15 +172,12 @@ impl ProjectState {
     }
 }
 
-impl brew_pipeline::StreamOperator for Project {
-    type State = ProjectState;
-    type Local = Projecting;
-
-    fn local(&self, state: &ProjectState) -> Projecting {
+impl Project {
+    fn create_local_state(&self, state: &ProjectState) -> Projecting {
         Projecting { scratch: state.exprs.scratch(), failed: None }
     }
 
-    fn push(
+    fn execute(
         &self,
         state: &ProjectState,
         chunk: &mut Chunk,
@@ -216,5 +215,32 @@ impl brew_pipeline::StreamOperator for Project {
     /// the rule above the scan was calibrated against.
     fn weight(&self, state: &ProjectState) -> usize {
         state.exprs.passes()
+    }
+}
+
+impl crate::GlobalOperatorState for ProjectState {
+    fn local_state(&self) -> crate::OperatorState {
+        crate::OperatorState::new(self.operator.create_local_state(self))
+    }
+    fn parallel(&self) -> bool {
+        true
+    }
+    fn prepare_once(&self, _: &brew_execution::Lease<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn drains_once(&self) -> bool {
+        false
+    }
+    fn may_stop(&self) -> bool {
+        false
+    }
+    fn drain_once(&self, _: &mut dyn FnMut(&mut Chunk) -> Result<Progress>) -> Result<()> {
+        Ok(())
+    }
+    fn push_state(&self, chunk: &mut Chunk, local: &mut crate::OperatorState) -> Result<Progress> {
+        self.operator.execute(self, chunk, local.downcast_mut::<Projecting>()?)
+    }
+    fn row_weight(&self) -> usize {
+        self.operator.weight(self)
     }
 }

@@ -1,7 +1,8 @@
 //! Executes an already ordered pipeline dependency graph on the existing worker leases.
 
-use crate::{Lease, Pipeline, Pool, run_parallel};
+use crate::{Pipeline, run_parallel};
 use brew_common::{Cancel, Error, Result};
+use brew_execution::{Lease, Pool};
 use brew_metrics::Driver;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

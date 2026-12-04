@@ -20,7 +20,7 @@ pub(crate) fn elapsed_ns(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-pub(crate) use brew_pipeline::Budget;
+pub(crate) use brew_execution::Budget;
 
 /// Who the rows a query produced are for, which is what decides whether they are flattened.
 ///

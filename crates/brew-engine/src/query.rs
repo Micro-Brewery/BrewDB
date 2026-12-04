@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use brew_catalog::Catalog;
 use brew_common::{Cancel, Session};
-use brew_pipeline::{Budget, Execution};
+use brew_execution::{Budget, Execution};
 use brew_plan::Plan;
 
 use crate::database::Shared;

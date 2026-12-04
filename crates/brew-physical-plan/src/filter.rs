@@ -26,27 +26,26 @@ pub struct Filter {
 }
 
 impl PhysicalOperator for Filter {
-    fn execution_kind(&self) -> Result<crate::ExecutionKind> {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
         Ok(if self.mode == FilterMode::Scan {
-            crate::ExecutionKind::PassThrough
+            crate::ExecutionCapabilities::PASS_THROUGH
         } else {
-            crate::ExecutionKind::Stream
+            crate::ExecutionCapabilities::STREAM
         })
     }
-    fn create_execution<'a>(
+    fn create_state<'a>(
         self: Arc<Self>,
-        context: &crate::ExecutionContext<'_>,
-        _sources: &mut dyn crate::ScanProvider<'a>,
-    ) -> Result<crate::ExecutionRole<'a>> {
+        context: &crate::PrepareContext<'_>,
+    ) -> Result<crate::OperatorStates<'a>> {
         if self.mode == FilterMode::Scan {
-            return Ok(crate::ExecutionRole::PassThrough);
+            return Ok(crate::OperatorStates::pass_through());
         }
         let input = context
             .input
             .ok_or_else(|| Error::internal("physical filter has no execution input"))?;
         let expressions = self.bindings.expressions(context.plan);
         let predicate = Prepared::one(&expressions, self.predicate, input)?;
-        Ok(crate::ExecutionRole::Stream(Arc::new(self.bind(context, predicate)?)))
+        Ok(crate::OperatorStates::stream(self.prepare_state(context, predicate)?))
     }
 
     fn name(&self) -> &str {
@@ -132,13 +131,16 @@ impl PhysicalOperator for Filter {
 }
 
 use crate::compaction_policy::{later_passes, marking_pays};
+use crate::{Compaction, Gauge, narrow};
 use crate::{Prepared, Scratch};
-use brew_pipeline::{Compaction, Gauge, Progress, narrow};
+use brew_execution::Progress;
 use brew_seam::{Context, SeamId};
 use brew_vector::Chunk;
 
+/// Shared predicate program and policy for one execution of the original filter.
 #[derive(Debug)]
 pub struct FilterState {
+    operator: Arc<Filter>,
     predicate: Prepared,
     compaction: &'static dyn Compaction,
     passes: u32,
@@ -154,40 +156,37 @@ pub struct Filtering {
 }
 
 impl Filter {
-    /// Bind this operator to a prepared predicate for one execution.
+    /// Create shared state for one execution of this physical filter.
     ///
     /// Also used by the explicit legacy-family adapter until those families own physical plans.
     ///
     /// # Errors
     /// Returns invalid compaction seam settings.
-    pub fn bind(
+    pub fn prepare_state(
         self: Arc<Self>,
-        context: &crate::ExecutionContext<'_>,
+        context: &crate::PrepareContext<'_>,
         predicate: Prepared,
-    ) -> Result<brew_pipeline::StreamBinding<Self>> {
+    ) -> Result<Arc<FilterState>> {
         let types = self.output.types();
         let compaction_context =
             Context::new(SeamId::ChunkCompaction, context.seams).with_types(&types);
-        let compaction =
-            brew_pipeline::compaction_registry().choose(&compaction_context)?.strategy();
+        let compaction = crate::compaction_registry().choose(&compaction_context)?.strategy();
         let state = FilterState {
+            operator: self,
             predicate: predicate.in_session(context.session),
             compaction,
             passes: later_passes(context.plan, context.logical),
             marks: context.marking,
         };
-        Ok(brew_pipeline::StreamBinding::new(self, state))
+        Ok(Arc::new(state))
     }
 }
-impl brew_pipeline::StreamOperator for Filter {
-    type State = FilterState;
-    type Local = Filtering;
-
-    fn local(&self, state: &FilterState) -> Filtering {
+impl Filter {
+    fn create_local_state(&self, state: &FilterState) -> Filtering {
         Filtering { scratch: state.predicate.scratch(), gauge: Gauge::new(state.passes) }
     }
 
-    fn push(
+    fn execute(
         &self,
         state: &FilterState,
         chunk: &mut Chunk,
@@ -211,5 +210,32 @@ impl brew_pipeline::StreamOperator for Filter {
     /// See [`Prepared::passes`].
     fn weight(&self, state: &FilterState) -> usize {
         state.predicate.passes()
+    }
+}
+
+impl crate::GlobalOperatorState for FilterState {
+    fn local_state(&self) -> crate::OperatorState {
+        crate::OperatorState::new(self.operator.create_local_state(self))
+    }
+    fn parallel(&self) -> bool {
+        true
+    }
+    fn prepare_once(&self, _: &brew_execution::Lease<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn drains_once(&self) -> bool {
+        false
+    }
+    fn may_stop(&self) -> bool {
+        false
+    }
+    fn drain_once(&self, _: &mut dyn FnMut(&mut Chunk) -> Result<Progress>) -> Result<()> {
+        Ok(())
+    }
+    fn push_state(&self, chunk: &mut Chunk, local: &mut crate::OperatorState) -> Result<Progress> {
+        self.operator.execute(self, chunk, local.downcast_mut::<Filtering>()?)
+    }
+    fn row_weight(&self) -> usize {
+        self.operator.weight(self)
     }
 }

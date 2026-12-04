@@ -1,8 +1,7 @@
 //! Reusable physical operators and their per-execution preparation contract.
 
 use crate::{
-    ExecutionContext, ExecutionKind, ExecutionRole, OperatorContext, Properties, ScanProvider,
-    Schema,
+    ExecutionCapabilities, OperatorContext, OperatorStates, PrepareContext, Properties, Schema,
 };
 use brew_common::{Error, Result};
 use brew_expr::ExprRef;
@@ -20,18 +19,17 @@ pub trait PhysicalOperator: Any + Debug + Send + Sync {
     ///
     /// # Errors
     /// An operator without an implementation is rejected before execution preparation.
-    fn execution_kind(&self) -> Result<ExecutionKind> {
+    fn execution_capabilities(&self) -> Result<ExecutionCapabilities> {
         Err(Error::not_implemented(format!("physical operator {} is not executable", self.name())))
     }
-    /// Bind this same operator to fresh state for one execution.
+    /// Create fresh state for one execution of this same operator.
     ///
     /// # Errors
     /// Returns preparation errors, or rejects an unsupported execution role.
-    fn create_execution<'a>(
+    fn create_state<'a>(
         self: Arc<Self>,
-        _context: &ExecutionContext<'_>,
-        _sources: &mut dyn ScanProvider<'a>,
-    ) -> Result<ExecutionRole<'a>> {
+        _context: &PrepareContext<'_>,
+    ) -> Result<OperatorStates<'a>> {
         Err(Error::not_implemented(format!("physical operator {} is not executable", self.name())))
     }
     /// Logical predicate evaluated inside this operator, if any, for fused metrics.

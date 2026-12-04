@@ -1,8 +1,8 @@
 //! Stored scan choices and their common node contract.
 
 use crate::{
-    Boundedness, ExecutionContext, ExecutionKind, ExecutionRole, OperatorContext, PhysicalOperator,
-    Properties, ScanCursor, ScanProvider, Schema,
+    Boundedness, ExecutionCapabilities, OperatorContext, OperatorStates, PhysicalOperator,
+    PrepareContext, Properties, ScanCursor, Schema,
 };
 use crate::{ScanPredicate, SourceBinding, TableReference};
 use brew_common::bounds::{Bound, Op};
@@ -30,16 +30,14 @@ pub struct Scan {
 }
 
 impl PhysicalOperator for Scan {
-    fn execution_kind(&self) -> Result<ExecutionKind> {
-        Ok(ExecutionKind::Source)
+    fn execution_capabilities(&self) -> Result<ExecutionCapabilities> {
+        Ok(ExecutionCapabilities::SOURCE)
     }
-    fn create_execution<'a>(
+    fn create_state<'a>(
         self: Arc<Self>,
-        _context: &ExecutionContext<'_>,
-        sources: &mut dyn ScanProvider<'a>,
-    ) -> Result<ExecutionRole<'a>> {
-        let cursor = sources.open(&self)?;
-        Ok(ExecutionRole::Source(Arc::new(brew_pipeline::SourceBinding::new(self, cursor))))
+        _context: &PrepareContext<'_>,
+    ) -> Result<OperatorStates<'a>> {
+        Err(Error::internal("scan state must be initialized with its resolved read resources"))
     }
     fn fused_predicate(&self) -> Option<brew_plan::NodeRef> {
         self.predicate.as_ref().map(|p| p.logical)
@@ -116,26 +114,53 @@ impl PhysicalOperator for Scan {
     }
 }
 
-impl brew_pipeline::SourceOperator for Scan {
-    type State<'a> = Box<dyn ScanCursor + 'a>;
-    fn morsel(&self, state: &Self::State<'_>) -> Option<brew_pipeline::Morsel> {
-        state.morsel()
+/// Shared source state for one execution of the same scan.
+///
+/// The reader may borrow the query's catalog; no borrowed state is erased through Any.
+#[derive(Debug)]
+pub struct ScanState<'a> {
+    operator: Arc<Scan>,
+    cursor: Box<dyn ScanCursor + 'a>,
+}
+
+impl Scan {
+    /// Initialize source state from this scan's resolved read resources.
+    #[must_use]
+    pub fn prepare_source_state<'a>(
+        self: Arc<Self>,
+        cursor: Box<dyn ScanCursor + 'a>,
+    ) -> Arc<ScanState<'a>> {
+        Arc::new(ScanState { operator: self, cursor })
     }
-    fn morsels(&self, state: &Self::State<'_>, threads: usize, weight: usize) -> Option<usize> {
-        state.morsels(threads, weight)
+
+    fn get_data(
+        &self,
+        state: &ScanState<'_>,
+        morsel: &mut brew_execution::Morsel,
+        out: &mut brew_vector::Chunk,
+    ) -> Result<brew_execution::Progress> {
+        state.cursor.read(morsel, out)
     }
-    fn gather(&self, state: &Self::State<'_>, rows: usize) {
-        state.gather(rows);
+}
+
+impl crate::GlobalSourceState for ScanState<'_> {
+    fn morsel(&self) -> Option<brew_execution::Morsel> {
+        self.cursor.morsel()
+    }
+    fn morsels(&self, threads: usize, weight: usize) -> Option<usize> {
+        self.cursor.morsels(threads, weight)
+    }
+    fn gather(&self, rows: usize) {
+        self.cursor.gather(rows);
     }
     fn read(
         &self,
-        state: &Self::State<'_>,
-        morsel: &mut brew_pipeline::Morsel,
+        morsel: &mut brew_execution::Morsel,
         out: &mut brew_vector::Chunk,
-    ) -> Result<brew_pipeline::Progress> {
-        state.read(morsel, out)
+    ) -> Result<brew_execution::Progress> {
+        self.operator.get_data(self, morsel, out)
     }
-    fn weight(&self, state: &Self::State<'_>) -> usize {
-        state.weight()
+    fn weight(&self) -> usize {
+        self.cursor.weight()
     }
 }

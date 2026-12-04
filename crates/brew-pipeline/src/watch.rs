@@ -35,10 +35,11 @@ use brew_common::{Result, Spent, Tally, slow, stage};
 use brew_metrics::{Counters, Span};
 use brew_vector::Chunk;
 
-use crate::morsel::Morsel;
-use crate::pool::Lease;
-use crate::progress::Progress;
-use crate::traits::{Sink, Source, Stream};
+use brew_execution::Lease;
+use brew_execution::Morsel;
+use brew_execution::Progress;
+use brew_physical_plan::legacy::{Sink, Stream};
+use brew_physical_plan::{GlobalOperatorState, GlobalSourceState, OperatorState};
 
 /// One operator with a clock and a set of counters around it.
 #[derive(Debug)]
@@ -63,7 +64,7 @@ impl<T> Watched<T> {
     }
 }
 
-impl<S: Source> Source for Watched<S> {
+impl<S: GlobalSourceState> GlobalSourceState for Watched<S> {
     /// Not measured. Handing out a morsel is a number in an atomic, it is called once per unit of
     /// work rather than once per chunk, and a clock reading around it would cost more than it.
     fn morsel(&self) -> Option<Morsel> {
@@ -337,15 +338,15 @@ fn rows(chunk: &Chunk) -> u64 {
 /// Instrument a shared source role after its operator has prepared it.
 #[must_use]
 pub fn watch_source<'a>(
-    source: Arc<dyn Source + 'a>,
+    source: Arc<dyn GlobalSourceState + 'a>,
     counters: Arc<Counters>,
-) -> Arc<dyn Source + 'a> {
+) -> Arc<dyn GlobalSourceState + 'a> {
     Arc::new(Watched::new(SourceRef(source), counters))
 }
 
 #[derive(Debug)]
-struct SourceRef<'a>(Arc<dyn Source + 'a>);
-impl Source for SourceRef<'_> {
+struct SourceRef<'a>(Arc<dyn GlobalSourceState + 'a>);
+impl GlobalSourceState for SourceRef<'_> {
     fn morsel(&self) -> Option<Morsel> {
         self.0.morsel()
     }
@@ -366,38 +367,58 @@ impl Source for SourceRef<'_> {
 /// Instrument an erased stream without changing its concrete worker-state identity.
 #[must_use]
 pub fn watch_stream<'a>(
-    stream: Arc<dyn crate::DynStream + 'a>,
+    stream: Arc<dyn GlobalOperatorState + 'a>,
     counters: Arc<Counters>,
-) -> Arc<dyn crate::DynStream + 'a> {
-    Arc::new(Watched::new(StreamRef(stream), counters))
+) -> Arc<dyn GlobalOperatorState + 'a> {
+    Arc::new(WatchedStream { inner: stream, counters })
 }
 
 #[derive(Debug)]
-struct StreamRef<'a>(Arc<dyn crate::DynStream + 'a>);
-impl Stream for StreamRef<'_> {
-    type Local = crate::LocalState;
-    fn local(&self) -> Self::Local {
-        self.0.local_state()
+struct WatchedStream<'a> {
+    inner: Arc<dyn GlobalOperatorState + 'a>,
+    counters: Arc<Counters>,
+}
+impl GlobalOperatorState for WatchedStream<'_> {
+    fn local_state(&self) -> OperatorState {
+        self.inner.local_state()
     }
     fn parallel(&self) -> bool {
-        self.0.parallel()
+        self.inner.parallel()
     }
-    fn weight(&self) -> usize {
-        self.0.row_weight()
+    fn row_weight(&self) -> usize {
+        self.inner.row_weight()
     }
-    fn stops_early(&self) -> bool {
-        self.0.may_stop()
+    fn may_stop(&self) -> bool {
+        self.inner.may_stop()
     }
-    fn prepare(&self, lease: &Lease<'_>) -> Result<()> {
-        self.0.prepare_once(lease)
+    fn prepare_once(&self, lease: &Lease<'_>) -> Result<()> {
+        let measure = Measure::start(&self.counters);
+        let result = self.inner.prepare_once(lease);
+        measure.stop(&self.counters);
+        result
     }
-    fn drains(&self) -> bool {
-        self.0.drains_once()
+    fn drains_once(&self) -> bool {
+        self.inner.drains_once()
     }
-    fn drain(&self, out: &mut dyn FnMut(&mut Chunk) -> Result<Progress>) -> Result<()> {
-        self.0.drain_once(out)
+    fn drain_once(&self, out: &mut dyn FnMut(&mut Chunk) -> Result<Progress>) -> Result<()> {
+        let measure = Measure::start(&self.counters);
+        let result = self.inner.drain_once(&mut |chunk| {
+            self.counters.made(rows(chunk));
+            out(chunk)
+        });
+        measure.stop(&self.counters);
+        result
     }
-    fn push(&self, chunk: &mut Chunk, local: &mut Self::Local) -> Result<Progress> {
-        self.0.push_state(chunk, local)
+    fn push_state(&self, chunk: &mut Chunk, local: &mut OperatorState) -> Result<Progress> {
+        let taken = if local.resuming() { 0 } else { rows(chunk) };
+        let measure = Measure::start(&self.counters);
+        let progress = self.inner.push_state(chunk, local);
+        measure.stop(&self.counters);
+        if let Ok(value) = &progress {
+            local.advanced(*value);
+            self.counters.took(taken);
+            self.counters.made(rows(chunk));
+        }
+        progress
     }
 }

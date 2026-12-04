@@ -8,11 +8,12 @@ use std::time::Instant;
 
 use brew_catalog::{Catalog, DEFAULT_CATALOG, Key, KeyLog, QualifiedName};
 use brew_common::{Clustering, Error, Field, LogicalType, Result, Value};
+use brew_execution::{Lease, Morsel, Progress};
 use brew_io::RealFilesystem;
 use brew_metrics::{LoadProfile, Span, Stage};
 use brew_native::LogAnchor;
 use brew_native::graph::Edge;
-use brew_pipeline::{Lease, Morsel, Progress, Sink};
+use brew_physical_plan::legacy::Sink;
 use brew_vector::{Chunk, Data, Form, Selection, Vector};
 
 use crate::adapters::*;

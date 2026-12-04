@@ -7,9 +7,10 @@
 //! a path that picks nothing.
 
 use brew_common::{Cancel, Error, LogicalType, Result, Session, Value};
+use brew_execution::Progress;
 use brew_functions::{TableFunction, json_walk_fields};
 use brew_kernels::json::{Entry, entries};
-use brew_pipeline::{Progress, Stream};
+use brew_physical_plan::legacy::Stream;
 use brew_plan::{ExprRef, Plan, Slice};
 use brew_vector::{Chunk, VECTOR_SIZE};
 

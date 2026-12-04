@@ -15,7 +15,7 @@
 //!
 //! So an operator that wants to bound its memory cannot do it by being careful about what it hands
 //! over. It has to never have the answer in hand, which means the merge runs as the rows are asked
-//! for rather than before. That is what this is: a [`Source`] that holds one chunk per run and one
+//! for rather than before. That is what this is: a [`GlobalSourceState`] that holds one chunk per run and one
 //! chunk of output, and reads the next piece of each run only when the one before it has gone.
 //!
 //! # What a run carries beside its rows
@@ -36,7 +36,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use brew_common::{Error, LogicalType, Result, Value};
-use brew_pipeline::{Morsel, Progress, Source};
+use brew_execution::{Morsel, Progress};
+use brew_physical_plan::GlobalSourceState;
 use brew_vector::{Assembly, Chunk, Data, StringColumn, VECTOR_SIZE, Vector};
 
 use crate::runs::{Reader, Runs};
@@ -82,7 +83,7 @@ pub(crate) struct Sorted {
     stage: Arc<Mutex<Stage>>,
     handed: Arc<AtomicU64>,
     /// How many rows the sink reading this wants in one morsel, or zero for no wish. See
-    /// [`Source::gather`].
+    /// [`GlobalSourceState::gather`].
     asked: Arc<AtomicUsize>,
 }
 
@@ -246,7 +247,7 @@ fn per_morsel(chunks: &[Chunk], asked: usize) -> usize {
     (asked / each).max(1)
 }
 
-impl Source for Sorted {
+impl GlobalSourceState for Sorted {
     fn morsel(&self) -> Option<Morsel> {
         let index = self.handed.fetch_add(1, Ordering::Relaxed);
         match &*self.stage.lock().ok()? {
@@ -569,8 +570,8 @@ mod tests {
     use brew_vector::{Data, Vector};
 
     use super::{
-        Chunk, KEY, ORDER, Progress, Run, Runs, Sorted, Source, Stretch, VECTOR_SIZE, order_of,
-        ordering,
+        Chunk, GlobalSourceState, KEY, ORDER, Progress, Run, Runs, Sorted, Stretch, VECTOR_SIZE,
+        order_of, ordering,
     };
 
     /// A run of the given keys, each one a row whose payload is the key as a `BIGINT`.
@@ -823,7 +824,7 @@ mod tests {
     #[test]
     fn a_sort_that_has_not_finished_says_so_rather_than_answering_nothing() {
         let sorted = Sorted::new();
-        let mut morsel = brew_pipeline::Morsel::new(0, 0, 1);
+        let mut morsel = brew_execution::Morsel::new(0, 0, 1);
         let mut out = Chunk::empty(&[]);
         let why = sorted.read(&mut morsel, &mut out).expect_err("nothing was handed over");
         assert!(why.to_string().contains("read before it finished"), "{why}");

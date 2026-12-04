@@ -27,10 +27,10 @@ use std::time::Instant;
 use brew_common::{Error, Result};
 use brew_vector::Chunk;
 
-use crate::morsel::Morsel;
-use crate::pool::Lease;
-use crate::progress::{Blocked, BufferId, Progress};
-use crate::traits::Sink;
+use brew_execution::Lease;
+use brew_execution::Morsel;
+use brew_execution::{Blocked, BufferId, Progress};
+use brew_physical_plan::legacy::Sink;
 
 /// The queue between the last operator and whoever is pulling.
 #[derive(Debug)]

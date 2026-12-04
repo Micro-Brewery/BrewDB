@@ -17,7 +17,7 @@
 //! puts chunks back into the order the morsels were cut in still finds every row under the morsel
 //! it came from, and the rows of one morsel stay in the order they were read.
 //!
-//! An operator that says [`Progress::Done`](crate::Progress::Done) wants no more rows, so anything
+//! An operator that says [`Progress::Done`](brew_execution::Progress::Done) wants no more rows, so anything
 //! held above it or at it is dropped rather than pushed. What is held below it is still owed to
 //! the operators there and goes on as usual.
 

@@ -10,7 +10,7 @@ use std::fmt;
 /// working set the same decision, which they are not.
 ///
 /// `cursor` is the source's own position within the morsel and it is the reason
-/// [`Source::read`](crate::Source::read) can be called many times for one morsel. The source owns
+/// a source read can be called many times for one morsel. The source owns
 /// what the numbers mean. For a scan they are row positions in the table. For an in memory table
 /// they are row positions in the vector. A source that needs richer per morsel state than three
 /// integers keeps it in its own structure keyed by [`Morsel::index`], and if that turns out to be

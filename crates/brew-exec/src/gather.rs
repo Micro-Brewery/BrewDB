@@ -15,7 +15,8 @@
 use std::sync::{Arc, Mutex};
 
 use brew_common::{Error, Memory, Reservation, Result, Value};
-use brew_pipeline::{Lease, Progress, Sink};
+use brew_execution::{Lease, Progress};
+use brew_physical_plan::legacy::Sink;
 use brew_vector::Chunk;
 
 use crate::buffer::Buffered;
@@ -322,7 +323,7 @@ mod tests {
         gather.sink(&chunk(&[1, 2]), &mut local).expect("two rows");
         gather.sink(&chunk(&[3]), &mut local).expect("one more");
         gather.combine(local).expect("the one instance");
-        gather.finalize(&brew_pipeline::Lease::alone()).expect("nothing to do");
+        gather.finalize(&brew_execution::Lease::alone()).expect("nothing to do");
 
         assert_eq!(
             first(&rows.take().expect("readable")),
@@ -373,7 +374,7 @@ mod tests {
         keep.sink(&Chunk::empty(&[LogicalType::Integer]), &mut local).expect("no rows");
         keep.sink(&chunk(&[3]), &mut local).expect("one row");
         keep.combine(local).expect("the one instance");
-        keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
+        keep.finalize(&brew_execution::Lease::alone()).expect("the chunks");
 
         assert_eq!(out.len().expect("readable"), 2);
         assert_eq!(out.at(0).expect("readable").expect("the first").len(), 2);
@@ -390,7 +391,7 @@ mod tests {
         let mut local = keep.local();
         keep.sink(&chunk(&[1, 2, 3]), &mut local).expect("three rows");
         keep.combine(local).expect("the one instance");
-        keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
+        keep.finalize(&brew_execution::Lease::alone()).expect("the chunks");
         assert!(memory.used() > 0, "the chunks are still charged once they are finished");
 
         let (chunks, charged) = out.take().expect("readable");

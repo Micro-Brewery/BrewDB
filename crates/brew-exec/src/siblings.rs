@@ -28,8 +28,10 @@ use std::sync::{Arc, OnceLock};
 
 use brew_catalog::Rows;
 use brew_common::{Cancel, Error, Field, LogicalType, Result, Session};
+use brew_execution::Progress;
 use brew_graph::{Adjacency, Cursor, KeyMap, Link, NO_PARENT, Rid};
-use brew_pipeline::{Compaction, Gauge, Progress, Stream, narrow};
+use brew_physical_plan::legacy::Stream;
+use brew_physical_plan::{Compaction, Gauge, narrow};
 use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Plan};
 use brew_seam::{Context, SeamId, Settings};
 use brew_vector::{Chunk, Selection, VECTOR_SIZE, Vector};

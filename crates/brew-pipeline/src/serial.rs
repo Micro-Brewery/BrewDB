@@ -11,12 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use brew_common::{Cancel, Error, Result};
 use brew_vector::Chunk;
 
-use crate::dynamic::LocalState;
 use crate::hold::Held;
-use crate::morsel::Morsel;
 use crate::pipeline::{Locals, Pipeline};
-use crate::pool::Lease;
-use crate::progress::{Blocked, Progress};
+use brew_execution::Lease;
+use brew_execution::Morsel;
+use brew_execution::{Blocked, Progress};
+use brew_physical_plan::OperatorState;
 
 /// Set when an instance has had everything it wants, so that the others stop taking morsels.
 ///
@@ -117,7 +117,7 @@ pub(crate) fn instance(
 ///
 /// [`Progress::Done`] means somebody below wanted no more input at all, which a caller reading
 /// morsels should take as leave to stop reading them. The chunk that came with it has already been
-/// delivered, which is what [`Stream::push`](crate::Stream::push) promises.
+/// delivered, which is what [`Stream::push`](brew_physical_plan::legacy::Stream::push) promises.
 ///
 /// `start` is where to begin, and it is not always zero. A chunk that came out of a drain enters
 /// the pipeline below the operator that drained it rather than at the top, because the operators
@@ -186,6 +186,7 @@ fn pushed(
                 }
                 Progress::Again => again.push(at),
                 Progress::More => {}
+                _ => return Err(Error::internal("stream returned an unsupported progress value")),
             }
         }
 
@@ -204,6 +205,7 @@ fn pushed(
             }
             // A sink produces nothing, so there is nothing for it to have more of.
             Progress::More | Progress::Again => {}
+            _ => return Err(Error::internal("sink returned an unsupported progress value")),
         }
 
         // The last one to ask is the one nearest the sink, and it goes first because the operators
@@ -290,7 +292,7 @@ fn forget(locals: &mut Locals, at: usize) {
 pub(crate) fn drain(
     pipeline: &Pipeline<'_>,
     cancel: &Cancel,
-    alone: Option<Vec<LocalState>>,
+    alone: Option<Vec<OperatorState>>,
 ) -> Result<()> {
     if !pipeline.streams().iter().any(|stream| stream.drains_once()) {
         return Ok(());

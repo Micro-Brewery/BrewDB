@@ -18,9 +18,10 @@
 //! plan at all.
 
 use brew_common::{Cancel, Error, LogicalType, Result, Session, SessionTimeZone, Value};
+use brew_execution::Progress;
 use brew_functions::{TableFunction, series_length};
 use brew_kernels::Stepping;
-use brew_pipeline::{Progress, Stream};
+use brew_physical_plan::legacy::Stream;
 use brew_plan::{ExprRef, Plan, Slice};
 use brew_vector::{Chunk, VECTOR_SIZE};
 

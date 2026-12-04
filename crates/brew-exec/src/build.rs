@@ -42,6 +42,7 @@
 
 use brew_plan as logical;
 mod legacy_execution;
+mod native_scan;
 mod pipeline_builder;
 
 pub use pipeline_builder::explain as physical_explain;
@@ -52,13 +53,13 @@ use std::sync::Arc;
 
 use brew_catalog::{Catalog, CodedRows, Parent, QualifiedName, Table};
 use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result, Rule, Session, Value};
+use brew_execution::{BufferId, PipelineId};
 use brew_functions::TableFunction;
 use brew_functions_aggregate::Accumulator;
 use brew_metrics::{Counters, Driver, Report};
 use brew_parquet::{Bound, Op};
-use brew_pipeline::{
-    BufferId, DynSink, DynStream, Pipeline, PipelineId, Source, Watched, root, root_in_order,
-};
+use brew_physical_plan::{GlobalOperatorState, GlobalSinkState, GlobalSourceState};
+use brew_pipeline::{Pipeline, Watched, root, root_in_order};
 use brew_plan::{
     BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef,
     PipelineRef, Plan, ROOT, Shape, Slice, seams_of,
@@ -206,7 +207,7 @@ pub fn build_measured<'a>(
 pub fn build_execution<'a>(
     plan: &'a Plan,
     catalog: &'a Catalog,
-    execution: brew_pipeline::Execution<'_>,
+    execution: brew_execution::Execution<'_>,
     seams: &Settings,
     report: &Report,
 ) -> Result<Query<'a>> {
@@ -237,7 +238,7 @@ pub fn build_measured_into<'a>(
     memory: &Memory,
     seams: &Settings,
     session: &Session,
-    sink: Arc<dyn DynSink + 'a>,
+    sink: Arc<dyn GlobalSinkState + 'a>,
 ) -> Result<Query<'a>> {
     let report = Report::new();
     build_measured_with_sink(
@@ -269,7 +270,7 @@ pub fn build_pruned_into<'a>(
     memory: &Memory,
     seams: &Settings,
     session: &Session,
-    sink: Arc<dyn DynSink + 'a>,
+    sink: Arc<dyn GlobalSinkState + 'a>,
 ) -> Result<Query<'a>> {
     if !{ (plan.node(plan.root())).is::<logical::Filter>() } {
         return Err(Error::internal("a pruned scan whose root is not a filter"));
@@ -299,7 +300,7 @@ pub fn build_cut_into<'a>(
     memory: &Memory,
     seams: &Settings,
     session: &Session,
-    sink: Arc<dyn DynSink + 'a>,
+    sink: Arc<dyn GlobalSinkState + 'a>,
     pruned: bool,
     cut: &TopCut,
 ) -> Result<Query<'a>> {
@@ -337,7 +338,7 @@ pub fn build_handed_into<'a>(
     memory: &Memory,
     seams: &Settings,
     session: &Session,
-    sink: Arc<dyn DynSink + 'a>,
+    sink: Arc<dyn GlobalSinkState + 'a>,
     pruned: bool,
     cut: Option<&TopCut>,
     handoffs: &[Handoff<'a>],
@@ -500,7 +501,7 @@ fn build_measured_with_sink<'a>(
     plan: &'a Plan,
     catalog: &'a Catalog,
     under: BuildUnder<'_>,
-    sink: Option<Arc<dyn DynSink + 'a>>,
+    sink: Option<Arc<dyn GlobalSinkState + 'a>>,
     pruning_only: Option<NodeRef>,
     handoffs: Vec<Arc<Sideways<'a>>>,
 ) -> Result<Query<'a>> {
@@ -516,7 +517,7 @@ pub(crate) fn build_round<'a>(
     round: &Round<'a>,
     report: &Report,
     held: Vec<(u32, Buffered)>,
-    sink: Arc<dyn DynSink + 'a>,
+    sink: Arc<dyn GlobalSinkState + 'a>,
 ) -> Result<Query<'a>> {
     let under = BuildUnder {
         cancel: &round.cancel,
@@ -567,7 +568,7 @@ fn build_from<'a>(
     plan: &'a Plan,
     catalog: &'a Catalog,
     under: BuildUnder<'_>,
-    sink: Option<Arc<dyn DynSink + 'a>>,
+    sink: Option<Arc<dyn GlobalSinkState + 'a>>,
     pruning_only: Option<NodeRef>,
     handoffs: Vec<Arc<Sideways<'a>>>,
     top: NodeRef,
@@ -2322,9 +2323,9 @@ fn count(rows: u64) -> Result<Value> {
 /// turns out to be a pipeline breaker, or the root of the plan, and neither is known until the walk
 /// gets back there.
 struct Segment<'a> {
-    source: Arc<dyn Source + 'a>,
+    source: Arc<dyn GlobalSourceState + 'a>,
     /// In the order they run, nearest the source first.
-    streams: Vec<Arc<dyn DynStream + 'a>>,
+    streams: Vec<Arc<dyn GlobalOperatorState + 'a>>,
     /// What the segment produces as it stands, which changes as streams are added.
     schema: Schema,
     /// The pipelines this one cannot start before.
@@ -2335,12 +2336,16 @@ struct Segment<'a> {
 
 impl<'a> Segment<'a> {
     /// A segment that is just its source.
-    fn new(source: Arc<dyn Source + 'a>, schema: Schema) -> Self {
+    fn new(source: Arc<dyn GlobalSourceState + 'a>, schema: Schema) -> Self {
         Self { source, streams: Vec::new(), schema, after: Vec::new(), reads: false }
     }
 
     /// A segment reading what a pipeline breaker finalised into.
-    fn reading(source: Arc<dyn Source + 'a>, schema: Schema, after: PipelineRef) -> Self {
+    fn reading(
+        source: Arc<dyn GlobalSourceState + 'a>,
+        schema: Schema,
+        after: PipelineRef,
+    ) -> Self {
         Self { source, streams: Vec::new(), schema, after: vec![after], reads: false }
     }
 
@@ -2351,7 +2356,7 @@ impl<'a> Segment<'a> {
     }
 
     /// Puts a streaming operator on the end, which becomes what the segment produces.
-    fn then(mut self, stream: Arc<dyn DynStream + 'a>, schema: Schema) -> Self {
+    fn then(mut self, stream: Arc<dyn GlobalOperatorState + 'a>, schema: Schema) -> Self {
         self.streams.push(stream);
         self.schema = schema;
         self
@@ -2517,7 +2522,12 @@ impl<'a> Building<'a, '_> {
     }
 
     /// Ends a segment with a sink and puts the finished pipeline on the list.
-    fn close(&mut self, segment: Segment<'a>, id: PipelineRef, sink: Arc<dyn DynSink + 'a>) {
+    fn close(
+        &mut self,
+        segment: Segment<'a>,
+        id: PipelineRef,
+        sink: Arc<dyn GlobalSinkState + 'a>,
+    ) {
         self.reads |= segment.reads;
         let mut pipeline = Pipeline::new(PipelineId(id), segment.source, sink);
         for stream in segment.streams {
@@ -3681,8 +3691,8 @@ impl<'a> Building<'a, '_> {
                         predicate: None,
                     });
                     let cursor: Box<dyn brew_physical_plan::ScanCursor + 'a> = Box::new(scan);
-                    let source = brew_pipeline::SourceBinding::new(operator, cursor);
-                    Segment::new(Arc::new(Watched::new(source, counters)), schema).reads()
+                    let state = operator.prepare_source_state(cursor);
+                    Segment::new(brew_pipeline::watch_source(state, counters), schema).reads()
                 }
             } else if matched_relation.is::<logical::Dummy>() {
                 {
@@ -3923,7 +3933,7 @@ impl<'a> Building<'a, '_> {
                         marks,
                     )?;
                     let counters = self.watch(reference, id, pipeline, "Filter", None);
-                    below.then(Arc::new(Watched::new(filter, counters)), schema)
+                    below.then(brew_pipeline::watch_stream(filter, counters), schema)
                 }
             } else if let Some(logical::Project { input, index, exprs, names }) =
                 matched_relation.downcast_ref::<logical::Project>().copied()
@@ -3952,7 +3962,7 @@ impl<'a> Building<'a, '_> {
                         self.session,
                     )?;
                     let counters = self.watch(reference, id, pipeline, "Project", None);
-                    below.then(Arc::new(Watched::new(project, counters)), schema)
+                    below.then(brew_pipeline::watch_stream(project, counters), schema)
                 }
             } else if let Some(logical::Aggregate { input, index, groups, aggregates }) =
                 matched_relation.downcast_ref::<logical::Aggregate>().copied()

@@ -23,7 +23,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use brew_pipeline::Compaction;
+use brew_physical_plan::Compaction;
 use brew_seam::{Registries, Registry};
 
 /// Every registry in the process, assembled the first time somebody asks.
@@ -44,7 +44,7 @@ pub fn registries() -> &'static Registries {
 ///
 /// The same object the erased list holds, so what `EXPLAIN` prints and what runs cannot drift.
 pub(crate) fn compaction() -> &'static Arc<Registry<dyn Compaction>> {
-    brew_pipeline::compaction_registry()
+    brew_physical_plan::compaction_registry()
 }
 
 /// One line per crate that owns implementations of a seam.

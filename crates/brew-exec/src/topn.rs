@@ -116,7 +116,8 @@ use brew_functions_common::{
     Comparison, compare as compare_vectors, rank_at, rank_within, select_against_rank, selection,
 };
 
-use brew_pipeline::{Lease, Progress, Sink};
+use brew_execution::{Lease, Progress};
+use brew_physical_plan::legacy::Sink;
 use brew_plan::{Plan, Slice, SortKey};
 use brew_vector::{Chunk, Selection, Vector};
 
@@ -585,7 +586,7 @@ impl Sink for TopN {
         }
     }
 
-    fn at(&self, morsel: &brew_pipeline::Morsel, local: &mut Running) -> Result<()> {
+    fn at(&self, morsel: &brew_execution::Morsel, local: &mut Running) -> Result<()> {
         local.place.start(morsel.index());
         Ok(())
     }

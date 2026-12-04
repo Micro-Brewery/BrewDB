@@ -1,6 +1,6 @@
 [package]
 name = "brew-pipeline"
-description = "The push operator interface, the pipeline, and the single threaded driver."
+description = "Pipeline organization, drivers and execution scheduling over physical operators."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,7 +15,8 @@ readme.workspace = true
 [dependencies]
 brew-common.workspace = true
 brew-metrics.workspace = true
-brew-seam.workspace = true
+brew-execution.workspace = true
+brew-physical-plan.workspace = true
 brew-vector.workspace = true
 
 [lints]

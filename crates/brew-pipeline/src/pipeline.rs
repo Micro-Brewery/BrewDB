@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use crate::dynamic::{DynSink, DynStream, LocalState};
 use crate::hold::Held;
-use crate::progress::PipelineId;
-use crate::traits::Source;
+use brew_execution::PipelineId;
+use brew_physical_plan::GlobalSourceState;
+use brew_physical_plan::{GlobalOperatorState, GlobalSinkState, OperatorState};
 
 /// A pipeline.
 ///
@@ -30,22 +30,26 @@ use crate::traits::Source;
 #[derive(Debug, Clone)]
 pub struct Pipeline<'a> {
     id: PipelineId,
-    source: Arc<dyn Source + 'a>,
-    streams: Vec<Arc<dyn DynStream + 'a>>,
-    sink: Arc<dyn DynSink + 'a>,
+    source: Arc<dyn GlobalSourceState + 'a>,
+    streams: Vec<Arc<dyn GlobalOperatorState + 'a>>,
+    sink: Arc<dyn GlobalSinkState + 'a>,
     depends_on: Vec<PipelineId>,
 }
 
 impl<'a> Pipeline<'a> {
     /// A pipeline with no streaming operators between the source and the sink.
     #[must_use]
-    pub fn new(id: PipelineId, source: Arc<dyn Source + 'a>, sink: Arc<dyn DynSink + 'a>) -> Self {
+    pub fn new(
+        id: PipelineId,
+        source: Arc<dyn GlobalSourceState + 'a>,
+        sink: Arc<dyn GlobalSinkState + 'a>,
+    ) -> Self {
         Self { id, source, streams: Vec::new(), sink, depends_on: Vec::new() }
     }
 
     /// Append a streaming operator. They run in the order they were added.
     #[must_use]
-    pub fn then(mut self, stream: Arc<dyn DynStream + 'a>) -> Self {
+    pub fn then(mut self, stream: Arc<dyn GlobalOperatorState + 'a>) -> Self {
         self.streams.push(stream);
         self
     }
@@ -65,19 +69,19 @@ impl<'a> Pipeline<'a> {
 
     /// The source.
     #[must_use]
-    pub fn source(&self) -> &dyn Source {
+    pub fn source(&self) -> &dyn GlobalSourceState {
         self.source.as_ref()
     }
 
     /// The streaming operators, in the order they run.
     #[must_use]
-    pub fn streams(&self) -> &[Arc<dyn DynStream + 'a>] {
+    pub fn streams(&self) -> &[Arc<dyn GlobalOperatorState + 'a>] {
         &self.streams
     }
 
     /// The sink.
     #[must_use]
-    pub fn sink(&self) -> &dyn DynSink {
+    pub fn sink(&self) -> &dyn GlobalSinkState {
         self.sink.as_ref()
     }
 
@@ -128,13 +132,13 @@ impl<'a> Pipeline<'a> {
     /// What one row costs this pipeline, counted in what the source spends reading it.
     ///
     /// One for the source, plus whatever each operator says it spends beyond an ordinary one. See
-    /// [`Stream::weight`](crate::Stream::weight). The source is the only caller, and it is the
+    /// [`Stream::weight`](brew_physical_plan::legacy::Stream::weight). The source is the only caller, and it is the
     /// caller because the source is what decides how many instances to run and the row count it
     /// used to decide on was only ever standing in for the work behind those rows.
     ///
     /// The source is asked as well as counted, because a source that took an operator's work off it
     /// is doing work this would otherwise have counted twice over or not at all. See
-    /// [`Source::weight`](crate::Source::weight).
+    /// [`GlobalSourceState::weight`](brew_physical_plan::GlobalSourceState::weight).
     #[must_use]
     pub fn weight(&self) -> usize {
         let streams = self.streams.iter().map(|stream| stream.row_weight()).sum::<usize>();
@@ -201,9 +205,9 @@ impl<'a> Pipeline<'a> {
 #[derive(Debug)]
 pub struct Locals {
     /// One per streaming operator, in the same order.
-    pub streams: Vec<LocalState>,
+    pub streams: Vec<OperatorState>,
     /// The sink's.
-    pub sink: LocalState,
+    pub sink: OperatorState,
     /// The sparse chunks held back in front of each operator, and last in front of the sink.
     pub(crate) held: Vec<Held>,
     /// The first boundary anything is held at, which is below the last operator that can stop

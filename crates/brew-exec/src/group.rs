@@ -30,13 +30,14 @@ use brew_common::{
     Error, Field, LogicalType, Memory, PhysicalType, Reservation, Result, Session, Stage, Value,
     stage,
 };
+use brew_execution::{Lease, Progress};
 use brew_functions_aggregate::{
     Accumulator, NOWHERE, PlaceSums, coded_run, finish_run, group_tally, holds_codes,
     settle_extremes, update_general, update_runs, update_shared_runs, update_shared_slots,
     update_tallied, whole_answers,
 };
 use brew_functions_common::is_true;
-use brew_pipeline::{Lease, Progress, Sink};
+use brew_physical_plan::legacy::Sink;
 use brew_plan::{Expr, ExprRef, Plan, Slice};
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Validity, Vector};
 
@@ -9161,7 +9162,7 @@ mod tests {
 
     use brew_common::{Field, LogicalType, Memory, Value};
     use brew_functions_aggregate::{Accumulator, NOWHERE};
-    use brew_pipeline::Sink;
+    use brew_physical_plan::legacy::Sink;
     use brew_plan::{Plan, Slice};
     use brew_vector::{Chunk, Data, Selection, Vector};
 
@@ -9350,7 +9351,7 @@ mod tests {
         let mut local = distinct.local();
         distinct.sink(&chunk(&[1, 2, 1, 3, 2]), &mut local).expect("five rows");
         distinct.combine(local).expect("the one instance");
-        distinct.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        distinct.finalize(&brew_execution::Lease::alone()).expect("the answer");
 
         assert_eq!(column(&out), [Value::Integer(1), Value::Integer(2), Value::Integer(3)]);
     }
@@ -9366,7 +9367,7 @@ mod tests {
         distinct.sink(&chunk(&[2, 3]), &mut right).expect("two rows");
         distinct.combine(left).expect("the first instance");
         distinct.combine(right).expect("the second instance");
-        distinct.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        distinct.finalize(&brew_execution::Lease::alone()).expect("the answer");
 
         assert_eq!(column(&out), [Value::Integer(1), Value::Integer(2), Value::Integer(3)]);
     }
@@ -9382,7 +9383,7 @@ mod tests {
                 .expect("no aggregates to take apart");
 
         aggregate.combine(aggregate.local()).expect("the one instance");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
 
         assert_eq!(out.at(0).expect("readable").expect("one chunk").len(), 1);
     }
@@ -9425,7 +9426,7 @@ mod tests {
         assert!(local.single.is_none());
         aggregate.sink(&chunk(&[1, 2, 1, 2, 3]), &mut local).expect("rows");
         aggregate.combine(local).expect("combine");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("finish");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("finish");
         let mut rows = answer(&out);
         rows.sort_by_key(|row| format!("{:?}", row[0]));
         assert_eq!(
@@ -9498,7 +9499,7 @@ mod tests {
             .expect("the right values");
         aggregate.combine(left).expect("the left instance");
         aggregate.combine(right).expect("the right instance");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the distinct count");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the distinct count");
         assert_eq!(answer(&out), [vec![Value::BigInt(3)]]);
     }
 
@@ -9519,7 +9520,7 @@ mod tests {
             Aggregate::new(&plan, &schema, 1, groups, aggregates, &Memory::unlimited())
                 .expect("a distinct count aggregate");
         aggregate.combine(aggregate.local()).expect("an empty instance");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the zero count");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the zero count");
         assert_eq!(answer(&out), [vec![Value::BigInt(0)]]);
     }
 
@@ -9535,7 +9536,7 @@ mod tests {
         aggregate.sink(&chunk(&[2, 3, 2]), &mut right).expect("three rows");
         aggregate.combine(left).expect("the first instance");
         aggregate.combine(right).expect("the second instance");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
 
         let mut rows = answer(&out);
         rows.sort_by_key(|row| format!("{:?}", row[0]));
@@ -9566,7 +9567,7 @@ mod tests {
         aggregate.sink(&chunk(&[3, 4, 1, 2]), &mut right).expect("the right rows");
         aggregate.combine(left).expect("the left instance");
         aggregate.combine(right).expect("the right instance");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
 
         let mut rows = answer(&out);
         rows.sort_by_key(|row| format!("{:?}", row[0]));
@@ -9591,7 +9592,7 @@ mod tests {
         aggregate.sink(&chunk(&[2, 3]), &mut right).expect("the right rows");
         aggregate.combine(left).expect("the left instance");
         aggregate.combine(right).expect("the right instance");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
 
         let mut rows = answer(&out);
         rows.sort_by_key(|row| format!("{:?}", row[0]));
@@ -9632,7 +9633,7 @@ mod tests {
         );
         assert!(built.local, "twenty thousand groups fit in the cache twice over");
         drop(built);
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
 
         let mut seen: Vec<i32> = Vec::new();
         for row in answer(&out) {
@@ -9660,7 +9661,7 @@ mod tests {
             aggregate.sink(&chunk(part), &mut local).expect("a chunk of groups");
         }
         aggregate.combine(local).expect("the instance");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
         let mut seen: Vec<i32> = Vec::new();
         for row in answer(&out) {
             let Value::Integer(key) = row[0] else { panic!("the group is {:?}", row[0]) };
@@ -9708,7 +9709,7 @@ mod tests {
         );
         aggregate.combine(left).expect("the first instance");
         aggregate.combine(right).expect("the second instance");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
 
         let mut seen: Vec<i32> = Vec::new();
         for row in answer(&out) {
@@ -9758,7 +9759,7 @@ mod tests {
         );
         aggregate.combine(left).expect("the first instance");
         aggregate.combine(right).expect("the second instance");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
 
         let mut seen: Vec<i32> = Vec::new();
         for row in answer(&out) {
@@ -9808,7 +9809,7 @@ mod tests {
             aggregate.built.lock().expect("readable").partitioning,
             "twenty thousand groups is over the line whatever the bound above says"
         );
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
 
         assert_eq!(
             answer(&out).len(),
@@ -9840,7 +9841,7 @@ mod tests {
             .expect("a null key");
         aggregate.combine(left).expect("the first instance");
         aggregate.combine(right).expect("the second instance");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
 
         let mut rows = answer(&out);
         rows.sort_by_key(|row| match row[1] {
@@ -9879,7 +9880,7 @@ mod tests {
         aggregate.sink(&Chunk::new(vec![nulls]).expect("keys"), &mut right).expect("null group");
         aggregate.combine(left).expect("first worker");
         aggregate.combine(right).expect("second worker");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("all groups");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("all groups");
         let rows = answer(&out);
         assert_eq!(rows.len(), 50_001);
         let mut keys: Vec<_> = rows
@@ -9910,7 +9911,7 @@ mod tests {
         aggregate.sink(&chunk(&[2, 9]), &mut right).expect("two rows");
         aggregate.combine(left).expect("the first instance");
         aggregate.combine(right).expect("the second instance");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
 
         assert_eq!(
             answer(&out),
@@ -9929,7 +9930,7 @@ mod tests {
         aggregate.combine(aggregate.local()).expect("an instance that saw nothing");
         aggregate.combine(seen).expect("the one that saw something");
         aggregate.combine(aggregate.local()).expect("another that saw nothing");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
 
         assert_eq!(answer(&out), [vec![Value::Integer(5), Value::BigInt(2)]]);
     }
@@ -9948,7 +9949,7 @@ mod tests {
         aggregate.sink(&chunk(&[3, 4]), &mut right).expect("the same group and another");
         aggregate.combine(left).expect("the first instance");
         aggregate.combine(right).expect("the second instance");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
 
         let mut rows = answer(&out);
         rows.sort_by_key(|row| format!("{:?}", row[0]));
@@ -10014,7 +10015,7 @@ mod tests {
         aggregate.sink(&rows(&second), &mut right).expect("the second instance's rows");
         aggregate.combine(left).expect("the first instance");
         aggregate.combine(right).expect("the second instance");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
 
         let mut rows = answer(&out);
         rows.sort_by_key(|row| format!("{:?}", row[0]));
@@ -10032,7 +10033,7 @@ mod tests {
     fn a_distinct_over_nothing_produces_nothing() {
         let (distinct, out) = distinct();
         distinct.combine(distinct.local()).expect("an instance that saw no chunks");
-        distinct.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        distinct.finalize(&brew_execution::Lease::alone()).expect("the answer");
 
         assert_eq!(out.len().expect("readable"), 0);
     }
@@ -10537,7 +10538,7 @@ mod tests {
         aggregate.sink(&input, &mut local).expect("three rows");
         aggregate.combine(local).expect("the one instance");
         assert!(aggregate.encoded_count.get().is_some(), "the compact path was selected");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
         let mut rows = answer(&out);
         rows.sort_by_key(|row| format!("{row:?}"));
         let mut expected = vec![
@@ -10599,7 +10600,7 @@ mod tests {
             aggregate.sink(chunk, &mut local).expect("a chunk of rows");
         }
         aggregate.combine(local).expect("the one instance");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
         let mut rows = answer(&out);
         rows.sort_by_key(|row| format!("{row:?}"));
         rows
@@ -10711,7 +10712,7 @@ mod tests {
         aggregate.sink(&input, &mut local).expect("the chunk");
         aggregate.combine(local).expect("the one instance");
         assert!(aggregate.encoded_count.get().is_some(), "the compact path was selected");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
         let mut rows = answer(&out);
         rows.sort_by_key(|row| format!("{row:?}"));
         rows
@@ -10801,7 +10802,7 @@ mod tests {
         aggregate.sink(&chunk(false), &mut local).expect("the chunk without one");
         aggregate.combine(local).expect("the one instance");
         assert!(aggregate.encoded_count.get().is_some(), "the compact path was selected");
-        aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
+        aggregate.finalize(&brew_execution::Lease::alone()).expect("the answer");
         let mut rows = answer(&out);
         rows.sort_by_key(|row| format!("{row:?}"));
         let group = |second: Value, phrase: &str, count| {

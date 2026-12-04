@@ -5,9 +5,9 @@ use std::fmt;
 /// What one call to an operator achieved.
 ///
 /// `Done` means two different things at two different scopes and both are "I am finished with what
-/// I was given". For [`Source::read`](crate::Source::read) it means this morsel is drained and the
-/// driver should ask for another. For [`Stream::push`](crate::Stream::push) and
-/// [`Sink::sink`](crate::Sink::sink) it means no more input is wanted at all, which is how a
+/// I was given". For a source read it means this morsel is drained and the
+/// driver should ask for another. For a streaming batch call and
+/// a sink call it means no more input is wanted at all, which is how a
 /// `LIMIT` stops a scan rather than filtering the rows it did not need after reading them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -16,7 +16,7 @@ pub enum Progress {
     More,
     /// Did work, and there is more output in the input this operator already has.
     ///
-    /// Only a [`Stream`](crate::Stream) says this, and only an operator whose one input chunk
+    /// Only a streaming operator says this, and only an operator whose one input chunk
     /// becomes several output chunks: a cross product, an unnest, a window that pads its frame. The
     /// alternative is holding the whole product, and a thousand rows against a thousand is a million
     /// rows nobody asked to have in memory at once.

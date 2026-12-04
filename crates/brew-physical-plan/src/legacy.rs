@@ -1,93 +1,10 @@
-//! The three operator traits, and the reasons they look like this.
-
-use std::fmt;
-
+//! Temporary typed protocols for operator families not yet migrated to physical state.
+//!
+//! R20B-R20E remove these adapters as the corresponding physical families gain explicit state.
 use brew_common::Result;
+use brew_execution::{Lease, Morsel, Progress};
 use brew_vector::Chunk;
-
-use crate::morsel::Morsel;
-use crate::pool::Lease;
-use crate::progress::Progress;
-
-/// Produces chunks. One instance, many concurrent readers.
-///
-/// A source is shared. Every thread running an instance of the pipeline calls the same object, so
-/// [`Source::morsel`] has to be internally synchronised and has to be cheap, because it is called
-/// once per unit of work by every thread and a lock held across a read would serialise the scan.
-pub trait Source: Send + Sync + fmt::Debug {
-    /// A unit of work, or `None` when there is no more.
-    ///
-    /// Called concurrently from every thread running this pipeline.
-    fn morsel(&self) -> Option<Morsel>;
-
-    /// How many morsels there are in total, when the source knows before it starts.
-    ///
-    /// This is how a small query stays on one thread. A scheduler that spins up thirty two
-    /// instances to read one chunk has spent more on starting them than the query was ever going to
-    /// cost, and the per query floor is one of the four axes the project is measured on. A source
-    /// that already knows how much work it has is the honest place to ask, because there is no
-    /// estimate involved: a table scan has a chunk count, a Parquet file has row groups, and a
-    /// finished operator's buffer has however many chunks it built.
-    ///
-    /// An answer that is a little wrong costs a little. Too high and an instance starts, asks for a
-    /// morsel, is told there are none and stops. Too low and some of the work runs on fewer threads
-    /// than it could have. So a source with several files may count the first one and assume the
-    /// rest look like it rather than opening all of them to be sure.
-    ///
-    /// `None` means the source does not know, and the scheduler takes that as permission to use
-    /// every thread it has, because a source that cannot count its work is not thereby small.
-    ///
-    /// `threads` is what the scheduler would lend if the answer came back large enough to want it.
-    /// Most sources have a fixed amount of work and ignore it. A source that can choose how finely
-    /// to cut its work needs it, because cutting finer than there are threads to run the pieces
-    /// costs the cutting and buys nothing.
-    ///
-    /// `weight` is what the rest of the pipeline spends on a row, counted the way
-    /// [`Stream::weight`] counts it, with the source's own reading already in it. A source that
-    /// cuts its work by the rows it has needs it, because rows are not what an instance is worth
-    /// and were only ever standing in for it. Ordinary work is 1.
-    fn morsels(&self, threads: usize, weight: usize) -> Option<usize> {
-        let _ = (threads, weight);
-        None
-    }
-
-    /// Told that the sink wants morsels of about `rows` rows where the source has smaller units.
-    ///
-    /// Asked once, before [`Source::morsels`], with what [`Sink::gather`] answered. A source whose
-    /// units are small and adjacent may hand several out as one morsel up to that many rows, and
-    /// anything else ignores it, which is what the default does. Zero means the sink has no wish.
-    fn gather(&self, rows: usize) {
-        let _ = rows;
-    }
-
-    /// Fill `out` from `morsel`, overwriting whatever was in it.
-    ///
-    /// May be called many times for one morsel, returning [`Progress::More`] until the morsel is
-    /// drained and [`Progress::Done`] on the call that drains it. That is what lets a morsel be
-    /// larger than a chunk, which the storage format needs, because a block of a wide string
-    /// column does not fit in a chunk.
-    ///
-    /// The contract is overwrite and not append. A source that adds to what was already in `out`
-    /// will produce a chunk that grows every call and a driver has no way to notice.
-    ///
-    /// # Errors
-    ///
-    /// Whatever reading, decoding or casting reports, carrying the message the user sees.
-    fn read(&self, morsel: &mut Morsel, out: &mut Chunk) -> Result<Progress>;
-
-    /// How much more than reading a row this source does to one. See [`Stream::weight`].
-    ///
-    /// Zero is a source that only reads, which is what a source usually is, and the pipeline counts
-    /// its reading as the 1 that everything else is measured against. This is for the source that
-    /// took work off an operator above it: a table scan applying a filter that would otherwise be a
-    /// [`Stream`] is doing that stream's work, and if it does not say so then moving the filter down
-    /// makes the pipeline look cheaper than it was and the source cuts fewer instances than it needs.
-    /// ClickBench 40 is the case, and it went from eight instances to six the moment its filter
-    /// moved, which cost more than the move saved.
-    fn weight(&self) -> usize {
-        0
-    }
-}
+use std::fmt;
 
 /// Transforms chunks in place. No state that outlives one pipeline instance.
 ///
@@ -240,7 +157,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
 
     /// Whether more than one instance of this operator may run at once.
     ///
-    /// A sink that says yes is promising two things. That [`Sink::combine`] puts two instances
+    /// A sink that says yes is promising two things. That [`crate::legacy::Sink::combine`] puts two instances
     /// together into the same state one instance would have reached, which is what the method is
     /// for. And that the order of what it finally produces does not depend on which instance got
     /// which morsel, either because it decides the order itself or because nothing downstream can
@@ -254,7 +171,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
         true
     }
 
-    /// How many threads this sink could use in [`Sink::finalize`], given the chance.
+    /// How many threads this sink could use in [`crate::legacy::Sink::finalize`], given the chance.
     ///
     /// A pipeline used to borrow as many threads as its source had morsels, and finishing the sink
     /// happens after every one of those has joined, on the same borrowed threads. So a scan that
@@ -287,7 +204,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
         0
     }
 
-    /// How much more than an ordinary operator this one spends on a row. See [`Stream::weight`].
+    /// How much more than an ordinary operator this one spends on a row. See [`crate::legacy::Stream::weight`].
     ///
     /// This is the end of a pipeline and is usually the expensive part of it, so it is the answer
     /// that matters most. A hash aggregate hashes a row's key, probes a table with it and compares
@@ -299,7 +216,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
 
     /// Do whatever this operator needs doing once, before any instance of it runs.
     ///
-    /// The same hook as [`Stream::prepare`] and it is there for the same reason. A join that
+    /// The same hook as [`crate::legacy::Stream::prepare`] and it is there for the same reason. A join that
     /// gathered the side it produces ends its pipeline rather than sitting in the middle of one,
     /// so it is a sink, and its table is still shared by every instance and still wants building
     /// on the whole lease rather than by whichever instance asked for it first.
@@ -319,7 +236,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
     /// Told which morsel the chunks that come next were read from.
     ///
     /// Called once per morsel, by the driver, on the instance that took it, before any
-    /// [`Sink::sink`] carrying rows from it. A sink that does not care where a chunk came from
+    /// [`crate::legacy::Sink::sink`] carrying rows from it. A sink that does not care where a chunk came from
     /// ignores this, which is the default and is every sink in the tree but one.
     ///
     /// The one that cares is the root. A parallel driver hands morsels out to whichever thread is
@@ -341,7 +258,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
     }
 
     /// Whether this sink can want no more rows before its input runs out. See
-    /// [`Stream::stops_early`], which is the same question.
+    /// [`crate::legacy::Stream::stops_early`], which is the same question.
     fn stops_early(&self) -> bool {
         false
     }
@@ -369,7 +286,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
     /// Take one chunk into the local state.
     ///
     /// [`Progress::Done`] means no more input is wanted, with the same meaning as on
-    /// [`Stream::push`].
+    /// [`crate::legacy::Stream::push`].
     ///
     /// # Errors
     ///
@@ -377,7 +294,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
     /// and never an abort.
     fn sink(&self, chunk: &Chunk, local: &mut Self::Local) -> Result<Progress>;
 
-    /// [`Sink::sink`], for a chunk nothing will read again once the sink has it.
+    /// [`crate::legacy::Sink::sink`], for a chunk nothing will read again once the sink has it.
     ///
     /// A sink that keeps the chunks it is given can take this one with `std::mem::take` rather than
     /// copying it. The driver calls this rather than `sink` when no operator above has more output
@@ -387,7 +304,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
     ///
     /// # Errors
     ///
-    /// As for [`Sink::sink`].
+    /// As for [`crate::legacy::Sink::sink`].
     fn sink_taking(&self, chunk: &mut Chunk, local: &mut Self::Local) -> Result<Progress> {
         self.sink(chunk, local)
     }
@@ -404,7 +321,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
     /// Whatever merging reports.
     fn combine(&self, local: Self::Local) -> Result<()>;
 
-    /// Called once, after every [`Sink::combine`].
+    /// Called once, after every [`crate::legacy::Sink::combine`].
     ///
     /// Produces whatever the next pipeline sources from. It is separate from that next source on
     /// purpose: a hash aggregate finalises into a structure and a separate source reads that
