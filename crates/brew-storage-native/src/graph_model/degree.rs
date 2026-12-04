@@ -2,7 +2,7 @@
 //! the gather locality.
 //!
 //! docs/specs/stats/07-graph-statistics.md sections 7.2, 7.3 and 7.4. Five facts, all exact, all computed
-//! from the same slice of parent `rid`s that [`crate::Link::build`] is already walking, so the
+//! from the same slice of parent `rid`s that [`crate::graph_model::Link::build`] is already walking, so the
 //! marginal cost of the lot is a histogram and three running sums.
 //!
 //! # Why these are not in the link's header
@@ -35,7 +35,7 @@
 
 use brew_common::{Error, Result};
 
-use crate::rid::{NO_PARENT, Rid};
+use crate::graph_model::rid::{NO_PARENT, Rid};
 
 /// The payload layout version. See the same constant in `link.rs` for why it is belt and braces.
 const LAYOUT: u8 = 1;
@@ -144,7 +144,7 @@ impl Degrees {
     }
 
     /// [`Self::of`] with each parent's degree already counted, in parent order, which is what
-    /// [`crate::Adjacency::degrees`] reads off the lists it built.
+    /// [`crate::graph_model::Adjacency::degrees`] reads off the lists it built.
     ///
     /// The count in [`Self::of`] is an increment to wherever the parent's counter lands, so on a
     /// link whose children are in no parent order every child is a trip to memory, and on the IMDb

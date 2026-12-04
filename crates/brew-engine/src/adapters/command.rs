@@ -1033,7 +1033,7 @@ impl Shared {
                         query.run_loading(cancel, &self.inner.pool)?;
                         drop(query);
                         drop(reading);
-                        let reader = brew_native::Catalog::open(path)?.table(&table)?;
+                        let reader = brew_storage_native::Catalog::open(path)?.table(&table)?;
                         let mut catalog = self.write();
                         catalog.create_table(create.name.clone(), create.columns)?;
                         catalog.table_mut(&create.name)?.commit_native(reader)?;
@@ -1353,7 +1353,7 @@ impl Shared {
                                 // By name out of the file's catalog rather than as the one table
                                 // in the file, because after an append it is not the one table in
                                 // the file.
-                                let reader = brew_native::Catalog::open(path)?.table(&table)?;
+                                let reader = brew_storage_native::Catalog::open(path)?.table(&table)?;
                                 let added = reader.table().rows();
                                 catalog.table_mut(&insert.name)?.commit_native(reader)?;
                                 // The rows are in the file already. What is left is a file the

@@ -52,7 +52,7 @@ impl Shared {
         // A database nothing has been written to yet has no file. Its first commit writes the card
         // down along with everything else.
         if path.exists() {
-            brew_native::Writer::keep_device_card(path)?;
+            brew_storage_native::Writer::keep_device_card(path)?;
         }
         Ok(())
     }
@@ -548,7 +548,7 @@ impl Shared {
                 table.foreign().is_empty()
                     && match table.rows() {
                         brew_catalog::table::Rows::Native(rows) => {
-                            !brew_native::graph::carries_links(rows)
+                            !brew_storage_native::graph::carries_links(rows)
                         }
                         _ => true,
                     }
@@ -625,7 +625,7 @@ impl Shared {
                 None => brew_optimizer::link::Linked::declared(sides.0, sides.1, sides.2, sides.3),
             };
             let linked = match built {
-                Some(head) if head.form == brew_graph::link::Form::Monotone => linked.monotone(),
+                Some(head) if head.form == brew_storage_native::graph_model::link::Form::Monotone => linked.monotone(),
                 _ => linked,
             };
             let linked = if built.is_some() && second.is_none() {

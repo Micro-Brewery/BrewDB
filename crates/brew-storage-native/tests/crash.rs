@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use brew_common::{Field, LogicalType, Result, Value};
 use brew_io::{Crash, Filesystem, Op, SimFilesystem};
-use brew_native::{Reader, STRIPE_PARTS, Writer};
+use brew_storage_native::{Reader, STRIPE_PARTS, Writer};
 use brew_vector::{Chunk, Vector};
 
 /// Where the table lives in the simulation.

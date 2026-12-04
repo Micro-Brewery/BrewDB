@@ -49,7 +49,7 @@
 //!
 //! The link is taken from the file only when the file is the whole table and the generation stamp
 //! on the section matches the parent it was built against. [`brew_catalog::Rows::stored`] is the
-//! first of those and [`brew_native::graph::stored_link`] is the second.
+//! first of those and [`brew_storage_native::graph::stored_link`] is the second.
 //!
 //! And every row id this operator writes is checked against the length of the table it points
 //! into, by [`Parent::place`], on every chunk. That check is the only thing between a link built
@@ -63,7 +63,7 @@ use brew_common::{Cancel, Error, LogicalType, Memory, Reservation, Result, Sessi
 use brew_execution_common::legacy::Stream;
 use brew_execution_common::{Compaction, Gauge, narrow};
 use brew_execution_common::{Lease, Progress};
-use brew_graph::{Link, NO_PARENT, Rid};
+use brew_storage_native::graph_model::{Link, NO_PARENT, Rid};
 use brew_plan::{ExprRef, JoinKind, Plan};
 use brew_common::seam::{Context, SeamId, Settings};
 use brew_vector::{Chunk, Data, NO_ROW, Selection, Vector};
@@ -528,7 +528,7 @@ mod tests {
     use brew_catalog::{Parent, Rows};
     use brew_common::{Cancel, Field, LogicalType, Memory, Session, Value};
     use brew_execution_common::legacy::Stream;
-    use brew_graph::{Link, NO_PARENT};
+    use brew_storage_native::graph_model::{Link, NO_PARENT};
     use brew_plan::{ColumnBinding, CompareOp, Expr, JoinKind, Plan};
     use brew_common::seam::Settings;
     use brew_storage::MemoryTable;

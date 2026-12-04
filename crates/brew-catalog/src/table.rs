@@ -11,7 +11,7 @@ use brew_common::{
     SqlState, Value,
 };
 use brew_vector::encoding::sequence::Sequence;
-use brew_native::{
+use brew_storage_native::{
     Common, FrequencyCodes, FrequencyOccurrences, FrequencyPrefix, PairFrequencyCounts,
     Reader as NativeReader, StoredPart, Stripes,
 };
@@ -327,7 +327,7 @@ impl Rows {
         &self,
         _column: usize,
         _minimum_count: u64,
-    ) -> Result<Option<Vec<brew_native::host::HostEntry>>> {
+    ) -> Result<Option<Vec<brew_storage_native::host::HostEntry>>> {
         Ok(None)
     }
 
@@ -1059,7 +1059,7 @@ impl Rows {
     /// # Errors
     ///
     /// If a part the new rows went from does not read back.
-    pub fn marks(&self) -> Result<Option<brew_native::GoneRows>> {
+    pub fn marks(&self) -> Result<Option<brew_storage_native::GoneRows>> {
         match self {
             Self::Masked(reader, gone, _) if self.markable() || self.extends_marked() => {
                 let mut marks = gone.marks();
@@ -1568,7 +1568,7 @@ impl Rows {
             // A reader that cannot answer its own directory is a reader that will fail the scan a
             // moment later with the same error, and the planner is not the place to raise it. An
             // empty list reads back as a table nobody counted, which is where this started.
-            Self::Native(reader) => brew_native::distincts(reader).unwrap_or_default(),
+            Self::Native(reader) => brew_storage_native::distincts(reader).unwrap_or_default(),
         }
     }
 
@@ -1580,7 +1580,7 @@ impl Rows {
     pub fn facts(&self) -> Option<Arc<ColumnFacts>> {
         match self {
             Self::Memory(_) | Self::Grown(_, _) | Self::Masked(..) => None,
-            Self::Native(reader) => Some(brew_native::facts(reader)),
+            Self::Native(reader) => Some(brew_storage_native::facts(reader)),
         }
     }
 
@@ -1594,12 +1594,12 @@ impl Rows {
         match self {
             Self::Memory(_) | Self::Grown(_, _) => Vec::new(),
             Self::Masked(_, _, rows) if !rows.is_empty() => Vec::new(),
-            Self::Native(reader) => brew_native::ascending(reader),
+            Self::Native(reader) => brew_storage_native::ascending(reader),
             // Rows that never went down still do not once some of them are gone, and a column an
             // update wrote may well have.
             Self::Masked(reader, gone, _) => {
                 let fields = reader.table().fields();
-                brew_native::ascending(reader)
+                brew_storage_native::ascending(reader)
                     .into_iter()
                     .filter(|name| {
                         !fields
@@ -1621,7 +1621,7 @@ impl Rows {
         match self {
             Self::Memory(_) | Self::Grown(_, _) => Vec::new(),
             Self::Masked(_, _, rows) if !rows.is_empty() => Vec::new(),
-            Self::Native(reader) | Self::Masked(reader, ..) => brew_native::widths(reader),
+            Self::Native(reader) | Self::Masked(reader, ..) => brew_storage_native::widths(reader),
         }
     }
 
@@ -1809,7 +1809,7 @@ impl Table {
     ///
     /// If a key names a column past what a file can. A foreign key into another schema is left out,
     /// since a file of one schema has no way to name it, and so is its place in the order.
-    pub fn stored_constraints(&self) -> Result<brew_native::Constraints> {
+    pub fn stored_constraints(&self) -> Result<brew_storage_native::Constraints> {
         let places = |columns: &[usize]| {
             columns
                 .iter()
@@ -1820,7 +1820,7 @@ impl Table {
         let place = |at: usize| {
             u16::try_from(at).map_err(|_| Error::internal("a constraint past what a file can name"))
         };
-        let mut stored = brew_native::Constraints::default();
+        let mut stored = brew_storage_native::Constraints::default();
         for key in &self.keys {
             stored.keys.push((places(&key.columns)?, key.primary));
         }
@@ -1836,7 +1836,7 @@ impl Table {
                 continue;
             }
             kept.push(Some(stored.foreign.len()));
-            stored.foreign.push(brew_native::StoredForeign {
+            stored.foreign.push(brew_storage_native::StoredForeign {
                 columns: places(&foreign.columns)?,
                 table: foreign.table.table.clone(),
                 referenced: places(&foreign.referenced)?,
@@ -1888,7 +1888,7 @@ impl Table {
             }
         }
         for index in &self.indexes {
-            stored.indexes.push(brew_native::StoredIndex {
+            stored.indexes.push(brew_storage_native::StoredIndex {
                 name: index.name.clone(),
                 unique: index.unique,
                 plain: index.plain,
@@ -3853,7 +3853,7 @@ impl Table {
 /// holding it, so the rest of its name is this table's.
 fn restored(
     name: &QualifiedName,
-    stored: &brew_native::Constraints,
+    stored: &brew_storage_native::Constraints,
 ) -> (Vec<Key>, Vec<ForeignKey>) {
     let places = |columns: &[u16]| columns.iter().map(|&column| usize::from(column)).collect();
     let keys = stored
@@ -3875,7 +3875,7 @@ fn restored(
 
 /// The order of a table's constraints out of what [`Table::stored_constraints`] wrote, leaving out
 /// a kind this build does not know.
-fn restored_order(stored: &brew_native::Constraints) -> Vec<crate::Constraint> {
+fn restored_order(stored: &brew_storage_native::Constraints) -> Vec<crate::Constraint> {
     stored
         .order
         .iter()
@@ -3896,7 +3896,7 @@ fn restored_order(stored: &brew_native::Constraints) -> Vec<crate::Constraint> {
 /// per column or empty when no column has one. A generated column's expression is where its default
 /// would be, and the order marks the column 7.
 fn restored_generated(
-    stored: &brew_native::Constraints,
+    stored: &brew_storage_native::Constraints,
 ) -> (Vec<Option<String>>, Vec<Option<String>>) {
     let mut defaults = stored.defaults.clone();
     let mut generated = Vec::new();
@@ -3913,7 +3913,7 @@ fn restored_generated(
 
 /// The identity columns [`Table::stored_constraints`] wrote down, one per column, or empty when
 /// no column is one.
-fn restored_identities(stored: &brew_native::Constraints, width: usize) -> Vec<Option<Identity>> {
+fn restored_identities(stored: &brew_storage_native::Constraints, width: usize) -> Vec<Option<Identity>> {
     let mut identities = Vec::new();
     for &(kind, at) in &stored.order {
         let identity = match kind {
@@ -3930,13 +3930,13 @@ fn restored_identities(stored: &brew_native::Constraints, width: usize) -> Vec<O
 }
 
 /// The keys [`Table::stored_constraints`] wrote down as written apart from their columns.
-fn restored_apart(stored: &brew_native::Constraints) -> Vec<usize> {
+fn restored_apart(stored: &brew_storage_native::Constraints) -> Vec<usize> {
     stored.order.iter().filter(|&&(kind, _)| kind == 4).map(|&(_, at)| usize::from(at)).collect()
 }
 
 /// A table's indexes out of what [`Table::stored_constraints`] wrote, with no oid yet: the catalog
 /// stamps one on each as it takes the table, see [`Table::stamp_indexes`].
-fn restored_indexes(stored: &brew_native::Constraints) -> Vec<crate::Index> {
+fn restored_indexes(stored: &brew_storage_native::Constraints) -> Vec<crate::Index> {
     stored
         .indexes
         .iter()

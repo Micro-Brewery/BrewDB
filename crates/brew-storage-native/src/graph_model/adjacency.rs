@@ -25,10 +25,10 @@ use std::sync::Arc;
 use brew_common::{Error, Result};
 use brew_vector::encoding::bitpack;
 
-use crate::bits::BitVector;
-use crate::rid::{NO_PARENT, Rid};
-use crate::rids::{Rids, ones_from, past_zeros};
-use crate::tail::{Held, Tail};
+use crate::graph_model::bits::BitVector;
+use crate::graph_model::rid::{NO_PARENT, Rid};
+use crate::graph_model::rids::{Rids, ones_from, past_zeros};
+use crate::graph_model::tail::{Held, Tail};
 
 /// The payload layout version.
 const LAYOUT: u8 = 1;
@@ -120,7 +120,7 @@ impl Adjacency {
     /// # Errors
     ///
     /// If a parent `rid` is not [`NO_PARENT`] and is not below `parents`, for the reason
-    /// [`crate::Link::build`] refuses the same thing.
+    /// [`crate::graph_model::Link::build`] refuses the same thing.
     pub fn build(parents_of: &[Rid], parents: u64) -> Result<Self> {
         let parent_rows = usize::try_from(parents)
             .map_err(|_| malformed("a parent table larger than fits in memory"))?;
@@ -314,7 +314,7 @@ impl Adjacency {
     ///
     /// One walk over the starts, where each parent is a run of ones followed by a zero, so a word
     /// answers for every parent that ends in it with a `trailing_ones` each. This is what
-    /// [`crate::Degrees::with_counts`] wants, and it is a few milliseconds for the four million
+    /// [`crate::graph_model::Degrees::with_counts`] wants, and it is a few milliseconds for the four million
     /// people of the IMDb `cast_info` where counting the same thing from the children was a
     /// scattered increment for each of 36 million of them.
     #[must_use]
@@ -775,8 +775,8 @@ fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, Result<T>>) -> Result<T> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Degrees;
-    use crate::link::Link;
+    use crate::graph_model::Degrees;
+    use crate::graph_model::link::Link;
 
     /// A child table in no order against its parents, with a parent that has no children and a
     /// child that has no parent.

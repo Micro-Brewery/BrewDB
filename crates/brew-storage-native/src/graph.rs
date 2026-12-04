@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use brew_common::{LogicalType, Result, Value};
-use brew_graph::{Adjacency, Degrees, Form, KeyMap, Keys, NO_PARENT, Rid, Span, link, span, wire};
+use crate::graph_model::{Adjacency, Degrees, Form, KeyMap, Keys, NO_PARENT, Rid, Span, link, span, wire};
 use brew_vector::{Chunk, Validity};
 
 use crate::section::{self, Attachment};
@@ -662,7 +662,7 @@ pub fn shared_adjacency(child: &Reader, parent: &Reader, edge: &Edge) -> Option<
 
 /// One relationship, with both sides resolved to a table and a column of it.
 ///
-/// Names and not [`brew_graph::Relationship`], because by the time a build runs the caller has
+/// Names and not [`crate::graph_model::Relationship`], because by the time a build runs the caller has
 /// already turned a declaration's column names into positions against the catalog, and doing it
 /// again here would be a second place for the two to disagree.
 #[derive(Debug, Clone)]
@@ -882,7 +882,7 @@ fn links_of_one_table(
         .iter()
         .filter(|built| built.built)
         .filter_map(|built| {
-            let mut bytes = Vec::with_capacity(brew_graph::degree::BYTES);
+            let mut bytes = Vec::with_capacity(crate::graph_model::degree::BYTES);
             built.degrees.as_ref()?.write(&mut bytes);
             Some((built.edge.child_column, bytes))
         })
@@ -1685,7 +1685,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use brew_common::Field;
-    use brew_graph::Rid;
+    use crate::graph_model::Rid;
     use brew_vector::Vector;
 
     use super::*;

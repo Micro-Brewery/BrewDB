@@ -12,8 +12,8 @@ use brew_execution_common::legacy::Sink;
 use brew_execution_common::{Lease, Morsel, Progress};
 use brew_io::RealFilesystem;
 use brew_common::metrics::{LoadProfile, Span, Stage};
-use brew_native::LogAnchor;
-use brew_native::graph::Edge;
+use brew_storage_native::LogAnchor;
+use brew_storage_native::graph::Edge;
 use brew_vector::{Chunk, Data, Form, Selection, Vector};
 
 use crate::adapters::*;
@@ -82,7 +82,7 @@ pub(crate) fn holds_a_file(inner: &Inner, catalog: &Catalog, database: &str) -> 
 /// changes, because the file is written after the statement, and a table that it cannot write
 /// would make every later write fail.
 pub(crate) fn stored(name: &str, ty: &LogicalType) -> Result<()> {
-    if brew_native::stores(ty) {
+    if brew_storage_native::stores(ty) {
         return Ok(());
     }
     Err(Error::not_implemented(format!(
@@ -102,8 +102,8 @@ pub(crate) fn attached_files(catalog: &Catalog) -> Vec<(String, PathBuf)> {
 
 /// Whether two lists of views are the same views, ignoring the column cache on each.
 pub(crate) fn same_views(
-    held: &[brew_native::ViewEntry],
-    wanted: &[brew_native::ViewEntry],
+    held: &[brew_storage_native::ViewEntry],
+    wanted: &[brew_storage_native::ViewEntry],
 ) -> bool {
     held.len() == wanted.len()
         && held.iter().zip(wanted).all(|(held, wanted)| {
@@ -130,7 +130,7 @@ pub(crate) fn index(
     path: &Path,
     catalog: &mut Catalog,
     links: &str,
-    pages: &brew_native::PagePool,
+    pages: &brew_storage_native::PagePool,
     only: Option<&BTreeSet<String>>,
 ) -> Result<()> {
     let declared = brew_exec::declared(catalog, links);
@@ -152,7 +152,7 @@ pub(crate) fn index(
         let Some(at) = table.column_index(column) else { continue };
         // A key no form can map is passed over like the rest, and not refused at the build, which
         // would fail the checkpoint over a relationship that only ever made a query faster.
-        if !brew_native::graph::mappable(&table.columns()[at].ty) {
+        if !brew_storage_native::graph::mappable(&table.columns()[at].ty) {
             continue;
         }
         let name = table.name().clone();
@@ -180,7 +180,7 @@ pub(crate) fn index(
         return Ok(());
     }
     for (name, columns) in &wanted {
-        brew_native::graph::build_key_maps(path, &name.table, columns)?;
+        brew_storage_native::graph::build_key_maps(path, &name.table, columns)?;
     }
     // The second pass section 3.8 asks for, and it is a second pass over the file and not only over
     // the declarations: a link is built by looking a child's keys up in the parent's key map, and
@@ -189,7 +189,7 @@ pub(crate) fn index(
     // arrive in the other order.
     let mut names = wanted.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
     if !edges.is_empty() {
-        brew_native::graph::build_links(path, &edges)?;
+        brew_storage_native::graph::build_links(path, &edges)?;
         for edge in &edges {
             let Some(name) = catalog
                 .stored_tables_in(DEFAULT_CATALOG)
@@ -207,29 +207,29 @@ pub(crate) fn index(
 }
 
 /// Sketches the long text columns of every table in the file that has no current sketch, and
-/// records the rows of each value of its coded text columns. See `brew_native::postings`.
+/// records the rows of each value of its coded text columns. See `brew_storage_native::postings`.
 ///
 /// Apart from [`index`] because nothing has to be declared for it: a text sketch answers a `LIKE`
 /// on the column it was built from and on nothing else, so the file is all it needs. A table whose
 /// sketches are current is passed over, which is what keeps a checkpoint that changed one table
-/// from reading the text of all of them. See `brew_native::grams`.
+/// from reading the text of all of them. See `brew_storage_native::grams`.
 ///
 /// `beside` runs on this thread while the text is read on another, and a checkpoint passes the
 /// links. Neither reads what the other writes, and the two are paid at once rather than one after
 /// the other: on JOB the links held a core and a half for 20 seconds and the text sections took 18
-/// more after them. The file sees one attach at a time, which `brew_native::attach` sees to.
+/// more after them. The file sees one attach at a time, which `brew_storage_native::attach` sees to.
 pub(crate) fn sketch(
     path: &Path,
     catalog: &mut Catalog,
-    pages: &brew_native::PagePool,
+    pages: &brew_storage_native::PagePool,
     beside: impl FnOnce(&mut Catalog) -> Result<()>,
 ) -> Result<()> {
-    let native = brew_native::Catalog::open_in(path, pages)?;
+    let native = brew_storage_native::Catalog::open_in(path, pages)?;
     let mut stale = Vec::new();
     for name in native.names() {
         let reader = native.table(name)?;
-        let grams = !brew_native::grams::current(&reader);
-        let postings = !brew_native::postings::current(&reader);
+        let grams = !brew_storage_native::grams::current(&reader);
+        let postings = !brew_storage_native::postings::current(&reader);
         if grams || postings {
             stale.push((reader, grams, postings));
         }
@@ -241,10 +241,10 @@ pub(crate) fn sketch(
     let text = move || -> Result<()> {
         for (reader, grams, postings) in stale {
             if grams {
-                brew_native::grams::build_text_grams_of(path, &reader)?;
+                brew_storage_native::grams::build_text_grams_of(path, &reader)?;
             }
             if postings {
-                brew_native::postings::build_value_rows_of(path, &reader)?;
+                brew_storage_native::postings::build_value_rows_of(path, &reader)?;
             }
         }
         Ok(())
@@ -285,7 +285,7 @@ pub(crate) fn sketch(
 /// `brew_links()` is where a user finds out, because it reads the declaration and the file side by
 /// side and can say which half is missing; a checkpoint can only refuse to index, and by section
 /// 3.1 refusing to index is not an error.
-pub(crate) fn edges_of(catalog: &Catalog, declared: &[brew_graph::Relationship]) -> Vec<Edge> {
+pub(crate) fn edges_of(catalog: &Catalog, declared: &[brew_storage_native::graph_model::Relationship]) -> Vec<Edge> {
     let mut edges = Vec::new();
     for link in declared {
         let find = |name: &str| {
@@ -315,16 +315,16 @@ pub(crate) fn edges_of(catalog: &Catalog, declared: &[brew_graph::Relationship])
 
 /// The number the graph sections name a key over these columns by, when there is one.
 ///
-/// One column is its index and two are a pair, which is `brew_native::graph::key_of`. The columns
+/// One column is its index and two are a pair, which is `brew_storage_native::graph::key_of`. The columns
 /// have to be of the same count on both sides of a relationship, and the parser already refuses one
 /// whose sides differ, so this does not check it again. A column of a type with no integer key form
 /// has no number, so a relationship over text is passed over rather than failing the build.
 pub(crate) fn key_in(table: &brew_catalog::Table, columns: &[String]) -> Option<usize> {
     let at = columns.iter().map(|column| table.column_index(column)).collect::<Option<Vec<_>>>()?;
-    if !at.iter().all(|&at| brew_native::graph::mappable(&table.columns()[at].ty)) {
+    if !at.iter().all(|&at| brew_storage_native::graph::mappable(&table.columns()[at].ty)) {
         return None;
     }
-    brew_native::graph::key_of(&at)
+    brew_storage_native::graph::key_of(&at)
 }
 
 /// Seals the keys of every table of the file into a run each, for the keys and unique indexes
@@ -336,7 +336,7 @@ pub(crate) fn key_in(table: &brew_catalog::Table, columns: &[String]) -> Option<
 pub(crate) fn seal(
     path: &Path,
     catalog: &mut Catalog,
-    pages: &brew_native::PagePool,
+    pages: &brew_storage_native::PagePool,
 ) -> Result<()> {
     let wanted = catalog
         .stored_tables_in(DEFAULT_CATALOG)
@@ -349,7 +349,7 @@ pub(crate) fn seal(
     if wanted.is_empty() {
         return Ok(());
     }
-    let native = brew_native::Catalog::open_in(path, pages)?;
+    let native = brew_storage_native::Catalog::open_in(path, pages)?;
     let mut names = Vec::new();
     for (name, keys) in &wanted {
         let Ok(reader) = native.table(&name.table) else { continue };
@@ -367,8 +367,8 @@ pub(crate) fn seal(
         }
         let attachments = payloads
             .iter()
-            .map(|(columns, id, payload)| brew_native::section::Attachment {
-                kind: *brew_native::section::KEY_RUNS,
+            .map(|(columns, id, payload)| brew_storage_native::section::Attachment {
+                kind: *brew_storage_native::section::KEY_RUNS,
                 id: *id,
                 flags: 0,
                 header_bytes: u32::try_from(brew_catalog::sealed::head_bytes(*columns))
@@ -376,7 +376,7 @@ pub(crate) fn seal(
                 bytes: payload,
             })
             .collect::<Vec<_>>();
-        brew_native::attach(path, &name.table, &attachments)?;
+        brew_storage_native::attach(path, &name.table, &attachments)?;
         names.push(name.clone());
     }
     drop(native);
@@ -391,9 +391,9 @@ pub(crate) fn rebind(
     path: &Path,
     catalog: &mut Catalog,
     names: &[QualifiedName],
-    pages: &brew_native::PagePool,
+    pages: &brew_storage_native::PagePool,
 ) -> Result<()> {
-    let native = brew_native::Catalog::open_in(path, pages)?;
+    let native = brew_storage_native::Catalog::open_in(path, pages)?;
     for name in names {
         let reader = native.table(&name.table)?;
         catalog.table_mut(name)?.rebind_native(reader)?;
@@ -419,7 +419,7 @@ pub(crate) fn rebind(
 ///
 /// A table the file holds with rows, which rows were appended to since, is extended rather than
 /// written again: its stripes stay where they are and only the rows since are written after them,
-/// see `brew_native::Writer::extend`. Before this, one row inserted into a table of a hundred
+/// see `brew_storage_native::Writer::extend`. Before this, one row inserted into a table of a hundred
 /// million made the next checkpoint write all hundred million again.
 ///
 /// It cannot when the file is not there, when nothing in the catalog is native yet, or when the two
@@ -430,9 +430,9 @@ pub(crate) fn appended(
     path: &Path,
     catalog: &mut Catalog,
     names: &[QualifiedName],
-    views: &[brew_native::ViewEntry],
+    views: &[brew_storage_native::ViewEntry],
     anchor: Option<&LogAnchor>,
-    mut marks: Vec<(String, brew_native::GoneRows)>,
+    mut marks: Vec<(String, brew_storage_native::GoneRows)>,
     stale: &BTreeSet<String>,
 ) -> Result<Option<BTreeSet<String>>> {
     let Some(held) = held_rows(path)? else { return Ok(None) };
@@ -477,7 +477,7 @@ pub(crate) fn appended(
         }
         let marked = marks.iter().any(|(marked, _)| *marked == name.table);
         if held.get(&name.table) == Some(&rows)
-            && brew_native::extendable(path, &name.table, table.columns(), rows, marked)?
+            && brew_storage_native::extendable(path, &name.table, table.columns(), rows, marked)?
         {
             extended.insert(name.table.clone(), parts);
         }
@@ -511,7 +511,7 @@ pub(crate) fn appended(
     if emptied && !outweighs_dropped(path, catalog, names, &extended, &dropped)? {
         return Ok(None);
     }
-    let mut writer: Option<brew_native::Writer> = None;
+    let mut writer: Option<brew_storage_native::Writer> = None;
     let mut orders = crate::ordered::Orders::default();
     let whole = |name: &QualifiedName| {
         dirty.iter().any(|d| d == name) && !extended.contains_key(&name.table)
@@ -523,9 +523,9 @@ pub(crate) fn appended(
         let copy = fields.clone();
         let table_name = name.table.clone();
         let mut open = match (writer.take(), kept, again(&name.table)) {
-            (None, Some(_), _) => brew_native::Writer::extend(path, table_name, copy)?,
-            (None, None, true) => brew_native::Writer::replace(path, table_name, copy)?,
-            (None, None, false) => brew_native::Writer::open(path, table_name, copy)?,
+            (None, Some(_), _) => brew_storage_native::Writer::extend(path, table_name, copy)?,
+            (None, None, true) => brew_storage_native::Writer::replace(path, table_name, copy)?,
+            (None, None, false) => brew_storage_native::Writer::open(path, table_name, copy)?,
             (Some(writer), Some(_), _) => writer.next_extending(table_name, copy)?,
             (Some(writer), None, true) => writer.next_replacing(table_name, copy)?,
             (Some(writer), None, false) => writer.next(table_name, copy)?,
@@ -566,7 +566,7 @@ pub(crate) fn marks(
     catalog: &Catalog,
     names: &[QualifiedName],
     stale: &BTreeSet<String>,
-) -> Result<Vec<(String, brew_native::GoneRows)>> {
+) -> Result<Vec<(String, brew_storage_native::GoneRows)>> {
     let mut marks = Vec::new();
     for name in names.iter().filter(|name| !stale.contains(&name.table)) {
         if let Some(gone) = catalog.table(name)?.rows().marks()? {
@@ -611,7 +611,7 @@ pub(crate) fn outweighs_dropped(
     extended: &BTreeMap<String, usize>,
     dropped: &[String],
 ) -> Result<bool> {
-    let held = brew_native::Catalog::open(path)?;
+    let held = brew_storage_native::Catalog::open(path)?;
     let mut dead = 0u64;
     for name in dropped {
         dead = dead.saturating_add(held.held_bytes(name)?);
@@ -662,7 +662,7 @@ pub(crate) const PART_ROWS: usize = 8_192;
 /// row for a thousand inserts, which cost the checkpoint a second and every scan after it a
 /// thousand part headers to walk.
 pub(crate) fn write_parts(
-    open: &mut brew_native::Writer,
+    open: &mut brew_storage_native::Writer,
     rows: &brew_catalog::Rows,
     from: usize,
     fields: &[Field],
@@ -862,7 +862,7 @@ pub(crate) struct NativePlace {
     pub(crate) holding: u64,
     /// The stripe `held` goes into once there are [`FEED_PARTS`] of them, and how many parts it
     /// has been handed so far.
-    pub(crate) building: Option<brew_native::Building>,
+    pub(crate) building: Option<brew_storage_native::Building>,
     /// What `building` was last charged to the load profile, given back once it is written.
     pub(crate) built: u64,
     pub(crate) fed: usize,
@@ -896,10 +896,10 @@ impl NativePlace {
 /// The keys go down with it for the same reason. A table loaded this way is not written again at
 /// the next checkpoint, so a key the file does not hold is a key the next open does not have.
 pub(crate) fn declared(
-    writer: brew_native::Writer,
+    writer: brew_storage_native::Writer,
     clustering: Option<Clustering>,
     keys: &[Key],
-) -> Result<brew_native::Writer> {
+) -> Result<brew_storage_native::Writer> {
     let writer = match clustering {
         None => writer,
         Some(clustering) => writer.declare(clustering)?,
@@ -907,7 +907,7 @@ pub(crate) fn declared(
     if keys.is_empty() {
         return Ok(writer);
     }
-    let mut stored = brew_native::Constraints::default();
+    let mut stored = brew_storage_native::Constraints::default();
     for key in keys {
         let columns = key
             .columns
@@ -933,7 +933,7 @@ pub(crate) const GATHER_ROWS: usize = 131_072;
 
 /// How many chunks a load instance holds before it encodes them into the stripe it is building.
 ///
-/// A stripe is [`brew_native::STRIPE_PARTS`] chunks, and an instance used to hold them all decoded
+/// A stripe is [`brew_storage_native::STRIPE_PARTS`] chunks, and an instance used to hold them all decoded
 /// until the stripe was full. Loading ClickBench `hits_0` at six threads on server2 peaked at about
 /// 1.03 GB that way and at about 0.89 GB feeding eight at a time, with the same file. Sixteen at a
 /// time peaked the same as eight. Eight keeps a batch big enough that spreading its columns over
@@ -943,13 +943,13 @@ pub(crate) const FEED_PARTS: usize = 8;
 /// The root of a file-backed initial insert.
 #[derive(Debug)]
 pub(crate) struct NativeSink {
-    pub(crate) writer: Mutex<Option<brew_native::Writer>>,
+    pub(crate) writer: Mutex<Option<brew_storage_native::Writer>>,
     /// Encodes a stripe as far as it can be without the writer, so that the lock is held for the
     /// dictionary merge and the write rather than the whole encode.
-    pub(crate) preparer: brew_native::Preparer,
+    pub(crate) preparer: brew_storage_native::Preparer,
     /// Merges a prepared stripe into the table's dictionaries one column lock at a time, so the
     /// writer's own lock is held only for the write.
-    pub(crate) merger: brew_native::Merger,
+    pub(crate) merger: brew_storage_native::Merger,
     /// The file being written, when it is not the database itself, and what gets renamed over the
     /// database at the end. `None` for an append, which writes the database in place and has
     /// nothing to rename: the bytes go past the catalog the committed generation points at, and
@@ -1001,7 +1001,7 @@ impl NativeSink {
         if place.held.len() == FEED_PARTS {
             self.feed(place)?;
         }
-        if place.fed.saturating_add(place.held.len()) == brew_native::STRIPE_PARTS {
+        if place.fed.saturating_add(place.held.len()) == brew_storage_native::STRIPE_PARTS {
             self.hand_over(place)?;
         }
         Ok(Progress::More)
@@ -1020,7 +1020,7 @@ impl NativeSink {
             std::fs::remove_file(&temporary).map_err(|error| Error::io(error.to_string()))?;
         }
         let profile = LoadProfile::begin(name.table.clone());
-        let writer = brew_native::Writer::create(&temporary, name.table.clone(), fields.clone())?
+        let writer = brew_storage_native::Writer::create(&temporary, name.table.clone(), fields.clone())?
             .with_profile(Arc::clone(&profile))
             .with_dictionary_cap(dictionary_budget(limit));
         let mut writer = declared(writer, clustering, &keys)?;
@@ -1050,7 +1050,7 @@ impl NativeSink {
         keys: Vec<Key>,
     ) -> Result<Self> {
         let profile = LoadProfile::begin(name.table.clone());
-        let writer = brew_native::Writer::open(target, name.table.clone(), fields.clone())?
+        let writer = brew_storage_native::Writer::open(target, name.table.clone(), fields.clone())?
             .with_profile(Arc::clone(&profile))
             .with_dictionary_cap(dictionary_budget(limit));
         let mut writer = declared(writer, clustering, &keys)?;
@@ -1072,7 +1072,7 @@ impl NativeSink {
     /// Runs `work` on the writer under its lock, charging the wait for the lock as a write wait.
     pub(crate) fn locked<T>(
         &self,
-        work: impl FnOnce(&mut brew_native::Writer) -> Result<T>,
+        work: impl FnOnce(&mut brew_storage_native::Writer) -> Result<T>,
     ) -> Result<T> {
         let waiting = Instant::now();
         let mut writer =

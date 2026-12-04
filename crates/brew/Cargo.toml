@@ -23,7 +23,7 @@ brew-parser-duckdb.workspace = true
 brew-optimizer.workspace = true
 brew-qc.workspace = true
 brew-vector.workspace = true
-brew-native.workspace = true
+brew-storage-native.workspace = true
 brew-arrow.workspace = true
 
 [features]
@@ -38,7 +38,7 @@ brew-exec.workspace = true
 
 brew-csv.workspace = true
 brew-functions.workspace = true
-brew-graph.workspace = true
+brew-storage-native.workspace = true
 brew-io.workspace = true
 brew-storage.workspace = true
 

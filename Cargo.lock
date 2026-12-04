@@ -65,15 +65,14 @@ dependencies = [
  "brew-exec",
  "brew-expr",
  "brew-functions",
- "brew-graph",
  "brew-io",
- "brew-native",
  "brew-optimizer",
  "brew-parser",
  "brew-parser-duckdb",
  "brew-plan",
  "brew-qc",
  "brew-storage",
+ "brew-storage-native",
  "brew-vector",
 ]
 
@@ -109,10 +108,10 @@ dependencies = [
  "brew-common",
  "brew-expr",
  "brew-functions",
- "brew-native",
  "brew-parser",
  "brew-pgtypes",
  "brew-storage",
+ "brew-storage-native",
  "brew-vector",
 ]
 
@@ -155,9 +154,7 @@ dependencies = [
  "brew-expr",
  "brew-formats",
  "brew-functions",
- "brew-graph",
  "brew-io",
- "brew-native",
  "brew-optimizer",
  "brew-parquet",
  "brew-parser",
@@ -167,6 +164,7 @@ dependencies = [
  "brew-plan",
  "brew-qc",
  "brew-storage",
+ "brew-storage-native",
  "brew-vector",
  "iana-time-zone",
 ]
@@ -182,15 +180,14 @@ dependencies = [
  "brew-expr",
  "brew-formats",
  "brew-functions",
- "brew-graph",
  "brew-io",
- "brew-native",
  "brew-optimizer",
  "brew-parquet",
  "brew-parser",
  "brew-parser-duckdb",
  "brew-plan",
  "brew-storage",
+ "brew-storage-native",
  "brew-vector",
 ]
 
@@ -273,30 +270,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "brew-graph"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-vector",
-]
-
-[[package]]
 name = "brew-io"
 version = "0.10.16"
 dependencies = [
  "brew-common",
-]
-
-[[package]]
-name = "brew-native"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-functions",
- "brew-graph",
- "brew-io",
- "brew-storage",
- "brew-vector",
 ]
 
 [[package]]
@@ -527,8 +504,8 @@ version = "0.10.16"
 dependencies = [
  "brew-common",
  "brew-expr",
+ "brew-functions",
  "brew-io",
- "brew-native",
  "brew-storage",
  "brew-vector",
 ]
@@ -1345,11 +1322,11 @@ dependencies = [
  "brew-exec",
  "brew-functions",
  "brew-io",
- "brew-native",
  "brew-parquet",
  "brew-parser",
  "brew-parser-duckdb",
  "brew-plan",
+ "brew-storage-native",
  "brew-vector",
 ]
 

@@ -75,9 +75,7 @@ brew-exec-vectorized = { version = "=0.10.16", path = "crates/brew-exec-vectoriz
 brew-expr = { version = "=0.10.16", path = "crates/brew-expr" }
 brew-formats = { version = "=0.10.16", path = "crates/brew-formats" }
 brew-functions = { version = "=0.10.16", path = "crates/brew-functions" }
-brew-graph = { version = "=0.10.16", path = "crates/brew-graph" }
 brew-io = { version = "=0.10.16", path = "crates/brew-io" }
-brew-native = { version = "=0.10.16", path = "crates/brew-native" }
 brew-optimizer = { version = "=0.10.16", path = "crates/brew-optimizer" }
 brew-parquet = { version = "=0.10.16", path = "crates/brew-parquet" }
 brew-parser = { version = "=0.10.16", path = "crates/brew-parser" }

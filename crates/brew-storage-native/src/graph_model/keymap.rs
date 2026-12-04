@@ -35,9 +35,9 @@ use std::sync::Arc;
 use brew_common::{Error, Result};
 use brew_vector::encoding::bitpack;
 
-use crate::bits::{Rank, nth_set};
-use crate::rid::{NO_PARENT, Rid};
-use crate::tail::{Held, Tail};
+use crate::graph_model::bits::{Rank, nth_set};
+use crate::graph_model::rid::{NO_PARENT, Rid};
+use crate::graph_model::tail::{Held, Tail};
 
 /// How dense a range has to be before the bitmap form beats the sorted form.
 ///

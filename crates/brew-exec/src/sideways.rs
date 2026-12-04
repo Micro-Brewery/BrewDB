@@ -72,8 +72,8 @@ use std::sync::{Arc, OnceLock};
 
 use brew_common::bounds::{Bound, Op};
 use brew_common::{LogicalType, Result, SessionTimeZone};
-use brew_graph::link::Form;
-use brew_graph::{Adjacency, KeyMap, Link, PART_ROWS, Pushed, Rids, Spans};
+use brew_storage_native::graph_model::link::Form;
+use brew_storage_native::graph_model::{Adjacency, KeyMap, Link, PART_ROWS, Pushed, Rids, Spans};
 use brew_common::metrics::Reduced;
 use brew_plan::{BuildSide, ColumnBinding, Expr, ExprRef, JoinKind, NodeRef, Plan};
 use brew_storage::{Blocked, Range};
@@ -753,7 +753,7 @@ fn marked(rows: usize, mut word_of: impl FnMut(usize, usize) -> u64) -> Kept {
 /// It is only made where the key the build side is hashed on is the parent's stored key column and
 /// the driving column is the child's stored link column, both read as they are with nothing
 /// computed over them. [`crate::build`] checks that, and the link it takes has already been checked
-/// against the parent's generation by [`brew_native::graph::stored_link`].
+/// against the parent's generation by [`brew_storage_native::graph::stored_link`].
 ///
 /// The key map and the link are read out of the file the first time a build side asks for them
 /// rather than when the join is built. Reading one is a checksum and a decode of the whole section,
@@ -789,10 +789,10 @@ pub(crate) struct Exact {
 #[derive(Debug)]
 pub(crate) struct Stored {
     /// The parent's file and the column its key map is over.
-    pub(crate) parent: brew_native::Reader,
+    pub(crate) parent: brew_storage_native::Reader,
     pub(crate) column: usize,
     /// The driving table's file and the edge its link is stored under, when it is one file.
-    pub(crate) child: Option<(brew_native::Reader, brew_native::graph::Edge)>,
+    pub(crate) child: Option<(brew_storage_native::Reader, brew_storage_native::graph::Edge)>,
 }
 
 impl Exact {
@@ -849,7 +849,7 @@ impl Exact {
 
     /// The key map of a driving table's own unique column, read out of the file when the keys a
     /// reduction kept first ask, which turns those keys straight into the rows that hold them.
-    pub(crate) fn own(table: brew_native::Reader, column: usize) -> Self {
+    pub(crate) fn own(table: brew_storage_native::Reader, column: usize) -> Self {
         Self { own: true, ..Self::stored(Stored { parent: table, column, child: None }) }
     }
 
@@ -876,7 +876,7 @@ impl Exact {
         self.keys
             .get_or_init(|| {
                 let stored = self.stored.as_ref()?;
-                brew_native::graph::shared_key_map(&stored.parent, stored.column)
+                brew_storage_native::graph::shared_key_map(&stored.parent, stored.column)
             })
             .as_deref()
     }
@@ -902,7 +902,7 @@ impl Exact {
             .get_or_init(|| {
                 let stored = self.stored.as_ref()?;
                 let (child, edge) = stored.child.as_ref()?;
-                brew_native::graph::shared_adjacency(child, &stored.parent, edge)
+                brew_storage_native::graph::shared_adjacency(child, &stored.parent, edge)
             })
             .as_deref()
     }
@@ -912,7 +912,7 @@ impl Exact {
         let form = self.form.get_or_init(|| {
             let Some(stored) = self.stored.as_ref() else { return self.link().map(Link::form) };
             let (child, edge) = stored.child.as_ref()?;
-            brew_native::graph::stored_link_counts(child, &stored.parent, edge)
+            brew_storage_native::graph::stored_link_counts(child, &stored.parent, edge)
                 .map(|counts| counts.form)
         });
         *form == Some(Form::Monotone)
@@ -923,7 +923,7 @@ impl Exact {
             .get_or_init(|| {
                 let stored = self.stored.as_ref()?;
                 let (child, edge) = stored.child.as_ref()?;
-                brew_native::graph::shared_link(child, &stored.parent, edge)
+                brew_storage_native::graph::shared_link(child, &stored.parent, edge)
             })
             .as_deref()
     }
@@ -2197,7 +2197,7 @@ mod tests {
     use brew_storage::Blocked;
     use brew_vector::{Chunk, Validity, Vector};
 
-    use brew_graph::{Adjacency, KeyMap, Link};
+    use brew_storage_native::graph_model::{Adjacency, KeyMap, Link};
 
     use super::{
         Across, Exact, Extremes, Found, Keyed, SMALL, Schema, Sideways, beneath, found_for, hash,

@@ -15,7 +15,7 @@
 
 use brew_common::{LogicalType, Result, Value};
 use brew_storage::index::{Hit, Run, RunWriter, normalize};
-use brew_native::{Reader, section};
+use brew_storage_native::{Reader, section};
 
 use crate::gone::Gone;
 use crate::keys::{Encoded, Key, int_block};
@@ -220,7 +220,7 @@ fn covered(head: &[u8], columns: &[usize]) -> Option<u64> {
 }
 
 /// Whether the table `reader` reads has a run for the key over `columns` that covers enough of its
-/// rows to not be written again: three quarters, the share `brew_native::postings` keeps too.
+/// rows to not be written again: three quarters, the share `brew_storage_native::postings` keeps too.
 #[must_use]
 pub fn current(reader: &Reader, columns: &[usize]) -> bool {
     let Some(held) = section_of(reader, columns) else { return false };

@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 use brew_common::{Error, Result};
 
-use crate::keymap::{Form, KeyMap, Observed};
-use crate::tail::Held;
+use crate::graph_model::keymap::{Form, KeyMap, Observed};
+use crate::graph_model::tail::Held;
 
 /// Bytes of fixed header at the front of a key map payload.
 ///

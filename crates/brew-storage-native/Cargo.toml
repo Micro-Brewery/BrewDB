@@ -1,6 +1,6 @@
 [package]
 name = "brew-storage-native"
-description = "Native columnar storage engine implementing brew-storage's StorageEngine and TableStorage contracts."
+description = "Native single-file columnar storage engine, graph links, and StorageEngine/TableStorage implementation."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,8 +17,8 @@ brew-common.workspace = true
 brew-io.workspace = true
 brew-vector.workspace = true
 brew-expr.workspace = true
+brew-functions.workspace = true
 brew-storage.workspace = true
-brew-native.workspace = true
 
 [lints]
 workspace = true

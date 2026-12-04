@@ -36,7 +36,7 @@
 
 use std::path::Path;
 
-use brew_native::{ColumnLayout, Layout, Reader};
+use brew_storage_native::{ColumnLayout, Layout, Reader};
 
 /// Prints the layout of every file named on the command line.
 pub(crate) fn run(args: &[String]) -> Result<(), String> {

@@ -14,7 +14,7 @@ use crate::system::{
 use crate::table::Table;
 use crate::trigger::Trigger;
 use crate::view::View;
-use brew_native::Reader as NativeReader;
+use brew_storage_native::Reader as NativeReader;
 
 use crate::mirror::{FileStamp, MIRROR_CATALOG, Mirror};
 
@@ -915,7 +915,7 @@ impl Catalog {
     /// # Errors
     ///
     /// If its name is already used by a table or another view.
-    pub fn create_native_view(&mut self, view: &brew_native::ViewEntry) -> Result<()> {
+    pub fn create_native_view(&mut self, view: &brew_storage_native::ViewEntry) -> Result<()> {
         let database = self.default_catalog.clone();
         self.create_native_view_in(&database, view)
     }
@@ -928,7 +928,7 @@ impl Catalog {
     pub fn create_native_view_in(
         &mut self,
         database: &str,
-        view: &brew_native::ViewEntry,
+        view: &brew_storage_native::ViewEntry,
     ) -> Result<()> {
         let name = QualifiedName::new(database, DEFAULT_SCHEMA, view.name.clone());
         self.create_view(View::new(

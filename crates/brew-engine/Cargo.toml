@@ -15,7 +15,7 @@ readme.workspace = true
 [dependencies]
 brew-expr.workspace = true
 brew-common.workspace = true
-brew-graph.workspace = true
+brew-storage-native.workspace = true
 brew-parser.workspace = true
 brew-parser-duckdb.workspace = true
 brew-parser-pg.workspace = true
@@ -31,7 +31,6 @@ brew-formats.workspace = true
 brew-storage.workspace = true
 brew-vector.workspace = true
 brew-pgtypes.workspace = true
-brew-native.workspace = true
 brew-arrow.workspace = true
 brew-io.workspace = true
 brew-parquet.workspace = true
