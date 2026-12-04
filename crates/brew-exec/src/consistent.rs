@@ -92,11 +92,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use brew_catalog::Table;
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Value};
-use brew_execution::{Lease, Morsel, Progress};
+use brew_execution_common::GlobalSourceState;
+use brew_execution_common::legacy::Sink;
+use brew_execution_common::{Lease, Morsel, Progress};
 use brew_functions_aggregate::aggregate::Accumulator;
 use brew_metrics::{Counters, KeySets};
-use brew_physical_plan::GlobalSourceState;
-use brew_physical_plan::legacy::Sink;
 use brew_plan::Reducer;
 use brew_vector::{Chunk, Selection, Vector};
 

@@ -12,8 +12,8 @@ use std::path::Path;
 
 use crate::source::{collect, names, without_comment, without_strings};
 
-const POLICY_FREE_CRATES: [&str; 5] =
-    ["brew-plan", "brew-optimizer", "brew-physical-plan", "brew-physical-planner", "brew-exec"];
+const POLICY_FREE_CRATES: [&str; 4] =
+    ["brew-plan", "brew-optimizer", "brew-execution-common", "brew-exec"];
 const POLICY_TYPES: [&str; 2] = ["Dialect", "Semantics"];
 
 pub(crate) fn check(root: &Path) -> Result<(), String> {

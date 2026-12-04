@@ -53,13 +53,13 @@ use std::sync::Arc;
 
 use brew_catalog::{Catalog, CodedRows, Parent, QualifiedName, Table};
 use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result, Rule, Session, Value};
-use brew_execution::{BufferId, PipelineId};
+use brew_execution_common::{BufferId, PipelineId};
+use brew_execution_common::{GlobalOperatorState, GlobalSinkState, GlobalSourceState};
+use brew_execution_common::{Pipeline, Watched, root, root_in_order};
 use brew_functions::TableFunction;
 use brew_functions_aggregate::Accumulator;
 use brew_metrics::{Counters, Driver, Report};
 use brew_parquet::{Bound, Op};
-use brew_physical_plan::{GlobalOperatorState, GlobalSinkState, GlobalSourceState};
-use brew_pipeline::{Pipeline, Watched, root, root_in_order};
 use brew_plan::{
     BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef,
     PipelineRef, Plan, ROOT, Shape, Slice, seams_of,
@@ -114,7 +114,7 @@ use crate::typenames::typenames;
 use crate::unnest::LateralUnnest;
 use crate::window::{Window, Written};
 use crate::writemetrics::{codec_metrics, statement_metrics, write_metrics};
-use brew_physical_plan::{Prepared, Scratch};
+use brew_execution_common::{Prepared, Scratch};
 
 /// Builds the pipelines for a plan's root, for a query nothing will stop.
 ///
@@ -207,7 +207,7 @@ pub fn build_measured<'a>(
 pub fn build_execution<'a>(
     plan: &'a Plan,
     catalog: &'a Catalog,
-    execution: brew_execution::Execution<'_>,
+    execution: brew_execution_common::Execution<'_>,
     seams: &Settings,
     report: &Report,
 ) -> Result<Query<'a>> {
@@ -3674,13 +3674,13 @@ impl<'a> Building<'a, '_> {
                     )?
                     .watched(counters.clone());
                     let schema = scan.schema().clone();
-                    let operator = Arc::new(brew_physical_plan::Scan {
+                    let operator = Arc::new(brew_execution_common::Scan {
                         output: schema.clone(),
-                        binding: brew_physical_plan::SourceBinding {
-                            source: brew_physical_plan::SourceId(0),
+                        binding: brew_execution_common::SourceBinding {
+                            source: brew_execution_common::SourceId(0),
                             columns: crate::source::scan_columns(table, schema.fields())?,
                         },
-                        table: brew_physical_plan::TableReference {
+                        table: brew_execution_common::TableReference {
                             catalog: plan.string(database).to_owned(),
                             schema: plan.string(schema_name).to_owned(),
                             table: plan.string(table_name).to_owned(),
@@ -3690,9 +3690,10 @@ impl<'a> Building<'a, '_> {
                         needles: vec![],
                         predicate: None,
                     });
-                    let cursor: Box<dyn brew_physical_plan::ScanCursor + 'a> = Box::new(scan);
+                    let cursor: Box<dyn brew_execution_common::ScanCursor + 'a> = Box::new(scan);
                     let state = operator.prepare_source_state(cursor);
-                    Segment::new(brew_pipeline::watch_source(state, counters), schema).reads()
+                    Segment::new(brew_execution_common::watch_source(state, counters), schema)
+                        .reads()
                 }
             } else if matched_relation.is::<logical::Dummy>() {
                 {
@@ -3933,7 +3934,7 @@ impl<'a> Building<'a, '_> {
                         marks,
                     )?;
                     let counters = self.watch(reference, id, pipeline, "Filter", None);
-                    below.then(brew_pipeline::watch_stream(filter, counters), schema)
+                    below.then(brew_execution_common::watch_stream(filter, counters), schema)
                 }
             } else if let Some(logical::Project { input, index, exprs, names }) =
                 matched_relation.downcast_ref::<logical::Project>().copied()
@@ -3962,7 +3963,7 @@ impl<'a> Building<'a, '_> {
                         self.session,
                     )?;
                     let counters = self.watch(reference, id, pipeline, "Project", None);
-                    below.then(brew_pipeline::watch_stream(project, counters), schema)
+                    below.then(brew_execution_common::watch_stream(project, counters), schema)
                 }
             } else if let Some(logical::Aggregate { input, index, groups, aggregates }) =
                 matched_relation.downcast_ref::<logical::Aggregate>().copied()

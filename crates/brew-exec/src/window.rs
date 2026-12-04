@@ -40,7 +40,8 @@ use brew_common::{
     Error, Field, FrameOffsets, FunctionRules, LogicalType, Memory, Reservation, Result, Session,
     SqlState, TieOrder, Value,
 };
-use brew_execution::{Lease, Progress};
+use brew_execution_common::legacy::Sink;
+use brew_execution_common::{Lease, Progress};
 use brew_expr::function::{BoundFunction, WindowPosition};
 use brew_functions::resolve;
 use brew_functions_aggregate::Accumulator;
@@ -48,7 +49,6 @@ use brew_functions_window::{
     kind::{Kind, Looks, Picks, Ranking},
     ordered::{FramePosition, Placement, ShiftTarget},
 };
-use brew_physical_plan::legacy::Sink;
 use brew_plan::{
     ColumnBinding, Expr, ExprRef, Plan, Slice, SortKey, WindowBound, WindowExclude, WindowFrame,
     WindowUnit,
@@ -60,7 +60,7 @@ use crate::rows;
 use crate::schema::Schema;
 use crate::sort::{Arrival, Place, compare};
 use crate::ties::{self, Leading};
-use brew_physical_plan::{Prepared, Scratch};
+use brew_execution_common::{Prepared, Scratch};
 
 /// What a call reads to answer, which is five entirely different things.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -580,7 +580,7 @@ impl Sink for Window {
         }
     }
 
-    fn at(&self, morsel: &brew_execution::Morsel, local: &mut Gathered) -> Result<()> {
+    fn at(&self, morsel: &brew_execution_common::Morsel, local: &mut Gathered) -> Result<()> {
         local.place.start(morsel.index());
         Ok(())
     }

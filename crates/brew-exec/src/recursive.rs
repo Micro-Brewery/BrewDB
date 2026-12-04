@@ -34,10 +34,10 @@
 use std::sync::{Arc, Mutex};
 
 use brew_common::{Error, LogicalType, Reservation, Result, Value};
-use brew_execution::{Lease, Progress};
+use brew_execution_common::legacy::Sink;
+use brew_execution_common::{Lease, Progress};
 use brew_functions_aggregate::Accumulator;
 use brew_metrics::Report;
-use brew_physical_plan::legacy::Sink;
 use brew_vector::Chunk;
 
 use crate::buffer::Buffered;

@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
 
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Stage, Value, stage};
-use brew_execution::Lease;
+use brew_execution_common::Lease;
 use brew_functions_aggregate::Accumulator;
 use brew_vector::{Chunk, Vector};
 

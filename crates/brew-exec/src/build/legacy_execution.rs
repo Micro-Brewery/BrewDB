@@ -4,9 +4,8 @@
 //! families gain physical plans; it contains no separate batch algorithms.
 
 use super::*;
-use brew_physical_plan::{
-    Boundedness, Filter, FilterMode, InputBindings, PrepareContext, Project, Properties,
-};
+use brew_execution_common::{Boundedness, InputBindings, PrepareContext, Properties};
+use brew_execution_common::{Filter, FilterMode, Project};
 
 pub(super) fn filter(
     plan: &Plan,

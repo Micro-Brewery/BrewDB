@@ -166,7 +166,7 @@ impl Config {
     }
 
     /// Whether a query borrows only the cores sitting idle, rather than as many threads as the
-    /// setting allows. On unless turned off. See `brew_execution::Pool::yielding` for why.
+    /// setting allows. On unless turned off. See `brew_execution_common::Pool::yielding` for why.
     #[must_use]
     pub fn yielding(&self) -> bool {
         self.yielding

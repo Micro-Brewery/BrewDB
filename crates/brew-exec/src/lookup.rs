@@ -59,7 +59,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use brew_common::{Cancel, Error, LogicalType, Result};
-use brew_execution::Lease;
+use brew_execution_common::Lease;
 use brew_vector::{Data, Form, Vector};
 
 use crate::pairs::in_parallel;
@@ -983,7 +983,7 @@ fn column(values: &[Option<i32>]) -> Vector {
 #[cfg(test)]
 mod tests {
     use brew_common::Cancel;
-    use brew_execution::{Lease, Pool};
+    use brew_execution_common::{Lease, Pool};
 
     use super::{Lookup, MISS, SPLIT, Scratch, column, deal, part_of, split_into};
 

@@ -40,7 +40,7 @@ use std::time::Instant;
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::bounds::Bound;
 use brew_common::{Cancel, LogicalType, Result, Value};
-use brew_execution::Progress;
+use brew_execution_common::Progress;
 use brew_plan::{NodeRef, Plan};
 use brew_qc_gen::{Known, Out, Query};
 use brew_qc_pipe::{Graph, Source, Stage};
@@ -256,7 +256,7 @@ pub struct Under<'a> {
     /// The catalog.
     pub catalog: &'a Catalog,
     /// The common statement identity, token, semantic inputs and resource borrow.
-    pub execution: brew_execution::Execution<'a>,
+    pub execution: brew_execution_common::Execution<'a>,
     /// The seam settings.
     pub seams: &'a brew_seam::Settings,
 }

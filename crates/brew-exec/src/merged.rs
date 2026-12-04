@@ -36,8 +36,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use brew_common::{Error, LogicalType, Result, Value};
-use brew_execution::{Morsel, Progress};
-use brew_physical_plan::GlobalSourceState;
+use brew_execution_common::GlobalSourceState;
+use brew_execution_common::{Morsel, Progress};
 use brew_vector::{Assembly, Chunk, Data, StringColumn, VECTOR_SIZE, Vector};
 
 use crate::runs::{Reader, Runs};
@@ -824,7 +824,7 @@ mod tests {
     #[test]
     fn a_sort_that_has_not_finished_says_so_rather_than_answering_nothing() {
         let sorted = Sorted::new();
-        let mut morsel = brew_execution::Morsel::new(0, 0, 1);
+        let mut morsel = brew_execution_common::Morsel::new(0, 0, 1);
         let mut out = Chunk::empty(&[]);
         let why = sorted.read(&mut morsel, &mut out).expect_err("nothing was handed over");
         assert!(why.to_string().contains("read before it finished"), "{why}");

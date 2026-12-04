@@ -3,11 +3,9 @@
 use super::*;
 use brew_catalog::Table;
 use brew_common::Field;
-use brew_physical_plan::{
-    ExecutionCapabilities, OperatorStates, PhysicalPlan, PrepareContext, SourceBinding, SourceId,
-    TableReference,
-};
-use brew_physical_planner::{PlanAttempt, SourceResolver};
+use brew_execution_common::{ExecutionCapabilities, OperatorStates, PrepareContext};
+use brew_execution_common::{PhysicalPlan, SourceBinding, SourceId, TableReference};
+use brew_execution_common::{PlanAttempt, SourceResolver};
 
 struct CatalogSources<'a> {
     catalog: &'a Catalog,
@@ -35,7 +33,7 @@ impl<'a> Building<'a, '_> {
             return Ok(None);
         }
         let mut sources = CatalogSources { catalog: self.catalog, tables: Vec::new() };
-        match brew_physical_planner::plan(self.plan, reference, &mut sources)? {
+        match brew_execution_common::plan_physical(self.plan, reference, &mut sources)? {
             PlanAttempt::Planned(physical) => {
                 let segment = self.prepare_plan(&physical, &sources)?;
                 #[cfg(test)]
@@ -141,7 +139,7 @@ impl<'a> Building<'a, '_> {
                     OperatorStates { source: Some(source), .. },
                     None,
                 ) => Segment::new(
-                    brew_pipeline::watch_source(source, counters.expect("source counters")),
+                    brew_execution_common::watch_source(source, counters.expect("source counters")),
                     operator.output().clone(),
                 )
                 .reads(),
@@ -150,7 +148,7 @@ impl<'a> Building<'a, '_> {
                     OperatorStates { stream: Some(stream), .. },
                     Some(below),
                 ) => below.then(
-                    brew_pipeline::watch_stream(stream, counters.expect("stream counters")),
+                    brew_execution_common::watch_stream(stream, counters.expect("stream counters")),
                     operator.output().clone(),
                 ),
                 (
@@ -192,7 +190,7 @@ pub fn explain(plan: &Plan, catalog: &Catalog) -> Result<String> {
         out: &mut String,
     ) -> Result<()> {
         use std::fmt::Write as _;
-        match brew_physical_planner::plan(plan, at, sources)? {
+        match brew_execution_common::plan_physical(plan, at, sources)? {
             PlanAttempt::Planned(physical) => out.push_str(&physical.explain()),
             PlanAttempt::Legacy { root, reason } => {
                 let _ = writeln!(
@@ -214,7 +212,7 @@ pub fn explain(plan: &Plan, catalog: &Catalog) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use brew_physical_plan::{Operator, PhysicalOperator};
+    use brew_execution_common::{Operator, PhysicalOperator};
     use brew_plan as logical;
 
     use std::cell::RefCell;
@@ -265,8 +263,9 @@ mod tests {
             actual.sort_unstable();
             expected.sort_unstable();
             assert_eq!(actual, expected, "execution must consume physical planning: {text}");
-            let chunks =
-                query.collect(&Cancel::new(), &brew_execution::Pool::default()).expect("execution");
+            let chunks = query
+                .collect(&Cancel::new(), &brew_execution_common::Pool::default())
+                .expect("execution");
             assert_eq!(chunks.iter().map(|chunk| chunk.len()).sum::<usize>(), expected_rows);
         }
     }
@@ -274,7 +273,7 @@ mod tests {
     struct TakeFirst {
         input: usize,
         output: Schema,
-        provided: brew_physical_plan::Properties,
+        provided: brew_execution_common::Properties,
         capabilities: Option<ExecutionCapabilities>,
     }
 
@@ -298,13 +297,13 @@ mod tests {
         fn schema(&self) -> &Schema {
             &self.output
         }
-        fn properties(&self) -> brew_physical_plan::Properties {
+        fn properties(&self) -> brew_execution_common::Properties {
             self.provided
         }
         fn expressions(&self) -> &[ExprRef] {
             &[]
         }
-        fn validate(&self, context: &brew_physical_plan::OperatorContext<'_>) -> Result<()> {
+        fn validate(&self, context: &brew_execution_common::OperatorContext<'_>) -> Result<()> {
             let input = context.input(self.input)?;
             if input.output() != &self.output || input.node.properties() != self.provided {
                 return Err(Error::internal("TakeFirst input layout or properties changed"));
@@ -314,7 +313,7 @@ mod tests {
         fn with_new_inputs(
             &self,
             inputs: &[usize],
-            context: &brew_physical_plan::OperatorContext<'_>,
+            context: &brew_execution_common::OperatorContext<'_>,
         ) -> Result<Arc<dyn PhysicalOperator>> {
             let [input] = inputs else {
                 return Err(Error::internal("TakeFirst requires one input"));
@@ -330,7 +329,7 @@ mod tests {
         fn with_new_expressions(
             &self,
             roots: &[ExprRef],
-            context: &brew_physical_plan::OperatorContext<'_>,
+            context: &brew_execution_common::OperatorContext<'_>,
         ) -> Result<Arc<dyn PhysicalOperator>> {
             if !roots.is_empty() {
                 return Err(Error::internal("TakeFirst owns no expressions"));
@@ -349,8 +348,8 @@ mod tests {
     }
 
     impl GlobalOperatorState for TakeFirstState {
-        fn local_state(&self) -> brew_physical_plan::OperatorState {
-            brew_physical_plan::OperatorState::new(())
+        fn local_state(&self) -> brew_execution_common::OperatorState {
+            brew_execution_common::OperatorState::new(())
         }
         fn parallel(&self) -> bool {
             false
@@ -361,7 +360,7 @@ mod tests {
         fn row_weight(&self) -> usize {
             0
         }
-        fn prepare_once(&self, _: &brew_execution::Lease<'_>) -> Result<()> {
+        fn prepare_once(&self, _: &brew_execution_common::Lease<'_>) -> Result<()> {
             Ok(())
         }
         fn drains_once(&self) -> bool {
@@ -369,23 +368,23 @@ mod tests {
         }
         fn drain_once(
             &self,
-            _: &mut dyn FnMut(&mut Chunk) -> Result<brew_execution::Progress>,
+            _: &mut dyn FnMut(&mut Chunk) -> Result<brew_execution_common::Progress>,
         ) -> Result<()> {
             Ok(())
         }
         fn push_state(
             &self,
             chunk: &mut Chunk,
-            local: &mut brew_physical_plan::OperatorState,
-        ) -> Result<brew_execution::Progress> {
+            local: &mut brew_execution_common::OperatorState,
+        ) -> Result<brew_execution_common::Progress> {
             local.downcast_mut::<()>()?;
             self.operator.execute(chunk)
         }
     }
     impl TakeFirst {
-        fn execute(&self, chunk: &mut Chunk) -> Result<brew_execution::Progress> {
+        fn execute(&self, chunk: &mut Chunk) -> Result<brew_execution_common::Progress> {
             *chunk = chunk.clone().select(&brew_vector::Selection::identity(chunk.len().min(1)))?;
-            Ok(brew_execution::Progress::Done)
+            Ok(brew_execution_common::Progress::Done)
         }
     }
 
@@ -403,7 +402,8 @@ mod tests {
             .append_rows(&[vec![Value::Integer(7)], vec![Value::Integer(9)]])?;
         let mut sources = CatalogSources { catalog: &catalog, tables: vec![] };
         let input = plan.node(plan.root()).inputs().next().expect("limit input");
-        let PlanAttempt::Planned(scan) = brew_physical_planner::plan(&plan, input, &mut sources)?
+        let PlanAttempt::Planned(scan) =
+            brew_execution_common::plan_physical(&plan, input, &mut sources)?
         else {
             panic!("stored scan");
         };
@@ -472,7 +472,7 @@ mod tests {
             let (sink, reader) = root_in_order(BufferId(0), None);
             building.close(segment, ROOT, Arc::new(sink));
             let query = Query::new(building.done, building.drivers, Some(reader), schema)?;
-            let chunks = query.collect(&cancel, &brew_execution::Pool::default())?;
+            let chunks = query.collect(&cancel, &brew_execution_common::Pool::default())?;
             let mut values = vec![];
             for chunk in chunks {
                 for row in 0..chunk.len() {
@@ -531,7 +531,8 @@ mod tests {
             .expect("rows");
         let mut sources = CatalogSources { catalog: &catalog, tables: vec![] };
         let PlanAttempt::Planned(physical) =
-            brew_physical_planner::plan(&plan, plan.root(), &mut sources).expect("physical plan")
+            brew_execution_common::plan_physical(&plan, plan.root(), &mut sources)
+                .expect("physical plan")
         else {
             panic!("supported operators");
         };

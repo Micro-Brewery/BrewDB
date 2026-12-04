@@ -7,16 +7,16 @@
 //! a path that picks nothing.
 
 use brew_common::{Cancel, Error, LogicalType, Result, Session, Value};
-use brew_execution::Progress;
+use brew_execution_common::Progress;
+use brew_execution_common::legacy::Stream;
 use brew_functions::{TableFunction, json_walk_fields};
 use brew_kernels::json::{Entry, entries};
-use brew_physical_plan::legacy::Stream;
 use brew_plan::{ExprRef, Plan, Slice};
 use brew_vector::{Chunk, VECTOR_SIZE};
 
 use crate::rows;
 use crate::schema::Schema;
-use brew_physical_plan::{Prepared, Scratch};
+use brew_execution_common::{Prepared, Scratch};
 
 /// The document and the path one row walks.
 type Call = (String, Option<String>);

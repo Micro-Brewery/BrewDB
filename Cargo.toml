@@ -61,7 +61,7 @@ libmimalloc-sys = { version = "0.1", default-features = false, features = ["v2",
 memchr = "2.7.6"
 brew = { version = "=0.10.16", path = "crates/brew" }
 brew-engine = { version = "=0.10.16", path = "crates/brew-engine" }
-brew-execution = { version = "=0.10.16", path = "crates/brew-execution" }
+brew-execution-common = { version = "=0.10.16", path = "crates/brew-execution-common" }
 brew-arrow = { version = "=0.10.16", path = "crates/brew-arrow" }
 brew-bind = { version = "=0.10.16", path = "crates/brew-bind" }
 brew-c-api = { version = "=0.10.16", path = "crates/brew-c-api" }
@@ -93,13 +93,10 @@ brew-native = { version = "=0.10.16", path = "crates/brew-native" }
 brew-optimizer = { version = "=0.10.16", path = "crates/brew-optimizer" }
 brew-parquet = { version = "=0.10.16", path = "crates/brew-parquet" }
 brew-parser = { version = "=0.10.16", path = "crates/brew-parser" }
-brew-pipeline = { version = "=0.10.16", path = "crates/brew-pipeline" }
 brew-pgwire = { version = "=0.10.16", path = "crates/brew-pgwire" }
 brew-pgtypes = { version = "=0.10.16", path = "crates/brew-pgtypes" }
 brew-pgparser = { version = "=0.10.16", path = "crates/brew-pgparser" }
 brew-plan = { version = "=0.10.16", path = "crates/brew-plan" }
-brew-physical-plan = { version = "=0.10.16", path = "crates/brew-physical-plan" }
-brew-physical-planner = { version = "=0.10.16", path = "crates/brew-physical-planner" }
 brew-server = { version = "=0.10.16", path = "crates/brew-server" }
 brew-qc-ir = { version = "=0.10.16", path = "crates/brew-qc-ir" }
 brew-qc-interp = { version = "=0.10.16", path = "crates/brew-qc-interp" }
