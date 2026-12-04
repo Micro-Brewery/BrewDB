@@ -44,8 +44,8 @@ use brew_execution_common::legacy::Sink;
 use brew_execution_common::{Lease, Progress};
 use brew_expr::function::{BoundFunction, WindowPosition};
 use brew_functions::resolve;
-use brew_functions_aggregate::Accumulator;
-use brew_functions_window::{
+use brew_functions::aggregate::Accumulator;
+use brew_functions::window::{
     kind::{Kind, Looks, Picks, Ranking},
     ordered::{FramePosition, Placement, ShiftTarget},
 };
@@ -395,7 +395,7 @@ impl Window {
                             .collect(),
                         returns: plan.expr_type(expr).clone(),
                     };
-                    function = brew_functions_window::builtin_functions()?
+                    function = brew_functions::window::builtin_functions()?
                         .bind_window(written, &signature)?;
                 }
                 let selected = function
@@ -486,7 +486,7 @@ impl Window {
     /// Whether two rows belong to the same partition.
     fn same_partition(&self, left: &Windowed, right: &Windowed) -> Result<bool> {
         for at in 0..self.partitions {
-            if brew_functions_common::order_with_nulls(&left.0[at], &right.0[at], false)?
+            if brew_functions::common::order_with_nulls(&left.0[at], &right.0[at], false)?
                 != Ordering::Equal
             {
                 return Ok(false);
@@ -502,7 +502,7 @@ impl Window {
     fn peers(&self, left: &Windowed, right: &Windowed) -> Result<bool> {
         for at in 0..self.order.len() {
             let at = self.partitions + at;
-            if brew_functions_common::order_with_nulls(&left.0[at], &right.0[at], false)?
+            if brew_functions::common::order_with_nulls(&left.0[at], &right.0[at], false)?
                 != Ordering::Equal
             {
                 return Ok(false);
@@ -936,8 +936,8 @@ impl Window {
             return Err(Error::out_of_range(format!("Invalid RANGE {end} value")));
         }
         let args = [
-            brew_functions_common::cast_value(key, &moved.key, false)?,
-            brew_functions_common::cast_value(offset, &moved.offset, false)?,
+            brew_functions::common::cast_value(key, &moved.key, false)?,
+            brew_functions::common::cast_value(offset, &moved.offset, false)?,
         ];
         // A clock only holds a day, so a distance can ask for a place outside one, and then the
         // answer the arithmetic gives is not the place the frame wants. The reference binary holds
@@ -953,10 +953,10 @@ impl Window {
         // was taken from that order to begin with.
         let written = if after { self.frame.end } else { self.frame.start };
         let back = matches!(written, WindowBound::Preceding(_));
-        if brew_kernels::came_round(&args[0], &args[1], moved.name == "-") {
+        if brew_functions::kernels::came_round(&args[0], &args[1], moved.name == "-") {
             return Ok(if back { 0 } else { rows.len() });
         }
-        let wanted = brew_kernels::call_values(moved.name, &args, &moved.returns, None)?;
+        let wanted = brew_functions::kernels::call_values(moved.name, &args, &moved.returns, None)?;
         // The arithmetic can answer in a wider type than the key it was handed, and a date key with
         // an interval distance is that case: `DATE + INTERVAL` is a timestamp in both engines, so
         // the place being looked for is a timestamp while every key in the partition is a date. The
@@ -974,7 +974,7 @@ impl Window {
             let here = &rows[middle].0[self.partitions];
             let cast;
             let held = if widened {
-                cast = brew_functions_common::cast_value(here, &moved.returns, false)?;
+                cast = brew_functions::common::cast_value(here, &moved.returns, false)?;
                 &cast
             } else {
                 here
@@ -1038,14 +1038,14 @@ impl Window {
             sub = !sub;
             less = !less;
         }
-        brew_kernels::in_range(key, key, offset, sub, less)?;
+        brew_functions::kernels::in_range(key, key, offset, sub, less)?;
         let mut failed = None;
         let mut inside = |row: &Windowed| {
             let here = &row.0[self.partitions];
             if failed.is_some() {
                 return false;
             }
-            match brew_kernels::in_range(here, key, offset, sub, less) {
+            match brew_functions::kernels::in_range(here, key, offset, sub, less) {
                 Ok(inside) => inside,
                 Err(error) => {
                     failed = Some(error);
@@ -1225,7 +1225,7 @@ impl Window {
         frame: std::ops::Range<usize>,
     ) -> Result<Value> {
         let count = (pick == Picks::Nth).then(|| &rows[at].0[call.args_at + 1]);
-        brew_functions_window::value::picked(
+        brew_functions::window::value::picked(
             pick,
             count,
             self.functions,
@@ -1255,12 +1255,12 @@ impl Window {
     fn filling(&self, call: &Call, rows: &[Windowed]) -> Result<Vec<Value>> {
         let sorted = if call.order.is_empty() { self.partitions } else { call.order_at };
         let walk: Vec<usize> = reading(call, rows, 0..rows.len())?.collect();
-        brew_functions_window::fill::fill(
+        brew_functions::window::fill::fill(
             rows.len(),
             &walk,
             &call.returns,
             |row| &rows[row].0[call.args_at],
-            |row| brew_functions_window::fill::placement(&rows[row].0[sorted]),
+            |row| brew_functions::window::fill::placement(&rows[row].0[sorted]),
         )
     }
 
@@ -1324,7 +1324,7 @@ fn ranked(
         Ranking::Ntile => Some(&rows[at].0[call.args_at]),
         _ => None,
     };
-    brew_functions_window::ranking::ranked(ranking, position, argument)
+    brew_functions::window::ranking::ranked(ranking, position, argument)
 }
 
 fn placed(
@@ -1385,7 +1385,7 @@ impl Window {
             Ranking::Ntile => Some(&rows[at].0[call.args_at]),
             _ => None,
         };
-        brew_functions_window::ordered::ranked(
+        brew_functions::window::ordered::ranked(
             ranking,
             position,
             call.leads && call.order.len() == self.order.len(),
@@ -1412,10 +1412,10 @@ impl Window {
 /// type when the call was bound.
 fn shifted(look: Looks, call: &Call, rows: &[Windowed], at: usize) -> Result<Value> {
     let held = &rows[at].0[call.args_at..call.args_at + call.args];
-    let Some(count) = brew_functions_window::value::offset(&call.name, held.get(1))? else {
+    let Some(count) = brew_functions::window::value::offset(&call.name, held.get(1))? else {
         return Ok(Value::Null);
     };
-    let landed = brew_functions_window::value::shifted_row(
+    let landed = brew_functions::window::value::shifted_row(
         look,
         at,
         count,
@@ -1450,13 +1450,13 @@ fn shifted_in_frame(
     frame: std::ops::Range<usize>,
 ) -> Result<Value> {
     let held = &rows[at].0[call.args_at..call.args_at + call.args];
-    let Some(offset) = brew_functions_window::value::offset(&call.name, held.get(1))? else {
+    let Some(offset) = brew_functions::window::value::offset(&call.name, held.get(1))? else {
         return Ok(Value::Null);
     };
     let begin = frame.start.min(rows.len());
     let end = frame.end.clamp(begin, rows.len());
     let position = FramePosition { start: begin, end, row: at, prefix: call.leads };
-    let landed = match brew_functions_window::ordered::shifted(look, offset, position, || {
+    let landed = match brew_functions::window::ordered::shifted(look, offset, position, || {
         placed(call, rows, at, begin..end)
     })? {
         ShiftTarget::PartitionRow(row) => Some(row),

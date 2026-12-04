@@ -27,7 +27,7 @@
 //! rank function below is the one place that would change if a benchmark ever says otherwise, and
 //! timing would go behind it rather than beside it.
 
-use brew_functions_common::Connective;
+use brew_functions::common::Connective;
 
 /// How many chunks of history an operand keeps.
 ///

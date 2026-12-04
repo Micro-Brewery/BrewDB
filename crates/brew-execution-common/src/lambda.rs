@@ -4,7 +4,7 @@
 use crate::Schema;
 use brew_common::{Error, Field, LogicalType, Result};
 use brew_expr::function::LambdaFunction;
-use brew_functions_nested::lambda::Kind;
+use brew_functions::nested::lambda::Kind;
 use brew_plan::{ColumnBinding, Expr, ExprRef, Slice};
 use brew_vector::{Chunk, Vector};
 pub(crate) fn lambda_call(
@@ -24,7 +24,7 @@ pub(crate) fn lambda_call(
 #[derive(Debug)]
 pub(crate) struct Lambda {
     schema: Schema,
-    implementation: brew_functions_nested::lambda::Lambda,
+    implementation: brew_functions::nested::lambda::Lambda,
 }
 impl Lambda {
     pub(crate) fn new(
@@ -72,7 +72,7 @@ impl Lambda {
             }
         });
         let schema = Schema::concat(schema, &Schema::new(fields, bindings)?);
-        let implementation = brew_functions_nested::lambda::Lambda::new(
+        let implementation = brew_functions::nested::lambda::Lambda::new(
             kind,
             schema.fields().iter().map(|field| field.ty.clone()).collect(),
             captured,

@@ -13,13 +13,12 @@ categories.workspace = true
 readme.workspace = true
 
 [dependencies]
-brew-functions-common.workspace = true
+brew-functions.workspace = true
 brew-common.workspace = true
 brew-catalog.workspace = true
 brew-plan.workspace = true
 brew-execution-common.workspace = true
 brew-vector.workspace = true
-brew-kernels.workspace = true
 brew-exec.workspace = true
 brew-qc-ir.workspace = true
 brew-qc-interp.workspace = true

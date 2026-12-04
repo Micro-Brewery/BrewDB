@@ -46,7 +46,7 @@
 //! mutating state. Table functions retain the catalog's NULL property columns.
 
 use brew_common::{Field, LogicalType};
-use brew_kernels::json::scan;
+use crate::kernels::json::scan;
 
 use crate::signature::{FunctionKind, FunctionRow, function_rows};
 use crate::table::TableFunction;
@@ -640,7 +640,7 @@ mod tests {
         // for one that arrives without anybody deciding what the column says for it.
         for entry in function_entries().iter().filter(|entry| entry.function_type != "table") {
             let properties =
-                brew_functions_scalar::properties::named(entry.alias_of.unwrap_or(entry.name));
+                crate::scalar::properties::named(entry.alias_of.unwrap_or(entry.name));
             let moving = properties.volatility == brew_expr::function::Volatility::Volatile;
             let stability = if moving { super::VOLATILE } else { CONSISTENT };
             assert_eq!(entry.stability, Some(stability), "{}", entry.name);

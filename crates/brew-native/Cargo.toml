@@ -19,7 +19,7 @@ brew-graph.workspace = true
 brew-stats.workspace = true
 brew-storage.workspace = true
 brew-vector.workspace = true
-brew-kernels.workspace = true
+brew-functions.workspace = true
 
 [dev-dependencies]
 

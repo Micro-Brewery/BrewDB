@@ -11,7 +11,7 @@ use crate::binder::Binder;
 use crate::scope::Scope;
 
 fn advisory_name(written: &str) -> Option<&'static str> {
-    brew_functions_scalar::advisory::FUNCTIONS
+    brew_functions::scalar::advisory::FUNCTIONS
         .into_iter()
         .find(|name| brew_catalog::same_name(written, name))
 }
@@ -22,7 +22,7 @@ pub(crate) fn gives_void(ast: &Ast, expr: ast::ExprRef) -> bool {
     match ast.expr(expr) {
         ast::Expr::Function { name, .. } => ast.name(name).last().is_some_and(|written| {
             brew_catalog::same_name(written, "pg_sleep")
-                || advisory_name(written).is_some_and(brew_functions_scalar::advisory::gives_void)
+                || advisory_name(written).is_some_and(brew_functions::scalar::advisory::gives_void)
         }),
         _ => false,
     }
@@ -91,7 +91,7 @@ impl Binder<'_> {
         for arg in bound {
             args.push(self.checked_cast_to(arg, &wanted, false)?);
         }
-        let returns = match brew_functions_scalar::advisory::gives_void(name) {
+        let returns = match brew_functions::scalar::advisory::gives_void(name) {
             true => LogicalType::Varchar,
             false => LogicalType::Boolean,
         };

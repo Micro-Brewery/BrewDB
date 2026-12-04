@@ -14,16 +14,6 @@ brew-common = 0
 brew-io = 1
 brew-vector = 1
 brew-parser = 1
-# Rank 1 and not 2. A codec turns bytes into bytes. It knows nothing about a vector, a page or a
-# column, which is exactly why it can sit next to `brew-io` rather than above `brew-encoding`: the
-# thing above it that wants a decompressed page is at rank 5, and everything between the two is
-# free to not know this crate exists.
-# Rank 1 for the same reason. A regular expression engine turns text into positions. It knows
-# nothing about a vector or a type, and the kernel that calls it is at rank 3.
-brew-regex = 1
-# The metrics document. Rank 1 because everything that has a number to report is above it, starting
-# with physical computation and shared execution instrumentation, and a crate that collects from
-# the whole engine has to sit under its reporters rather than beside one of them.
 # The PostgreSQL wire codec, per notes/Spec/2140/compat/postgres/16-crate-layout.md section 16.2.
 # Rank 1 because it needs only the error type. It takes bytes and returns messages and knows
 # nothing about a socket, so brew-postgres can drive it without a server. SCRAM is generic over a
@@ -45,17 +35,10 @@ brew-pgtypes = 2
 brew-parser-duckdb = 2
 brew-parser-pg = 3
 brew-expr = 2
-# Shared computation reads encoded vectors and PostgreSQL conversions at rank 2.
-# Function implementations depend on it and expr; common never imports either family or registry.
-brew-functions-common = 3
+# Unified scalar, nested, aggregate, window, regex, and metadata function library.
+brew-functions = 3
 # Pure morsel-driven pipeline execution runtime and state contracts, decoupled from concrete operators.
 brew-pipeline = 3
-brew-functions-scalar = 4
-brew-functions-nested = 4
-brew-functions-aggregate = 4
-brew-functions-window = 4
-# Legacy families forward migrated numeric calls to scalar at rank 4.
-brew-kernels = 5
 brew-qc-interp = 3
 # The query compiler's second tier, which lowers QIR through Cranelift. Rank 3, beside the
 # interpreter, because it reads the IR and writes bytes and relocations and nothing else: the code
@@ -101,7 +84,6 @@ brew-storage-native = 7
 brew-formats = 7
 
 # Catalog, planning and execution.
-brew-functions = 7
 brew-catalog = 8
 brew-plan = 9
 brew-bind = 10

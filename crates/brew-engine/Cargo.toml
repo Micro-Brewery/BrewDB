@@ -13,11 +13,6 @@ categories.workspace = true
 readme.workspace = true
 
 [dependencies]
-brew-functions-window.workspace = true
-brew-functions-aggregate.workspace = true
-brew-functions-nested.workspace = true
-brew-functions-common.workspace = true
-brew-functions-scalar.workspace = true
 brew-expr.workspace = true
 brew-common.workspace = true
 brew-graph.workspace = true
@@ -32,10 +27,10 @@ brew-qc.workspace = true
 brew-execution-common.workspace = true
 brew-catalog.workspace = true
 brew-functions.workspace = true
+brew-formats.workspace = true
 brew-txn.workspace = true
 brew-storage.workspace = true
 brew-vector.workspace = true
-brew-kernels.workspace = true
 brew-pgtypes.workspace = true
 brew-native.workspace = true
 brew-arrow.workspace = true

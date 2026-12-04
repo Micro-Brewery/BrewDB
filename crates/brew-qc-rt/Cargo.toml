@@ -17,7 +17,7 @@ memchr.workspace = true
 brew-common.workspace = true
 brew-qc-interp.workspace = true
 brew-qc-ir.workspace = true
-brew-regex.workspace = true
+brew-functions.workspace = true
 
 [lints]
 workspace = true

@@ -23,7 +23,7 @@
 use std::ops::Range;
 
 use brew_common::{Error, LogicalType, Result, SessionTimeZone, Value, days_from_civil};
-use brew_functions_common::{cast_value, cast_value_in_time_zone};
+use brew_functions::common::{cast_value, cast_value_in_time_zone};
 
 use brew_vector::{Buffer, Data, INLINE_LIMIT, StringColumn, StringView, Validity, Vector};
 

@@ -57,7 +57,7 @@ use brew_execution_common::{BufferId, PipelineId};
 use brew_execution_common::{GlobalOperatorState, GlobalSinkState, GlobalSourceState};
 use brew_execution_common::{Pipeline, Watched, root, root_in_order};
 use brew_functions::TableFunction;
-use brew_functions_aggregate::Accumulator;
+use brew_functions::aggregate::Accumulator;
 use brew_common::metrics::{Counters, Driver, Report};
 use brew_parquet::{Bound, Op};
 use brew_plan::{
@@ -2738,8 +2738,7 @@ impl<'a> Building<'a, '_> {
                 | TableFunction::ParquetFileMetadata
                 | TableFunction::ParquetFullMetadata),
             ) => {
-                let kind = function
-                    .parquet_table()
+                let kind = brew_formats::parquet_metadata_table(function)
                     .ok_or_else(|| Error::internal("a parquet table with no footer table"))?;
                 let zone = self.session.session_time_zone();
                 let table = parquet_tables(function, kind, plan, args, index, columns, zone)?;

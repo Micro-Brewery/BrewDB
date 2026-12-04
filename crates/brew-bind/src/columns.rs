@@ -15,7 +15,7 @@ use brew_common::{Error, JoinColumns, LogicalType, Result, Value};
 use brew_parser::ast::{self, Ast};
 use brew_parser::{NONE, deparse};
 use brew_plan::{ConjunctionOp, Expr, ExprRef};
-use brew_regex::Regex;
+use brew_functions::regex::Regex;
 
 use crate::binder::Binder;
 use crate::fold;

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use brew_common::{Cancel, Error, ErrorCode, civil_from_days, days_from_civil};
 use brew_qc_interp::Runtime;
 use brew_qc_ir::{CATALOGUE, status};
-use brew_regex::{Regex, Rewrite};
+use brew_functions::regex::{Regex, Rewrite};
 
 use crate::Ablate;
 use crate::join::{JoinTable, Published};
@@ -358,7 +358,7 @@ impl Rt {
     ///
     /// When the pattern or the options do not parse.
     pub fn add_regex(&mut self, pattern: &str, rewrite: &str, options: &str) -> Result<u64, Error> {
-        let options = brew_regex::Options::parse(options)?;
+        let options = brew_functions::regex::Options::parse(options)?;
         let global = options.global;
         let regex = Regex::with_options(pattern, options)?;
         let rewrite = Rewrite::new(rewrite, regex.groups());

@@ -17,7 +17,7 @@ brew-expr.workspace = true
 brew-common.workspace = true
 # For the scalar functions with no translator, which a `vcall` runs with the vectorized engine's own
 # kernels over one row vectors, so their answers and errors are that engine's.
-brew-kernels.workspace = true
+brew-functions.workspace = true
 brew-plan.workspace = true
 brew-qc-ir.workspace = true
 brew-qc-pipe.workspace = true

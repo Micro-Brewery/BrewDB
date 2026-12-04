@@ -17,7 +17,7 @@
 //! decided by the null placement of the sort key and not by an integer comparison.
 //!
 //! The third way is that a rank means nothing outside the dictionary that issued it. That one is
-//! checked in `brew_functions_common::compare`, because no query shape today puts two dictionaries under one
+//! checked in `brew_functions::common::compare`, because no query shape today puts two dictionaries under one
 //! top N for it to be asked of here.
 
 use brew::Database;
@@ -185,7 +185,7 @@ fn rows_from_two_tables_under_one_top_n_come_out_in_one_order() {
     // is not a rank in the other, and a candidate kept from either side has to say so rather than
     // compare two numbers that mean different things. Today the union hands the operator plain
     // values and the question never gets asked, which is why the guard itself is checked in
-    // `brew_functions_common::compare` where it can be asked directly. This is here for the day the union
+    // `brew_functions::common::compare` where it can be asked directly. This is here for the day the union
     // stops copying: it is the query shape that would put the two orders side by side, and the two
     // tables hold different strings so an answer taken from the wrong order is a different answer.
     let tables = [ordered("t", 20_000, 97), ordered("u", 9_000, 31)];
