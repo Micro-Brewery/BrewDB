@@ -53,15 +53,15 @@ impl Shared {
     pub(crate) fn function_view(&self) -> brew_expr::function::FunctionView {
         self.inner.functions.lock().unwrap_or_else(PoisonError::into_inner).view()
     }
-    pub(crate) fn bind_statement(
+    pub(crate) fn bind_sql_statement(
         &self,
-        ast: &brew_parser::ast::Ast,
+        stmt: &dyn brew_parser::statement::SqlStatement,
         catalog: &Catalog,
         parameters: &brew_bind::Parameters,
         session: &brew_common::Session,
     ) -> Result<brew_bind::Bound> {
-        brew_bind::bind_statement_functions(
-            ast,
+        brew_bind::bind_sql_statement_functions(
+            stmt,
             catalog,
             parameters,
             session,
@@ -69,15 +69,15 @@ impl Shared {
             false,
         )
     }
-    pub(crate) fn bind_outlined(
+    pub(crate) fn bind_sql_statement_outlined(
         &self,
-        ast: &brew_parser::ast::Ast,
+        stmt: &dyn brew_parser::statement::SqlStatement,
         catalog: &Catalog,
         parameters: &brew_bind::Parameters,
         session: &brew_common::Session,
     ) -> Result<brew_bind::Bound> {
-        brew_bind::bind_statement_functions(
-            ast,
+        brew_bind::bind_sql_statement_functions(
+            stmt,
             catalog,
             parameters,
             session,

@@ -98,6 +98,21 @@ pub trait SqlDialect: Debug + Send + Sync {
         Ok(ParsedBatch { statements: from_ast(output.ast), notices: output.notices })
     }
 
+    /// Parses SQL text with an explicit session [`IdentifierCase`] into open [`SqlStatement`]
+    /// trait objects.
+    ///
+    /// # Errors
+    /// Returns a parser error with dialect-appropriate message, SQLSTATE, and span.
+    fn parse_statements_with_case(
+        &self,
+        sql: &str,
+        mode: ParseMode,
+        case: IdentifierCase,
+    ) -> Result<ParsedBatch> {
+        let output = self.parse_with_case(sql, mode, case)?;
+        Ok(ParsedBatch { statements: from_ast(output.ast), notices: output.notices })
+    }
+
     /// Splits a multi-statement SQL script into top-level statement byte spans.
     ///
     /// # Errors

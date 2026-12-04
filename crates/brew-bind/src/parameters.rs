@@ -34,6 +34,7 @@ pub struct Parameters {
 }
 
 /// A statement's borrowed parameters and the immutable function environment selected by its owner.
+#[derive(Debug)]
 pub(crate) struct BindingContext<'a> {
     pub(crate) parameters: &'a Parameters,
     pub(crate) functions: brew_expr::function::FunctionView,

@@ -10,6 +10,7 @@ use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{DeclaredType, LogicalType, Memory, Origin, Result, Session, Value};
 use brew_common::metrics::{Report, Span};
 use brew_parser::ast::{self, Ast};
+use brew_parser::statement::{SelectStatement, SqlStatement};
 use brew_plan::{Expr, NodeRef, Plan};
 use brew_vector::{Chunk, Vector};
 
@@ -159,7 +160,11 @@ impl<'a> Under<'a> {
 
 /// Direct counts, one average, and the three Q3 aggregates over an immutable native table can use
 /// the cache. A filter is accepted only when its written form has no changing calls.
-pub(crate) fn is_native_summary_aggregate(ast: &Ast, plan: &Plan, catalog: &Catalog) -> bool {
+pub(crate) fn is_native_summary_aggregate(
+    stmt: &dyn SqlStatement,
+    plan: &Plan,
+    catalog: &Catalog,
+) -> bool {
     let Some(logical::Project { input, exprs, .. }) =
         (plan.node(plan.root())).downcast_ref::<logical::Project>().copied()
     else {
@@ -188,7 +193,7 @@ pub(crate) fn is_native_summary_aggregate(ast: &Ast, plan: &Plan, catalog: &Cata
 
         if let Some(logical::Filter { input, .. }) =
             matched_relation.downcast_ref::<logical::Filter>().copied()
-            && (simple_literal_filter(ast))
+            && simple_literal_filter(stmt)
         {
             input
         } else if matched_relation.is::<logical::Filter>() {
@@ -253,13 +258,14 @@ pub(crate) fn is_native_summary_aggregate(ast: &Ast, plan: &Plan, catalog: &Cata
 /// The native summary cache handles single-table aggregate fast paths. Macro calls and PostgreSQL
 /// function resolution are checked separately because the same spelling can name a volatile function.
 pub(crate) fn simple_cacheable(
-    ast: &Ast,
+    stmt: &dyn SqlStatement,
     plan: &Plan,
     catalog: &Catalog,
     session: &Session,
 ) -> bool {
     const MOVING: [&str; 4] = ["now", "today", "tomorrow", "yesterday"];
-    let [ast::Statement::Query(_)] = ast.statements.as_slice() else { return false };
+    let Some(select_stmt) = stmt.downcast_ref::<SelectStatement>() else { return false };
+    let ast: &Ast = &select_stmt.ast;
     if !ast.inserts.is_empty() {
         return false;
     }
@@ -323,9 +329,10 @@ pub(crate) fn simple_cacheable(
 
 /// The filtered count case is intentionally narrower than all deterministic predicates. Checking
 /// the written expression keeps a binder-folded `now()` or `random()` out of a reused plan.
-pub(crate) fn simple_literal_filter(ast: &Ast) -> bool {
-    let [ast::Statement::Query(reference)] = ast.statements.as_slice() else { return false };
-    let query = ast.query(*reference);
+pub(crate) fn simple_literal_filter(stmt: &dyn SqlStatement) -> bool {
+    let Some(select_stmt) = stmt.downcast_ref::<SelectStatement>() else { return false };
+    let ast = &select_stmt.ast;
+    let query = ast.query(select_stmt.query);
     if !query.ctes.is_empty()
         || !query.order_by.is_empty()
         || query.order_by_all

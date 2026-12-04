@@ -11,7 +11,11 @@ use brew_common::session::Postgres;
 use brew_common::{
     Cancel, DeclaredType, Error, LogicalType, PreparedStatement, Result, Session, Value,
 };
-use brew_parser::ast::{self, Ast};
+use brew_parser::ast;
+use brew_parser::statement::{
+    DeallocateStatement, ExecuteStatement, PrepareStatement, SelectStatement, SqlStatement,
+    StatementKind,
+};
 use brew_plan::Plan;
 use brew_storage::ReadMostly;
 use brew_txn::log::CommitSync;
@@ -116,7 +120,7 @@ pub(crate) struct Simple {
 #[derive(Debug)]
 pub(crate) struct Named {
     pub(crate) sql: String,
-    pub(crate) ast: Ast,
+    pub(crate) statements: Vec<Box<dyn SqlStatement>>,
     pub(crate) names: Vec<String>,
     pub(crate) listed: PreparedStatement,
     pub(crate) kept: brew_bind::Kept,
@@ -389,26 +393,24 @@ impl Shared {
     /// holds rather than on the database, or answers `None` for any other statement.
     pub(crate) fn prepared_statement(
         &self,
-        ast: &Ast,
+        stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         cancel: &crate::query::Query<'_>,
     ) -> Option<Result<QueryResult>> {
-        let answer = match *ast.statements.first()? {
-            ast::Statement::Prepare { name, text } => {
-                self.prepare_named(ast.string(name), ast.string(text))
-            }
-            ast::Statement::Execute { name, values } => {
-                self.execute_named(ast, ast.string(name), values, sql, cancel)
-            }
+        let first = stmts.first()?;
+        let answer = if let Some(prep) = first.downcast_ref::<PrepareStatement>() {
+            self.prepare_named(&prep.name, &prep.text)
+        } else if let Some(exec) = first.downcast_ref::<ExecuteStatement>() {
+            self.execute_named(exec, sql, cancel)
+        } else if let Some(dealloc) = first.downcast_ref::<DeallocateStatement>() {
             // The pin says nothing about a name it does not hold.
-            ast::Statement::Deallocate(name) => {
-                let mut prepared = self.prepared();
-                if prepared.remove(&ast.string(name).to_lowercase()).is_some() {
-                    self.relist(&prepared);
-                }
-                Ok(QueryResult::empty())
+            let mut prepared = self.prepared();
+            if prepared.remove(&dealloc.name.to_lowercase()).is_some() {
+                self.relist(&prepared);
             }
-            _ => return None,
+            Ok(QueryResult::empty())
+        } else {
+            return None;
         };
         Some(answer)
     }
@@ -423,27 +425,32 @@ impl Shared {
     /// for a parameter could not have changed those.
     pub(crate) fn prepare_named(&self, name: &str, text: &str) -> Result<QueryResult> {
         let session = self.session();
-        let ast = parse(&session, text)?;
-        let names: Vec<String> = ast.parameters().into_iter().map(str::to_string).collect();
+        let statements = parse_statements(&session, text)?;
+        let names = statement_parameters(&statements);
         let mut trial = Parameters::new();
         for parameter in &names {
             trial.set(parameter.clone(), Value::Null);
         }
-        let bound = self.bind_statement(&ast, &self.read(), &trial, &session);
+        let bound = single_statement(&statements)
+            .and_then(|stmt| self.bind_sql_statement(stmt, &self.read(), &trial, &session));
         if let Err(error) = bound
             && (error.code() == brew_common::ErrorCode::Catalog
                 || error.message().starts_with("Referenced column"))
         {
             return Err(error);
         }
+        let deparsed = statements
+            .first()
+            .and_then(|s| s.ast())
+            .map_or_else(|| text.to_string(), |ast| brew_parser::deparse::prepared(ast, text));
         let listed = PreparedStatement {
             name: name.to_string(),
-            statement: brew_parser::deparse::prepared(&ast, text),
+            statement: deparsed,
             parameters: names.len(),
-            results: self.result_types(&ast, &names, &session),
+            results: self.result_types(&statements, &names, &session),
         };
         let kept = brew_bind::Kept::default();
-        let named = Arc::new(Named { sql: text.to_string(), ast, names, listed, kept });
+        let named = Arc::new(Named { sql: text.to_string(), statements, names, listed, kept });
         let mut prepared = self.prepared();
         prepared.insert(name.to_lowercase(), named);
         self.relist(&prepared);
@@ -462,7 +469,7 @@ impl Shared {
 impl Shared {
     pub(crate) fn describe(
         &self,
-        ast: &Ast,
+        stmts: &[Box<dyn SqlStatement>],
         names: &[String],
         declared: &[Option<LogicalType>],
         types: &[Option<DeclaredType>],
@@ -473,21 +480,22 @@ impl Shared {
             .map(|(at, name)| (name.clone(), declared.get(at).cloned().flatten()))
             .collect();
         let placeholders = Placeholders::new(declared);
-        let bound = matches!(
-            ast.statements.as_slice(),
-            [ast::Statement::Query(_)
-                | ast::Statement::Insert(_)
-                | ast::Statement::Update(_)
-                | ast::Statement::Delete(_)]
-        );
-        if bound {
+        if let [stmt] = stmts
+            && matches!(
+                stmt.kind(),
+                StatementKind::Select
+                    | StatementKind::Insert
+                    | StatementKind::Update
+                    | StatementKind::Delete
+            )
+        {
             let mut parameters = Parameters::describing(placeholders.clone());
             for (name, ty) in names.iter().zip(types) {
                 if let Some(ty) = ty {
                     parameters.declare(name.clone(), *ty);
                 }
             }
-            self.bind_statement(ast, &self.read(), &parameters, &self.session())?;
+            self.bind_sql_statement(stmt.as_ref(), &self.read(), &parameters, &self.session())?;
         }
         Ok(placeholders.described())
     }
@@ -498,21 +506,28 @@ impl Shared {
     /// names that query gives its columns or by position when it gives them none.
     pub(crate) fn execute_named(
         &self,
-        ast: &Ast,
-        name: &str,
-        values: ast::QueryRef,
+        exec: &ExecuteStatement,
         sql: &str,
         cancel: &crate::query::Query<'_>,
     ) -> Result<QueryResult> {
+        let name = exec.name.as_str();
+        let values = exec.values;
+        let ast = &exec.ast;
         let named = self.prepared().get(&name.to_lowercase()).cloned();
         let named = named.ok_or_else(|| {
             Error::binder(format!("Prepared statement \"{name}\" does not exist"))
         })?;
         let mut parameters = Parameters::new();
         if values != brew_parser::NONE {
-            let mut asked = ast.clone();
-            asked.statements = vec![ast::Statement::Query(values)];
-            let row = self.execute_ast(&asked, sql, &Parameters::new(), &cancel.internal(), 0)?;
+            let asked: Box<dyn SqlStatement> =
+                Box::new(SelectStatement { ast: Arc::clone(ast), query: values });
+            let row = self.execute_statements(
+                std::slice::from_ref(&asked),
+                sql,
+                &Parameters::new(),
+                &cancel.internal(),
+                0,
+            )?;
             let ast::QueryBody::Select(select) = ast.query(values).body else {
                 return Err(Error::internal("the values of an EXECUTE are not a select list"));
             };
@@ -545,7 +560,7 @@ impl Shared {
         }
         supply_parameters(&cancel.session(self.session()), &named.names, &mut parameters)?;
         parameters.keep_in(named.kept.clone());
-        self.execute_ast(&named.ast, &named.sql, &parameters, cancel, 0)
+        self.execute_statements(&named.statements, &named.sql, &parameters, cancel, 0)
     }
 }
 

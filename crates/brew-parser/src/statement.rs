@@ -155,6 +155,19 @@ pub trait SqlStatement: Any + Debug + Send + Sync {
 
     /// Formats this statement back into canonical SQL text.
     fn deparse(&self) -> String;
+
+    /// Returns the shared compact AST arena backing this statement, if any.
+    ///
+    /// Built-in dialect statements share their arena without copying; custom extension statements
+    /// may return `None`.
+    fn ast(&self) -> Option<&Ast> {
+        None
+    }
+
+    /// Returns the parameter placeholder names referenced by this statement, in written order.
+    fn parameters(&self) -> Vec<&str> {
+        self.ast().map_or_else(Vec::new, Ast::parameters)
+    }
 }
 
 impl dyn SqlStatement {
@@ -232,6 +245,86 @@ impl<Ctx, Out> StatementDispatcher<Ctx, Out> {
     }
 }
 
+/// Lifetime-indexed context marker for [`ScopedStatementDispatcher`], allowing a `'static`
+/// dispatcher registry (such as the binder's default statement registry) to accept borrowed
+/// per-call contexts without allocating.
+pub trait DispatchContext: 'static {
+    /// Borrowed per-call context type passed into each handler.
+    type Input<'a>;
+}
+
+/// Extensible statement handler accepting a borrowed per-call [`DispatchContext::Input`].
+pub trait ScopedStatementHandler<C: DispatchContext, Out>: Debug + Send + Sync {
+    /// Handles a statement dynamically, downcasting to its concrete type internally.
+    ///
+    /// # Errors
+    /// Returns an error if handling fails or the statement type does not match.
+    fn handle(&self, stmt: &dyn SqlStatement, ctx: &mut C::Input<'_>) -> Result<Out>;
+}
+
+/// `'static` type-indexed registry dispatching [`SqlStatement`] values with a borrowed per-call
+/// context.
+pub struct ScopedStatementDispatcher<C: DispatchContext, Out> {
+    handlers: HashMap<TypeId, Arc<dyn ScopedStatementHandler<C, Out>>>,
+}
+
+impl<C: DispatchContext, Out> Debug for ScopedStatementDispatcher<C, Out> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScopedStatementDispatcher")
+            .field("count", &self.handlers.len())
+            .finish()
+    }
+}
+
+impl<C: DispatchContext, Out> Default for ScopedStatementDispatcher<C, Out> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<C: DispatchContext, Out> Clone for ScopedStatementDispatcher<C, Out> {
+    fn clone(&self) -> Self {
+        Self { handlers: self.handlers.clone() }
+    }
+}
+
+impl<C: DispatchContext, Out> ScopedStatementDispatcher<C, Out> {
+    /// Creates an empty scoped statement dispatcher.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { handlers: HashMap::new() }
+    }
+
+    /// Registers a handler for concrete statement type `T`.
+    pub fn register<T: SqlStatement>(
+        &mut self,
+        handler: Arc<dyn ScopedStatementHandler<C, Out>>,
+    ) {
+        self.handlers.insert(TypeId::of::<T>(), handler);
+    }
+
+    /// Returns `true` if a handler is registered for `stmt`'s concrete type.
+    #[must_use]
+    pub fn supports(&self, stmt: &dyn SqlStatement) -> bool {
+        self.handlers.contains_key(&(stmt as &dyn Any).type_id())
+    }
+
+    /// Dispatches `stmt` to the handler registered for its concrete type.
+    ///
+    /// # Errors
+    /// Returns `NotImplemented` if no handler is registered for `stmt`'s concrete type.
+    pub fn dispatch(&self, stmt: &dyn SqlStatement, ctx: &mut C::Input<'_>) -> Result<Out> {
+        let type_id = (stmt as &dyn Any).type_id();
+        let handler = self.handlers.get(&type_id).ok_or_else(|| {
+            Error::not_implemented(format!(
+                "no statement handler registered for {:?}",
+                stmt.kind()
+            ))
+        })?;
+        handler.handle(stmt, ctx)
+    }
+}
+
 macro_rules! define_arena_statement {
     (
         $(#[$meta:meta])*
@@ -278,6 +371,62 @@ macro_rules! define_arena_statement {
                 let $d_self = self;
                 $deparse_expr
             }
+
+            fn ast(&self) -> Option<&Ast> {
+                Some(&self.ast)
+            }
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            field: $field:ident : $fty:ty,
+            kind: $kind:expr,
+            props_fn: |$p_self:ident| $props_expr:expr,
+            span: |$s_self:ident| $span_expr:expr,
+            deparse: |$d_self:ident| $deparse_expr:expr $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone)]
+        pub struct $name {
+            /// Backing compact arena shared by expressions and subqueries inside this statement.
+            pub ast: Arc<Ast>,
+            /// Typed reference into [`Self::ast`].
+            pub $field: $fty,
+        }
+
+        impl SqlStatement for $name {
+            fn kind(&self) -> StatementKind {
+                $kind
+            }
+
+            fn span(&self) -> Span {
+                let $s_self = self;
+                $span_expr
+            }
+
+            fn properties(&self) -> StatementProperties {
+                let $p_self = self;
+                $props_expr
+            }
+
+            fn source_text(&self) -> &str {
+                &self.ast.source
+            }
+
+            fn clone_statement(&self) -> Box<dyn SqlStatement> {
+                Box::new(self.clone())
+            }
+
+            fn deparse(&self) -> String {
+                let $d_self = self;
+                $deparse_expr
+            }
+
+            fn ast(&self) -> Option<&Ast> {
+                Some(&self.ast)
+            }
         }
     };
 }
@@ -303,7 +452,10 @@ define_arena_statement! {
     pub struct InsertStatement {
         field: insert: InsertRef,
         kind: StatementKind::Insert,
-        props: StatementProperties::dml(),
+        props_fn: |s| StatementProperties {
+            returns_rows: s.has_returning(),
+            ..StatementProperties::dml()
+        },
         span: |s| full_source_span(&s.ast),
         deparse: |s| crate::deparse::prepared(&s.ast, &s.ast.source),
     }
@@ -314,7 +466,10 @@ define_arena_statement! {
     pub struct UpdateStatement {
         field: update: InsertRef,
         kind: StatementKind::Update,
-        props: StatementProperties::dml(),
+        props_fn: |s| StatementProperties {
+            returns_rows: s.has_returning(),
+            ..StatementProperties::dml()
+        },
         span: |s| full_source_span(&s.ast),
         deparse: |s| crate::deparse::prepared(&s.ast, &s.ast.source),
     }
@@ -325,9 +480,42 @@ define_arena_statement! {
     pub struct DeleteStatement {
         field: delete: InsertRef,
         kind: StatementKind::Delete,
-        props: StatementProperties::dml(),
+        props_fn: |s| StatementProperties {
+            returns_rows: s.has_returning(),
+            ..StatementProperties::dml()
+        },
         span: |s| full_source_span(&s.ast),
         deparse: |s| crate::deparse::prepared(&s.ast, &s.ast.source),
+    }
+}
+
+impl InsertStatement {
+    /// Returns `true` if this `INSERT` carries a `RETURNING` clause.
+    #[must_use]
+    pub fn has_returning(&self) -> bool {
+        self.ast.inserts[self.insert as usize].returning.is_some()
+    }
+}
+
+impl UpdateStatement {
+    /// Returns `true` if this `UPDATE` carries a `RETURNING` clause.
+    #[must_use]
+    pub fn has_returning(&self) -> bool {
+        self.ast.inserts[self.update as usize].returning.is_some()
+    }
+}
+
+impl DeleteStatement {
+    /// Returns `true` if this `DELETE` carries a `RETURNING` clause.
+    #[must_use]
+    pub fn has_returning(&self) -> bool {
+        self.ast.inserts[self.delete as usize].returning.is_some()
+    }
+
+    /// Returns the `TRUNCATE` options if this delete originated from a `TRUNCATE` statement.
+    #[must_use]
+    pub fn truncate_options(&self) -> Option<crate::ast::Truncate> {
+        self.ast.inserts[self.delete as usize].truncate
     }
 }
 
@@ -535,6 +723,10 @@ impl SqlStatement for CheckpointStatement {
     fn deparse(&self) -> String {
         crate::deparse::prepared(&self.ast, &self.ast.source)
     }
+
+    fn ast(&self) -> Option<&Ast> {
+        Some(&self.ast)
+    }
 }
 
 /// A `DETACH` statement.
@@ -572,6 +764,10 @@ impl SqlStatement for DetachStatement {
     fn deparse(&self) -> String {
         crate::deparse::prepared(&self.ast, &self.ast.source)
     }
+
+    fn ast(&self) -> Option<&Ast> {
+        Some(&self.ast)
+    }
 }
 
 /// A `BEGIN`, `COMMIT`, or `ROLLBACK` transaction control statement.
@@ -606,6 +802,10 @@ impl SqlStatement for TransactionStatement {
 
     fn deparse(&self) -> String {
         crate::deparse::prepared(&self.ast, &self.ast.source)
+    }
+
+    fn ast(&self) -> Option<&Ast> {
+        Some(&self.ast)
     }
 }
 
@@ -656,6 +856,10 @@ impl SqlStatement for ExplainStatement {
     fn deparse(&self) -> String {
         crate::deparse::prepared(&self.ast, &self.ast.source)
     }
+
+    fn ast(&self) -> Option<&Ast> {
+        Some(&self.ast)
+    }
 }
 
 /// A `PREPARE name AS sql` statement.
@@ -692,6 +896,10 @@ impl SqlStatement for PrepareStatement {
 
     fn deparse(&self) -> String {
         crate::deparse::prepared(&self.ast, &self.ast.source)
+    }
+
+    fn ast(&self) -> Option<&Ast> {
+        Some(&self.ast)
     }
 }
 
@@ -730,6 +938,10 @@ impl SqlStatement for ExecuteStatement {
     fn deparse(&self) -> String {
         crate::deparse::prepared(&self.ast, &self.ast.source)
     }
+
+    fn ast(&self) -> Option<&Ast> {
+        Some(&self.ast)
+    }
 }
 
 /// A `DEALLOCATE name` statement.
@@ -765,13 +977,23 @@ impl SqlStatement for DeallocateStatement {
     fn deparse(&self) -> String {
         crate::deparse::prepared(&self.ast, &self.ast.source)
     }
+
+    fn ast(&self) -> Option<&Ast> {
+        Some(&self.ast)
+    }
 }
 
 /// Converts a parsed [`Ast`] into open [`SqlStatement`] trait objects without copying the internal
 /// expression and query pools.
 #[must_use]
 pub fn from_ast(ast: Ast) -> Vec<Box<dyn SqlStatement>> {
-    let ast = Arc::new(ast);
+    from_arc_ast(Arc::new(ast))
+}
+
+/// Converts a shared [`Arc<Ast>`] into open [`SqlStatement`] trait objects without copying the
+/// internal expression and query pools.
+#[must_use]
+pub fn from_arc_ast(ast: Arc<Ast>) -> Vec<Box<dyn SqlStatement>> {
     let mut out: Vec<Box<dyn SqlStatement>> = Vec::with_capacity(ast.statements.len());
     for &stmt in &ast.statements {
         let boxed: Box<dyn SqlStatement> = match stmt {

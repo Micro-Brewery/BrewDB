@@ -68,10 +68,12 @@ pub use parameters::{Capture, Caught, Described, Parameters, Placeholders, Writt
 pub use partition::{Existing, NamePiece, Partitioned, Returns};
 pub use registry::registration_name_conflict;
 pub use statement::{
-    Attach, Bound, Call, Checks, Conflict, ConflictAction, CopyTo, CreateTable, CreateView,
-    DropTable, Insert, MacroChange, SchemaChange, SequenceChange, TriggerChange, TypeChange, Write,
-    bind_checks, bind_statement, bind_statement_functions, bind_statement_outlined,
-    bind_statement_sql, bind_statement_with, cascading,
+    Attach, BindDispatchContext, BindRequest, Bound, Call, Checks, Conflict, ConflictAction,
+    CopyTo, CreateTable, CreateView, DropTable, Insert, MacroChange, SchemaChange, SequenceChange,
+    TriggerChange, TypeChange, Write, bind_checks, bind_sql_statement,
+    bind_sql_statement_functions, bind_sql_statement_with_dispatcher, bind_statement,
+    bind_statement_functions, bind_statement_outlined, bind_statement_sql, bind_statement_with,
+    cascading, default_statement_dispatcher, new_statement_dispatcher,
 };
 pub use vacuum::Vacuum;
 
