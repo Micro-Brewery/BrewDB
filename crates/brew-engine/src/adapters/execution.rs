@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use brew_bind::Bound;
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{DeclaredType, LogicalType, Memory, Origin, Result, Session, Value};
-use brew_metrics::{Report, Span};
+use brew_common::metrics::{Report, Span};
 use brew_parser::ast::{self, Ast};
 use brew_plan::{Expr, NodeRef, Plan};
 use brew_vector::{Chunk, Vector};
@@ -112,7 +112,7 @@ pub(crate) struct Noted {
 pub(crate) struct Under<'a> {
     pub(crate) budget: Budget<'a>,
     pub(crate) facts: &'a brew_optimizer::estimate::Facts,
-    pub(crate) seams: &'a brew_seam::Settings,
+    pub(crate) seams: &'a brew_common::seam::Settings,
     pub(crate) session: &'a Session,
     pub(crate) going: Rows,
     pub(crate) planning: Planning,
@@ -123,7 +123,7 @@ impl<'a> Under<'a> {
     pub(crate) fn new(
         budget: Budget<'a>,
         facts: &'a brew_optimizer::estimate::Facts,
-        seams: &'a brew_seam::Settings,
+        seams: &'a brew_common::seam::Settings,
         session: &'a Session,
         going: Rows,
     ) -> Self {
@@ -610,7 +610,7 @@ pub(crate) fn finish(
     metrics.resource.peak_bytes = memory.peak();
     report.fill(&mut metrics);
     brew_optimizer::explain::record_estimates(plan, facts, &mut metrics);
-    brew_metrics::remember(&metrics);
+    brew_common::metrics::remember(&metrics);
     let result = QueryResult::new(names, types, chunks, held).in_session(session.clone());
     Ok(result.measured(metrics).streaming(streamed))
 }
@@ -692,7 +692,7 @@ pub(crate) fn run_compiled(
     metrics.timing.lower_ns = nanos(report.plan);
     metrics.timing.qir_ns = nanos(report.generate);
     metrics.timing.backend_ns = nanos(report.compile);
-    metrics.codegen = brew_metrics::Codegen {
+    metrics.codegen = brew_common::metrics::Codegen {
         tier: Some(report.tier.to_owned()),
         functions: count(report.functions),
         native: count(report.native),
@@ -704,7 +704,7 @@ pub(crate) fn run_compiled(
         planning.total_ns().saturating_add(codegen_ns).saturating_add(ran_wall);
     metrics.resource.cpu_ns = ran_cpu;
     metrics.resource.peak_bytes = memory.peak();
-    brew_metrics::remember(&metrics);
+    brew_common::metrics::remember(&metrics);
     Ok(QueryResult::new(answer.names, answer.types, chunks, held)
         .in_session(session.clone())
         .measured(metrics))
@@ -770,7 +770,7 @@ pub(crate) struct Run<'a> {
     pub(crate) catalog: &'a Catalog,
     pub(crate) cancel: &'a crate::query::Query<'a>,
     pub(crate) budget: Budget<'a>,
-    pub(crate) seams: &'a brew_seam::Settings,
+    pub(crate) seams: &'a brew_common::seam::Settings,
     pub(crate) session: &'a Session,
     pub(crate) sql: &'a str,
 }

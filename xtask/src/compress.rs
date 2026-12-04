@@ -23,7 +23,7 @@
 //!
 //! None of the five has a real page's element mix, which is a thing this table got wrong once and
 //! cost a working optimisation for it. So the first row is not generated at all. It is a page out
-//! of a ClickBench `hits.parquet`, committed as `crates/brew-compress/tests/data/hits-page.snappy`
+//! of a ClickBench `hits.parquet`, committed as `crates/brew-vector/tests/data/hits-page.snappy`
 //! and read back compressed, and it is the row to watch when a change to the decoder is meant to
 //! show up in a query.
 //!
@@ -47,7 +47,7 @@
 
 use std::path::{Path, PathBuf};
 
-use brew_compress::snappy;
+use brew_vector::compress::snappy;
 
 use crate::timing::{build_line, shared_caveats, time};
 
@@ -169,7 +169,7 @@ fn page(root: &Path, given: Option<&str>) -> Result<Payload, String> {
     let (name, path) = match given {
         Some(path) => ("the page given", PathBuf::from(path)),
         None => {
-            ("a hits.parquet page", root.join("crates/brew-compress/tests/data/hits-page.snappy"))
+            ("a hits.parquet page", root.join("crates/brew-vector/tests/data/hits-page.snappy"))
         }
     };
     let block = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -387,7 +387,7 @@ fn emit_copy(out: &mut Vec<u8>, len: usize, offset: usize) {
 #[cfg(test)]
 mod tests {
     use super::{compress, payloads};
-    use brew_compress::snappy;
+    use brew_vector::compress::snappy;
 
     #[test]
     fn every_payload_this_table_times_round_trips() {

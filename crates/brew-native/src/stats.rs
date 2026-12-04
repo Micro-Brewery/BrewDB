@@ -52,7 +52,7 @@ use std::time::{Duration, Instant};
 use brew_common::bounds::{self, Bound};
 use brew_common::stat::Class;
 use brew_common::{LogicalType, Result, Value};
-use brew_encoding::sketch::{DEFAULT_K, Sketch};
+use brew_vector::encoding::sketch::{DEFAULT_K, Sketch};
 use brew_stats::{Order, STRIPE_K, Sketches, Summary, sketches::HEADER_BYTES as SKETCH_HEADER};
 use brew_storage::count::{Counts, countable};
 use brew_vector::{Data, Form, StringColumn, Validity, Vector};
@@ -1368,7 +1368,7 @@ impl Gather {
         self.pass.open_stripe(key);
     }
 
-    /// The distinct count's [`brew_encoding::sketch::Sketch::ceiling`] for this column so far.
+    /// The distinct count's [`brew_vector::encoding::sketch::Sketch::ceiling`] for this column so far.
     pub(crate) fn ceiling(&self) -> Option<u64> {
         self.counts.ceiling(0)
     }
@@ -1777,7 +1777,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use brew_common::Field;
-    use brew_encoding::sketch::hash64;
+    use brew_vector::encoding::sketch::hash64;
     use brew_storage::count::hash_value;
     use brew_vector::{Chunk, Vector};
 

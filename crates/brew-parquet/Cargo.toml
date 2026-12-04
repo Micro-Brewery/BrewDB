@@ -14,10 +14,8 @@ readme.workspace = true
 
 [dependencies]
 brew-common.workspace = true
-brew-compress.workspace = true
 brew-io.workspace = true
 brew-vector.workspace = true
-brew-encoding.workspace = true
 
 [lints]
 workspace = true

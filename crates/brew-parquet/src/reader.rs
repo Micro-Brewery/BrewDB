@@ -76,7 +76,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use brew_common::stage::{Stage, Timing};
 use brew_common::{Error, Field, LogicalType, Result, Value};
-use brew_compress::Codec;
+use brew_vector::compress::Codec;
 use brew_io::File;
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 

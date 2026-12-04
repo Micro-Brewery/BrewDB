@@ -58,13 +58,13 @@ use brew_execution_common::{GlobalOperatorState, GlobalSinkState, GlobalSourceSt
 use brew_execution_common::{Pipeline, Watched, root, root_in_order};
 use brew_functions::TableFunction;
 use brew_functions_aggregate::Accumulator;
-use brew_metrics::{Counters, Driver, Report};
+use brew_common::metrics::{Counters, Driver, Report};
 use brew_parquet::{Bound, Op};
 use brew_plan::{
     BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef,
     PipelineRef, Plan, ROOT, Shape, Slice, seams_of,
 };
-use brew_seam::Settings;
+use brew_common::seam::Settings;
 use brew_vector::{Chunk, Data, NO_ROW, VECTOR_SIZE, Vector};
 
 use crate::buffer::Buffered;

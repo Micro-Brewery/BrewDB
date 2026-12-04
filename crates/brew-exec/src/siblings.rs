@@ -33,7 +33,7 @@ use brew_execution_common::legacy::Stream;
 use brew_execution_common::{Compaction, Gauge, narrow};
 use brew_graph::{Adjacency, Cursor, KeyMap, Link, NO_PARENT, Rid};
 use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Plan};
-use brew_seam::{Context, SeamId, Settings};
+use brew_common::seam::{Context, SeamId, Settings};
 use brew_vector::{Chunk, Selection, VECTOR_SIZE, Vector};
 
 use crate::register::compaction;

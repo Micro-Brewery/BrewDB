@@ -105,8 +105,8 @@ impl LogicalOperator for Join {
         }
         found
     }
-    fn seams(&self) -> &'static [brew_seam::SeamId] {
-        use brew_seam::SeamId;
+    fn seams(&self) -> &'static [brew_common::seam::SeamId] {
+        use brew_common::seam::SeamId;
         &[SeamId::JoinBuild, SeamId::JoinFilter, SeamId::HashKey, SeamId::HashFunction]
     }
 }

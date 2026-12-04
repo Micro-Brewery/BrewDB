@@ -258,7 +258,7 @@ pub struct Under<'a> {
     /// The common statement identity, token, semantic inputs and resource borrow.
     pub execution: brew_execution_common::Execution<'a>,
     /// The seam settings.
-    pub seams: &'a brew_seam::Settings,
+    pub seams: &'a brew_common::seam::Settings,
 }
 
 impl Compiled {

@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use brew_common::{Cancel, Error, Result};
-use brew_metrics::Span;
+use brew_common::metrics::Span;
 
 use crate::Lease;
 use crate::OperatorState;

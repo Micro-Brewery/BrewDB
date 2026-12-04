@@ -4356,7 +4356,7 @@ impl Binder<'_> {
         }
         // After the rules, so that a name a rule answers for keeps answering as a rule, and out of
         // the text the session carries rather than out of a `Settings` this rank could hold.
-        if let Some(pinned) = brew_seam::Settings::written_get(self.session.seams(), name)? {
+        if let Some(pinned) = brew_common::seam::Settings::written_get(self.session.seams(), name)? {
             return Ok(Some(Value::Varchar(pinned)));
         }
         if looks_like_rule(name) {

@@ -25,7 +25,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use brew_common::{Cancel, Error, Result};
-use brew_metrics::Driver;
+use brew_common::metrics::Driver;
 
 use brew_execution_common::{Executor, Pipeline, RootReader};
 use brew_execution_common::{Lease, Pool};
@@ -261,10 +261,10 @@ impl<'a> Query<'a> {
                 .name("brew-query".to_owned())
                 .stack_size(QUERY_STACK)
                 .spawn_scoped(scope, || {
-                    let before = brew_metrics::thread_cpu_ns();
+                    let before = brew_common::metrics::thread_cpu_ns();
                     let ran = self.run(cancel, pool);
                     reader.end();
-                    if let (Some(before), Some(after)) = (before, brew_metrics::thread_cpu_ns()) {
+                    if let (Some(before), Some(after)) = (before, brew_common::metrics::thread_cpu_ns()) {
                         self.executor.account_worker_cpu(after.saturating_sub(before));
                     }
                     ran

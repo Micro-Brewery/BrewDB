@@ -14,7 +14,7 @@
 //! for it, which is the sort of hole that sends somebody optimising the wrong thing for a week.
 
 use brew::{Config, Database};
-use brew_metrics::Document;
+use brew_common::metrics::Document;
 
 /// Runs a grouped aggregate over `rows` rows and `keys` groups on `threads` threads.
 ///

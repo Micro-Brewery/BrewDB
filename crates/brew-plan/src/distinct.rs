@@ -78,8 +78,8 @@ impl LogicalOperator for Distinct {
         let Distinct { input, .. } = *self;
         crate::schema::outputs(plan, input)
     }
-    fn seams(&self) -> &'static [brew_seam::SeamId] {
-        use brew_seam::SeamId;
+    fn seams(&self) -> &'static [brew_common::seam::SeamId] {
+        use brew_common::seam::SeamId;
         &[SeamId::HashKey, SeamId::HashFunction, SeamId::HashTable]
     }
 }

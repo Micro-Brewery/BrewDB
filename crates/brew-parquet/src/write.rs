@@ -44,7 +44,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use brew_common::{Error, Field, LogicalType, Result, Value, time_tz, uuid};
-use brew_compress::Codec;
+use brew_vector::compress::Codec;
 use brew_vector::Chunk;
 
 use crate::bloom::{Filter, xxh64};
@@ -957,7 +957,7 @@ impl<W: Write> Writer<W> {
             limits: Limits::default(),
             field_ids: Vec::new(),
             version: 1,
-            level: brew_compress::zstd::DEFAULT_LEVEL,
+            level: brew_vector::compress::zstd::DEFAULT_LEVEL,
         };
         writer.put(b"PAR1")?;
         Ok(writer)
@@ -1856,7 +1856,7 @@ fn pages(
 #[cfg(test)]
 mod tests {
     use brew_common::{Field, LogicalType, Value, time_tz, uuid};
-    use brew_compress::Codec;
+    use brew_vector::compress::Codec;
     use brew_vector::{Chunk, Vector};
 
     use super::{Limits, Writer, normalized};

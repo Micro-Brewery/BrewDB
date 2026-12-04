@@ -59,11 +59,11 @@ use brew_plan as logical;
 use std::fmt::Write as _;
 
 use brew_common::stat::{Class, Classes, Stat, Use};
-use brew_metrics::{Document, Operator, commas};
+use brew_common::metrics::{Document, Operator, commas};
 use brew_plan::{
     ColumnBinding, Keys, NodeRef, OperatorRef, PipelineRef, Plan, Shape, keys_of, seams_of,
 };
-use brew_seam::{Registries, SeamId, Settings};
+use brew_common::seam::{Registries, SeamId, Settings};
 
 use crate::estimate::{CARDINALITY, DISTINCT, Facts, rows_stat, rows_stat_into, rows_stats};
 use crate::pass::Context;
@@ -184,7 +184,7 @@ pub fn analyzed(
 /// Done here because the estimate is here and the mapping from a node to an operator is in
 /// `brew-plan`, and neither of those is something the crate that runs a query should be working out
 /// for itself. An estimate an order of magnitude away from what happened is how a bad plan explains
-/// itself, and `brew_metrics::warnings` cannot say so over a document where the estimate is missing.
+/// itself, and `brew_common::metrics::warnings` cannot say so over a document where the estimate is missing.
 ///
 /// The histogram counts one decision per operator and not per node, for the same reason the row
 /// counts go on operators: a node the physical plan folded away is not a decision anybody acted on,
@@ -735,7 +735,7 @@ fn write_totals(measured: &Document, out: &mut String) {
         duration(timing.rewrite_ns),
         duration(timing.optimize_ns.saturating_sub(timing.rewrite_ns))
     );
-    // The execution by kind of work, the parts that did any. See [`brew_metrics::Split`].
+    // The execution by kind of work, the parts that did any. See [`brew_common::metrics::Split`].
     let split = measured.split();
     let parts: Vec<String> = split
         .parts()
@@ -866,9 +866,9 @@ fn write_declined(plan: &Plan, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use brew_common::stat::Class;
-    use brew_metrics::{Document, Operator};
+    use brew_common::metrics::{Document, Operator};
     use brew_plan::Plan;
-    use brew_seam::{Registries, Settings};
+    use brew_common::seam::{Registries, Settings};
 
     use super::{Context, Seams, Shape, Statistics, explain, explain_with, record_estimates};
     use crate::estimate::Facts;
@@ -1264,7 +1264,7 @@ mod tests {
         // and the settings together rather than either one alone. Today the registries are empty,
         // so a pin has nothing to pin and the print says the same thing.
         let mut settings = Settings::new();
-        settings.pin(brew_seam::SeamId::Sort, "merge");
+        settings.pin(brew_common::seam::SeamId::Sort, "merge");
         let registries = Registries::new();
         let plan = parsed(
             "Sort [#0.0::INTEGER ASC NULLS LAST]\n  Get memory.main.t AS t #0 [a::INTEGER]\n",

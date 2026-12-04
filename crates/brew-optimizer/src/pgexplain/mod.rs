@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 
 use brew_common::stat::Stat;
 use brew_common::{LogicalType, Value};
-use brew_metrics::{Document, Operator};
+use brew_common::metrics::{Document, Operator};
 use brew_pgtypes::keywords::quote_identifier;
 use brew_pgtypes::{OutputSettings, oid, pg_type};
 use brew_plan::explain::{Options, Serialize};

@@ -32,7 +32,7 @@
 use std::sync::Arc;
 
 use brew_common::{Result, Spent, Tally, slow, stage};
-use brew_metrics::{Counters, Span};
+use brew_common::metrics::{Counters, Span};
 use brew_vector::Chunk;
 
 use crate::Lease;
@@ -311,7 +311,7 @@ impl Measure {
     /// The clock is the wall clock unless `counters` says this operator's row wants a CPU column.
     /// Reading the thread clock is a system call and this runs twice per operator per chunk, so on a
     /// chunk of a thousand rows it costs more than the call it is timing. See
-    /// [`Span`](brew_metrics::Span).
+    /// [`Span`](brew_common::metrics::Span).
     fn start(counters: &Counters) -> Self {
         let before = slow::here();
         let reading = stage::here();

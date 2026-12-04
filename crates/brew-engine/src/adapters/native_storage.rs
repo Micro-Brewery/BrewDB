@@ -11,7 +11,7 @@ use brew_common::{Clustering, Error, Field, LogicalType, Result, Value};
 use brew_execution_common::legacy::Sink;
 use brew_execution_common::{Lease, Morsel, Progress};
 use brew_io::RealFilesystem;
-use brew_metrics::{LoadProfile, Span, Stage};
+use brew_common::metrics::{LoadProfile, Span, Stage};
 use brew_native::LogAnchor;
 use brew_native::graph::Edge;
 use brew_vector::{Chunk, Data, Form, Selection, Vector};

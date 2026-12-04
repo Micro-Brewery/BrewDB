@@ -133,7 +133,7 @@ use crate::Progress;
 use crate::compaction_policy::{later_passes, marking_pays};
 use crate::{Compaction, Gauge, narrow};
 use crate::{Prepared, Scratch};
-use brew_seam::{Context, SeamId};
+use brew_common::seam::{Context, SeamId};
 use brew_vector::Chunk;
 
 /// Shared predicate program and policy for one execution of the original filter.

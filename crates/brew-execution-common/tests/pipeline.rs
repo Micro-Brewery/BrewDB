@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use brew_common::{Cancel, Cause, ErrorCode, LogicalType, Value, slow};
-use brew_metrics::{Counters, thread_cpu_ns};
+use brew_common::metrics::{Counters, thread_cpu_ns};
 use brew_vector::{Chunk, Vector};
 
 use crate::GlobalSourceState;
@@ -1502,7 +1502,7 @@ fn the_executor_runs_dependencies_on_an_existing_lease() {
         Pipeline::new(PipelineId(1), Arc::new(Counting::new(vec![20, 30], 1, 1)), second.clone())
             .after(PipelineId(0)),
     ];
-    let report = brew_metrics::Report::new();
+    let report = brew_common::metrics::Report::new();
     let executor = crate::Executor::new(pipelines, vec![report.driving(0), report.driving(1)])
         .expect("the dependency precedes its consumer");
     let pool = Pool::new(2);
@@ -1518,7 +1518,7 @@ fn the_executor_runs_dependencies_on_an_existing_lease() {
 
 #[test]
 fn the_executor_rejects_a_dependency_that_cannot_have_finished() {
-    let report = brew_metrics::Report::new();
+    let report = brew_common::metrics::Report::new();
     let built = pipeline(Arc::new(Counting::new(vec![1], 1, 1)), Arc::new(Total::default()))
         .after(PipelineId(3));
     let error = crate::Executor::new(vec![built], vec![report.driving(0)]).unwrap_err();
@@ -1527,7 +1527,7 @@ fn the_executor_rejects_a_dependency_that_cannot_have_finished() {
 
 #[test]
 fn a_failed_pipeline_prevents_the_executor_from_starting_its_successor() {
-    let report = brew_metrics::Report::new();
+    let report = brew_common::metrics::Report::new();
     let never_read = Arc::new(Counting::new(vec![99], 1, 1));
     let first_sink = Arc::new(Total::default());
     let next_sink = Arc::new(Total::default());

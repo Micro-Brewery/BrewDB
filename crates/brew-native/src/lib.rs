@@ -47,11 +47,11 @@ use brew_common::bounds::{self, Bound, Op, scaled_as};
 use brew_common::{
     Clustering, DeclaredType, Error, Field, LogicalType, PhysicalType, Result, Value, Width,
 };
-use brew_encoding::sequence::Sequence;
-use brew_encoding::{bitpack, chooser, integer, string};
+use brew_vector::encoding::sequence::Sequence;
+use brew_vector::encoding::{bitpack, chooser, integer, string};
 use brew_io::{Filesystem, Mapped, OpenMode, RealFilesystem};
 use brew_kernels::Recipe;
-use brew_metrics::{LoadProfile, Stage};
+use brew_common::metrics::{LoadProfile, Stage};
 use brew_storage::sieve::Sieve;
 use brew_storage::{Probe, Range};
 use brew_vector::string::StringColumn;
@@ -2618,7 +2618,7 @@ pub struct Writer {
     ///
     /// The writer runs the page builder, the dictionary blocks, the writes and the publish, and it
     /// charges them once per stripe and once per worker, never per chunk. See
-    /// `brew_metrics::LoadProfile` for why that is the grain.
+    /// `brew_common::metrics::LoadProfile` for why that is the grain.
     profile: Option<Arc<LoadProfile>>,
     /// The rows deleted since from tables this generation carries forward, which
     /// [`Writer::with_marks`] sets and [`Writer::finish`] writes down beside them.

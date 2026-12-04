@@ -19,7 +19,7 @@
 
 use brew::Database;
 use brew_common::Value;
-use brew_metrics::Document;
+use brew_common::metrics::Document;
 
 /// Runs one query on a fresh database with one small table, and hands back what it reported.
 fn measured(sql: &str) -> Document {

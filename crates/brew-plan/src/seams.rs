@@ -6,7 +6,7 @@
 //! reference and the same plan measured as something else would be a pair of answers where only one
 //! can be right, and the one somebody quotes would be whichever they happened to look at.
 
-use brew_seam::SeamId;
+use brew_common::seam::SeamId;
 
 /// The seams an operator's answer depends on.
 ///
@@ -26,7 +26,7 @@ pub fn seams_of(node: &dyn crate::LogicalOperator) -> &'static [SeamId] {
 #[cfg(test)]
 mod tests {
     use crate as logical;
-    use brew_seam::SeamId;
+    use brew_common::seam::SeamId;
 
     use super::seams_of;
     use crate::types::Bound;

@@ -9,7 +9,7 @@ use brew_bind::{Bound, Parameters};
 use brew_catalog::Catalog;
 use brew_common::stat::Provenance;
 use brew_common::{Error, LogicalType, Result, Rule, Session};
-use brew_metrics::Span;
+use brew_common::metrics::Span;
 use brew_parser::ast::Ast;
 use brew_plan::Plan;
 
@@ -469,7 +469,7 @@ impl Shared {
     /// today is fail a statement whose hint names a seam nobody has, and feed the seam section of
     /// `EXPLAIN`, which is the half of the behaviour worth having before the other half arrives: a
     /// hint that is quietly ignored is a measurement of the wrong thing.
-    pub(crate) fn seams(&self, sql: &str) -> Result<brew_seam::Settings> {
+    pub(crate) fn seams(&self, sql: &str) -> Result<brew_common::seam::Settings> {
         let mut seams = self.inner.settings.seams();
         for hint in brew_parser::hints(sql)? {
             seams.hint(hint)?;
@@ -758,14 +758,14 @@ pub(crate) fn kept(
     query: &crate::query::Query<'_>,
     statement: impl FnOnce(&mut Noted) -> Result<QueryResult>,
 ) -> Result<QueryResult> {
-    let before = brew_metrics::remembered_here();
+    let before = brew_common::metrics::remembered_here();
     let started = Instant::now();
     let mut noted = Noted { parse_ns, bind_ns: 0 };
     let answer = statement(&mut noted)?;
-    if brew_metrics::remembered_here() == before {
+    if brew_common::metrics::remembered_here() == before {
         let rest = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let total_ns = parse_ns.saturating_add(rest);
-        brew_metrics::remember_unplanned_execution(
+        brew_common::metrics::remember_unplanned_execution(
             sql,
             noted.parse_ns,
             noted.bind_ns,

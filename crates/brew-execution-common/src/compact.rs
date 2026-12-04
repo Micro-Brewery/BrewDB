@@ -34,8 +34,8 @@
 use std::mem;
 
 use brew_common::{LogicalType, Result};
-use brew_metrics::Span;
-use brew_seam::{Context, Provenance, Registry, SeamId, Strategy};
+use brew_common::metrics::Span;
+use brew_common::seam::{Context, Provenance, Registry, SeamId, Strategy};
 use brew_vector::{Chunk, Selection};
 
 /// Whether the rows a filter kept are copied out of the chunk or left as a selection over it.
@@ -150,7 +150,7 @@ impl Gauge {
 ///
 /// If the selection points past the end of the chunk, or if the seam asked for a copy of a column
 /// of a type there is no vector for, which today means `ARRAY` and which
-/// [`Strategy::applicable`](brew_seam::Strategy::applicable) already keeps the compacting
+/// [`Strategy::applicable`](brew_common::seam::Strategy::applicable) already keeps the compacting
 /// implementations away from.
 pub fn narrow(
     how: &dyn Compaction,

@@ -1,6 +1,6 @@
 //! `brew_write_metrics()`, the load profile of the recent bulk loads.
 //!
-//! The counting is in `brew_metrics::LoadProfile` and the writer and the sink that charge it. What
+//! The counting is in `brew_common::metrics::LoadProfile` and the writer and the sink that charge it. What
 //! is here is turning the loads the process kept into rows, which is one row for each stage a load
 //! ran and one `total` row after them. The `total` row also carries the load's two memory peaks.
 //!
@@ -9,15 +9,15 @@
 //! have yet, and a row of zeros for them would read as a stage that ran and cost nothing.
 //!
 //! `brew_codec_metrics()` is here too, since it is the page builder's row of the same profile split
-//! by codec. The counting is in `brew_encoding::tally`.
+//! by codec. The counting is in `brew_vector::encoding::tally`.
 //!
 //! So is `brew_statement_metrics()`, the phases of the recent statements, which is the same kind of
 //! table over a ring `brew_metrics` keeps. The counting is on the statement path in `brew`.
 
 use brew_common::{Result, Value};
-use brew_encoding::tally;
+use brew_vector::encoding::tally;
 use brew_functions::{codec_metric_fields, statement_metric_fields, write_metric_fields};
-use brew_metrics::{LoadProfile, Stage, StageTotals, recent_loads, recent_statements};
+use brew_common::metrics::{LoadProfile, Stage, StageTotals, recent_loads, recent_statements};
 use brew_plan::{Plan, Slice};
 
 use crate::metadata::{Metadata, text};

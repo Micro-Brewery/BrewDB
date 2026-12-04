@@ -44,5 +44,5 @@ pub mod arrow {
 }
 /// Engine measurements.
 pub mod metrics {
-    pub use brew_metrics::{Document, Operator, Pipeline};
+    pub use brew_common::metrics::{Document, Operator, Pipeline};
 }

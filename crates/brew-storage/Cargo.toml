@@ -17,7 +17,6 @@ libm.workspace = true
 brew-common.workspace = true
 brew-io.workspace = true
 brew-vector.workspace = true
-brew-encoding.workspace = true
 brew-expr.workspace = true
 
 [lints]

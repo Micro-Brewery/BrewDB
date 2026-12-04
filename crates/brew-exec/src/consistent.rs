@@ -96,7 +96,7 @@ use brew_execution_common::GlobalSourceState;
 use brew_execution_common::legacy::Sink;
 use brew_execution_common::{Lease, Morsel, Progress};
 use brew_functions_aggregate::aggregate::Accumulator;
-use brew_metrics::{Counters, KeySets};
+use brew_common::metrics::{Counters, KeySets};
 use brew_plan::Reducer;
 use brew_vector::{Chunk, Selection, Vector};
 

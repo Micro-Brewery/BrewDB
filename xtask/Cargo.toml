@@ -15,8 +15,6 @@ publish = false
 [dependencies]
 brew.workspace = true
 brew-common.workspace = true
-brew-compress.workspace = true
-brew-encoding.workspace = true
 brew-exec.workspace = true
 brew-io.workspace = true
 brew-kernels.workspace = true

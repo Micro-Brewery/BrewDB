@@ -33,7 +33,7 @@ use std::rc::Rc;
 
 use brew_bind::{CopyTo, Existing, NamePiece};
 use brew_common::{Error, Field, LogicalType, Memory, Result, SessionTimeZone, Value};
-use brew_compress::Codec;
+use brew_vector::compress::Codec;
 use brew_functions_common::cast::{cast_in_time_zone, cast_value};
 use brew_functions_common::compare::order_with_nulls;
 use brew_kernels::strftime::Format;

@@ -33,7 +33,7 @@
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
-use brew_encoding::bitpack;
+use brew_vector::encoding::bitpack;
 
 use crate::bits::{Rank, nth_set};
 use crate::rid::{NO_PARENT, Rid};

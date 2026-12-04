@@ -82,8 +82,8 @@ impl LogicalOperator for SetOp {
             .map(|(position, (_, ty))| (crate::schema::binding(index, position), ty))
             .collect()
     }
-    fn seams(&self) -> &'static [brew_seam::SeamId] {
-        use brew_seam::SeamId;
+    fn seams(&self) -> &'static [brew_common::seam::SeamId] {
+        use brew_common::seam::SeamId;
         &[SeamId::HashKey, SeamId::HashFunction, SeamId::HashTable]
     }
 }

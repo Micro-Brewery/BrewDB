@@ -13,8 +13,8 @@ categories.workspace = true
 readme.workspace = true
 
 [dependencies]
+brew-vector.workspace = true
 brew-common.workspace = true
-brew-encoding.workspace = true
 
 [lints]
 workspace = true

@@ -56,8 +56,8 @@ impl Query<'_> {
         }
     }
 
-    pub(crate) fn document(&self, sql: &str) -> brew_metrics::Document {
-        let mut document = brew_metrics::Document::new(sql);
+    pub(crate) fn document(&self, sql: &str) -> brew_common::metrics::Document {
+        let mut document = brew_common::metrics::Document::new(sql);
         document.query.query_id = Some(self.query_id);
         document
     }
@@ -193,7 +193,7 @@ mod tests {
             db.execute("PREPARE scoped AS SELECT $1::BIGINT + 100239").expect("names");
             let result = db.execute("EXECUTE scoped(4)").expect("executes");
             let query_id = result.metrics().expect("metrics").query.query_id.expect("identity");
-            let rows = brew_metrics::recent_statements();
+            let rows = brew_common::metrics::recent_statements();
             let nested: Vec<_> = rows.iter().filter(|row| row.query_id == Some(query_id)).collect();
             assert!(nested.len() >= 2, "parameter expression and prepared query share identity");
             let next = db.query("SELECT 100239").expect("next");
