@@ -183,7 +183,7 @@ pub struct CopyTo {
     /// For Parquet, the key value pairs `KV_METADATA` puts in the footer, in the order written.
     pub kv_metadata: Vec<(String, Vec<u8>)>,
     /// For Parquet, the field ids `FIELD_IDS` gives the columns, where it was written.
-    pub field_ids: Vec<brew_parquet::FieldId>,
+    pub field_ids: Vec<brew_formats::parquet::FieldId>,
     /// For Parquet, the format version `PARQUET_VERSION` gives, which is one or two.
     pub parquet_version: i32,
     /// For Parquet, `DICTIONARY_SIZE_LIMIT`, where `None` leaves it to the size of the row group.

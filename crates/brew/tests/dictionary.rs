@@ -20,19 +20,19 @@ use brew_common::{LogicalType, Value};
 
 /// The one row group fixture, where a stated count is a count of the column.
 fn one_group() -> String {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../brew-parquet/testdata/counted.parquet");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../brew-formats/testdata/parquet/counted.parquet");
     format!("'{path}'")
 }
 
 /// The two row group fixture, where a stated count brackets the column instead.
 fn two_groups() -> String {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../brew-parquet/testdata/mixed.parquet");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../brew-formats/testdata/parquet/mixed.parquet");
     format!("'{path}'")
 }
 
 /// The three row group fixture, one of whose columns is stated by only two of the three.
 fn three_groups() -> String {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../brew-parquet/testdata/zstd.parquet");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../brew-formats/testdata/parquet/zstd.parquet");
     format!("'{path}'")
 }
 

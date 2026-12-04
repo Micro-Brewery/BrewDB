@@ -27,8 +27,6 @@ brew-plan.workspace = true
 brew-optimizer.workspace = true
 brew-functions.workspace = true
 brew-formats.workspace = true
-brew-csv.workspace = true
-brew-parquet.workspace = true
 # For `brew_links()`, which reads a declared relationship out of the session and the key map that
 # was built for it out of the file the parent table is in.
 brew-storage-native.workspace = true

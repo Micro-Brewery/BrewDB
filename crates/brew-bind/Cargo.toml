@@ -22,7 +22,6 @@ brew-plan.workspace = true
 brew-catalog.workspace = true
 brew-functions.workspace = true
 brew-formats.workspace = true
-brew-parquet.workspace = true
 brew-pgtypes.workspace = true
 
 [lints]

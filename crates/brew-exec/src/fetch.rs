@@ -28,7 +28,7 @@ use brew_execution_common::legacy::Stream;
 use brew_formats::open_parquet;
 use brew_functions::common::cast;
 use brew_common::metrics::Counters;
-use brew_parquet::Reader;
+use brew_formats::parquet::Reader;
 use brew_plan::{ExprRef, Plan, Slice};
 use brew_vector::{Chunk, Data};
 

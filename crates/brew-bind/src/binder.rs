@@ -574,7 +574,7 @@ pub(crate) struct Binder<'a> {
     /// may be bound again once its mirrors are in. A plan bound this way knows no bounds and no
     /// distinct counts for the file, so the caller must not run it, and every read it did this for
     /// asked for a mirror, which is how the caller knows to bind again. See
-    /// [`brew_parquet::Outline`].
+    /// [`brew_formats::parquet::Outline`].
     pub(crate) outlined: bool,
     /// The views whose bodies are open on the stack, which is what catches a cycle.
     expanding: Vec<String>,

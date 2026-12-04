@@ -1,7 +1,7 @@
 //! Compatibility Arrow adapter, retained until R32/R49 finalize the output boundary.
 
 use super::QueryResult;
-use brew_arrow::{DataType, Field, RecordBatch, Schema};
+use brew_formats::arrow::{DataType, Field, RecordBatch, Schema};
 use brew_common::Result;
 
 impl QueryResult {

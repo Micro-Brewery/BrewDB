@@ -58,10 +58,7 @@ brew-qc-rt = 4
 # Storage and the format readers. None of these depends on the execution engine, which is what
 # keeps each of them usable and testable on its own.
 brew-storage-native = 4
-brew-arrow = 5
-brew-csv = 6
-brew-parquet = 5
-brew-formats = 7
+brew-formats = 4
 
 # Catalog, planning and execution.
 brew-catalog = 8

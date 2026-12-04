@@ -19,7 +19,7 @@ use brew_common::stage::{self, Stage};
 use brew_common::{
     Error, Field, LogicalType, PlanErrors, Result, Session, SessionTimeZone, SqlState, Value,
 };
-use brew_csv::{Part, Reader as CsvReader, Split};
+use brew_formats::csv::{Part, Reader as CsvReader, Split};
 use brew_vector::encoding::sequence::Sequence;
 use brew_execution_common::GlobalSourceState;
 use brew_execution_common::ScanCursor;
@@ -35,7 +35,7 @@ use brew_functions::kernels::json::scan;
 use brew_functions::kernels::{Stepping, moment_steps, zoned_steps};
 use brew_common::metrics::Counters;
 use brew_storage_native::{Reader as NativeReader, RunProjectionPart, RunProjectionScan};
-use brew_parquet::{Bound, Op, Reader, Test, skips_with_nan};
+use brew_formats::parquet::{Bound, Op, Reader, Test, skips_with_nan};
 use brew_plan::{CompareOp, ConjunctionOp, Expr, ExprRef, NodeRef, Plan, Slice};
 use brew_common::seam::{Context, SeamId, Settings};
 use brew_storage::Probe;
@@ -3768,7 +3768,7 @@ pub(crate) fn moments(
 /// read what came before it, so it is the smallest unit two threads can take without one of them
 /// waiting on the other. A CSV file cannot be positioned, because nothing in it says where a row
 /// begins until every byte before it has been parsed, so its ranges guess where their first row
-/// starts and check the guess against where the range before ended. [`brew_csv::split`] is where
+/// starts and check the guess against where the range before ended. [`brew_formats::csv::split`] is where
 /// that is done. A CSV file is one morsel when it is short, when the query has one thread, and when
 /// the query wants `file_row_number`, since a range does not know how many rows came before it.
 ///
@@ -4372,7 +4372,7 @@ impl<'a> FileScan<'a> {
         if cutting.threads <= 1 || self.numbered {
             return;
         }
-        let size = brew_csv::split::size();
+        let size = brew_formats::csv::split::size();
         match cutting.reader.take() {
             Some(FileReader::Csv(reader)) if reader.ranges(size) > 1 => {
                 let ranges = reader.ranges(size);
@@ -5054,9 +5054,9 @@ pub(crate) fn positions(
     if matches!(function, TableFunction::ReadCsv)
         && let Some(first) = first
     {
-        let found = brew_csv::disagreements(wanted, held);
+        let found = brew_formats::csv::disagreements(wanted, held);
         if !found.is_empty() {
-            return Err(brew_csv::mismatch(first, path, &found));
+            return Err(brew_formats::csv::mismatch(first, path, &found));
         }
     }
     let mut positions = Vec::with_capacity(wanted.len());
@@ -5524,7 +5524,7 @@ mod tests {
 
     /// The scan as it is before the scheduler says anything, which is one thread.
     fn untold(tests: Vec<(usize, Op, Bound)>) -> FileScan<'static> {
-        let path = format!("{}/../brew-parquet/testdata/mixed.parquet", env!("CARGO_MANIFEST_DIR"));
+        let path = format!("{}/../brew-formats/testdata/parquet/mixed.parquet", env!("CARGO_MANIFEST_DIR"));
         let path = path.replace('\\', "\\\\").replace('\'', "''");
         let text = format!(
             "TableFunction read_parquet args=['{path}'::VARCHAR] #0 [a::INTEGER, b::BIGINT]"

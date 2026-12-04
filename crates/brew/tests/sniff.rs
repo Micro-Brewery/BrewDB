@@ -19,7 +19,7 @@ use brew_common::Value;
 /// `s1.csv` and `s2.csv` hold whole numbers in `id` and `s3.csv` holds 4.5, so the set is DOUBLE and
 /// the first two on their own are BIGINT.
 fn sniff(pattern: &str) -> String {
-    format!("'{}/../brew-csv/testdata/sniff/{pattern}'", env!("CARGO_MANIFEST_DIR"))
+    format!("'{}/../brew-formats/testdata/csv/sniff/{pattern}'", env!("CARGO_MANIFEST_DIR"))
 }
 
 /// `SELECT <what> FROM <from>`, as one value.

@@ -30,11 +30,11 @@ use brew_common::bounds::Zones;
 use brew_common::stat::Direction;
 use brew_common::{Error, Field, LogicalType, Provenance, Result, Stat, Value};
 use brew_vector::compress::{gzip, zstd};
-use brew_csv::{Given, Reader as CsvReader, Retype};
+use crate::csv::{Given, Reader as CsvReader, Retype};
 use brew_io::glob::has_magic;
 use brew_io::{File, Filesystem, OpenMode, RealFilesystem, expand};
 use brew_functions::kernels::json::scan;
-use brew_parquet::Reader;
+use crate::parquet::Reader;
 
 /// A reader over the Parquet file at `path`, positioned before its first row group.
 ///
@@ -149,7 +149,7 @@ pub fn csv_given(options: &[(&str, Value)]) -> Result<Given> {
             }
             ("auto_type_candidates", value) => {
                 let types = csv_candidates(value, &mut LogicalType::parse)?;
-                given.candidates = Some(brew_csv::infer::ladder(&types));
+                given.candidates = Some(crate::csv::infer::ladder(&types));
             }
             ("files_to_sniff", Value::BigInt(count)) => {
                 given.files_to_sniff = Some(match *count {
@@ -341,7 +341,7 @@ pub fn csv_columns(
 
 /// The types `auto_type_candidates` names, each read with `read`, in the order it names them.
 ///
-/// The sniffer tries them in its own order, which [`brew_csv::infer::ladder`] puts them in, and
+/// The sniffer tries them in its own order, which [`crate::csv::infer::ladder`] puts them in, and
 /// it always has `VARCHAR` to fall back on whether or not it is named.
 ///
 /// # Errors
@@ -367,7 +367,7 @@ pub fn csv_candidates(
             ));
         };
         let ty = read(written)?;
-        if brew_csv::infer::specificity(&ty).is_none() {
+        if crate::csv::infer::specificity(&ty).is_none() {
             let kind = match &ty {
                 LogicalType::List(_) => "LIST".to_string(),
                 LogicalType::Array(..) => "ARRAY".to_string(),
@@ -650,14 +650,14 @@ pub fn parquet_footers(paths: &[String]) -> Result<Footers> {
 /// The columns of the one Parquet file at `path` and how many rows it holds, with no bounds and no
 /// distinct counts, for a bind whose plan is not going to run.
 ///
-/// See [`brew_parquet::Outline`] for who that is and what it saves. The count is here because a bind
+/// See [`crate::parquet::Outline`] for who that is and what it saves. The count is here because a bind
 /// that could be answered through a native mirror asks for one by the row count.
 ///
 /// # Errors
 ///
 /// Everything [`open_parquet`] reports.
 pub fn parquet_outline(path: &str) -> Result<Footers> {
-    let outline = brew_parquet::Outline::read(open_file(path)?.as_ref())?;
+    let outline = crate::parquet::Outline::read(open_file(path)?.as_ref())?;
     let rows = outline.rows().map_or(Stat::Unknown, |rows| Stat::exact(rows, Provenance::RowCount));
     Ok(Footers { fields: outline.fields(), rows, distincts: Vec::new(), zones: None })
 }
@@ -666,9 +666,9 @@ pub fn parquet_outline(path: &str) -> Result<Footers> {
 ///
 /// # Errors
 ///
-/// When the file is missing, and everything [`brew_parquet::RawFooter::read`] reports.
-pub fn parquet_footer(path: &str) -> Result<brew_parquet::RawFooter> {
-    brew_parquet::RawFooter::read(open_file(path)?.as_ref(), path)
+/// When the file is missing, and everything [`crate::parquet::RawFooter::read`] reports.
+pub fn parquet_footer(path: &str) -> Result<crate::parquet::RawFooter> {
+    crate::parquet::RawFooter::read(open_file(path)?.as_ref(), path)
 }
 
 /// Whether each row group's bloom filter for top level column `column` of the Parquet file at
@@ -679,7 +679,7 @@ pub fn parquet_footer(path: &str) -> Result<brew_parquet::RawFooter> {
 /// When the file is missing or cannot be read.
 pub fn parquet_bloom_excludes(
     path: &str,
-    footer: &brew_parquet::RawFooter,
+    footer: &crate::parquet::RawFooter,
     column: usize,
     value: &Value,
 ) -> Result<Vec<bool>> {
@@ -785,7 +785,7 @@ fn largest_distincts(reader: &Reader, largest: &mut [Counted]) {
 /// which is 20480 unless `sample_size` says, or until `files_to_sniff` files, ten unless the call
 /// said, have been sniffed. A file the sniffer found no rows in has no say while a later one does:
 /// the first file with a row in it gives the names, and every one with a row after it is folded in
-/// by [`brew_csv::merge`], by position. So a directory of daily exports where one day happens to
+/// by [`crate::csv::merge`], by position. So a directory of daily exports where one day happens to
 /// hold whole numbers in an otherwise decimal column comes out DOUBLE whichever day sorted first,
 /// as long as that day is among the ones sniffed, and a file after them is held to the answer by
 /// the scan, which names the file the names came from when it does not fit.
@@ -821,7 +821,7 @@ pub fn csv_fields(paths: &[String], given: Given) -> Result<(Vec<Field>, usize)>
         match best.as_mut() {
             Some((_, settled, settled_rows)) if !settled.is_empty() && *settled_rows > 0 => {
                 if rows > 0 {
-                    brew_csv::merge(settled, &fields);
+                    crate::csv::merge(settled, &fields);
                 }
             }
             _ => best = Some((at, fields, rows)),
@@ -916,7 +916,7 @@ mod tests {
         // The fixture is DuckDB written and has two row groups, and DuckDB stated a count for
         // three of its seven columns and nothing for the other four. A column one row group left
         // unstated is left out here however many others stated one.
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../brew-parquet/testdata/mixed.parquet");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/parquet/mixed.parquet");
         let footers = parquet_footers(&[path.to_string()]).expect("the fixture");
         assert_eq!(footers.rows, Stat::exact(4096, Provenance::RowCount));
         // Both row groups state the same three counts, so the column holds at least what one of

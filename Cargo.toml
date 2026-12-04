@@ -62,13 +62,11 @@ memchr = "2.7.6"
 brew = { version = "=0.10.16", path = "crates/brew" }
 brew-engine = { version = "=0.10.16", path = "crates/brew-engine" }
 brew-execution-common = { version = "=0.10.16", path = "crates/brew-execution-common" }
-brew-arrow = { version = "=0.10.16", path = "crates/brew-arrow" }
 brew-bind = { version = "=0.10.16", path = "crates/brew-bind" }
 brew-ffi = { version = "=0.10.16", path = "crates/brew-ffi" }
 brew-catalog = { version = "=0.10.16", path = "crates/brew-catalog" }
 brew-cli = { version = "=0.10.16", path = "crates/brew-cli" }
 brew-common = { version = "=0.10.16", path = "crates/brew-common" }
-brew-csv = { version = "=0.10.16", path = "crates/brew-csv" }
 brew-exec = { version = "=0.10.16", path = "crates/brew-exec" }
 brew-exec-compiled = { version = "=0.10.16", path = "crates/brew-exec-compiled" }
 brew-exec-vectorized = { version = "=0.10.16", path = "crates/brew-exec-vectorized" }
@@ -77,7 +75,6 @@ brew-formats = { version = "=0.10.16", path = "crates/brew-formats" }
 brew-functions = { version = "=0.10.16", path = "crates/brew-functions" }
 brew-io = { version = "=0.10.16", path = "crates/brew-io" }
 brew-optimizer = { version = "=0.10.16", path = "crates/brew-optimizer" }
-brew-parquet = { version = "=0.10.16", path = "crates/brew-parquet" }
 brew-parser = { version = "=0.10.16", path = "crates/brew-parser" }
 brew-parser-duckdb = { version = "=0.10.16", path = "crates/brew-parser-duckdb" }
 brew-parser-pg = { version = "=0.10.16", path = "crates/brew-parser-pg" }

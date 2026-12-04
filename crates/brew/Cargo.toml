@@ -24,7 +24,7 @@ brew-optimizer.workspace = true
 brew-qc.workspace = true
 brew-vector.workspace = true
 brew-storage-native.workspace = true
-brew-arrow.workspace = true
+brew-formats.workspace = true
 
 [features]
 default = []
@@ -36,7 +36,7 @@ brew-bind.workspace = true
 brew-plan.workspace = true
 brew-exec.workspace = true
 
-brew-csv.workspace = true
+brew-formats.workspace = true
 brew-functions.workspace = true
 brew-storage-native.workspace = true
 brew-io.workspace = true
