@@ -30,7 +30,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use brew_common::{Error, LogicalType, Result, Spread, Value, serially};
-use brew_execution_common::Lease;
+use brew_pipeline::Lease;
 use brew_vector::{Assembly, Chunk, Form, Validity, Vector};
 
 use crate::pairs::in_parallel;
@@ -408,7 +408,7 @@ mod tests {
     use std::sync::Arc;
 
     use brew_common::{LogicalType, Value};
-    use brew_execution_common::Lease;
+    use brew_pipeline::Lease;
     use brew_vector::{Chunk, Data, Validity, Vector};
 
     use super::{Build, PAD};

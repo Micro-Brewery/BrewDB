@@ -15,7 +15,7 @@
 //! to a sink, and a plan is cut into several of them wherever an operator cannot produce anything
 //! until it has consumed everything: the aggregate, the sort, the top n, the distinct, the set
 //! operations and the side of a join that is gathered first. [`Query::run`] hands each of them to
-//! [`run_serial`](brew_execution_common::run_serial), and that is the whole of the execution path.
+//! [`run_serial`](brew_pipeline::run_serial), and that is the whole of the execution path.
 //!
 //! It used to be a tree of operators with a `next` on each of them, driven by pulling the root, and
 //! the breakers drained the tree below them on the first pull. The order was the same order, because
@@ -27,10 +27,10 @@
 //!
 //! They live in `brew-pipeline`. The table scan, the dummy scan, the series, the file scan, the
 //! values list, the strategies table and the buffer a breaker finalises into are
-//! [`GlobalSourceState`](brew_execution_common::GlobalSourceState) implementations, the filter, the projection, the limit, the
-//! fetch and the cross product are [`Stream`](brew_execution_common::legacy::Stream) implementations, and the sort,
+//! [`GlobalSourceState`](brew_pipeline::GlobalSourceState) implementations, the filter, the projection, the limit, the
+//! fetch and the cross product are [`Stream`](brew_pipeline::legacy::Stream) implementations, and the sort,
 //! the top N, the distinct, the set operations, the aggregate and the join are
-//! [`Sink`](brew_execution_common::legacy::Sink) implementations. All of them take `&self` and are handed the mutable
+//! [`Sink`](brew_pipeline::legacy::Sink) implementations. All of them take `&self` and are handed the mutable
 //! part separately, so one of them can be instantiated on as many threads as the scheduler wants
 //! without copying its predicate or its key list.
 //!
@@ -56,7 +56,7 @@
 //! table goes.
 //!
 //! The cross product sits on that edge too, and it is the operator that made `brew-pipeline` grow a
-//! [`Progress::Again`](brew_execution_common::Progress::Again). One of its input chunks becomes as many
+//! [`Progress::Again`](brew_pipeline::Progress::Again). One of its input chunks becomes as many
 //! output chunks as its right side has, which a stream could not say and a sink could only answer by
 //! holding the whole product. Its right side is kept as chunks rather than rows, by the other sink
 //! in `gather`, because it replays them as they stand. Unlike every other two input operator it does
@@ -142,9 +142,9 @@ mod writemetrics;
 #[cfg(test)]
 mod tests;
 
-pub use brew_execution_common::written;
-pub use brew_execution_common::{Prepared, Scratch};
-pub use brew_execution_common::{evaluate, evaluate_all};
+pub use brew_physical_plan::written;
+pub use brew_physical_plan::{Prepared, Scratch};
+pub use brew_physical_plan::{evaluate, evaluate_all};
 pub use build::{
     Handoff, TopCut, build, build_cut_into, build_execution, build_handed_into, build_measured,
     build_measured_into, build_pruned_into, build_with, physical_explain, sibling_reads,

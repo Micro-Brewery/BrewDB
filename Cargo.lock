@@ -127,7 +127,6 @@ dependencies = [
  "brew-catalog",
  "brew-common",
  "brew-exec",
- "brew-execution-common",
  "brew-expr",
  "brew-formats",
  "brew-functions",
@@ -137,6 +136,7 @@ dependencies = [
  "brew-parser-duckdb",
  "brew-parser-pg",
  "brew-pgtypes",
+ "brew-pipeline",
  "brew-plan",
  "brew-qc",
  "brew-storage",
@@ -151,7 +151,6 @@ version = "0.10.16"
 dependencies = [
  "brew-catalog",
  "brew-common",
- "brew-execution-common",
  "brew-expr",
  "brew-formats",
  "brew-functions",
@@ -159,6 +158,8 @@ dependencies = [
  "brew-optimizer",
  "brew-parser",
  "brew-parser-duckdb",
+ "brew-physical-plan",
+ "brew-pipeline",
  "brew-plan",
  "brew-storage",
  "brew-storage-native",
@@ -184,18 +185,6 @@ dependencies = [
  "brew-expr",
  "brew-physical-plan",
  "brew-pipeline",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-execution-common"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-expr",
- "brew-functions",
- "brew-optimizer",
- "brew-plan",
  "brew-vector",
 ]
 
@@ -305,8 +294,12 @@ dependencies = [
  "brew-catalog",
  "brew-common",
  "brew-expr",
+ "brew-functions",
+ "brew-optimizer",
+ "brew-pipeline",
  "brew-plan",
  "brew-storage",
+ "brew-vector",
 ]
 
 [[package]]
@@ -342,8 +335,8 @@ dependencies = [
  "brew-catalog",
  "brew-common",
  "brew-exec",
- "brew-execution-common",
  "brew-functions",
+ "brew-pipeline",
  "brew-plan",
  "brew-qc-clif",
  "brew-qc-direct",

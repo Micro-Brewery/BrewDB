@@ -18,8 +18,8 @@
 //! plan at all.
 
 use brew_common::{Cancel, Error, LogicalType, Result, Session, SessionTimeZone, Value};
-use brew_execution_common::Progress;
-use brew_execution_common::legacy::Stream;
+use brew_pipeline::Progress;
+use brew_pipeline::legacy::Stream;
 use brew_functions::{TableFunction, series_length};
 use brew_functions::kernels::Stepping;
 use brew_plan::{ExprRef, Plan, Slice};
@@ -28,7 +28,7 @@ use brew_vector::{Chunk, VECTOR_SIZE};
 use crate::rows;
 use crate::schema::Schema;
 use crate::source::moments;
-use brew_execution_common::{Prepared, Scratch};
+use brew_physical_plan::{Prepared, Scratch};
 
 /// One call of a series function per input row, with the input row beside every value it produced.
 #[derive(Debug)]

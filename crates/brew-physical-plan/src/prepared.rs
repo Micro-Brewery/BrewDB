@@ -556,7 +556,7 @@ impl Prepared {
     /// own reading of that row is counted in.
     ///
     /// What reads it is the scan, through the weight an operator reports to the pipeline. See
-    /// [`Stream::weight`](crate::legacy::Stream::weight).
+    /// [`Stream::weight`](brew_pipeline::legacy::Stream::weight).
     #[must_use]
     pub fn passes(&self) -> usize {
         self.steps

@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use brew_common::{Error, Reservation, Result};
-use brew_execution_common::GlobalSourceState;
-use brew_execution_common::{Morsel, Progress};
+use brew_pipeline::GlobalSourceState;
+use brew_pipeline::{Morsel, Progress};
 use brew_vector::Chunk;
 
 /// A list of finished chunks.

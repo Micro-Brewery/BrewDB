@@ -28,9 +28,9 @@ use std::sync::{Arc, OnceLock};
 
 use brew_catalog::Rows;
 use brew_common::{Cancel, Error, Field, LogicalType, Result, Session};
-use brew_execution_common::Progress;
-use brew_execution_common::legacy::Stream;
-use brew_execution_common::{Compaction, Gauge, narrow};
+use brew_pipeline::Progress;
+use brew_pipeline::legacy::Stream;
+use brew_pipeline::{Compaction, Gauge, narrow};
 use brew_storage_native::graph_model::{Adjacency, Cursor, KeyMap, Link, NO_PARENT, Rid};
 use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Plan};
 use brew_common::seam::{Context, SeamId, Settings};
@@ -38,7 +38,7 @@ use brew_vector::{Chunk, Selection, VECTOR_SIZE, Vector};
 
 use crate::register::compaction;
 use crate::schema::Schema;
-use brew_execution_common::{Prepared, Scratch};
+use brew_physical_plan::{Prepared, Scratch};
 
 /// A part is read whole when a batch wants at least one of every this many of its rows.
 const DENSE: u64 = 64;

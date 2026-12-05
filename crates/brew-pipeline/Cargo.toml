@@ -1,5 +1,7 @@
 [package]
 name = "brew-pipeline"
+# These unit modules retain access to private implementation details.
+autotests = false
 description = "Pure morsel-driven pipeline execution runtime, state traits, and scheduler independent of concrete operators."
 version.workspace = true
 edition.workspace = true

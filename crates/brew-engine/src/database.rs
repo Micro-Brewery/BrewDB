@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use brew_catalog::Catalog;
 use brew_common::{Memory, Result};
-use brew_execution_common::{Pool, keep_pages};
+use brew_pipeline::{Pool, keep_pages};
 use brew_storage::{ReadGuard, ReadMostly, WriteGuard};
 
 use crate::config::Config;

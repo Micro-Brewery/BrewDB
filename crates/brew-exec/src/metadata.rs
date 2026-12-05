@@ -24,8 +24,8 @@
 //! would otherwise show up as two values in one result set.
 
 use brew_common::{Error, Field, Result, Value};
-use brew_execution_common::GlobalSourceState;
-use brew_execution_common::{Morsel, Progress};
+use brew_pipeline::GlobalSourceState;
+use brew_pipeline::{Morsel, Progress};
 use brew_plan::{Plan, Slice};
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 

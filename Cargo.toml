@@ -61,7 +61,6 @@ libmimalloc-sys = { version = "0.1", default-features = false, features = ["v2",
 memchr = "2.7.6"
 brew = { version = "=0.10.16", path = "crates/brew" }
 brew-engine = { version = "=0.10.16", path = "crates/brew-engine" }
-brew-execution-common = { version = "=0.10.16", path = "crates/brew-execution-common" }
 brew-bind = { version = "=0.10.16", path = "crates/brew-bind" }
 brew-ffi = { version = "=0.10.16", path = "crates/brew-ffi" }
 brew-catalog = { version = "=0.10.16", path = "crates/brew-catalog" }

@@ -3,7 +3,7 @@
 
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Cancel, Error, ErrorCode, Field, LogicalType, Memory, Session, Value};
-use brew_execution_common::Pool;
+use brew_pipeline::Pool;
 use brew_plan::Plan;
 use brew_qc_gen::Out;
 
@@ -290,10 +290,10 @@ fn answer(text: &str, options: Options) -> Result<Answer> {
     let session = Session::new();
     let under = Under {
         catalog: &catalog,
-        execution: brew_execution_common::Execution {
+        execution: brew_pipeline::Execution {
             query_id: 1,
             cancel: &cancel,
-            budget: brew_execution_common::Budget { memory: &memory, pool: &pool },
+            budget: brew_pipeline::Budget { memory: &memory, pool: &pool },
             session: &session,
         },
         seams: &seams,
@@ -375,10 +375,10 @@ fn a_guard_that_fails_in_a_body_sends_the_morsel_back_and_is_given_up_after_thre
         (Pool::default(), Memory::unlimited(), brew_common::seam::Settings::new(), Session::new());
     let under = Under {
         catalog: &catalog,
-        execution: brew_execution_common::Execution {
+        execution: brew_pipeline::Execution {
             query_id: 1,
             cancel: &cancel,
-            budget: brew_execution_common::Budget { memory: &memory, pool: &pool },
+            budget: brew_pipeline::Budget { memory: &memory, pool: &pool },
             session: &session,
         },
         seams: &seams,
@@ -743,10 +743,10 @@ fn a_morsel_past_the_ranges_the_code_was_made_for_runs_the_version_that_checks()
             (Pool::default(), Memory::unlimited(), brew_common::seam::Settings::new(), Session::new());
         let under = Under {
             catalog: &catalog,
-            execution: brew_execution_common::Execution {
+            execution: brew_pipeline::Execution {
                 query_id: 1,
                 cancel: &cancel,
-                budget: brew_execution_common::Budget { memory: &memory, pool: &pool },
+                budget: brew_pipeline::Budget { memory: &memory, pool: &pool },
                 session: &session,
             },
             seams: &seams,
@@ -834,10 +834,10 @@ fn a_value_the_statistics_did_not_have_when_the_code_was_made_goes_through_the_h
             (Pool::default(), Memory::unlimited(), brew_common::seam::Settings::new(), Session::new());
         let under = Under {
             catalog: &catalog,
-            execution: brew_execution_common::Execution {
+            execution: brew_pipeline::Execution {
                 query_id: 1,
                 cancel: &cancel,
-                budget: brew_execution_common::Budget { memory: &memory, pool: &pool },
+                budget: brew_pipeline::Budget { memory: &memory, pool: &pool },
                 session: &session,
             },
             seams: &seams,

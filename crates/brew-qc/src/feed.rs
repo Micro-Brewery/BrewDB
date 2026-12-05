@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use brew_common::{Cancel, Error, ErrorCode, LogicalType, Result};
 use brew_exec::TopCut;
-use brew_execution_common::legacy::Sink;
-use brew_execution_common::{Lease, Morsel as Cut, Progress};
+use brew_pipeline::legacy::Sink;
+use brew_pipeline::{Lease, Morsel as Cut, Progress};
 use brew_plan::Plan;
 use brew_qc_gen::{AccOp, Body, Grouping, Out};
 use brew_qc_ir::status::{Kind, Status};

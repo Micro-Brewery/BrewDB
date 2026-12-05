@@ -12,7 +12,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use brew_physical_plan::PhysicalPlan;
+use brew_physical_plan::tree::PhysicalPlan;
 use brew_pipeline::{ExecutableSink, MetaPipeline};
 
 /// Reason the compiled backend declined a physical plan or sub-pipeline, triggering clean fallback
@@ -93,8 +93,9 @@ impl CompiledLowerer {
 mod tests {
     use brew_common::{Field, LogicalType, Result};
     use brew_expr::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
-    use brew_physical_plan::{PhysicalPlan, PhysicalProperties, PhysicalScan};
-    use brew_pipeline::{ExecutionContext, GlobalSinkState, LocalSinkState, SinkStatus};
+    use brew_physical_plan::tree::{PhysicalPlan, PhysicalProperties, PhysicalScan};
+    use brew_pipeline::meta::GlobalSinkState;
+    use brew_pipeline::{ExecutionContext, LocalSinkState, SinkStatus};
     use brew_vector::Chunk;
 
     use super::*;

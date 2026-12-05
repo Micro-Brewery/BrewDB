@@ -81,7 +81,7 @@ use brew_vector::{Chunk, Vector};
 
 use crate::schema::Schema;
 use crate::sideways;
-use brew_execution_common::Prepared;
+use brew_physical_plan::Prepared;
 
 /// The cutoff one top N shares with the scan under it.
 ///

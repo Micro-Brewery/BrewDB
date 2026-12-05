@@ -104,8 +104,8 @@ impl PhysicalOperator for Project {
     }
 }
 
-use crate::Progress;
 use crate::{Prepared, Scratch};
+use brew_pipeline::Progress;
 use brew_vector::{Chunk, Selection};
 
 /// Shared projection program and error policy for one execution of the original operator.
@@ -218,14 +218,14 @@ impl Project {
     }
 }
 
-impl crate::GlobalOperatorState for ProjectState {
-    fn local_state(&self) -> crate::OperatorState {
-        crate::OperatorState::new(self.operator.create_local_state(self))
+impl brew_pipeline::GlobalOperatorState for ProjectState {
+    fn local_state(&self) -> brew_pipeline::OperatorState {
+        brew_pipeline::OperatorState::new(self.operator.create_local_state(self))
     }
     fn parallel(&self) -> bool {
         true
     }
-    fn prepare_once(&self, _: &crate::Lease<'_>) -> Result<()> {
+    fn prepare_once(&self, _: &brew_pipeline::Lease<'_>) -> Result<()> {
         Ok(())
     }
     fn drains_once(&self) -> bool {
@@ -237,7 +237,11 @@ impl crate::GlobalOperatorState for ProjectState {
     fn drain_once(&self, _: &mut dyn FnMut(&mut Chunk) -> Result<Progress>) -> Result<()> {
         Ok(())
     }
-    fn push_state(&self, chunk: &mut Chunk, local: &mut crate::OperatorState) -> Result<Progress> {
+    fn push_state(
+        &self,
+        chunk: &mut Chunk,
+        local: &mut brew_pipeline::OperatorState,
+    ) -> Result<Progress> {
         self.operator.execute(self, chunk, local.downcast_mut::<Projecting>()?)
     }
     fn row_weight(&self) -> usize {

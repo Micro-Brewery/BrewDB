@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 use brew_catalog::Table;
 use brew_common::{Error, Field, LogicalType, Result, Session};
-use brew_execution_common::Progress;
-use brew_execution_common::legacy::Stream;
+use brew_pipeline::Progress;
+use brew_pipeline::legacy::Stream;
 use brew_formats::open_parquet;
 use brew_functions::common::cast;
 use brew_common::metrics::Counters;
@@ -34,7 +34,7 @@ use brew_vector::{Chunk, Data};
 
 use crate::schema::Schema;
 use crate::source::{file_arguments, positions};
-use brew_execution_common::{Prepared, Scratch};
+use brew_physical_plan::{Prepared, Scratch};
 
 /// Reads the rows its input names out of one Parquet file.
 #[derive(Debug)]

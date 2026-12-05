@@ -136,15 +136,15 @@ impl Scan {
     fn get_data(
         &self,
         state: &ScanState<'_>,
-        morsel: &mut crate::Morsel,
+        morsel: &mut brew_pipeline::Morsel,
         out: &mut brew_vector::Chunk,
-    ) -> Result<crate::Progress> {
+    ) -> Result<brew_pipeline::Progress> {
         state.cursor.read(morsel, out)
     }
 }
 
-impl crate::GlobalSourceState for ScanState<'_> {
-    fn morsel(&self) -> Option<crate::Morsel> {
+impl brew_pipeline::GlobalSourceState for ScanState<'_> {
+    fn morsel(&self) -> Option<brew_pipeline::Morsel> {
         self.cursor.morsel()
     }
     fn morsels(&self, threads: usize, weight: usize) -> Option<usize> {
@@ -155,9 +155,9 @@ impl crate::GlobalSourceState for ScanState<'_> {
     }
     fn read(
         &self,
-        morsel: &mut crate::Morsel,
+        morsel: &mut brew_pipeline::Morsel,
         out: &mut brew_vector::Chunk,
-    ) -> Result<crate::Progress> {
+    ) -> Result<brew_pipeline::Progress> {
         self.operator.get_data(self, morsel, out)
     }
     fn weight(&self) -> usize {

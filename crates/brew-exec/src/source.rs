@@ -21,10 +21,10 @@ use brew_common::{
 };
 use brew_formats::csv::{Part, Reader as CsvReader, Split};
 use brew_vector::encoding::sequence::Sequence;
-use brew_execution_common::GlobalSourceState;
-use brew_execution_common::ScanCursor;
-use brew_execution_common::{Compaction, Gauge, narrow};
-use brew_execution_common::{Morsel, Progress};
+use brew_pipeline::GlobalSourceState;
+use brew_physical_plan::ScanCursor;
+use brew_pipeline::{Compaction, Gauge, narrow};
+use brew_pipeline::{Morsel, Progress};
 use brew_formats::{
     Given, csv_given, hive_value, json_text, open_csv, open_parquet, partitions,
 };
@@ -46,9 +46,9 @@ use crate::register::compaction;
 use crate::schema::Schema;
 use crate::sideways::{Domain, Keys, Sideways};
 use crate::table::{Across, hash};
-use brew_execution_common::{Prepared, Scratch};
-use brew_execution_common::{evaluate_all, evaluate_all_in_time_zone};
-use brew_execution_common::{later_passes, marking_pays};
+use brew_physical_plan::{Prepared, Scratch};
+use brew_physical_plan::{evaluate_all, evaluate_all_in_time_zone};
+use brew_physical_plan::{later_passes, marking_pays};
 
 /// One morsel per position, handed to whoever asks first.
 ///
@@ -784,7 +784,7 @@ pub(crate) struct Pushdown {
     pub(crate) node: NodeRef,
     pub(crate) predicate: ExprRef,
     /// Slot bindings chosen by common planning; None only on named legacy adapters.
-    pub(crate) inputs: Option<brew_execution_common::InputBindings>,
+    pub(crate) inputs: Option<brew_physical_plan::InputBindings>,
     /// The conjuncts, read as tests, in the numbering of what the scan produces.
     pub(crate) tests: Vec<(usize, Op, Bound)>,
     /// Whether those tests are the whole predicate, which is what makes the zone shortcut sound.
@@ -969,7 +969,7 @@ struct Pushed {
     /// allocations of a vector per step of the predicate on a call a scan makes a hundred thousand
     /// times.
     ///
-    /// [`Stream`]: brew_execution_common::legacy::Stream
+    /// [`Stream`]: brew_pipeline::legacy::Stream
     spare: Vec<Mutex<Option<Working>>>,
 }
 
@@ -1097,7 +1097,7 @@ fn valued(
     schema: &Schema,
     predicate: ExprRef,
     session: &Session,
-    bindings: Option<&brew_execution_common::InputBindings>,
+    bindings: Option<&brew_physical_plan::InputBindings>,
 ) -> Vec<Valued> {
     let conjuncts = match *plan.expr(predicate) {
         Expr::Conjunction { op: ConjunctionOp::And, children } => plan.expr_list(children).to_vec(),
@@ -1337,7 +1337,7 @@ fn late_like(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<(usize,
 impl Pushed {
     /// Prepares the offered predicate against what the scan produces.
     ///
-    /// The same three things [`brew_execution_common::Filter`] builds, because this is that operator moved
+    /// The same three things [`brew_physical_plan::Filter`] builds, because this is that operator moved
     /// rather than a second one written: the predicate prepared over the input's types, the
     /// compaction the session asked for, and how many times the rows it keeps get read again.
     ///
@@ -1503,7 +1503,7 @@ impl<'a> NativeScanCursor<'a> {
     pub(crate) fn physical(
         plan: &Plan,
         table: &'a Table,
-        scan: &brew_execution_common::Scan,
+        scan: &brew_physical_plan::Scan,
         schema: &Schema,
         filters: Filters<'a>,
         seams: &Settings,
@@ -3263,7 +3263,7 @@ impl ScanCursor for NativeScanCursor<'_> {
 
     /// A pass over the rows for every step of the filter this scan took off the operator above it.
     ///
-    /// Counted exactly the way [`brew_execution_common::Filter`] counts it, because it is that operator's
+    /// Counted exactly the way [`brew_physical_plan::Filter`] counts it, because it is that operator's
     /// work and the pipeline has to arrive at the same number whichever side of the scan boundary
     /// it is being done on. Zero for a scan with nothing pushed into it, which is a scan that only
     /// reads, and reading is the 1 the pipeline already counts.
@@ -3290,7 +3290,7 @@ fn more(morsel: &Morsel) -> Progress {
 /// there are not many rows to divide and dividing them further buys less than the threads cost. The
 /// second has no ceiling of its own and takes over past about half a million rows, where there is
 /// enough work behind each instance that another one pays for itself. What actually stops it is the
-/// pool, since [`Pipeline::degree`](brew_execution_common::Pipeline::degree) clamps this to the threads the
+/// pool, since [`Pipeline::degree`](brew_pipeline::Pipeline::degree) clamps this to the threads the
 /// database was given.
 ///
 /// The numbers are measured rather than reasoned. Over the whole of ClickBench on the 999,975 row
@@ -3332,7 +3332,7 @@ fn more(morsel: &Morsel) -> Progress {
 /// not about the query, so nothing the operators say should move it.
 ///
 /// Ordinary work is a weight of 1 and gives back exactly the rule that was measured. See
-/// [`Stream::weight`](brew_execution_common::legacy::Stream::weight) for what an operator is answering.
+/// [`Stream::weight`](brew_pipeline::legacy::Stream::weight) for what an operator is answering.
 fn instances_for(rows: usize, weight: usize) -> usize {
     let small = rows.saturating_mul(weight.max(1)).div_ceil(25_000).min(8);
     let large = rows.div_ceil(62_500);
@@ -5104,7 +5104,7 @@ impl GlobalSourceState for Values {
 
 #[cfg(test)]
 mod tests {
-    use brew_execution_common::ScanCursor;
+    use brew_physical_plan::ScanCursor;
     use brew_plan as logical;
 
     use std::sync::Arc;
@@ -5112,8 +5112,8 @@ mod tests {
 
     use brew_catalog::{QualifiedName, Table};
     use brew_common::{Field, LogicalType, Value};
-    use brew_execution_common::GlobalSourceState;
-    use brew_execution_common::Progress;
+    use brew_pipeline::GlobalSourceState;
+    use brew_pipeline::Progress;
     use brew_functions::TableFunction;
     use brew_common::metrics::Counters;
     use brew_plan::{ColumnBinding, Plan};
