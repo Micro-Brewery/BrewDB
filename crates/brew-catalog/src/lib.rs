@@ -15,14 +15,14 @@
 #![forbid(unsafe_code)]
 
 pub mod alter;
-pub mod api;
-pub mod api_impl;
 pub mod catalog;
+pub mod entry;
 pub mod gone;
 pub mod held;
 pub mod index;
 pub mod keys;
 pub mod macros;
+pub mod manager;
 pub mod mirror;
 pub mod name;
 pub mod parent;
@@ -35,19 +35,19 @@ pub mod trigger;
 pub mod view;
 
 pub use alter::Alteration;
-pub use api_impl::{
-    CatalogAdapter, IndexEntryAdapter, MacroEntryAdapter, SchemaAdapter, SequenceEntryAdapter,
-    TableEntryAdapter, ViewEntryAdapter,
-};
 pub use brew_storage::persisted::{PersistedTable, StoredPart};
 pub use catalog::{
     Catalog, DEFAULT_CATALOG, DEFAULT_SCHEMA, DETACHED, Database, Entry, Schema, Sequence, UserType,
+};
+pub use entry::{
+    CatalogHandle, IndexHandle, MacroHandle, SchemaHandle, SequenceHandle, TableHandle, ViewHandle,
 };
 pub use gone::Gone;
 pub use held::Held;
 pub use index::Index;
 pub use keys::{Constraint, ForeignKey, Identity, Key, KeyLog};
 pub use macros::{Macro, Overload, Parameter};
+pub use manager::{CatalogManager, SystemTableProvider};
 pub use mirror::{FileStamp, MIRROR_CATALOG};
 pub use name::{QualifiedName, same_name};
 pub use parent::{Parent, Placement};

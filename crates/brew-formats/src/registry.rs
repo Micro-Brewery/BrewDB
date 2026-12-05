@@ -15,7 +15,7 @@ use brew_expr::table_function::{
 };
 use brew_functions::common::cast::cast_value;
 use brew_io::vfs::SequentialWriter;
-use brew_storage::api::{CopyFormat, CopyWriter};
+use brew_storage::engine::{CopyFormat, CopyWriter};
 use brew_vector::compress::Codec;
 use brew_vector::{Chunk, Selection};
 

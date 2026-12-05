@@ -14,7 +14,7 @@ use brew_expr::datasource::{
     ScanRequest, SourceStatus, TableStatistics,
 };
 use brew_io::vfs::Location;
-use brew_storage::api::{
+use brew_storage::engine::{
     AttachedStorage, ExactAggregate, ExactAggregateOp, RowLookup, StorageEngine, StorageOptions,
     TableStorage, TableWriter, TxnContext,
 };
@@ -695,7 +695,7 @@ impl PersistedTable for Reader {
 #[cfg(test)]
 mod tests {
     use brew_common::LogicalType;
-    use brew_storage::api::TxnId;
+    use brew_storage::engine::TxnId;
 
     use super::*;
     use crate::Writer;

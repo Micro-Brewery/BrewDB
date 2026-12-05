@@ -428,11 +428,11 @@ impl Database {
 
 impl Database {
     /// Exposes a snapshot of all attached databases through the trait-based
-    /// [`brew_catalog::api::CatalogManager`] and [`brew_storage::api::TableStorage`] contracts.
+    /// [`brew_catalog::manager::CatalogManager`] and [`brew_storage::engine::TableStorage`] contracts.
     ///
     /// # Errors
     /// Returns an error if an attached catalog snapshot cannot be registered.
-    pub fn catalog_snapshot_manager(&self) -> Result<brew_catalog::api::CatalogManager> {
+    pub fn catalog_snapshot_manager(&self) -> Result<brew_catalog::manager::CatalogManager> {
         let snapshot = self.shared.read().clone();
         let db_names: Vec<(String, bool)> = snapshot
             .databases()
@@ -444,9 +444,9 @@ impl Database {
             })
             .collect();
         let shared = Arc::new(std::sync::RwLock::new(snapshot));
-        let manager = brew_catalog::api::CatalogManager::new();
+        let manager = brew_catalog::manager::CatalogManager::new();
         for (name, internal) in db_names {
-            let adapter = brew_catalog::CatalogAdapter::open(
+            let adapter = brew_catalog::CatalogHandle::open(
                 Arc::clone(&shared),
                 &name,
                 internal,
@@ -1444,10 +1444,10 @@ mod tests {
 
     #[test]
     fn catalog_snapshot_manager_exposes_memory_and_native_table_storage() {
-        use brew_catalog::api::EntryKind;
+        use brew_catalog::entry::EntryKind;
         use brew_common::Value;
         use brew_expr::datasource::{ScanHints, ScanRequest, SourceStatus};
-        use brew_storage::api::{ExactAggregateOp, TxnContext, TxnId};
+        use brew_storage::engine::{ExactAggregateOp, TxnContext, TxnId};
         use brew_vector::Chunk;
 
         let path = std::env::temp_dir().join(format!(

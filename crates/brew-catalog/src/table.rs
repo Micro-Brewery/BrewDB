@@ -11,7 +11,7 @@ use brew_common::{
     SqlState, Value,
 };
 use brew_vector::encoding::sequence::Sequence;
-use brew_storage::api::TableStorage;
+use brew_storage::engine::TableStorage;
 use brew_storage::memory_engine::MemoryTableStorage;
 use brew_storage::persisted::{
     Constraints, FrequencyCodes, FrequencyOccurrences, FrequencyPrefix, GoneRows, HostEntry,

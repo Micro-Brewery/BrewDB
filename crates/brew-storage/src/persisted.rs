@@ -16,7 +16,7 @@ use brew_common::{Clustering, ColumnFacts, DeclaredType, Field, Result, Value};
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Vector};
 
-use crate::api::TableStorage;
+use crate::engine::TableStorage;
 use crate::zone::{Probe, Range};
 
 /// Section kind tag for sealed key-index runs (`BREWKI1\0`).
