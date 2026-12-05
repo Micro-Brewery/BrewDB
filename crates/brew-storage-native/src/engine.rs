@@ -2,11 +2,13 @@
 //! [`DataSource`], [`RowLookup`], and [`ExactAggregate`] implementation over [`Catalog`] and
 //! [`Reader`].
 
+use std::any::Any;
+use std::ops::Range as StdRange;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use brew_common::bounds::{Frequencies, Zones};
-use brew_common::{ColumnFacts, Error, Field, Provenance, Result, Stat, Value};
+use brew_common::bounds::{Bound, Frequencies, Zones};
+use brew_common::{Clustering, ColumnFacts, Error, Field, Provenance, Result, Stat, Value};
 use brew_expr::datasource::{
     ColumnStatistics, DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints,
     ScanRequest, SourceStatus, TableStatistics,
@@ -16,6 +18,12 @@ use brew_storage::api::{
     AttachedStorage, ExactAggregate, ExactAggregateOp, RowLookup, StorageEngine, StorageOptions,
     TableStorage, TableWriter, TxnContext,
 };
+use brew_storage::persisted::{
+    Constraints, FrequencyCodes, FrequencyOccurrences, FrequencyPrefix, GoneRows, PersistedTable,
+    StoredPart,
+};
+use brew_storage::{Probe, Range};
+use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Selection, Vector};
 
 use crate::{Catalog, Reader};
@@ -455,6 +463,232 @@ impl StorageEngine for NativeStorageEngine {
             read_only: options.read_only,
             catalog,
         }))
+    }
+}
+
+/// Downcasts a [`PersistedTable`] handle to its underlying native [`Reader`], if backed by
+/// `brew-storage-native`.
+#[must_use]
+pub fn native_reader(table: &dyn PersistedTable) -> Option<&Reader> {
+    table.downcast_ref::<Reader>()
+}
+
+impl PersistedTable for Reader {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn to_table_storage(&self) -> Arc<dyn TableStorage> {
+        Arc::new(NativeTableStorage::new(Arc::new(self.clone())))
+    }
+
+    fn table_name(&self) -> &str {
+        self.table().name()
+    }
+
+    fn fields(&self) -> &[Field] {
+        self.table().fields()
+    }
+
+    fn row_count(&self) -> usize {
+        self.table().rows()
+    }
+
+    fn clustering(&self) -> Option<&Clustering> {
+        self.table().clustering()
+    }
+
+    fn constraints(&self) -> &Constraints {
+        self.table().constraints()
+    }
+
+    fn parts(&self) -> usize {
+        self.parts()
+    }
+
+    fn part_rows(&self, part: usize) -> usize {
+        self.part_rows(part)
+    }
+
+    fn stripe_parts(&self) -> Vec<StdRange<usize>> {
+        self.stripe_parts()
+    }
+
+    fn stripe_rows(&self, stripe: usize) -> usize {
+        self.stripe_rows(stripe)
+    }
+
+    fn keep_stripes(&self, stripes: usize) {
+        self.keep_stripes(stripes);
+    }
+
+    fn gone(&self) -> Option<&GoneRows> {
+        self.gone()
+    }
+
+    fn held_whole(&self, column: usize) -> Option<Arc<Vector>> {
+        self.held_whole(column)
+    }
+
+    fn hold_whole(&self, column: usize, vector: &Arc<Vector>) {
+        self.hold_whole(column, vector);
+    }
+
+    fn stored_parts(&self, column: usize) -> Result<Vec<StoredPart>> {
+        self.stored(column)
+    }
+
+    fn read_part(&self, part: usize, columns: &[usize]) -> Result<Chunk> {
+        self.read(part, columns)
+    }
+
+    fn read_part_sparse(&self, part: usize, columns: &[usize]) -> Result<Chunk> {
+        self.read_sparse(part, columns)
+    }
+
+    fn read_rows(
+        &self,
+        part: usize,
+        columns: &[usize],
+        positions: &[u32],
+        whole: bool,
+    ) -> Result<Chunk> {
+        self.read_rows(part, columns, positions, whole)
+    }
+
+    fn rows_holding(
+        &self,
+        part: usize,
+        column: usize,
+        sequences: &[Sequence],
+        negated: bool,
+    ) -> Result<Option<Vec<u32>>> {
+        self.rows_holding(part, column, sequences, negated)
+    }
+
+    fn rows_equal(
+        &self,
+        part: usize,
+        column: usize,
+        literals: &[&[u8]],
+    ) -> Result<Option<Vec<u32>>> {
+        self.rows_equal(part, column, literals)
+    }
+
+    fn skips(&self, part: usize, probes: &[Probe]) -> bool {
+        self.skips(part, probes)
+    }
+
+    fn certain(&self, part: usize, probes: &[Probe]) -> bool {
+        self.certain(part, probes)
+    }
+
+    fn ruled_by(&self, part: usize, column: usize, rule: &dyn Fn(&Range) -> bool) -> bool {
+        self.ruled_by(part, column, rule)
+    }
+
+    fn part_range(&self, part: usize, column: usize) -> Option<Range> {
+        self.part_range(part, column)
+    }
+
+    fn stripe_skips(&self, stripe: usize, probes: &[Probe]) -> bool {
+        self.stripe_skips(stripe, probes)
+    }
+
+    fn stripe_ruled_by(&self, stripe: usize, column: usize, rule: &dyn Fn(&Range) -> bool) -> bool {
+        self.stripe_ruled_by(stripe, column, rule)
+    }
+
+    fn top_frequencies(&self, column: usize, top: usize) -> Result<Option<Vec<(Value, u64)>>> {
+        self.top_frequencies(column, top)
+    }
+
+    fn exact_frequencies(&self, column: usize) -> Result<Option<Vec<(Value, u64)>>> {
+        self.exact_frequencies(column)
+    }
+
+    fn frequency_prefix(&self, column: usize) -> Result<Option<FrequencyPrefix>> {
+        self.frequency_prefix(column)
+    }
+
+    fn frequency_occurrences(&self, column: usize) -> Result<Option<FrequencyOccurrences>> {
+        self.frequency_occurrences(column)
+    }
+
+    fn frequency_codes(&self, column: usize) -> Result<Option<FrequencyCodes>> {
+        self.frequency_codes(column)
+    }
+
+    fn distinct_values(&self, column: usize) -> Result<Option<u64>> {
+        self.distinct_values(column)
+    }
+
+    fn null_count(&self, column: usize) -> Result<u64> {
+        self.null_count(column)
+    }
+
+    fn text_extremes(&self, column: usize) -> Result<Option<(Value, Value)>> {
+        self.text_extremes(column)
+    }
+
+    fn exact_extremes(&self, column: usize) -> Result<Option<(Bound, Bound)>> {
+        self.exact_extremes(column)
+    }
+
+    fn exact_sum(&self, column: usize) -> Result<Option<(i128, u64)>> {
+        self.exact_sum(column)
+    }
+
+    fn gone_sums(
+        &self,
+        gone: &GoneRows,
+        before: Option<&GoneRows>,
+    ) -> Result<Vec<Option<(i128, u64)>>> {
+        self.gone_sums(gone, before)
+    }
+
+    fn zones(&self) -> Arc<dyn Zones> {
+        Arc::new(crate::Stripes::new(self.clone()))
+    }
+
+    fn frequencies(&self) -> Arc<dyn Frequencies> {
+        Arc::new(crate::Common::new(self.clone()))
+    }
+
+    fn distincts(&self) -> Vec<(String, Stat<u64>)> {
+        crate::distincts(self).unwrap_or_default()
+    }
+
+    fn facts(&self) -> Arc<ColumnFacts> {
+        crate::facts(self)
+    }
+
+    fn ascending(&self) -> Vec<String> {
+        crate::ascending(self)
+    }
+
+    fn widths(&self) -> Vec<(String, u64)> {
+        crate::widths(self)
+    }
+
+    fn usable_section_head(&self, kind: &[u8; 8], id: u64, len: usize) -> Option<Vec<u8>> {
+        let table = self.table();
+        let held = table
+            .sections()
+            .iter()
+            .find(|held| held.kind == *kind && held.id == id)
+            .filter(|held| held.usable(table.generation()))?;
+        self.payload_head(held, len).ok()
+    }
+
+    fn usable_section_payload(&self, kind: &[u8; 8], id: u64) -> Option<Vec<u8>> {
+        let table = self.table();
+        let held = table
+            .sections()
+            .iter()
+            .find(|held| held.kind == *kind && held.id == id)
+            .filter(|held| held.usable(table.generation()))?;
+        self.payload(held).ok()
     }
 }
 

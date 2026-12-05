@@ -1036,7 +1036,7 @@ impl Shared {
                         let reader = brew_storage_native::Catalog::open(path)?.table(&table)?;
                         let mut catalog = self.write();
                         catalog.create_table(create.name.clone(), create.columns)?;
-                        catalog.table_mut(&create.name)?.commit_native(reader)?;
+                        catalog.table_mut(&create.name)?.commit_native(Arc::new(reader))?;
                         let written = catalog.table(&create.name)?.rows().len();
                         return QueryResult::created(Some(written));
                     }
@@ -1355,7 +1355,7 @@ impl Shared {
                                 // the file.
                                 let reader = brew_storage_native::Catalog::open(path)?.table(&table)?;
                                 let added = reader.table().rows();
-                                catalog.table_mut(&insert.name)?.commit_native(reader)?;
+                                catalog.table_mut(&insert.name)?.commit_native(Arc::new(reader))?;
                                 // The rows are in the file already. What is left is a file the
                                 // sink may have written without an anchor, which the checkpoint
                                 // puts back, and which costs a new catalog and nothing else.

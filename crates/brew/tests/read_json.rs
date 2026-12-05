@@ -46,7 +46,7 @@ impl Files {
             ("u2.json", b"{\"c\":\"x\",\"a\":1.5,\"b\":7}\n"),
             ("u3.json", b"{\"a\":\"2020-01-01\",\"s\":{\"x\":1}}\n"),
             ("u4.json", b"{\"s\":{\"y\":\"q\"},\"A\":3}\n"),
-            ("rows.json.gz", include_bytes!("../../brew-compress/tests/data/rows.gz")),
+            ("rows.json.gz", include_bytes!("../../brew-vector/tests/data/rows.gz")),
         ];
         for (name, bytes) in files {
             std::fs::write(dir.join(name), bytes).expect("a fixture is written");

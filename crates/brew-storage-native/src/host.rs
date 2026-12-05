@@ -24,14 +24,7 @@ pub struct HostSummary {
     pub entries: Vec<HostEntry>,
 }
 
-/// The aggregate state needed by ClickBench's host grouping.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostEntry {
-    pub host: String,
-    pub count: u64,
-    pub bytes_sum: i128,
-    pub minimum: String,
-}
+pub use brew_storage::persisted::HostEntry;
 
 /// The anchored, case-sensitive ClickBench host replacement over valid UTF-8 bytes.
 #[allow(dead_code)]

@@ -1634,7 +1634,7 @@ fn exact(
     let keyed = parent.and_then(|(parent, key)| {
         let key = traced(plan, parent, key)?;
         let (parent_table, parent_columns) = scanned(plan, catalog, parent, key.table).ok()??;
-        let parent_rows = parent_table.rows().stored()?;
+        let parent_rows = parent_table.rows().stored().and_then(brew_storage_native::native_reader)?;
         let parent_column = stored_column(plan, parent_table, key.table, parent_columns, key)?;
         brew_storage_native::graph::holds_key_map(parent_rows, parent_column)
             .then_some((parent_table, parent_column))
@@ -1644,16 +1644,16 @@ fn exact(
     else {
         // A build side that is not a stored parent, joined to the driving table's own unique key,
         // is turned into driving rows by that key's map. See `sideways::owned`.
-        let child_rows = child_table.rows().stored()?;
+        let child_rows = child_table.rows().stored().and_then(brew_storage_native::native_reader)?;
         return (parent.is_some() && brew_storage_native::graph::holds_key_map(child_rows, child_column))
             .then(|| Exact::own(child_rows.clone(), child_column));
     };
-    let parent_rows = parent_table.rows().stored()?;
+    let parent_rows = parent_table.rows().stored().and_then(brew_storage_native::native_reader)?;
     // No link is a join that still has the key map, and the key map alone is enough for an exact
     // test of the driving column's values, see `sideways::Domain`. A link over the budget is not in
     // the file, and neither is one for a child that is not one committed file. Both are read when
     // the build side first asks, see `sideways::Exact`.
-    let child = child_table.rows().stored().map(|child_rows| {
+    let child = child_table.rows().stored().and_then(brew_storage_native::native_reader).map(|child_rows| {
         let edge = brew_storage_native::graph::Edge {
             child: child_table.name().table.clone(),
             child_column,
@@ -1689,14 +1689,14 @@ fn linked_parent<'a>(
     child: &Table,
     child_column: usize,
 ) -> Option<(&'a Table, usize)> {
-    let rows = child.rows().stored()?;
+    let rows = child.rows().stored().and_then(brew_storage_native::native_reader)?;
     let (name, column) = brew_storage_native::graph::link_parent(rows, child_column)
         .or_else(|| brew_storage_native::graph::adjacency_parent(rows, child_column))?;
     let owner = child.name();
     let parent = catalog
         .table(&QualifiedName::new(owner.catalog.clone(), owner.schema.clone(), name))
         .ok()?;
-    brew_storage_native::graph::holds_key_map(parent.rows().stored()?, column).then_some((parent, column))
+    brew_storage_native::graph::holds_key_map(parent.rows().stored().and_then(brew_storage_native::native_reader)?, column).then_some((parent, column))
 }
 
 /// The most children one parent may have for a join to walk to its siblings.
@@ -1799,7 +1799,7 @@ fn walk(
         return None;
     }
     let (table, index, columns) = whole_table(plan, catalog, node).ok()??;
-    let rows = table.rows().stored()?;
+    let rows = table.rows().stored().and_then(brew_storage_native::native_reader)?;
     // The equality the walk follows, which the siblings hold by construction and so is not tested.
     let (at, key, child_column) = conditions.iter().enumerate().find_map(|(at, &condition)| {
         let [first, second] = equated(plan, condition)?;
@@ -1811,7 +1811,7 @@ fn walk(
         Some((at, other, stored_column(plan, table, index, columns, child)?))
     })?;
     let (parent, parent_column) = linked_parent(catalog, table, child_column)?;
-    let parent_rows = parent.rows().stored()?;
+    let parent_rows = parent.rows().stored().and_then(brew_storage_native::native_reader)?;
     let edge = brew_storage_native::graph::Edge {
         child: table.name().table.clone(),
         child_column,
@@ -2288,7 +2288,7 @@ fn covering_grouped_distinct<'a>(
     if !matches!(group_type, LogicalType::TinyInt | LogicalType::SmallInt | LogicalType::Integer) {
         return Ok(None);
     }
-    let Some(reader) = table.rows().stored() else { return Ok(None) };
+    let Some(reader) = table.rows().stored().and_then(brew_storage_native::native_reader) else { return Ok(None) };
     if !reader.has_run_projection(order_column, group_column)? {
         return Ok(None);
     }
@@ -3499,8 +3499,11 @@ impl<'a> Building<'a, '_> {
         let column =
             stored_column(self.plan, parent_table, parent_index, parent_columns, parent_key)
                 .ok_or_else(|| refuse("a parent key that is not a stored column"))?;
-        let rows =
-            parent_table.rows().stored().ok_or_else(|| refuse("a parent not in one file"))?;
+        let rows = parent_table
+            .rows()
+            .stored()
+            .and_then(brew_storage_native::native_reader)
+            .ok_or_else(|| refuse("a parent not in one file"))?;
         let map = brew_storage_native::graph::shared_key_map(rows, column)
             .ok_or_else(|| refuse("a parent with no key map"))?;
         let (base, count) = (map.form() == brew_storage_native::graph_model::keymap::Form::Identity)
@@ -3533,8 +3536,10 @@ impl<'a> Building<'a, '_> {
         else {
             return Err(refuse("a child that is not a stored table"));
         };
-        let (Some(child_rows), Some(parent_rows)) =
-            (child_table.rows().stored(), parent_table.rows().stored())
+        let (Some(child_rows), Some(parent_rows)) = (
+            child_table.rows().stored().and_then(brew_storage_native::native_reader),
+            parent_table.rows().stored().and_then(brew_storage_native::native_reader),
+        )
         else {
             return Err(refuse("a table that is not one committed file"));
         };
@@ -4526,7 +4531,7 @@ fn listing(
     binding: ColumnBinding,
 ) -> Option<Exact> {
     let (child_table, child_columns) = scanned(plan, catalog, input, binding.table).ok()??;
-    let child_rows = child_table.rows().stored()?;
+    let child_rows = child_table.rows().stored().and_then(brew_storage_native::native_reader)?;
     let child_column = stored_column(plan, child_table, binding.table, child_columns, binding)?;
     if brew_storage_native::graph::holds_key_map(child_rows, child_column) {
         return Some(Exact::own(child_rows.clone(), child_column));
@@ -4535,7 +4540,7 @@ fn listing(
     let filtered = filters(plan, input);
     let mut name = child_table.name().clone();
     name.table = parent;
-    let parent_rows = catalog.table(&name).ok()?.rows().stored()?;
+    let parent_rows = catalog.table(&name).ok()?.rows().stored().and_then(brew_storage_native::native_reader)?;
     if !brew_storage_native::graph::holds_key_map(parent_rows, parent_column) {
         return None;
     }
@@ -4622,7 +4627,9 @@ mod tests {
         writer.finish().expect("commit");
         let native = brew_storage_native::Catalog::open(&path).expect("reopen");
         let mut catalog = Catalog::new();
-        catalog.create_native_table(native.table("items").expect("stored table")).expect("attach");
+        catalog
+            .create_native_table(std::sync::Arc::new(native.table("items").expect("stored table")))
+            .expect("attach");
         (path, catalog)
     }
 

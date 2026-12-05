@@ -16,6 +16,7 @@
 
 pub mod alter;
 pub mod api;
+pub mod api_impl;
 pub mod catalog;
 pub mod gone;
 pub mod held;
@@ -34,7 +35,11 @@ pub mod trigger;
 pub mod view;
 
 pub use alter::Alteration;
-pub use brew_storage_native::StoredPart;
+pub use api_impl::{
+    CatalogAdapter, IndexEntryAdapter, MacroEntryAdapter, SchemaAdapter, SequenceEntryAdapter,
+    TableEntryAdapter, ViewEntryAdapter,
+};
+pub use brew_storage::persisted::{PersistedTable, StoredPart};
 pub use catalog::{
     Catalog, DEFAULT_CATALOG, DEFAULT_SCHEMA, DETACHED, Database, Entry, Schema, Sequence, UserType,
 };

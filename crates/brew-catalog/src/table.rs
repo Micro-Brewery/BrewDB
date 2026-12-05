@@ -11,9 +11,11 @@ use brew_common::{
     SqlState, Value,
 };
 use brew_vector::encoding::sequence::Sequence;
-use brew_storage_native::{
-    Common, FrequencyCodes, FrequencyOccurrences, FrequencyPrefix, PairFrequencyCounts,
-    Reader as NativeReader, StoredPart, Stripes,
+use brew_storage::api::TableStorage;
+use brew_storage::memory_engine::MemoryTableStorage;
+use brew_storage::persisted::{
+    Constraints, FrequencyCodes, FrequencyOccurrences, FrequencyPrefix, GoneRows, HostEntry,
+    PairFrequencyCounts, PersistedTable, StoredForeign, StoredIndex, StoredPart,
 };
 use brew_storage::{MemoryTable, Probe, Range};
 use brew_vector::{Builder, Chunk, Selection, VECTOR_SIZE, Vector, concat};
@@ -86,7 +88,7 @@ pub enum Rows {
     /// Mutable chunks owned by this process.
     Memory(MemoryTable),
     /// Immutable stripes read by projected column from one file.
-    Native(NativeReader),
+    Native(Arc<dyn PersistedTable>),
     /// A committed file with rows appended since, which the next checkpoint folds back into one.
     ///
     /// A table stops being one of the two other kinds the moment somebody inserts into it after it
@@ -102,7 +104,7 @@ pub enum Rows {
     /// added up. [`Rows::is_native`] is false here, so a checkpoint does not carry the table
     /// forward as it is. It keeps the file's stripes and writes the rows since after them, which
     /// [`Rows::grown_from`] says where to start.
-    Grown(NativeReader, MemoryTable),
+    Grown(Arc<dyn PersistedTable>, MemoryTable),
     /// A committed file some of whose rows a `DELETE` took out since, or an `UPDATE` wrote over.
     ///
     /// The file stays the file and [`Gone`] says which of its rows are no longer there, so a
@@ -124,7 +126,7 @@ pub enum Rows {
     /// empty this is the file and its gone rows and nothing else, and says what it always said.
     /// Once it holds rows, the statistics go quiet the way a grown table's do, and a checkpoint
     /// extends the file with them and marks the gone rows again, see [`Rows::grown_from`].
-    Masked(NativeReader, Arc<Gone>, MemoryTable),
+    Masked(Arc<dyn PersistedTable>, Arc<Gone>, MemoryTable),
 }
 
 /// Two columns fetched at sparse native row ordinals without materializing their string values.
@@ -163,7 +165,7 @@ impl Rows {
         // Rows appended after a delete or an update go after the file and its gone rows, in the
         // table in memory a masked file keeps for them.
         if let Self::Native(reader) = self {
-            *self = Self::Grown(reader.clone(), Self::tail_of(reader));
+            *self = Self::Grown(reader.clone(), Self::tail_of(reader.as_ref()));
         }
         match self {
             Self::Memory(rows) | Self::Grown(_, rows) | Self::Masked(_, _, rows) => Ok(rows),
@@ -173,14 +175,14 @@ impl Rows {
 
     /// A file with `gone` rows gone and nothing appended yet.
     #[must_use]
-    pub fn masked(reader: NativeReader, gone: Arc<Gone>) -> Self {
-        let tail = Self::tail_of(&reader);
+    pub fn masked(reader: Arc<dyn PersistedTable>, gone: Arc<Gone>) -> Self {
+        let tail = Self::tail_of(reader.as_ref());
         Self::Masked(reader, gone, tail)
     }
 
     /// An empty table in memory with the columns of the file `reader` reads.
-    fn tail_of(reader: &NativeReader) -> MemoryTable {
-        MemoryTable::new(reader.table().fields().iter().map(|field| field.ty.clone()).collect())
+    fn tail_of(reader: &dyn PersistedTable) -> MemoryTable {
+        MemoryTable::new(reader.fields().iter().map(|field| field.ty.clone()).collect())
     }
 
     /// Part `at` of a file read as `part`, holding `columns`, with the rows an update wrote into
@@ -188,7 +190,7 @@ impl Rows {
     /// file's string codes. `slots` names the rows of the part that were read, by the file's
     /// count, when not all of them were.
     fn patched(
-        reader: &NativeReader,
+        reader: &dyn PersistedTable,
         gone: &Gone,
         at: usize,
         columns: &[usize],
@@ -199,7 +201,7 @@ impl Rows {
             return Ok(part);
         }
         let patch = gone.patch(at);
-        let fields = reader.table().fields();
+        let fields = reader.fields();
         let rows = part.len();
         let mut laid = Vec::with_capacity(part.width());
         for (read, &column) in part.into_columns().into_iter().zip(columns) {
@@ -226,7 +228,7 @@ impl Rows {
     /// Whether an update wrote one of the columns `probes` test in a part of stripe `stripe`, which
     /// is when what the file says about the stripe stops being true.
     fn stripe_changed(
-        reader: &NativeReader,
+        reader: &dyn PersistedTable,
         gone: &Gone,
         stripe: usize,
         columns: impl Iterator<Item = usize> + Clone,
@@ -240,7 +242,7 @@ impl Rows {
 
     /// The rows of part `at` of a file with some rows gone that are still there, or `None` when
     /// all of them are.
-    fn live(reader: &NativeReader, gone: &Gone, at: usize) -> Option<Vec<u32>> {
+    fn live(reader: &dyn PersistedTable, gone: &Gone, at: usize) -> Option<Vec<u32>> {
         gone.live(at, reader.part_rows(at))
     }
 
@@ -258,9 +260,9 @@ impl Rows {
     /// table rewritten since the section was built. Both checks are the section 3.1 rule that a
     /// graph section changes the time and never the answer.
     #[must_use]
-    pub fn stored(&self) -> Option<&NativeReader> {
+    pub fn stored(&self) -> Option<&dyn PersistedTable> {
         match self {
-            Self::Native(reader) => Some(reader),
+            Self::Native(reader) => Some(reader.as_ref()),
             Self::Memory(_) | Self::Grown(..) | Self::Masked(..) => None,
         }
     }
@@ -327,7 +329,7 @@ impl Rows {
         &self,
         _column: usize,
         _minimum_count: u64,
-    ) -> Result<Option<Vec<brew_storage_native::host::HostEntry>>> {
+    ) -> Result<Option<Vec<HostEntry>>> {
         Ok(None)
     }
 
@@ -526,7 +528,7 @@ impl Rows {
             let handles = (0..workers)
                 .map(|worker| {
                     let parts = worker * each..((worker + 1) * each).min(parts);
-                    scope.spawn(move || Self::coded_parts(reader, columns, wanted, parts))
+                    scope.spawn(move || Self::coded_parts(reader.as_ref(), columns, wanted, parts))
                 })
                 .collect::<Vec<_>>();
             handles
@@ -555,7 +557,7 @@ impl Rows {
 
     /// One worker's share of [`Rows::coded_rows`], the parts in `parts` read in order.
     fn coded_parts(
-        reader: &NativeReader,
+        reader: &dyn PersistedTable,
         columns: &[usize],
         wanted: &[bool],
         parts: std::ops::Range<usize>,
@@ -563,7 +565,7 @@ impl Rows {
         let mut rows = CodedRows::default();
         let mut dictionary: Option<Arc<Vector>> = None;
         for part in parts {
-            let held = reader.read(part, columns)?;
+            let held = reader.read_part(part, columns)?;
             let vector = held.column(0)?;
             let Some((part_codes, values)) = vector.stable_dictionary_parts() else {
                 return Ok(None);
@@ -612,10 +614,10 @@ impl Rows {
         ordinals: &[u64],
     ) -> Result<Option<StablePairCodes>> {
         let Self::Native(reader) = self else { return Ok(None) };
-        let (locations, dense) = Self::native_locations(reader, ordinals)?;
+        let (locations, dense) = Self::native_locations(reader.as_ref(), ordinals)?;
         let (first, coded) = std::thread::scope(|scope| {
-            let first = scope.spawn(|| Self::read_native_signed(reader, first, &locations, dense));
-            let coded = scope.spawn(|| Self::read_native_codes(reader, second, &locations, dense));
+            let first = scope.spawn(|| Self::read_native_signed(reader.as_ref(), first, &locations, dense));
+            let coded = scope.spawn(|| Self::read_native_codes(reader.as_ref(), second, &locations, dense));
             let first = first
                 .join()
                 .map_err(|_| Error::internal("a signed sparse-fetch worker panicked"))??;
@@ -631,12 +633,12 @@ impl Rows {
     /// Reads one stable-dictionary column at sorted native row ordinals without its string values.
     pub fn stable_codes_at(&self, column: usize, ordinals: &[u64]) -> Result<Option<StableCodes>> {
         let Self::Native(reader) = self else { return Ok(None) };
-        let (locations, dense) = Self::native_locations(reader, ordinals)?;
-        Self::read_native_codes(reader, column, &locations, dense)
+        let (locations, dense) = Self::native_locations(reader.as_ref(), ordinals)?;
+        Self::read_native_codes(reader.as_ref(), column, &locations, dense)
     }
 
     fn native_locations(
-        reader: &NativeReader,
+        reader: &dyn PersistedTable,
         ordinals: &[u64],
     ) -> Result<(Vec<(usize, usize)>, bool)> {
         let mut ends = Vec::with_capacity(reader.parts());
@@ -666,7 +668,7 @@ impl Rows {
     }
 
     fn read_native_signed(
-        reader: &NativeReader,
+        reader: &dyn PersistedTable,
         column: usize,
         locations: &[(usize, usize)],
         dense: bool,
@@ -680,9 +682,9 @@ impl Rows {
                 upto += 1;
             }
             let held = if dense {
-                reader.read(part, &[column])?
+                reader.read_part(part, &[column])?
             } else {
-                reader.read_sparse(part, &[column])?
+                reader.read_part_sparse(part, &[column])?
             };
             let vector = held.column(0)?;
             for &(_, row) in &locations[from..upto] {
@@ -700,7 +702,7 @@ impl Rows {
     }
 
     fn read_native_codes(
-        reader: &NativeReader,
+        reader: &dyn PersistedTable,
         column: usize,
         locations: &[(usize, usize)],
         dense: bool,
@@ -715,9 +717,9 @@ impl Rows {
                 upto += 1;
             }
             let held = if dense {
-                reader.read(part, &[column])?
+                reader.read_part(part, &[column])?
             } else {
-                reader.read_sparse(part, &[column])?
+                reader.read_part_sparse(part, &[column])?
             };
             let vector = held.column(0)?;
             let Some((part_codes, values)) = vector.stable_dictionary_parts() else {
@@ -770,7 +772,7 @@ impl Rows {
             return Err(Error::internal("a row fetch has a different number of columns and types"));
         }
         if let Self::Native(reader) = self {
-            return Self::native_rows_at(reader, types, columns, ordinals);
+            return Self::native_rows_at(reader.as_ref(), types, columns, ordinals);
         }
         let mut values = vec![Vec::with_capacity(ordinals.len()); columns.len()];
         let mut cached: Option<(usize, Chunk)> = None;
@@ -814,7 +816,7 @@ impl Rows {
     /// rows in several parts. Keeping the workers alive across those parts avoids a scoped thread
     /// launch and join for every winning part.
     fn native_rows_at(
-        reader: &NativeReader,
+        reader: &dyn PersistedTable,
         types: &[LogicalType],
         columns: &[usize],
         ordinals: &[u64],
@@ -894,7 +896,7 @@ impl Rows {
     }
 
     fn read_native_columns(
-        reader: &NativeReader,
+        reader: &dyn PersistedTable,
         columns: &[usize],
         types: &[LogicalType],
         locations: &[(usize, usize)],
@@ -926,9 +928,9 @@ impl Rows {
                 continue;
             }
             let held = if dense {
-                reader.read(part, columns)?
+                reader.read_part(part, columns)?
             } else {
-                reader.read_sparse(part, columns)?
+                reader.read_part_sparse(part, columns)?
             };
             for (at, pieces) in pieces.iter_mut().enumerate() {
                 pieces.push(held.column(at)?.gather(&selected)?);
@@ -957,7 +959,7 @@ impl Rows {
         match self {
             Self::Memory(rows) => rows.types().to_vec(),
             Self::Native(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
-                reader.table().fields().iter().map(|field| field.ty.clone()).collect()
+                reader.fields().iter().map(|field| field.ty.clone()).collect()
             }
         }
     }
@@ -967,10 +969,10 @@ impl Rows {
     pub fn len(&self) -> usize {
         match self {
             Self::Memory(rows) => rows.len(),
-            Self::Native(reader) => reader.table().rows(),
-            Self::Grown(reader, rows) => reader.table().rows().saturating_add(rows.len()),
+            Self::Native(reader) => reader.row_count(),
+            Self::Grown(reader, rows) => reader.row_count().saturating_add(rows.len()),
             Self::Masked(reader, gone, rows) => {
-                reader.table().rows().saturating_sub(gone.total()).saturating_add(rows.len())
+                reader.row_count().saturating_sub(gone.total()).saturating_add(rows.len())
             }
         }
     }
@@ -995,7 +997,7 @@ impl Rows {
     /// # Errors
     ///
     /// If what the file records names a part it does not have.
-    pub fn of_file(reader: NativeReader) -> Result<Self> {
+    pub fn of_file(reader: Arc<dyn PersistedTable>) -> Result<Self> {
         let Some(stored) = reader.gone() else { return Ok(Self::Native(reader)) };
         let gone = Gone::stored(reader.parts(), stored)?;
         Ok(Self::masked(reader, Arc::new(gone)))
@@ -1023,21 +1025,21 @@ impl Rows {
     #[must_use]
     pub fn markable(&self) -> bool {
         matches!(self, Self::Masked(reader, gone, rows)
-            if rows.is_empty() && !self.is_stored() && Self::few_gone(reader, gone))
+            if rows.is_empty() && !self.is_stored() && Self::few_gone(reader.as_ref(), gone))
     }
 
     /// Whether few enough of the file's rows are gone or written over for a checkpoint to write
     /// down which, rather than write the rest of the table again. See [`Self::marks`].
-    fn few_gone(reader: &NativeReader, gone: &Gone) -> bool {
-        gone.total() * 2 <= reader.table().rows()
-            && gone.patched_rows() * PATCHED_SHARE <= reader.table().rows()
+    fn few_gone(reader: &dyn PersistedTable, gone: &Gone) -> bool {
+        gone.total() * 2 <= reader.row_count()
+            && gone.patched_rows() * PATCHED_SHARE <= reader.row_count()
     }
 
     /// Whether these are a file's rows with some gone and rows appended since, which a checkpoint
     /// writes by extending the file and marking the gone rows again.
     fn extends_marked(&self) -> bool {
         matches!(self, Self::Masked(reader, gone, rows)
-            if !rows.is_empty() && Self::few_gone(reader, gone))
+            if !rows.is_empty() && Self::few_gone(reader.as_ref(), gone))
     }
 
     /// For a table whose file is still the one it was read from and some of whose rows a delete
@@ -1059,7 +1061,7 @@ impl Rows {
     /// # Errors
     ///
     /// If a part the new rows went from does not read back.
-    pub fn marks(&self) -> Result<Option<brew_storage_native::GoneRows>> {
+    pub fn marks(&self) -> Result<Option<GoneRows>> {
         match self {
             Self::Masked(reader, gone, _) if self.markable() || self.extends_marked() => {
                 let mut marks = gone.marks();
@@ -1079,9 +1081,9 @@ impl Rows {
     #[must_use]
     pub fn grown_from(&self) -> Option<(usize, usize)> {
         match self {
-            Self::Grown(reader, _) => Some((reader.table().rows(), reader.parts())),
+            Self::Grown(reader, _) => Some((reader.row_count(), reader.parts())),
             Self::Masked(reader, ..) if self.extends_marked() => {
-                Some((reader.table().rows(), reader.parts()))
+                Some((reader.row_count(), reader.parts()))
             }
             Self::Memory(_) | Self::Native(_) | Self::Masked(..) => None,
         }
@@ -1097,7 +1099,7 @@ impl Rows {
     }
 
     /// `column` laid end to end by a statement before this one, when the table is one file and the
-    /// file's reader still holds it. See [`NativeReader::hold_whole`].
+    /// file's reader still holds it. See [`PersistedTable::hold_whole`].
     #[must_use]
     pub fn held_whole(&self, column: usize) -> Option<Arc<Vector>> {
         self.stored()?.held_whole(column)
@@ -1114,10 +1116,10 @@ impl Rows {
 
     /// The file these rows were read from, whose parts come first, and its rows gone since, when
     /// the rows are of a file.
-    pub(crate) fn file(&self) -> Option<(&NativeReader, Option<&Gone>)> {
+    pub(crate) fn file(&self) -> Option<(&dyn PersistedTable, Option<&Gone>)> {
         match self {
-            Self::Native(reader) | Self::Grown(reader, _) => Some((reader, None)),
-            Self::Masked(reader, gone, _) => Some((reader, Some(gone))),
+            Self::Native(reader) | Self::Grown(reader, _) => Some((reader.as_ref(), None)),
+            Self::Masked(reader, gone, _) => Some((reader.as_ref(), Some(gone))),
             Self::Memory(_) => None,
         }
     }
@@ -1207,14 +1209,14 @@ impl Rows {
     pub fn read(&self, at: usize, columns: &[usize]) -> Result<Chunk> {
         match self {
             Self::Memory(rows) => rows.read(at, columns),
-            Self::Native(reader) => reader.read(at, columns),
+            Self::Native(reader) => reader.read_part(at, columns),
             Self::Masked(reader, _, rows) if at >= reader.parts() => {
                 rows.read(at - reader.parts(), columns)
             }
             Self::Masked(reader, gone, rows) => {
-                let read = reader.read(at, columns)?;
-                let part = Self::patched(reader, gone, at, columns, read, None)?;
-                let part = match Self::live(reader, gone, at) {
+                let read = reader.read_part(at, columns)?;
+                let part = Self::patched(reader.as_ref(), gone, at, columns, read, None)?;
+                let part = match Self::live(reader.as_ref(), gone, at) {
                     // Gathered rather than selected, so what a checkpoint writes from it is a plain
                     // column and not a window onto the rows it is leaving behind.
                     Some(live) => {
@@ -1235,7 +1237,7 @@ impl Rows {
             // count the file's rows by code and never meet the others.
             Self::Grown(reader, rows) => {
                 if at < reader.parts() {
-                    reader.read(at, columns).map(Chunk::loosened)
+                    reader.read_part(at, columns).map(Chunk::loosened)
                 } else {
                     rows.read(at - reader.parts(), columns)
                 }
@@ -1278,7 +1280,7 @@ impl Rows {
             // The positions count the rows left, and the file counts every row it wrote.
             // The rows an update wrote are laid over only the rows read.
             Self::Masked(reader, gone, rows) => {
-                let held = match Self::live(reader, gone, at) {
+                let held = match Self::live(reader.as_ref(), gone, at) {
                     Some(live) => {
                         let mut held = Vec::with_capacity(positions.len());
                         for &position in positions {
@@ -1291,7 +1293,7 @@ impl Rows {
                     None => Cow::Borrowed(positions),
                 };
                 let part = reader.read_rows(at, columns, &held, whole)?;
-                let part = Self::patched(reader, gone, at, columns, part, Some(&held))?;
+                let part = Self::patched(reader.as_ref(), gone, at, columns, part, Some(&held))?;
                 Ok(if rows.is_empty() { part } else { part.loosened() })
             }
             Self::Grown(reader, _) if at < reader.parts() => {
@@ -1456,7 +1458,7 @@ impl Rows {
                 memory(rows, stripe - self.stripes_in_file())
             }
             Self::Masked(reader, gone, _) => {
-                !Self::stripe_changed(reader, gone, stripe, std::iter::once(column))
+                !Self::stripe_changed(reader.as_ref(), gone, stripe, std::iter::once(column))
                     && reader.stripe_ruled_by(stripe, column, rule)
             }
             Self::Grown(reader, rows) => {
@@ -1511,7 +1513,7 @@ impl Rows {
                 rows.group_skips(stripe - self.stripes_in_file(), probes)
             }
             Self::Masked(reader, gone, _) => {
-                !Self::stripe_changed(reader, gone, stripe, probes.iter().map(|probe| probe.column))
+                !Self::stripe_changed(reader.as_ref(), gone, stripe, probes.iter().map(|probe| probe.column))
                     && reader.stripe_skips(stripe, probes)
             }
             Self::Grown(reader, rows) => {
@@ -1535,7 +1537,7 @@ impl Rows {
     pub fn zones(&self) -> Option<Arc<dyn Zones>> {
         match self {
             Self::Memory(_) => None,
-            Self::Native(reader) => Some(Arc::new(Stripes::new(reader.clone()))),
+            Self::Native(reader) => Some(reader.zones()),
             // The file's stripes are not the table's stripes any more, and a bound that covers some
             // of the rows is not a bound, so the planner is told nothing rather than told half.
             Self::Grown(_, _) | Self::Masked(..) => None,
@@ -1551,7 +1553,7 @@ impl Rows {
     pub fn frequencies(&self) -> Option<Arc<dyn Frequencies>> {
         match self {
             Self::Memory(_) => None,
-            Self::Native(reader) => Some(Arc::new(Common::new(reader.clone()))),
+            Self::Native(reader) => Some(reader.frequencies()),
             Self::Grown(_, _) | Self::Masked(..) => None,
         }
     }
@@ -1568,7 +1570,7 @@ impl Rows {
             // A reader that cannot answer its own directory is a reader that will fail the scan a
             // moment later with the same error, and the planner is not the place to raise it. An
             // empty list reads back as a table nobody counted, which is where this started.
-            Self::Native(reader) => brew_storage_native::distincts(reader).unwrap_or_default(),
+            Self::Native(reader) => reader.distincts(),
         }
     }
 
@@ -1580,7 +1582,7 @@ impl Rows {
     pub fn facts(&self) -> Option<Arc<ColumnFacts>> {
         match self {
             Self::Memory(_) | Self::Grown(_, _) | Self::Masked(..) => None,
-            Self::Native(reader) => Some(brew_storage_native::facts(reader)),
+            Self::Native(reader) => Some(reader.facts()),
         }
     }
 
@@ -1594,12 +1596,12 @@ impl Rows {
         match self {
             Self::Memory(_) | Self::Grown(_, _) => Vec::new(),
             Self::Masked(_, _, rows) if !rows.is_empty() => Vec::new(),
-            Self::Native(reader) => brew_storage_native::ascending(reader),
+            Self::Native(reader) => reader.ascending(),
             // Rows that never went down still do not once some of them are gone, and a column an
             // update wrote may well have.
             Self::Masked(reader, gone, _) => {
-                let fields = reader.table().fields();
-                brew_storage_native::ascending(reader)
+                let fields = reader.fields();
+                reader.ascending()
                     .into_iter()
                     .filter(|name| {
                         !fields
@@ -1621,7 +1623,7 @@ impl Rows {
         match self {
             Self::Memory(_) | Self::Grown(_, _) => Vec::new(),
             Self::Masked(_, _, rows) if !rows.is_empty() => Vec::new(),
-            Self::Native(reader) | Self::Masked(reader, ..) => brew_storage_native::widths(reader),
+            Self::Native(reader) | Self::Masked(reader, ..) => reader.widths(),
         }
     }
 
@@ -1756,11 +1758,11 @@ impl Table {
     /// # Errors
     ///
     /// If the reader's stored schema has duplicate column names.
-    pub fn native(name: QualifiedName, reader: NativeReader) -> Result<Self> {
-        let columns = reader.table().fields().to_vec();
+    pub fn native(name: QualifiedName, reader: Arc<dyn PersistedTable>) -> Result<Self> {
+        let columns = reader.fields().to_vec();
         duplicate_check(&columns, IdentifierCompare::Exact)?;
-        let clustering = reader.table().clustering().cloned();
-        let stored = reader.table().constraints();
+        let clustering = reader.clustering().cloned();
+        let stored = reader.constraints();
         let (keys, foreign) = restored(&name, stored);
         let (defaults, generated) = restored_generated(stored);
         let types = stored.types.clone();
@@ -1809,7 +1811,7 @@ impl Table {
     ///
     /// If a key names a column past what a file can. A foreign key into another schema is left out,
     /// since a file of one schema has no way to name it, and so is its place in the order.
-    pub fn stored_constraints(&self) -> Result<brew_storage_native::Constraints> {
+    pub fn stored_constraints(&self) -> Result<Constraints> {
         let places = |columns: &[usize]| {
             columns
                 .iter()
@@ -1820,7 +1822,7 @@ impl Table {
         let place = |at: usize| {
             u16::try_from(at).map_err(|_| Error::internal("a constraint past what a file can name"))
         };
-        let mut stored = brew_storage_native::Constraints::default();
+        let mut stored = Constraints::default();
         for key in &self.keys {
             stored.keys.push((places(&key.columns)?, key.primary));
         }
@@ -1836,7 +1838,7 @@ impl Table {
                 continue;
             }
             kept.push(Some(stored.foreign.len()));
-            stored.foreign.push(brew_storage_native::StoredForeign {
+            stored.foreign.push(StoredForeign {
                 columns: places(&foreign.columns)?,
                 table: foreign.table.table.clone(),
                 referenced: places(&foreign.referenced)?,
@@ -1888,7 +1890,7 @@ impl Table {
             }
         }
         for index in &self.indexes {
-            stored.indexes.push(brew_storage_native::StoredIndex {
+            stored.indexes.push(StoredIndex {
                 name: index.name.clone(),
                 unique: index.unique,
                 plain: index.plain,
@@ -1898,6 +1900,21 @@ impl Table {
             });
         }
         Ok(stored)
+    }
+
+    /// Returns a trait-based [`TableStorage`] handle backed by this table's current rows.
+    ///
+    /// Pure persisted tables delegate directly to [`PersistedTable::to_table_storage`]; in-memory
+    /// tables expose a [`MemoryTableStorage`] view.
+    #[must_use]
+    pub fn as_storage(&self) -> Arc<dyn TableStorage> {
+        match &self.rows {
+            Rows::Native(reader) => reader.to_table_storage(),
+            Rows::Memory(mem) => {
+                Arc::new(MemoryTableStorage::from_table(self.columns.clone(), mem.clone()))
+            }
+            Rows::Grown(reader, _) | Rows::Masked(reader, ..) => reader.to_table_storage(),
+        }
     }
 
     /// The number the catalog tables join on, and [`DETACHED`] for a table not in a catalog.
@@ -1929,9 +1946,9 @@ impl Table {
         match &self.rows {
             Rows::Memory(_) => Ok(true),
             Rows::Native(reader) | Rows::Grown(reader, _) | Rows::Masked(reader, ..) => {
-                let stored = reader.table().fields().iter().map(|field| field.not_null);
+                let stored = reader.fields().iter().map(|field| field.not_null);
                 Ok(stored.eq(self.columns.iter().map(|column| column.not_null))
-                    && reader.table().constraints() == &self.stored_constraints()?)
+                    && reader.constraints() == &self.stored_constraints()?)
             }
         }
     }
@@ -1989,7 +2006,7 @@ impl Table {
         match &self.rows {
             Rows::Memory(_) => Ok(Vec::new()),
             Rows::Native(reader) | Rows::Grown(reader, _) | Rows::Masked(reader, ..) => {
-                reader.stored(column)
+                reader.stored_parts(column)
             }
         }
     }
@@ -2050,10 +2067,10 @@ impl Table {
             // Rows taken out of an order leave the rest in it, so a table with rows gone keeps the
             // declaration its file was written under. Rows an update wrote need not.
             Rows::Masked(reader, gone, _) if gone.is_patched() => {
-                reader.table().clustering().is_none() && self.clustering.is_none()
+                reader.clustering().is_none() && self.clustering.is_none()
             }
             Rows::Native(reader) | Rows::Masked(reader, ..) => {
-                reader.table().clustering() == self.clustering.as_ref()
+                reader.clustering() == self.clustering.as_ref()
             }
         }
     }
@@ -2069,7 +2086,7 @@ impl Table {
         match &self.rows {
             Rows::Memory(_) => false,
             Rows::Native(reader) | Rows::Grown(reader, _) | Rows::Masked(reader, ..) => {
-                reader.table().clustering() == self.clustering.as_ref()
+                reader.clustering() == self.clustering.as_ref()
             }
         }
     }
@@ -2565,16 +2582,16 @@ impl Table {
     /// # Errors
     ///
     /// If rows are already present or the stored schema differs from this table.
-    pub fn commit_native(&mut self, reader: NativeReader) -> Result<()> {
+    pub fn commit_native(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
         if !self.rows.is_empty() {
             return Err(Error::not_implemented(
                 "streaming a native insert into a table that already has rows",
             ));
         }
-        if reader.table().fields() != self.columns {
+        if reader.fields() != self.columns {
             return Err(Error::internal("a committed native snapshot changed its table schema"));
         }
-        self.clustering = reader.table().clustering().cloned();
+        self.clustering = reader.clustering().cloned();
         self.rows = Rows::Native(reader);
         // The keys of an empty table, if a write had built them, which are not this table's now.
         self.seen = vec![None; self.guards().len()];
@@ -2591,11 +2608,11 @@ impl Table {
     /// # Errors
     ///
     /// If the snapshot's schema or row count differs from this table's.
-    pub fn rebind_native(&mut self, reader: NativeReader) -> Result<()> {
-        if reader.table().fields() != self.columns {
+    pub fn rebind_native(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
+        if reader.fields() != self.columns {
             return Err(Error::internal("a committed native snapshot changed its table schema"));
         }
-        let clustering = reader.table().clustering().cloned();
+        let clustering = reader.clustering().cloned();
         let rows = Rows::of_file(reader)?;
         if rows.len() != self.rows.len() {
             return Err(Error::internal("a committed native snapshot changed its row count"));
@@ -2808,7 +2825,7 @@ impl Table {
             return Err(Error::internal("a delete took out a row past the table"));
         }
         // A file with every row gone is an empty table, which memory holds for nothing.
-        self.rows = if gone.total() >= reader.table().rows() {
+        self.rows = if gone.total() >= reader.row_count() {
             Rows::Memory(MemoryTable::new(self.types()))
         } else if gone.is_empty() && !gone.is_patched() {
             Rows::Native(reader)
@@ -2890,7 +2907,7 @@ impl Table {
             }
             let empty = Rows::Memory(MemoryTable::new(Vec::new()));
             self.rows = match std::mem::replace(&mut self.rows, empty) {
-                Rows::Native(_) if gone.total() >= reader.table().rows() => {
+                Rows::Native(_) if gone.total() >= reader.row_count() => {
                     moved = true;
                     Rows::Memory(MemoryTable::new(self.types()))
                 }
@@ -3092,7 +3109,7 @@ impl Table {
         let empty = Rows::Memory(MemoryTable::new(Vec::new()));
         let tail = match std::mem::replace(&mut self.rows, empty) {
             Rows::Grown(_, tail) | Rows::Masked(_, _, tail) => tail,
-            Rows::Native(_) | Rows::Memory(_) => Rows::tail_of(&reader),
+            Rows::Native(_) | Rows::Memory(_) => Rows::tail_of(reader.as_ref()),
         };
         self.rows = Rows::Masked(reader, Arc::new(gone), tail);
         Ok(())
@@ -3853,7 +3870,7 @@ impl Table {
 /// holding it, so the rest of its name is this table's.
 fn restored(
     name: &QualifiedName,
-    stored: &brew_storage_native::Constraints,
+    stored: &Constraints,
 ) -> (Vec<Key>, Vec<ForeignKey>) {
     let places = |columns: &[u16]| columns.iter().map(|&column| usize::from(column)).collect();
     let keys = stored
@@ -3875,7 +3892,7 @@ fn restored(
 
 /// The order of a table's constraints out of what [`Table::stored_constraints`] wrote, leaving out
 /// a kind this build does not know.
-fn restored_order(stored: &brew_storage_native::Constraints) -> Vec<crate::Constraint> {
+fn restored_order(stored: &Constraints) -> Vec<crate::Constraint> {
     stored
         .order
         .iter()
@@ -3896,7 +3913,7 @@ fn restored_order(stored: &brew_storage_native::Constraints) -> Vec<crate::Const
 /// per column or empty when no column has one. A generated column's expression is where its default
 /// would be, and the order marks the column 7.
 fn restored_generated(
-    stored: &brew_storage_native::Constraints,
+    stored: &Constraints,
 ) -> (Vec<Option<String>>, Vec<Option<String>>) {
     let mut defaults = stored.defaults.clone();
     let mut generated = Vec::new();
@@ -3913,7 +3930,7 @@ fn restored_generated(
 
 /// The identity columns [`Table::stored_constraints`] wrote down, one per column, or empty when
 /// no column is one.
-fn restored_identities(stored: &brew_storage_native::Constraints, width: usize) -> Vec<Option<Identity>> {
+fn restored_identities(stored: &Constraints, width: usize) -> Vec<Option<Identity>> {
     let mut identities = Vec::new();
     for &(kind, at) in &stored.order {
         let identity = match kind {
@@ -3930,13 +3947,13 @@ fn restored_identities(stored: &brew_storage_native::Constraints, width: usize) 
 }
 
 /// The keys [`Table::stored_constraints`] wrote down as written apart from their columns.
-fn restored_apart(stored: &brew_storage_native::Constraints) -> Vec<usize> {
+fn restored_apart(stored: &Constraints) -> Vec<usize> {
     stored.order.iter().filter(|&&(kind, _)| kind == 4).map(|&(_, at)| usize::from(at)).collect()
 }
 
 /// A table's indexes out of what [`Table::stored_constraints`] wrote, with no oid yet: the catalog
 /// stamps one on each as it takes the table, see [`Table::stamp_indexes`].
-fn restored_indexes(stored: &brew_storage_native::Constraints) -> Vec<crate::Index> {
+fn restored_indexes(stored: &Constraints) -> Vec<crate::Index> {
     stored
         .indexes
         .iter()

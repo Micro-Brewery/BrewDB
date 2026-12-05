@@ -12,7 +12,7 @@ pub(crate) fn restore_catalog(
         let native = brew_storage_native::Catalog::open_in(path, pages)?;
         let names = native.names().map(str::to_string).collect::<Vec<_>>();
         for name in names {
-            catalog.create_native_table(native.table(&name)?)?;
+            catalog.create_native_table(Arc::new(native.table(&name)?))?;
         }
         // Tables precede views so catalog name validation keeps the same error order.
         let views = native.views().cloned().collect::<Vec<_>>();
@@ -537,9 +537,9 @@ pub(crate) fn drifted(catalog: &Catalog, database: &str) -> BTreeSet<String> {
         .stored_tables_in(database)
         .filter(|table| {
             let (held, tail, gone) = match table.rows() {
-                brew_catalog::Rows::Grown(reader, tail) => (reader.table().rows(), tail.len(), 0),
+                brew_catalog::Rows::Grown(reader, tail) => (reader.row_count(), tail.len(), 0),
                 brew_catalog::Rows::Masked(reader, gone, tail) => {
-                    (reader.table().rows(), tail.len(), gone.total() + gone.patched_rows())
+                    (reader.row_count(), tail.len(), gone.total() + gone.patched_rows())
                 }
                 brew_catalog::Rows::Native(_) | brew_catalog::Rows::Memory(_) => return false,
             };
@@ -798,6 +798,7 @@ pub(crate) fn wasted(path: &Path, catalog: &Catalog, names: &[QualifiedName]) ->
             brew_catalog::Rows::Native(reader) | brew_catalog::Rows::Masked(reader, ..) => reader,
             _ => continue,
         };
+        let Some(reader) = brew_storage_native::native_reader(reader.as_ref()) else { continue };
         let layout = reader.layout();
         live = live
             .saturating_add(layout.columns_total())
@@ -1083,6 +1084,9 @@ pub(crate) fn stale(
                 | brew_catalog::Rows::Grown(reader, _)
                 | brew_catalog::Rows::Masked(reader, ..) => reader,
                 brew_catalog::Rows::Memory(_) => return false,
+            };
+            let Some(reader) = brew_storage_native::native_reader(reader.as_ref()) else {
+                return false;
             };
             held.and_then(|held| held.filed.get(&name.table)) != Some(&reader.filed())
         })
@@ -1450,7 +1454,7 @@ pub(crate) fn attach_database(
     }
     let tables = native.names().map(str::to_string).collect::<Vec<_>>();
     for table in tables {
-        catalog.create_native_table_in(&name, native.table(&table)?)?;
+        catalog.create_native_table_in(&name, Arc::new(native.table(&table)?))?;
     }
     for view in native.views().cloned().collect::<Vec<_>>() {
         create_native_entry(catalog, &name, &view)?;
