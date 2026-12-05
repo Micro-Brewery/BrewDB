@@ -107,7 +107,7 @@ use crate::rows;
 use crate::schema::Schema;
 use crate::side::{Build, PAD, laid_out};
 use crate::sideways::{Domain, Sideways};
-use brew_physical_plan::evaluate_all_in_time_zone;
+use brew_physical_planner::evaluate_all_in_time_zone;
 
 /// Why a join that found a key did not walk every pair, for the metrics document.
 const KEYED: &str = "a conjunct of the condition is an equality with one side's columns on each \

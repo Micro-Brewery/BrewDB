@@ -27,8 +27,8 @@ use brew_plan::{Expr, ExprRef, Plan};
 use brew_vector::{Chunk, Vector};
 
 use crate::Schema;
-use crate::prepared::{attempt, comparison, connective, narrow};
-use crate::written::written;
+use super::prepared::{attempt, comparison, connective, narrow};
+use super::written::written;
 
 /// Evaluates one expression over a chunk, producing one vector as long as the chunk.
 ///
@@ -130,9 +130,9 @@ pub(crate) fn evaluate_in_time_zone(
                 return evaluate_in_time_zone(plan, *only, schema, chunk, time_zone)
                     .map_err(|error| brew_plan::incorrect_generated(column, error));
             }
-            if let Some((lambda, inputs)) = crate::lambda::lambda_call(plan, args) {
+            if let Some((lambda, inputs)) = super::lambda::lambda_call(plan, args) {
                 let runner =
-                    crate::lambda::Lambda::new(plan, plan.string(name), lambda, &inputs, schema)?;
+                    super::lambda::Lambda::new(plan, plan.string(name), lambda, &inputs, schema)?;
                 let Expr::Lambda { body, .. } = *plan.expr(lambda) else {
                     return Err(Error::internal("a lambda call without a lambda"));
                 };

@@ -38,7 +38,7 @@ use brew_vector::{Chunk, Selection, VECTOR_SIZE, Vector};
 
 use crate::register::compaction;
 use crate::schema::Schema;
-use brew_physical_plan::{Prepared, Scratch};
+use brew_physical_planner::{Prepared, Scratch};
 
 /// A part is read whole when a batch wants at least one of every this many of its rows.
 const DENSE: u64 = 64;

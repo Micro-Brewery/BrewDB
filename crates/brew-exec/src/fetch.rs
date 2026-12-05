@@ -34,7 +34,7 @@ use brew_vector::{Chunk, Data};
 
 use crate::schema::Schema;
 use crate::source::{file_arguments, positions};
-use brew_physical_plan::{Prepared, Scratch};
+use brew_physical_planner::{Prepared, Scratch};
 
 /// Reads the rows its input names out of one Parquet file.
 #[derive(Debug)]

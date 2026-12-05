@@ -158,7 +158,7 @@ dependencies = [
  "brew-optimizer",
  "brew-parser",
  "brew-parser-duckdb",
- "brew-physical-plan",
+ "brew-physical-planner",
  "brew-pipeline",
  "brew-plan",
  "brew-storage",
@@ -172,7 +172,7 @@ version = "0.10.16"
 dependencies = [
  "brew-common",
  "brew-expr",
- "brew-physical-plan",
+ "brew-physical-planner",
  "brew-pipeline",
  "brew-vector",
 ]
@@ -183,7 +183,7 @@ version = "0.10.16"
 dependencies = [
  "brew-common",
  "brew-expr",
- "brew-physical-plan",
+ "brew-physical-planner",
  "brew-pipeline",
  "brew-vector",
 ]
@@ -288,7 +288,7 @@ name = "brew-pgwire"
 version = "0.10.16"
 
 [[package]]
-name = "brew-physical-plan"
+name = "brew-physical-planner"
 version = "0.10.16"
 dependencies = [
  "brew-catalog",

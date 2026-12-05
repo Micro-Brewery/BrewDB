@@ -1,6 +1,6 @@
 //! Streaming filters and markers for predicates evaluated by a selected scan.
 
-use crate::validation::single_input;
+use crate::plan::validation::single_input;
 use crate::{FilterMode, Scan};
 use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties, Schema};
 use brew_common::{Error, LogicalType, Result};
@@ -129,7 +129,7 @@ impl PhysicalOperator for Filter {
     }
 }
 
-use crate::compaction_policy::{later_passes, marking_pays};
+use crate::planner::compaction_policy::{later_passes, marking_pays};
 use crate::{Prepared, Scratch};
 use brew_common::seam::{Context, SeamId};
 use brew_pipeline::{Compaction, Gauge, Progress, narrow};

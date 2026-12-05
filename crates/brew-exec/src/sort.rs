@@ -126,7 +126,7 @@ use crate::rows;
 use crate::runs::Runs;
 use crate::schema::Schema;
 use crate::ties::{self, Leading};
-use brew_physical_plan::{Prepared, Scratch};
+use brew_physical_planner::{Prepared, Scratch};
 
 /// One row on its way through a sort: the values of its keys, where it arrived, and where it is.
 ///

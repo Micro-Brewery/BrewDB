@@ -7,7 +7,7 @@ use brew_expr::{Expr, ExprRef};
 use brew_plan as logical;
 use brew_plan::{NodeRef, Plan};
 
-use crate::{plan_filter::plan_filter, plan_get::plan_get, plan_project::plan_project};
+use super::{plan_filter::plan_filter, plan_get::plan_get, plan_project::plan_project};
 
 /// The narrow source lookup needed by initial physical planning.
 ///

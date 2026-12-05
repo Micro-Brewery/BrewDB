@@ -114,7 +114,7 @@ use crate::typenames::typenames;
 use crate::unnest::LateralUnnest;
 use crate::window::{Window, Written};
 use crate::writemetrics::{codec_metrics, statement_metrics, write_metrics};
-use brew_physical_plan::{Prepared, Scratch};
+use brew_physical_planner::{Prepared, Scratch};
 
 /// Builds the pipelines for a plan's root, for a query nothing will stop.
 ///
@@ -3678,13 +3678,13 @@ impl<'a> Building<'a, '_> {
                     )?
                     .watched(counters.clone());
                     let schema = scan.schema().clone();
-                    let operator = Arc::new(brew_physical_plan::Scan {
+                    let operator = Arc::new(brew_physical_planner::Scan {
                         output: schema.clone(),
-                        binding: brew_physical_plan::SourceBinding {
-                            source: brew_physical_plan::SourceId(0),
+                        binding: brew_physical_planner::SourceBinding {
+                            source: brew_physical_planner::SourceId(0),
                             columns: crate::source::scan_columns(table, schema.fields())?,
                         },
-                        table: brew_physical_plan::TableReference {
+                        table: brew_physical_planner::TableReference {
                             catalog: plan.string(database).to_owned(),
                             schema: plan.string(schema_name).to_owned(),
                             table: plan.string(table_name).to_owned(),
@@ -3694,7 +3694,7 @@ impl<'a> Building<'a, '_> {
                         needles: vec![],
                         predicate: None,
                     });
-                    let cursor: Box<dyn brew_physical_plan::ScanCursor + 'a> = Box::new(scan);
+                    let cursor: Box<dyn brew_physical_planner::ScanCursor + 'a> = Box::new(scan);
                     let state = operator.prepare_source_state(cursor);
                     Segment::new(brew_pipeline::watch_source(state, counters), schema)
                         .reads()

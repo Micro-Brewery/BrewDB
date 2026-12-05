@@ -1,6 +1,6 @@
 //! Streaming projection nodes with scoped executable bindings.
 
-use crate::validation::single_input;
+use crate::plan::validation::single_input;
 use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties, Schema};
 use brew_common::{Error, Result};
 use brew_expr::ExprRef;

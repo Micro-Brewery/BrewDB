@@ -60,7 +60,7 @@ use crate::rows;
 use crate::schema::Schema;
 use crate::sort::{Arrival, Place, compare};
 use crate::ties::{self, Leading};
-use brew_physical_plan::{Prepared, Scratch};
+use brew_physical_planner::{Prepared, Scratch};
 
 /// What a call reads to answer, which is five entirely different things.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

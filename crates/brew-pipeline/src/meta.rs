@@ -2,7 +2,7 @@
 //!
 //! `brew-pipeline` is intentionally decoupled from SQL, catalogs, logical plans, physical plans,
 //! vectorized operator implementations, and JIT compilation. Both `brew-exec-vectorized` and
-//! `brew-exec-compiled` lower a `brew_physical_plan::PhysicalPlan` into a [`MetaPipeline`] driven
+//! `brew-exec-compiled` lower a `brew_physical_planner::PhysicalPlan` into a [`MetaPipeline`] driven
 //! by [`PipelineExecutor`], enabling shared scheduling, cancellation, memory accounting, metrics,
 //! and per-pipeline hybrid execution.
 

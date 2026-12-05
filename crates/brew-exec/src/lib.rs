@@ -142,9 +142,9 @@ mod writemetrics;
 #[cfg(test)]
 mod tests;
 
-pub use brew_physical_plan::written;
-pub use brew_physical_plan::{Prepared, Scratch};
-pub use brew_physical_plan::{evaluate, evaluate_all};
+pub use brew_physical_planner::written;
+pub use brew_physical_planner::{Prepared, Scratch};
+pub use brew_physical_planner::{evaluate, evaluate_all};
 pub use build::{
     Handoff, TopCut, build, build_cut_into, build_execution, build_handed_into, build_measured,
     build_measured_into, build_pruned_into, build_with, physical_explain, sibling_reads,

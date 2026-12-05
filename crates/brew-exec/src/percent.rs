@@ -45,7 +45,7 @@ use brew_vector::{Chunk, Selection};
 
 use crate::buffer::Buffered;
 use crate::stream::Edge;
-use brew_physical_plan::{Prepared, Scratch};
+use brew_physical_planner::{Prepared, Scratch};
 
 /// The share while the query runs, which is the [`Edge`] of a plain limit with a fraction in it.
 #[derive(Debug)]

@@ -5,8 +5,8 @@
 
 use super::*;
 use brew_catalog::Table;
-use brew_physical_plan::Scan;
-use brew_physical_plan::{Operator, OperatorStates};
+use brew_physical_planner::Scan;
+use brew_physical_planner::{Operator, OperatorStates};
 
 pub(super) fn try_prepare<'a>(
     building: &mut Building<'a, '_>,

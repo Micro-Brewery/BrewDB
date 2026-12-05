@@ -48,10 +48,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::Schema;
-use crate::fused::Fused;
-use crate::lambda::{Lambda, lambda_call};
-use crate::ordering::Ordering;
-use crate::written::written;
+use super::fused::Fused;
+use super::lambda::{Lambda, lambda_call};
+use super::ordering::Ordering;
+use super::written::written;
 
 /// The scheduler's half of the expression contract, imposed now rather than at layer eight.
 ///
@@ -2274,5 +2274,5 @@ pub(crate) fn connective(op: ConjunctionOp) -> Connective {
 }
 
 #[cfg(test)]
-#[path = "../tests/prepared.rs"]
+#[path = "../../tests/prepared.rs"]
 mod tests;

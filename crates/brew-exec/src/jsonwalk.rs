@@ -16,7 +16,7 @@ use brew_vector::{Chunk, VECTOR_SIZE};
 
 use crate::rows;
 use crate::schema::Schema;
-use brew_physical_plan::{Prepared, Scratch};
+use brew_physical_planner::{Prepared, Scratch};
 
 /// The document and the path one row walks.
 type Call = (String, Option<String>);

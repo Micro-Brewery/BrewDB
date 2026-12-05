@@ -119,5 +119,5 @@ impl Schema {
 }
 
 #[cfg(test)]
-#[path = "../tests/schema.rs"]
+#[path = "../../tests/schema.rs"]
 mod tests;

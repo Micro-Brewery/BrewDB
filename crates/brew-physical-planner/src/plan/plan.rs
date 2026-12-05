@@ -1,6 +1,6 @@
 //! Topologically ordered plans over the open physical operator contract.
 
-use crate::validation::Expressions;
+use super::validation::Expressions;
 use crate::{Operator, OperatorContext, PhysicalOperator};
 use brew_common::{Error, Result};
 use brew_expr::ExprAccess;

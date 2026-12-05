@@ -126,7 +126,7 @@ use crate::cutoff::Cutoff;
 use crate::rows;
 use crate::schema::Schema;
 use crate::sort::{Place, rank};
-use brew_physical_plan::{Prepared, Scratch};
+use brew_physical_planner::{Prepared, Scratch};
 
 /// Above this bound, moving a sorted candidate array costs more than trimming in batches.
 const SORTED_BOUND: usize = 64;

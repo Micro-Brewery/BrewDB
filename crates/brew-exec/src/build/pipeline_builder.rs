@@ -3,9 +3,9 @@
 use super::*;
 use brew_catalog::Table;
 use brew_common::Field;
-use brew_physical_plan::{ExecutionCapabilities, OperatorStates, PrepareContext};
-use brew_physical_plan::{PhysicalPlan, SourceBinding, SourceId, TableReference};
-use brew_physical_plan::{PlanAttempt, SourceResolver};
+use brew_physical_planner::{ExecutionCapabilities, OperatorStates, PrepareContext};
+use brew_physical_planner::{PhysicalPlan, SourceBinding, SourceId, TableReference};
+use brew_physical_planner::{PlanAttempt, SourceResolver};
 
 struct CatalogSources<'a> {
     catalog: &'a Catalog,
@@ -33,7 +33,7 @@ impl<'a> Building<'a, '_> {
             return Ok(None);
         }
         let mut sources = CatalogSources { catalog: self.catalog, tables: Vec::new() };
-        match brew_physical_plan::plan_physical(self.plan, reference, &mut sources)? {
+        match brew_physical_planner::plan_physical(self.plan, reference, &mut sources)? {
             PlanAttempt::Planned(physical) => {
                 let segment = self.prepare_plan(&physical, &sources)?;
                 #[cfg(test)]
@@ -190,7 +190,7 @@ pub fn explain(plan: &Plan, catalog: &Catalog) -> Result<String> {
         out: &mut String,
     ) -> Result<()> {
         use std::fmt::Write as _;
-        match brew_physical_plan::plan_physical(plan, at, sources)? {
+        match brew_physical_planner::plan_physical(plan, at, sources)? {
             PlanAttempt::Planned(physical) => out.push_str(&physical.explain()),
             PlanAttempt::Legacy { root, reason } => {
                 let _ = writeln!(
@@ -212,7 +212,7 @@ pub fn explain(plan: &Plan, catalog: &Catalog) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use brew_physical_plan::{Operator, PhysicalOperator};
+    use brew_physical_planner::{Operator, PhysicalOperator};
     use brew_plan as logical;
 
     use std::cell::RefCell;
@@ -273,7 +273,7 @@ mod tests {
     struct TakeFirst {
         input: usize,
         output: Schema,
-        provided: brew_physical_plan::Properties,
+        provided: brew_physical_planner::Properties,
         capabilities: Option<ExecutionCapabilities>,
     }
 
@@ -297,13 +297,13 @@ mod tests {
         fn schema(&self) -> &Schema {
             &self.output
         }
-        fn properties(&self) -> brew_physical_plan::Properties {
+        fn properties(&self) -> brew_physical_planner::Properties {
             self.provided
         }
         fn expressions(&self) -> &[ExprRef] {
             &[]
         }
-        fn validate(&self, context: &brew_physical_plan::OperatorContext<'_>) -> Result<()> {
+        fn validate(&self, context: &brew_physical_planner::OperatorContext<'_>) -> Result<()> {
             let input = context.input(self.input)?;
             if input.output() != &self.output || input.node.properties() != self.provided {
                 return Err(Error::internal("TakeFirst input layout or properties changed"));
@@ -313,7 +313,7 @@ mod tests {
         fn with_new_inputs(
             &self,
             inputs: &[usize],
-            context: &brew_physical_plan::OperatorContext<'_>,
+            context: &brew_physical_planner::OperatorContext<'_>,
         ) -> Result<Arc<dyn PhysicalOperator>> {
             let [input] = inputs else {
                 return Err(Error::internal("TakeFirst requires one input"));
@@ -329,7 +329,7 @@ mod tests {
         fn with_new_expressions(
             &self,
             roots: &[ExprRef],
-            context: &brew_physical_plan::OperatorContext<'_>,
+            context: &brew_physical_planner::OperatorContext<'_>,
         ) -> Result<Arc<dyn PhysicalOperator>> {
             if !roots.is_empty() {
                 return Err(Error::internal("TakeFirst owns no expressions"));
@@ -403,7 +403,7 @@ mod tests {
         let mut sources = CatalogSources { catalog: &catalog, tables: vec![] };
         let input = plan.node(plan.root()).inputs().next().expect("limit input");
         let PlanAttempt::Planned(scan) =
-            brew_physical_plan::plan_physical(&plan, input, &mut sources)?
+            brew_physical_planner::plan_physical(&plan, input, &mut sources)?
         else {
             panic!("stored scan");
         };
@@ -531,7 +531,7 @@ mod tests {
             .expect("rows");
         let mut sources = CatalogSources { catalog: &catalog, tables: vec![] };
         let PlanAttempt::Planned(physical) =
-            brew_physical_plan::plan_physical(&plan, plan.root(), &mut sources)
+            brew_physical_planner::plan_physical(&plan, plan.root(), &mut sources)
                 .expect("physical plan")
         else {
             panic!("supported operators");
