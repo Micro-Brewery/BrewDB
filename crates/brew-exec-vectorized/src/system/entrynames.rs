@@ -50,7 +50,7 @@ use brew_functions::{
 };
 use brew_parser::quoted;
 use brew_parser_duckdb::{Kind, tokenize};
-use brew_plan::{Plan, Slice};
+use brew_logical_planner::{Plan, Slice};
 
 use crate::system::metadata::{Metadata, text};
 

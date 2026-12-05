@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use brew_bind::{Kept, Parameters};
+use brew_logical_planner::bind::{Kept, Parameters};
 use brew_catalog::QualifiedName;
 use brew_common::{
     Cancel, DeclaredType, Error, Field, IdentifierCompare, LogicalType, Origin, Result, Value,
@@ -1419,7 +1419,7 @@ impl Prepared {
 
 #[cfg(test)]
 mod tests {
-    use brew_bind::Parameters;
+    use brew_logical_planner::bind::Parameters;
     use brew_common::Value;
 
     use super::{Direct, Given};

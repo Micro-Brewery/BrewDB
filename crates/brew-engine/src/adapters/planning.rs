@@ -3,7 +3,7 @@
 use brew_catalog::Catalog;
 use brew_common::{Result, Session};
 use brew_storage_native::graph::Edge;
-use brew_plan::Plan;
+use brew_logical_planner::Plan;
 
 use crate::adapters::*;
 
@@ -16,7 +16,7 @@ use crate::adapters::*;
 pub(crate) fn planned(
     sql: &str,
     catalog: &Catalog,
-    context: &brew_optimizer::pass::Context,
+    context: &brew_logical_planner::optimizer::pass::Context,
     session: &Session,
     functions: brew_expr::function::FunctionView,
 ) -> Result<Plan> {
@@ -27,9 +27,9 @@ pub(crate) fn planned(
             session.semantics().identifier_case(),
         )?
         .ast;
-    let parameters = brew_bind::Parameters::new().with_functions(functions);
-    let mut plan = brew_bind::bind_with(&ast, catalog, &parameters, session)?;
-    brew_optimizer::optimize_with(&mut plan, context)?;
+    let parameters = brew_logical_planner::bind::Parameters::new().with_functions(functions);
+    let mut plan = brew_logical_planner::bind::bind_with(&ast, catalog, &parameters, session)?;
+    brew_logical_planner::optimizer::optimize_with(&mut plan, context)?;
     Ok(plan)
 }
 
@@ -108,7 +108,7 @@ pub(crate) fn stored_spans(
     catalog: &Catalog,
     child: (&str, &String),
     parent: (&str, &String),
-) -> Vec<brew_optimizer::link::Span> {
+) -> Vec<brew_logical_planner::optimizer::link::Span> {
     let (Some(child_table), Some(parent_table)) =
         (table_named(catalog, child.0), table_named(catalog, parent.0))
     else {
@@ -129,7 +129,7 @@ pub(crate) fn stored_spans(
         .filter_map(|span| {
             let child = child_fields.get(span.child as usize)?;
             let parent = parent_fields.get(span.parent as usize)?;
-            Some(brew_optimizer::link::Span {
+            Some(brew_logical_planner::optimizer::link::Span {
                 child_column: child.name.clone(),
                 parent_column: parent.name.clone(),
                 low: span.low,

@@ -33,7 +33,7 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use brew_common::{LogicalType, Result};
-use brew_plan::{CompareOp, Expr, ExprRef, Plan};
+use brew_logical_planner::{CompareOp, Expr, ExprRef, Plan};
 use brew_vector::Vector;
 
 use crate::join::lookup::{Lookup, MISS};

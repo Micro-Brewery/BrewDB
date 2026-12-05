@@ -19,7 +19,7 @@ use brew_common::{LogicalType, Result, Session, Value};
 use brew_functions::{
     LOCAL, SETTINGS, UNSET, prepared_statement_fields, setting_fields, variable_fields,
 };
-use brew_plan::{Plan, Slice};
+use brew_logical_planner::{Plan, Slice};
 
 use crate::system::metadata::{Metadata, text};
 

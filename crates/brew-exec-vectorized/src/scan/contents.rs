@@ -16,7 +16,7 @@ use brew_formats::{parquet_bloom_excludes, parquet_footer};
 use brew_functions::{TableFunction, content_fields};
 use brew_functions::common::cast_in_time_zone;
 use brew_formats::parquet::{MetadataTable, RawFooter};
-use brew_plan::{Expr, ExprRef, Plan, Slice};
+use brew_logical_planner::{Expr, ExprRef, Plan, Slice};
 use brew_vector::Vector;
 
 use crate::system::metadata::{Metadata, text};

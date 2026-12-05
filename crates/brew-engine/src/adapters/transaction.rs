@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{MutexGuard, PoisonError};
 use std::time::Instant;
 
-use brew_bind::Parameters;
+use brew_logical_planner::bind::Parameters;
 use brew_catalog::{Catalog, DEFAULT_CATALOG, QualifiedName};
 use brew_common::{Error, Field, Result, Value};
 use brew_parser::ast;

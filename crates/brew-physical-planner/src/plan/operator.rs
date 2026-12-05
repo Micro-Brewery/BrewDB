@@ -5,7 +5,7 @@ use crate::{
 };
 use brew_common::{Error, Result};
 use brew_expr::ExprRef;
-use brew_plan::NodeRef;
+use brew_logical_planner::NodeRef;
 use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;

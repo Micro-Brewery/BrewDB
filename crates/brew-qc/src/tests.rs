@@ -4,7 +4,7 @@
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Cancel, Error, ErrorCode, Field, LogicalType, Memory, Session, Value};
 use brew_pipeline::Pool;
-use brew_plan::Plan;
+use brew_logical_planner::Plan;
 use brew_qc_gen::Out;
 
 use super::*;

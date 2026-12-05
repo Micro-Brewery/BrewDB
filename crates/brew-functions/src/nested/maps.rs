@@ -1,6 +1,6 @@
 //! Building a map and reading one, one value at a time.
 //!
-//! The binder in `brew_bind::maps` has worked out every type here and cast every key to the map's
+//! The binder in `brew_logical_planner::bind::maps` has worked out every type here and cast every key to the map's
 //! key type, so a key is compared with the keys already in the map as two values of one type.
 
 use std::cmp::Ordering;

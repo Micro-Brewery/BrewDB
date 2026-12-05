@@ -7,7 +7,7 @@
 //! own business, and the four here mean four different things by it, which is why the type carries
 //! numbers and not rows.
 
-use brew_plan as logical;
+use brew_logical_planner as logical;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -36,7 +36,7 @@ use brew_functions::kernels::{Stepping, moment_steps, zoned_steps};
 use brew_common::metrics::Counters;
 use brew_storage_native::{Reader as NativeReader, RunProjectionPart, RunProjectionScan};
 use brew_formats::parquet::{Bound, Op, Reader, Test, skips_with_nan};
-use brew_plan::{CompareOp, ConjunctionOp, Expr, ExprRef, NodeRef, Plan, Slice};
+use brew_logical_planner::{CompareOp, ConjunctionOp, Expr, ExprRef, NodeRef, Plan, Slice};
 use brew_common::seam::{Context, SeamId, Settings};
 use brew_storage::Probe;
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
@@ -773,7 +773,7 @@ fn onto(columns: &[Option<usize>], tests: Vec<(usize, Op, Bound)>) -> Vec<Probe>
 /// every chunk whatever the statistics already proved.
 ///
 /// It is offered rather than pushed, because only a filter sitting directly on a stored table can
-/// go. See [`brew_optimizer::bounds::into_scan`]. Whether the predicate reads as tests is a separate
+/// go. See [`brew_logical_planner::optimizer::bounds::into_scan`]. Whether the predicate reads as tests is a separate
 /// question and decides only whether the middle answer above is available: a predicate with an `OR`
 /// in it still moves down, it just gets compared on every chunk the pruning left alive, which is
 /// what it would have done above the scan anyway.
@@ -789,7 +789,7 @@ pub(crate) struct Pushdown {
     pub(crate) tests: Vec<(usize, Op, Bound)>,
     /// Whether those tests are the whole predicate, which is what makes the zone shortcut sound.
     pub(crate) whole: bool,
-    /// The tests of each operand of a top level `AND`, see [`brew_optimizer::bounds::Moved::conjuncts`].
+    /// The tests of each operand of a top level `AND`, see [`brew_logical_planner::optimizer::bounds::Moved::conjuncts`].
     pub(crate) conjuncts: Vec<Option<Vec<(usize, Op, Bound)>>>,
     /// Whether the scan feeds an aggregate that reads a marked chunk, so that a chunk the filter
     /// keeps nearly all of is marked rather than cut. See [`Chunk::marked`].
@@ -3390,7 +3390,7 @@ pub(crate) struct Values {
 }
 
 impl Values {
-    /// The rows of a [`brew_plan::Values`](brew_plan::Values), already evaluated.
+    /// The rows of a [`brew_logical_planner::Values`](brew_logical_planner::Values), already evaluated.
     ///
     /// # Errors
     ///
@@ -3484,7 +3484,7 @@ pub(crate) struct Series {
 const RUN: u64 = 16 * VECTOR_SIZE as u64;
 
 impl Series {
-    /// The rows of a [`brew_plan::TableFunction`](brew_plan::TableFunction).
+    /// The rows of a [`brew_logical_planner::TableFunction`](brew_logical_planner::TableFunction).
     ///
     /// A null in any argument gives no rows at all, which is DuckDB's answer and is not the same
     /// as an error. The three defaults are the three that make a one argument call mean what
@@ -5105,7 +5105,7 @@ impl GlobalSourceState for Values {
 #[cfg(test)]
 mod tests {
     use brew_physical_planner::ScanCursor;
-    use brew_plan as logical;
+    use brew_logical_planner as logical;
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5116,7 +5116,7 @@ mod tests {
     use brew_pipeline::Progress;
     use brew_functions::TableFunction;
     use brew_common::metrics::Counters;
-    use brew_plan::{ColumnBinding, Plan};
+    use brew_logical_planner::{ColumnBinding, Plan};
     use brew_storage::Blocked;
     use brew_vector::{Chunk, Data, Vector};
 
@@ -5726,9 +5726,9 @@ mod tests {
         else {
             panic!("under a get");
         };
-        let moved = brew_optimizer::bounds::into_scan(&plan, plan.root())
+        let moved = brew_logical_planner::optimizer::bounds::into_scan(&plan, plan.root())
             .expect("a filter over a stored table");
-        let pruning = brew_optimizer::bounds::of(&plan, input, predicate);
+        let pruning = brew_logical_planner::optimizer::bounds::of(&plan, input, predicate);
         let pushdown = Pushdown {
             inputs: None,
             node: plan.root(),
@@ -5779,7 +5779,7 @@ mod tests {
             else {
                 panic!("under a get")
             };
-            let moved = brew_optimizer::bounds::into_scan(&plan, plan.root())
+            let moved = brew_logical_planner::optimizer::bounds::into_scan(&plan, plan.root())
                 .expect("a filter over a stored table");
             let pushdown = Pushdown {
                 inputs: None,
@@ -5864,7 +5864,7 @@ mod tests {
         else {
             panic!("under a get")
         };
-        let moved = brew_optimizer::bounds::into_scan(&plan, plan.root())
+        let moved = brew_logical_planner::optimizer::bounds::into_scan(&plan, plan.root())
             .expect("a filter over a stored table");
         let pushdown = Pushdown {
             inputs: None,

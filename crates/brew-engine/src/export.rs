@@ -31,7 +31,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::rc::Rc;
 
-use brew_bind::{CopyTo, Existing, NamePiece};
+use brew_logical_planner::bind::{CopyTo, Existing, NamePiece};
 use brew_common::{Error, Field, LogicalType, Memory, Result, SessionTimeZone, Value};
 use brew_vector::compress::Codec;
 use brew_functions::common::cast::{cast_in_time_zone, cast_value};

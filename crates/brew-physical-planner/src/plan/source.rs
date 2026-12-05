@@ -3,7 +3,7 @@
 use crate::InputBindings;
 use brew_common::bounds::{Bound, Op};
 use brew_expr::ExprRef;
-use brew_plan::NodeRef;
+use brew_logical_planner::NodeRef;
 
 /// A source in one preparation context, not a durable table or global snapshot identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

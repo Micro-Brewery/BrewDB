@@ -1,7 +1,7 @@
 //! What an operator produces: names, types, and the bindings downstream expressions use.
 
 use brew_common::{Error, Field, LogicalType, Result};
-use brew_plan::ColumnBinding;
+use brew_logical_planner::ColumnBinding;
 
 /// One operator's output columns.
 ///
@@ -55,7 +55,7 @@ impl Schema {
         Self { fields, bindings }
     }
 
-    /// A schema with no columns, which is what [`brew_plan::Dummy`](brew_plan::Dummy) produces.
+    /// A schema with no columns, which is what [`brew_logical_planner::Dummy`](brew_logical_planner::Dummy) produces.
     #[must_use]
     pub fn empty() -> Self {
         Self { fields: Vec::new(), bindings: Vec::new() }

@@ -4,7 +4,7 @@ use crate::Schema;
 use brew_common::seam::Settings;
 use brew_common::{Result, Session};
 use brew_pipeline::{GlobalOperatorState, GlobalSinkState, GlobalSourceState, Morsel, Progress};
-use brew_plan::{NodeRef, Plan};
+use brew_logical_planner::{NodeRef, Plan};
 use brew_vector::Chunk;
 use std::{fmt::Debug, sync::Arc};
 

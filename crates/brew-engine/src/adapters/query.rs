@@ -5,13 +5,13 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
-use brew_bind::{Bound, Parameters};
+use brew_logical_planner::bind::{Bound, Parameters};
 use brew_catalog::Catalog;
 use brew_common::stat::Provenance;
 use brew_common::{Error, LogicalType, Result, Rule, Session};
 use brew_common::metrics::Span;
 use brew_parser::statement::SqlStatement;
-use brew_plan::Plan;
+use brew_logical_planner::Plan;
 
 use crate::result::QueryResult;
 use crate::settings::COMPILED_ENGINE;
@@ -386,7 +386,7 @@ impl Shared {
                 if codegen {
                     return explained_codegen(&plan, &catalog, cancel, self.qc_options());
                 }
-                let seams = brew_optimizer::explain::Seams::new(&seams, brew_exec_vectorized::registries());
+                let seams = brew_logical_planner::optimizer::explain::Seams::new(&seams, brew_exec_vectorized::registries());
                 explaining(
                     &plan,
                     &catalog,
@@ -499,9 +499,9 @@ impl Shared {
     /// every caller is already holding that lock and one of them is holding it for writing. This
     /// is also the seam that stops the optimizer from reaching the catalog on its own: what it
     /// gets is a set of counts, which is the whole of what estimation reads today.
-    pub(crate) fn optimizer(&self, catalog: &Catalog) -> Result<brew_optimizer::pass::Context> {
+    pub(crate) fn optimizer(&self, catalog: &Catalog) -> Result<brew_logical_planner::optimizer::pass::Context> {
         let mut context =
-            brew_optimizer::pass::Context::without(&self.inner.settings.disabled_optimizers())?;
+            brew_logical_planner::optimizer::pass::Context::without(&self.inner.settings.disabled_optimizers())?;
         context.measure(self.estimates(catalog));
         context.relate(self.relationships(catalog));
         context.size(self.inner.settings.sizes());
@@ -535,7 +535,7 @@ impl Shared {
     pub(crate) fn relationships(
         &self,
         catalog: &Catalog,
-    ) -> Arc<Vec<brew_optimizer::link::Linked>> {
+    ) -> Arc<Vec<brew_logical_planner::optimizer::link::Linked>> {
         if !self.inner.settings.rules().enabled(Rule::GraphSections) {
             return Arc::default();
         }
@@ -580,7 +580,7 @@ impl Shared {
     /// A declaration this cannot parse contributes nothing, which is the same silence
     /// `brew_links()` gives it: a setting the parser refused is one no build acted on either, so
     /// there is no link to find for it whatever this did.
-    pub(crate) fn related(catalog: &Catalog, declared: &str) -> Vec<brew_optimizer::link::Linked> {
+    pub(crate) fn related(catalog: &Catalog, declared: &str) -> Vec<brew_logical_planner::optimizer::link::Linked> {
         let mut found = Vec::new();
         for link in brew_exec_vectorized::known(catalog, declared) {
             // One column each, or two each for a key like `partsupp`'s. Anything wider has no
@@ -614,13 +614,13 @@ impl Shared {
             };
             let linked = match built {
                 Some(head) if head.linked == head.children => {
-                    brew_optimizer::link::Linked::verified(sides.0, sides.1, sides.2, sides.3)
+                    brew_logical_planner::optimizer::link::Linked::verified(sides.0, sides.1, sides.2, sides.3)
                 }
-                Some(_) => brew_optimizer::link::Linked::built(sides.0, sides.1, sides.2, sides.3),
+                Some(_) => brew_logical_planner::optimizer::link::Linked::built(sides.0, sides.1, sides.2, sides.3),
                 None if counted.is_some_and(|(children, linked)| linked == children) => {
-                    brew_optimizer::link::Linked::certified(sides.0, sides.1, sides.2, sides.3)
+                    brew_logical_planner::optimizer::link::Linked::certified(sides.0, sides.1, sides.2, sides.3)
                 }
-                None => brew_optimizer::link::Linked::declared(sides.0, sides.1, sides.2, sides.3),
+                None => brew_logical_planner::optimizer::link::Linked::declared(sides.0, sides.1, sides.2, sides.3),
             };
             let linked = match built {
                 Some(head) if head.form == brew_storage_native::graph_model::link::Form::Monotone => linked.monotone(),
@@ -654,7 +654,7 @@ impl Shared {
     /// A poisoned lock is treated as a cache that is not there rather than as a failure, because
     /// what is behind it is a set of numbers that can always be built again and a statement that
     /// refused to run over it would be refusing for no reason.
-    pub(crate) fn facts(&self, catalog: &Catalog) -> Arc<brew_optimizer::estimate::Facts> {
+    pub(crate) fn facts(&self, catalog: &Catalog) -> Arc<brew_logical_planner::optimizer::estimate::Facts> {
         let generation = catalog.generation();
         let mut held = match self.inner.facts.lock() {
             Ok(held) => held,
@@ -677,8 +677,8 @@ impl Shared {
     /// statistic off is to not hand it over rather than to ask every reader to remember to check.
     ///
     /// Off leaves the row counts, because a row count is the length of the table rather than something
-    /// a store measured. `brew_optimizer::estimate::Facts::without_distincts` says why at more length.
-    pub(crate) fn estimates(&self, catalog: &Catalog) -> Arc<brew_optimizer::estimate::Facts> {
+    /// a store measured. `brew_logical_planner::optimizer::estimate::Facts::without_distincts` says why at more length.
+    pub(crate) fn estimates(&self, catalog: &Catalog) -> Arc<brew_logical_planner::optimizer::estimate::Facts> {
         let held = self.facts(catalog);
         if self.inner.settings.rules().enabled(Rule::StatsAll) {
             return held;
@@ -688,8 +688,8 @@ impl Shared {
 }
 
 impl Shared {
-    pub(crate) fn measured(catalog: &Catalog, generation: u64) -> brew_optimizer::estimate::Facts {
-        let mut facts = brew_optimizer::estimate::Facts::at(generation);
+    pub(crate) fn measured(catalog: &Catalog, generation: u64) -> brew_logical_planner::optimizer::estimate::Facts {
+        let mut facts = brew_logical_planner::optimizer::estimate::Facts::at(generation);
         for table in catalog.tables().chain(catalog.mirrored_tables()) {
             let name = table.name();
             let rows = u64::try_from(table.rows().len()).unwrap_or(u64::MAX);
@@ -778,9 +778,9 @@ pub(crate) fn kept(
 /// Optimize a plan and say how long it took and how much of that was the rewrites, in that order.
 pub(crate) fn optimized(
     plan: &mut Plan,
-    context: &brew_optimizer::pass::Context,
+    context: &brew_logical_planner::optimizer::pass::Context,
 ) -> Result<(u64, u64)> {
-    let (rewrite_ns, optimize_ns) = timed(|| brew_optimizer::optimize_timed(plan, context))?;
+    let (rewrite_ns, optimize_ns) = timed(|| brew_logical_planner::optimizer::optimize_timed(plan, context))?;
     Ok((optimize_ns, rewrite_ns))
 }
 

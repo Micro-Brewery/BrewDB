@@ -12,13 +12,13 @@
 //! inner equi-join of section 10.5 that the join benchmarks need first. Every other node is a
 //! refusal that names it, which is how the refusal log says what C2 has to add.
 
-use brew_plan as logical;
+use brew_logical_planner as logical;
 use std::fmt;
 
-pub use brew_plan::BuildSide;
+pub use brew_logical_planner::BuildSide;
 
 use brew_common::{LogicalType, PhysicalType, Value};
-use brew_plan::{
+use brew_logical_planner::{
     Bound, ColumnBinding, CompareOp, ConjunctionOp, Expr as PlanExpr, ExprRef, JoinKind, NodeRef,
     Plan,
 };
@@ -458,7 +458,7 @@ fn numbered(index: u32, n: usize) -> Bindings {
 }
 
 impl Lower<'_> {
-    fn fields(&self, slice: brew_plan::Slice) -> Result<Vec<Column>> {
+    fn fields(&self, slice: brew_logical_planner::Slice) -> Result<Vec<Column>> {
         let mut out = Vec::new();
         for f in self.plan.field_list(slice) {
             check_type(&f.ty)?;
@@ -673,7 +673,7 @@ impl Lower<'_> {
         }
     }
 
-    fn keys(&self, keys: brew_plan::Slice, bindings: &[ColumnBinding]) -> Result<Vec<Key>> {
+    fn keys(&self, keys: brew_logical_planner::Slice, bindings: &[ColumnBinding]) -> Result<Vec<Key>> {
         let mut out = Vec::new();
         for k in self.plan.sort_key_list(keys) {
             out.push(Key {
@@ -726,7 +726,7 @@ impl Lower<'_> {
         let plan = self.plan;
         let ty = plan.expr_type(at).clone();
         check_type(&ty)?;
-        let list = |s: brew_plan::Slice| {
+        let list = |s: brew_logical_planner::Slice| {
             plan.expr_list(s).iter().map(|e| self.expr(*e, bindings)).collect::<Result<Vec<_>>>()
         };
         let kind = match plan.expr(at).clone() {
@@ -877,7 +877,7 @@ fn split(conjuncts: Vec<Expr>, left: usize, right: &[Column]) -> Result<(Vec<Key
     Ok((keys, residual))
 }
 
-fn node_name(node: &dyn brew_plan::LogicalOperator) -> String {
+fn node_name(node: &dyn brew_logical_planner::LogicalOperator) -> String {
     let text = format!("{node:?}");
     text.split([' ', '{', '(']).next().unwrap_or("node").to_owned()
 }

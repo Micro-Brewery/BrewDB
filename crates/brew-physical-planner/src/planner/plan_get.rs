@@ -3,8 +3,8 @@
 use crate::{PhysicalOperator, Schema};
 use crate::{Scan, TableReference};
 use brew_common::Result;
-use brew_plan as logical;
-use brew_plan::{NodeRef, Plan};
+use brew_logical_planner as logical;
+use brew_logical_planner::{NodeRef, Plan};
 use std::sync::Arc;
 
 use crate::SourceResolver;

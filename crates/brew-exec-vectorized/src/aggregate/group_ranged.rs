@@ -1,7 +1,7 @@
 //! Counts grouped by one integer key whose range the planner knows, kept in arrays the key indexes.
 //!
 //! TPC-H q13 groups the rows of a left join by `c_custkey` and counts `o_orderkey` in each group.
-//! The key is an integer between one and the number of customers, and `brew_optimizer`'s `dense` pass
+//! The key is an integer between one and the number of customers, and `brew_logical_planner::optimizer`'s `dense` pass
 //! already says so. The general table used that range only to find a group's slot faster. Every
 //! group still took a hashed bucket, a copy of its key, a fresh accumulator and a probe on the way
 //! in, and the unmatched customers of the join came out of an instance of their own, which made the

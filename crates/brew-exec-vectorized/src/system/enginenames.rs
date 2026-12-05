@@ -11,12 +11,12 @@
 //! The first two come out different ways round and it is worth saying why.
 //!
 //! `duckdb_optimizers()` is the whole of DuckDB's list, all forty four, because the table means "the
-//! names `SET disabled_optimizers` takes" and brew takes all forty four. `brew_optimizer::UPSTREAM` is
+//! names `SET disabled_optimizers` takes" and brew takes all forty four. `brew_logical_planner::optimizer::UPSTREAM` is
 //! already that list and already the thing the setting is checked against, so this table reads the
 //! same constant rather than a second copy of it. Accepting a name for a pass brew has not written
 //! is not a pretence: turning off a pass that does not exist is a request that has already been
 //! granted, and refusing it would fail a `SET` and end a corpus file over a pass whose absence
-//! changes no answer. `brew_optimizer::PASSES` is the ten that are actually written and it is not what
+//! changes no answer. `brew_logical_planner::optimizer::PASSES` is the ten that are actually written and it is not what
 //! this table returns, because a client reading this table is asking what it may name.
 //!
 //! `duckdb_extensions()` is the other way round. The names and the descriptions and the aliases are
@@ -50,8 +50,8 @@ use brew_functions::{
     database_size_fields, dialect_fields, extension_fields, grammar_extension_fields,
     optimizer_fields, platform_fields, user_agent_fields, version_fields,
 };
-use brew_optimizer::UPSTREAM;
-use brew_plan::{Plan, Slice};
+use brew_logical_planner::optimizer::UPSTREAM;
+use brew_logical_planner::{Plan, Slice};
 
 use crate::system::metadata::{Metadata, text};
 

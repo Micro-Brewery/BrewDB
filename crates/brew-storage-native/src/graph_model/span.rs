@@ -10,7 +10,7 @@
 //! What a span is for is carrying a restriction across the relationship. `l_shipdate > d` over a
 //! join to `orders` says `o_orderdate > d - 121`, and on SF1 that is the difference between building
 //! a hash table over 147,000 orders and building it over 15,000. The planner does that with it, see
-//! `brew_optimizer::span`, and a span nobody asks for costs 28 bytes.
+//! `brew_logical_planner::optimizer::span`, and a span nobody asks for costs 28 bytes.
 //!
 //! # Why every linked pair and not a sample
 //!

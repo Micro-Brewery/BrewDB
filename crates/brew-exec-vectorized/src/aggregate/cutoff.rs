@@ -69,13 +69,13 @@
 //! A null worst candidate publishes nothing under `NULLS LAST` either, since it means the instance's
 //! tenth best row is a null and no value is worse than that, so there would be nothing to exclude.
 
-use brew_plan as logical;
+use brew_logical_planner as logical;
 use std::cmp::Ordering;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use brew_common::bounds::{Bound, Op};
 use brew_common::{Field, LogicalType};
-use brew_plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan, Slice, SortKey};
+use brew_logical_planner::{ColumnBinding, Expr, ExprRef, NodeRef, Plan, Slice, SortKey};
 use brew_storage::zone::Range;
 use brew_vector::{Chunk, Vector};
 
@@ -433,10 +433,10 @@ fn tightest(op: Op, held: Bound, bound: Bound) -> Bound {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan as logical;
+    use brew_logical_planner as logical;
 
     use brew_common::bounds::{Bound, Op};
-    use brew_plan::{ColumnBinding, Plan};
+    use brew_logical_planner::{ColumnBinding, Plan};
     use brew_storage::zone::Range;
 
     use super::{Cutoff, arm};

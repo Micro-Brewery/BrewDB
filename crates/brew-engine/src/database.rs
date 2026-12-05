@@ -57,10 +57,10 @@ impl Shared {
         &self,
         stmt: &dyn brew_parser::statement::SqlStatement,
         catalog: &Catalog,
-        parameters: &brew_bind::Parameters,
+        parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
-    ) -> Result<brew_bind::Bound> {
-        brew_bind::bind_sql_statement_functions(
+    ) -> Result<brew_logical_planner::bind::Bound> {
+        brew_logical_planner::bind::bind_sql_statement_functions(
             stmt,
             catalog,
             parameters,
@@ -73,10 +73,10 @@ impl Shared {
         &self,
         stmt: &dyn brew_parser::statement::SqlStatement,
         catalog: &Catalog,
-        parameters: &brew_bind::Parameters,
+        parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
-    ) -> Result<brew_bind::Bound> {
-        brew_bind::bind_sql_statement_functions(
+    ) -> Result<brew_logical_planner::bind::Bound> {
+        brew_logical_planner::bind::bind_sql_statement_functions(
             stmt,
             catalog,
             parameters,
@@ -152,14 +152,14 @@ pub(crate) struct Inner {
     ///
     /// The lock is its own rather than the catalog's because this is not part of the catalog, and it
     /// is never contended: every caller is already holding the catalog lock when it gets here.
-    pub(crate) facts: Mutex<Arc<brew_optimizer::estimate::Facts>>,
+    pub(crate) facts: Mutex<Arc<brew_logical_planner::optimizer::estimate::Facts>>,
     /// The relationships the last statement planned from, kept for the next one.
     ///
     /// Cached the same way and for the same reason, and on one more key: what is declared comes
     /// from a setting, so a `SET graph_links` between two statements has to be seen even when the
     /// catalog has not moved. The pair that is stored is the generation and the setting text the
     /// list was read at, and either one changing rereads it.
-    pub(crate) relationships: Mutex<(u64, String, Arc<Vec<brew_optimizer::link::Linked>>)>,
+    pub(crate) relationships: Mutex<(u64, String, Arc<Vec<brew_logical_planner::optimizer::link::Linked>>)>,
     /// The Parquet files this database tried to mirror and could not, with the options they were
     /// read under, so that a file whose load fails pays for the failure once and not on every
     /// query. See [`crate::mirror`].
@@ -246,8 +246,8 @@ impl Database {
         function: Arc<dyn brew_expr::function::ScalarFunction>,
     ) -> Result<brew_expr::function::FunctionId> {
         let catalog = self.shared.read();
-        if brew_bind::registration_name_conflict(&descriptor.name, &catalog)
-            || descriptor.aliases.iter().any(|a| brew_bind::registration_name_conflict(a, &catalog))
+        if brew_logical_planner::bind::registration_name_conflict(&descriptor.name, &catalog)
+            || descriptor.aliases.iter().any(|a| brew_logical_planner::bind::registration_name_conflict(a, &catalog))
         {
             return Err(brew_common::Error::binder(
                 "user registration conflicts with a builtin function name",
@@ -1340,8 +1340,8 @@ mod tests {
         assert!(!std::sync::Arc::ptr_eq(&first, &after), "the catalog changed under it");
         assert!(after.generation() > first.generation(), "and it says which version it is");
 
-        let rows = |facts: &brew_optimizer::estimate::Facts| {
-            facts.get(&brew_optimizer::estimate::Key::Rows {
+        let rows = |facts: &brew_logical_planner::optimizer::estimate::Facts| {
+            facts.get(&brew_logical_planner::optimizer::estimate::Key::Rows {
                 catalog: "memory",
                 schema: "main",
                 table: "t",

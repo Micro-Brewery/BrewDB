@@ -38,7 +38,7 @@ use brew_functions::aggregate::{
     update_tallied, whole_answers,
 };
 use brew_functions::common::is_true;
-use brew_plan::{Expr, ExprRef, Plan, Slice};
+use brew_logical_planner::{Expr, ExprRef, Plan, Slice};
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Validity, Vector};
 
 use crate::sort::blocks::{self, Blocks};
@@ -371,7 +371,7 @@ pub(crate) struct Aggregate<'a> {
     ///
     /// A capacity and never a count. The table holds whatever the keys put in it and this changes
     /// only how many times it has to grow on the way there, so a number that is wrong costs the
-    /// growing it was meant to save and costs nothing else. `brew_optimizer`'s `presize` pass is where it
+    /// growing it was meant to save and costs nothing else. `brew_logical_planner::optimizer`'s `presize` pass is where it
     /// comes from and where the reasoning about which numbers are worth acting on lives.
     ///
     /// Groups for the whole aggregate, so a table built for a radix partition takes its [`Share`]
@@ -393,7 +393,7 @@ pub(crate) struct Aggregate<'a> {
     ///
     /// A shortcut and never a rule. The table it reaches holds the same groups in the same slots
     /// whether or not it hears this, and a key value the range does not cover is looked up the way
-    /// it always was. `brew_optimizer`'s `dense` pass is where it comes from and where the reasoning about
+    /// it always was. `brew_logical_planner::optimizer`'s `dense` pass is where it comes from and where the reasoning about
     /// which ranges are worth acting on lives.
     ///
     /// Not to be confused with `dense` below, which is a different structure for a different case:
@@ -405,7 +405,7 @@ pub(crate) struct Aggregate<'a> {
     /// [`Aggregate::within`].
     ends: Option<(i128, u64)>,
     /// Whether the one grouping key arrives in ascending order, so a group whose key the rows have
-    /// moved past is finished and can skip the table. `brew_optimizer`'s `cluster` pass is where it comes
+    /// moved past is finished and can skip the table. `brew_logical_planner::optimizer`'s `cluster` pass is where it comes
     /// from, and [`interior`] checks every chunk before believing it.
     clustered: bool,
     /// Whether the promise behind `clustered` is that each key is one run rather than that the key
@@ -1749,13 +1749,13 @@ impl<'a> Aggregate<'a> {
         self
     }
 
-    /// The range the one integer grouping key lies in, from `brew_optimizer`'s `dense` pass.
+    /// The range the one integer grouping key lies in, from `brew_logical_planner::optimizer`'s `dense` pass.
     pub(crate) fn over_range(mut self, low: i128, values: u64) -> Self {
         self.span = Some((low, values));
         self
     }
 
-    /// The ends the one integer grouping key lies in, from `brew_optimizer`'s `dense` pass, where the
+    /// The ends the one integer grouping key lies in, from `brew_logical_planner::optimizer`'s `dense` pass, where the
     /// range was too sparse to be `over_range`.
     ///
     /// Left to itself the map of key values starts on the first chunk's window and grows as the
@@ -1772,7 +1772,7 @@ impl<'a> Aggregate<'a> {
         self
     }
 
-    /// Closes a group as soon as its key is behind the rows, from `brew_optimizer`'s `cluster` pass.
+    /// Closes a group as soon as its key is behind the rows, from `brew_logical_planner::optimizer`'s `cluster` pass.
     pub(crate) fn clustered(mut self) -> Self {
         self.clustered = true;
         self
@@ -9155,7 +9155,7 @@ fn poisoned<T>(_: T) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use brew_plan as logical;
+    use brew_logical_planner as logical;
 
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -9163,7 +9163,7 @@ mod tests {
     use brew_common::{Field, LogicalType, Memory, Value};
     use brew_pipeline::legacy::Sink;
     use brew_functions::aggregate::{Accumulator, NOWHERE};
-    use brew_plan::{Plan, Slice};
+    use brew_logical_planner::{Plan, Slice};
     use brew_vector::{Chunk, Data, Selection, Vector};
 
     use super::{

@@ -57,7 +57,7 @@ use std::cmp::Ordering;
 #[cfg(test)]
 use brew_common::Value;
 use brew_common::{Error, LogicalType, PhysicalType, Result};
-use brew_plan::SortKey;
+use brew_logical_planner::SortKey;
 use brew_vector::{Data, Validity, Vector};
 
 /// The widest normalized key, in bytes.
@@ -382,7 +382,7 @@ fn ordered(value: &Value, bytes: usize) -> Result<u128> {
 mod tests {
     use brew_common::Value;
 
-    use brew_plan::SortKey;
+    use brew_logical_planner::SortKey;
 
     use brew_common::LogicalType;
     use brew_vector::Vector;

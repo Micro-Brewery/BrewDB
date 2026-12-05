@@ -62,9 +62,8 @@ brew-formats = 4
 brew-catalog = 4
 
 # Planning and execution.
-brew-plan = 9
-brew-bind = 10
-brew-optimizer = 11
+# Bound logical plan IR, SQL binder, and logical query optimizer in explicit plan/bind/optimizer layers.
+brew-logical-planner = 5
 # The pg_catalog and information_schema tables, the catalog functions and the deparser. Rank 11
 # because it reads brew-catalog, brew-plan and brew-bind. The binder does not depend on it. brew at
 # rank 16 registers its tables when a database opens, the same way as the DuckDB system views.

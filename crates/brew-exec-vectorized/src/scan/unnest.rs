@@ -18,7 +18,7 @@ use std::sync::Arc;
 use brew_common::{Cancel, Error, LogicalType, Result, Session, Value};
 use brew_pipeline::Progress;
 use brew_pipeline::legacy::Stream;
-use brew_plan::{ExprRef, Plan, Slice};
+use brew_logical_planner::{ExprRef, Plan, Slice};
 use brew_vector::selection::Selection;
 use brew_vector::vector::NO_ROW;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Vector};

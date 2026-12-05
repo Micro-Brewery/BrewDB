@@ -11,7 +11,7 @@ use brew_pipeline::Progress;
 use brew_pipeline::legacy::Stream;
 use brew_functions::{TableFunction, json_walk_fields};
 use brew_functions::kernels::json::{Entry, entries};
-use brew_plan::{ExprRef, Plan, Slice};
+use brew_logical_planner::{ExprRef, Plan, Slice};
 use brew_vector::{Chunk, VECTOR_SIZE};
 
 use crate::sort::rows;

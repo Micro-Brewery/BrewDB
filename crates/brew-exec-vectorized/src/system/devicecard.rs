@@ -16,7 +16,7 @@ use std::path::Path;
 use brew_common::{Error, Result, Value};
 use brew_functions::device_card_fields;
 use brew_io::device::{Card, card};
-use brew_plan::{Expr, Plan, Slice};
+use brew_logical_planner::{Expr, Plan, Slice};
 
 use crate::system::metadata::{Metadata, text};
 

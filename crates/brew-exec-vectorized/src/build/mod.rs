@@ -40,7 +40,7 @@
 //! they were written and disagree some time after. What this module does is ask which operator a
 //! node is and wrap it.
 
-use brew_plan as logical;
+use brew_logical_planner as logical;
 mod legacy_execution;
 mod native_scan;
 mod pipeline_builder;
@@ -60,7 +60,7 @@ use brew_functions::TableFunction;
 use brew_functions::aggregate::Accumulator;
 use brew_common::metrics::{Counters, Driver, Report};
 use brew_formats::parquet::{Bound, Op};
-use brew_plan::{
+use brew_logical_planner::{
     BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef,
     PipelineRef, Plan, ROOT, Shape, Slice, seams_of,
 };
@@ -1532,19 +1532,19 @@ impl<'a> Anchored<'a> {
 /// A number the binder worked out comes over as it is. One it could not is an expression over the
 /// limit's own input, because the binder put the value in a column of every row that reaches here,
 /// and it is compiled now so that the first chunk has nothing to do but evaluate it.
-fn edge(plan: &Plan, bound: brew_plan::Bound, input: &Schema) -> Result<Edge> {
+fn edge(plan: &Plan, bound: brew_logical_planner::Bound, input: &Schema) -> Result<Edge> {
     Ok(match bound {
-        brew_plan::Bound::All => Edge::All,
-        brew_plan::Bound::Rows(rows) => Edge::Rows(rows),
-        brew_plan::Bound::Read(expr) => Edge::Read(Box::new(Prepared::one(plan, expr, input)?)),
+        brew_logical_planner::Bound::All => Edge::All,
+        brew_logical_planner::Bound::Rows(rows) => Edge::Rows(rows),
+        brew_logical_planner::Bound::Read(expr) => Edge::Read(Box::new(Prepared::one(plan, expr, input)?)),
     })
 }
 
 /// The share of a limit written as a percentage, ready to run, and the same rule as [`edge`].
-fn portion(plan: &Plan, share: brew_plan::Share, input: &Schema) -> Result<Portion> {
+fn portion(plan: &Plan, share: brew_logical_planner::Share, input: &Schema) -> Result<Portion> {
     Ok(match share {
-        brew_plan::Share::Percent(percent) => Portion::Percent(percent),
-        brew_plan::Share::Read(expr) => Portion::Read(Box::new(Prepared::one(plan, expr, input)?)),
+        brew_logical_planner::Share::Percent(percent) => Portion::Percent(percent),
+        brew_logical_planner::Share::Read(expr) => Portion::Read(Box::new(Prepared::one(plan, expr, input)?)),
     })
 }
 
@@ -2944,7 +2944,7 @@ impl<'a> Building<'a, '_> {
         // part of the one above it, because it ends in a sink, and it waits for the build
         // side.
         //
-        // Which side is which is the flag, written by `brew_optimizer`'s `sides` pass from an
+        // Which side is which is the flag, written by `brew_logical_planner::optimizer`'s `sides` pass from an
         // estimate of how many rows each input produces. Running the two the other way
         // round means running the mirror of the join kind, because a kind names its sides:
         // a `LEFT` join with its inputs swapped is a `RIGHT` join over the same rows. The
@@ -3019,7 +3019,7 @@ impl<'a> Building<'a, '_> {
         // the segment, which is set right below, and the shape is only where the numbers on
         // the counters come from. What it costs is that a profile divides the time between
         // two pipeline ids that are really one, and what it would take to fix is teaching
-        // `brew_plan` the same question this line asks, in a second place, where the two
+        // `brew_logical_planner` the same question this line asks, in a second place, where the two
         // could disagree and the disagreement would be a wrong plan rather than a coarse
         // profile.
         // Armed now rather than when the filter was made, because whether there is a key
@@ -3120,7 +3120,7 @@ impl<'a> Building<'a, '_> {
             // exactly the rows that match, is a join that only has to hand its rows on. The plan
             // cannot tell which joins those are, because the reduction is decided once the build
             // side has finished, so the probe asks then. See `crate::join::join::Probe::settled_by`.
-            let read = brew_optimizer::eliminate::read_above(plan, reference, parent);
+            let read = brew_logical_planner::optimizer::eliminate::read_above(plan, reference, parent);
             // Only the gathered columns something above reads are gathered, and none at all when
             // the join can hand its driving rows on. See `crate::join::join::Probe::read_above`.
             let probe = match read {
@@ -3826,8 +3826,8 @@ impl<'a> Building<'a, '_> {
                 && (self.pruning_only == Some(reference))
             {
                 {
-                    self.pruning = brew_optimizer::bounds::of(plan, input, predicate);
-                    self.needles = brew_optimizer::bounds::needles(plan, input, predicate);
+                    self.pruning = brew_logical_planner::optimizer::bounds::of(plan, input, predicate);
+                    self.needles = brew_logical_planner::optimizer::bounds::needles(plan, input, predicate);
                     let below = self.node(input)?;
                     self.pruning = Vec::new();
                     self.needles = Vec::new();
@@ -3838,13 +3838,13 @@ impl<'a> Building<'a, '_> {
             {
                 {
                     let marks = self.marking == Some(reference);
-                    self.pruning = brew_optimizer::bounds::of(plan, input, predicate);
-                    self.needles = brew_optimizer::bounds::needles(plan, input, predicate);
+                    self.pruning = brew_logical_planner::optimizer::bounds::of(plan, input, predicate);
+                    self.needles = brew_logical_planner::optimizer::bounds::needles(plan, input, predicate);
                     // Which filters can go is not decided here, because `EXPLAIN` has to say the same
                     // thing about the same plan and a second copy of the condition is a second chance
                     // to answer it differently.
                     self.pushing =
-                        brew_optimizer::bounds::into_scan(plan, reference).map(|moved| Pushdown {
+                        brew_logical_planner::optimizer::bounds::into_scan(plan, reference).map(|moved| Pushdown {
                             node: reference,
                             predicate,
                             inputs: None,
@@ -4583,12 +4583,12 @@ fn marks_through(plan: &Plan, input: NodeRef, groups: Slice, aggregates: Slice) 
         .all(|&call| matches!(plan.expr(call), Expr::Aggregate { distinct: false, .. }));
     !keys.is_empty()
         && plain
-        && !keys.iter().chain(calls).any(|&expr| brew_optimizer::volatile(plan, expr))
+        && !keys.iter().chain(calls).any(|&expr| brew_logical_planner::optimizer::volatile(plan, expr))
 }
 
 #[cfg(test)]
 mod tests {
-    use brew_plan as logical;
+    use brew_logical_planner as logical;
 
     use std::fs;
     use std::path::PathBuf;
@@ -4596,7 +4596,7 @@ mod tests {
 
     use brew_catalog::Catalog;
     use brew_common::{Field, LogicalType, Value};
-    use brew_plan::{CompareOp, Expr, Plan};
+    use brew_logical_planner::{CompareOp, Expr, Plan};
     use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
     use super::{count_having_aggregate, count_top_aggregate, known_rows, native_pair_frequencies};

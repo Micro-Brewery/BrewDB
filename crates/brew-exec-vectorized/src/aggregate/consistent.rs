@@ -1,7 +1,7 @@
-//! Running a [`brew_plan::Consistent`](brew_plan::Consistent): two sweeps of semijoins over a join
+//! Running a [`brew_logical_planner::Consistent`](brew_logical_planner::Consistent): two sweeps of semijoins over a join
 //! tree and a MIN or MAX over what is left, with no join anywhere.
 //!
-//! The plan side, in `brew_optimizer::consistent`, explains why this answers the same question the join
+//! The plan side, in `brew_logical_planner::optimizer::consistent`, explains why this answers the same question the join
 //! would have. This file is how, and the how is shaped by one observation: the first sweep, from the
 //! leaves of the tree up to the root, can happen while the relations are being scanned rather than
 //! after. The relations are scanned children first, one pipeline each, and a pipeline waits for the
@@ -77,7 +77,7 @@
 //! # Strings read late
 //!
 //! A string extreme of a relation under a root can come as each row's place in its table rather
-//! than the string, see `brew_plan::Extreme::fetch`. The second sweep then gathers the places of the
+//! than the string, see `brew_logical_planner::Extreme::fetch`. The second sweep then gathers the places of the
 //! rows it keeps and reads the strings at those alone, in the table's order, and folds them in.
 //!
 //! # Stopping early
@@ -97,7 +97,7 @@ use brew_pipeline::legacy::Sink;
 use brew_pipeline::{Lease, Morsel, Progress};
 use brew_functions::aggregate::aggregate::Accumulator;
 use brew_common::metrics::{Counters, KeySets};
-use brew_plan::Reducer;
+use brew_logical_planner::Reducer;
 use brew_vector::{Chunk, Selection, Vector};
 
 use crate::schema::Schema;

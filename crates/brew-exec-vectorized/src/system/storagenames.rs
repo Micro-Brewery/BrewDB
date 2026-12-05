@@ -23,7 +23,7 @@ use brew_catalog::{Catalog, StoredPart};
 use brew_common::{Result, Value};
 use brew_functions::table::storage_info_fields;
 use brew_parser::identifier_parts;
-use brew_plan::{Plan, Slice};
+use brew_logical_planner::{Plan, Slice};
 
 use crate::system::metadata::{Metadata, text};
 

@@ -64,7 +64,7 @@ use brew_pipeline::legacy::Stream;
 use brew_pipeline::{Compaction, Gauge, narrow};
 use brew_pipeline::{Lease, Progress};
 use brew_storage_native::graph_model::{Link, NO_PARENT, Rid};
-use brew_plan::{ExprRef, JoinKind, Plan};
+use brew_logical_planner::{ExprRef, JoinKind, Plan};
 use brew_common::seam::{Context, SeamId, Settings};
 use brew_vector::{Chunk, Data, NO_ROW, Selection, Vector};
 
@@ -529,7 +529,7 @@ mod tests {
     use brew_common::{Cancel, Field, LogicalType, Memory, Session, Value};
     use brew_pipeline::legacy::Stream;
     use brew_storage_native::graph_model::{Link, NO_PARENT};
-    use brew_plan::{ColumnBinding, CompareOp, Expr, JoinKind, Plan};
+    use brew_logical_planner::{ColumnBinding, CompareOp, Expr, JoinKind, Plan};
     use brew_common::seam::Settings;
     use brew_storage::MemoryTable;
     use brew_vector::{Chunk, Vector};

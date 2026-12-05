@@ -14,7 +14,7 @@ readme.workspace = true
 
 [dependencies]
 brew-common.workspace = true
-brew-plan.workspace = true
+brew-logical-planner.workspace = true
 brew-qc-ir.workspace = true
 brew-qc-rt.workspace = true
 brew-qc-plan.workspace = true

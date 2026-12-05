@@ -3,8 +3,8 @@
 use crate::{Filter, FilterMode, Scan, ScanPredicate};
 use crate::{InputBindings, Operator, PhysicalOperator};
 use brew_common::{Error, Result};
-use brew_plan as logical;
-use brew_plan::{NodeRef, Plan};
+use brew_logical_planner as logical;
+use brew_logical_planner::{NodeRef, Plan};
 use std::sync::Arc;
 
 pub(super) fn plan_filter(
@@ -23,12 +23,12 @@ pub(super) fn plan_filter(
         .ok_or_else(|| Error::internal("physical filter has no input"))?;
     let output = operators[input].output().clone();
     let inputs = InputBindings::resolve(plan, &[predicate], &output)?;
-    let moved = brew_optimizer::bounds::into_scan(plan, reference);
+    let moved = brew_logical_planner::optimizer::bounds::into_scan(plan, reference);
     let mode =
         if let (Some(scan), Some(moved)) = (operators[input].node.downcast_ref::<Scan>(), moved) {
             let mut scan = scan.clone();
-            scan.pruning = brew_optimizer::bounds::of(plan, logical_input, predicate);
-            scan.needles = brew_optimizer::bounds::needles(plan, logical_input, predicate);
+            scan.pruning = brew_logical_planner::optimizer::bounds::of(plan, logical_input, predicate);
+            scan.needles = brew_logical_planner::optimizer::bounds::needles(plan, logical_input, predicate);
             scan.predicate = Some(ScanPredicate {
                 logical: reference,
                 predicate,

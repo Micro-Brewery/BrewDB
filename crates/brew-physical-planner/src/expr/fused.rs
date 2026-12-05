@@ -20,7 +20,7 @@
 //! and every null is the one the unfused path gives, because it is the unfused path that gives it.
 
 use brew_common::{LogicalType, Value};
-use brew_plan::{Expr, ExprRef};
+use brew_logical_planner::{Expr, ExprRef};
 use brew_vector::{Chunk, Data, Form, Packed, Vector};
 use std::borrow::Cow;
 

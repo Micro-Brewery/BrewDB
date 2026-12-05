@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
-use brew_bind::{Bound, Parameters, Returns, Write, missing_relation};
+use brew_logical_planner::bind::{Bound, Parameters, Returns, Write, missing_relation};
 use brew_catalog::{Alteration, Catalog, DEFAULT_CATALOG, Entry, QualifiedName, View, same_name};
 use brew_common::{Cancel, Error, Field, LogicalType, Result, Session, SqlState, Value};
 use brew_parser::ast;
@@ -431,7 +431,7 @@ impl Shared {
         }
         for held in fired.iter().filter(|held| held.row) {
             if catalog.triggers_on(&held.writes).any(|next| next.row && next.event == held.does) {
-                return Err(brew_bind::cascading(held));
+                return Err(brew_logical_planner::bind::cascading(held));
             }
         }
         // Each side in the order of the names, which is the order the pin runs them in.
@@ -453,11 +453,11 @@ impl Shared {
         fired: Vec<brew_catalog::Trigger>,
     ) -> Result<QueryResult> {
         let (before, after): (Vec<_>, Vec<_>) = fired.into_iter().partition(|held| held.before);
-        let mut caught = brew_bind::Caught::default();
+        let mut caught = brew_logical_planner::bind::Caught::default();
         for trigger in &before {
             self.fire(trigger, &caught, cancel)?;
         }
-        let capture = brew_bind::Capture::default();
+        let capture = brew_logical_planner::bind::Capture::default();
         let mut catching = parameters.clone();
         catching.catch_into(capture.clone());
         let answer = self.execute_unfired(stmts, sql, &catching, cancel, parse_ns)?;
@@ -475,11 +475,11 @@ impl Shared {
     pub(crate) fn fire(
         &self,
         trigger: &brew_catalog::Trigger,
-        caught: &brew_bind::Caught,
+        caught: &brew_logical_planner::bind::Caught,
         cancel: &crate::query::Query<'_>,
     ) -> Result<()> {
         let fields = self.read().table(&trigger.table)?.columns().to_vec();
-        let rows = |values: &[Vec<Value>]| brew_bind::Written {
+        let rows = |values: &[Vec<Value>]| brew_logical_planner::bind::Written {
             names: fields.iter().map(|field| field.name.clone()).collect(),
             types: fields.iter().map(|field| field.ty.clone()).collect(),
             rows: values.to_vec(),
@@ -547,7 +547,7 @@ impl Shared {
                 0,
             )?;
             let written = if returning {
-                brew_bind::Written {
+                brew_logical_planner::bind::Written {
                     names: answer.names().to_vec(),
                     types: answer.types().to_vec(),
                     rows: answer.rows().collect(),
@@ -555,7 +555,7 @@ impl Shared {
                 }
             } else {
                 let changed = answer.changes().unwrap_or(0);
-                brew_bind::Written { rows: vec![Vec::new(); changed], ..Default::default() }
+                brew_logical_planner::bind::Written { rows: vec![Vec::new(); changed], ..Default::default() }
             };
             provided.write(cte, written);
         }
@@ -750,7 +750,7 @@ impl Shared {
                 if codegen {
                     return explained_codegen(&plan, &catalog, cancel, self.qc_options());
                 }
-                let seams = brew_optimizer::explain::Seams::new(&seams, brew_exec_vectorized::registries());
+                let seams = brew_logical_planner::optimizer::explain::Seams::new(&seams, brew_exec_vectorized::registries());
                 explaining(
                     &plan,
                     &catalog,
@@ -986,7 +986,7 @@ impl Shared {
                     let alone = fresh && !path.exists() && catalog.stored_tables().count() == 0;
                     if fresh && (alone || appendable(path, &catalog, &create.name)?) {
                         let plan = create.source.as_mut().expect("a source, asked for above");
-                        brew_optimizer::optimize_with(plan, &context)?;
+                        brew_logical_planner::optimizer::optimize_with(plan, &context)?;
                         let table = create.name.table.clone();
                         let fields = create.columns.clone();
                         // No declaration to carry. The table is being created by this statement, so
@@ -1614,7 +1614,7 @@ impl Shared {
                 let held = catalog.table_mut(&insert.name)?.stand_in(written, workers)?;
                 let answer = (|| {
                     let context = self.optimizer(&catalog)?;
-                    brew_optimizer::optimize_with(&mut returning, &context)?;
+                    brew_logical_planner::optimizer::optimize_with(&mut returning, &context)?;
                     let under = Under::new(
                         self.budget(),
                         context.facts(),
@@ -1701,7 +1701,7 @@ impl Shared {
         }
         let session = self.session();
         if let Some(mut checks) =
-            brew_bind::bind_checks(&catalog, &Parameters::default(), &session, name)?
+            brew_logical_planner::bind::bind_checks(&catalog, &Parameters::default(), &session, name)?
         {
             let seams = self.inner.settings.seams();
             let scope = self.scope("", Cancel::new());
@@ -1743,7 +1743,7 @@ impl Shared {
         catalog: &mut Catalog,
         (cancel, seams, session): (&crate::query::Query<'_>, &brew_common::seam::Settings, &Session),
         name: &QualifiedName,
-        checks: &mut brew_bind::Checks,
+        checks: &mut brew_logical_planner::bind::Checks,
         rows: &[Chunk],
     ) -> Result<()> {
         if rows.iter().all(|chunk| chunk.is_empty()) {
@@ -1753,7 +1753,7 @@ impl Shared {
         let before = catalog.table_mut(name)?.stand_in(rows.to_vec(), workers)?;
         let answer = (|| {
             let context = self.optimizer(catalog)?;
-            brew_optimizer::optimize_with(&mut checks.plan, &context)?;
+            brew_logical_planner::optimizer::optimize_with(&mut checks.plan, &context)?;
             let under =
                 Under::new(self.budget(), context.facts(), seams, session, Rows::ForACaller);
             run(sql, &checks.plan, catalog, &cancel.internal(), under)
@@ -1787,7 +1787,7 @@ impl Shared {
         catalog: &mut Catalog,
         (cancel, seams, session): (&crate::query::Query<'_>, &brew_common::seam::Settings, &Session),
         name: &QualifiedName,
-        (conflict, checks): (brew_bind::Conflict, Option<&mut brew_bind::Checks>),
+        (conflict, checks): (brew_logical_planner::bind::Conflict, Option<&mut brew_logical_planner::bind::Checks>),
         chunks: Vec<Chunk>,
     ) -> Result<(usize, Vec<Chunk>)> {
         let workers = self.inner.pool.threads();
@@ -1814,8 +1814,8 @@ impl Shared {
         }
         let mut updated = Vec::new();
         match conflict.action {
-            brew_bind::ConflictAction::Nothing => {}
-            brew_bind::ConflictAction::Replace(columns) => {
+            brew_logical_planner::bind::ConflictAction::Nothing => {}
+            brew_logical_planner::bind::ConflictAction::Replace(columns) => {
                 for (at, row) in clashes {
                     for &column in &columns {
                         held[at][column] = row[column].clone();
@@ -1823,7 +1823,7 @@ impl Shared {
                     updated.push(at);
                 }
             }
-            brew_bind::ConflictAction::Update { columns, mut plan, generate }
+            brew_logical_planner::bind::ConflictAction::Update { columns, mut plan, generate }
                 if !clashes.is_empty() =>
             {
                 let matched: Vec<Vec<Value>> =
@@ -1841,7 +1841,7 @@ impl Shared {
                     let before = catalog.table_mut(name)?.stand_in(rows, workers)?;
                     let answer = (|| {
                         let context = self.optimizer(catalog)?;
-                        brew_optimizer::optimize_with(&mut plan, &context)?;
+                        brew_logical_planner::optimizer::optimize_with(&mut plan, &context)?;
                         let under = Under::new(
                             self.budget(),
                             context.facts(),
@@ -1872,7 +1872,7 @@ impl Shared {
                     let before = catalog.table_mut(name)?.stand_in(rows, workers)?;
                     let answer = (|| {
                         let context = self.optimizer(catalog)?;
-                        brew_optimizer::optimize_with(&mut generate, &context)?;
+                        brew_logical_planner::optimizer::optimize_with(&mut generate, &context)?;
                         let under = Under::new(
                             self.budget(),
                             context.facts(),
@@ -1889,7 +1889,7 @@ impl Shared {
                     }
                 }
             }
-            brew_bind::ConflictAction::Update { .. } => {}
+            brew_logical_planner::bind::ConflictAction::Update { .. } => {}
         }
         let count = updated.len() + added.len();
         let mut written: Vec<Vec<Value>> = updated.iter().map(|&at| held[at].clone()).collect();
@@ -1914,7 +1914,7 @@ impl Shared {
 ///
 /// There is nothing to run. The body was bound by the binder to check that it can be, and what is
 /// kept is the text, so this is the two modifiers and a catalog call.
-pub(crate) fn create_view(create: brew_bind::CreateView, catalog: &mut Catalog) -> Result<()> {
+pub(crate) fn create_view(create: brew_logical_planner::bind::CreateView, catalog: &mut Catalog) -> Result<()> {
     if create.if_not_exists && catalog.entry(&create.name).is_ok() {
         return Ok(());
     }
@@ -1935,11 +1935,11 @@ pub(crate) fn create_view(create: brew_bind::CreateView, catalog: &mut Catalog) 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_table(
     sql: &str,
-    mut create: brew_bind::CreateTable,
+    mut create: brew_logical_planner::bind::CreateTable,
     catalog: &mut Catalog,
     cancel: &crate::query::Query<'_>,
     budget: Budget<'_>,
-    context: &brew_optimizer::pass::Context,
+    context: &brew_logical_planner::optimizer::pass::Context,
     seams: &brew_common::seam::Settings,
     session: &Session,
 ) -> Result<Option<usize>> {
@@ -1966,7 +1966,7 @@ pub(crate) fn create_table(
     // t` reads the table it is about to replace rather than the empty new one.
     let rows = match &mut create.source {
         Some(plan) => {
-            brew_optimizer::optimize_with(plan, context)?;
+            brew_logical_planner::optimizer::optimize_with(plan, context)?;
             let under = Under::new(budget, context.facts(), seams, session, Rows::ForATable);
             Some(run(sql, plan, catalog, cancel, under)?)
         }
