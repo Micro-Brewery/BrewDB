@@ -4044,7 +4044,7 @@ fn the_settings_table_reads_back_what_set_left_behind() {
     let db = database();
     let text = |value: &str| Value::Varchar(value.to_string());
     // A value read through a database is a real one, unlike the same table built with no database
-    // behind it, which is what `brew_exec` tests against. What the default is depends on how much
+    // behind it, which is what `brew_exec_vectorized` tests against. What the default is depends on how much
     // memory the machine has, so what is checked is that something answered rather than what.
     assert!(
         rows(

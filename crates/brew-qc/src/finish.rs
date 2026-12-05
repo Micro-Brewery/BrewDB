@@ -737,7 +737,7 @@ fn float_order(l: f64, r: f64) -> Ordering {
 
 /// The table rows named by column `ordinal` of `chunks`, read back in the order they are named.
 ///
-/// This is `brew_exec`'s `TableFetch` over rows the compiled engine produced: the ordinals are read
+/// This is `brew_exec_vectorized`'s `TableFetch` over rows the compiled engine produced: the ordinals are read
 /// in file order, each once, and then put back into the order the stage before gave them.
 pub(crate) fn fetch(
     chunks: Vec<Chunk>,

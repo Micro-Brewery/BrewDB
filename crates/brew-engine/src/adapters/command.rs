@@ -750,7 +750,7 @@ impl Shared {
                 if codegen {
                     return explained_codegen(&plan, &catalog, cancel, self.qc_options());
                 }
-                let seams = brew_optimizer::explain::Seams::new(&seams, brew_exec::registries());
+                let seams = brew_optimizer::explain::Seams::new(&seams, brew_exec_vectorized::registries());
                 explaining(
                     &plan,
                     &catalog,
@@ -1021,7 +1021,7 @@ impl Shared {
                             let _ = told.send(());
                         }
                         cancel.note(plan, &reading);
-                        let query = brew_exec::build_measured_into(
+                        let query = brew_exec_vectorized::build_measured_into(
                             plan,
                             &reading,
                             cancel,
@@ -1329,7 +1329,7 @@ impl Shared {
                             )?
                         });
                         cancel.note(&insert.source, &catalog);
-                        let query = brew_exec::build_measured_into(
+                        let query = brew_exec_vectorized::build_measured_into(
                             &insert.source,
                             &catalog,
                             cancel,

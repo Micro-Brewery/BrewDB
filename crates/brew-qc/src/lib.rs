@@ -7,9 +7,9 @@
 //! then runs the stages in order and returns the answer as chunks.
 //!
 //! A pipeline over a base table reads it through the vectorized engine. The plan is cloned with the
-//! `Get` node as its root, built by `brew_exec` into a query whose root is a sink of ours, and
+//! `Get` node as its root, built by `brew_exec_vectorized` into a query whose root is a sink of ours, and
 //! every chunk the scan produces is handed to the compiled body as one morsel. When a filter sits
-//! right above the `Get`, the scan is built from it with `brew_exec::build_pruned_into`, which
+//! right above the `Get`, the scan is built from it with `brew_exec_vectorized::build_pruned_into`, which
 //! uses the filter only to skip the parts the zone maps rule out, so the body sees fewer chunks,
 //! runs the filter itself, and none of the zone maps live in this crate. An aggregate
 //! over a scan runs on as many workers as the scan has threads, each with its own state and its
@@ -118,7 +118,7 @@ pub fn compile_over(
     let started = Instant::now();
     if options.walks
         && let Some(catalog) = catalog
-        && brew_exec::walks_siblings(plan, catalog)
+        && brew_exec_vectorized::walks_siblings(plan, catalog)
     {
         return Err(Refusal::new(
             "Siblings",
@@ -331,7 +331,7 @@ impl Compiled {
                     if !self.tiers.rows()
                         && let Source::Scan { node, .. } = &p.source
                         && let Some(aggregate) = summed(plan, *node)
-                        && let Some(values) = brew_exec::summarized(plan, under.catalog, aggregate)?
+                        && let Some(values) = brew_exec_vectorized::summarized(plan, under.catalog, aggregate)?
                         && let Some(chunk) = summary(values, stage.columns())
                     {
                         outputs.push(Some(vec![chunk]));
@@ -385,7 +385,7 @@ impl Compiled {
                     let feed = match (&p.source, &topped[at]) {
                         (Source::Scan { node, .. }, Some(_)) => {
                             let cut = topping(plan, filtered(plan, *node).unwrap_or(*node))
-                                .and_then(|top| brew_exec::TopCut::of(plan, top));
+                                .and_then(|top| brew_exec_vectorized::TopCut::of(plan, top));
                             feed.telling(cut)
                         }
                         _ => feed,
@@ -397,7 +397,7 @@ impl Compiled {
                             scan.set_root(filter.unwrap_or(*node));
                             let mut handoffs = Vec::with_capacity(handed.len());
                             for (at, (column, ty, keys)) in handed.iter().enumerate() {
-                                let handoff = brew_exec::Handoff::for_scan(
+                                let handoff = brew_exec_vectorized::Handoff::for_scan(
                                     &scan,
                                     under.catalog,
                                     under.execution.session,
@@ -470,7 +470,7 @@ impl Compiled {
 /// An inner or semi probe lets no scanned row through whose key no build row holds, and a probe
 /// that marks does nothing with one, so the scan may as well not read it. An anti probe is left
 /// out, since those are the rows it keeps. The vectorized engine arms the same handoff between a join and
-/// the scan under it, see `brew_exec::Handoff`, and with a stored link from the column the scan
+/// the scan under it, see `brew_exec_vectorized::Handoff`, and with a stored link from the column the scan
 /// reads only the rows of the parents the build side holds. One key a probe, the first that is a
 /// scanned column, since a row has to match on every key and one is enough to leave it out.
 fn handed(

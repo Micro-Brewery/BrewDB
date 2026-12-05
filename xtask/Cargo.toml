@@ -15,7 +15,7 @@ publish = false
 [dependencies]
 brew.workspace = true
 brew-common.workspace = true
-brew-exec.workspace = true
+brew-exec-vectorized.workspace = true
 brew-io.workspace = true
 brew-functions.workspace = true
 brew-storage-native.workspace = true

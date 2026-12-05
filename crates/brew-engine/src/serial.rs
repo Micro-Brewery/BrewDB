@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use brew_catalog::{Catalog, QualifiedName, Table};
 use brew_common::{Error, Field, Result, Value};
-use brew_exec::Schema;
+use brew_exec_vectorized::Schema;
 use brew_plan::{ExprRef, NodeRef, Plan};
 use brew_vector::{Chunk, Selection};
 
@@ -409,7 +409,7 @@ impl Picked {
         for step in &self.steps {
             match step {
                 Step::Keep(predicate) => {
-                    let kept = brew_exec::evaluate(&self.plan, *predicate, &schema, &chunk).ok()?;
+                    let kept = brew_exec_vectorized::evaluate(&self.plan, *predicate, &schema, &chunk).ok()?;
                     let selection = Selection::from_predicate(chunk.len(), |row| {
                         kept.value_at(row) == Value::Boolean(true)
                     });
@@ -418,7 +418,7 @@ impl Picked {
                 Step::Make { index, exprs } => {
                     let columns = exprs
                         .iter()
-                        .map(|&expr| brew_exec::evaluate(&self.plan, expr, &schema, &chunk))
+                        .map(|&expr| brew_exec_vectorized::evaluate(&self.plan, expr, &schema, &chunk))
                         .collect::<Result<Vec<_>>>()
                         .ok()?;
                     let fields = exprs

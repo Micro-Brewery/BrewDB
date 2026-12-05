@@ -72,9 +72,8 @@ brew-optimizer = 11
 # Pure immutable physical plan, concrete operators, and extensible PhysicalPlanner shared by vectorized and compiled backends.
 brew-physical-planner = 12
 # Vectorized pipeline construction consumes the common physical planner and executable operators.
-brew-exec = 13
 # Equal sibling execution backends lowering brew-physical-planner into brew-pipeline MetaPipelines.
-brew-exec-vectorized = 14
+brew-exec-vectorized = 13
 brew-exec-compiled = 14
 
 # The compiled engine above the planner, per docs/specs/compiler/19-crate-layout.md. The physical plan

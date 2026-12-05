@@ -312,7 +312,7 @@ fn answer(text: &str, options: Options) -> Result<Answer> {
 fn both(text: &str) -> (Vec<Vec<Value>>, Result<Vec<Vec<Value>>>) {
     let catalog = catalog();
     let plan = Plan::parse(text).expect("a well formed plan");
-    let first = brew_exec::build(&plan, &catalog)
+    let first = brew_exec_vectorized::build(&plan, &catalog)
         .expect("the vectorized engine builds")
         .collect(&Cancel::new(), &Pool::default())
         .expect("the vectorized engine runs");
@@ -579,7 +579,7 @@ fn a_top_n_over_groups_matches_the_vectorized_engine_in_order() {
 fn an_overflow_is_the_error_the_vectorized_engine_raises() {
     let text = "Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]\n  Get memory.main.big AS big #0 [x::INTEGER]";
     let plan = Plan::parse(text).expect("a well formed plan");
-    let first = brew_exec::build(&plan, &catalog())
+    let first = brew_exec_vectorized::build(&plan, &catalog())
         .expect("the vectorized engine builds")
         .collect(&Cancel::new(), &Pool::default())
         .expect_err("the add overflows");
@@ -591,7 +591,7 @@ fn an_overflow_is_the_error_the_vectorized_engine_raises() {
 /// Asserts both engines fail on the plan with the same error.
 fn fails_the_same(text: &str) -> Error {
     let plan = Plan::parse(text).expect("a well formed plan");
-    let first = brew_exec::build(&plan, &catalog())
+    let first = brew_exec_vectorized::build(&plan, &catalog())
         .expect("the vectorized engine builds")
         .collect(&Cancel::new(), &Pool::default())
         .expect_err("the vectorized engine fails");
@@ -735,7 +735,7 @@ fn a_morsel_past_the_ranges_the_code_was_made_for_runs_the_version_that_checks()
             .rows_mut()
             .append_rows(&wide)
             .expect("a row of the table's own types");
-        let first = brew_exec::build(&plan, &catalog)
+        let first = brew_exec_vectorized::build(&plan, &catalog)
             .expect("the vectorized engine builds")
             .collect(&cancel, &Pool::default())
             .expect_err("the vectorized engine fails");
@@ -773,7 +773,7 @@ fn a_decimal_cast_out_of_range_is_the_error_the_vectorized_engine_raises() {
     // the two agree on the code.
     let text = format!("Project #1 [CAST(#0.1::DECIMAL(15,2))::DECIMAL(9,2) AS a]\n  {DEC}");
     let plan = Plan::parse(&text).expect("a well formed plan");
-    let first = brew_exec::build(&plan, &catalog())
+    let first = brew_exec_vectorized::build(&plan, &catalog())
         .expect("the vectorized engine builds")
         .collect(&Cancel::new(), &Pool::default())
         .expect_err("the cast is out of range");
@@ -825,7 +825,7 @@ fn a_value_the_statistics_did_not_have_when_the_code_was_made_goes_through_the_h
             .append_rows(&more)
             .expect("rows of the table's own types");
         let mut first = rows(
-            &brew_exec::build(&plan, &catalog)
+            &brew_exec_vectorized::build(&plan, &catalog)
                 .expect("the vectorized engine builds")
                 .collect(&cancel, &Pool::default())
                 .expect("the vectorized engine runs"),

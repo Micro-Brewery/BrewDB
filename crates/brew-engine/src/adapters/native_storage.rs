@@ -133,7 +133,7 @@ pub(crate) fn index(
     pages: &brew_storage_native::PagePool,
     only: Option<&BTreeSet<String>>,
 ) -> Result<()> {
-    let declared = brew_exec::declared(catalog, links);
+    let declared = brew_exec_vectorized::declared(catalog, links);
     if declared.is_empty() {
         return Ok(());
     }
