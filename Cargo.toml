@@ -66,7 +66,6 @@ brew-ffi = { version = "=0.10.16", path = "crates/brew-ffi" }
 brew-catalog = { version = "=0.10.16", path = "crates/brew-catalog" }
 brew-cli = { version = "=0.10.16", path = "crates/brew-cli" }
 brew-common = { version = "=0.10.16", path = "crates/brew-common" }
-brew-exec = { version = "=0.10.16", path = "crates/brew-exec" }
 brew-exec-compiled = { version = "=0.10.16", path = "crates/brew-exec-compiled" }
 brew-exec-vectorized = { version = "=0.10.16", path = "crates/brew-exec-vectorized" }
 brew-expr = { version = "=0.10.16", path = "crates/brew-expr" }

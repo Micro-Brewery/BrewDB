@@ -34,7 +34,7 @@ qc-clif = ["brew-engine/qc-clif"]
 [dev-dependencies]
 brew-bind.workspace = true
 brew-plan.workspace = true
-brew-exec.workspace = true
+brew-exec-vectorized.workspace = true
 
 brew-formats.workspace = true
 brew-functions.workspace = true

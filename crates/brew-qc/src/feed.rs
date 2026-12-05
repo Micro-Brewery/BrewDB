@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use brew_common::{Cancel, Error, ErrorCode, LogicalType, Result};
-use brew_exec::TopCut;
+use brew_exec_vectorized::TopCut;
 use brew_pipeline::legacy::Sink;
 use brew_pipeline::{Lease, Morsel as Cut, Progress};
 use brew_plan::Plan;
@@ -729,10 +729,10 @@ impl<'a> Feed<'a> {
         scan: &'p Plan,
         pruned: bool,
         under: Under<'p>,
-        handoffs: &[brew_exec::Handoff<'p>],
+        handoffs: &[brew_exec_vectorized::Handoff<'p>],
     ) -> Result<()> {
         let sink = Arc::new(Scan(self));
-        let query = brew_exec::build_handed_into(
+        let query = brew_exec_vectorized::build_handed_into(
             scan,
             under.catalog,
             under.execution.cancel,

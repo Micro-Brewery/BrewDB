@@ -156,7 +156,7 @@ impl Shared {
         cancel: &crate::query::Query<'_>,
         under: Under<'_>,
     ) -> Result<QueryResult> {
-        let walked = brew_exec::sibling_reads(plan, catalog, under.session);
+        let walked = brew_exec_vectorized::sibling_reads(plan, catalog, under.session);
         self.inner.pages.rereads(&columns_read_twice(plan, &walked));
         if self.inner.settings.engine() == COMPILED_ENGINE {
             // A query the vectorized engine answers out of the statistics kept about its tables,
@@ -386,7 +386,7 @@ impl Shared {
                 if codegen {
                     return explained_codegen(&plan, &catalog, cancel, self.qc_options());
                 }
-                let seams = brew_optimizer::explain::Seams::new(&seams, brew_exec::registries());
+                let seams = brew_optimizer::explain::Seams::new(&seams, brew_exec_vectorized::registries());
                 explaining(
                     &plan,
                     &catalog,
@@ -582,7 +582,7 @@ impl Shared {
     /// there is no link to find for it whatever this did.
     pub(crate) fn related(catalog: &Catalog, declared: &str) -> Vec<brew_optimizer::link::Linked> {
         let mut found = Vec::new();
-        for link in brew_exec::known(catalog, declared) {
+        for link in brew_exec_vectorized::known(catalog, declared) {
             // One column each, or two each for a key like `partsupp`'s. Anything wider has no
             // stored form, so there is nothing to plan over.
             let (child_keys, parent_keys) = (&link.child.columns, &link.parent.columns);

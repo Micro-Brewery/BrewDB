@@ -3,7 +3,7 @@
 //! `ORDER BY k LIMIT 10` over a stored table holds ten candidates almost immediately, and the worst
 //! of those ten is a key nothing worse than can ever come out. A part of the file whose own bounds
 //! put every row in it below that key holds nothing the query wants, and the scan skips it without
-//! reading a byte. See `brew_exec::cutoff` for why that leaves the answer exactly as it was.
+//! reading a byte. See `brew_exec_vectorized::cutoff` for why that leaves the answer exactly as it was.
 //!
 //! The way it would go wrong is rows quietly missing from an answer, or the same rows coming back in
 //! a different order, so every test here asks the same question of a table in a file and of the same

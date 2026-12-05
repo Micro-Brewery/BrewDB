@@ -378,7 +378,7 @@ pub(crate) fn run(
 /// A query the vectorized engine built and has not run yet, with the report its operators write to and
 /// the wall and CPU time the build took.
 pub(crate) struct Built<'a> {
-    pub(crate) query: brew_exec::Query<'a>,
+    pub(crate) query: brew_exec_vectorized::Query<'a>,
     pub(crate) report: Report,
     pub(crate) wall: u64,
     pub(crate) cpu: u64,
@@ -403,7 +403,7 @@ pub(crate) fn built<'a>(
     memory.forget_peak();
     let report = Report::new();
     let building = Span::start();
-    let query = brew_exec::build_execution(
+    let query = brew_exec_vectorized::build_execution(
         plan,
         catalog,
         cancel.execution(under.budget, session),
@@ -489,7 +489,7 @@ pub(crate) fn rows_before_error() -> Option<QueryResult> {
 /// Keeps the rows that a failed query queued before its error, because PostgreSQL sends the rows
 /// it made before the error, with the columns before them even when there are no rows.
 pub(crate) fn keep_before_error(
-    query: &brew_exec::Query<'_>,
+    query: &brew_exec_vectorized::Query<'_>,
     names: Vec<String>,
     types: Vec<LogicalType>,
     origins: &[Option<Origin>],
@@ -636,7 +636,7 @@ pub(crate) const STREAM_FROM: u64 = 50_000;
 pub(crate) fn streams(
     plan: &Plan,
     facts: &brew_optimizer::estimate::Facts,
-    query: &brew_exec::Query<'_>,
+    query: &brew_exec_vectorized::Query<'_>,
     session: &Session,
     cancel: &crate::query::Query<'_>,
 ) -> bool {
@@ -750,7 +750,7 @@ pub(crate) fn explaining(
     if !asked.analyze {
         let mut text = brew_optimizer::explain::explain_with(plan, context, seams, statistics);
         text.push('\n');
-        text.push_str(&brew_exec::physical_explain(plan, catalog)?);
+        text.push_str(&brew_exec_vectorized::physical_explain(plan, catalog)?);
         return explained("logical_plan", &text);
     }
     // `EXPLAIN ANALYZE` is the one place a person reads these numbers with their own eyes rather

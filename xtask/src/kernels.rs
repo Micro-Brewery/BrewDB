@@ -53,7 +53,7 @@ use std::hint::black_box;
 use std::path::Path;
 
 use brew_common::{Field, LogicalType, Value};
-use brew_exec::{Prepared, Schema, evaluate_all};
+use brew_exec_vectorized::{Prepared, Schema, evaluate_all};
 use brew_functions::common::{Comparison, compare, fallback, selection};
 use brew_functions::kernels::call;
 use brew_plan::{Plan, Project};

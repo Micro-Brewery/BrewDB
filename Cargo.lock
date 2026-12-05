@@ -60,7 +60,7 @@ dependencies = [
  "brew-catalog",
  "brew-common",
  "brew-engine",
- "brew-exec",
+ "brew-exec-vectorized",
  "brew-expr",
  "brew-formats",
  "brew-functions",
@@ -126,7 +126,7 @@ dependencies = [
  "brew-bind",
  "brew-catalog",
  "brew-common",
- "brew-exec",
+ "brew-exec-vectorized",
  "brew-expr",
  "brew-formats",
  "brew-functions",
@@ -146,7 +146,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "brew-exec"
+name = "brew-exec-compiled"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
+ "brew-expr",
+ "brew-physical-planner",
+ "brew-pipeline",
+ "brew-vector",
+]
+
+[[package]]
+name = "brew-exec-vectorized"
 version = "0.10.16"
 dependencies = [
  "brew-catalog",
@@ -163,28 +174,6 @@ dependencies = [
  "brew-plan",
  "brew-storage",
  "brew-storage-native",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-exec-compiled"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-expr",
- "brew-physical-planner",
- "brew-pipeline",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-exec-vectorized"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-expr",
- "brew-physical-planner",
- "brew-pipeline",
  "brew-vector",
 ]
 
@@ -334,7 +323,7 @@ version = "0.10.16"
 dependencies = [
  "brew-catalog",
  "brew-common",
- "brew-exec",
+ "brew-exec-vectorized",
  "brew-functions",
  "brew-pipeline",
  "brew-plan",
@@ -1274,7 +1263,7 @@ version = "0.10.16"
 dependencies = [
  "brew",
  "brew-common",
- "brew-exec",
+ "brew-exec-vectorized",
  "brew-formats",
  "brew-functions",
  "brew-io",
