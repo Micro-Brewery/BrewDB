@@ -1,22 +1,203 @@
-//! Live implementations of the [`crate::api`] transactional catalog traits backed by
-//! [`crate::Catalog`] and [`brew_storage::api::TableStorage`].
+//! Transactional catalog entry, schema, and catalog traits and live handles decoupling metadata
+//! from physical storage (`brew_storage::engine::TableStorage`).
 
+use std::any::Any;
+use std::fmt::Debug;
 use std::sync::{Arc, RwLock};
 
 use brew_common::sequence::Counter;
 use brew_common::{Error, Field, Result};
-use brew_storage::api::{TableStorage, TxnContext};
+use brew_storage::engine::{TableStorage, TxnContext};
 
-use crate::api::{
-    Catalog as CatalogTrait, CatalogEntry, EntryKind, IndexCatalogEntry, MacroCatalogEntry,
-    SchemaEntry, SequenceCatalogEntry, TableCatalogEntry, ViewCatalogEntry,
-};
 use crate::name::{QualifiedName, same_name};
-use crate::{Catalog, Index, Macro, Sequence, Table, View};
+use crate::{Catalog as RawCatalog, Index, Macro, Sequence, Table, View};
 
-/// Trait-based [`TableCatalogEntry`] backed by a [`TableStorage`] handle.
+/// Category of an entry stored inside a [`SchemaEntry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EntryKind {
+    /// Base table backed by a [`TableStorage`].
+    Table,
+    /// SQL view definition.
+    View,
+    /// Monotonic sequence generator.
+    Sequence,
+    /// Scalar or table macro.
+    Macro,
+    /// Secondary or key index.
+    Index,
+    /// User-defined type alias or enum.
+    Type,
+    /// Registered function entry.
+    Function,
+}
+
+/// Base trait for every object registered in a catalog schema.
+pub trait CatalogEntry: Any + Debug + Send + Sync {
+    /// Entry category.
+    fn kind(&self) -> EntryKind;
+
+    /// Stable object identifier used by `duckdb_*` and `pg_catalog` metadata views.
+    fn oid(&self) -> i64;
+
+    /// Unqualified entry name.
+    fn name(&self) -> &str;
+
+    /// Views this entry as a [`TableCatalogEntry`] if it is a table.
+    fn as_table(&self) -> Option<&dyn TableCatalogEntry> {
+        None
+    }
+
+    /// Views this entry as a [`ViewCatalogEntry`] if it is a view.
+    fn as_view(&self) -> Option<&dyn ViewCatalogEntry> {
+        None
+    }
+
+    /// Views this entry as a [`SequenceCatalogEntry`] if it is a sequence.
+    fn as_sequence(&self) -> Option<&dyn SequenceCatalogEntry> {
+        None
+    }
+
+    /// Views this entry as a [`MacroCatalogEntry`] if it is a macro.
+    fn as_macro(&self) -> Option<&dyn MacroCatalogEntry> {
+        None
+    }
+
+    /// Views this entry as an [`IndexCatalogEntry`] if it is an index.
+    fn as_index(&self) -> Option<&dyn IndexCatalogEntry> {
+        None
+    }
+}
+
+/// Catalog metadata for a base table, delegating all row data and statistics to [`TableStorage`].
+pub trait TableCatalogEntry: CatalogEntry {
+    /// Declared column schema of the table.
+    fn schema(&self) -> &[Field];
+
+    /// Underlying physical storage backend for this table.
+    fn storage(&self) -> &dyn TableStorage;
+
+    /// Current committed metadata/data revision of this table.
+    fn revision(&self) -> u64;
+}
+
+/// Catalog metadata for a SQL view.
+pub trait ViewCatalogEntry: CatalogEntry {
+    /// Canonical SQL definition of the view.
+    fn sql(&self) -> &str;
+
+    /// Output column schema of the view.
+    fn schema(&self) -> &[Field];
+}
+
+/// Catalog metadata for a sequence.
+pub trait SequenceCatalogEntry: CatalogEntry {
+    /// Advances the sequence and returns the next value.
+    ///
+    /// # Errors
+    /// Returns an error if the sequence is exhausted or locked out.
+    fn next_value(&self) -> Result<i64>;
+}
+
+/// Catalog metadata for a scalar or table macro.
+pub trait MacroCatalogEntry: CatalogEntry {
+    /// True if this macro expands to a table relation rather than a scalar expression.
+    fn is_table_macro(&self) -> bool;
+}
+
+/// Catalog metadata for an index attached to a table.
+pub trait IndexCatalogEntry: CatalogEntry {
+    /// Target table name this index belongs to.
+    fn table_name(&self) -> &str;
+
+    /// Whether this index enforces uniqueness.
+    fn is_unique(&self) -> bool;
+}
+
+/// One schema inside a [`CatalogStore`], managing transactional visibility of its entries.
+pub trait SchemaEntry: Debug + Send + Sync {
+    /// Schema name.
+    fn name(&self) -> &str;
+
+    /// Stable schema OID.
+    fn oid(&self) -> i64;
+
+    /// Looks up a single entry by kind and name visible to `txn`.
+    ///
+    /// # Errors
+    /// Returns an error if catalog access fails.
+    fn lookup(
+        &self,
+        txn: &TxnContext,
+        kind: EntryKind,
+        name: &str,
+    ) -> Result<Option<Arc<dyn CatalogEntry>>>;
+
+    /// Lists all entries of `kind` visible to `txn`.
+    ///
+    /// # Errors
+    /// Returns an error if catalog scanning fails.
+    fn list(&self, txn: &TxnContext, kind: EntryKind) -> Result<Vec<Arc<dyn CatalogEntry>>>;
+
+    /// Drops an entry from this schema within `txn`.
+    ///
+    /// # Errors
+    /// Returns an error if the entry is missing (when `!if_exists`) or has active dependents.
+    fn drop_entry(
+        &self,
+        txn: &TxnContext,
+        kind: EntryKind,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<()>;
+}
+
+/// Top-level attached database catalog (memory, native file, temp, system, or external).
+pub trait CatalogStore: Debug + Send + Sync {
+    /// Attached catalog name.
+    fn name(&self) -> &str;
+
+    /// Stable catalog OID.
+    fn oid(&self) -> i64;
+
+    /// Whether this catalog is engine-owned (`system`, `temp`).
+    fn is_internal(&self) -> bool;
+
+    /// Whether this catalog was attached read-only.
+    fn is_read_only(&self) -> bool;
+
+    /// Looks up a schema by name visible to `txn`.
+    ///
+    /// # Errors
+    /// Returns an error if lookup fails.
+    fn get_schema(&self, txn: &TxnContext, name: &str) -> Result<Option<Arc<dyn SchemaEntry>>>;
+
+    /// Lists all schemas visible to `txn`.
+    ///
+    /// # Errors
+    /// Returns an error if enumeration fails.
+    fn list_schemas(&self, txn: &TxnContext) -> Result<Vec<Arc<dyn SchemaEntry>>>;
+
+    /// Creates a new schema within `txn`.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog is read-only or the schema already exists.
+    fn create_schema(
+        &self,
+        txn: &TxnContext,
+        name: &str,
+        if_not_exists: bool,
+    ) -> Result<Arc<dyn SchemaEntry>>;
+
+    /// Drops a schema within `txn`.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog is read-only, the schema is missing, or it is non-empty.
+    fn drop_schema(&self, txn: &TxnContext, name: &str, if_exists: bool) -> Result<()>;
+}
+
+/// Live [`TableCatalogEntry`] backed by a [`TableStorage`] handle.
 #[derive(Debug)]
-pub struct TableEntryAdapter {
+pub struct TableHandle {
     name: String,
     oid: i64,
     schema: Vec<Field>,
@@ -24,8 +205,8 @@ pub struct TableEntryAdapter {
     storage: Arc<dyn TableStorage>,
 }
 
-impl TableEntryAdapter {
-    /// Builds a [`TableEntryAdapter`] from a catalog [`Table`].
+impl TableHandle {
+    /// Builds a [`TableHandle`] from a catalog [`Table`].
     #[must_use]
     pub fn from_table(table: &Table) -> Self {
         Self {
@@ -38,7 +219,7 @@ impl TableEntryAdapter {
     }
 }
 
-impl CatalogEntry for TableEntryAdapter {
+impl CatalogEntry for TableHandle {
     fn kind(&self) -> EntryKind {
         EntryKind::Table
     }
@@ -56,7 +237,7 @@ impl CatalogEntry for TableEntryAdapter {
     }
 }
 
-impl TableCatalogEntry for TableEntryAdapter {
+impl TableCatalogEntry for TableHandle {
     fn schema(&self) -> &[Field] {
         &self.schema
     }
@@ -70,17 +251,17 @@ impl TableCatalogEntry for TableEntryAdapter {
     }
 }
 
-/// Trait-based [`ViewCatalogEntry`] wrapping a catalog [`View`].
+/// Live [`ViewCatalogEntry`] wrapping a catalog [`View`].
 #[derive(Debug)]
-pub struct ViewEntryAdapter {
+pub struct ViewHandle {
     name: String,
     oid: i64,
     sql: String,
     schema: Vec<Field>,
 }
 
-impl ViewEntryAdapter {
-    /// Builds a [`ViewEntryAdapter`] from a catalog [`View`].
+impl ViewHandle {
+    /// Builds a [`ViewHandle`] from a catalog [`View`].
     #[must_use]
     pub fn from_view(view: &View) -> Self {
         Self {
@@ -92,7 +273,7 @@ impl ViewEntryAdapter {
     }
 }
 
-impl CatalogEntry for ViewEntryAdapter {
+impl CatalogEntry for ViewHandle {
     fn kind(&self) -> EntryKind {
         EntryKind::View
     }
@@ -110,7 +291,7 @@ impl CatalogEntry for ViewEntryAdapter {
     }
 }
 
-impl ViewCatalogEntry for ViewEntryAdapter {
+impl ViewCatalogEntry for ViewHandle {
     fn sql(&self) -> &str {
         &self.sql
     }
@@ -120,16 +301,16 @@ impl ViewCatalogEntry for ViewEntryAdapter {
     }
 }
 
-/// Trait-based [`SequenceCatalogEntry`] wrapping a catalog [`Sequence`].
+/// Live [`SequenceCatalogEntry`] wrapping a catalog [`Sequence`].
 #[derive(Debug)]
-pub struct SequenceEntryAdapter {
+pub struct SequenceHandle {
     name: String,
     oid: i64,
     counter: Arc<Counter>,
 }
 
-impl SequenceEntryAdapter {
-    /// Builds a [`SequenceEntryAdapter`] from a catalog [`Sequence`].
+impl SequenceHandle {
+    /// Builds a [`SequenceHandle`] from a catalog [`Sequence`].
     #[must_use]
     pub fn from_sequence(sequence: &Sequence) -> Self {
         Self {
@@ -140,7 +321,7 @@ impl SequenceEntryAdapter {
     }
 }
 
-impl CatalogEntry for SequenceEntryAdapter {
+impl CatalogEntry for SequenceHandle {
     fn kind(&self) -> EntryKind {
         EntryKind::Sequence
     }
@@ -158,29 +339,29 @@ impl CatalogEntry for SequenceEntryAdapter {
     }
 }
 
-impl SequenceCatalogEntry for SequenceEntryAdapter {
+impl SequenceCatalogEntry for SequenceHandle {
     fn next_value(&self) -> Result<i64> {
         self.counter.next()
     }
 }
 
-/// Trait-based [`MacroCatalogEntry`] wrapping a catalog [`Macro`].
+/// Live [`MacroCatalogEntry`] wrapping a catalog [`Macro`].
 #[derive(Debug)]
-pub struct MacroEntryAdapter {
+pub struct MacroHandle {
     name: String,
     oid: i64,
     is_table_macro: bool,
 }
 
-impl MacroEntryAdapter {
-    /// Builds a [`MacroEntryAdapter`] from a catalog [`Macro`].
+impl MacroHandle {
+    /// Builds a [`MacroHandle`] from a catalog [`Macro`].
     #[must_use]
     pub fn from_macro(mac: &Macro) -> Self {
         Self { name: mac.name.table.clone(), oid: mac.oid, is_table_macro: mac.table }
     }
 }
 
-impl CatalogEntry for MacroEntryAdapter {
+impl CatalogEntry for MacroHandle {
     fn kind(&self) -> EntryKind {
         EntryKind::Macro
     }
@@ -198,23 +379,23 @@ impl CatalogEntry for MacroEntryAdapter {
     }
 }
 
-impl MacroCatalogEntry for MacroEntryAdapter {
+impl MacroCatalogEntry for MacroHandle {
     fn is_table_macro(&self) -> bool {
         self.is_table_macro
     }
 }
 
-/// Trait-based [`IndexCatalogEntry`] wrapping a catalog [`Index`].
+/// Live [`IndexCatalogEntry`] wrapping a catalog [`Index`].
 #[derive(Debug)]
-pub struct IndexEntryAdapter {
+pub struct IndexHandle {
     name: String,
     oid: i64,
     table_name: String,
     unique: bool,
 }
 
-impl IndexEntryAdapter {
-    /// Builds an [`IndexEntryAdapter`] from a catalog [`Index`] and its owning table name.
+impl IndexHandle {
+    /// Builds an [`IndexHandle`] from a catalog [`Index`] and its owning table name.
     #[must_use]
     pub fn from_index(index: &Index, table_name: impl Into<String>) -> Self {
         Self {
@@ -226,7 +407,7 @@ impl IndexEntryAdapter {
     }
 }
 
-impl CatalogEntry for IndexEntryAdapter {
+impl CatalogEntry for IndexHandle {
     fn kind(&self) -> EntryKind {
         EntryKind::Index
     }
@@ -244,7 +425,7 @@ impl CatalogEntry for IndexEntryAdapter {
     }
 }
 
-impl IndexCatalogEntry for IndexEntryAdapter {
+impl IndexCatalogEntry for IndexHandle {
     fn table_name(&self) -> &str {
         &self.table_name
     }
@@ -254,26 +435,26 @@ impl IndexCatalogEntry for IndexEntryAdapter {
     }
 }
 
-/// Live [`SchemaEntry`] adapter backed by a shared [`Catalog`].
+/// Live [`SchemaEntry`] handle backed by a shared [`crate::Catalog`].
 #[derive(Debug)]
-pub struct SchemaAdapter {
-    catalog: Arc<RwLock<Catalog>>,
+pub struct SchemaHandle {
+    catalog: Arc<RwLock<RawCatalog>>,
     database_name: String,
     schema_name: String,
     oid: i64,
 }
 
-impl SchemaAdapter {
-    fn read_catalog(&self) -> Result<std::sync::RwLockReadGuard<'_, Catalog>> {
+impl SchemaHandle {
+    fn read_catalog(&self) -> Result<std::sync::RwLockReadGuard<'_, RawCatalog>> {
         self.catalog.read().map_err(|_| Error::internal("catalog lock poisoned"))
     }
 
-    fn write_catalog(&self) -> Result<std::sync::RwLockWriteGuard<'_, Catalog>> {
+    fn write_catalog(&self) -> Result<std::sync::RwLockWriteGuard<'_, RawCatalog>> {
         self.catalog.write().map_err(|_| Error::internal("catalog lock poisoned"))
     }
 }
 
-impl SchemaEntry for SchemaAdapter {
+impl SchemaEntry for SchemaHandle {
     fn name(&self) -> &str {
         &self.schema_name
     }
@@ -302,25 +483,25 @@ impl SchemaEntry for SchemaAdapter {
                 .tables()
                 .iter()
                 .find(|t| same_name(&t.name().table, name))
-                .map(|t| Arc::new(TableEntryAdapter::from_table(t)) as Arc<dyn CatalogEntry>),
+                .map(|t| Arc::new(TableHandle::from_table(t)) as Arc<dyn CatalogEntry>),
             EntryKind::View => schema
                 .views()
                 .iter()
                 .find(|v| same_name(&v.name().table, name))
-                .map(|v| Arc::new(ViewEntryAdapter::from_view(v)) as Arc<dyn CatalogEntry>),
+                .map(|v| Arc::new(ViewHandle::from_view(v)) as Arc<dyn CatalogEntry>),
             EntryKind::Sequence => schema
                 .sequences()
                 .iter()
                 .find(|s| same_name(&s.name().table, name))
-                .map(|s| Arc::new(SequenceEntryAdapter::from_sequence(s)) as Arc<dyn CatalogEntry>),
+                .map(|s| Arc::new(SequenceHandle::from_sequence(s)) as Arc<dyn CatalogEntry>),
             EntryKind::Macro => schema
                 .macros()
                 .iter()
                 .find(|m| same_name(&m.name.table, name))
-                .map(|m| Arc::new(MacroEntryAdapter::from_macro(m)) as Arc<dyn CatalogEntry>),
+                .map(|m| Arc::new(MacroHandle::from_macro(m)) as Arc<dyn CatalogEntry>),
             EntryKind::Index => schema.tables().iter().find_map(|t| {
                 t.indexes().iter().find(|i| same_name(&i.name, name)).map(|i| {
-                    Arc::new(IndexEntryAdapter::from_index(i, t.name().table.clone()))
+                    Arc::new(IndexHandle::from_index(i, t.name().table.clone()))
                         as Arc<dyn CatalogEntry>
                 })
             }),
@@ -343,29 +524,29 @@ impl SchemaEntry for SchemaAdapter {
             EntryKind::Table => schema
                 .tables()
                 .iter()
-                .map(|t| Arc::new(TableEntryAdapter::from_table(t)) as Arc<dyn CatalogEntry>)
+                .map(|t| Arc::new(TableHandle::from_table(t)) as Arc<dyn CatalogEntry>)
                 .collect(),
             EntryKind::View => schema
                 .views()
                 .iter()
-                .map(|v| Arc::new(ViewEntryAdapter::from_view(v)) as Arc<dyn CatalogEntry>)
+                .map(|v| Arc::new(ViewHandle::from_view(v)) as Arc<dyn CatalogEntry>)
                 .collect(),
             EntryKind::Sequence => schema
                 .sequences()
                 .iter()
-                .map(|s| Arc::new(SequenceEntryAdapter::from_sequence(s)) as Arc<dyn CatalogEntry>)
+                .map(|s| Arc::new(SequenceHandle::from_sequence(s)) as Arc<dyn CatalogEntry>)
                 .collect(),
             EntryKind::Macro => schema
                 .macros()
                 .iter()
-                .map(|m| Arc::new(MacroEntryAdapter::from_macro(m)) as Arc<dyn CatalogEntry>)
+                .map(|m| Arc::new(MacroHandle::from_macro(m)) as Arc<dyn CatalogEntry>)
                 .collect(),
             EntryKind::Index => schema
                 .tables()
                 .iter()
                 .flat_map(|t| {
                     t.indexes().iter().map(|i| {
-                        Arc::new(IndexEntryAdapter::from_index(i, t.name().table.clone()))
+                        Arc::new(IndexHandle::from_index(i, t.name().table.clone()))
                             as Arc<dyn CatalogEntry>
                     })
                 })
@@ -383,7 +564,9 @@ impl SchemaEntry for SchemaAdapter {
         if_exists: bool,
     ) -> Result<()> {
         if txn.read_only {
-            return Err(Error::invalid_input("cannot drop catalog entry in a read-only transaction"));
+            return Err(Error::invalid_input(
+                "cannot drop catalog entry in a read-only transaction",
+            ));
         }
         let mut guard = self.write_catalog()?;
         let qname = QualifiedName::new(&self.database_name, &self.schema_name, name);
@@ -408,23 +591,23 @@ impl SchemaEntry for SchemaAdapter {
     }
 }
 
-/// Live [`crate::api::Catalog`] adapter exposing one attached database of a shared [`Catalog`].
+/// Live [`CatalogStore`] handle exposing one attached database of a shared [`crate::Catalog`].
 #[derive(Debug)]
-pub struct CatalogAdapter {
-    catalog: Arc<RwLock<Catalog>>,
+pub struct CatalogHandle {
+    catalog: Arc<RwLock<RawCatalog>>,
     database_name: String,
     oid: i64,
     internal: bool,
     read_only: bool,
 }
 
-impl CatalogAdapter {
-    /// Creates a [`CatalogAdapter`] for an attached database in `catalog`.
+impl CatalogHandle {
+    /// Opens a [`CatalogHandle`] for an attached database in `catalog`.
     ///
     /// # Errors
     /// Returns an error if `database_name` is not attached or the catalog lock is poisoned.
     pub fn open(
-        catalog: Arc<RwLock<Catalog>>,
+        catalog: Arc<RwLock<RawCatalog>>,
         database_name: &str,
         internal: bool,
         read_only: bool,
@@ -435,7 +618,9 @@ impl CatalogAdapter {
                 .databases()
                 .iter()
                 .find(|d| same_name(d.name(), database_name))
-                .ok_or_else(|| Error::catalog(format!("Database \"{database_name}\" does not exist")))?;
+                .ok_or_else(|| {
+                    Error::catalog(format!("Database \"{database_name}\" does not exist"))
+                })?;
             db.oid()
         };
         Ok(Self {
@@ -448,7 +633,7 @@ impl CatalogAdapter {
     }
 }
 
-impl CatalogTrait for CatalogAdapter {
+impl CatalogStore for CatalogHandle {
     fn name(&self) -> &str {
         &self.database_name
     }
@@ -474,7 +659,7 @@ impl CatalogTrait for CatalogAdapter {
         let Some(schema) = db.schemas().iter().find(|s| same_name(s.name(), name)) else {
             return Ok(None);
         };
-        Ok(Some(Arc::new(SchemaAdapter {
+        Ok(Some(Arc::new(SchemaHandle {
             catalog: Arc::clone(&self.catalog),
             database_name: self.database_name.clone(),
             schema_name: schema.name().to_owned(),
@@ -492,7 +677,7 @@ impl CatalogTrait for CatalogAdapter {
             .schemas()
             .iter()
             .map(|schema| {
-                Arc::new(SchemaAdapter {
+                Arc::new(SchemaHandle {
                     catalog: Arc::clone(&self.catalog),
                     database_name: self.database_name.clone(),
                     schema_name: schema.name().to_owned(),
@@ -509,7 +694,9 @@ impl CatalogTrait for CatalogAdapter {
         if_not_exists: bool,
     ) -> Result<Arc<dyn SchemaEntry>> {
         if self.read_only || txn.read_only {
-            return Err(Error::invalid_input("cannot create schema in a read-only catalog/transaction"));
+            return Err(Error::invalid_input(
+                "cannot create schema in a read-only catalog/transaction",
+            ));
         }
         {
             let mut guard =
@@ -526,9 +713,12 @@ impl CatalogTrait for CatalogAdapter {
 
     fn drop_schema(&self, txn: &TxnContext, name: &str, if_exists: bool) -> Result<()> {
         if self.read_only || txn.read_only {
-            return Err(Error::invalid_input("cannot drop schema in a read-only catalog/transaction"));
+            return Err(Error::invalid_input(
+                "cannot drop schema in a read-only catalog/transaction",
+            ));
         }
-        let mut guard = self.catalog.write().map_err(|_| Error::internal("catalog lock poisoned"))?;
+        let mut guard =
+            self.catalog.write().map_err(|_| Error::internal("catalog lock poisoned"))?;
         match guard.drop_schema(&self.database_name, name, false) {
             Ok(()) => Ok(()),
             Err(_) if if_exists => Ok(()),
@@ -541,16 +731,16 @@ impl CatalogTrait for CatalogAdapter {
 mod tests {
     use brew_common::{LogicalType, Value};
     use brew_expr::datasource::{ScanHints, ScanRequest, SourceStatus};
-    use brew_storage::api::TxnId;
+    use brew_storage::engine::TxnId;
     use brew_vector::{Chunk, Vector};
 
     use super::*;
-    use crate::api::CatalogManager;
+    use crate::manager::CatalogManager;
     use crate::{DEFAULT_CATALOG, DEFAULT_SCHEMA};
 
     #[test]
-    fn catalog_adapter_exposes_tables_behind_table_storage() -> Result<()> {
-        let mut catalog = Catalog::new();
+    fn catalog_handle_exposes_tables_behind_table_storage() -> Result<()> {
+        let mut catalog = RawCatalog::new();
         let name = QualifiedName::new(DEFAULT_CATALOG, DEFAULT_SCHEMA, "items");
         catalog.create_table(
             name.clone(),
@@ -568,9 +758,9 @@ mod tests {
         ])?)?;
 
         let shared = Arc::new(RwLock::new(catalog));
-        let adapter = Arc::new(CatalogAdapter::open(shared, DEFAULT_CATALOG, false, false)?);
+        let handle = Arc::new(CatalogHandle::open(shared, DEFAULT_CATALOG, false, false)?);
         let manager = CatalogManager::new();
-        manager.attach(adapter);
+        manager.attach(handle);
 
         let txn = TxnContext::read_write(TxnId(1), 0);
         let cat = manager.get(DEFAULT_CATALOG).expect("default catalog attached");

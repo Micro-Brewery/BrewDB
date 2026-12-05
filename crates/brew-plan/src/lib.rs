@@ -57,7 +57,6 @@
 #![forbid(unsafe_code)]
 
 mod aggregate;
-pub mod api;
 mod arena;
 mod consistent;
 mod cross_product;
@@ -85,6 +84,7 @@ mod project;
 mod recursive_cte;
 mod reducer;
 mod rid;
+pub mod rule;
 mod schema;
 mod seams;
 mod set_op;

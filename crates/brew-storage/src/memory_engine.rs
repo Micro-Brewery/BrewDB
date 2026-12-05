@@ -13,7 +13,7 @@ use brew_expr::datasource::{
 use brew_io::vfs::Location;
 use brew_vector::{Chunk, Selection};
 
-use crate::api::{
+use crate::engine::{
     AttachedStorage, ExactAggregate, ExactAggregateOp, StorageEngine, StorageOptions, TableStorage,
     TableWriter, TxnContext,
 };
@@ -442,7 +442,7 @@ mod tests {
     use brew_common::LogicalType;
     use brew_vector::Vector;
 
-    use crate::api::TxnId;
+    use crate::engine::TxnId;
 
     use super::*;
 
