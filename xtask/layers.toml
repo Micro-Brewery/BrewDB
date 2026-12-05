@@ -59,9 +59,9 @@ brew-qc-rt = 4
 # keeps each of them usable and testable on its own.
 brew-storage-native = 4
 brew-formats = 4
+brew-catalog = 4
 
-# Catalog, planning and execution.
-brew-catalog = 8
+# Planning and execution.
 brew-plan = 9
 brew-bind = 10
 brew-optimizer = 11

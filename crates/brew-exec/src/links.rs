@@ -15,7 +15,7 @@
 //! on rather than a silence. And what shape did it turn out to have, which is the degree columns
 //! and is the only group here that says something about the data rather than about the file.
 
-use brew_catalog::{Catalog, Rows, Table};
+use brew_catalog::{Catalog, Table};
 use brew_common::{Result, Session, Value};
 use brew_functions::link_fields;
 use brew_storage_native::graph_model::{Cardinality, Degrees, Relationship, Side, parse_links};
@@ -141,7 +141,7 @@ fn ordered_through(catalog: &Catalog, table: &Table) -> Option<Relationship> {
 pub fn known(catalog: &Catalog, setting: &str) -> Vec<Relationship> {
     let mut known = declared(catalog, setting);
     for table in catalog.tables() {
-        let Rows::Native(rows) = table.rows() else { continue };
+        let Some(rows) = table.rows().stored().and_then(brew_storage_native::native_reader) else { continue };
         for (child_key, parent, parent_key) in brew_storage_native::graph::stored_relationships(rows) {
             let Some(parent) = table_named(catalog, &parent) else { continue };
             let names = |on: &Table, key: usize| {
@@ -254,7 +254,7 @@ fn key_map_of(catalog: &Catalog, parent: &Side) -> Option<Stored> {
     }
     let table = table_named(catalog, &parent.table)?;
     let column = table.column_index(&parent.columns[0])?;
-    let Rows::Native(reader) = table.rows() else { return None };
+    let Some(reader) = table.rows().stored().and_then(brew_storage_native::native_reader) else { return None };
     let map = brew_storage_native::graph::key_map(reader, column)?;
     Some(Stored { form: map.form(), bytes: map.bytes(), distinct: map.observed().distinct })
 }
@@ -272,7 +272,7 @@ fn refused_key_map_of(catalog: &Catalog, parent: &Side) -> Option<u64> {
     }
     let table = table_named(catalog, &parent.table)?;
     let column = table.column_index(&parent.columns[0])?;
-    let Rows::Native(reader) = table.rows() else { return None };
+    let Some(reader) = table.rows().stored().and_then(brew_storage_native::native_reader) else { return None };
     brew_storage_native::graph::refused_key_map(reader, column).map(|(_, bytes)| bytes)
 }
 
@@ -287,7 +287,7 @@ fn refused_key_map_of(catalog: &Catalog, parent: &Side) -> Option<u64> {
 /// column and different parents read the same size, which is the size of whichever was built last.
 fn refused_link_of(catalog: &Catalog, link: &Relationship) -> Option<u64> {
     let child = table_named(catalog, &link.child.table)?;
-    let Rows::Native(rows) = child.rows() else { return None };
+    let Some(rows) = child.rows().stored().and_then(brew_storage_native::native_reader) else { return None };
     brew_storage_native::graph::refused_link(rows, key_in(child, &link.child.columns)?)
         .map(|(_, bytes)| bytes)
 }
@@ -303,7 +303,10 @@ fn refused_link_of(catalog: &Catalog, link: &Relationship) -> Option<u64> {
 fn forward_link_of(catalog: &Catalog, link: &Relationship) -> Option<brew_storage_native::graph_model::Link> {
     let child = table_named(catalog, &link.child.table)?;
     let parent = table_named(catalog, &link.parent.table)?;
-    let (Rows::Native(child_rows), Rows::Native(parent_rows)) = (child.rows(), parent.rows())
+    let (Some(child_rows), Some(parent_rows)) = (
+        child.rows().stored().and_then(brew_storage_native::native_reader),
+        parent.rows().stored().and_then(brew_storage_native::native_reader),
+    )
     else {
         return None;
     };
@@ -324,7 +327,7 @@ fn forward_link_of(catalog: &Catalog, link: &Relationship) -> Option<brew_storag
 /// generation, so a file cannot hold one of them current without the other.
 fn degrees_of(catalog: &Catalog, link: &Relationship) -> Option<Degrees> {
     let child = table_named(catalog, &link.child.table)?;
-    let Rows::Native(rows) = child.rows() else { return None };
+    let Some(rows) = child.rows().stored().and_then(brew_storage_native::native_reader) else { return None };
     brew_storage_native::graph::stored_degrees(rows, key_in(child, &link.child.columns)?)
 }
 

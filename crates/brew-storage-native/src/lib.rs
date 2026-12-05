@@ -64,7 +64,11 @@ pub mod engine;
 mod free;
 pub mod graph_model;
 
-pub use engine::{NativeAttachedStorage, NativeStorageEngine, NativeTableStorage};
+pub use brew_storage::persisted::{
+    Constraints, FrequencyCodes, FrequencyOccurrences, FrequencyPrefix, GoneRows,
+    PairFrequencyCounts, PatchedRows, StoredForeign, StoredIndex, StoredPart, ViewEntry,
+};
+pub use engine::{NativeAttachedStorage, NativeStorageEngine, NativeTableStorage, native_reader};
 pub mod grams;
 pub mod graph;
 pub mod host;
@@ -1098,43 +1102,6 @@ enum Frequencies {
     },
 }
 
-/// The values one column's frequency synopsis lists, with a bound on everything it left out.
-///
-/// What [`Reader::frequency_prefix`] answers. The counts are exact, and `omitted_max` is how many
-/// rows any value not in the list can hold, which is zero when nothing was left out at all.
-#[derive(Debug, Clone)]
-pub struct FrequencyPrefix {
-    /// Every value the synopsis lists, with the number of rows holding it, count descending.
-    pub entries: Vec<(Value, u64)>,
-    /// How many rows the most common value outside the list holds, and zero for a complete list.
-    pub omitted_max: u64,
-}
-
-/// Sparse row ordinals covered by a numeric frequency candidate set.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FrequencyOccurrences {
-    /// Upper bound for the frequency of every value absent from the fetched rows.
-    pub omitted_max: u64,
-    /// Table-wide row ordinals in ascending order.
-    pub ordinals: Vec<u64>,
-    /// The retained heavy-hitter values named by `anchor_indices`.
-    pub anchors: Vec<Value>,
-    /// The index in `anchors` at each ordinal, or empty for a legacy FQ2 directory.
-    pub anchor_indices: Vec<u16>,
-}
-
-/// A dictionary column's synopsis by code, which is what [`Reader::frequency_codes`] answers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FrequencyCodes {
-    /// The code of every listed value, `None` for a null, with the number of rows holding it.
-    pub entries: Vec<(Option<u32>, u64)>,
-    /// How many rows the most common value outside the list holds.
-    pub omitted_max: u64,
-}
-
-/// Exact grouped counts for a pair of values, in descending count order.
-pub type PairFrequencyCounts = Vec<(Vec<Value>, u64)>;
-
 /// Where one column's page for one stripe sits in the file.
 ///
 /// A column page has no checksum of its own because every part inside it carries one, and the
@@ -1357,81 +1324,6 @@ pub struct Table {
 
 /// A table's keys and the rest of what it was declared with, as the file stores them.
 ///
-/// Columns are places in the table, and a foreign key names the table it points at by name alone,
-/// because every table in one file is in one schema. Defaults and checks are kept as the SQL they
-/// were written as, which is what the catalog binds them from.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Constraints {
-    /// Each key's columns, and whether it is the primary key rather than a unique one.
-    pub keys: Vec<(Vec<u16>, bool)>,
-    /// Each foreign key.
-    pub foreign: Vec<StoredForeign>,
-    /// Each column's `DEFAULT`, one per column, or empty when no column has one.
-    pub defaults: Vec<Option<String>>,
-    /// Each `CHECK` constraint, in the order written.
-    pub checks: Vec<String>,
-    /// The order the constraints were written in, each a kind and a place among its kind.
-    pub order: Vec<(u8, u16)>,
-    /// Each index, in the order created.
-    pub indexes: Vec<StoredIndex>,
-    /// Each column's declared PostgreSQL type, one per column, or empty when no column has one.
-    pub types: Vec<Option<DeclaredType>>,
-}
-
-impl Constraints {
-    /// Whether there is nothing here, which is what writes no block.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        !self.keyed() && !self.declared() && !self.typed()
-    }
-
-    /// Whether a column has a declared type, which is what writes the [`PG_TYPES`] block.
-    fn typed(&self) -> bool {
-        self.types.iter().any(Option::is_some)
-    }
-
-    /// Whether there is a key or a foreign key, which is what writes the key block.
-    fn keyed(&self) -> bool {
-        !self.keys.is_empty() || !self.foreign.is_empty()
-    }
-
-    /// Whether there is anything for the [`DECLARED`] block.
-    fn declared(&self) -> bool {
-        self.defaults.iter().any(Option::is_some)
-            || !self.checks.is_empty()
-            || !self.order.is_empty()
-            || !self.indexes.is_empty()
-    }
-}
-
-/// One `CREATE INDEX`, as the file stores it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredIndex {
-    /// The name.
-    pub name: String,
-    /// Whether it is a `UNIQUE` index.
-    pub unique: bool,
-    /// Whether every element is a bare column.
-    pub plain: bool,
-    /// The columns it reads.
-    pub columns: Vec<u16>,
-    /// What `duckdb_indexes()` reports as `expressions`.
-    pub expressions: String,
-    /// The statement written back out.
-    pub sql: String,
-}
-
-/// One `FOREIGN KEY`, as the file stores it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredForeign {
-    /// The columns of this table.
-    pub columns: Vec<u16>,
-    /// The table it points at.
-    pub table: String,
-    /// The columns of that table, paired with `columns` one for one.
-    pub referenced: Vec<u16>,
-}
-
 impl Table {
     /// The SQL table name held by this snapshot.
     #[must_use]
@@ -1545,239 +1437,185 @@ type StoredIntegerExtremes = Option<Option<(i128, i128)>>;
 /// right, but a count or a sum is not, and the catalog keeps none of those for a table with rows
 /// gone from it. A reader that reads the rows of such a table without going through these bits
 /// reads the gone ones back, which is why [`Catalog::table_fields`] says nothing about it.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct GoneRows {
-    /// Each part that lost a row, rising, with its bits.
-    pub parts: Vec<(usize, Box<[u64]>)>,
-    /// How many rows are gone in all.
-    pub total: usize,
-    /// For each column, the sum and the non-null count of the values the gone rows held, when they
-    /// were counted, so a sum over the table is the file's sum less this one rather than a scan.
-    /// Empty when no column was counted. See [`Reader::gone_sums`].
-    pub sums: Vec<Option<(i128, u64)>>,
-    /// The rows an `UPDATE` wrote over rows of the table, by part, rising. Empty when no update
-    /// wrote any.
-    pub patches: Vec<PatchedRows>,
-    /// For each column, whether an update wrote it, so what the file says about the others still
-    /// holds. Empty when no update wrote any.
-    pub touched: Vec<bool>,
-}
-
-/// Reads the bytes of one page of a file, for [`GoneRows::decode_patched`].
+/// Reads the bytes of one page of a file, for [`decode_gone_rows`].
 type PageRead<'a> = &'a mut dyn FnMut(&Page) -> Result<Vec<u8>>;
 
-/// The rows an `UPDATE` wrote into one part of a committed table, kept beside the table the way
-/// its gone rows are rather than by writing the table again. A read of the part lays them over the
-/// rows they replace.
-///
-/// Each column of them is a page of its own, written the way a part's pages are, and the record
-/// names the pages.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PatchedRows {
-    /// The part, numbered the way [`Reader::part_rows`] numbers them.
-    pub part: usize,
-    /// The rows of the part the new rows replace, rising.
-    pub slots: Vec<u32>,
-    /// Every column of the new rows, one value for each of `slots` in the same order.
-    pub columns: Vec<Vector>,
+/// Encodes [`GoneRows`] into its on-disk wire format.
+fn encode_gone_rows(gone: &GoneRows, pages: Option<&[Vec<Page>]>) -> Result<Vec<u8>> {
+    let words = gone.parts.iter().map(|(_, bits)| bits.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(4 + gone.parts.len() * 8 + words * 8);
+    put_u32(&mut out, u32::try_from(gone.parts.len()).map_err(|_| invalid("too many parts"))?);
+    for (part, bits) in &gone.parts {
+        put_u32(&mut out, u32::try_from(*part).map_err(|_| invalid("part number overflow"))?);
+        put_u32(&mut out, u32::try_from(bits.len()).map_err(|_| invalid("part too long"))?);
+        for word in bits {
+            put_u64(&mut out, *word);
+        }
+    }
+    // The sums go after the bits, so a record without them is the bits alone.
+    if !gone.sums.is_empty() || pages.is_some() {
+        put_u32(
+            &mut out,
+            u32::try_from(gone.sums.len()).map_err(|_| invalid("too many columns"))?,
+        );
+        for sum in &gone.sums {
+            let (total, count) = sum.unwrap_or_default();
+            out.push(u8::from(sum.is_some()));
+            out.extend_from_slice(&total.to_le_bytes());
+            put_u64(&mut out, count);
+        }
+    }
+    if let Some(pages) = pages {
+        if pages.len() != gone.patches.len() {
+            return Err(invalid("patch pages differ from the patches"));
+        }
+        put_u32(
+            &mut out,
+            u32::try_from(gone.touched.len()).map_err(|_| invalid("too many columns"))?,
+        );
+        out.extend(gone.touched.iter().map(|&touched| u8::from(touched)));
+        put_u32(
+            &mut out,
+            u32::try_from(gone.patches.len()).map_err(|_| invalid("too many patches"))?,
+        );
+        for (patch, pages) in gone.patches.iter().zip(pages) {
+            put_u32(
+                &mut out,
+                u32::try_from(patch.part).map_err(|_| invalid("part number overflow"))?,
+            );
+            put_u32(
+                &mut out,
+                u32::try_from(patch.slots.len()).map_err(|_| invalid("patch too long"))?,
+            );
+            for &slot in &patch.slots {
+                put_u32(&mut out, slot);
+            }
+            if pages.len() != gone.touched.len() {
+                return Err(invalid("patch pages differ from the table's columns"));
+            }
+            for page in pages {
+                put_u64(&mut out, page.offset);
+                put_u32(&mut out, page.length);
+                put_u64(&mut out, page.hash);
+            }
+        }
+    }
+    Ok(out)
 }
 
-impl GoneRows {
-    /// Whether an update wrote any row.
-    #[must_use]
-    pub fn is_patched(&self) -> bool {
-        !self.touched.is_empty()
+/// Decodes [`GoneRows`] from its on-disk wire format.
+fn decode_gone_rows(
+    bytes: &[u8],
+    places: &[Place],
+    patched: Option<(&[Field], PageRead<'_>)>,
+) -> Result<GoneRows> {
+    let mut cur = Cursor::new(bytes);
+    let count = cur.u32()? as usize;
+    if count > places.len() {
+        return Err(invalid("gone rows name more parts than the table has"));
     }
-
-    /// The bits of part `part`, when it lost any rows.
-    #[must_use]
-    pub fn bits(&self, part: usize) -> Option<&[u64]> {
-        self.parts.binary_search_by_key(&part, |(at, _)| *at).ok().map(|at| &self.parts[at].1[..])
+    let mut parts = Vec::with_capacity(count);
+    let mut total = 0;
+    for _ in 0..count {
+        let part = cur.u32()? as usize;
+        if parts.last().is_some_and(|(last, _)| *last >= part) || part >= places.len() {
+            return Err(invalid("gone rows name parts out of order or past the table"));
+        }
+        let rows = places[part].rows as usize;
+        let words = cur.u32()? as usize;
+        if words != rows.div_ceil(64) {
+            return Err(invalid("gone rows of a part differ from its length"));
+        }
+        let mut bits = Vec::with_capacity(words);
+        for _ in 0..words {
+            bits.push(cur.u64()?);
+        }
+        if !rows.is_multiple_of(64) && bits.last().is_some_and(|last| last >> (rows % 64) != 0) {
+            return Err(invalid("gone rows mark a row past their part"));
+        }
+        total += bits.iter().map(|word| word.count_ones() as usize).sum::<usize>();
+        parts.push((part, bits.into_boxed_slice()));
     }
-
-    /// The record as it goes into the file: how many parts there are, then each part's number, the
-    /// count of its words and the words. When `pages` is there the rows an update wrote follow,
-    /// `pages` being where each column of each patch went in the file. A patched record always
-    /// says how many sums it has, even none, because the patches come after them.
-    fn encode_naming(&self, pages: Option<&[Vec<Page>]>) -> Result<Vec<u8>> {
-        let words = self.parts.iter().map(|(_, bits)| bits.len()).sum::<usize>();
-        let mut out = Vec::with_capacity(4 + self.parts.len() * 8 + words * 8);
-        put_u32(&mut out, u32::try_from(self.parts.len()).map_err(|_| invalid("too many parts"))?);
-        for (part, bits) in &self.parts {
-            put_u32(&mut out, u32::try_from(*part).map_err(|_| invalid("part number overflow"))?);
-            put_u32(&mut out, u32::try_from(bits.len()).map_err(|_| invalid("part too long"))?);
-            for word in bits {
-                put_u64(&mut out, *word);
-            }
+    let mut sums = Vec::new();
+    if !cur.done() {
+        let width = cur.u32()? as usize;
+        if (width == 0 && patched.is_none()) || width > bytes.len() {
+            return Err(invalid("gone row sums have a bad width"));
         }
-        // The sums go after the bits, so a record without them is the bits alone.
-        if !self.sums.is_empty() || pages.is_some() {
-            put_u32(
-                &mut out,
-                u32::try_from(self.sums.len()).map_err(|_| invalid("too many columns"))?,
-            );
-            for sum in &self.sums {
-                let (total, count) = sum.unwrap_or_default();
-                out.push(u8::from(sum.is_some()));
-                out.extend_from_slice(&total.to_le_bytes());
-                put_u64(&mut out, count);
-            }
+        for _ in 0..width {
+            let counted = cur.u8()?;
+            let low = cur.u64()?;
+            let high = cur.u64()?;
+            let total = i128::from(low) | (i128::from(high as i64) << 64);
+            let count = cur.u64()?;
+            sums.push(match counted {
+                0 => None,
+                1 if count <= total_rows(places) => Some((total, count)),
+                _ => return Err(invalid("gone row sums are not a sum and a count")),
+            });
         }
-        if let Some(pages) = pages {
-            if pages.len() != self.patches.len() {
-                return Err(invalid("patch pages differ from the patches"));
-            }
-            put_u32(
-                &mut out,
-                u32::try_from(self.touched.len()).map_err(|_| invalid("too many columns"))?,
-            );
-            out.extend(self.touched.iter().map(|&touched| u8::from(touched)));
-            put_u32(
-                &mut out,
-                u32::try_from(self.patches.len()).map_err(|_| invalid("too many patches"))?,
-            );
-            for (patch, pages) in self.patches.iter().zip(pages) {
-                put_u32(
-                    &mut out,
-                    u32::try_from(patch.part).map_err(|_| invalid("part number overflow"))?,
-                );
-                put_u32(
-                    &mut out,
-                    u32::try_from(patch.slots.len()).map_err(|_| invalid("patch too long"))?,
-                );
-                for &slot in &patch.slots {
-                    put_u32(&mut out, slot);
-                }
-                if pages.len() != self.touched.len() {
-                    return Err(invalid("patch pages differ from the table's columns"));
-                }
-                for page in pages {
-                    put_u64(&mut out, page.offset);
-                    put_u32(&mut out, page.length);
-                    put_u64(&mut out, page.hash);
-                }
-            }
-        }
-        Ok(out)
     }
-
-    /// Reads the record back, checking each part against the rows the table says it has.
-    /// Reads the record back, and when `patched` is there the rows an update wrote too, of the
-    /// table of those fields, each page through the reader it hands.
-    fn decode_patched(
-        bytes: &[u8],
-        places: &[Place],
-        patched: Option<(&[Field], PageRead<'_>)>,
-    ) -> Result<Self> {
-        let mut cur = Cursor::new(bytes);
+    let mut patches = Vec::new();
+    let mut touched = Vec::new();
+    if let Some((fields, read)) = patched {
+        let width = cur.u32()? as usize;
+        if width != fields.len() {
+            return Err(invalid("patched rows differ from the table's columns"));
+        }
+        for _ in 0..width {
+            touched.push(match cur.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid("patched column tag differs")),
+            });
+        }
+        if !touched.contains(&true) {
+            return Err(invalid("patched rows name no column"));
+        }
         let count = cur.u32()? as usize;
-        if count > places.len() {
-            return Err(invalid("gone rows name more parts than the table has"));
+        if count == 0 || count > places.len() {
+            return Err(invalid("patched rows name no part or more than the table has"));
         }
-        let mut parts = Vec::with_capacity(count);
-        let mut total = 0;
         for _ in 0..count {
             let part = cur.u32()? as usize;
-            if parts.last().is_some_and(|(last, _)| *last >= part) || part >= places.len() {
-                return Err(invalid("gone rows name parts out of order or past the table"));
-            }
-            let rows = places[part].rows as usize;
-            let words = cur.u32()? as usize;
-            if words != rows.div_ceil(64) {
-                return Err(invalid("gone rows of a part differ from its length"));
-            }
-            let mut bits = Vec::with_capacity(words);
-            for _ in 0..words {
-                bits.push(cur.u64()?);
-            }
-            if !rows.is_multiple_of(64) && bits.last().is_some_and(|last| last >> (rows % 64) != 0)
+            if patches.last().is_some_and(|last: &PatchedRows| last.part >= part)
+                || part >= places.len()
             {
-                return Err(invalid("gone rows mark a row past their part"));
+                return Err(invalid("patched rows name parts out of order or past the table"));
             }
-            total += bits.iter().map(|word| word.count_ones() as usize).sum::<usize>();
-            parts.push((part, bits.into_boxed_slice()));
-        }
-        let mut sums = Vec::new();
-        if !cur.done() {
-            let width = cur.u32()? as usize;
-            if (width == 0 && patched.is_none()) || width > bytes.len() {
-                return Err(invalid("gone row sums have a bad width"));
+            let rows = places[part].rows;
+            let len = cur.u32()? as usize;
+            if len == 0 || len > rows as usize {
+                return Err(invalid("patched rows are more than their part"));
             }
-            for _ in 0..width {
-                let counted = cur.u8()?;
-                let low = cur.u64()?;
-                let high = cur.u64()?;
-                let total = i128::from(low) | (i128::from(high as i64) << 64);
-                let count = cur.u64()?;
-                sums.push(match counted {
-                    0 => None,
-                    1 if count <= total_rows(places) => Some((total, count)),
-                    _ => return Err(invalid("gone row sums are not a sum and a count")),
-                });
-            }
-        }
-        let mut patches = Vec::new();
-        let mut touched = Vec::new();
-        if let Some((fields, read)) = patched {
-            let width = cur.u32()? as usize;
-            if width != fields.len() {
-                return Err(invalid("patched rows differ from the table's columns"));
-            }
-            for _ in 0..width {
-                touched.push(match cur.u8()? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(invalid("patched column tag differs")),
-                });
-            }
-            if !touched.contains(&true) {
-                return Err(invalid("patched rows name no column"));
-            }
-            let count = cur.u32()? as usize;
-            if count == 0 || count > places.len() {
-                return Err(invalid("patched rows name no part or more than the table has"));
-            }
-            for _ in 0..count {
-                let part = cur.u32()? as usize;
-                if patches.last().is_some_and(|last: &PatchedRows| last.part >= part)
-                    || part >= places.len()
-                {
-                    return Err(invalid("patched rows name parts out of order or past the table"));
+            let mut slots = Vec::with_capacity(len);
+            for _ in 0..len {
+                let slot = cur.u32()?;
+                if slot >= rows || slots.last().is_some_and(|&last| last >= slot) {
+                    return Err(invalid("patched rows are out of order or past their part"));
                 }
-                let rows = places[part].rows;
-                let len = cur.u32()? as usize;
-                if len == 0 || len > rows as usize {
-                    return Err(invalid("patched rows are more than their part"));
-                }
-                let mut slots = Vec::with_capacity(len);
-                for _ in 0..len {
-                    let slot = cur.u32()?;
-                    if slot >= rows || slots.last().is_some_and(|&last| last >= slot) {
-                        return Err(invalid("patched rows are out of order or past their part"));
-                    }
-                    slots.push(slot);
-                }
-                let mut columns = Vec::with_capacity(width);
-                for field in fields {
-                    let page = Page { offset: cur.u64()?, length: cur.u32()?, hash: cur.u64()? };
-                    let bytes = read(&page)?;
-                    if checksum(&bytes) != page.hash {
-                        return Err(invalid("a patched page does not checksum"));
-                    }
-                    let column = decode(&field.ty, len, &bytes, None)?;
-                    if column.len() != len {
-                        return Err(invalid("a patched page differs from its rows"));
-                    }
-                    columns.push(column);
-                }
-                patches.push(PatchedRows { part, slots, columns });
+                slots.push(slot);
             }
+            let mut columns = Vec::with_capacity(width);
+            for field in fields {
+                let page = Page { offset: cur.u64()?, length: cur.u32()?, hash: cur.u64()? };
+                let bytes = read(&page)?;
+                if checksum(&bytes) != page.hash {
+                    return Err(invalid("a patched page does not checksum"));
+                }
+                let column = decode(&field.ty, len, &bytes, None)?;
+                if column.len() != len {
+                    return Err(invalid("a patched page differs from its rows"));
+                }
+                columns.push(column);
+            }
+            patches.push(PatchedRows { part, slots, columns });
         }
-        if !cur.done() {
-            return Err(invalid("gone rows have trailing bytes"));
-        }
-        Ok(Self { parts, total, sums, patches, touched })
     }
+    if !cur.done() {
+        return Err(invalid("gone rows have trailing bytes"));
+    }
+    Ok(GoneRows { parts, total, sums, patches, touched })
 }
 
 fn total_rows(places: &[Place]) -> u64 {
@@ -1818,7 +1656,7 @@ fn mark_gone(sink: &mut dyn Sink, entry: &mut Entry, gone: &GoneRows) -> Result<
             }
             pages.push(named);
         }
-        let bytes = gone.encode_naming(entry.patched.then_some(&pages[..]))?;
+        let bytes = encode_gone_rows(gone, entry.patched.then_some(&pages[..]))?;
         let offset = sink.put(&bytes)?;
         Some(Page {
             offset,
@@ -1848,20 +1686,6 @@ type StoredNumericFrequencies = Option<NumericFrequencies>;
 /// true without anything having bound the body, so the list survived the write. Not writing it
 /// would answer null and false there, and the only way back would be to bind every view at open,
 /// which is the thing the cache exists to avoid.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ViewEntry {
-    /// The view's own name, without the schema, the way a table entry holds its name.
-    pub name: String,
-    /// The query the view stands for, as the text that was written.
-    pub sql: String,
-    /// The whole `CREATE VIEW` written back out.
-    pub statement: String,
-    /// The column names the statement gave, which rename a prefix of what the body produces.
-    pub aliases: Vec<String>,
-    /// The columns the last bind of the body produced.
-    pub columns: Vec<Field>,
-}
-
 /// Where one column's bytes went, taken from the directory rather than by reading pages.
 #[derive(Debug, Clone)]
 pub struct ColumnLayout {
@@ -1956,32 +1780,6 @@ impl Layout {
 /// The encoding costs a read of the column's page, so this is not free the way [`Layout`] is. It is
 /// one read per column per stripe rather than one per part, because a part is a few kilobytes out
 /// of a page that is a quarter of a megabyte.
-#[derive(Debug, Clone)]
-pub struct StoredPart {
-    /// Which stripe the part belongs to.
-    pub stripe: usize,
-    /// Which part of that stripe it is, counting from zero inside the stripe.
-    pub part: usize,
-    /// The table wide row number the part starts at.
-    pub row: usize,
-    /// How many rows it holds.
-    pub rows: usize,
-    /// What the encoder made of it, as a line of text like `DICT(PACKED, PACKED)`.
-    pub encoding: String,
-    /// The stored bytes of the part, which is what it costs in the file.
-    pub bytes: u64,
-    /// Where in the file the column page holding this part starts.
-    pub page: u64,
-    /// Where in that page the part starts.
-    pub offset: u64,
-    /// The smallest value the part holds, when the stored ranges say.
-    pub low: Option<Value>,
-    /// The largest, same.
-    pub high: Option<Value>,
-    /// How many of its rows are null, when the stored ranges say.
-    pub nulls: Option<usize>,
-}
-
 /// Seeds the second hash a global dictionary tells its values apart by.
 ///
 /// Any value that is not zero does, since zero is the seed [`checksum`] already uses and the point
@@ -8210,7 +8008,7 @@ impl Catalog {
             };
             let fields = reader.table.fields.clone();
             let patched = entry.patched.then_some((&fields[..], &mut read as PageRead<'_>));
-            let gone = GoneRows::decode_patched(&bytes, &reader.places, patched)?;
+            let gone = decode_gone_rows(&bytes, &reader.places, patched)?;
             if !gone.sums.is_empty() && gone.sums.len() != reader.table.fields.len() {
                 return Err(invalid("gone row sums differ from the table's columns"));
             }
@@ -12065,7 +11863,7 @@ fn encode_directory(table: &Table) -> Result<Vec<u8>> {
             );
         }
     }
-    if table.constraints.keyed() {
+    if table.constraints.is_keyed() {
         out.extend_from_slice(KEYS);
         put_count(&mut out, table.constraints.keys.len())?;
         for (columns, primary) in &table.constraints.keys {
@@ -12084,10 +11882,10 @@ fn encode_directory(table: &Table) -> Result<Vec<u8>> {
             out.extend_from_slice(foreign.table.as_bytes());
         }
     }
-    if table.constraints.declared() {
+    if table.constraints.is_declared() {
         put_declared(&mut out, &table.constraints)?;
     }
-    if table.constraints.typed() {
+    if table.constraints.is_typed() {
         out.extend_from_slice(PG_TYPES);
         put_count(&mut out, table.constraints.types.len())?;
         for ty in &table.constraints.types {
@@ -14318,12 +14116,12 @@ fn read_directory(mut cur: Cursor<'_>, size: u64, stored_at: Option<u64>) -> Res
                 dictionary_payloads.push(bytes);
             }
         } else if &tag == DECLARED {
-            if constraints.declared() {
+            if constraints.is_declared() {
                 return Err(invalid("directory names two declaration blocks"));
             }
             declared_of(&mut cur, width, &mut constraints)?;
         } else if &tag == PG_TYPES {
-            if constraints.typed() {
+            if constraints.is_typed() {
                 return Err(invalid("directory names two type blocks"));
             }
             let count = cur.u16()? as usize;
@@ -14338,11 +14136,11 @@ fn read_directory(mut cur: Cursor<'_>, size: u64, stored_at: Option<u64>) -> Res
                 };
                 constraints.types.push(ty);
             }
-            if !constraints.typed() {
+            if !constraints.is_typed() {
                 return Err(invalid("a type block holds no type"));
             }
         } else if &tag == KEYS {
-            if constraints.keyed() {
+            if constraints.is_keyed() {
                 return Err(invalid("directory names two key blocks"));
             }
             let fits = |columns: &[u16]| {
@@ -14370,7 +14168,7 @@ fn read_directory(mut cur: Cursor<'_>, size: u64, stored_at: Option<u64>) -> Res
                 }
                 constraints.foreign.push(StoredForeign { columns, table, referenced });
             }
-            if !constraints.keyed() {
+            if !constraints.is_keyed() {
                 return Err(invalid("a key block holds no key"));
             }
         } else if &tag == free::OWNED {
@@ -14537,7 +14335,7 @@ fn declared_of(cur: &mut Cursor<'_>, width: usize, constraints: &mut Constraints
             sql: cur.long_text()?,
         });
     }
-    if !constraints.declared() {
+    if !constraints.is_declared() {
         return Err(invalid("a declaration block holds nothing"));
     }
     Ok(())
@@ -18768,8 +18566,8 @@ mod tests {
             touched: Vec::new(),
         };
         assert!(
-            GoneRows::decode_patched(
-                &bad.encode_naming(None).expect("encodes"),
+            decode_gone_rows(
+                &encode_gone_rows(&bad, None).expect("encodes"),
                 &reader.places,
                 None
             )
@@ -19092,8 +18890,8 @@ mod tests {
             second_gone.sums,
             vec![Some((ids, second.len() as u64)), Some((total, count)), None]
         );
-        let back = GoneRows::decode_patched(
-            &second_gone.encode_naming(None).expect("encodes"),
+        let back = decode_gone_rows(
+            &encode_gone_rows(&second_gone, None).expect("encodes"),
             &reader.places,
             None,
         )

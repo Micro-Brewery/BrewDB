@@ -396,7 +396,7 @@ pub(crate) fn rebind(
     let native = brew_storage_native::Catalog::open_in(path, pages)?;
     for name in names {
         let reader = native.table(&name.table)?;
-        catalog.table_mut(name)?.rebind_native(reader)?;
+        catalog.table_mut(name)?.rebind_native(Arc::new(reader))?;
     }
     Ok(())
 }
@@ -638,6 +638,7 @@ pub(crate) fn live_bytes(
             brew_catalog::Rows::Grown(reader, _) if extended.contains_key(&name.table) => reader,
             _ => continue,
         };
+        let Some(reader) = brew_storage_native::native_reader(reader.as_ref()) else { continue };
         let layout = reader.layout();
         let mut held = layout.columns_total().saturating_add(layout.indexes);
         // Rows gone from a table still take their space, so only the share left counts as live.

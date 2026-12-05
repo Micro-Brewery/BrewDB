@@ -25,6 +25,7 @@ pub mod memory;
 pub mod memory_engine;
 pub mod mostly;
 pub mod park;
+pub mod persisted;
 pub mod round;
 pub mod sieve;
 pub mod stats;

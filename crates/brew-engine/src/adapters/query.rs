@@ -448,7 +448,7 @@ impl Shared {
             let added = crate::mirror::ensure(path, *binary_as_string, config, &self.inner.pages)
                 .and_then(|found| {
                     let Some((stamp, reader)) = found else { return Ok(false) };
-                    self.write().add_mirror(path, *binary_as_string, stamp, reader)?;
+                    self.write().add_mirror(path, *binary_as_string, stamp, Arc::new(reader))?;
                     Ok(true)
                 });
             if !matches!(added, Ok(true)) {
@@ -546,11 +546,9 @@ impl Shared {
         if declared.is_empty()
             && catalog.tables().all(|table| {
                 table.foreign().is_empty()
-                    && match table.rows() {
-                        brew_catalog::table::Rows::Native(rows) => {
-                            !brew_storage_native::graph::carries_links(rows)
-                        }
-                        _ => true,
+                    && match table.rows().stored().and_then(brew_storage_native::native_reader) {
+                        Some(rows) => !brew_storage_native::graph::carries_links(rows),
+                        None => true,
                     }
             })
         {

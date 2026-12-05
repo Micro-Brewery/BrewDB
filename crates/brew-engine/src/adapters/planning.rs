@@ -78,11 +78,10 @@ pub(crate) fn on_edge<T>(
 ) -> Option<T> {
     let child_table = table_named(catalog, child.0)?;
     let parent_table = table_named(catalog, parent.0)?;
-    let (
-        brew_catalog::table::Rows::Native(child_rows),
-        brew_catalog::table::Rows::Native(parent_rows),
-    ) = (child_table.rows(), parent_table.rows())
-    else {
+    let (Some(child_rows), Some(parent_rows)) = (
+        child_table.rows().stored().and_then(brew_storage_native::native_reader),
+        parent_table.rows().stored().and_then(brew_storage_native::native_reader),
+    ) else {
         return None;
     };
     let (Some(child_column), Some(parent_column)) =
@@ -115,11 +114,10 @@ pub(crate) fn stored_spans(
     else {
         return Vec::new();
     };
-    let (
-        brew_catalog::table::Rows::Native(child_rows),
-        brew_catalog::table::Rows::Native(parent_rows),
-    ) = (child_table.rows(), parent_table.rows())
-    else {
+    let (Some(child_rows), Some(parent_rows)) = (
+        child_table.rows().stored().and_then(brew_storage_native::native_reader),
+        parent_table.rows().stored().and_then(brew_storage_native::native_reader),
+    ) else {
         return Vec::new();
     };
     let Some(child_column) = key_in(child_table, std::slice::from_ref(child.1)) else {
@@ -146,7 +144,7 @@ pub(crate) fn stored_spans(
 /// Whether the parent's file holds a key map over its key column, which says the column is a key.
 pub(crate) fn parent_keyed(catalog: &Catalog, table: &str, columns: &[String]) -> bool {
     let Some(table) = table_named(catalog, table) else { return false };
-    let brew_catalog::table::Rows::Native(rows) = table.rows() else { return false };
+    let Some(rows) = table.rows().stored().and_then(brew_storage_native::native_reader) else { return false };
     key_in(table, columns).is_some_and(|column| brew_storage_native::graph::holds_key_map(rows, column))
 }
 
@@ -154,7 +152,7 @@ pub(crate) fn parent_keyed(catalog: &Catalog, table: &str, columns: &[String]) -
 /// find a parent row through from the child's key alone.
 pub(crate) fn parent_identity(catalog: &Catalog, table: &str, columns: &[String]) -> bool {
     let Some(table) = table_named(catalog, table) else { return false };
-    let brew_catalog::table::Rows::Native(rows) = table.rows() else { return false };
+    let Some(rows) = table.rows().stored().and_then(brew_storage_native::native_reader) else { return false };
     key_in(table, columns)
         .is_some_and(|column| brew_storage_native::graph::holds_identity_key_map(rows, column))
 }

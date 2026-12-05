@@ -18,7 +18,6 @@ brew-vector.workspace = true
 brew-expr.workspace = true
 brew-storage.workspace = true
 brew-functions.workspace = true
-brew-storage-native.workspace = true
 brew-parser.workspace = true
 brew-pgtypes.workspace = true
 

@@ -427,6 +427,38 @@ impl Database {
 }
 
 impl Database {
+    /// Exposes a snapshot of all attached databases through the trait-based
+    /// [`brew_catalog::api::CatalogManager`] and [`brew_storage::api::TableStorage`] contracts.
+    ///
+    /// # Errors
+    /// Returns an error if an attached catalog snapshot cannot be registered.
+    pub fn catalog_snapshot_manager(&self) -> Result<brew_catalog::api::CatalogManager> {
+        let snapshot = self.shared.read().clone();
+        let db_names: Vec<(String, bool)> = snapshot
+            .databases()
+            .iter()
+            .map(|db| {
+                let internal = db.name().eq_ignore_ascii_case(brew_catalog::SYSTEM_CATALOG)
+                    || db.name().eq_ignore_ascii_case(brew_catalog::TEMP_CATALOG);
+                (db.name().to_owned(), internal)
+            })
+            .collect();
+        let shared = Arc::new(std::sync::RwLock::new(snapshot));
+        let manager = brew_catalog::api::CatalogManager::new();
+        for (name, internal) in db_names {
+            let adapter = brew_catalog::CatalogAdapter::open(
+                Arc::clone(&shared),
+                &name,
+                internal,
+                self.config().read_only(),
+            )?;
+            manager.attach(Arc::new(adapter));
+        }
+        Ok(manager)
+    }
+}
+
+impl Database {
     /// A connection to this database.
     #[must_use]
     pub fn connect(&self) -> Connection {
@@ -1405,6 +1437,74 @@ mod tests {
             vec![("orders", true, true), ("returns", true, false), ("visits", false, false)],
             "one unmatched child row costs the relationship its totality and not its link"
         );
+
+        drop(database);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn catalog_snapshot_manager_exposes_memory_and_native_table_storage() {
+        use brew_catalog::api::EntryKind;
+        use brew_common::Value;
+        use brew_expr::datasource::{ScanHints, ScanRequest, SourceStatus};
+        use brew_storage::api::{ExactAggregateOp, TxnContext, TxnId};
+        use brew_vector::Chunk;
+
+        let path = std::env::temp_dir().join(format!(
+            "brew-catalog-api-test-{}-{}.brew",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let database =
+            Database::open(path.to_str().expect("UTF-8 path")).expect("open database");
+        database.execute("CREATE TABLE t (id BIGINT, label VARCHAR)").unwrap();
+        database.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')").unwrap();
+
+        let txn = TxnContext::read_only(TxnId(1), 0);
+        // An in-memory database exposes MemoryTableStorage.
+        let mem_db = Database::open(":memory:").expect("open memory db");
+        mem_db.execute("CREATE TABLE m (id BIGINT)").unwrap();
+        mem_db.execute("INSERT INTO m VALUES (10), (20)").unwrap();
+        let mgr_mem = mem_db.catalog_snapshot_manager().expect("snapshot manager");
+        let cat = mgr_mem.get("memory").expect("memory catalog");
+        let schema = cat.get_schema(&txn, "main").unwrap().expect("main schema");
+        let entry = schema.lookup(&txn, EntryKind::Table, "m").unwrap().expect("table m");
+        let tbl = entry.as_table().expect("table entry");
+        assert_eq!(tbl.storage().backend_name(), "memory");
+
+        // File-backed database exposes NativeTableStorage with exact aggregates and scan.
+        database.execute("CHECKPOINT").unwrap();
+        let default_name = database.shared.read().default_catalog().to_owned();
+        let mgr_native = database.catalog_snapshot_manager().expect("snapshot manager");
+        let cat = mgr_native.get(&default_name).expect("default catalog");
+        let schema = cat.get_schema(&txn, "main").unwrap().expect("main schema");
+        let entry = schema.lookup(&txn, EntryKind::Table, "t").unwrap().expect("table t");
+        let tbl = entry.as_table().expect("table entry");
+        assert_eq!(tbl.storage().backend_name(), "native");
+        assert_eq!(
+            tbl.storage().exact_aggregate().and_then(|a| a.evaluate(ExactAggregateOp::CountStar)),
+            Some(Value::BigInt(3))
+        );
+
+        let scan = tbl
+            .storage()
+            .create_scan(&txn, &ScanRequest { columns: vec![0], ..ScanRequest::default() })
+            .unwrap();
+        scan.prepare(&ScanHints::default()).unwrap();
+        let mut cursor = scan.init_local().unwrap();
+        let mut out = Chunk::empty(&[]);
+        let mut sum = 0i64;
+        while cursor.next_chunk(&mut out).unwrap() == SourceStatus::HaveMore {
+            for r in 0..out.len() {
+                if let Value::BigInt(v) = out.value_at(r, 0) {
+                    sum += v;
+                }
+            }
+        }
+        assert_eq!(sum, 6);
 
         drop(database);
         std::fs::remove_file(&path).ok();

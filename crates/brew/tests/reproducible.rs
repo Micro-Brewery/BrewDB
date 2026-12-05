@@ -61,7 +61,9 @@ fn reads(database: &Database) -> Reads {
         let name = QualifiedName::new("memory".to_owned(), "main".to_owned(), "t".to_owned());
         let table = catalog.table(&name).expect("the one table");
         match table.rows() {
-            Rows::Native(reader) => reader.reads(),
+            Rows::Native(reader) => {
+                brew_storage_native::native_reader(reader.as_ref()).expect("native reader").reads()
+            }
             Rows::Memory(_) | Rows::Grown(_, _) | Rows::Masked(..) => {
                 panic!("the table has rows in memory, so this test is not testing a file")
             }

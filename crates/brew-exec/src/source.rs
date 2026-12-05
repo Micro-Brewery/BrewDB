@@ -2748,7 +2748,7 @@ impl<'a> NativeScanCursor<'a> {
     /// that keep at most one row in [`SPARSE_READ`], which is where reading at the rows pays.
     fn valued_rows(&self) -> Vec<Rids> {
         let Some(pushed) = &self.pushed else { return Vec::new() };
-        let Some(reader) = self.table.rows().stored() else { return Vec::new() };
+        let Some(reader) = self.table.rows().stored().and_then(brew_storage_native::native_reader) else { return Vec::new() };
         let types = self.schema.types();
         let mut out = Vec::new();
         let rows = reader.table().rows();
@@ -5249,7 +5249,7 @@ mod tests {
         }
         writer.finish().expect("commit");
         let reader = brew_storage_native::Reader::open(&path).expect("reopen from disk");
-        let table = Table::native(QualifiedName::new("memory", "main", "items"), reader)
+        let table = Table::native(QualifiedName::new("memory", "main", "items"), Arc::new(reader))
             .expect("a native table");
         (table, path)
     }
