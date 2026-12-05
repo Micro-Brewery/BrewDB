@@ -168,5 +168,5 @@ impl Window {
 }
 
 #[cfg(test)]
-#[path = "../tests/ordering.rs"]
+#[path = "../../tests/ordering.rs"]
 mod tests;

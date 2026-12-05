@@ -1,7 +1,7 @@
 //! Vectorized execution backend lowering [`PhysicalPlan`] into [`MetaPipeline`].
 //!
 //! `brew-exec-vectorized` sits beside `brew-exec-compiled` as an equal sibling backend above
-//! `brew-physical-plan` and `brew-pipeline`. Concrete vectorized operators (scan, filter, project,
+//! `brew-physical-planner` and `brew-pipeline`. Concrete vectorized operators (scan, filter, project,
 //! hash aggregate, hash join, sort, top-N, window) register via [`VectorizedOperatorLowerer`]
 //! rather than a monolithic match tree, and migrate here from legacy `brew-exec` in Phase 3.
 
@@ -11,7 +11,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
-use brew_physical_plan::{PhysicalOperator, PhysicalPlan, PhysicalScan};
+use brew_physical_planner::tree::{PhysicalOperator, PhysicalPlan, PhysicalScan};
 use brew_pipeline::{
     DataSourceAdapter, ExecutableOperator, ExecutableSink, ExecutableSource, MetaPipeline,
     PipelineBuilder, PipelineKey,
@@ -172,10 +172,9 @@ mod tests {
 
     use brew_common::{Cancel, Field, LogicalType, Memory, Value};
     use brew_expr::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
-    use brew_physical_plan::{PhysicalPlan, PhysicalProperties, PhysicalScan};
-    use brew_pipeline::{
-        ExecutionContext, GlobalSinkState, LocalSinkState, PipelineExecutor, SinkStatus,
-    };
+    use brew_physical_planner::tree::{PhysicalPlan, PhysicalProperties, PhysicalScan};
+    use brew_pipeline::meta::GlobalSinkState;
+    use brew_pipeline::{ExecutionContext, LocalSinkState, PipelineExecutor, SinkStatus};
     use brew_vector::{Chunk, Vector};
 
     use super::*;

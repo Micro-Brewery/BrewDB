@@ -60,9 +60,9 @@ use std::sync::{Arc, Mutex};
 
 use brew_catalog::Parent;
 use brew_common::{Cancel, Error, LogicalType, Memory, Reservation, Result, Session, Value};
-use brew_execution_common::legacy::Stream;
-use brew_execution_common::{Compaction, Gauge, narrow};
-use brew_execution_common::{Lease, Progress};
+use brew_pipeline::legacy::Stream;
+use brew_pipeline::{Compaction, Gauge, narrow};
+use brew_pipeline::{Lease, Progress};
 use brew_storage_native::graph_model::{Link, NO_PARENT, Rid};
 use brew_plan::{ExprRef, JoinKind, Plan};
 use brew_common::seam::{Context, SeamId, Settings};
@@ -70,7 +70,7 @@ use brew_vector::{Chunk, Data, NO_ROW, Selection, Vector};
 
 use crate::register::compaction;
 use crate::schema::Schema;
-use brew_execution_common::{Prepared, Scratch};
+use brew_physical_planner::{Prepared, Scratch};
 
 /// How a link join finds the parent row of a child row.
 #[derive(Debug)]
@@ -527,7 +527,7 @@ mod tests {
 
     use brew_catalog::{Parent, Rows};
     use brew_common::{Cancel, Field, LogicalType, Memory, Session, Value};
-    use brew_execution_common::legacy::Stream;
+    use brew_pipeline::legacy::Stream;
     use brew_storage_native::graph_model::{Link, NO_PARENT};
     use brew_plan::{ColumnBinding, CompareOp, Expr, JoinKind, Plan};
     use brew_common::seam::Settings;
@@ -536,7 +536,7 @@ mod tests {
 
     use super::{LinkJoin, Resolve, Tested};
     use crate::schema::Schema;
-    use brew_execution_common::Prepared;
+    use brew_physical_planner::Prepared;
 
     /// A parent of `rows` rows whose one column is its own row number, so that a gathered value
     /// says which parent row it came from and a wrong link shows up as a wrong number.

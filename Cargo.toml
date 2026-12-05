@@ -61,7 +61,6 @@ libmimalloc-sys = { version = "0.1", default-features = false, features = ["v2",
 memchr = "2.7.6"
 brew = { version = "=0.10.16", path = "crates/brew" }
 brew-engine = { version = "=0.10.16", path = "crates/brew-engine" }
-brew-execution-common = { version = "=0.10.16", path = "crates/brew-execution-common" }
 brew-bind = { version = "=0.10.16", path = "crates/brew-bind" }
 brew-ffi = { version = "=0.10.16", path = "crates/brew-ffi" }
 brew-catalog = { version = "=0.10.16", path = "crates/brew-catalog" }
@@ -80,7 +79,7 @@ brew-parser-duckdb = { version = "=0.10.16", path = "crates/brew-parser-duckdb" 
 brew-parser-pg = { version = "=0.10.16", path = "crates/brew-parser-pg" }
 brew-pgwire = { version = "=0.10.16", path = "crates/brew-pgwire" }
 brew-pgtypes = { version = "=0.10.16", path = "crates/brew-pgtypes" }
-brew-physical-plan = { version = "=0.10.16", path = "crates/brew-physical-plan" }
+brew-physical-planner = { version = "=0.10.16", path = "crates/brew-physical-planner" }
 brew-pipeline = { version = "=0.10.16", path = "crates/brew-pipeline" }
 brew-plan = { version = "=0.10.16", path = "crates/brew-plan" }
 brew-protocol-pg = { version = "=0.10.16", path = "crates/brew-protocol-pg" }

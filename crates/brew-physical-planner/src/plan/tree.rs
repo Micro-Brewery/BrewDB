@@ -1,11 +1,10 @@
 //! Pure immutable physical plan descriptions and the extensible [`PhysicalPlanner`].
 //!
-//! `brew-physical-plan` intentionally contains zero execution runtime state, thread pools, or
+//! `brew-physical-planner` intentionally contains zero execution runtime state, thread pools, or
 //! chunk scheduling. It sits strictly below both `brew-exec-vectorized` and `brew-exec-compiled`,
 //! ensuring both backends share one canonical [`PhysicalPlan`] for lowering, `EXPLAIN`, physical
 //! rewrites, plan caching, and future Substrait serialization.
 
-#![forbid(unsafe_code)]
 
 use std::any::Any;
 use std::fmt::{Debug, Write};

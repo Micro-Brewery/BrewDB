@@ -1,11 +1,10 @@
 //! Execution preparation for the same physical operators held by a plan.
 
 use crate::Schema;
-use crate::{GlobalOperatorState, GlobalSinkState, GlobalSourceState};
-use crate::{Morsel, Progress};
-use brew_common::{Result, Session};
-use brew_plan::{NodeRef, Plan};
 use brew_common::seam::Settings;
+use brew_common::{Result, Session};
+use brew_pipeline::{GlobalOperatorState, GlobalSinkState, GlobalSourceState, Morsel, Progress};
+use brew_plan::{NodeRef, Plan};
 use brew_vector::Chunk;
 use std::{fmt::Debug, sync::Arc};
 

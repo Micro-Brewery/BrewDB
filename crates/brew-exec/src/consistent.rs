@@ -92,9 +92,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use brew_catalog::Table;
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Value};
-use brew_execution_common::GlobalSourceState;
-use brew_execution_common::legacy::Sink;
-use brew_execution_common::{Lease, Morsel, Progress};
+use brew_pipeline::GlobalSourceState;
+use brew_pipeline::legacy::Sink;
+use brew_pipeline::{Lease, Morsel, Progress};
 use brew_functions::aggregate::aggregate::Accumulator;
 use brew_common::metrics::{Counters, KeySets};
 use brew_plan::Reducer;

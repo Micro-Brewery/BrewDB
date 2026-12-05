@@ -92,8 +92,8 @@ use brew_common::{
 };
 use brew_functions::common::{Connective, combine, is_true};
 
-use brew_execution_common::legacy::{Sink, Stream};
-use brew_execution_common::{Lease, Progress};
+use brew_pipeline::legacy::{Sink, Stream};
+use brew_pipeline::{Lease, Progress};
 use brew_common::metrics::{Algorithm, Counters, Declined, Joined};
 use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Plan, Slice};
 use brew_vector::{Chunk, Data, Selection, VECTOR_SIZE, Validity, Vector};
@@ -107,7 +107,7 @@ use crate::rows;
 use crate::schema::Schema;
 use crate::side::{Build, PAD, laid_out};
 use crate::sideways::{Domain, Sideways};
-use brew_execution_common::evaluate_all_in_time_zone;
+use brew_physical_planner::evaluate_all_in_time_zone;
 
 /// Why a join that found a key did not walk every pair, for the metrics document.
 const KEYED: &str = "a conjunct of the condition is an equality with one side's columns on each \
@@ -3405,7 +3405,7 @@ mod tests {
             keep.sink(&marked_chunk(gathered), &mut local).expect("the gathered rows");
         }
         keep.combine(local).expect("the one instance");
-        keep.finalize(&brew_execution_common::Lease::alone()).expect("the chunks");
+        keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
         let probe = Probe::new(
             &plan,
             &left,
@@ -3495,7 +3495,7 @@ mod tests {
             keep.sink(&chunk(values), &mut local).expect("the right rows");
         }
         keep.combine(local).expect("the one instance");
-        keep.finalize(&brew_execution_common::Lease::alone()).expect("the chunks");
+        keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
         (keep, chunks)
     }
 
@@ -3506,7 +3506,7 @@ mod tests {
             join.sink(&chunk(left), &mut local).expect("the left rows");
         }
         join.combine(local).expect("the one instance");
-        join.finalize(&brew_execution_common::Lease::alone()).expect("the answer");
+        join.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
     }
 
     fn rows(out: &Buffered, width: usize) -> Vec<Vec<Value>> {
@@ -3693,7 +3693,7 @@ mod tests {
         keep.sink(&chunk(first), &mut local).expect("the first right chunk");
         keep.sink(&chunk(second), &mut local).expect("the second");
         keep.combine(local).expect("the one instance");
-        keep.finalize(&brew_execution_common::Lease::alone()).expect("the chunks");
+        keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
         (keep, out)
     }
 
@@ -3723,7 +3723,7 @@ mod tests {
         let memory = Memory::unlimited();
         let (keep, right) = Keep::new(&memory);
         keep.combine(keep.local()).expect("an instance that saw nothing");
-        keep.finalize(&brew_execution_common::Lease::alone()).expect("no chunks");
+        keep.finalize(&brew_pipeline::Lease::alone()).expect("no chunks");
         let cross = CrossProduct::new(&schema("a", 0), &schema("b", 1), right);
 
         let mut local = cross.local();
@@ -3880,7 +3880,7 @@ mod tests {
         let mut local = keep.local();
         keep.sink(&pair_chunk(&[(2, 5), (2, 50), (3, 5)]), &mut local).expect("the gathered rows");
         keep.combine(local).expect("the one instance");
-        keep.finalize(&brew_execution_common::Lease::alone()).expect("the chunks");
+        keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
         let probe = Probe::new(
             &plan,
             &left,
@@ -3931,7 +3931,7 @@ mod tests {
         let mut local = keep.local();
         keep.sink(&pair_chunk(&side), &mut local).expect("the gathered rows");
         keep.combine(local).expect("the one instance");
-        keep.finalize(&brew_execution_common::Lease::alone()).expect("the chunks");
+        keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
         let probe = Probe::new(
             &plan,
             &left,
@@ -4009,7 +4009,7 @@ mod tests {
         keep.sink(&chunk(&[(2, 5, 200), (2, 50, 201), (3, 5, 202)]), &mut local)
             .expect("the gathered rows");
         keep.combine(local).expect("the one instance");
-        keep.finalize(&brew_execution_common::Lease::alone()).expect("the chunks");
+        keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
         let probe = Probe::new(
             &plan,
             &left,
@@ -4054,7 +4054,7 @@ mod tests {
         let mut local = keep.local();
         keep.sink(&pair_chunk(&[(2, 50)]), &mut local).expect("the gathered rows");
         keep.combine(local).expect("the one instance");
-        keep.finalize(&brew_execution_common::Lease::alone()).expect("the chunks");
+        keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
         let probe = Probe::new(
             &plan,
             &left,
@@ -4084,7 +4084,7 @@ mod tests {
         let (keep, rows) = Keep::new(&memory);
         let local = keep.local();
         keep.combine(local).expect("the one instance");
-        keep.finalize(&brew_execution_common::Lease::alone()).expect("the chunks");
+        keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
         let probe = Probe::new(
             plan,
             left,
@@ -4195,7 +4195,7 @@ mod tests {
         let mut local = keep.local();
         keep.sink(&pair_chunk(&[(2, 50), (4, 1)]), &mut local).expect("the gathered rows");
         keep.combine(local).expect("the one instance");
-        keep.finalize(&brew_execution_common::Lease::alone()).expect("the chunks");
+        keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
         let (join, out) = Join::new(
             &plan,
             &left,
@@ -4209,7 +4209,7 @@ mod tests {
         let mut local = join.local();
         join.sink(&pair_chunk(&[(2, 10)]), &mut local).expect("the driving rows");
         join.combine(local).expect("the one instance");
-        join.finalize(&brew_execution_common::Lease::alone()).expect("the answer");
+        join.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
 
         assert_eq!(
             rows(&out, 4),
@@ -4238,7 +4238,7 @@ mod tests {
         let mut local = keep.local();
         keep.sink(&wide_chunk(&[2, 3, 4]), &mut local).expect("the gathered rows");
         keep.combine(local).expect("the one instance");
-        keep.finalize(&brew_execution_common::Lease::alone()).expect("the chunks");
+        keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
         let probe = Probe::new(
             &plan,
             &left,
@@ -4275,7 +4275,7 @@ mod tests {
             let mut local = keep.local();
             keep.sink(&wide_chunk(&[4, 4, 4, 1, 4, 7, 7]), &mut local).expect("the gathered rows");
             keep.combine(local).expect("the one instance");
-            keep.finalize(&brew_execution_common::Lease::alone()).expect("the chunks");
+            keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
             let probe = Probe::new(
                 &plan,
                 &left,
@@ -4321,7 +4321,7 @@ mod tests {
                 keep.sink(&wide_chunk(values), &mut local).expect("the gathered rows");
             }
             keep.combine(local).expect("the one instance");
-            keep.finalize(&brew_execution_common::Lease::alone()).expect("the chunks");
+            keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
             let probe = Probe::new(
                 &plan,
                 &left,
@@ -4333,7 +4333,7 @@ mod tests {
             )
             .expect("a lookup answers an inner join on one equality");
             let built =
-                probe.built_with(&brew_execution_common::Lease::alone()).expect("the table");
+                probe.built_with(&brew_pipeline::Lease::alone()).expect("the table");
             assert_eq!(built.index.is_ordered(), ordered, "{gathered:?}");
             assert_eq!(probed(&probe, &chunk(&[9, 1, 4, 10]), 2), wanted, "{gathered:?}");
         }
@@ -4347,7 +4347,7 @@ mod tests {
             keep.sink(&some_chunk(rows), &mut local).expect("the gathered rows");
         }
         keep.combine(local).expect("the one instance");
-        keep.finalize(&brew_execution_common::Lease::alone()).expect("the chunks");
+        keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
         kept
     }
 
@@ -4388,7 +4388,7 @@ mod tests {
             mark.sink(&some_chunk(rows), &mut local).expect("a driving chunk");
             mark.combine(local).expect("one instance");
         }
-        mark.finalize(&brew_execution_common::Lease::alone()).expect("the answer");
+        mark.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
         answered_rows(&out)
     }
 
@@ -4497,7 +4497,7 @@ mod tests {
         // Two subject rows on the same key, told apart only by the column the residual reads.
         keep.sink(&pair_chunk(&[(7, 1), (7, 9), (8, 1)]), &mut local).expect("the gathered rows");
         keep.combine(local).expect("the one instance");
-        keep.finalize(&brew_execution_common::Lease::alone()).expect("the chunks");
+        keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
         let (mark, out) = Marking::new(
             &plan,
             &left,
@@ -4513,7 +4513,7 @@ mod tests {
         // 8 finds the third and the residual throws it away.
         mark.sink(&pair_chunk(&[(7, 5), (8, 0)]), &mut instance).expect("a driving chunk");
         mark.combine(instance).expect("the one instance");
-        mark.finalize(&brew_execution_common::Lease::alone()).expect("the answer");
+        mark.finalize(&brew_pipeline::Lease::alone()).expect("the answer");
 
         assert_eq!(answered_rows(&out), [Value::Integer(7)]);
     }
@@ -4640,13 +4640,13 @@ mod tests {
             keep.sink(&some_chunk(piece), &mut local).expect("the gathered rows");
         }
         keep.combine(local).expect("the one instance");
-        keep.finalize(&brew_execution_common::Lease::alone()).expect("the chunks");
+        keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
         kept
     }
 
     /// Push a chunk per instance through a padding join and then take what it owes.
     fn answered(pad: &Padding<'_>, driving: &[Chunk], width: usize) -> Answered {
-        pad.prepare(&brew_execution_common::Lease::alone()).expect("the table");
+        pad.prepare(&brew_pipeline::Lease::alone()).expect("the table");
         let mut pairs = Vec::new();
         for chunk in driving {
             let mut local = pad.local();
@@ -4773,7 +4773,7 @@ mod tests {
         // Two gathered rows on the same key, told apart only by the column the residual reads.
         keep.sink(&pair_chunk(&[(7, 1), (7, 9), (8, 1)]), &mut local).expect("the gathered rows");
         keep.combine(local).expect("the one instance");
-        keep.finalize(&brew_execution_common::Lease::alone()).expect("the chunks");
+        keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
         let pad = Padding::new(
             &plan,
             &left,

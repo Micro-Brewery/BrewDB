@@ -1,8 +1,8 @@
 //! Legacy LIMIT execution; migrated to its physical operator in R20E.
 use brew_common::{Result, Session, Value};
-use brew_execution_common::Progress;
-use brew_execution_common::legacy::Stream;
-use brew_execution_common::{Prepared, Scratch};
+use brew_pipeline::Progress;
+use brew_pipeline::legacy::Stream;
+use brew_physical_planner::{Prepared, Scratch};
 use brew_functions::common::row_count;
 use brew_vector::{Chunk, Selection};
 

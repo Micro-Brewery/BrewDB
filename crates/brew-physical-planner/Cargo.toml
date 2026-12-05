@@ -1,8 +1,8 @@
 [package]
-name = "brew-execution-common"
+name = "brew-physical-planner"
 # These unit modules retain access to private implementation details.
 autotests = false
-description = "Physical planning, operators, pipelines and execution resources shared by both backends."
+description = "Physical plans, operators, expression evaluation, and extensible physical planning shared by vectorized and compiled backends."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,10 +16,13 @@ readme.workspace = true
 
 [dependencies]
 brew-common.workspace = true
-brew-expr.workspace = true
-brew-plan.workspace = true
 brew-vector.workspace = true
+brew-expr.workspace = true
 brew-functions.workspace = true
+brew-pipeline.workspace = true
+brew-storage.workspace = true
+brew-catalog.workspace = true
+brew-plan.workspace = true
 brew-optimizer.workspace = true
 
 [lints]

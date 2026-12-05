@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use brew_catalog::{Catalog, DEFAULT_CATALOG, Key, KeyLog, QualifiedName};
 use brew_common::{Clustering, Error, Field, LogicalType, Result, Value};
-use brew_execution_common::legacy::Sink;
-use brew_execution_common::{Lease, Morsel, Progress};
+use brew_pipeline::legacy::Sink;
+use brew_pipeline::{Lease, Morsel, Progress};
 use brew_io::RealFilesystem;
 use brew_common::metrics::{LoadProfile, Span, Stage};
 use brew_storage_native::LogAnchor;

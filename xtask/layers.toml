@@ -69,13 +69,11 @@ brew-optimizer = 11
 # because it reads brew-catalog, brew-plan and brew-bind. The binder does not depend on it. brew at
 # rank 16 registers its tables when a database opens, the same way as the DuckDB system views.
 # brew-pgcatalog = 11, which goes in with the crate.
-# Shared physical execution contracts, pipelines, drivers and resources for both backends.
-brew-execution-common = 12
-# Pure immutable physical plan and extensible PhysicalPlanner shared by vectorized and compiled backends.
-brew-physical-plan = 12
+# Pure immutable physical plan, concrete operators, and extensible PhysicalPlanner shared by vectorized and compiled backends.
+brew-physical-planner = 12
 # Vectorized pipeline construction consumes the common physical planner and executable operators.
 brew-exec = 13
-# Equal sibling execution backends lowering brew-physical-plan into brew-pipeline MetaPipelines.
+# Equal sibling execution backends lowering brew-physical-planner into brew-pipeline MetaPipelines.
 brew-exec-vectorized = 14
 brew-exec-compiled = 14
 

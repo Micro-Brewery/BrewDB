@@ -1,6 +1,6 @@
 //! Streaming filters and markers for predicates evaluated by a selected scan.
 
-use crate::validation::single_input;
+use crate::plan::validation::single_input;
 use crate::{FilterMode, Scan};
 use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties, Schema};
 use brew_common::{Error, LogicalType, Result};
@@ -129,11 +129,10 @@ impl PhysicalOperator for Filter {
     }
 }
 
-use crate::Progress;
-use crate::compaction_policy::{later_passes, marking_pays};
-use crate::{Compaction, Gauge, narrow};
+use crate::planner::compaction_policy::{later_passes, marking_pays};
 use crate::{Prepared, Scratch};
 use brew_common::seam::{Context, SeamId};
+use brew_pipeline::{Compaction, Gauge, Progress, narrow};
 use brew_vector::Chunk;
 
 /// Shared predicate program and policy for one execution of the original filter.
@@ -169,7 +168,8 @@ impl Filter {
         let types = self.output.types();
         let compaction_context =
             Context::new(SeamId::ChunkCompaction, context.seams).with_types(&types);
-        let compaction = crate::compaction_registry().choose(&compaction_context)?.strategy();
+        let compaction =
+            brew_pipeline::compaction_registry().choose(&compaction_context)?.strategy();
         let state = FilterState {
             operator: self,
             predicate: predicate.in_session(context.session),
@@ -212,14 +212,14 @@ impl Filter {
     }
 }
 
-impl crate::GlobalOperatorState for FilterState {
-    fn local_state(&self) -> crate::OperatorState {
-        crate::OperatorState::new(self.operator.create_local_state(self))
+impl brew_pipeline::GlobalOperatorState for FilterState {
+    fn local_state(&self) -> brew_pipeline::OperatorState {
+        brew_pipeline::OperatorState::new(self.operator.create_local_state(self))
     }
     fn parallel(&self) -> bool {
         true
     }
-    fn prepare_once(&self, _: &crate::Lease<'_>) -> Result<()> {
+    fn prepare_once(&self, _: &brew_pipeline::Lease<'_>) -> Result<()> {
         Ok(())
     }
     fn drains_once(&self) -> bool {
@@ -231,7 +231,11 @@ impl crate::GlobalOperatorState for FilterState {
     fn drain_once(&self, _: &mut dyn FnMut(&mut Chunk) -> Result<Progress>) -> Result<()> {
         Ok(())
     }
-    fn push_state(&self, chunk: &mut Chunk, local: &mut crate::OperatorState) -> Result<Progress> {
+    fn push_state(
+        &self,
+        chunk: &mut Chunk,
+        local: &mut brew_pipeline::OperatorState,
+    ) -> Result<Progress> {
         self.operator.execute(self, chunk, local.downcast_mut::<Filtering>()?)
     }
     fn row_weight(&self) -> usize {

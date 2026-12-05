@@ -13,7 +13,7 @@
 
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Cancel, Field, LogicalType, Memory, Value};
-use brew_execution_common::Pool;
+use brew_pipeline::Pool;
 use brew_plan::Plan;
 use brew_common::seam::Settings;
 use brew_vector::VECTOR_SIZE;
