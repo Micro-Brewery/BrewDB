@@ -51,19 +51,26 @@ pub(crate) struct Frame {
 /// decides the arrow is not the JSON operator. Anything else on the left of an arrow is the JSON
 /// operator and is bound as one.
 fn arrow_lambda(ast: &Ast, arg: ast::ExprRef) -> bool {
-    let bare = |expr: ast::ExprRef| matches!(ast.expr(expr), ast::Expr::Column { name } if ast.name(name).count() == 1);
-    match ast.expr(arg) {
-        ast::Expr::Binary { op: BinaryOp::Arrow, left, .. } => match ast.expr(left) {
-            ast::Expr::Row { items } => ast.expr_list(items).iter().all(|&item| bare(item)),
-            _ => bare(left),
-        },
-        _ => false,
+    let bare = |expr: ast::ExprRef| {
+        ast.expr_as::<ast::ColumnExpr>(expr)
+            .is_some_and(|col| ast.name(col.name).count() == 1)
+    };
+    if let Some(&ast::BinaryExpr { op: BinaryOp::Arrow, left, .. }) =
+        ast.expr_as::<ast::BinaryExpr>(arg)
+    {
+        if let Some(&ast::RowExpr { items }) = ast.expr_as::<ast::RowExpr>(left) {
+            ast.expr_list(items).iter().all(|&item| bare(item))
+        } else {
+            bare(left)
+        }
+    } else {
+        false
     }
 }
 
 /// Whether an argument is a lambda in either spelling.
 fn any_lambda(ast: &Ast, arg: ast::ExprRef) -> bool {
-    matches!(ast.expr(arg), ast::Expr::Lambda { .. }) || arrow_lambda(ast, arg)
+    ast.is_expr::<ast::LambdaExpr>(arg) || arrow_lambda(ast, arg)
 }
 
 impl Binder<'_> {
@@ -75,7 +82,10 @@ impl Binder<'_> {
     fn lambda_argument(&self, ast: &Ast, arg: ast::ExprRef) -> bool {
         any_lambda(ast, arg)
             || (self.semantics.single_arrow_lambdas()
-                && matches!(ast.expr(arg), ast::Expr::Binary { op: BinaryOp::Arrow, .. }))
+                && matches!(
+                    ast.expr_as::<ast::BinaryExpr>(arg),
+                    Some(&ast::BinaryExpr { op: BinaryOp::Arrow, .. })
+                ))
     }
 
     /// Refuses a lambda written with the arrow unless `lambda_syntax` allows it.
@@ -393,30 +403,31 @@ impl Binder<'_> {
 /// a repeated name is the error that table raises, in its words. Whether the arrow is allowed at
 /// all is the caller's to say, once the body has bound.
 fn lambda_parts(ast: &Ast, lambda: ast::ExprRef) -> Result<(Vec<String>, ast::ExprRef, bool)> {
-    let (names, body, arrow) = match ast.expr(lambda) {
-        ast::Expr::Lambda { params, body } => {
-            (ast.name(params).map(str::to_string).collect::<Vec<_>>(), body, false)
-        }
-        ast::Expr::Binary { op: BinaryOp::Arrow, left, right } if arrow_lambda(ast, lambda) => {
-            let items = match ast.expr(left) {
-                ast::Expr::Row { items } => ast.expr_list(items).to_vec(),
-                _ => vec![left],
-            };
-            let names = items
-                .iter()
-                .filter_map(|&item| match ast.expr(item) {
-                    ast::Expr::Column { name } => ast.name(name).next().map(str::to_string),
-                    _ => None,
-                })
-                .collect();
-            (names, right, true)
-        }
-        _ => {
-            return Err(Error::binder(
-                "Invalid lambda parameters! Parameters must be unqualified comma-separated names \
-                 like x or (x, y).",
-            ));
-        }
+    let (names, body, arrow) = if let Some(&ast::LambdaExpr { params, body }) =
+        ast.expr_as::<ast::LambdaExpr>(lambda)
+    {
+        (ast.name(params).map(str::to_string).collect::<Vec<_>>(), body, false)
+    } else if let Some(&ast::BinaryExpr { op: BinaryOp::Arrow, left, right }) =
+        ast.expr_as::<ast::BinaryExpr>(lambda)
+        && arrow_lambda(ast, lambda)
+    {
+        let items = match ast.expr_as::<ast::RowExpr>(left) {
+            Some(&ast::RowExpr { items }) => ast.expr_list(items).to_vec(),
+            None => vec![left],
+        };
+        let names = items
+            .iter()
+            .filter_map(|&item| {
+                ast.expr_as::<ast::ColumnExpr>(item)
+                    .and_then(|col| ast.name(col.name).next().map(str::to_string))
+            })
+            .collect();
+        (names, right, true)
+    } else {
+        return Err(Error::binder(
+            "Invalid lambda parameters! Parameters must be unqualified comma-separated names \
+             like x or (x, y).",
+        ));
     };
     for (at, name) in names.iter().enumerate() {
         if names[..at].iter().any(|earlier| brew_catalog::same_name(earlier, name)) {

@@ -73,7 +73,10 @@ pub(crate) fn operand_oids(
 ) -> Option<Vec<brew_pgtypes::Oid>> {
     let untyped = |at: usize| {
         types[at] == LogicalType::Null
-            || matches!(ast.expr(written[at]), ast::Expr::Literal { kind: LiteralKind::String, .. })
+            || matches!(
+                ast.expr_as::<ast::LiteralExpr>(written[at]),
+                Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+            )
     };
     (0..written.len())
         .map(|at| match untyped(at) {
@@ -127,10 +130,11 @@ pub(crate) fn pg_operator_exists(
 ) -> Result<()> {
     let untyped = |written: Option<ast::ExprRef>| {
         written.is_some_and(|written| {
+            let node = ast.expression(written);
             matches!(
-                ast.expr(written),
-                ast::Expr::Literal { kind: LiteralKind::String, .. } | ast::Expr::Parameter { .. }
-            )
+                node.downcast_ref::<ast::LiteralExpr>(),
+                Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+            ) || node.is::<ast::ParameterExpr>()
         })
     };
     let mut oids = Vec::with_capacity(types.len());
@@ -247,8 +251,8 @@ const INTEGER_RESULTS: &[&str] = &[
 
 /// The text of `expr` when it is a string literal.
 fn string_literal(ast: &Ast, expr: ast::ExprRef) -> Option<&str> {
-    match ast.expr(expr) {
-        ast::Expr::Literal { kind: LiteralKind::String, text } => Some(ast.string(text)),
+    match ast.expr_as::<ast::LiteralExpr>(expr) {
+        Some(&ast::LiteralExpr { kind: LiteralKind::String, text }) => Some(ast.string(text)),
         _ => None,
     }
 }
@@ -363,7 +367,10 @@ impl Binder<'_> {
         let ty = self.plan().expr_type(*input).clone();
         let spelled = brew_pgtypes::format_type(target);
         if ty == LogicalType::Null
-            || matches!(ast.expr(*argument), ast::Expr::Literal { kind: LiteralKind::String, .. })
+            || matches!(
+                ast.expr_as::<ast::LiteralExpr>(*argument),
+                Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+            )
         {
             return self.bind_cast(ast, *argument, &spelled, false, scope).map(Some);
         }
@@ -415,7 +422,10 @@ impl Binder<'_> {
         let untyped: Vec<bool> = arguments
             .iter()
             .map(|&argument| {
-                matches!(ast.expr(argument), ast::Expr::Literal { kind: LiteralKind::String, .. })
+                matches!(
+                    ast.expr_as::<ast::LiteralExpr>(argument),
+                    Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+                )
             })
             .collect();
         let how = Written { names: &names, variadic: ast.variadic(call), qualified: None };
@@ -446,7 +456,10 @@ impl Binder<'_> {
         let untyped: Vec<bool> = arguments
             .iter()
             .map(|&argument| {
-                matches!(ast.expr(argument), ast::Expr::Literal { kind: LiteralKind::String, .. })
+                matches!(
+                    ast.expr_as::<ast::LiteralExpr>(argument),
+                    Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+                )
             })
             .collect();
         let procs = brew_pgtypes::procs(written);
@@ -525,7 +538,10 @@ impl Binder<'_> {
         };
         let ty = self.plan().expr_type(offset).clone();
         let untyped = ty == LogicalType::Null
-            || matches!(ast.expr(written), ast::Expr::Literal { kind: LiteralKind::String, .. });
+            || matches!(
+                ast.expr_as::<ast::LiteralExpr>(written),
+                Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+            );
         let (Some(column), Some(node)) =
             (exact_oid(key), if untyped { Some(oid::UNKNOWN) } else { exact_oid(&ty) })
         else {
@@ -1351,8 +1367,8 @@ impl Binder<'_> {
         };
         let mut args = vec![bound[0]];
         for at in 1..bound.len() {
-            let arg = match ast.expr(arguments[at]) {
-                ast::Expr::List { items } if ast.expr_list(items).is_empty() => {
+            let arg = match ast.expr_as::<ast::ListExpr>(arguments[at]) {
+                Some(&ast::ListExpr { items }) if ast.expr_list(items).is_empty() => {
                     let omitted = if at == 1 { 1 } else { i32::MAX };
                     self.add_constant(Value::Integer(omitted))
                 }
@@ -1390,7 +1406,7 @@ impl Binder<'_> {
     ) -> Result<(ExprRef, bool)> {
         if arguments.len() == 3 {
             let omitted = |at: usize| {
-                matches!(ast.expr(arguments[at]), ast::Expr::List { items }
+                matches!(ast.expr_as::<ast::ListExpr>(arguments[at]), Some(&ast::ListExpr { items })
                     if ast.expr_list(items).is_empty())
             };
             let error = Error::binder("jsonb subscript does not support slices")
@@ -1440,7 +1456,7 @@ impl Binder<'_> {
         call: ast::ExprRef,
         scope: &Scope,
     ) -> Result<ExprRef> {
-        let ast::Expr::Function { args, .. } = ast.expr(call) else {
+        let Some(&ast::FunctionExpr { args, .. }) = ast.expr_as::<ast::FunctionExpr>(call) else {
             return Err(Error::internal("an assignment to a subscript that is not a call"));
         };
         let &[read, written] = ast.expr_list(args) else {
@@ -1449,7 +1465,7 @@ impl Binder<'_> {
         let mut steps = Vec::new();
         let mut base = read;
         while ast.indirection(base).is_some()
-            && let ast::Expr::Function { args, .. } = ast.expr(base)
+            && let Some(&ast::FunctionExpr { args, .. }) = ast.expr_as::<ast::FunctionExpr>(base)
         {
             let args = ast.expr_list(args);
             steps.push(args);
@@ -1457,12 +1473,12 @@ impl Binder<'_> {
         }
         steps.reverse();
         let mut column = base;
-        while let ast::Expr::Function { args, .. } = ast.expr(column) {
+        while let Some(&ast::FunctionExpr { args, .. }) = ast.expr_as::<ast::FunctionExpr>(column) {
             column = ast.expr_list(args)[0];
         }
-        let column = match ast.expr(column) {
-            ast::Expr::Column { name } => ast.name(name).last().unwrap_or_default(),
-            _ => "",
+        let column = match ast.expr_as::<ast::ColumnExpr>(column) {
+            Some(&ast::ColumnExpr { name }) => ast.name(name).last().unwrap_or_default(),
+            None => "",
         };
         let value = self.bind_expr(ast, written, scope)?;
         let container = self.bind_expr(ast, base, scope)?;

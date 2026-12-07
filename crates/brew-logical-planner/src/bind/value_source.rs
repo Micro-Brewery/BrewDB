@@ -72,7 +72,8 @@ impl Binder<'_> {
         }
         let mut written = Vec::with_capacity(calls.len());
         for &call in calls {
-            let ast::Expr::Function { name, .. } = ast.expr(call) else {
+            let Some(&ast::FunctionExpr { name, .. }) = ast.expr_as::<ast::FunctionExpr>(call)
+            else {
                 return Err(Error::internal("a function source that is not a call"));
             };
             written.push(ast.name(name).last().unwrap_or_default().to_owned());

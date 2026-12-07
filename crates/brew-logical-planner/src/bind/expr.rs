@@ -62,7 +62,7 @@ impl Binder<'_> {
     /// `SET schema = s1` and `SET disabled_optimizers = expression_rewriter`.
     pub(crate) fn bind_setting_value(&mut self, ast: &Ast, expr: ast::ExprRef) -> Result<ExprRef> {
         self.clause = "SET statement";
-        if let ast::Expr::Column { name } = ast.expr(expr)
+        if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(expr)
             && let Some(last) = ast.name(name).last()
         {
             return Ok(self.add_constant(Value::Varchar(last.to_string())));
@@ -104,129 +104,137 @@ impl Binder<'_> {
     }
 
     fn bind_expr_inner(&mut self, ast: &Ast, expr: ast::ExprRef, scope: &Scope) -> Result<ExprRef> {
-        let written = ast.expr(expr);
+        let written = ast.expression(expr);
         // A lambda's body runs once per element and not once per row, and a query inside it would
         // have to be joined in per element, which the pin does not do either. Its sentence.
         if self.in_lambda()
-            && matches!(
-                written,
-                ast::Expr::Subquery { .. }
-                    | ast::Expr::Exists { .. }
-                    | ast::Expr::InSubquery { .. }
-                    | ast::Expr::QuantifiedSubquery { .. }
-            )
+            && (written.is::<ast::SubqueryExpr>()
+                || written.is::<ast::ExistsExpr>()
+                || written.is::<ast::InSubqueryExpr>()
+                || written.is::<ast::QuantifiedSubqueryExpr>())
         {
             return Err(Error::binder("subqueries in lambda expressions are not supported"));
         }
-        if self.trying && matches!(written, ast::Expr::Subquery { .. } | ast::Expr::Exists { .. }) {
+        if self.trying && (written.is::<ast::SubqueryExpr>() || written.is::<ast::ExistsExpr>()) {
             return Err(Error::binder("TRY can not be used in combination with a scalar subquery"));
         }
-        match written {
-            ast::Expr::Star { .. } if self.star_name.is_some() => {
-                let name = self.star_name.clone().unwrap_or_default();
-                Ok(self.add_constant(Value::Varchar(name)))
+        if written.is::<ast::StarExpr>() {
+            if let Some(name) = self.star_name.clone() {
+                return Ok(self.add_constant(Value::Varchar(name)));
             }
-            ast::Expr::Star { .. } => match self.star_names(ast, expr)? {
+            return match self.star_names(ast, expr)? {
                 Some(names) => Ok(names),
                 None if self.folding => Err(Error::binder("STAR expression is not supported here")),
                 None => Err(Error::binder(format!("* is not allowed in the {}", self.clause))),
-            },
-            ast::Expr::Columns { unpacked: true, .. } => {
-                Err(Error::binder("*COLUMNS() can not be used in this place"))
+            };
+        }
+        if let Some(&ast::ColumnsExpr { unpacked, .. }) = written.downcast_ref::<ast::ColumnsExpr>()
+        {
+            if unpacked {
+                return Err(Error::binder("*COLUMNS() can not be used in this place"));
             }
-            ast::Expr::Columns { .. } => self.bind_picked(ast, scope),
-            // A select list and a row take `(r).*` apart before they bind their items.
-            ast::Expr::Fields { .. } => {
-                Err(Error::binder("row expansion via \"*\" is not supported here")
-                    .state(SqlState::FEATURE_NOT_SUPPORTED))
-            }
-            ast::Expr::Column { name } if ast.relation_row(expr) => {
+            return self.bind_picked(ast, scope);
+        }
+        // A select list and a row take `(r).*` apart before they bind their items.
+        if written.is::<ast::FieldsExpr>() {
+            return Err(Error::binder("row expansion via \"*\" is not supported here")
+                .state(SqlState::FEATURE_NOT_SUPPORTED));
+        }
+        if let Some(&ast::ColumnExpr { name }) = written.downcast_ref::<ast::ColumnExpr>() {
+            return if ast.relation_row(expr) {
                 self.bind_relation_row(ast, name, scope)
-            }
-            ast::Expr::Column { name } => self.bind_column(ast, name, scope),
-            ast::Expr::Positional { index } => {
-                let found = scope.positional(index).map_err(|total| {
-                    Error::binder(format!(
-                        "Positional reference {index} out of range (total {total} columns)"
-                    ))
-                })?;
-                let (table, column) = (found.table.clone(), found.name.clone());
-                if table.is_empty() {
-                    self.bind_column_parts(Some(ast), &[&column], scope)
-                } else {
-                    self.bind_column_parts(Some(ast), &[&table, &column], scope)
-                }
-            }
-            ast::Expr::Literal { kind, text } => self.bind_literal(ast, kind, text),
-            ast::Expr::Unary { op, operand } => self.bind_unary(ast, op, operand, scope),
-            ast::Expr::Binary { op, left, right } => self.bind_binary(ast, op, left, right, scope),
+            } else {
+                self.bind_column(ast, name, scope)
+            };
+        }
+        if let Some(&ast::PositionalExpr { index }) = written.downcast_ref::<ast::PositionalExpr>()
+        {
+            let found = scope.positional(index).map_err(|total| {
+                Error::binder(format!(
+                    "Positional reference {index} out of range (total {total} columns)"
+                ))
+            })?;
+            let (table, column) = (found.table.clone(), found.name.clone());
+            return if table.is_empty() {
+                self.bind_column_parts(Some(ast), &[&column], scope)
+            } else {
+                self.bind_column_parts(Some(ast), &[&table, &column], scope)
+            };
+        }
+        if let Some(&ast::LiteralExpr { kind, text }) = written.downcast_ref::<ast::LiteralExpr>() {
+            return self.bind_literal(ast, kind, text);
+        }
+        if let Some(&ast::UnaryExpr { op, operand }) = written.downcast_ref::<ast::UnaryExpr>() {
+            return self.bind_unary(ast, op, operand, scope);
+        }
+        if let Some(&ast::BinaryExpr { op, left, right }) =
+            written.downcast_ref::<ast::BinaryExpr>()
+        {
+            return self.bind_binary(ast, op, left, right, scope);
+        }
+        if let Some(&ast::FunctionExpr { name, args, distinct, filter }) =
+            written.downcast_ref::<ast::FunctionExpr>()
+        {
             // `s.upper()` is `upper(s)` when `s` is not a schema or a database, which is the pin's
             // reading of it once no function of that name is found under the qualifier.
-            ast::Expr::Function { name, .. }
-                if name.len > 1
-                    && self.semantics.function_rules() == FunctionRules::Pin
-                    && self.receiver(ast, name) =>
+            if name.len > 1
+                && self.semantics.function_rules() == FunctionRules::Pin
+                && self.receiver(ast, name)
             {
-                self.bind_expr(&method_call(ast, expr), expr, scope)
+                return self.bind_expr(&method_call(ast, expr), expr, scope);
             }
             // A set-returning function in the select list of a PostgreSQL session makes a row per
             // value. See `Binder::bind_series`.
-            ast::Expr::Function { name, args, distinct: false, filter }
-                if filter == NONE
-                    && name.len == 1
-                    && self.unnest_here
-                    && !self.in_unnest
-                    && !self.in_aggregate
-                    && !self.in_window
-                    && !self.in_lambda()
-                    && self.semantics.set_functions() == SetFunctions::Postgres
-                    && set_function(ast.name(name).last().unwrap_or_default(), self.semantics) =>
+            if !distinct
+                && filter == NONE
+                && name.len == 1
+                && self.unnest_here
+                && !self.in_unnest
+                && !self.in_aggregate
+                && !self.in_window
+                && !self.in_lambda()
+                && self.semantics.set_functions() == SetFunctions::Postgres
+                && set_function(ast.name(name).last().unwrap_or_default(), self.semantics)
             {
                 let args = ast.expr_list(args).to_vec();
                 let written = ast.name(name).last().unwrap_or_default();
-                match brew_catalog::same_name(written, "generate_series") {
+                return match brew_catalog::same_name(written, "generate_series") {
                     true => self.bind_series(ast, expr, &args, scope),
                     false => self.bind_unnest(ast, expr, &[expr], scope),
-                }
+                };
             }
-            ast::Expr::Function { .. } if ast.assignment(expr) => {
-                self.pg_assignment(ast, expr, scope)
+            if ast.assignment(expr) {
+                return self.pg_assignment(ast, expr, scope);
             }
-            ast::Expr::Function { name, args, distinct, filter }
-                if name.len == 1
-                    && brew_catalog::same_name(
-                        ast.name(name).last().unwrap_or_default(),
-                        "unnest",
-                    ) =>
+            if name.len == 1
+                && brew_catalog::same_name(ast.name(name).last().unwrap_or_default(), "unnest")
             {
                 if distinct || filter != NONE {
                     return Err(Error::binder("UNNEST not supported here"));
                 }
                 let args = ast.expr_list(args).to_vec();
-                self.bind_unnest(ast, expr, &args, scope)
+                return self.bind_unnest(ast, expr, &args, scope);
             }
-            ast::Expr::Function { name, args, distinct, filter }
-                if name.len == 1
-                    && !distinct
-                    && filter == NONE
-                    && ["make_type", "get_type"].iter().any(|called| {
-                        brew_catalog::same_name(ast.name(name).last().unwrap_or_default(), called)
-                    }) =>
+            if name.len == 1
+                && !distinct
+                && filter == NONE
+                && ["make_type", "get_type"].iter().any(|called| {
+                    brew_catalog::same_name(ast.name(name).last().unwrap_or_default(), called)
+                })
             {
                 let written = ast.name(name).last().unwrap_or_default().to_string();
-                match self.type_call(ast, expr, &written, args, scope)? {
+                return match self.type_call(ast, expr, &written, args, scope)? {
                     Some(folded) => Ok(folded),
                     None => self.bind_call(ast, name, args, distinct, filter, &[], scope),
-                }
+                };
             }
-            ast::Expr::Function { name, args, distinct, filter }
-                if name.len == 1
-                    && !distinct
-                    && filter == NONE
-                    && brew_catalog::same_name(
-                        ast.name(name).last().unwrap_or_default(),
-                        crate::bind::structs::UNION_VALUE,
-                    ) =>
+            if name.len == 1
+                && !distinct
+                && filter == NONE
+                && brew_catalog::same_name(
+                    ast.name(name).last().unwrap_or_default(),
+                    crate::bind::structs::UNION_VALUE,
+                )
             {
                 let mut names = Vec::new();
                 let mut bound = Vec::new();
@@ -243,49 +251,66 @@ impl Binder<'_> {
                         "Need named argument for union tag, e.g. UNION_VALUE(a := b)",
                     ));
                 }
-                self.union_value(&names, &bound)
+                return self.union_value(&names, &bound);
             }
-            ast::Expr::Function { name, args, distinct, filter }
-                if self.catalog().macros().next().is_some()
-                    && self
-                        .catalog()
-                        .resolve_macro(&ast.name(name).collect::<Vec<_>>(), None)
-                        .is_some() =>
+            if self.catalog().macros().next().is_some()
+                && self
+                    .catalog()
+                    .resolve_macro(&ast.name(name).collect::<Vec<_>>(), None)
+                    .is_some()
             {
                 let modified = distinct || filter != NONE || !ast.aggregate_order(expr).is_empty();
                 let expanded = self.user_macro(ast, expr, name, args, modified, scope)?;
-                expanded.ok_or_else(|| Error::internal("a macro that went away while it was bound"))
+                return expanded
+                    .ok_or_else(|| Error::internal("a macro that went away while it was bound"));
             }
-            ast::Expr::Function { name, args, filter, .. } if ast.within_group(expr).is_some() => {
+            if let Some(sorted) = ast.within_group(expr) {
                 let written = ast.name(name).last().unwrap_or_default();
-                let sorted = ast.within_group(expr).unwrap_or_default();
                 let direct = ast.expr_list(args);
-                self.bind_within_group(ast, expr, written, direct, sorted, filter, scope)
+                return self.bind_within_group(ast, expr, written, direct, sorted, filter, scope);
             }
-            ast::Expr::Function { name, args, .. }
-                if self.semantics.function_rules() == FunctionRules::Postgres
-                    && (ast.variadic(expr) || !ast.named_args(expr).is_empty()) =>
+            if self.semantics.function_rules() == FunctionRules::Postgres
+                && (ast.variadic(expr) || !ast.named_args(expr).is_empty())
             {
                 let written = ast.name(name).last().unwrap_or_default();
                 let arguments = ast.expr_list(args);
                 let bound = self.pg_written_call(ast, expr, written, arguments, scope)?;
-                Ok(self.postgres_result(written, bound))
+                return Ok(self.postgres_result(written, bound));
             }
-            ast::Expr::Function { .. } if ast.misnamed(expr).is_some() => {
-                let message = ast.misnamed(expr).map_or("", |(message, _)| message);
-                Err(Error::binder(message))
+            if let Some((message, _)) = ast.misnamed(expr) {
+                return Err(Error::binder(message));
             }
-            ast::Expr::Function { name, args, .. } if !ast.named_args(expr).is_empty() => {
+            if !ast.named_args(expr).is_empty() {
                 let written = ast.name(name).last().unwrap_or_default().to_string();
                 let sorted = ast.aggregate_order(expr);
-                self.refuse_named(ast, expr, &written, ast.expr_list(args), sorted, scope)
+                return self.refuse_named(ast, expr, &written, ast.expr_list(args), sorted, scope);
             }
-            ast::Expr::Window { name, args, distinct, filter, ignore_nulls, order, spec }
-                if self.catalog().macros().next().is_some()
-                    && self
-                        .catalog()
-                        .resolve_macro(&ast.name(name).collect::<Vec<_>>(), Some(false))
-                        .is_some() =>
+            let sorted = ast.aggregate_order(expr);
+            // Only an aggregate reads this, and the pin lets any other call write it and
+            // ignores it, apart from the name of the column.
+            self.exporting = ast.exports_state(expr);
+            let bound = self.bind_call(ast, name, args, distinct, filter, sorted, scope);
+            self.exporting = false;
+            return match self.semantics.function_rules() {
+                FunctionRules::Postgres => {
+                    let written = ast.name(name).last().unwrap_or_default();
+                    let bound = bound?;
+                    if ast.null_treated(expr) {
+                        return Err(crate::bind::overcall::treated_call(written));
+                    }
+                    Ok(self.postgres_result(written, bound))
+                }
+                FunctionRules::Pin => bound,
+            };
+        }
+        if let Some(&ast::WindowExpr { name, args, distinct, filter, ignore_nulls, order, spec }) =
+            written.downcast_ref::<ast::WindowExpr>()
+        {
+            if self.catalog().macros().next().is_some()
+                && self
+                    .catalog()
+                    .resolve_macro(&ast.name(name).collect::<Vec<_>>(), Some(false))
+                    .is_some()
             {
                 let written = ast.name(name).last().unwrap_or_default().to_string();
                 let listed = ast.expr_list(args).to_vec();
@@ -300,126 +325,133 @@ impl Binder<'_> {
                     spec,
                 };
                 let expanded = self.user_window_macro(ast, expr, name, args, &call, scope)?;
-                expanded.ok_or_else(|| Error::internal("a macro that went away while it was bound"))
+                return expanded
+                    .ok_or_else(|| Error::internal("a macro that went away while it was bound"));
             }
-            ast::Expr::Window { name, args, .. } if !ast.named_args(expr).is_empty() => {
+            if !ast.named_args(expr).is_empty() {
                 let written = ast.name(name).last().unwrap_or_default().to_string();
-                self.refuse_named(ast, expr, &written, ast.expr_list(args), &[], scope)
+                return self.refuse_named(ast, expr, &written, ast.expr_list(args), &[], scope);
             }
-            ast::Expr::Function { name, args, distinct, filter } => {
-                let sorted = ast.aggregate_order(expr);
-                // Only an aggregate reads this, and the pin lets any other call write it and
-                // ignores it, apart from the name of the column.
-                self.exporting = ast.exports_state(expr);
-                let bound = self.bind_call(ast, name, args, distinct, filter, sorted, scope);
-                self.exporting = false;
-                match self.semantics.function_rules() {
-                    FunctionRules::Postgres => {
-                        let written = ast.name(name).last().unwrap_or_default();
-                        let bound = bound?;
-                        if ast.null_treated(expr) {
-                            return Err(crate::bind::overcall::treated_call(written));
-                        }
-                        Ok(self.postgres_result(written, bound))
-                    }
-                    FunctionRules::Pin => bound,
-                }
-            }
-            ast::Expr::Window { name, args, distinct, filter, ignore_nulls, order, spec } => {
-                let written = ast.name(name).last().unwrap_or_default().to_string();
-                let args = ast.expr_list(args).to_vec();
-                let call = WindowCall {
-                    call: expr,
-                    name: &written,
-                    args: &args,
-                    distinct,
-                    filter,
-                    ignore_nulls,
-                    order,
-                    spec,
-                };
-                match self.builtin_window_macro(ast, &call, scope)? {
-                    Some(expanded) => Ok(expanded),
-                    None => self.bind_window(ast, &call, scope),
-                }
-            }
-            ast::Expr::Cast { operand, ty, try_cast } => {
-                self.bind_cast(ast, operand, ast.string(ty), try_cast, scope)
-            }
-            ast::Expr::Case { operand, arms, otherwise } => {
-                self.bind_case(ast, operand, arms, otherwise, scope)
-            }
-            ast::Expr::Between { operand, low, high, negated } => {
-                self.bind_between(ast, operand, low, high, negated, scope)
-            }
-            ast::Expr::In { operand, list, negated } => {
-                self.bind_in(ast, operand, list, negated, scope)
-            }
-            ast::Expr::InSubquery { operand, query, negated } => {
-                self.bind_in_subquery(ast, operand, query, negated, scope)
-            }
-            ast::Expr::QuantifiedSubquery { operand, op, query, all } => {
-                self.bind_quantified_subquery(ast, operand, op, query, all, scope)
-            }
-            ast::Expr::QuantifiedArray { operand, op, array, all } => {
-                self.bind_quantified_array(ast, operand, op, array, all, scope)
-            }
-            // A row is a struct whose fields have no names, which the pin calls a TUPLE.
-            // `row((r).*, 3)` has a field for each field of `r`, then the `3`.
-            ast::Expr::Row { items } => {
-                let written = ast.expr_list(items).to_vec();
-                let mut bound = Vec::with_capacity(written.len());
-                for value in written {
-                    match ast.expr(value) {
-                        ast::Expr::Fields { record } => bound.extend(
-                            self.bind_fields(ast, record, scope)?.into_iter().map(|(expr, _)| expr),
-                        ),
-                        _ => bound.push(self.bind_expr(ast, value, scope)?),
-                    }
-                }
-                self.pack_struct(&vec![String::new(); bound.len()], &bound)
-            }
-            // A lambda that got here is not the argument of a function that takes one, since that
-            // function binds it itself. See `crate::bind::lambda`.
-            ast::Expr::Lambda { .. } => Err(Error::binder("invalid lambda expression")),
-            ast::Expr::List { items } => self.bind_list(ast, items, scope),
-            ast::Expr::Struct { names, values } => {
-                let names: Vec<String> = ast.name(names).map(str::to_string).collect();
-                // A field has to have a name, and the one way to write one without is `{'': 1}`.
-                if names.iter().any(String::is_empty) {
-                    return Err(Error::binder(
-                        "Need named argument for struct pack, e.g. STRUCT_PACK(a := b)",
-                    ));
-                }
-                let written = ast.expr_list(values).to_vec();
-                let mut bound = Vec::with_capacity(written.len());
-                for value in written {
+            let written = ast.name(name).last().unwrap_or_default().to_string();
+            let args = ast.expr_list(args).to_vec();
+            let call = WindowCall {
+                call: expr,
+                name: &written,
+                args: &args,
+                distinct,
+                filter,
+                ignore_nulls,
+                order,
+                spec,
+            };
+            return match self.builtin_window_macro(ast, &call, scope)? {
+                Some(expanded) => Ok(expanded),
+                None => self.bind_window(ast, &call, scope),
+            };
+        }
+        if let Some(&ast::CastExpr { operand, ty, try_cast }) =
+            written.downcast_ref::<ast::CastExpr>()
+        {
+            return self.bind_cast(ast, operand, ast.string(ty), try_cast, scope);
+        }
+        if let Some(&ast::CaseExpr { operand, arms, otherwise }) =
+            written.downcast_ref::<ast::CaseExpr>()
+        {
+            return self.bind_case(ast, operand, arms, otherwise, scope);
+        }
+        if let Some(&ast::BetweenExpr { operand, low, high, negated }) =
+            written.downcast_ref::<ast::BetweenExpr>()
+        {
+            return self.bind_between(ast, operand, low, high, negated, scope);
+        }
+        if let Some(&ast::InExpr { operand, list, negated }) = written.downcast_ref::<ast::InExpr>()
+        {
+            return self.bind_in(ast, operand, list, negated, scope);
+        }
+        if let Some(&ast::InSubqueryExpr { operand, query, negated }) =
+            written.downcast_ref::<ast::InSubqueryExpr>()
+        {
+            return self.bind_in_subquery(ast, operand, query, negated, scope);
+        }
+        if let Some(&ast::QuantifiedSubqueryExpr { operand, op, query, all }) =
+            written.downcast_ref::<ast::QuantifiedSubqueryExpr>()
+        {
+            return self.bind_quantified_subquery(ast, operand, op, query, all, scope);
+        }
+        if let Some(&ast::QuantifiedArrayExpr { operand, op, array, all }) =
+            written.downcast_ref::<ast::QuantifiedArrayExpr>()
+        {
+            return self.bind_quantified_array(ast, operand, op, array, all, scope);
+        }
+        // A row is a struct whose fields have no names, which the pin calls a TUPLE.
+        // `row((r).*, 3)` has a field for each field of `r`, then the `3`.
+        if let Some(&ast::RowExpr { items }) = written.downcast_ref::<ast::RowExpr>() {
+            let written = ast.expr_list(items).to_vec();
+            let mut bound = Vec::with_capacity(written.len());
+            for value in written {
+                if let Some(&ast::FieldsExpr { record }) = ast.expr_as::<ast::FieldsExpr>(value) {
+                    bound.extend(
+                        self.bind_fields(ast, record, scope)?.into_iter().map(|(expr, _)| expr),
+                    );
+                } else {
                     bound.push(self.bind_expr(ast, value, scope)?);
                 }
-                self.pack_struct(&names, &bound)
             }
-            ast::Expr::Parameter { name } => self.bind_parameter(ast, name),
-            // A whole item of an insert's `VALUES` row is taken care of before it gets here, so a
-            // `DEFAULT` that reaches this is one written anywhere else.
-            ast::Expr::Default if self.default_as_null => Ok(self.add_constant(Value::Null)),
-            ast::Expr::Default => Err(Error::binder("DEFAULT is not allowed here!")),
-            ast::Expr::Subquery { query, array } => {
-                self.bind_scalar_subquery(ast, query, array, scope)
-            }
-            ast::Expr::Exists { query, negated } => {
-                self.bind_exists_subquery(ast, query, negated, scope)
-            }
-            ast::Expr::MultiAssign { source, column, columns } => {
-                self.bind_multi_assign(ast, source, column, columns, scope)
-            }
-            ast::Expr::Extension(ext) => {
-                let name = ast.extension_expr(ext).map_or("extension", |node| node.name());
-                Err(Error::not_implemented(format!(
-                    "parsed expression extension `{name}` has no binder rule"
-                ))
-                .with_span(ast.expr_span(expr)))
-            }
+            return self.pack_struct(&vec![String::new(); bound.len()], &bound);
         }
+        // A lambda that got here is not the argument of a function that takes one, since that
+        // function binds it itself. See `crate::bind::lambda`.
+        if written.is::<ast::LambdaExpr>() {
+            return Err(Error::binder("invalid lambda expression"));
+        }
+        if let Some(&ast::ListExpr { items }) = written.downcast_ref::<ast::ListExpr>() {
+            return self.bind_list(ast, items, scope);
+        }
+        if let Some(&ast::StructExpr { names, values }) = written.downcast_ref::<ast::StructExpr>()
+        {
+            let names: Vec<String> = ast.name(names).map(str::to_string).collect();
+            // A field has to have a name, and the one way to write one without is `{'': 1}`.
+            if names.iter().any(String::is_empty) {
+                return Err(Error::binder(
+                    "Need named argument for struct pack, e.g. STRUCT_PACK(a := b)",
+                ));
+            }
+            let written = ast.expr_list(values).to_vec();
+            let mut bound = Vec::with_capacity(written.len());
+            for value in written {
+                bound.push(self.bind_expr(ast, value, scope)?);
+            }
+            return self.pack_struct(&names, &bound);
+        }
+        if let Some(&ast::ParameterExpr { name }) = written.downcast_ref::<ast::ParameterExpr>() {
+            return self.bind_parameter(ast, name);
+        }
+        // A whole item of an insert's `VALUES` row is taken care of before it gets here, so a
+        // `DEFAULT` that reaches this is one written anywhere else.
+        if written.is::<ast::DefaultExpr>() {
+            return if self.default_as_null {
+                Ok(self.add_constant(Value::Null))
+            } else {
+                Err(Error::binder("DEFAULT is not allowed here!"))
+            };
+        }
+        if let Some(&ast::SubqueryExpr { query, array }) =
+            written.downcast_ref::<ast::SubqueryExpr>()
+        {
+            return self.bind_scalar_subquery(ast, query, array, scope);
+        }
+        if let Some(&ast::ExistsExpr { query, negated }) = written.downcast_ref::<ast::ExistsExpr>()
+        {
+            return self.bind_exists_subquery(ast, query, negated, scope);
+        }
+        if let Some(&ast::MultiAssignExpr { source, column, columns }) =
+            written.downcast_ref::<ast::MultiAssignExpr>()
+        {
+            return self.bind_multi_assign(ast, source, column, columns, scope);
+        }
+        let name = written.name();
+        Err(Error::not_implemented(format!("parsed expression `{name}` has no binder rule"))
+            .with_span(ast.expr_span(expr)))
     }
 
     /// `operand::written`, or `TRY_CAST(operand AS written)` when `try_cast` is set. A literal is
@@ -639,38 +671,40 @@ impl Binder<'_> {
                 Error::internal(format!("column {column} of a multiple assignment"))
             });
         }
-        let values = match ast.expr(source) {
-            ast::Expr::Subquery { query, array: false } => {
-                let (node, scope, correlations) = self.bind_isolated_subquery(ast, query, outer)?;
-                if let Some(first) = scope.columns.first() {
-                    self.scalar_subqueries.push(PendingSubquery {
-                        node,
-                        kind: crate::plan::JoinKind::Single,
-                        conditions: Vec::new(),
-                        dependent: !correlations.is_empty(),
-                        reads: correlations,
-                        index: first.binding.table,
-                        inside_aggregate: self.in_aggregate,
-                    });
-                }
-                let values = scope.columns.iter();
-                values
-                    .map(|column| self.add_expr(Expr::Column(column.binding), column.ty.clone()))
-                    .collect()
+        let source_node = ast.expression(source);
+        let values = if let Some(&ast::SubqueryExpr { query, array: false }) =
+            source_node.downcast_ref::<ast::SubqueryExpr>()
+        {
+            let (node, scope, correlations) = self.bind_isolated_subquery(ast, query, outer)?;
+            if let Some(first) = scope.columns.first() {
+                self.scalar_subqueries.push(PendingSubquery {
+                    node,
+                    kind: crate::plan::JoinKind::Single,
+                    conditions: Vec::new(),
+                    dependent: !correlations.is_empty(),
+                    reads: correlations,
+                    index: first.binding.table,
+                    inside_aggregate: self.in_aggregate,
+                });
             }
-            ast::Expr::Row { items } => {
-                let mut values = Vec::new();
-                for &item in ast.expr_list(items) {
-                    match ast.expr(item) {
-                        ast::Expr::Fields { record } => values.extend(
-                            self.bind_fields(ast, record, outer)?.into_iter().map(|(expr, _)| expr),
-                        ),
-                        _ => values.push(self.bind_expr(ast, item, outer)?),
-                    }
+            let values = scope.columns.iter();
+            values
+                .map(|column| self.add_expr(Expr::Column(column.binding), column.ty.clone()))
+                .collect()
+        } else if let Some(&ast::RowExpr { items }) = source_node.downcast_ref::<ast::RowExpr>() {
+            let mut values = Vec::new();
+            for &item in ast.expr_list(items) {
+                if let Some(&ast::FieldsExpr { record }) = ast.expr_as::<ast::FieldsExpr>(item) {
+                    values.extend(
+                        self.bind_fields(ast, record, outer)?.into_iter().map(|(expr, _)| expr),
+                    );
+                } else {
+                    values.push(self.bind_expr(ast, item, outer)?);
                 }
-                values
             }
-            _ => return Err(Error::internal("a multiple assignment from something not a query")),
+            values
+        } else {
+            return Err(Error::internal("a multiple assignment from something not a query"));
         };
         if values.len() != columns as usize {
             return Err(Error::binder("number of columns does not match number of values")
@@ -1084,7 +1118,9 @@ impl Binder<'_> {
         expr: ast::ExprRef,
         oid: u32,
     ) -> Option<Result<ExprRef>> {
-        let ast::Expr::Literal { kind: LiteralKind::String, text } = ast.expr(expr) else {
+        let Some(&ast::LiteralExpr { kind: LiteralKind::String, text }) =
+            ast.expr_as::<ast::LiteralExpr>(expr)
+        else {
             return None;
         };
         let session = self.session;
@@ -1271,7 +1307,8 @@ impl Binder<'_> {
         // A negated number literal is one constant rather than a call, so that -2147483648 is an
         // INTEGER the way it is written and not a negation of a BIGINT.
         if op == UnaryOp::Negate
-            && let ast::Expr::Literal { kind: LiteralKind::Number, text } = ast.expr(operand)
+            && let Some(&ast::LiteralExpr { kind: LiteralKind::Number, text }) =
+                ast.expr_as::<ast::LiteralExpr>(operand)
         {
             let value = self.number(ast.string(text), true)?;
             return Ok(self.add_constant(value));
@@ -1344,15 +1381,15 @@ impl Binder<'_> {
         // whole expression for the old lambdas. The pin puts it back as `(a -> b) ->> c` when the
         // arrow is not a lambda, which is how `doc -> 'a' ->> 0` reads the first element of `a`.
         if op == BinaryOp::Arrow
-            && let ast::Expr::Binary { op: BinaryOp::LongArrow, left: inner, right: last } =
-                ast.expr(right)
+            && let Some(&ast::BinaryExpr { op: BinaryOp::LongArrow, left: inner, right: last }) =
+                ast.expr_as::<ast::BinaryExpr>(right)
         {
             let picked = self.bind_binary(ast, BinaryOp::Arrow, left, inner, scope)?;
             let last = self.bind_expr(ast, last, scope)?;
             return self.call("->>", vec![picked, last]);
         }
         if self.semantics.row_comparisons() == RowComparisons::Postgres
-            && let ast::Expr::Row { items } = ast.expr(left)
+            && let Some(&ast::RowExpr { items }) = ast.expr_as::<ast::RowExpr>(left)
             && matches!(
                 op,
                 BinaryOp::Eq
@@ -1363,31 +1400,32 @@ impl Binder<'_> {
                     | BinaryOp::GtEq
             )
         {
-            match ast.expr(right) {
-                ast::Expr::Row { items: others } => {
-                    let left = self.bind_row_items(ast, items, scope)?;
-                    let right = self.bind_row_items(ast, others, scope)?;
-                    if left.len() != right.len() {
-                        return Err(Error::binder("unequal number of entries in row expressions")
-                            .state(SqlState::SYNTAX_ERROR));
-                    }
-                    return self.compare_rows(ast, op, &left, &right, scope);
+            let right_node = ast.expression(right);
+            if let Some(&ast::RowExpr { items: others }) = right_node.downcast_ref::<ast::RowExpr>()
+            {
+                let left = self.bind_row_items(ast, items, scope)?;
+                let right = self.bind_row_items(ast, others, scope)?;
+                if left.len() != right.len() {
+                    return Err(Error::binder("unequal number of entries in row expressions")
+                        .state(SqlState::SYNTAX_ERROR));
                 }
-                ast::Expr::Subquery { query, array: false } => {
-                    let left = self.bind_row_items(ast, items, scope)?;
-                    let columns = self.bind_row_subquery(ast, query, scope)?;
-                    if left.len() < columns.len() {
-                        return Err(Error::binder("subquery has too many columns")
-                            .state(SqlState::SYNTAX_ERROR));
-                    }
-                    if left.len() > columns.len() {
-                        return Err(Error::binder("subquery has too few columns")
-                            .state(SqlState::SYNTAX_ERROR));
-                    }
-                    let right: Vec<_> = columns.into_iter().map(|column| (right, column)).collect();
-                    return self.compare_rows(ast, op, &left, &right, scope);
+                return self.compare_rows(ast, op, &left, &right, scope);
+            }
+            if let Some(&ast::SubqueryExpr { query, array: false }) =
+                right_node.downcast_ref::<ast::SubqueryExpr>()
+            {
+                let left = self.bind_row_items(ast, items, scope)?;
+                let columns = self.bind_row_subquery(ast, query, scope)?;
+                if left.len() < columns.len() {
+                    return Err(Error::binder("subquery has too many columns")
+                        .state(SqlState::SYNTAX_ERROR));
                 }
-                _ => {}
+                if left.len() > columns.len() {
+                    return Err(Error::binder("subquery has too few columns")
+                        .state(SqlState::SYNTAX_ERROR));
+                }
+                let right: Vec<_> = columns.into_iter().map(|column| (right, column)).collect();
+                return self.compare_rows(ast, op, &left, &right, scope);
             }
         }
         let written = [left, right];
@@ -1412,13 +1450,14 @@ impl Binder<'_> {
         let written = ast.expr_list(items).to_vec();
         let mut bound = Vec::with_capacity(written.len());
         for value in written {
-            match ast.expr(value) {
-                ast::Expr::Fields { record } => bound.extend(
+            if let Some(&ast::FieldsExpr { record }) = ast.expr_as::<ast::FieldsExpr>(value) {
+                bound.extend(
                     self.bind_fields(ast, record, scope)?
                         .into_iter()
                         .map(|(expr, _)| (value, expr)),
-                ),
-                _ => bound.push((value, self.bind_expr(ast, value, scope)?)),
+                );
+            } else {
+                bound.push((value, self.bind_expr(ast, value, scope)?));
             }
         }
         Ok(bound)
@@ -1637,8 +1676,8 @@ impl Binder<'_> {
             if op == BinaryOp::Concat {
                 let literal = |at: usize| {
                     matches!(
-                        ast.expr(written[at]),
-                        ast::Expr::Literal { kind: LiteralKind::String, .. }
+                        ast.expr_as::<ast::LiteralExpr>(written[at]),
+                        Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
                     )
                 };
                 let blob = |side: ExprRef| *self.plan().expr_type(side) == LogicalType::Blob;
@@ -1814,12 +1853,13 @@ impl Binder<'_> {
         let sides = [(written[0], *left), (written[1], *right)].map(|(written, expr)| {
             let written = uncollated(ast, written);
             let ty = self.written_declared(ast, written, expr, scope);
-            let column = matches!(ast.expr(written), ast::Expr::Column { .. })
+            let node = ast.expression(written);
+            let column = node.is::<ast::ColumnExpr>()
                 && ty.is_some_and(|ty| ty.oid == BPCHAR && ty.typmod >= 4);
             let untyped = matches!(
-                ast.expr(written),
-                ast::Expr::Literal { kind: LiteralKind::String, .. } | ast::Expr::Parameter { .. }
-            );
+                node.downcast_ref::<ast::LiteralExpr>(),
+                Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+            ) || node.is::<ast::ParameterExpr>();
             let bpchar = untyped || ty.is_some_and(|ty| matches!(ty.oid, BPCHAR | VARCHAR));
             (column, bpchar)
         });
@@ -1856,13 +1896,15 @@ impl Binder<'_> {
         expr: ExprRef,
         scope: &Scope,
     ) -> Option<DeclaredType> {
-        match ast.expr(written) {
-            ast::Expr::Column { .. } => self
-                .through(expr, scope)
+        let node = ast.expression(written);
+        if node.is::<ast::ColumnExpr>() {
+            self.through(expr, scope)
                 .and_then(|column| column.origin)
-                .and_then(|origin| origin.ty),
-            ast::Expr::Cast { ty, .. } => brew_pgtypes::declared_type(ast.string(ty)),
-            _ => None,
+                .and_then(|origin| origin.ty)
+        } else if let Some(&ast::CastExpr { ty, .. }) = node.downcast_ref::<ast::CastExpr>() {
+            brew_pgtypes::declared_type(ast.string(ty))
+        } else {
+            None
         }
     }
 
@@ -1897,8 +1939,8 @@ impl Binder<'_> {
         let unknown = |binder: &Self, at: usize, side: ExprRef| {
             binder.is_placeholder(side)
                 || matches!(
-                    ast.expr(written[at]),
-                    ast::Expr::Literal { kind: LiteralKind::String, .. }
+                    ast.expr_as::<ast::LiteralExpr>(written[at]),
+                    Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
                 )
         };
         let (unknown_left, known_side) = match (unknown(self, 0, *left), unknown(self, 1, *right)) {
@@ -2081,7 +2123,7 @@ impl Binder<'_> {
         // `count(* REPLACE (1 AS a))` outright and the vendored grammar has room for it, so leaving
         // it out of here sends it to the arm that says a star is not allowed where it was written.
         let starred = arguments.iter().any(|&arg| {
-            matches!(ast.expr(arg), ast::Expr::Star { qualifier, replacements }
+            matches!(ast.expr_as::<ast::StarExpr>(arg), Some(&ast::StarExpr { qualifier, replacements })
                 if qualifier.is_empty() && replacements.is_empty())
         });
         // Inside the argument of a `COLUMNS` a star is the list of names it stands for.
@@ -2144,8 +2186,8 @@ impl Binder<'_> {
             let ty = self.plan().expr_type(bound).clone();
             let untyped = ty == LogicalType::Null
                 || matches!(
-                    ast.expr(uncollated(ast, only)),
-                    ast::Expr::Literal { kind: LiteralKind::String, .. }
+                    ast.expr_as::<ast::LiteralExpr>(uncollated(ast, only)),
+                    Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
                 );
             let oid = written_oid(ast, only, &ty).unwrap_or(brew_pgtypes::pg_type(&ty).oid);
             let name = match untyped {
@@ -2194,7 +2236,7 @@ impl Binder<'_> {
         if let Some(recorded) = crate::bind::lambda::lambda_function(&written) {
             return self.bind_lambda_call(ast, recorded, &arguments, scope);
         }
-        if arguments.iter().any(|&arg| matches!(ast.expr(arg), ast::Expr::Lambda { .. })) {
+        if arguments.iter().any(|&arg| ast.is_expr::<ast::LambdaExpr>(arg)) {
             // A name nobody has gets the catalog's answer, which is about the name and not about
             // what was passed to it.
             if kind_of(&written).is_none() {
@@ -2210,7 +2252,10 @@ impl Binder<'_> {
         let untyped: Vec<bool> = arguments
             .iter()
             .map(|&arg| {
-                matches!(ast.expr(arg), ast::Expr::Literal { kind: LiteralKind::String, .. })
+                matches!(
+                    ast.expr_as::<ast::LiteralExpr>(arg),
+                    Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+                )
             })
             .collect();
         if let Some(subscript) = self.pg_subscript(ast, &written, &arguments, &bound)? {
@@ -2247,7 +2292,7 @@ impl Binder<'_> {
         if brew_catalog::same_name(&written, crate::bind::structs::STRUCT_PACK) {
             let mut names = Vec::with_capacity(arguments.len());
             for &arg in &arguments {
-                let ast::Expr::Column { name } = ast.expr(arg) else {
+                let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(arg) else {
                     return Err(Error::binder(
                         "Need named argument for struct pack, e.g. STRUCT_PACK(a := b)",
                     ));
@@ -2477,8 +2522,10 @@ impl Binder<'_> {
         // blob, so `base64('abc')` is the blob of those three bytes.
         let count = bound.len();
         for (at, (arg, bound)) in arguments.iter().zip(bound.iter_mut()).enumerate() {
-            if matches!(ast.expr(*arg), ast::Expr::Literal { kind: LiteralKind::String, .. })
-                && let Some(ty) = declared_parameter(&written, at, count)
+            if matches!(
+                ast.expr_as::<ast::LiteralExpr>(*arg),
+                Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+            ) && let Some(ty) = declared_parameter(&written, at, count)
             {
                 *bound = self.cast_to(*bound, &ty);
             }
@@ -2515,9 +2562,9 @@ impl Binder<'_> {
         {
             let kinds: Vec<Literal> = arguments
                 .iter()
-                .map(|&arg| match ast.expr(arg) {
-                    ast::Expr::Literal { kind: LiteralKind::String, .. } => Literal::Text,
-                    ast::Expr::Literal { kind: LiteralKind::Number, text }
+                .map(|&arg| match ast.expr_as::<ast::LiteralExpr>(arg) {
+                    Some(ast::LiteralExpr { kind: LiteralKind::String, .. }) => Literal::Text,
+                    Some(&ast::LiteralExpr { kind: LiteralKind::Number, text })
                         if ast.string(text).bytes().all(|byte| byte.is_ascii_digit()) =>
                     {
                         Literal::Integer
@@ -2684,7 +2731,10 @@ impl Binder<'_> {
         }
         // A negative position written in the query is a whole number no unsigned position takes.
         if name == "variant_extract"
-            && matches!(ast.expr(arguments[1]), ast::Expr::Unary { op: UnaryOp::Negate, .. })
+            && matches!(
+                ast.expr_as::<ast::UnaryExpr>(arguments[1]),
+                Some(ast::UnaryExpr { op: UnaryOp::Negate, .. })
+            )
             && integer_literal(ast, arguments[1])
         {
             let spelled: Vec<String> = arguments
@@ -2696,8 +2746,8 @@ impl Binder<'_> {
         }
         for at in 0..held {
             if matches!(
-                ast.expr(arguments[at]),
-                ast::Expr::Literal { kind: LiteralKind::String, .. }
+                ast.expr_as::<ast::LiteralExpr>(arguments[at]),
+                Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
             ) {
                 bound[at] = self.cast_to(bound[at], &LogicalType::Variant);
             }
@@ -2976,7 +3026,9 @@ impl Binder<'_> {
         // The elements of `ARRAY(SELECT ...)` are the rows of the query, and the array is never
         // null, so the comparison is the one against the query, which is a mark join and not a
         // list built and searched once a row.
-        if let ast::Expr::Subquery { query, array: true } = ast.expr(array) {
+        if let Some(&ast::SubqueryExpr { query, array: true }) =
+            ast.expr_as::<ast::SubqueryExpr>(array)
+        {
             return self.bind_quantified_subquery(ast, operand, op, query, all, scope);
         }
         let comparison = comparison_of(op).ok_or_else(|| {
@@ -2986,8 +3038,12 @@ impl Binder<'_> {
         // function of the type the other side gives it. On the right that is an array of the left
         // side's type, so `x = ANY('{1,2}')` is `x = ANY('{1,2}'::int[])` for an `int` x. On the
         // left it is the element type, so `'a' = ANY(array[1])` reads `'a'` as an integer.
-        let string =
-            |expr| matches!(ast.expr(expr), ast::Expr::Literal { kind: LiteralKind::String, .. });
+        let string = |expr| {
+            matches!(
+                ast.expr_as::<ast::LiteralExpr>(expr),
+                Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+            )
+        };
         let late = string(operand) && !string(array);
         let early = if late { Some(self.bind_expr(ast, array, scope)?) } else { None };
         let mut subject = if let Some(list) = early {
@@ -3109,7 +3165,7 @@ impl Binder<'_> {
     /// Only a row written out counts. A struct column is compared against one column of the query
     /// as any other value is, which is also what the pin does.
     fn row_items(&self, ast: &Ast, operand: ast::ExprRef, subject: ExprRef) -> Vec<ExprRef> {
-        if !matches!(ast.expr(operand), ast::Expr::Row { .. }) {
+        if !ast.is_expr::<ast::RowExpr>(operand) {
             return Vec::new();
         }
         match self.plan().expr(subject) {
@@ -3161,7 +3217,7 @@ impl Binder<'_> {
                 .state(SqlState::SYNTAX_ERROR));
             }
             if self.semantics.operator_rules() == OperatorRules::Postgres
-                && let ast::Expr::Row { items } = ast.expr(compared.operand)
+                && let Some(&ast::RowExpr { items }) = ast.expr_as::<ast::RowExpr>(compared.operand)
                 && ast.expr_list(items).len() == row.len()
             {
                 for ((&item, &value), column) in
@@ -4737,13 +4793,19 @@ impl Binder<'_> {
     /// The value of a whole number written in the query, or of one with a minus in front, once it
     /// is bound to the constant it reads as.
     fn integer_literal(&self, ast: &Ast, written: ast::ExprRef, bound: ExprRef) -> Option<i128> {
-        let text = match ast.expr(written) {
-            ast::Expr::Literal { kind: LiteralKind::Number, text } => text,
-            ast::Expr::Unary { op: UnaryOp::Negate, operand } => match ast.expr(operand) {
-                ast::Expr::Literal { kind: LiteralKind::Number, text } => text,
-                _ => return None,
-            },
-            _ => return None,
+        let node = ast.expression(written);
+        let text = if let Some(&ast::LiteralExpr { kind: LiteralKind::Number, text }) =
+            node.downcast_ref::<ast::LiteralExpr>()
+        {
+            text
+        } else if let Some(&ast::UnaryExpr { op: UnaryOp::Negate, operand }) =
+            node.downcast_ref::<ast::UnaryExpr>()
+            && let Some(&ast::LiteralExpr { kind: LiteralKind::Number, text }) =
+                ast.expr_as::<ast::LiteralExpr>(operand)
+        {
+            text
+        } else {
+            return None;
         };
         if !ast.string(text).bytes().all(|byte| byte.is_ascii_digit() || byte == b'_') {
             return None;
@@ -5052,7 +5114,10 @@ impl Binder<'_> {
             if let Some(value) = self.read_literal(ast, written, brew_pgtypes::oid::BOOL) {
                 return Ok(self.cast_to(value?, &LogicalType::Boolean));
             }
-            if !matches!(ast.expr(written), ast::Expr::Literal { kind: LiteralKind::String, .. }) {
+            if !matches!(
+                ast.expr_as::<ast::LiteralExpr>(written),
+                Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+            ) {
                 let name = brew_pgtypes::format_type(brew_pgtypes::pg_type(&ty).oid);
                 return Err(Error::binder(format!(
                     "argument of {what} must be type boolean, not type {name}"
@@ -5121,8 +5186,10 @@ impl Binder<'_> {
         let mut types = Vec::with_capacity(bound.len());
         for (&written, &expr) in written.iter().zip(bound.iter()) {
             let ty = self.plan().expr_type(expr);
-            let literal =
-                matches!(ast.expr(written), ast::Expr::Literal { kind: LiteralKind::String, .. });
+            let literal = matches!(
+                ast.expr_as::<ast::LiteralExpr>(written),
+                Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+            );
             if literal || *ty == LogicalType::Null || self.is_placeholder(expr) {
                 types.push(None);
                 continue;
@@ -5311,7 +5378,7 @@ pub(crate) fn first_window(ast: &Ast, expr: ast::ExprRef) -> Option<ast::ExprRef
     if expr == NONE {
         return None;
     }
-    if matches!(ast.expr(expr), ast::Expr::Window { .. }) || ast.within_group_over(expr) {
+    if ast.is_expr::<ast::WindowExpr>(expr) || ast.within_group_over(expr) {
         return Some(expr);
     }
     ast.children(expr).into_iter().find_map(|child| first_window(ast, child))
@@ -5329,63 +5396,35 @@ pub(crate) fn first_aggregate(
     }
     let first = |expr| first_aggregate(ast, expr, user);
     let any = |items: &[ast::ExprRef]| items.iter().find_map(|&item| first(item));
-    match ast.expr(expr) {
-        ast::Expr::Star { .. }
-        | ast::Expr::Columns { .. }
-        | ast::Expr::Column { .. }
-        | ast::Expr::Positional { .. }
-        | ast::Expr::Literal { .. }
-        | ast::Expr::Parameter { .. }
-        | ast::Expr::Default => None,
-        ast::Expr::Fields { record } => first(record),
-        ast::Expr::Unary { operand, .. } => first(operand),
-        ast::Expr::Binary { left, right, .. } => first(left).or_else(|| first(right)),
-        ast::Expr::Function { name, args, .. } => {
-            let written = ast.name(name).last().unwrap_or_default();
-            let aggregate = kind_of(written) == Some(FunctionKind::Aggregate)
-                || brew_catalog::same_name(written, "every")
-                || ast.within_group(expr).is_some()
-                || crate::bind::macros::aggregates(written)
-                || user(written);
-            if aggregate { Some(expr) } else { any(ast.expr_list(args)) }
-        }
-        ast::Expr::Cast { operand, .. } => first(operand),
-        ast::Expr::Case { operand, arms, otherwise } => first(operand)
-            .or_else(|| {
-                ast.arm_list(arms)
-                    .iter()
-                    .find_map(|arm| first(arm.when).or_else(|| first(arm.then)))
-            })
-            .or_else(|| first(otherwise)),
-        ast::Expr::Between { operand, low, high, .. } => {
-            first(operand).or_else(|| first(low)).or_else(|| first(high))
-        }
-        ast::Expr::In { operand, list, .. } => first(operand).or_else(|| any(ast.expr_list(list))),
-        ast::Expr::InSubquery { operand, .. } => first(operand),
-        ast::Expr::QuantifiedSubquery { operand, .. } => first(operand),
-        ast::Expr::QuantifiedArray { operand, array, .. } => {
-            first(operand).or_else(|| first(array))
-        }
-        ast::Expr::Lambda { body, .. } => first(body),
-        ast::Expr::Row { items }
-        | ast::Expr::List { items }
-        | ast::Expr::Struct { values: items, .. } => any(ast.expr_list(items)),
-        // A window call is not an aggregate and is evaluated after the grouping rather than by it,
-        // but what it is given to read can be one: `sum(count(x)) OVER ()` aggregates the block.
-        // The partition and the order keys count for the same reason.
-        ast::Expr::Window { args, spec, order, .. } => {
-            let held = ast.window(spec);
-            any(ast.expr_list(args))
-                .or_else(|| ast.order_list(order).iter().find_map(|item| first(item.expr)))
-                .or_else(|| any(ast.expr_list(held.partition)))
-                .or_else(|| ast.order_list(held.order).iter().find_map(|item| first(item.expr)))
-        }
-        // A subquery has its own aggregation and does not make the outer block aggregate.
-        ast::Expr::Subquery { .. } | ast::Expr::Exists { .. } | ast::Expr::MultiAssign { .. } => {
-            None
-        }
-        ast::Expr::Extension(_) => any(&ast.children(expr)),
+    let node = ast.expression(expr);
+    if let Some(&ast::FunctionExpr { name, args, .. }) = node.downcast_ref::<ast::FunctionExpr>() {
+        let written = ast.name(name).last().unwrap_or_default();
+        let aggregate = kind_of(written) == Some(FunctionKind::Aggregate)
+            || brew_catalog::same_name(written, "every")
+            || ast.within_group(expr).is_some()
+            || crate::bind::macros::aggregates(written)
+            || user(written);
+        return if aggregate { Some(expr) } else { any(ast.expr_list(args)) };
     }
+    // A window call is not an aggregate and is evaluated after the grouping rather than by it,
+    // but what it is given to read can be one: `sum(count(x)) OVER ()` aggregates the block.
+    // The partition and the order keys count for the same reason.
+    if let Some(&ast::WindowExpr { args, spec, order, .. }) = node.downcast_ref::<ast::WindowExpr>()
+    {
+        let held = ast.window(spec);
+        return any(ast.expr_list(args))
+            .or_else(|| ast.order_list(order).iter().find_map(|item| first(item.expr)))
+            .or_else(|| any(ast.expr_list(held.partition)))
+            .or_else(|| ast.order_list(held.order).iter().find_map(|item| first(item.expr)));
+    }
+    // A subquery has its own aggregation and does not make the outer block aggregate.
+    if node.is::<ast::SubqueryExpr>()
+        || node.is::<ast::ExistsExpr>()
+        || node.is::<ast::MultiAssignExpr>()
+    {
+        return None;
+    }
+    any(&ast.children(expr))
 }
 
 /// Refuses a cast between two structs that share no field name, anywhere down the two types.
@@ -5467,315 +5506,299 @@ fn named_filter(ast: &Ast, filter: ast::ExprRef, semantics: Semantics) -> String
 /// under test in `crates/brew/tests/clickbench.rs`, which compares the whole result of all forty
 /// three against the answers duckdb gives for the same file.
 pub(crate) fn describe(ast: &Ast, expr: ast::ExprRef, semantics: Semantics) -> String {
-    match ast.expr(expr) {
-        ast::Expr::Star { qualifier, .. } => {
-            if qualifier.is_empty() {
-                "*".to_string()
-            } else {
-                format!("{}.*", ast.name_text(qualifier))
-            }
-        }
-        // A column inside an expression keeps every part it was written with, so `a.i + 1` is
-        // named `(a.i + 1)`. A column on its own is named by its last part, which the caller sees
-        // to before it gets here.
-        ast::Expr::Column { name } => ast.name(name).map(quoted).collect::<Vec<_>>().join("."),
-        ast::Expr::Columns { .. } | ast::Expr::Positional { .. } | ast::Expr::Fields { .. } => {
-            brew_parser::deparse::expression(ast, expr)
-        }
-        // The deparser is the answer for a window and not an approximation of one. Every other
-        // shape here is written out again because the name DuckDB gives it is not quite what its
-        // own deparser would write, and a window is the one where the two agree.
-        ast::Expr::Window { .. } => brew_parser::deparse::expression(ast, expr),
-        ast::Expr::Literal { kind, text } => match kind {
+    let node = ast.expression(expr);
+    if let Some(&ast::StarExpr { qualifier, .. }) = node.downcast_ref::<ast::StarExpr>() {
+        return if qualifier.is_empty() {
+            "*".to_string()
+        } else {
+            format!("{}.*", ast.name_text(qualifier))
+        };
+    }
+    // A column inside an expression keeps every part it was written with, so `a.i + 1` is
+    // named `(a.i + 1)`. A column on its own is named by its last part, which the caller sees
+    // to before it gets here.
+    if let Some(&ast::ColumnExpr { name }) = node.downcast_ref::<ast::ColumnExpr>() {
+        return ast.name(name).map(quoted).collect::<Vec<_>>().join(".");
+    }
+    if node.is::<ast::ColumnsExpr>()
+        || node.is::<ast::PositionalExpr>()
+        || node.is::<ast::FieldsExpr>()
+        || node.is::<ast::WindowExpr>()
+    {
+        return brew_parser::deparse::expression(ast, expr);
+    }
+    if let Some(&ast::LiteralExpr { kind, text }) = node.downcast_ref::<ast::LiteralExpr>() {
+        return match kind {
             LiteralKind::Null => "NULL".to_string(),
             LiteralKind::True => "true".to_string(),
             LiteralKind::False => "false".to_string(),
             LiteralKind::String => format!("'{}'", ast.string(text)),
             LiteralKind::Blob => format!("'{}'::BLOB", ast.string(text)),
             LiteralKind::Number => number_name(ast.string(text)),
-        },
-        // A prefix operator is a function call with the argument in brackets, so `-i` is named
-        // `-(i)` rather than `-i`. A minus in front of a whole number is the exception, because
-        // DuckDB's grammar folds that sign into the number as it reads it: `-1` and `-(1)` are
-        // both named `-1` and `-(-1)` is named `1`. It is whole numbers only and it is the minus
-        // only, so `-(1.5)` is `-(1.5)` and `+1` is `+(1)`.
-        //
-        // The four `IS TRUE` spellings are named after what they mean rather than what was
-        // written, since each of them is a comparison against a boolean that treats null as a
-        // value. `IS UNKNOWN` is `IS NULL` with a word that only makes sense for a boolean, and
-        // the name is the one it shares.
-        ast::Expr::Unary { op, operand } => {
-            let inner = describe(ast, operand, semantics);
-            match op {
-                UnaryOp::Not => format!("(NOT {inner})"),
-                UnaryOp::Negate => match (whole_number(ast, operand), signed(ast, expr, operand)) {
-                    (Some(number), _) => flip(&number),
-                    (None, Some(number)) => number,
-                    (None, None) => format!("-({inner})"),
-                },
-                UnaryOp::Plus => format!("+({inner})"),
-                UnaryOp::BitNot => format!("~({inner})"),
-                UnaryOp::Factorial => format!("factorial({inner})"),
-                UnaryOp::Named(symbol) => format!("{}({inner})", ast.string(symbol)),
-                UnaryOp::IsNull => format!("({inner} IS NULL)"),
-                UnaryOp::IsNotNull => format!("({inner} IS NOT NULL)"),
-                UnaryOp::IsTrue => format!("(CAST({inner} AS BOOLEAN) IS NOT DISTINCT FROM true)"),
-                UnaryOp::IsNotTrue => format!("(CAST({inner} AS BOOLEAN) IS DISTINCT FROM true)"),
-                UnaryOp::IsFalse => {
-                    format!("(CAST({inner} AS BOOLEAN) IS NOT DISTINCT FROM false)")
-                }
-                UnaryOp::IsNotFalse => format!("(CAST({inner} AS BOOLEAN) IS DISTINCT FROM false)"),
-                UnaryOp::IsUnknown => format!("({inner} IS NULL)"),
-                UnaryOp::IsNotUnknown => format!("({inner} IS NOT NULL)"),
-            }
-        }
-        // Most binary operators are named as they were written, in brackets. The ones that are
-        // not are the ones that resolve to a function with a different name, and a name that says
-        // the operator where DuckDB says the function is a name a client keys a row by and does
-        // not find.
-        ast::Expr::Binary { op, left, right } => {
-            let right_written = right;
-            let (left, right) = (describe(ast, left, semantics), describe(ast, right, semantics));
-            match op {
-                BinaryOp::Regex => regex_name(&left, &right, false, false, semantics),
-                BinaryOp::NotRegex => regex_name(&left, &right, false, true, semantics),
-                BinaryOp::RegexInsensitive => regex_name(&left, &right, true, false, semantics),
-                BinaryOp::NotRegexInsensitive => regex_name(&left, &right, true, true, semantics),
-                BinaryOp::SimilarTo => format!("regexp_full_match({left}, {right})"),
-                BinaryOp::NotSimilarTo => format!("(NOT regexp_full_match({left}, {right}))"),
-                // The one operator DuckDB names with no brackets around it at all, with the name of
-                // the collation as one identifier however it was written.
-                BinaryOp::Collate => {
-                    match crate::bind::collation::written_collation(ast, right_written) {
-                        Some(name) if semantics.collations() == Collations::Pin => {
-                            format!("{left} COLLATE {}", quoted(&name))
-                        }
-                        _ => format!("{left} COLLATE {right}"),
-                    }
-                }
-                BinaryOp::Divide if semantics.integer_division() => {
-                    format!("({left} // {right})")
-                }
-                _ => format!("({left} {} {right})", name_spelling(ast, op)),
-            }
-        }
-        ast::Expr::Function { name, args, distinct, filter } => {
-            let written = ast.name(name).last().unwrap_or_default();
-            // `count(t.*)` is not `count(*)` and keeps the name it was written with.
-            let starred = ast.expr_list(args).iter().any(|&arg| {
-                matches!(ast.expr(arg), ast::Expr::Star { qualifier, .. } if qualifier.is_empty())
-            });
-            // `count()` with nothing in it is named after the function it really is, the same way
-            // `count(*)` is, and it is the one spelling of the three that does not survive as
-            // written.
-            let empty = ast.expr_list(args).is_empty();
-            // A call that hands out its state says so after everything else it was written with.
-            let exported = if ast.exports_state(expr) { " EXPORT_STATE" } else { "" };
-            if (starred || empty) && brew_catalog::same_name(written, "count") {
-                return format!("count_star(){}{exported}", named_filter(ast, filter, semantics));
-            }
-            if let Some(name) = subscript_name(ast, expr, written, args, semantics) {
-                return name;
-            }
-            // The name goes to lower case, which is the one place a spelling from the query is not
-            // kept. DuckDB's parser folds a function name as it reads it and the name it prints
-            // here is the folded one, so `SELECT SUM(x)` comes back as a column called `sum(x)`.
-            // A column name is not folded, because that one comes from the catalog rather than
-            // from the query, which is why `output_name` asks the scope first and only falls
-            // through to here.
-            // `COALESCE` is the exception, and it is one because it is not a function name upstream.
-            // It is an operator there, so there was nothing for the parser to fold and the name it
-            // prints is the operator's own spelling: `coalesce(NULL, 1)` and `ifnull(NULL, 1)` both
-            // come back as a column called `COALESCE(NULL, 1)`.
-            let name = if brew_catalog::same_name(written, "coalesce") {
-                "COALESCE".to_string()
-            } else if brew_catalog::same_name(written, "try") {
-                "TRY".to_string()
-            } else {
-                quoted(&written.to_ascii_lowercase())
-            };
-            // `DISTINCT` is part of the name because it is part of what was computed.
-            // `count(UserID)` and `count(DISTINCT UserID)` are two different answers and a result
-            // that called them both the first one would be reporting the wrong one.
-            let word = if distinct { "DISTINCT " } else { "" };
-            let (list, named) = ast.written_args(expr, args);
-            let mut arguments: Vec<String> =
-                list.iter().map(|&arg| describe(ast, arg, semantics)).collect();
-            for target in named {
-                let value = describe(ast, target.expr, semantics);
-                arguments.push(format!("{} := {value}", quoted(ast.string(target.alias))));
-            }
-            // An `ORDER BY` inside the call is part of the name whether or not the aggregate reads
-            // it, so `sum(x ORDER BY y)` keeps it too.
-            let sorted: Vec<String> = ast
-                .aggregate_order(expr)
-                .iter()
-                .map(|item| {
-                    let mut key = describe(ast, item.expr, semantics);
-                    match item.order {
-                        ast::Order::Unstated => {}
-                        ast::Order::Ascending => key += " ASC",
-                        ast::Order::Descending => key += " DESC",
-                        ast::Order::Using { operator, .. } => {
-                            key += " USING ";
-                            key += ast.string(operator);
-                        }
-                    }
-                    key += match item.nulls {
-                        ast::Nulls::Unstated => "",
-                        ast::Nulls::First => " NULLS FIRST",
-                        ast::Nulls::Last => " NULLS LAST",
-                    };
-                    key
-                })
-                .collect();
-            let sorted = if sorted.is_empty() {
-                String::new()
-            } else {
-                format!(" ORDER BY {}", sorted.join(", "))
-            };
-            format!(
-                "{name}({word}{}{sorted}){}{exported}",
-                arguments.join(", "),
-                named_filter(ast, filter, semantics)
-            )
-        }
-        ast::Expr::Cast { operand, ty, try_cast } => {
-            let word = if try_cast { "TRY_CAST" } else { "CAST" };
-            // The type is named the way the grammar leaves it: a keyword type such as `int` or
-            // `numeric(4,1)` comes back under its one name, `INTEGER` and `DECIMAL(4, 1)`, and a
-            // name the grammar has no rule for, `tinyint` or `double`, keeps its spelling.
-            let ty = brew_parser::deparse::typename(ast.string(ty));
-            format!("{word}({} AS {ty})", describe(ast, operand, semantics))
-        }
-        // A CASE is named as the searched form it becomes, whichever form was written, with every
-        // condition and every result in brackets of their own and the `ELSE` without them. A
-        // missing `ELSE` is named `ELSE NULL`, since that is what it means. The two spaces after
-        // the word are DuckDB's: the operand of a simple CASE would go in that gap and a searched
-        // one has nothing to put there, and a simple CASE is a searched one by the time it is
-        // named, so the gap is always empty.
-        ast::Expr::Case { operand, arms, otherwise } => {
-            let mut text = "CASE ".to_string();
-            for arm in ast.arm_list(arms) {
-                let when = if operand == NONE {
-                    describe(ast, arm.when, semantics)
-                } else {
-                    format!(
-                        "({} = {})",
-                        describe(ast, operand, semantics),
-                        describe(ast, arm.when, semantics)
-                    )
-                };
-                text.push_str(&format!(
-                    " WHEN ({when}) THEN ({})",
-                    describe(ast, arm.then, semantics)
-                ));
-            }
-            let fallback = if otherwise == NONE {
-                "NULL".to_string()
-            } else {
-                describe(ast, otherwise, semantics)
-            };
-            format!("{text} ELSE {fallback} END")
-        }
-        // A negated BETWEEN and a negated IN are named as the negation of the one that is not,
-        // because that is what each of them is once it is bound.
-        ast::Expr::Between { operand, low, high, negated } => {
-            let text = format!(
-                "({} BETWEEN {} AND {})",
-                describe(ast, operand, semantics),
-                describe(ast, low, semantics),
-                describe(ast, high, semantics)
-            );
-            if negated { format!("(NOT {text})") } else { text }
-        }
-        ast::Expr::In { operand, list, negated } => {
-            let items: Vec<String> =
-                ast.expr_list(list).iter().map(|&item| describe(ast, item, semantics)).collect();
-            let text = format!("({} IN ({}))", describe(ast, operand, semantics), items.join(", "));
-            if negated { format!("(NOT {text})") } else { text }
-        }
-        ast::Expr::InSubquery { operand, query, negated } => {
-            let any = format!(
-                "({} = ANY({}))",
-                describe(ast, operand, semantics),
-                brew_parser::deparse::query(ast, query)
-            );
-            if negated { format!("(NOT {any})") } else { any }
-        }
-        ast::Expr::QuantifiedSubquery { operand, op, query, all } => {
-            let op = if all { negate_binary_comparison(op) } else { op };
-            let any = format!(
-                "({} {} ANY({}))",
-                describe(ast, operand, semantics),
-                name_spelling(ast, op),
-                brew_parser::deparse::query(ast, query)
-            );
-            if all { format!("(NOT {any})") } else { any }
-        }
-        ast::Expr::QuantifiedArray { operand, op, array, all } => {
-            format!(
-                "({} {} {}({}))",
-                describe(ast, operand, semantics),
-                name_spelling(ast, op),
-                if all { "ALL" } else { "ANY" },
-                describe(ast, array, semantics)
-            )
-        }
-        // The parameters keep the case they were written in, which is what the pin prints even though
-        // the body finds them without it.
-        ast::Expr::Lambda { params, body } => {
-            let params: Vec<String> = ast.name(params).map(quoted).collect();
-            format!("(lambda {}: {})", params.join(", "), describe(ast, body, semantics))
-        }
-        // `row` is a keyword and a function of that name, so DuckDB quotes it in the name to say
-        // which of the two it means.
-        ast::Expr::Row { items } => {
-            let items: Vec<String> =
-                ast.expr_list(items).iter().map(|&item| describe(ast, item, semantics)).collect();
-            format!("\"row\"({})", items.join(", "))
-        }
-        // DuckDB names a bracketed list after the function it is sugar for, so `SELECT [1, 2]`
-        // comes back as a column called `list_value(1, 2)`. It used to qualify that name with the
-        // schema and print `main.list_value(1, 2)`, which is what the reference binary said until
-        // this project pinned one at the historical fixture commit.
-        ast::Expr::List { items } => {
-            let items: Vec<String> =
-                ast.expr_list(items).iter().map(|&item| describe(ast, item, semantics)).collect();
-            // `ARRAY[1, 2]` keeps the spelling it was written with, in brackets, and what is inside
-            // it is named the usual way, so `ARRAY[[1]]` is `(ARRAY[list_value(1)])`.
-            if ast.written_as_array(expr) {
-                format!("(ARRAY[{}])", items.join(", "))
-            } else {
-                format!("list_value({})", items.join(", "))
-            }
-        }
-        // And a braced struct after `struct_pack`, with every field passed by name.
-        ast::Expr::Struct { names, values } => {
-            let fields: Vec<String> = ast
-                .name(names)
-                .zip(ast.expr_list(values))
-                .map(|(name, &value)| {
-                    format!("{} := {}", quoted(name), describe(ast, value, semantics))
-                })
-                .collect();
-            format!("struct_pack({})", fields.join(", "))
-        }
-        // DuckDB names the column after the parameter, so `SELECT ?` comes back as `$1` whatever
-        // the value turns out to be.
-        ast::Expr::Parameter { name } => format!("${}", ast.string(name)),
-        ast::Expr::Default => "DEFAULT".to_string(),
-        ast::Expr::Subquery { array: false, .. } => "subquery".to_string(),
-        ast::Expr::Subquery { query, array: true } => {
-            format!("ARRAY({})", brew_parser::deparse::query(ast, query))
-        }
-        ast::Expr::Exists { query, negated } => {
-            let exists = format!("EXISTS({})", brew_parser::deparse::query(ast, query));
-            if negated { format!("(NOT {exists})") } else { exists }
-        }
-        ast::Expr::MultiAssign { .. } => "subquery".to_string(),
-        ast::Expr::Extension(_) => brew_parser::deparse::expression(ast, expr),
+        };
     }
+    // A prefix operator is a function call with the argument in brackets, so `-i` is named
+    // `-(i)` rather than `-i`. A minus in front of a whole number is the exception, because
+    // DuckDB's grammar folds that sign into the number as it reads it: `-1` and `-(1)` are
+    // both named `-1` and `-(-1)` is named `1`. It is whole numbers only and it is the minus
+    // only, so `-(1.5)` is `-(1.5)` and `+1` is `+(1)`.
+    //
+    // The four `IS TRUE` spellings are named after what they mean rather than what was
+    // written, since each of them is a comparison against a boolean that treats null as a
+    // value. `IS UNKNOWN` is `IS NULL` with a word that only makes sense for a boolean, and
+    // the name is the one it shares.
+    if let Some(&ast::UnaryExpr { op, operand }) = node.downcast_ref::<ast::UnaryExpr>() {
+        let inner = describe(ast, operand, semantics);
+        return match op {
+            UnaryOp::Not => format!("(NOT {inner})"),
+            UnaryOp::Negate => match (whole_number(ast, operand), signed(ast, expr, operand)) {
+                (Some(number), _) => flip(&number),
+                (None, Some(number)) => number,
+                (None, None) => format!("-({inner})"),
+            },
+            UnaryOp::Plus => format!("+({inner})"),
+            UnaryOp::BitNot => format!("~({inner})"),
+            UnaryOp::Factorial => format!("factorial({inner})"),
+            UnaryOp::Named(symbol) => format!("{}({inner})", ast.string(symbol)),
+            UnaryOp::IsNull => format!("({inner} IS NULL)"),
+            UnaryOp::IsNotNull => format!("({inner} IS NOT NULL)"),
+            UnaryOp::IsTrue => format!("(CAST({inner} AS BOOLEAN) IS NOT DISTINCT FROM true)"),
+            UnaryOp::IsNotTrue => format!("(CAST({inner} AS BOOLEAN) IS DISTINCT FROM true)"),
+            UnaryOp::IsFalse => {
+                format!("(CAST({inner} AS BOOLEAN) IS NOT DISTINCT FROM false)")
+            }
+            UnaryOp::IsNotFalse => format!("(CAST({inner} AS BOOLEAN) IS DISTINCT FROM false)"),
+            UnaryOp::IsUnknown => format!("({inner} IS NULL)"),
+            UnaryOp::IsNotUnknown => format!("({inner} IS NOT NULL)"),
+        };
+    }
+    // Most binary operators are named as they were written, in brackets. The ones that are
+    // not are the ones that resolve to a function with a different name, and a name that says
+    // the operator where DuckDB says the function is a name a client keys a row by and does
+    // not find.
+    if let Some(&ast::BinaryExpr { op, left, right }) = node.downcast_ref::<ast::BinaryExpr>() {
+        let right_written = right;
+        let (left, right) = (describe(ast, left, semantics), describe(ast, right, semantics));
+        return match op {
+            BinaryOp::Regex => regex_name(&left, &right, false, false, semantics),
+            BinaryOp::NotRegex => regex_name(&left, &right, false, true, semantics),
+            BinaryOp::RegexInsensitive => regex_name(&left, &right, true, false, semantics),
+            BinaryOp::NotRegexInsensitive => regex_name(&left, &right, true, true, semantics),
+            BinaryOp::SimilarTo => format!("regexp_full_match({left}, {right})"),
+            BinaryOp::NotSimilarTo => format!("(NOT regexp_full_match({left}, {right}))"),
+            // The one operator DuckDB names with no brackets around it at all, with the name of
+            // the collation as one identifier however it was written.
+            BinaryOp::Collate => {
+                match crate::bind::collation::written_collation(ast, right_written) {
+                    Some(name) if semantics.collations() == Collations::Pin => {
+                        format!("{left} COLLATE {}", quoted(&name))
+                    }
+                    _ => format!("{left} COLLATE {right}"),
+                }
+            }
+            BinaryOp::Divide if semantics.integer_division() => {
+                format!("({left} // {right})")
+            }
+            _ => format!("({left} {} {right})", name_spelling(ast, op)),
+        };
+    }
+    if let Some(&ast::FunctionExpr { name, args, distinct, filter }) =
+        node.downcast_ref::<ast::FunctionExpr>()
+    {
+        let written = ast.name(name).last().unwrap_or_default();
+        // `count(t.*)` is not `count(*)` and keeps the name it was written with.
+        let starred = ast.expr_list(args).iter().any(|&arg| {
+            matches!(ast.expr_as::<ast::StarExpr>(arg), Some(&ast::StarExpr { qualifier, .. }) if qualifier.is_empty())
+        });
+        // `count()` with nothing in it is named after the function it really is, the same way
+        // `count(*)` is, and it is the one spelling of the three that does not survive as
+        // written.
+        let empty = ast.expr_list(args).is_empty();
+        // A call that hands out its state says so after everything else it was written with.
+        let exported = if ast.exports_state(expr) { " EXPORT_STATE" } else { "" };
+        if (starred || empty) && brew_catalog::same_name(written, "count") {
+            return format!("count_star(){}{exported}", named_filter(ast, filter, semantics));
+        }
+        if let Some(name) = subscript_name(ast, expr, written, args, semantics) {
+            return name;
+        }
+        let name = if brew_catalog::same_name(written, "coalesce") {
+            "COALESCE".to_string()
+        } else if brew_catalog::same_name(written, "try") {
+            "TRY".to_string()
+        } else {
+            quoted(&written.to_ascii_lowercase())
+        };
+        let word = if distinct { "DISTINCT " } else { "" };
+        let (list, named) = ast.written_args(expr, args);
+        let mut arguments: Vec<String> =
+            list.iter().map(|&arg| describe(ast, arg, semantics)).collect();
+        for target in named {
+            let value = describe(ast, target.expr, semantics);
+            arguments.push(format!("{} := {value}", quoted(ast.string(target.alias))));
+        }
+        let sorted: Vec<String> = ast
+            .aggregate_order(expr)
+            .iter()
+            .map(|item| {
+                let mut key = describe(ast, item.expr, semantics);
+                match item.order {
+                    ast::Order::Unstated => {}
+                    ast::Order::Ascending => key += " ASC",
+                    ast::Order::Descending => key += " DESC",
+                    ast::Order::Using { operator, .. } => {
+                        key += " USING ";
+                        key += ast.string(operator);
+                    }
+                }
+                key += match item.nulls {
+                    ast::Nulls::Unstated => "",
+                    ast::Nulls::First => " NULLS FIRST",
+                    ast::Nulls::Last => " NULLS LAST",
+                };
+                key
+            })
+            .collect();
+        let sorted = if sorted.is_empty() {
+            String::new()
+        } else {
+            format!(" ORDER BY {}", sorted.join(", "))
+        };
+        return format!(
+            "{name}({word}{}{sorted}){}{exported}",
+            arguments.join(", "),
+            named_filter(ast, filter, semantics)
+        );
+    }
+    if let Some(&ast::CastExpr { operand, ty, try_cast }) = node.downcast_ref::<ast::CastExpr>() {
+        let word = if try_cast { "TRY_CAST" } else { "CAST" };
+        let ty = brew_parser::deparse::typename(ast.string(ty));
+        return format!("{word}({} AS {ty})", describe(ast, operand, semantics));
+    }
+    if let Some(&ast::CaseExpr { operand, arms, otherwise }) = node.downcast_ref::<ast::CaseExpr>()
+    {
+        let mut text = "CASE ".to_string();
+        for arm in ast.arm_list(arms) {
+            let when = if operand == NONE {
+                describe(ast, arm.when, semantics)
+            } else {
+                format!(
+                    "({} = {})",
+                    describe(ast, operand, semantics),
+                    describe(ast, arm.when, semantics)
+                )
+            };
+            text.push_str(&format!(
+                " WHEN ({when}) THEN ({})",
+                describe(ast, arm.then, semantics)
+            ));
+        }
+        let fallback = if otherwise == NONE {
+            "NULL".to_string()
+        } else {
+            describe(ast, otherwise, semantics)
+        };
+        return format!("{text} ELSE {fallback} END");
+    }
+    if let Some(&ast::BetweenExpr { operand, low, high, negated }) =
+        node.downcast_ref::<ast::BetweenExpr>()
+    {
+        let text = format!(
+            "({} BETWEEN {} AND {})",
+            describe(ast, operand, semantics),
+            describe(ast, low, semantics),
+            describe(ast, high, semantics)
+        );
+        return if negated { format!("(NOT {text})") } else { text };
+    }
+    if let Some(&ast::InExpr { operand, list, negated }) = node.downcast_ref::<ast::InExpr>() {
+        let items: Vec<String> =
+            ast.expr_list(list).iter().map(|&item| describe(ast, item, semantics)).collect();
+        let text = format!("({} IN ({}))", describe(ast, operand, semantics), items.join(", "));
+        return if negated { format!("(NOT {text})") } else { text };
+    }
+    if let Some(&ast::InSubqueryExpr { operand, query, negated }) =
+        node.downcast_ref::<ast::InSubqueryExpr>()
+    {
+        let any = format!(
+            "({} = ANY({}))",
+            describe(ast, operand, semantics),
+            brew_parser::deparse::query(ast, query)
+        );
+        return if negated { format!("(NOT {any})") } else { any };
+    }
+    if let Some(&ast::QuantifiedSubqueryExpr { operand, op, query, all }) =
+        node.downcast_ref::<ast::QuantifiedSubqueryExpr>()
+    {
+        let op = if all { negate_binary_comparison(op) } else { op };
+        let any = format!(
+            "({} {} ANY({}))",
+            describe(ast, operand, semantics),
+            name_spelling(ast, op),
+            brew_parser::deparse::query(ast, query)
+        );
+        return if all { format!("(NOT {any})") } else { any };
+    }
+    if let Some(&ast::QuantifiedArrayExpr { operand, op, array, all }) =
+        node.downcast_ref::<ast::QuantifiedArrayExpr>()
+    {
+        return format!(
+            "({} {} {}({}))",
+            describe(ast, operand, semantics),
+            name_spelling(ast, op),
+            if all { "ALL" } else { "ANY" },
+            describe(ast, array, semantics)
+        );
+    }
+    if let Some(&ast::LambdaExpr { params, body }) = node.downcast_ref::<ast::LambdaExpr>() {
+        let params: Vec<String> = ast.name(params).map(quoted).collect();
+        return format!("(lambda {}: {})", params.join(", "), describe(ast, body, semantics));
+    }
+    if let Some(&ast::RowExpr { items }) = node.downcast_ref::<ast::RowExpr>() {
+        let items: Vec<String> =
+            ast.expr_list(items).iter().map(|&item| describe(ast, item, semantics)).collect();
+        return format!("\"row\"({})", items.join(", "));
+    }
+    if let Some(&ast::ListExpr { items }) = node.downcast_ref::<ast::ListExpr>() {
+        let items: Vec<String> =
+            ast.expr_list(items).iter().map(|&item| describe(ast, item, semantics)).collect();
+        return if ast.written_as_array(expr) {
+            format!("(ARRAY[{}])", items.join(", "))
+        } else {
+            format!("list_value({})", items.join(", "))
+        };
+    }
+    if let Some(&ast::StructExpr { names, values }) = node.downcast_ref::<ast::StructExpr>() {
+        let fields: Vec<String> = ast
+            .name(names)
+            .zip(ast.expr_list(values))
+            .map(|(name, &value)| {
+                format!("{} := {}", quoted(name), describe(ast, value, semantics))
+            })
+            .collect();
+        return format!("struct_pack({})", fields.join(", "));
+    }
+    if let Some(&ast::ParameterExpr { name }) = node.downcast_ref::<ast::ParameterExpr>() {
+        return format!("${}", ast.string(name));
+    }
+    if node.is::<ast::DefaultExpr>() {
+        return "DEFAULT".to_string();
+    }
+    if let Some(&ast::SubqueryExpr { query, array }) = node.downcast_ref::<ast::SubqueryExpr>() {
+        return if array {
+            format!("ARRAY({})", brew_parser::deparse::query(ast, query))
+        } else {
+            "subquery".to_string()
+        };
+    }
+    if let Some(&ast::ExistsExpr { query, negated }) = node.downcast_ref::<ast::ExistsExpr>() {
+        let exists = format!("EXISTS({})", brew_parser::deparse::query(ast, query));
+        return if negated { format!("(NOT {exists})") } else { exists };
+    }
+    if node.is::<ast::MultiAssignExpr>() {
+        return "subquery".to_string();
+    }
+    brew_parser::deparse::expression(ast, expr)
 }
 
 /// The type a comparison of these two happens in.
@@ -5983,16 +6006,19 @@ fn integer_as(value: i128, ty: &LogicalType) -> Option<Value> {
 /// a sign joins the number it precedes and a `+` never does. A number with a point in it is not
 /// one of these, so `-(1.5)` keeps its brackets where `-(1)` loses them.
 fn whole_number(ast: &Ast, expr: ast::ExprRef) -> Option<String> {
-    match ast.expr(expr) {
-        ast::Expr::Literal { kind: LiteralKind::Number, text } => {
-            let text = ast.string(text);
-            text.bytes().all(|byte| byte.is_ascii_digit()).then(|| text.to_string())
-        }
-        ast::Expr::Unary { op: UnaryOp::Negate, operand } => {
-            whole_number(ast, operand).map(|number| flip(&number))
-        }
-        _ => None,
+    let node = ast.expression(expr);
+    if let Some(&ast::LiteralExpr { kind: LiteralKind::Number, text }) =
+        node.downcast_ref::<ast::LiteralExpr>()
+    {
+        let text = ast.string(text);
+        return text.bytes().all(|byte| byte.is_ascii_digit()).then(|| text.to_string());
     }
+    if let Some(&ast::UnaryExpr { op: UnaryOp::Negate, operand }) =
+        node.downcast_ref::<ast::UnaryExpr>()
+    {
+        return whole_number(ast, operand).map(|number| flip(&number));
+    }
+    None
 }
 
 /// The name of `x[i]` or `x[a:b]`, which the pin keeps in the brackets it was written in, where
@@ -6065,15 +6091,20 @@ fn number_name(text: &str) -> String {
 /// around what they cover: the operand of `-(1.5)` is wider than its own text, and the minus of
 /// `-(-1.5)` ends after its operand does, which is why that one is named `-(-1.5)`.
 fn signed(ast: &Ast, negation: ast::ExprRef, operand: ast::ExprRef) -> Option<String> {
-    let ast::Expr::Literal { kind: LiteralKind::Number, text } = ast.expr(operand) else {
+    let Some(&ast::LiteralExpr { kind: LiteralKind::Number, text }) =
+        ast.expr_as::<ast::LiteralExpr>(operand)
+    else {
         return None;
     };
     let (inner, outer) = (ast.expr_span(operand), ast.expr_span(negation));
     let written = ast.string(text).len() as u32;
     let bracketed = inner.end - inner.start > written;
     let doubled = outer.end == inner.end
-        && ast.exprs.iter().any(|held| {
-            matches!(held, ast::Expr::Unary { op: UnaryOp::Negate, operand } if *operand == negation)
+        && ast.expr_refs().any(|held| {
+            matches!(
+                ast.expr_as::<ast::UnaryExpr>(held),
+                Some(&ast::UnaryExpr { op: UnaryOp::Negate, operand }) if operand == negation
+            )
         });
     if bracketed || doubled {
         return None;
@@ -6606,37 +6637,53 @@ fn number_cast_can_fail(from: &LogicalType, to: &LogicalType) -> bool {
 }
 
 pub(crate) fn postgres_type_name(ast: &Ast, arg: ast::ExprRef, ty: &LogicalType) -> String {
-    match ast.expr(arg) {
-        ast::Expr::Literal { kind: LiteralKind::String, .. } => "unknown".into(),
-        _ if *ty == LogicalType::Null => "unknown".into(),
-        _ => brew_pgtypes::format_type(brew_pgtypes::pg_type(ty).oid).into_owned(),
+    if matches!(
+        ast.expr_as::<ast::LiteralExpr>(arg),
+        Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+    ) || *ty == LogicalType::Null
+    {
+        "unknown".into()
+    } else {
+        brew_pgtypes::format_type(brew_pgtypes::pg_type(ty).oid).into_owned()
     }
 }
 
 /// An argument's type the way the pin's messages spell it, which names a string written in the
 /// query `STRING_LITERAL`, a whole number written in it `INTEGER_LITERAL` and a null `"NULL"`.
 fn spelled_type(ast: &Ast, arg: ast::ExprRef, ty: &LogicalType) -> String {
-    match ast.expr(arg) {
-        ast::Expr::Literal { kind: LiteralKind::String, .. } => "STRING_LITERAL".to_string(),
-        _ if integer_literal(ast, arg) => "INTEGER_LITERAL".to_string(),
-        _ if *ty == LogicalType::Null => "\"NULL\"".to_string(),
-        _ => ty.to_string(),
+    if matches!(
+        ast.expr_as::<ast::LiteralExpr>(arg),
+        Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+    ) {
+        "STRING_LITERAL".to_string()
+    } else if integer_literal(ast, arg) {
+        "INTEGER_LITERAL".to_string()
+    } else if *ty == LogicalType::Null {
+        "\"NULL\"".to_string()
+    } else {
+        ty.to_string()
     }
 }
 
 /// Whether an argument is a whole number written in the query, which the pin keeps as a literal
 /// with no type yet when it looks for an overload, and so is `-3`, which it reads as one number.
 fn integer_literal(ast: &Ast, arg: ast::ExprRef) -> bool {
-    match ast.expr(arg) {
-        ast::Expr::Literal { kind: LiteralKind::Number, text } => {
-            ast.string(text).bytes().all(|byte| byte.is_ascii_digit())
-        }
-        ast::Expr::Unary { op: UnaryOp::Negate, operand } => {
-            matches!(ast.expr(operand), ast::Expr::Literal { kind: LiteralKind::Number, text }
-                if ast.string(text).bytes().all(|byte| byte.is_ascii_digit()))
-        }
-        _ => false,
+    let node = ast.expression(arg);
+    if let Some(&ast::LiteralExpr { kind: LiteralKind::Number, text }) =
+        node.downcast_ref::<ast::LiteralExpr>()
+    {
+        return ast.string(text).bytes().all(|byte| byte.is_ascii_digit());
     }
+    if let Some(&ast::UnaryExpr { op: UnaryOp::Negate, operand }) =
+        node.downcast_ref::<ast::UnaryExpr>()
+    {
+        return matches!(
+            ast.expr_as::<ast::LiteralExpr>(operand),
+            Some(&ast::LiteralExpr { kind: LiteralKind::Number, text })
+                if ast.string(text).bytes().all(|byte| byte.is_ascii_digit())
+        );
+    }
+    false
 }
 
 /// The pin's refusal of a part shortcut given something it has no overload for.
@@ -6733,7 +6780,8 @@ fn replaced_type(ty: &LogicalType, from: &LogicalType, to: &LogicalType) -> Logi
 /// `varchar` and `text`.
 pub(crate) fn written_oid(ast: &Ast, written: ast::ExprRef, ty: &LogicalType) -> Option<u32> {
     let oid = postgres_oid(ty)?;
-    if let ast::Expr::Cast { ty: name, .. } = ast.expr(uncollated(ast, written))
+    if let Some(&ast::CastExpr { ty: name, .. }) =
+        ast.expr_as::<ast::CastExpr>(uncollated(ast, written))
         && let Some(declared) = brew_pgtypes::declared_type(ast.string(name))
         && brew_pgtypes::logical_type(declared.oid).as_ref() == Some(ty)
     {
@@ -6745,7 +6793,9 @@ pub(crate) fn written_oid(ast: &Ast, written: ast::ExprRef, ty: &LogicalType) ->
 /// What a `COLLATE` was written on, through any number of them, since a `COLLATE` keeps the type
 /// and the value of what it is written on.
 pub(crate) fn uncollated(ast: &Ast, mut written: ast::ExprRef) -> ast::ExprRef {
-    while let ast::Expr::Binary { op: BinaryOp::Collate, left, .. } = ast.expr(written) {
+    while let Some(&ast::BinaryExpr { op: BinaryOp::Collate, left, .. }) =
+        ast.expr_as::<ast::BinaryExpr>(written)
+    {
         written = left;
     }
     written
@@ -6777,18 +6827,21 @@ fn reads_string(oid: u32) -> bool {
 /// else in the statement mean the same thing in both.
 fn method_call(ast: &Ast, call: ast::ExprRef) -> Ast {
     let mut copy = ast.clone();
-    let ast::Expr::Function { name, args, distinct, filter } = ast.expr(call) else {
+    let Some(&ast::FunctionExpr { name, args, distinct, filter }) =
+        ast.expr_as::<ast::FunctionExpr>(call)
+    else {
         return copy;
     };
-    copy.exprs
-        .push(ast::Expr::Column { name: ast::Slice { start: name.start, len: name.len - 1 } });
-    copy.expr_spans.push(ast.expr_span(call));
+    let receiver = copy.push_expr(
+        ast::ColumnExpr { name: ast::Slice { start: name.start, len: name.len - 1 } },
+        ast.expr_span(call),
+    );
     let start = copy.expr_lists.len() as u32;
-    copy.expr_lists.push((copy.exprs.len() - 1) as ast::ExprRef);
+    copy.expr_lists.push(receiver);
     copy.expr_lists.extend_from_slice(ast.expr_list(args));
     let args = ast::Slice { start, len: args.len + 1 };
     let name = ast::Slice { start: name.start + name.len - 1, len: 1 };
-    copy.exprs[call as usize] = ast::Expr::Function { name, args, distinct, filter };
+    copy.replace_expr(call, ast::FunctionExpr { name, args, distinct, filter });
     copy
 }
 

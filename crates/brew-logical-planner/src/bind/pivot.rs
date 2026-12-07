@@ -245,14 +245,19 @@ impl Binder<'_> {
         let start = copy.parts.len() as u32;
         copy.parts.push(copy.strings.len() as ast::StrRef);
         copy.strings.push("__pivot_filter".to_string());
-        copy.exprs.push(ast::Expr::Column { name: ast::Slice { start, len: 1 } });
-        copy.expr_spans.push(ast.expr_span(calls[0]));
-        let stand_in = (copy.exprs.len() - 1) as ast::ExprRef;
+        let stand_in = copy.push_expr(
+            ast::ColumnExpr { name: ast::Slice { start, len: 1 } },
+            ast.expr_span(calls[0]),
+        );
         let marker = deparse::expression(&copy, stand_in);
         for &call in &calls {
-            if let ast::Expr::Function { name, args, distinct, .. } = copy.expr(call) {
-                copy.exprs[call as usize] =
-                    ast::Expr::Function { name, args, distinct, filter: stand_in };
+            if let Some(ast::FunctionExpr { name, args, distinct, .. }) =
+                copy.expr_as::<ast::FunctionExpr>(call).copied()
+            {
+                copy.replace_expr(
+                    call,
+                    ast::FunctionExpr { name, args, distinct, filter: stand_in },
+                );
             }
         }
         let templates: Vec<String> =
@@ -303,32 +308,28 @@ impl Binder<'_> {
         expr: ast::ExprRef,
         out: &mut Vec<Option<String>>,
     ) -> Result<()> {
-        match ast.expr(expr) {
-            ast::Expr::Column { name } => {
-                out.push(Some(ast.name(name).last().unwrap_or_default().to_string()));
+        let node = ast.expression(expr);
+        if let Some(col) = node.downcast_ref::<ast::ColumnExpr>() {
+            out.push(Some(ast.name(col.name).last().unwrap_or_default().to_string()));
+        } else if node.is::<ast::StarExpr>() || node.is::<ast::ColumnsExpr>() {
+            return Err(Error::binder("STAR expression is not supported here"));
+        } else if let Some(row) = node.downcast_ref::<ast::RowExpr>() {
+            for &item in ast.expr_list(row.items) {
+                self.pivot_in_values(ast, item, out)?;
             }
-            ast::Expr::Star { .. } | ast::Expr::Columns { .. } => {
-                return Err(Error::binder("STAR expression is not supported here"));
+        } else {
+            if reads_column(ast, expr) {
+                return Err(Error::binder("PIVOT IN list cannot contain column names"));
             }
-            ast::Expr::Row { items } => {
-                for &item in ast.expr_list(items) {
-                    self.pivot_in_values(ast, item, out)?;
-                }
-            }
-            _ => {
-                if reads_column(ast, expr) {
-                    return Err(Error::binder("PIVOT IN list cannot contain column names"));
-                }
-                let bound = self.bind_expr(ast, expr, &Scope::empty())?;
-                let text = self.cast_to(bound, &LogicalType::Varchar);
-                match fold::value_of(self.plan(), text)? {
-                    Some(Value::Varchar(text)) => out.push(Some(text)),
-                    Some(Value::Null) => out.push(None),
-                    _ => {
-                        return Err(Error::binder(
-                            "PIVOT IN list must contain constant expressions",
-                        ));
-                    }
+            let bound = self.bind_expr(ast, expr, &Scope::empty())?;
+            let text = self.cast_to(bound, &LogicalType::Varchar);
+            match fold::value_of(self.plan(), text)? {
+                Some(Value::Varchar(text)) => out.push(Some(text)),
+                Some(Value::Null) => out.push(None),
+                _ => {
+                    return Err(Error::binder(
+                        "PIVOT IN list must contain constant expressions",
+                    ));
                 }
             }
         }
@@ -482,15 +483,16 @@ impl Binder<'_> {
             out.push(Unspread { exprs, columns: listed, alias });
             return Ok(());
         }
-        let picked = match ast.expr(target.expr) {
-            ast::Expr::Star { .. } => Some(self.star_columns(ast, target.expr, scope)?),
-            ast::Expr::Columns { inner, .. }
-                if matches!(ast.expr(inner), ast::Expr::Star { .. }) =>
-            {
-                Some(self.star_columns(ast, inner, scope)?)
+        let picked = if ast.is_expr::<ast::StarExpr>(target.expr) {
+            Some(self.star_columns(ast, target.expr, scope)?)
+        } else if let Some(columns) = ast.expr_as::<ast::ColumnsExpr>(target.expr) {
+            if ast.is_expr::<ast::StarExpr>(columns.inner) {
+                Some(self.star_columns(ast, columns.inner, scope)?)
+            } else {
+                Some(self.columns_picks(ast, target.expr, scope)?.entries)
             }
-            ast::Expr::Columns { .. } => Some(self.columns_picks(ast, target.expr, scope)?.entries),
-            _ => None,
+        } else {
+            None
         };
         if let Some(picked) = picked {
             for each in picked {
@@ -505,11 +507,9 @@ impl Binder<'_> {
         }
         // An expression over COLUMNS is an entry for each column it picks, written over it.
         if let Some(found) = find_columns(ast, target.expr) {
-            let picked = match ast.expr(found) {
-                ast::Expr::Columns { inner, .. }
-                    if matches!(ast.expr(inner), ast::Expr::Star { .. }) =>
-                {
-                    self.star_columns(ast, inner, scope)?
+            let picked = match ast.expr_as::<ast::ColumnsExpr>(found) {
+                Some(columns) if ast.is_expr::<ast::StarExpr>(columns.inner) => {
+                    self.star_columns(ast, columns.inner, scope)?
                 }
                 _ => self.columns_picks(ast, found, scope)?.entries,
             };
@@ -520,8 +520,7 @@ impl Binder<'_> {
             for each in picked {
                 let name = each.column.name.clone();
                 copy.strings[copy.parts[start as usize] as usize] = name.clone();
-                copy.exprs[found as usize] =
-                    ast::Expr::Column { name: ast::Slice { start, len: 1 } };
+                copy.replace_expr(found, ast::ColumnExpr { name: ast::Slice { start, len: 1 } });
                 let exprs = vec![deparse::expression(&copy, target.expr)];
                 out.push(Unspread { exprs, columns: vec![name], alias: String::new() });
             }
@@ -551,21 +550,22 @@ impl Binder<'_> {
 /// The aggregate calls in a pivot's aggregate expression, not looking inside one, and the pin's
 /// refusal of a column read outside of one.
 fn pivot_aggregates(ast: &Ast, expr: ast::ExprRef, found: &mut Vec<ast::ExprRef>) -> Result<()> {
-    match ast.expr(expr) {
-        ast::Expr::Function { name, .. } if is_aggregate(ast.name(name).last().unwrap_or("")) => {
-            found.push(expr);
-            Ok(())
-        }
-        ast::Expr::Column { .. } => Err(Error::binder(
-            "Columns can only be referenced within the aggregate of a PIVOT expression",
-        )),
-        _ => {
-            for child in ast.children(expr) {
-                pivot_aggregates(ast, child, found)?;
-            }
-            Ok(())
-        }
+    let node = ast.expression(expr);
+    if let Some(func) = node.downcast_ref::<ast::FunctionExpr>()
+        && is_aggregate(ast.name(func.name).last().unwrap_or(""))
+    {
+        found.push(expr);
+        return Ok(());
     }
+    if node.is::<ast::ColumnExpr>() {
+        return Err(Error::binder(
+            "Columns can only be referenced within the aggregate of a PIVOT expression",
+        ));
+    }
+    for child in ast.children(expr) {
+        pivot_aggregates(ast, child, found)?;
+    }
+    Ok(())
 }
 
 /// Whether a call to `name` is to an aggregate function.
@@ -577,11 +577,11 @@ fn is_aggregate(name: &str) -> bool {
 
 /// Every column an expression reads, added to `out`, and the pin's refusal of a qualified one.
 fn column_names(ast: &Ast, expr: ast::ExprRef, out: &mut Vec<String>) -> Result<()> {
-    if let ast::Expr::Column { name } = ast.expr(expr) {
-        if name.len > 1 {
+    if let Some(col) = ast.expr_as::<ast::ColumnExpr>(expr) {
+        if col.name.len > 1 {
             return Err(Error::binder("PIVOT expression cannot contain qualified columns"));
         }
-        out.push(ast.name(name).last().unwrap_or_default().to_string());
+        out.push(ast.name(col.name).last().unwrap_or_default().to_string());
         return Ok(());
     }
     for child in ast.children(expr) {
@@ -592,13 +592,13 @@ fn column_names(ast: &Ast, expr: ast::ExprRef, out: &mut Vec<String>) -> Result<
 
 /// Whether a window function is written anywhere in an expression.
 fn has_window(ast: &Ast, expr: ast::ExprRef) -> bool {
-    matches!(ast.expr(expr), ast::Expr::Window { .. })
+    ast.is_expr::<ast::WindowExpr>(expr)
         || ast.children(expr).into_iter().any(|child| has_window(ast, child))
 }
 
 /// The first COLUMNS written inside an expression.
 fn find_columns(ast: &Ast, expr: ast::ExprRef) -> Option<ast::ExprRef> {
-    if matches!(ast.expr(expr), ast::Expr::Columns { .. }) {
+    if ast.is_expr::<ast::ColumnsExpr>(expr) {
         return Some(expr);
     }
     ast.children(expr).into_iter().find_map(|child| find_columns(ast, child))
@@ -606,54 +606,53 @@ fn find_columns(ast: &Ast, expr: ast::ExprRef) -> Option<ast::ExprRef> {
 
 /// Whether a column is read anywhere in an expression.
 fn reads_column(ast: &Ast, expr: ast::ExprRef) -> bool {
-    matches!(ast.expr(expr), ast::Expr::Column { .. })
+    ast.is_expr::<ast::ColumnExpr>(expr)
         || ast.children(expr).into_iter().any(|child| reads_column(ast, child))
 }
 
 /// The column names an unpivot entry lists, when it is only bare names and constants, in a row or
 /// on its own.
 fn unpivot_list(ast: &Ast, expr: ast::ExprRef, out: &mut Vec<String>) -> bool {
-    match ast.expr(expr) {
-        ast::Expr::Column { name } if name.len == 1 => {
-            out.push(ast.name(name).last().unwrap_or_default().to_string());
-            true
-        }
-        ast::Expr::Literal { kind, text } => {
-            out.push(match kind {
-                LiteralKind::Null => "NULL".to_string(),
-                LiteralKind::True => "true".to_string(),
-                LiteralKind::False => "false".to_string(),
-                _ => ast.string(text).to_string(),
-            });
-            true
-        }
-        ast::Expr::Row { items } => {
-            ast.expr_list(items).iter().all(|&item| unpivot_list(ast, item, out))
-        }
-        _ => false,
+    let node = ast.expression(expr);
+    if let Some(col) = node.downcast_ref::<ast::ColumnExpr>()
+        && col.name.len == 1
+    {
+        out.push(ast.name(col.name).last().unwrap_or_default().to_string());
+        return true;
     }
+    if let Some(lit) = node.downcast_ref::<ast::LiteralExpr>() {
+        out.push(match lit.kind {
+            LiteralKind::Null => "NULL".to_string(),
+            LiteralKind::True => "true".to_string(),
+            LiteralKind::False => "false".to_string(),
+            _ => ast.string(lit.text).to_string(),
+        });
+        return true;
+    }
+    if let Some(row) = node.downcast_ref::<ast::RowExpr>() {
+        return ast.expr_list(row.items).iter().all(|&item| unpivot_list(ast, item, out));
+    }
+    false
 }
 
 /// The columns an unpivot entry that is an expression reads, and the pin's refusal of a subquery.
 fn unpivot_column_names(ast: &Ast, expr: ast::ExprRef, out: &mut Vec<String>) -> Result<()> {
-    match ast.expr(expr) {
-        ast::Expr::Column { name } => {
-            out.push(ast.name(name).last().unwrap_or_default().to_string());
-            Ok(())
-        }
-        ast::Expr::Subquery { .. }
-        | ast::Expr::Exists { .. }
-        | ast::Expr::InSubquery { .. }
-        | ast::Expr::QuantifiedSubquery { .. } => {
-            Err(Error::binder("UNPIVOT list cannot contain subqueries"))
-        }
-        _ => {
-            for child in ast.children(expr) {
-                unpivot_column_names(ast, child, out)?;
-            }
-            Ok(())
-        }
+    let node = ast.expression(expr);
+    if let Some(col) = node.downcast_ref::<ast::ColumnExpr>() {
+        out.push(ast.name(col.name).last().unwrap_or_default().to_string());
+        return Ok(());
     }
+    if node.is::<ast::SubqueryExpr>()
+        || node.is::<ast::ExistsExpr>()
+        || node.is::<ast::InSubqueryExpr>()
+        || node.is::<ast::QuantifiedSubqueryExpr>()
+    {
+        return Err(Error::binder("UNPIVOT list cannot contain subqueries"));
+    }
+    for child in ast.children(expr) {
+        unpivot_column_names(ast, child, out)?;
+    }
+    Ok(())
 }
 
 /// Makes the names unique the way the pin does, ignoring case: a repeated name gets `_1` on the

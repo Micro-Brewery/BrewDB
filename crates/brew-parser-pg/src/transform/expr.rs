@@ -8,7 +8,7 @@
 use brew_common::{Error, SqlState};
 use brew_parser::NONE;
 use brew_parser::ast::{
-    BinaryOp, CaseArm, Expr, ExprRef, LiteralKind, OrderItem, Slice, Target, UnaryOp,
+    BinaryOp, CaseArm, BetweenExpr, BinaryExpr, CaseExpr, CastExpr, ColumnExpr, DefaultExpr, ExistsExpr, FieldsExpr, FunctionExpr, InExpr, InSubqueryExpr, ListExpr, LiteralExpr, ParameterExpr, QuantifiedArrayExpr, QuantifiedSubqueryExpr, RowExpr, StarExpr, SubqueryExpr, UnaryExpr, WindowExpr, ExprRef, LiteralKind, OrderItem, Slice, Target, UnaryOp,
 };
 
 use super::{Made, Place, Transform, clause, not_yet};
@@ -25,7 +25,7 @@ impl Transform<'_> {
             Node::ColumnRef(column) => self.column(&column.fields, column.location),
             Node::ParamRef(param) => {
                 let name = self.intern(&param.number.to_string());
-                Ok(self.push(Expr::Parameter { name }, param.location))
+                Ok(self.push(ParameterExpr { name }, param.location))
             }
             Node::A_Expr(a) => self.a_expr(a),
             Node::BoolExpr(b) => self.bool_expr(b),
@@ -44,7 +44,7 @@ impl Transform<'_> {
                 }
                 let arms = self.ast.case_slice(arms);
                 let otherwise = self.optional(case.defresult.as_ref())?;
-                Ok(self.push(Expr::Case { operand, arms, otherwise }, case.location))
+                Ok(self.push(CaseExpr { operand, arms, otherwise }, case.location))
             }
             Node::NullTest(test) => {
                 let op = if test.nulltesttype == NullTestType::IS_NULL {
@@ -73,7 +73,7 @@ impl Transform<'_> {
             Node::GroupingFunc(call) => self.call("grouping", &call.args, call.location),
             Node::A_ArrayExpr(array) => {
                 let items = self.expr_list(&array.elements)?;
-                let list = self.push(Expr::List { items }, array.location);
+                let list = self.push(ListExpr { items }, array.location);
                 // An inner list of `ARRAY[[1], [2]]` starts at its bracket, and a list written
                 // with the word starts at the word.
                 let at = usize::try_from(array.location).ok();
@@ -84,7 +84,7 @@ impl Transform<'_> {
             }
             Node::RowExpr(row) => {
                 let items = self.row_items(&row.args, true)?;
-                Ok(self.push(Expr::Row { items }, row.location))
+                Ok(self.push(RowExpr { items }, row.location))
             }
             Node::TypeCast(cast) => {
                 let (Some(arg), Some(name)) = (&cast.arg, &cast.typeName) else {
@@ -93,7 +93,7 @@ impl Transform<'_> {
                 let operand = self.expr(arg)?;
                 let ty = self.type_name(name)?;
                 let ty = self.intern(&ty);
-                Ok(self.push(Expr::Cast { operand, ty, try_cast: false }, cast.location))
+                Ok(self.push(CastExpr { operand, ty, try_cast: false }, cast.location))
             }
             Node::A_Indirection(indirection) => self.indirection(indirection),
             Node::CollateClause(collate) => {
@@ -102,13 +102,13 @@ impl Transform<'_> {
                 };
                 let left = self.expr(arg)?;
                 let name = self.names(&collate.collname)?;
-                let right = self.push(Expr::Column { name }, collate.location);
+                let right = self.push(ColumnExpr { name }, collate.location);
                 let op = BinaryOp::Collate;
-                Ok(self.push(Expr::Binary { op, left, right }, collate.location))
+                Ok(self.push(BinaryExpr { op, left, right }, collate.location))
             }
             Node::SQLValueFunction(value) => self.value_function(value),
             Node::FuncCall(call) => self.function(call),
-            Node::SetToDefault(default) => Ok(self.push(Expr::Default, default.location)),
+            Node::SetToDefault(default) => Ok(self.push(DefaultExpr, default.location)),
             node => Err(not_yet(node)),
         }
     }
@@ -147,10 +147,10 @@ impl Transform<'_> {
                 continue;
             };
             let name = self.names(&fields[..fields.len() - 1])?;
-            let mut item = self.push(Expr::Column { name }, column.location);
+            let mut item = self.push(ColumnExpr { name }, column.location);
             self.ast.relation_rows.push(item);
             if expand {
-                item = self.push(Expr::Fields { record: item }, column.location);
+                item = self.push(FieldsExpr { record: item }, column.location);
             }
             items.push(item);
         }
@@ -162,11 +162,11 @@ impl Transform<'_> {
             return clause("Unary");
         };
         let operand = self.expr(operand)?;
-        Ok(self.push(Expr::Unary { op, operand }, location))
+        Ok(self.push(UnaryExpr { op, operand }, location))
     }
 
     fn binary(&mut self, op: BinaryOp, left: ExprRef, right: ExprRef, location: i32) -> ExprRef {
-        self.push(Expr::Binary { op, left, right }, location)
+        self.push(BinaryExpr { op, left, right }, location)
     }
 
     /// A call that the transform makes, with a name of one part.
@@ -178,7 +178,7 @@ impl Transform<'_> {
     pub(super) fn made_call(&mut self, name: &str, args: Slice, location: i32) -> ExprRef {
         let part = self.intern(name);
         let name = self.ast.part_slice([part]);
-        self.push(Expr::Function { name, args, distinct: false, filter: NONE }, location)
+        self.push(FunctionExpr { name, args, distinct: false, filter: NONE }, location)
     }
 
     /// A call of the function `name` of `pg_catalog`, as the grammar makes one for a form of SQL
@@ -186,23 +186,23 @@ impl Transform<'_> {
     fn system_call(&mut self, name: &str, args: Slice, location: i32) -> ExprRef {
         let parts = [self.intern("pg_catalog"), self.intern(name)];
         let name = self.ast.part_slice(parts);
-        self.push(Expr::Function { name, args, distinct: false, filter: NONE }, location)
+        self.push(FunctionExpr { name, args, distinct: false, filter: NONE }, location)
     }
 
     fn number(&mut self, text: &str, location: i32) -> ExprRef {
         let text = self.intern(text);
-        self.push(Expr::Literal { kind: LiteralKind::Number, text }, location)
+        self.push(LiteralExpr { kind: LiteralKind::Number, text }, location)
     }
 
     /// The omitted bound of a slice.
     fn omitted(&mut self) -> ExprRef {
         let items = self.ast.expr_slice(Vec::new());
-        self.push(Expr::List { items }, -1)
+        self.push(ListExpr { items }, -1)
     }
 
     fn string(&mut self, text: &str, location: i32) -> ExprRef {
         let text = self.intern(text);
-        self.push(Expr::Literal { kind: LiteralKind::String, text }, location)
+        self.push(LiteralExpr { kind: LiteralKind::String, text }, location)
     }
 
     /// A constant. The grammar folds a minus sign into a number, and it is given back as a
@@ -210,7 +210,7 @@ impl Transform<'_> {
     fn constant(&mut self, constant: &A_Const) -> Made<ExprRef> {
         let location = constant.location;
         if constant.isnull {
-            let literal = Expr::Literal { kind: LiteralKind::Null, text: NONE };
+            let literal = LiteralExpr { kind: LiteralKind::Null, text: NONE };
             return Ok(self.push(literal, location));
         }
         let (digits, negative) = match &constant.val {
@@ -222,7 +222,7 @@ impl Transform<'_> {
             Some(Node::String(text)) => return Ok(self.string(text, location)),
             Some(Node::Boolean(value)) => {
                 let kind = if *value { LiteralKind::True } else { LiteralKind::False };
-                return Ok(self.push(Expr::Literal { kind, text: NONE }, location));
+                return Ok(self.push(LiteralExpr { kind, text: NONE }, location));
             }
             Some(node) => return Err(not_yet(node)),
             None => return clause("A_Const"),
@@ -231,7 +231,7 @@ impl Transform<'_> {
         if !negative {
             return Ok(number);
         }
-        Ok(self.push(Expr::Unary { op: UnaryOp::Negate, operand: number }, location))
+        Ok(self.push(UnaryExpr { op: UnaryOp::Negate, operand: number }, location))
     }
 
     /// A column, or a star with the names before it.
@@ -242,20 +242,20 @@ impl Transform<'_> {
     fn column(&mut self, fields: &List, location: i32) -> Made<ExprRef> {
         if let (Some(Some(Node::A_Star(_))), 2..) = (fields.last(), fields.len()) {
             let name = self.names(&fields[..fields.len() - 1])?;
-            return Ok(self.push(Expr::Column { name }, location));
+            return Ok(self.push(ColumnExpr { name }, location));
         }
         if let Some(star) = self.star(fields, location)? {
             return Ok(star);
         }
         let name = self.names(fields)?;
-        Ok(self.push(Expr::Column { name }, location))
+        Ok(self.push(ColumnExpr { name }, location))
     }
 
     /// `*` or `t.*` as the columns that it stands for, or nothing when `fields` is not a star.
     pub(super) fn star(&mut self, fields: &List, location: i32) -> Made<Option<ExprRef>> {
         let Some(Some(Node::A_Star(_))) = fields.last() else { return Ok(None) };
         let qualifier = self.names(&fields[..fields.len() - 1])?;
-        let star = Expr::Star { qualifier, replacements: Slice::default() };
+        let star = StarExpr { qualifier, replacements: Slice::default() };
         Ok(Some(self.push(star, location)))
     }
 
@@ -304,7 +304,7 @@ impl Transform<'_> {
                 let operand = self.expr(left)?;
                 let array = self.expr(right)?;
                 let all = a.kind == A_Expr_Kind::AEXPR_OP_ALL;
-                Ok(self.push(Expr::QuantifiedArray { operand, op, array, all }, location))
+                Ok(self.push(QuantifiedArrayExpr { operand, op, array, all }, location))
             }
             A_Expr_Kind::AEXPR_DISTINCT | A_Expr_Kind::AEXPR_NOT_DISTINCT => {
                 let (Some(left), Some(right)) = (left, right) else {
@@ -334,7 +334,7 @@ impl Transform<'_> {
                 let operand = self.expr(left)?;
                 let list = self.expr_list(list)?;
                 let negated = symbol == "<>";
-                Ok(self.push(Expr::In { operand, list, negated }, location))
+                Ok(self.push(InExpr { operand, list, negated }, location))
             }
             A_Expr_Kind::AEXPR_LIKE | A_Expr_Kind::AEXPR_ILIKE => {
                 let (Some(left), Some(right)) = (left, right) else {
@@ -355,7 +355,7 @@ impl Transform<'_> {
                     if !negated {
                         return Ok(call);
                     }
-                    let not = Expr::Unary { op: UnaryOp::Not, operand: call };
+                    let not = UnaryExpr { op: UnaryOp::Not, operand: call };
                     return Ok(self.push(not, location));
                 }
                 let op = self.operator(symbol);
@@ -393,7 +393,7 @@ impl Transform<'_> {
                 let low = self.expr(low)?;
                 let high = self.expr(high)?;
                 let negated = a.kind == A_Expr_Kind::AEXPR_NOT_BETWEEN;
-                Ok(self.push(Expr::Between { operand, low, high, negated }, location))
+                Ok(self.push(BetweenExpr { operand, low, high, negated }, location))
             }
             _ => clause("BetweenSymmetric"),
         }
@@ -459,21 +459,21 @@ impl Transform<'_> {
             _ => return clause("SubLink"),
         };
         let query = self.within(Some(Place::Sublink), |this| this.query(select))?;
-        let expr = match link.subLinkType {
-            SubLinkType::EXISTS_SUBLINK => Expr::Exists { query, negated },
+        let pushed = match link.subLinkType {
+            SubLinkType::EXISTS_SUBLINK => self.push(ExistsExpr { query, negated }, location),
             SubLinkType::ANY_SUBLINK if link.operName.is_empty() => {
-                Expr::InSubquery { operand, query, negated }
+                self.push(InSubqueryExpr { operand, query, negated }, location)
             }
             SubLinkType::ANY_SUBLINK | SubLinkType::ALL_SUBLINK => {
                 let symbol = Self::symbol(&link.operName)?;
                 let op = self.operator(symbol);
                 let all = link.subLinkType == SubLinkType::ALL_SUBLINK;
-                Expr::QuantifiedSubquery { operand, op, query, all }
+                self.push(QuantifiedSubqueryExpr { operand, op, query, all }, location)
             }
-            SubLinkType::EXPR_SUBLINK => Expr::Subquery { query, array: false },
-            _ => Expr::Subquery { query, array: true },
+            SubLinkType::EXPR_SUBLINK => self.push(SubqueryExpr { query, array: false }, location),
+            _ => self.push(SubqueryExpr { query, array: true }, location),
         };
-        Ok(self.push(expr, location))
+        Ok(pushed)
     }
 
     /// Subscripts and field selection: `a[1]`, `a[1:2]` and `(a).b`, as the calls the DuckDB
@@ -494,7 +494,7 @@ impl Transform<'_> {
             let mut selected = NONE;
             let (name, args) = match node {
                 Node::A_Star(_) => {
-                    target = self.ast.push_expr(Expr::Fields { record: target }, span);
+                    target = self.ast.push_expr(FieldsExpr { record: target }, span);
                     continue;
                 }
                 Node::String(field) => {
@@ -527,7 +527,7 @@ impl Transform<'_> {
             let args = self.ast.expr_slice(args);
             let part = self.intern(name);
             let name = self.ast.part_slice([part]);
-            let call = Expr::Function { name, args, distinct: false, filter: NONE };
+            let call = FunctionExpr { name, args, distinct: false, filter: NONE };
             target = self.ast.push_expr(call, span);
             self.ast.indirections.push((target, selected));
         }
@@ -572,7 +572,7 @@ impl Transform<'_> {
         }
         let part = self.intern(name);
         let name = self.ast.part_slice([part]);
-        Ok(self.push(Expr::Column { name }, location))
+        Ok(self.push(ColumnExpr { name }, location))
     }
 
     pub(super) fn function(&mut self, call: &FuncCall) -> Made<ExprRef> {
@@ -611,7 +611,7 @@ impl Transform<'_> {
         }
         let name = self.names(&call.funcname)?;
         let args = if call.agg_star {
-            let star = Expr::Star { qualifier: Slice::default(), replacements: Slice::default() };
+            let star = StarExpr { qualifier: Slice::default(), replacements: Slice::default() };
             let star = self.push(star, location);
             self.ast.expr_slice([star])
         } else {
@@ -629,7 +629,7 @@ impl Transform<'_> {
         // one.
         let treated = call.ignore_nulls != 0;
         let Some(over) = &call.over else {
-            let made = self.push(Expr::Function { name, args, distinct, filter }, location);
+            let made = self.push(FunctionExpr { name, args, distinct, filter }, location);
             if order.len > 0 {
                 self.ast.aggregate_orders.push((made, order));
             }
@@ -640,7 +640,7 @@ impl Transform<'_> {
         };
         let spec = self.over(over)?;
         let ignore_nulls = call.ignore_nulls == 1;
-        let window = Expr::Window { name, args, distinct, filter, ignore_nulls, order, spec };
+        let window = WindowExpr { name, args, distinct, filter, ignore_nulls, order, spec };
         let made = self.push(window, location);
         if treated {
             self.ast.null_treated.push(made);
@@ -665,7 +665,7 @@ impl Transform<'_> {
         }
         let order = self.ast.order_slice(items);
         let filter = self.optional(call.agg_filter.as_ref())?;
-        let function = Expr::Function { name, args, distinct: false, filter };
+        let function = FunctionExpr { name, args, distinct: false, filter };
         let made = self.push(function, call.location);
         self.ast.within_groups.push((made, order));
         if call.over.is_some() {
@@ -707,7 +707,7 @@ impl Transform<'_> {
             named.push(Target { expr, alias: self.intern(text) });
         }
         let filter = NONE;
-        let made = self.push(Expr::Function { name, args, distinct: false, filter }, call.location);
+        let made = self.push(FunctionExpr { name, args, distinct: false, filter }, call.location);
         if !named.is_empty() {
             let named = self.ast.target_slice(named);
             self.ast.named_args.push((made, named));

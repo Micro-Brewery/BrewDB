@@ -133,10 +133,18 @@ pub(crate) fn reserved_call(name: &str) -> bool {
 /// `current_user` or `current_database()`. The caller checks that a bare word did not bind to a
 /// column of that name first.
 pub(crate) fn gives_name(ast: &Ast, expr: ast::ExprRef) -> bool {
-    let (name, table) = match ast.expr(expr) {
-        ast::Expr::Column { name } if name.len == 1 => (name, KEYWORDS),
-        ast::Expr::Function { name, args, .. } if name.len == 1 && args.len == 0 => (name, CALLS),
-        _ => return false,
+    let (name, table) = if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(expr)
+        && name.len == 1
+    {
+        (name, KEYWORDS)
+    } else if let Some(&ast::FunctionExpr { name, args, .. }) =
+        ast.expr_as::<ast::FunctionExpr>(expr)
+        && name.len == 1
+        && args.len == 0
+    {
+        (name, CALLS)
+    } else {
+        return false;
     };
     let Some(word) = ast.name(name).last() else {
         return false;

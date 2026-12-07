@@ -312,26 +312,29 @@ impl Binder<'_> {
     /// parameter, or a value of an integer type of 32 bits or fewer.
     fn integer(&self, ast: &Ast, written: ast::ExprRef, bound: ExprRef) -> bool {
         let fits = |text: &str| text.parse::<i32>().is_ok();
-        match ast.expr(written) {
-            ast::Expr::Parameter { .. } => return true,
-            ast::Expr::Literal { kind: ast::LiteralKind::Number, text } => {
-                return fits(ast.string(text));
-            }
-            ast::Expr::Unary { op: ast::UnaryOp::Negate, operand } => {
-                if let ast::Expr::Literal { kind: ast::LiteralKind::Number, text } =
-                    ast.expr(operand)
-                {
-                    return fits(&format!("-{}", ast.string(text)));
-                }
-            }
-            // A cast the query wrote gives the type, which the cast of the engine to BIGINT
-            // below would hide for `1::int8`.
-            ast::Expr::Cast { ty, try_cast: false, .. } => {
-                let written = ast.string(ty);
-                let ty = crate::bind::statement::session_type(self.catalog(), self.session, written);
-                return ty.is_ok_and(|ty| small_integer(&ty));
-            }
-            _ => {}
+        if ast.is_expr::<ast::ParameterExpr>(written) {
+            return true;
+        }
+        if let Some(&ast::LiteralExpr { kind: ast::LiteralKind::Number, text }) =
+            ast.expr_as::<ast::LiteralExpr>(written)
+        {
+            return fits(ast.string(text));
+        }
+        if let Some(&ast::UnaryExpr { op: ast::UnaryOp::Negate, operand }) =
+            ast.expr_as::<ast::UnaryExpr>(written)
+            && let Some(&ast::LiteralExpr { kind: ast::LiteralKind::Number, text }) =
+                ast.expr_as::<ast::LiteralExpr>(operand)
+        {
+            return fits(&format!("-{}", ast.string(text)));
+        }
+        // A cast the query wrote gives the type, which the cast of the engine to BIGINT
+        // below would hide for `1::int8`.
+        if let Some(&ast::CastExpr { ty, try_cast: false, .. }) =
+            ast.expr_as::<ast::CastExpr>(written)
+        {
+            let written = ast.string(ty);
+            let ty = crate::bind::statement::session_type(self.catalog(), self.session, written);
+            return ty.is_ok_and(|ty| small_integer(&ty));
         }
         let value = match self.plan().expr(bound) {
             Expr::Cast { input, .. } => input,

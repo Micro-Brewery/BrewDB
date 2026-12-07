@@ -145,9 +145,9 @@ impl Binder<'_> {
                 .state(SqlState::DATATYPE_MISMATCH)
                 .with_span(span));
         }
-        let parts: Vec<&str> = match ast.expr(right) {
-            ast::Expr::Column { name } => ast.name(name).collect(),
-            _ => Vec::new(),
+        let parts: Vec<&str> = match ast.expr_as::<ast::ColumnExpr>(right) {
+            Some(&ast::ColumnExpr { name }) => ast.name(name).collect(),
+            None => Vec::new(),
         };
         let Some(found) = self.find_collation(&parts).map_err(|error| error.with_span(span))?
         else {

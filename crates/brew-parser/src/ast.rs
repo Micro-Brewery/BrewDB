@@ -50,8 +50,6 @@ impl Slice {
 
 /// An index into `Ast::strings`.
 pub type StrRef = u32;
-/// An index into `Ast::extension_exprs`.
-pub type ExtExprRef = u32;
 /// An index into `Ast::exprs`.
 pub type ExprRef = u32;
 /// An index into `Ast::sources`.
@@ -1442,247 +1440,13 @@ pub enum JoinKind {
 /// Twenty four bytes, which is the widest variant rounded up. The precedence chain in the grammar
 /// does not survive into here: twenty levels of `X <- Y Tail*` become one [`Expr::Binary`] tree,
 /// because the levels exist to make the grammar unambiguous and mean nothing afterwards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Expr {
-    /// `*`, or `t.*` with a qualifier.
-    Star {
-        /// The qualifier, as a run of [`StrRef`], empty for a bare star.
-        qualifier: Slice,
-        /// `REPLACE (expression AS column)`, as a run of [`Target`] where the alias is the column
-        /// being replaced, empty for a star with no replace list.
-        ///
-        /// A [`Target`] rather than a type of its own because a replacement is an expression and a
-        /// name, which is exactly what a target is, and because that puts it in the arena every
-        /// other expression and name pair already lives in.
-        replacements: Slice,
-    },
-    /// `COLUMNS(...)`, which stands for one column at a time of the set its argument picks, and
-    /// `*COLUMNS(...)`, which stands for all of them at once as the arguments of a call.
-    Columns {
-        /// A star, a regex, a list of names or a lambda over the names.
-        inner: ExprRef,
-        /// Whether it was written with the star in front.
-        unpacked: bool,
-    },
-    /// `(r).*`, every field of a composite value as a column of its own. PostgreSQL writes it
-    /// this way, and only a select list or a row constructor takes it apart.
-    Fields {
-        /// The composite value.
-        record: ExprRef,
-    },
-    /// A column reference, qualified or not.
-    Column {
-        /// The name, as a run of [`StrRef`], outermost first, so `s.t.a` is three parts.
-        name: Slice,
-    },
-    /// `#2`, the second column of everything the `FROM` clause brings in, counted the way `SELECT
-    /// *` would count it with every table's columns in.
-    Positional {
-        /// The number written, which is at least one.
-        index: u32,
-    },
-    /// A literal, kept as the text that was written.
-    Literal {
-        /// Which kind.
-        kind: LiteralKind,
-        /// The text, with quotes stripped and escapes resolved for a string, `NONE` for a keyword
-        /// literal like `NULL` where the kind already says everything.
-        text: StrRef,
-    },
-    /// A prefix or postfix operator.
-    Unary {
-        /// Which operator.
-        op: UnaryOp,
-        /// What it applies to.
-        operand: ExprRef,
-    },
-    /// An infix operator.
-    Binary {
-        /// Which operator.
-        op: BinaryOp,
-        /// The left operand.
-        left: ExprRef,
-        /// The right operand.
-        right: ExprRef,
-    },
-    /// A function call.
-    Function {
-        /// The name, as a run of [`StrRef`], so `main.count` is two parts.
-        name: Slice,
-        /// The arguments, as a run of [`ExprRef`].
-        args: Slice,
-        /// Whether the call said `DISTINCT`.
-        distinct: bool,
-        /// The `FILTER (WHERE ...)` predicate, or `NONE`. Kept on every call and not only on the
-        /// ones that can carry it, because which names can carry it is a question about the
-        /// function catalog and the parser does not have one.
-        filter: ExprRef,
-    },
-    /// A function call with an `OVER` on the end of it.
-    ///
-    /// Kept apart from [`Expr::Function`] rather than given an optional window, because the two
-    /// are different things by every rule that applies to them: a window call is refused in a
-    /// `WHERE` and in a `HAVING`, it may not appear inside an aggregate, and it resolves against a
-    /// different set of names. A variant that only some of the code has to remember to look at is
-    /// a variant the rest of the code gets wrong.
-    Window {
-        /// The name, as a run of [`StrRef`], so `main.sum` is two parts.
-        name: Slice,
-        /// The arguments, as a run of [`ExprRef`].
-        args: Slice,
-        /// Whether the call said `DISTINCT`.
-        distinct: bool,
-        /// The `FILTER (WHERE ...)` predicate, or `NONE`. It is written before the `OVER` and not
-        /// after it, which is a rule of the grammar rather than of the binder.
-        filter: ExprRef,
-        /// Whether the call said `IGNORE NULLS`. `RESPECT NULLS` is the default and is not kept,
-        /// because the reference binary drops it: a view written with it comes back without it.
-        ignore_nulls: bool,
-        /// The `ORDER BY` written inside the brackets, as a run of [`OrderItem`], empty when there
-        /// was none. This is the order the call reads the rows of its frame in, and it has nothing
-        /// to do with the `ORDER BY` in the `OVER`, which lays the partition out.
-        order: Slice,
-        /// The window itself, into `Ast::windows`.
-        spec: WindowRef,
-    },
-    /// `CAST(x AS t)` or `TRY_CAST(x AS t)`.
-    Cast {
-        /// What is being cast.
-        operand: ExprRef,
-        /// The target type, as the text it was written with. Parsing it is `brew-common`'s job and
-        /// doing it here would put the type system in the parser.
-        ty: StrRef,
-        /// Whether a failure yields null rather than an error.
-        try_cast: bool,
-    },
-    /// `CASE`, searched or simple.
-    Case {
-        /// The operand of a simple `CASE x WHEN`, or `NONE` for a searched one.
-        operand: ExprRef,
-        /// The arms, as a run of [`CaseArm`].
-        arms: Slice,
-        /// The `ELSE`, or `NONE`.
-        otherwise: ExprRef,
-    },
-    /// `x BETWEEN a AND b`.
-    Between {
-        /// What is being tested.
-        operand: ExprRef,
-        /// The lower bound.
-        low: ExprRef,
-        /// The upper bound.
-        high: ExprRef,
-        /// Whether it was written `NOT BETWEEN`.
-        negated: bool,
-    },
-    /// `x IN (a, b, c)`.
-    In {
-        /// What is being tested.
-        operand: ExprRef,
-        /// The list, as a run of [`ExprRef`].
-        list: Slice,
-        /// Whether it was written `NOT IN`.
-        negated: bool,
-    },
-    /// `x IN (SELECT ...)` or its negation.
-    InSubquery {
-        /// What is being tested.
-        operand: ExprRef,
-        /// The query producing the candidates.
-        query: QueryRef,
-        /// Whether it was written `NOT IN`.
-        negated: bool,
-    },
-    /// `x op ANY (SELECT ...)` or `x op ALL (SELECT ...)`.
-    QuantifiedSubquery {
-        /// The value on the left of the comparison.
-        operand: ExprRef,
-        /// The comparison applied to each candidate.
-        op: BinaryOp,
-        /// The query producing the candidates.
-        query: QueryRef,
-        /// Whether the quantifier was `ALL` rather than `ANY`.
-        all: bool,
-    },
-    /// `x op ANY (array)` or `x op ALL (array)`, the PostgreSQL form whose candidates are the
-    /// elements of an array value rather than the rows of a query.
-    QuantifiedArray {
-        /// The value on the left of the comparison.
-        operand: ExprRef,
-        /// The comparison applied to each element.
-        op: BinaryOp,
-        /// The array whose elements are the candidates.
-        array: ExprRef,
-        /// Whether the quantifier was `ALL` rather than `ANY`.
-        all: bool,
-    },
-    /// `DEFAULT` where a value is written, which is the column's default and only means something
-    /// as a whole item of an `INSERT`'s `VALUES` row.
-    Default,
-    /// A prepared statement parameter, written `?`, `?1`, `$1` or `$name`.
-    Parameter {
-        /// The identifier, which is the number for a positional one and the word for a named one.
-        /// A bare `?` is numbered by where it was written, so the identifier is there either way.
-        name: StrRef,
-    },
-    /// A bracketed list of expressions, `[a, b, c]`, which is a LIST value.
-    List {
-        /// The items, as a run of [`ExprRef`], in the order they were written.
-        items: Slice,
-    },
-    /// `LAMBDA x, i: body`, a function written inline as the argument of one that takes it.
-    ///
-    /// It is an expression only so that it can sit in an argument list. Anywhere else it means
-    /// nothing, and the binder says so in upstream's words rather than the parser refusing it,
-    /// because upstream's parser accepts it anywhere too.
-    Lambda {
-        /// The parameter names, as a run of [`StrRef`], in the order they were written.
-        params: Slice,
-        /// What the function computes from them.
-        body: ExprRef,
-    },
-    /// A braced struct, `{'a': 1, b: 2}`, which is a STRUCT value with the field names written.
-    Struct {
-        /// The field names, as a run of [`StrRef`], in the order they were written.
-        names: Slice,
-        /// The values, as a run of [`ExprRef`], one for each name.
-        values: Slice,
-    },
-    /// A parenthesised list of more than one expression, which is a row value.
-    Row {
-        /// The items, as a run of [`ExprRef`].
-        items: Slice,
-    },
-    /// A scalar subquery, `(SELECT ...)` where an expression is expected.
-    Subquery {
-        /// The query.
-        query: QueryRef,
-        /// Whether it was written `ARRAY(SELECT ...)`, which is every row of its one column as a
-        /// list rather than the one value of its one row.
-        array: bool,
-    },
-    /// `EXISTS (SELECT ...)` or its negation.
-    Exists {
-        /// The query whose cardinality is tested.
-        query: QueryRef,
-        /// Whether `NOT` was written before `EXISTS`.
-        negated: bool,
-    },
-    /// One column of `SET (a, b) = (SELECT ...)` in PostgreSQL, which is the value at `column` of
-    /// the one row of the query. The columns of the list all have the same `source`, so the
-    /// query runs one time for each row and not one time for each column. A `ROW` whose width
-    /// only the binder knows, as `ROW(t.*)`, is a source as well.
-    MultiAssign {
-        /// The query, as an [`Expr::Subquery`], or the [`Expr::Row`].
-        source: ExprRef,
-        /// The place of the column in the list, from zero.
-        column: u32,
-        /// How many columns the list has, which is how many the query must give.
-        columns: u32,
-    },
-    /// Dialect or extension parsed expression stored in [`Ast::extension_exprs`].
-    Extension(ExtExprRef),
-}
+pub use crate::expression::{
+    BetweenExpr, BinaryExpr, CaseExpr, CastExpr, ColumnExpr, ColumnsExpr, DefaultExpr, ExistsExpr,
+    FieldsExpr, FunctionExpr, InExpr, InSubqueryExpr, InsertParsedExpression, LambdaExpr, ListExpr,
+    LiteralExpr, MultiAssignExpr, ParameterExpr, ParsedExprPool, ParsedExpression, PositionalExpr,
+    QuantifiedArrayExpr, QuantifiedSubqueryExpr, RowExpr, StarExpr, StructExpr, SubqueryExpr,
+    UnaryExpr, WindowExpr,
+};
 
 /// One `WHEN a THEN b`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1878,14 +1642,10 @@ pub struct Ast {
     pub query_spans: Vec<Span>,
     /// The select arena.
     pub selects: Vec<Select>,
-    /// The expression arena.
-    pub exprs: Vec<Expr>,
+    /// The heterogeneous expression pool.
+    pub exprs: ParsedExprPool,
     /// Source ranges parallel to `exprs`.
     pub expr_spans: Vec<Span>,
-    /// Extension parsed expressions referenced by [`Expr::Extension`].
-    ///
-    /// Empty (zero heap allocation) for standard SQL parsed into built-in [`Expr`] variants.
-    pub extension_exprs: Vec<Box<dyn crate::expression::ParsedExpression>>,
     /// The from-item arena.
     pub sources: Vec<Source>,
     /// Source ranges parallel to `sources`. For a table, the range is its name, which is where an
@@ -2100,12 +1860,10 @@ impl Ast {
     /// twice is one identifier here because it is one value to provide.
     pub fn parameters(&self) -> Vec<&str> {
         let mut found: Vec<&str> = Vec::new();
-        for expr in &self.exprs {
-            if let Expr::Parameter { name } = *expr {
-                let name = self.string(name);
-                if !found.contains(&name) {
-                    found.push(name);
-                }
+        for param in self.exprs.parameters() {
+            let name = self.string(param.name);
+            if !found.contains(&name) {
+                found.push(name);
             }
         }
         found
@@ -2121,46 +1879,43 @@ impl Ast {
         self.name(slice).collect::<Vec<_>>().join(".")
     }
 
-    /// One expression.
-    pub fn expr(&self, index: ExprRef) -> Expr {
-        self.exprs[index as usize]
-    }
-
-    /// Appends a custom [`crate::expression::ParsedExpression`] extension node into this AST and
-    /// returns its [`ExprRef`].
-    pub fn add_extension_expr(
-        &mut self,
-        node: Box<dyn crate::expression::ParsedExpression>,
-        span: Span,
-    ) -> ExprRef {
-        let ext = self.extension_exprs.len() as ExtExprRef;
-        self.extension_exprs.push(node);
-        let idx = self.exprs.len() as ExprRef;
-        self.exprs.push(Expr::Extension(ext));
-        self.expr_spans.push(span);
-        idx
-    }
-
-    /// Returns the custom extension expression at `ext`, if present.
+    /// Total number of expressions stored in this AST.
     #[must_use]
-    pub fn extension_expr(
-        &self,
-        ext: ExtExprRef,
-    ) -> Option<&dyn crate::expression::ParsedExpression> {
-        self.extension_exprs.get(ext as usize).map(Box::as_ref)
+    pub fn expr_count(&self) -> usize {
+        self.exprs.len()
     }
 
-    /// Returns a trait-object view of any expression in this AST (built-in or extension).
+    /// Returns a polymorphic [`ParsedExpression`] reference for the expression at `index`.
     #[must_use]
-    pub fn parsed_expr(&self, index: ExprRef) -> &dyn crate::expression::ParsedExpression {
-        match &self.exprs[index as usize] {
-            Expr::Extension(ext) => self
-                .extension_exprs
-                .get(*ext as usize)
-                .map(Box::as_ref)
-                .unwrap_or(&self.exprs[index as usize]),
-            builtin => builtin,
-        }
+    pub fn expression(&self, index: ExprRef) -> &dyn ParsedExpression {
+        self.exprs.get(index)
+    }
+
+    /// Downcasts the expression at `index` to concrete type `T`.
+    #[must_use]
+    pub fn expr_as<T: ParsedExpression>(&self, index: ExprRef) -> Option<&T> {
+        self.expression(index).downcast_ref::<T>()
+    }
+
+    /// Returns `true` if the expression at `index` has concrete type `T`.
+    #[must_use]
+    pub fn is_expr<T: ParsedExpression>(&self, index: ExprRef) -> bool {
+        self.expression(index).is::<T>()
+    }
+
+    /// Replaces the expression at `index`, keeping its [`ExprRef`] and source span intact.
+    pub fn replace_expr(&mut self, index: ExprRef, expr: impl InsertParsedExpression) {
+        expr.replace(&mut self.exprs, index);
+    }
+
+    /// Iterates every [`ExprRef`] in this AST in allocation order.
+    pub fn expr_refs(&self) -> std::ops::Range<ExprRef> {
+        0..self.exprs.len() as ExprRef
+    }
+
+    /// Iterates every [`ExprRef`] starting from `start` in allocation order.
+    pub fn expr_range(&self, start: usize) -> impl Iterator<Item = ExprRef> {
+        (start as ExprRef)..(self.exprs.len() as ExprRef)
     }
 
     /// One from item.
@@ -2190,67 +1945,12 @@ impl Ast {
 
     /// The expressions directly under `expr`, leaving out the body of a subquery.
     pub fn children(&self, expr: ExprRef) -> Vec<ExprRef> {
-        let ast = self;
-        let list = |slice: Slice| ast.expr_list(slice).to_vec();
-        let mut out = match ast.expr(expr) {
-            Expr::Star { .. }
-            | Expr::Column { .. }
-            | Expr::Positional { .. }
-            | Expr::Literal { .. }
-            | Expr::Parameter { .. }
-            | Expr::Default
-            | Expr::Subquery { .. }
-            | Expr::Exists { .. } => Vec::new(),
-            Expr::Columns { inner, .. } => vec![inner],
-            Expr::Fields { record } => vec![record],
-            Expr::MultiAssign { source, .. } => vec![source],
-            Expr::Unary { operand, .. }
-            | Expr::Cast { operand, .. }
-            | Expr::InSubquery { operand, .. }
-            | Expr::QuantifiedSubquery { operand, .. } => vec![operand],
-            Expr::Lambda { body, .. } => vec![body],
-            Expr::Binary { left, right, .. }
-            | Expr::QuantifiedArray { operand: left, array: right, .. } => vec![left, right],
-            Expr::Function { args, filter, .. } => {
-                let mut out = list(args);
-                out.push(filter);
-                out.extend(ast.named_args(expr).iter().map(|target| target.expr));
-                out.extend(ast.aggregate_order(expr).iter().map(|item| item.expr));
-                out
+        let mut out = Vec::new();
+        self.expression(expr).visit_children(self, expr, &mut |child| {
+            if child != NONE {
+                out.push(child);
             }
-            Expr::Window { args, filter, order, spec, .. } => {
-                let held = ast.window(spec);
-                let mut out = list(args);
-                out.push(filter);
-                out.extend(ast.order_list(order).iter().map(|item| item.expr));
-                out.extend(list(held.partition));
-                out.extend(ast.order_list(held.order).iter().map(|item| item.expr));
-                out
-            }
-            Expr::Case { operand, arms, otherwise } => {
-                let mut out = vec![operand, otherwise];
-                for arm in ast.arm_list(arms) {
-                    out.extend([arm.when, arm.then]);
-                }
-                out
-            }
-            Expr::Between { operand, low, high, .. } => vec![operand, low, high],
-            Expr::In { operand, list: items, .. } => {
-                let mut out = vec![operand];
-                out.extend(list(items));
-                out
-            }
-            Expr::List { items } | Expr::Row { items } => list(items),
-            Expr::Struct { values, .. } => list(values),
-            Expr::Extension(ext) => {
-                let mut children = Vec::new();
-                if let Some(node) = ast.extension_expr(ext) {
-                    node.visit_children(ast, expr, &mut |child| children.push(child));
-                }
-                children
-            }
-        };
-        out.retain(|&child| child != NONE);
+        });
         out
     }
 

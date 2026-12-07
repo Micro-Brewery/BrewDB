@@ -31,14 +31,17 @@ impl Binder<'_> {
         {
             return counts;
         }
-        let counts = ast.exprs.iter().any(|expr| match *expr {
-            ast::Expr::Function { name, args, .. } => {
+        let counts = ast.expr_refs().any(|id| {
+            if let Some(&ast::FunctionExpr { name, args, .. }) =
+                ast.expr_as::<ast::FunctionExpr>(id)
+            {
                 let args = ast.expr_list(args);
                 ast.name(name).last().is_some_and(|name| same_name(name, "count"))
                     && args.len() == 1
                     && counted_star(ast, args[0]).is_some()
+            } else {
+                false
             }
-            _ => false,
         }) || (self.semantics.padded_rows() == PaddedRows::Postgres
             && names_a_row(ast));
         self.counted = Some((key, counts));
@@ -149,7 +152,10 @@ pub(crate) fn refuse_star(
     args: &[ast::ExprRef],
 ) -> Result<()> {
     for &arg in args {
-        let ast::Expr::Star { qualifier, replacements } = ast.expr(arg) else { continue };
+        let Some(&ast::StarExpr { qualifier, replacements }) = ast.expr_as::<ast::StarExpr>(arg)
+        else {
+            continue;
+        };
         let lists = ast.star_lists(arg);
         let listed = !lists.exclude.is_empty() || !lists.renames.is_empty();
         let counted = same_name(name, "count") && !distinct && args.len() == 1;
@@ -189,19 +195,23 @@ fn names_a_row(ast: &Ast) -> bool {
         })
         .collect();
     !relations.is_empty()
-        && ast.exprs.iter().any(|expr| match *expr {
-            ast::Expr::Column { name } if name.len == 1 => ast
-                .name(name)
-                .next()
-                .is_some_and(|word| relations.iter().any(|relation| same_name(relation, word))),
-            _ => false,
+        && ast.expr_refs().any(|id| {
+            if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(id)
+                && name.len == 1
+            {
+                ast.name(name)
+                    .next()
+                    .is_some_and(|word| relations.iter().any(|relation| same_name(relation, word)))
+            } else {
+                false
+            }
         })
 }
 
 /// The qualifier of `expr` when it is `t.*` with nothing replaced.
 fn counted_star(ast: &Ast, expr: ast::ExprRef) -> Option<ast::Slice> {
-    match ast.expr(expr) {
-        ast::Expr::Star { qualifier, replacements }
+    match ast.expr_as::<ast::StarExpr>(expr) {
+        Some(&ast::StarExpr { qualifier, replacements })
             if !qualifier.is_empty() && replacements.is_empty() =>
         {
             Some(qualifier)

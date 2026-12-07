@@ -284,35 +284,43 @@ pub(crate) fn simple_cacheable(
     if !stored {
         return false;
     }
-    let fixed = ast.exprs.iter().all(|expr| match *expr {
-        ast::Expr::Function { .. } if tables < 2 => false,
-        ast::Expr::Function { name, .. } => {
+    let fixed = ast.expr_refs().all(|id| {
+        let expr = ast.expression(id);
+        if let Some(&ast::FunctionExpr { name, .. }) = expr.downcast_ref::<ast::FunctionExpr>() {
+            if tables < 2 {
+                return false;
+            }
             let parts: Vec<&str> = ast.name(name).collect();
             let builtin = match parts.as_slice() {
                 [name] => Some(*name),
                 [schema, name] if schema.eq_ignore_ascii_case("pg_catalog") => Some(*name),
                 _ => None,
             };
-            session.postgres().is_none()
+            return session.postgres().is_none()
                 && builtin.is_some_and(|name| {
                     ["sum", "count", "count_star", "min", "max", "avg", "date_part", "extract"]
                         .iter()
                         .any(|allowed| name.eq_ignore_ascii_case(allowed))
                 })
-                && catalog.resolve_macro(&parts, None).is_none()
+                && catalog.resolve_macro(&parts, None).is_none();
         }
-        ast::Expr::Window { .. }
-        | ast::Expr::Parameter { .. }
-        | ast::Expr::Lambda { .. }
-        | ast::Expr::Default => false,
-        ast::Expr::Column { name } => {
-            name.len != 1 || !ast.name(name).any(brew_logical_planner::bind::is_session_word)
+        if expr.is::<ast::WindowExpr>()
+            || expr.is::<ast::ParameterExpr>()
+            || expr.is::<ast::LambdaExpr>()
+            || expr.is::<ast::DefaultExpr>()
+        {
+            return false;
         }
-        ast::Expr::Literal { kind: ast::LiteralKind::String, text } => {
+        if let Some(&ast::ColumnExpr { name }) = expr.downcast_ref::<ast::ColumnExpr>() {
+            return name.len != 1 || !ast.name(name).any(brew_logical_planner::bind::is_session_word);
+        }
+        if let Some(&ast::LiteralExpr { kind: ast::LiteralKind::String, text }) =
+            expr.downcast_ref::<ast::LiteralExpr>()
+        {
             let text = ast.string(text).trim();
-            !MOVING.iter().any(|word| word.eq_ignore_ascii_case(text))
+            return !MOVING.iter().any(|word| word.eq_ignore_ascii_case(text));
         }
-        _ => true,
+        true
     });
     fixed
         && (0..plan.node_count()).all(|at| {
@@ -356,12 +364,16 @@ pub(crate) fn simple_literal_filter(stmt: &dyn SqlStatement) -> bool {
     if !matches!(ast.source(*source), ast::Source::Table { .. }) {
         return false;
     }
-    let ast::Expr::Binary { op: ast::BinaryOp::NotEq, left, right } = ast.expr(select.filter)
+    let Some(&ast::BinaryExpr { op: ast::BinaryOp::NotEq, left, right }) =
+        ast.expr_as::<ast::BinaryExpr>(select.filter)
     else {
         return false;
     };
-    matches!(ast.expr(left), ast::Expr::Column { .. })
-        && matches!(ast.expr(right), ast::Expr::Literal { kind: ast::LiteralKind::Number, .. })
+    ast.is_expr::<ast::ColumnExpr>(left)
+        && matches!(
+            ast.expr_as::<ast::LiteralExpr>(right),
+            Some(&ast::LiteralExpr { kind: ast::LiteralKind::Number, .. })
+        )
 }
 
 pub(crate) fn run(

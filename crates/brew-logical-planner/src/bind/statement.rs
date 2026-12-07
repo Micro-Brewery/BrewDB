@@ -2540,30 +2540,31 @@ fn generated_columns(
         }
         let text = deparse::expression(ast, def.generated);
         let (parsed, _) = check_ast(&text)?;
-        for expr in &parsed.exprs {
-            match *expr {
-                ast::Expr::Subquery { .. }
-                | ast::Expr::Exists { .. }
-                | ast::Expr::InSubquery { .. }
-                | ast::Expr::QuantifiedSubquery { .. } => {
-                    return Err(Error::parser(format!(
-                        "Expression of generated column \"{}\" contains a subquery, which isn't \
-                         allowed",
-                        columns[at].name
-                    )));
-                }
-                ast::Expr::Lambda { .. } => {
-                    return Err(Error::not_implemented(
-                        "Lambda functions are currently not supported in generated columns.",
-                    ));
-                }
-                ast::Expr::Column { name } if name.len > 1 => {
-                    return Err(Error::parser(
-                        "Qualified (tbl.name) column references are not allowed inside of \
-                         generated column expressions",
-                    ));
-                }
-                _ => {}
+        for expr in parsed.expr_refs() {
+            let node = parsed.expression(expr);
+            if node.is::<ast::SubqueryExpr>()
+                || node.is::<ast::ExistsExpr>()
+                || node.is::<ast::InSubqueryExpr>()
+                || node.is::<ast::QuantifiedSubqueryExpr>()
+            {
+                return Err(Error::parser(format!(
+                    "Expression of generated column \"{}\" contains a subquery, which isn't \
+                     allowed",
+                    columns[at].name
+                )));
+            }
+            if node.is::<ast::LambdaExpr>() {
+                return Err(Error::not_implemented(
+                    "Lambda functions are currently not supported in generated columns.",
+                ));
+            }
+            if let Some(&ast::ColumnExpr { name }) = node.downcast_ref::<ast::ColumnExpr>()
+                && name.len > 1
+            {
+                return Err(Error::parser(
+                    "Qualified (tbl.name) column references are not allowed inside of \
+                     generated column expressions",
+                ));
             }
         }
         for used in columns_in(&text)? {
@@ -3113,7 +3114,7 @@ fn create_typed_index(
     let mut column_names = Vec::new();
     let mut types = Vec::new();
     for &expr in ast.expr_list(written.elements) {
-        if let ast::Expr::Column { name: column } = ast.exprs[expr as usize] {
+        if let Some(&ast::ColumnExpr { name: column }) = ast.expr_as::<ast::ColumnExpr>(expr) {
             let path: Vec<&str> = ast.name(column).collect();
             if let [only] = path[..]
                 && !fields.iter().any(|field| same_name(&field.name, only))
@@ -3294,8 +3295,8 @@ fn check_ast(text: &str) -> Result<(Ast, ast::ExprRef)> {
 fn columns_in(text: &str) -> Result<Vec<String>> {
     let (ast, _) = check_ast(text)?;
     let mut out = Vec::new();
-    for expr in &ast.exprs {
-        if let ast::Expr::Column { name } = *expr
+    for expr in ast.expr_refs() {
+        if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(expr)
             && let Some(last) = ast.name(name).last()
         {
             out.push(last.to_string());
@@ -3309,8 +3310,10 @@ fn columns_in(text: &str) -> Result<Vec<String>> {
 fn rename_in(text: &str, old: &str, to: &str) -> Result<String> {
     let (mut ast, expr) = check_ast(text)?;
     let mut renamed = false;
-    for at in 0..ast.exprs.len() {
-        let ast::Expr::Column { name } = ast.exprs[at] else { continue };
+    for at in ast.expr_refs() {
+        let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(at) else {
+            continue;
+        };
         if name.len == 0 {
             continue;
         }
@@ -3698,7 +3701,7 @@ fn call(
         && select.qualify == NONE
         && select.from.len == 1;
     let [target] = ast.target_list(select.targets) else { return Ok(None) };
-    if !bare || !matches!(ast.expr(target.expr), ast::Expr::Star { .. }) {
+    if !bare || !ast.is_expr::<ast::StarExpr>(target.expr) {
         return Ok(None);
     }
     let ast::Source::Function { name, args, .. } = ast.source(ast.source_list(select.from)[0])
@@ -4350,7 +4353,7 @@ fn extra_value(ast: &Ast, source: ast::QueryRef, at: usize) -> Option<ast::ExprR
         }
         ast::QueryBody::Select(select) => {
             let targets = ast.target_list(ast.select(select).targets);
-            if targets.iter().any(|target| matches!(ast.expr(target.expr), ast::Expr::Star { .. }))
+            if targets.iter().any(|target| ast.is_expr::<ast::StarExpr>(target.expr))
             {
                 return None;
             }
@@ -4369,7 +4372,7 @@ fn all_default(ast: &Ast, source: ast::QueryRef, from: usize) -> bool {
     ast.rows(rows).iter().all(|&row| {
         ast.expr_list(row)
             .get(from)
-            .is_some_and(|&expr| matches!(ast.expr(expr), ast::Expr::Default))
+            .is_some_and(|&expr| ast.is_expr::<ast::DefaultExpr>(expr))
     })
 }
 
@@ -4538,42 +4541,37 @@ fn conflict_defaults(
     for (at, target) in targets.iter().enumerate() {
         // The condition is the last item, after the values.
         let condition = at + 1 == targets.len();
-        let bare = !condition && matches!(ast.expr(target.expr), ast::Expr::Default);
+        let bare = !condition && ast.is_expr::<ast::DefaultExpr>(target.expr);
         defaulted.push(bare);
         let mut stack = if bare { Vec::new() } else { vec![target.expr] };
         while let Some(expr) = stack.pop() {
-            match ast.expr(expr) {
-                ast::Expr::Subquery { .. }
-                | ast::Expr::Exists { .. }
-                | ast::Expr::InSubquery { .. }
-                | ast::Expr::QuantifiedSubquery { .. }
-                    if arbiter == ConflictArbiter::Pin =>
-                {
-                    return Err(Error::binder("DO UPDATE SET clause cannot contain a subquery"));
-                }
-                ast::Expr::Default if condition => {
+            let node = ast.expression(expr);
+            if arbiter == ConflictArbiter::Pin
+                && (node.is::<ast::SubqueryExpr>()
+                    || node.is::<ast::ExistsExpr>()
+                    || node.is::<ast::InSubqueryExpr>()
+                    || node.is::<ast::QuantifiedSubqueryExpr>())
+            {
+                return Err(Error::binder("DO UPDATE SET clause cannot contain a subquery"));
+            }
+            if node.is::<ast::DefaultExpr>() {
+                if condition {
                     return Err(Error::binder("WHERE clause cannot contain DEFAULT clause"));
                 }
-                ast::Expr::Default => {
-                    return Err(Error::not_implemented(
-                        "Unimplemented expression class in ExpressionBinder::BindExpression: \
-                         DEFAULT",
-                    ));
-                }
-                ast::Expr::Column { name }
-                    if aliased
-                        && ast.name(name).count() > 1
-                        && ast
-                            .name(name)
-                            .next()
-                            .is_some_and(|first| same_name(first, "excluded")) =>
-                {
-                    return Err(Error::binder(
-                        "Ambiguous reference to table \"excluded\" (duplicate alias \"excluded\", \
-                         explicitly alias one of the tables using \"AS my_alias\")",
-                    ));
-                }
-                _ => {}
+                return Err(Error::not_implemented(
+                    "Unimplemented expression class in ExpressionBinder::BindExpression: \
+                     DEFAULT",
+                ));
+            }
+            if let Some(&ast::ColumnExpr { name }) = node.downcast_ref::<ast::ColumnExpr>()
+                && aliased
+                && ast.name(name).count() > 1
+                && ast.name(name).next().is_some_and(|first| same_name(first, "excluded"))
+            {
+                return Err(Error::binder(
+                    "Ambiguous reference to table \"excluded\" (duplicate alias \"excluded\", \
+                     explicitly alias one of the tables using \"AS my_alias\")",
+                ));
             }
             stack.extend(ast.children(expr));
         }
@@ -4603,14 +4601,16 @@ fn excluded_returning(ast: &Ast, query: Option<ast::QueryRef>) -> Result<()> {
     let mut stack: Vec<ast::ExprRef> =
         ast.target_list(select.targets).iter().map(|target| target.expr).collect();
     while let Some(expr) = stack.pop() {
-        let reads = match ast.expr(expr) {
-            ast::Expr::Column { name } => {
-                called
-                    || (ast.name(name).count() > 1
-                        && ast.name(name).next().is_some_and(|first| same_name(first, "excluded")))
-            }
-            ast::Expr::Star { .. } => called,
-            _ => false,
+        let node = ast.expression(expr);
+        let reads = if let Some(&ast::ColumnExpr { name }) = node.downcast_ref::<ast::ColumnExpr>()
+        {
+            called
+                || (ast.name(name).count() > 1
+                    && ast.name(name).next().is_some_and(|first| same_name(first, "excluded")))
+        } else if node.is::<ast::StarExpr>() {
+            called
+        } else {
+            false
         };
         if reads {
             return Err(Error::not_implemented(
@@ -4694,7 +4694,7 @@ fn change(
         let items = ast.target_list(ast.select(select).targets);
         let first = items.len().saturating_sub(targets.len());
         for (at, item) in items[first..].iter().enumerate() {
-            defaulted[at] = matches!(ast.expr(item.expr), ast::Expr::Default);
+            defaulted[at] = ast.is_expr::<ast::DefaultExpr>(item.expr);
         }
     }
     let table = catalog.table(&name)?;

@@ -64,10 +64,11 @@
 //! lambdas it is made of.
 
 use crate::ast::{
-    Ast, BinaryOp, CaseArm, ConflictAction, CreateViewRef, Distinct, Expr, ExprRef, InsertRef,
-    JoinKind, LiteralKind, NONE, Nulls, Order, OrderItem, Quantifier, QueryBody, QueryRef,
-    SelectRef, SetOp, Slice, Source, SourceRef, Statement, StrRef, Target, UnaryOp, WindowBound,
-    WindowExclude, WindowRef, WindowUnit,
+    Ast, BinaryOp, CaseArm, CastExpr, ColumnExpr, ConflictAction, CreateViewRef, Distinct, ExprRef,
+    FunctionExpr, InsertRef, JoinKind, LiteralExpr, LiteralKind, NONE, Nulls, Order, OrderItem,
+    QuantifiedArrayExpr, QuantifiedSubqueryExpr, Quantifier, QueryBody, QueryRef, SelectRef, SetOp,
+    Slice, Source, SourceRef, StarExpr, Statement, StrRef, Target, UnaryExpr, UnaryOp, WindowBound,
+    WindowExclude, WindowExpr, WindowRef, WindowUnit,
 };
 use crate::identifier::quoted;
 
@@ -466,9 +467,9 @@ fn pivot_source(ast: &Ast, index: u32) -> String {
             .target_list(column.entries)
             .iter()
             .map(|entry| {
-                let written = match ast.expr(entry.expr) {
-                    Expr::Column { name } if !pivot.unpivot && name.len == 1 => {
-                        string(&ast.name_text(name))
+                let written = match ast.expr_as::<ColumnExpr>(entry.expr) {
+                    Some(col) if !pivot.unpivot && col.name.len == 1 => {
+                        string(&ast.name_text(col.name))
                     }
                     _ => expr(ast, entry.expr),
                 };
@@ -536,87 +537,67 @@ pub fn expression(ast: &Ast, index: ExprRef) -> String {
 
 /// One expression.
 fn expr(ast: &Ast, index: ExprRef) -> String {
-    match ast.expr(index) {
-        Expr::Star { qualifier, replacements } => star(ast, index, qualifier, replacements),
-        Expr::Columns { inner, unpacked } => {
-            format!("{}COLUMNS({})", if unpacked { "*" } else { "" }, expr(ast, inner))
-        }
-        Expr::Fields { record } => format!("({}).*", expr(ast, record)),
-        Expr::Column { name } => parts(ast, name),
-        Expr::Positional { index } => format!("#{index}"),
-        Expr::Literal { kind, text } => literal(ast, kind, text),
-        Expr::Unary { op, operand } => unary(ast, op, operand),
-        Expr::Binary { op, left, right } => binary(ast, op, left, right),
-        Expr::Function { name, args, distinct, filter } => {
-            let sorted = ast.aggregate_order(index);
-            let (list, named) = ast.written_args(index, args);
-            let written = call(ast, name, list, distinct, filter, named, sorted);
-            if ast.exports_state(index) { written + " EXPORT_STATE" } else { written }
-        }
-        held @ Expr::Window { .. } => window(ast, index, held),
-        Expr::Cast { operand, ty, try_cast } => {
-            let word = if try_cast { "TRY_CAST" } else { "CAST" };
-            format!("{word}({} AS {})", expr(ast, operand), typename(ast.string(ty)))
-        }
-        Expr::Case { operand, arms, otherwise } => case(ast, operand, arms, otherwise),
-        Expr::Between { operand, low, high, negated } => {
-            let written = format!(
-                "({} BETWEEN {} AND {})",
-                expr(ast, operand),
-                expr(ast, low),
-                expr(ast, high)
-            );
-            if negated { format!("(NOT {written})") } else { written }
-        }
-        Expr::In { operand, list, negated } => {
-            let written = format!("({} IN ({}))", expr(ast, operand), exprs(ast, list));
-            if negated { format!("(NOT {written})") } else { written }
-        }
-        Expr::InSubquery { operand, query: inner, negated } => {
-            let any = format!("({} = ANY({}))", expr(ast, operand), query(ast, inner));
-            if negated { format!("(NOT {any})") } else { any }
-        }
-        Expr::QuantifiedSubquery { operand, op, query: inner, all } => {
-            let (op, negate) = if all { (negated_comparison(op), true) } else { (op, false) };
-            let word = comparison_word(op);
-            let any = format!("({} {word} ANY({}))", expr(ast, operand), query(ast, inner));
-            if negate { format!("(NOT {any})") } else { any }
-        }
-        Expr::QuantifiedArray { operand, op, array, all } => {
-            let quantifier = if all { "ALL" } else { "ANY" };
-            let word = operator_word(ast, op);
-            format!("({} {word} {quantifier}({}))", expr(ast, operand), expr(ast, array))
-        }
-        Expr::Parameter { name } => format!("${}", ast.string(name)),
-        Expr::Default => "DEFAULT".to_string(),
-        // A bracketed list is a call to `list_value`, including when it is empty.
-        Expr::List { items } => format!("list_value({})", exprs(ast, items)),
-        // And a parenthesised list is a call to `row`, which needs its quotes because it is a
-        // keyword.
-        Expr::Row { items } => format!("\"row\"({})", exprs(ast, items)),
-        // A braced struct is a call to `struct_pack` with every field passed by name.
-        Expr::Struct { names, values } => {
-            let fields: Vec<String> = ast
-                .name(names)
-                .zip(ast.expr_list(values))
-                .map(|(name, &value)| format!("{} := {}", quoted(name), expr(ast, value)))
-                .collect();
-            format!("struct_pack({})", fields.join(", "))
-        }
-        // Upstream brackets a lambda whole, and names the parameters the way it names columns.
-        Expr::Lambda { params, body } => {
-            let params: Vec<String> = ast.name(params).map(quoted).collect();
-            format!("(lambda {}: {})", params.join(", "), expr(ast, body))
-        }
-        Expr::Subquery { query: inner, array: false } => format!("({})", query(ast, inner)),
-        Expr::Subquery { query: inner, array: true } => format!("ARRAY({})", query(ast, inner)),
-        Expr::Exists { query: inner, negated } => {
-            let exists = format!("EXISTS({})", query(ast, inner));
-            if negated { format!("(NOT {exists})") } else { exists }
-        }
-        Expr::MultiAssign { source, .. } => expr(ast, source),
-        Expr::Extension(ext) => crate::expression::deparse_extension(ast, index, ext),
-    }
+    let mut out = String::new();
+    let _ = ast.expression(index).deparse(ast, index, &mut out);
+    out
+}
+
+pub(crate) fn deparse_star(ast: &Ast, index: ExprRef, qualifier: Slice, replacements: Slice) -> String {
+    star(ast, index, qualifier, replacements)
+}
+
+pub(crate) fn deparse_parts(ast: &Ast, slice: Slice) -> String {
+    parts(ast, slice)
+}
+
+pub(crate) fn deparse_literal(ast: &Ast, kind: LiteralKind, text: StrRef) -> String {
+    literal(ast, kind, text)
+}
+
+pub(crate) fn deparse_unary(ast: &Ast, op: UnaryOp, operand: ExprRef) -> String {
+    unary(ast, op, operand)
+}
+
+pub(crate) fn deparse_binary(ast: &Ast, op: BinaryOp, left: ExprRef, right: ExprRef) -> String {
+    binary(ast, op, left, right)
+}
+
+pub(crate) fn deparse_function(ast: &Ast, index: ExprRef, func: FunctionExpr) -> String {
+    let sorted = ast.aggregate_order(index);
+    let (list, named) = ast.written_args(index, func.args);
+    let written = call(ast, func.name, list, func.distinct, func.filter, named, sorted);
+    if ast.exports_state(index) { written + " EXPORT_STATE" } else { written }
+}
+
+pub(crate) fn deparse_window(ast: &Ast, index: ExprRef, win: WindowExpr) -> String {
+    window(ast, index, win)
+}
+
+pub(crate) fn deparse_cast(ast: &Ast, cast: CastExpr) -> String {
+    let word = if cast.try_cast { "TRY_CAST" } else { "CAST" };
+    format!("{word}({} AS {})", expr(ast, cast.operand), typename(ast.string(cast.ty)))
+}
+
+pub(crate) fn deparse_case(ast: &Ast, operand: ExprRef, arms: Slice, otherwise: ExprRef) -> String {
+    case(ast, operand, arms, otherwise)
+}
+
+pub(crate) fn deparse_exprs(ast: &Ast, slice: Slice) -> String {
+    exprs(ast, slice)
+}
+
+pub(crate) fn deparse_quantified_subquery(ast: &Ast, node: QuantifiedSubqueryExpr) -> String {
+    let (op, negate) =
+        if node.all { (negated_comparison(node.op), true) } else { (node.op, false) };
+    let word = comparison_word(op);
+    let any = format!("({} {word} ANY({}))", expr(ast, node.operand), query(ast, node.query));
+    if negate { format!("(NOT {any})") } else { any }
+}
+
+pub(crate) fn deparse_quantified_array(ast: &Ast, node: QuantifiedArrayExpr) -> String {
+    let quantifier = if node.all { "ALL" } else { "ANY" };
+    let word = operator_word(ast, node.op);
+    format!("({} {word} {quantifier}({}))", expr(ast, node.operand), expr(ast, node.array))
 }
 
 fn comparison_word(op: BinaryOp) -> &'static str {
@@ -789,16 +770,14 @@ fn distinct(operand: &str, against: &str, same: bool) -> String {
 /// Recursive, because the fold happens on the way in and applies again to what it produced. A minus
 /// in front of a minus in front of `3` is the constant `3`.
 fn negated(ast: &Ast, index: ExprRef) -> Option<String> {
-    match ast.expr(index) {
-        Expr::Literal { kind: LiteralKind::Number, text } => {
-            Some(format!("-{}", number(ast.string(text))))
-        }
-        Expr::Unary { op: UnaryOp::Negate, operand } => {
-            let inner = negated(ast, operand)?;
-            Some(inner.strip_prefix('-').unwrap_or(&inner).to_string())
-        }
-        _ => None,
+    if let Some(&LiteralExpr { kind: LiteralKind::Number, text }) = ast.expr_as::<LiteralExpr>(index) {
+        return Some(format!("-{}", number(ast.string(text))));
     }
+    if let Some(&UnaryExpr { op: UnaryOp::Negate, operand }) = ast.expr_as::<UnaryExpr>(index) {
+        let inner = negated(ast, operand)?;
+        return Some(inner.strip_prefix('-').unwrap_or(&inner).to_string());
+    }
+    None
 }
 
 /// An infix operator, parenthesised.
@@ -887,8 +866,9 @@ fn call(
     // is the third spelling of the same function and prints under that name too.
     if written.eq_ignore_ascii_case("count") {
         let starred = list.len() == 1
-            && matches!(ast.expr(list[0]), Expr::Star { qualifier, replacements }
-                if qualifier.is_empty() && replacements.is_empty());
+            && ast.expr_as::<StarExpr>(list[0]).is_some_and(|star| {
+                star.qualifier.is_empty() && star.replacements.is_empty()
+            });
         if starred || list.is_empty() {
             return format!("count_star(){}", filtered(ast, filter));
         }
@@ -930,11 +910,8 @@ pub fn filtered(ast: &Ast, filter: ExprRef) -> String {
 ///
 /// The whole expression is taken rather than its parts, because there are eight of them now and a
 /// call with eight arguments is one the reader has to count along to read.
-fn window(ast: &Ast, index: ExprRef, held: Expr) -> String {
-    let Expr::Window { name, args, distinct, filter, ignore_nulls, order: sorted, spec } = held
-    else {
-        return String::new();
-    };
+fn window(ast: &Ast, index: ExprRef, held: WindowExpr) -> String {
+    let WindowExpr { name, args, distinct, filter, ignore_nulls, order: sorted, spec } = held;
     let word = if distinct { "DISTINCT " } else { "" };
     // The `ORDER BY` inside the brackets goes back where it was written, after the arguments and
     // before `IGNORE NULLS`, which is the order the grammar has them in.
@@ -953,8 +930,9 @@ fn window(ast: &Ast, index: ExprRef, held: Expr) -> String {
     // and not the one the ordinary call path gives.
     let (list, named) = ast.written_args(index, args);
     let bare = list.len() == 1
-        && matches!(ast.expr(list[0]), Expr::Star { qualifier, replacements }
-            if qualifier.is_empty() && replacements.is_empty());
+        && ast.expr_as::<StarExpr>(list[0]).is_some_and(|star| {
+            star.qualifier.is_empty() && star.replacements.is_empty()
+        });
     let inner = if bare { String::new() } else { argument_list(ast, list, named) };
     format!(
         "{}({word}{inner}{sorted}{nulls}){} {}",

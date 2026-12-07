@@ -101,13 +101,16 @@ pub(crate) fn collation_functions(name: &str) -> Result<Vec<&'static str>> {
 /// The name written after `COLLATE`, which is an identifier, a dotted name whose parts the pin
 /// joins with dots, or a string.
 pub(crate) fn written_collation(ast: &Ast, right: ast::ExprRef) -> Option<String> {
-    match ast.expr(right) {
-        ast::Expr::Column { name } => Some(ast.name(name).collect::<Vec<_>>().join(".")),
-        ast::Expr::Literal { kind: LiteralKind::String, text } if text != NONE => {
-            Some(ast.string(text).to_string())
-        }
-        _ => None,
+    if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(right) {
+        return Some(ast.name(name).collect::<Vec<_>>().join("."));
     }
+    if let Some(&ast::LiteralExpr { kind: LiteralKind::String, text }) =
+        ast.expr_as::<ast::LiteralExpr>(right)
+        && text != NONE
+    {
+        return Some(ast.string(text).to_string());
+    }
+    None
 }
 
 /// Whether a value of `ty` can be compared under a collation, which a string can and so can a list
@@ -508,7 +511,8 @@ impl Binder<'_> {
         output: &Scope,
     ) -> (ast::OrderItem, Option<String>) {
         if self.semantics.collations() == Collations::Pin
-            && let ast::Expr::Binary { op: BinaryOp::Collate, left, right } = ast.expr(item.expr)
+            && let Some(&ast::BinaryExpr { op: BinaryOp::Collate, left, right }) =
+                ast.expr_as::<ast::BinaryExpr>(item.expr)
             && self.names_output(ast, left, output)
             && let Some(name) = written_collation(ast, right)
         {
@@ -521,18 +525,20 @@ impl Binder<'_> {
     /// the collation of `from`, the expression it sorts by.
     /// Whether a sort term is a position or the name of a column of `output`.
     fn names_output(&self, ast: &Ast, term: ast::ExprRef, output: &Scope) -> bool {
-        match ast.expr(term) {
-            ast::Expr::Literal { kind: LiteralKind::Number, .. } | ast::Expr::Positional { .. } => {
-                true
-            }
-            ast::Expr::Column { name } => {
-                let parts: Vec<&str> = ast.name(name).collect();
-                let compare = self.semantics.identifier_compare();
-                let [written] = parts.as_slice() else { return false };
-                output.position_of(compare, None, written).is_some()
-            }
-            _ => false,
+        if matches!(
+            ast.expr_as::<ast::LiteralExpr>(term),
+            Some(&ast::LiteralExpr { kind: LiteralKind::Number, .. })
+        ) || ast.is_expr::<ast::PositionalExpr>(term)
+        {
+            return true;
         }
+        if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(term) {
+            let parts: Vec<&str> = ast.name(name).collect();
+            let compare = self.semantics.identifier_compare();
+            let [written] = parts.as_slice() else { return false };
+            return output.position_of(compare, None, written).is_some();
+        }
+        false
     }
 
     pub(crate) fn order_key(

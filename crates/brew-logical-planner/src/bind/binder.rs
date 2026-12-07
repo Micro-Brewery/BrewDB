@@ -1266,112 +1266,111 @@ impl<'a> Binder<'a> {
         let mut folds: Vec<Fold> = Vec::new();
         for target in ast.target_list(key) {
             let span = ast.expr_span(target.expr);
-            match ast.expr(target.expr) {
-                ast::Expr::Column { .. } if target.alias != NONE => {
+            let node = ast.expression(target.expr);
+            if let Some(&ast::ColumnExpr { name }) = node.downcast_ref::<ast::ColumnExpr>() {
+                if target.alias != NONE {
                     return Err(Error::binder(
                         "In USING KEY, only direct calls to an aggregate function can have an alias.",
                     )
                     .with_span(span));
                 }
-                ast::Expr::Column { name } => {
-                    let written = ast.name(name).last().unwrap_or_default();
-                    let Some(at) = fields.iter().position(|field| same_name(&field.name, written))
-                    else {
-                        let names: Vec<&str> =
-                            fields.iter().map(|field| field.name.as_str()).collect();
-                        return Err(Error::binder(format!(
-                            "Referenced column \"{written}\" not found in FROM clause! Candidate bindings: \"{}\"",
-                            names.join("\", \"")
-                        ))
-                        .with_span(span));
-                    };
-                    let at = at as u32;
-                    if !positions.contains(&at) {
-                        positions.push(at);
-                    }
-                }
-                ast::Expr::Function { name, args, distinct, filter }
-                    if Self::folded(&ast.name(name).collect::<Vec<_>>()) =>
-                {
-                    let refused = if filter != NONE {
-                        Some("FILTER clause is not yet supported for aggregates in USING KEY")
-                    } else if distinct {
-                        Some("DISTINCT is not yet supported for aggregates in USING KEY")
-                    } else if !ast.aggregate_order(target.expr).is_empty() {
-                        Some("ORDER BY clause is not yet supported for aggregates in USING KEY")
-                    } else {
-                        None
-                    };
-                    if let Some(refused) = refused {
-                        return Err(Error::binder(refused).with_span(span));
-                    }
-                    // A lone star is no argument at all to the pin, which finds the column before
-                    // it looks for the function, so `count(*)` needs an alias and `avg(*)` with one
-                    // is `avg()`.
-                    let starred = matches!(ast.expr_list(args), [arg] if matches!(
-                        ast.expr(*arg),
-                        ast::Expr::Star { qualifier, replacements }
-                            if qualifier.is_empty() && replacements.is_empty()
-                    ));
-                    if starred && target.alias == NONE {
-                        return Err(Error::binder(
-                            "In USING KEY, an aggregate must either have a column reference or an alias.",
-                        )
-                        .with_span(span));
-                    }
-                    let written = ast.name(name).last().unwrap_or_default();
-                    if starred && !same_name(written, "count") {
-                        let error = resolve(written, &[]).err().unwrap_or_else(|| {
-                            Error::internal("an aggregate that takes no arguments")
-                        });
-                        return Err(Error::binder(format!(
-                            "No matching aggregate function\n{error}"
-                        ))
-                        .with_span(span));
-                    }
-                    let mut fold = self.fold_call(ast, target.expr, over)?;
-                    let first = ast.expr_list(args).first().map(|&arg| ast.expr(arg));
-                    let written = if target.alias != NONE {
-                        ast.string(target.alias)
-                    } else if let Some(ast::Expr::Column { name }) = first {
-                        ast.name(name).last().unwrap_or_default()
-                    } else {
-                        return Err(Error::binder(
-                            "In USING KEY, an aggregate must either have a column reference or an alias.",
-                        )
-                        .with_span(span));
-                    };
-                    let Some(into) =
-                        fields.iter().position(|field| same_name(&field.name, written))
-                    else {
-                        return Err(Error::binder(format!(
-                            "Could not find column with name '\"{written}\"' to bind aggregate to."
-                        ))
-                        .with_span(span));
-                    };
-                    let into = into as u32;
-                    if positions.contains(&into) {
-                        return Err(Error::binder(format!(
-                            "Column '\"{written}\"' cannot be used as both key and aggregate in USING KEY clause. Try using an alias for the aggregation."
-                        ))
-                        .with_span(span));
-                    }
-                    if folds.iter().any(|fold| fold.into == into) {
-                        return Err(Error::binder(format!(
-                            "Column '\"{written}\"' referenced multiple times in USING KEY clause. Try using an alias for one of the aggregates."
-                        ))
-                        .with_span(span));
-                    }
-                    fold.into = into;
-                    folds.push(fold);
-                }
-                _ => {
+                let written = ast.name(name).last().unwrap_or_default();
+                let Some(at) = fields.iter().position(|field| same_name(&field.name, written))
+                else {
+                    let names: Vec<&str> =
+                        fields.iter().map(|field| field.name.as_str()).collect();
                     return Err(Error::binder(format!(
-                        "'{}' can't be used in the USING KEY clause. It has to be either a column name as a key or a direct call to an aggregate function.",
-                        brew_parser::deparse::expression(ast, target.expr)
+                        "Referenced column \"{written}\" not found in FROM clause! Candidate bindings: \"{}\"",
+                        names.join("\", \"")
+                    ))
+                    .with_span(span));
+                };
+                let at = at as u32;
+                if !positions.contains(&at) {
+                    positions.push(at);
+                }
+            } else if let Some(&ast::FunctionExpr { name, args, distinct, filter }) =
+                node.downcast_ref::<ast::FunctionExpr>()
+                && Self::folded(&ast.name(name).collect::<Vec<_>>())
+            {
+                let refused = if filter != NONE {
+                    Some("FILTER clause is not yet supported for aggregates in USING KEY")
+                } else if distinct {
+                    Some("DISTINCT is not yet supported for aggregates in USING KEY")
+                } else if !ast.aggregate_order(target.expr).is_empty() {
+                    Some("ORDER BY clause is not yet supported for aggregates in USING KEY")
+                } else {
+                    None
+                };
+                if let Some(refused) = refused {
+                    return Err(Error::binder(refused).with_span(span));
+                }
+                // A lone star is no argument at all to the pin, which finds the column before
+                // it looks for the function, so `count(*)` needs an alias and `avg(*)` with one
+                // is `avg()`.
+                let starred = matches!(ast.expr_list(args), [arg] if matches!(
+                    ast.expr_as::<ast::StarExpr>(*arg),
+                    Some(&ast::StarExpr { qualifier, replacements })
+                        if qualifier.is_empty() && replacements.is_empty()
+                ));
+                if starred && target.alias == NONE {
+                    return Err(Error::binder(
+                        "In USING KEY, an aggregate must either have a column reference or an alias.",
+                    )
+                    .with_span(span));
+                }
+                let written = ast.name(name).last().unwrap_or_default();
+                if starred && !same_name(written, "count") {
+                    let error = resolve(written, &[]).err().unwrap_or_else(|| {
+                        Error::internal("an aggregate that takes no arguments")
+                    });
+                    return Err(Error::binder(format!(
+                        "No matching aggregate function\n{error}"
                     ))
                     .with_span(span));
                 }
+                let mut fold = self.fold_call(ast, target.expr, over)?;
+                let first =
+                    ast.expr_list(args).first().and_then(|&arg| ast.expr_as::<ast::ColumnExpr>(arg));
+                let written = if target.alias != NONE {
+                    ast.string(target.alias)
+                } else if let Some(&ast::ColumnExpr { name }) = first {
+                    ast.name(name).last().unwrap_or_default()
+                } else {
+                    return Err(Error::binder(
+                        "In USING KEY, an aggregate must either have a column reference or an alias.",
+                    )
+                    .with_span(span));
+                };
+                let Some(into) =
+                    fields.iter().position(|field| same_name(&field.name, written))
+                else {
+                    return Err(Error::binder(format!(
+                        "Could not find column with name '\"{written}\"' to bind aggregate to."
+                    ))
+                    .with_span(span));
+                };
+                let into = into as u32;
+                if positions.contains(&into) {
+                    return Err(Error::binder(format!(
+                        "Column '\"{written}\"' cannot be used as both key and aggregate in USING KEY clause. Try using an alias for the aggregation."
+                    ))
+                    .with_span(span));
+                }
+                if folds.iter().any(|fold| fold.into == into) {
+                    return Err(Error::binder(format!(
+                        "Column '\"{written}\"' referenced multiple times in USING KEY clause. Try using an alias for one of the aggregates."
+                    ))
+                    .with_span(span));
+                }
+                fold.into = into;
+                folds.push(fold);
+            } else {
+                return Err(Error::binder(format!(
+                    "'{}' can't be used in the USING KEY clause. It has to be either a column name as a key or a direct call to an aggregate function.",
+                    brew_parser::deparse::expression(ast, target.expr)
+                ))
+                .with_span(span));
             }
         }
         if positions.is_empty() && !folds.is_empty() {
@@ -1399,12 +1398,13 @@ impl<'a> Binder<'a> {
         // Drop only this call's qualifier so expression binding cannot turn it into a method
         // call. Calls inside its arguments still use ordinary expression binding.
         let mut direct;
-        let ast = if let ast::Expr::Function { name, args, distinct, filter } = ast.expr(call)
+        let ast = if let Some(&ast::FunctionExpr { name, args, distinct, filter }) =
+            ast.expr_as::<ast::FunctionExpr>(call)
             && name.len > 1
         {
             direct = ast.clone();
             let name = ast::Slice { start: name.start + name.len - 1, len: 1 };
-            direct.exprs[call as usize] = ast::Expr::Function { name, args, distinct, filter };
+            direct.replace_expr(call, ast::FunctionExpr { name, args, distinct, filter });
             &direct
         } else {
             ast
@@ -1765,14 +1765,15 @@ impl<'a> Binder<'a> {
             let mut items = Vec::with_capacity(width);
             for (at, &expr) in ast.expr_list(*row).iter().enumerate() {
                 let column = defaults.as_ref().and_then(|defaults| defaults.get(at));
-                items.push(match (ast.expr(expr), column) {
-                    (ast::Expr::Default, Some((ty, default))) => {
-                        self.bind_default(default.as_deref(), ty)?
-                    }
-                    _ => match inputs.get(at).and_then(|&oid| self.read_literal(ast, expr, oid)) {
+                items.push(if ast.is_expr::<ast::DefaultExpr>(expr)
+                    && let Some((ty, default)) = column
+                {
+                    self.bind_default(default.as_deref(), ty)?
+                } else {
+                    match inputs.get(at).and_then(|&oid| self.read_literal(ast, expr, oid)) {
                         Some(value) => value?,
                         None => self.bind_expr(ast, expr, &empty)?,
-                    },
+                    }
                 });
             }
             bound.push(items);
@@ -2885,7 +2886,7 @@ impl<'a> Binder<'a> {
                 aliases.defined = at;
             }
             // `(r).*` is a column for each field of `r`, named by the fields whatever the alias.
-            if let ast::Expr::Fields { record } = ast.expr(target.expr) {
+            if let Some(&ast::FieldsExpr { record }) = ast.expr_as::<ast::FieldsExpr>(target.expr) {
                 let before = self.scalar_subqueries.len();
                 let fields = self.bind_fields(ast, record, input)?;
                 self.lift_over_aggregate(before, above, input)?;
@@ -2944,7 +2945,7 @@ impl<'a> Binder<'a> {
                     continue;
                 }
                 Some(crate::bind::columns::Found::Unpacked(columns)) => {
-                    if matches!(ast.expr(target.expr), ast::Expr::Columns { .. }) {
+                    if ast.is_expr::<ast::ColumnsExpr>(target.expr) {
                         return Err(Error::binder(
                             "*COLUMNS not allowed at the root level, use COLUMNS instead",
                         ));
@@ -2964,8 +2965,12 @@ impl<'a> Binder<'a> {
                 }
             }
             let before = self.scalar_subqueries.len();
-            self.unnest_root = matches!(ast.expr(target.expr), ast::Expr::Function { name, .. }
-                if name.len == 1 && same_name(ast.name(name).last().unwrap_or_default(), "unnest"));
+            self.unnest_root = matches!(
+                ast.expr_as::<ast::FunctionExpr>(target.expr),
+                Some(&ast::FunctionExpr { name, .. })
+                    if name.len == 1
+                        && same_name(ast.name(name).last().unwrap_or_default(), "unnest")
+            );
             let expr = self.bind_expr(ast, target.expr, input);
             self.unnest_root = false;
             let mut expr = expr?;
@@ -2985,51 +2990,52 @@ impl<'a> Binder<'a> {
             }
             // A cast that changes nothing, such as `b::text` of a `VARCHAR`, binds to the column
             // itself, and PostgreSQL gives it no table column, so the written target decides.
-            let plain = matches!(
-                ast.expr(target.expr),
-                ast::Expr::Column { .. } | ast::Expr::Positional { .. }
-            );
+            let target_node = ast.expression(target.expr);
+            let plain =
+                target_node.is::<ast::ColumnExpr>() || target_node.is::<ast::PositionalExpr>();
             let origin = self.origin_through(expr, input);
-            origins.push(match ast.expr(target.expr) {
+            origins.push(if origin.is_none() && crate::bind::context::gives_name(ast, target.expr) {
                 // A bare `current_user` is a one-part column to the parser, so this comes first.
-                _ if origin.is_none() && crate::bind::context::gives_name(ast, target.expr) => {
-                    Some(Origin::typed(NAME))
-                }
+                Some(Origin::typed(NAME))
+            } else if self.semantics.function_rules() == FunctionRules::Postgres
+                && crate::bind::advisory::gives_void(ast, target.expr)
+            {
                 // An advisory lock function such as `pg_advisory_lock` gives `void`.
-                _ if self.semantics.function_rules() == FunctionRules::Postgres
-                    && crate::bind::advisory::gives_void(ast, target.expr) =>
-                {
-                    Some(Origin::typed(VOID))
-                }
-                _ if plain => origin,
+                Some(Origin::typed(VOID))
+            } else if plain {
+                origin
+            } else if target_node.is::<ast::SubqueryExpr>() {
                 // A scalar query is of the type that its column declares, as `exprTypmod` of a
                 // `SubLink` finds it, and is no table column.
-                ast::Expr::Subquery { .. } => self
-                    .subquery_types
+                self.subquery_types
                     .iter()
                     .find(|(at, _)| *at == expr)
-                    .map(|&(_, declared)| Origin::typed(declared)),
+                    .map(|&(_, declared)| Origin::typed(declared))
+            } else if let Some(&ast::ParameterExpr { name }) =
+                target_node.downcast_ref::<ast::ParameterExpr>()
+            {
                 // A parameter is of the type that the client declared for it, as in PostgreSQL.
-                ast::Expr::Parameter { name } => {
-                    self.parameters.declared_type(ast.string(name)).map(Origin::typed)
-                }
+                self.parameters.declared_type(ast.string(name)).map(Origin::typed)
+            } else if let Some(&ast::CastExpr { ty, .. }) =
+                target_node.downcast_ref::<ast::CastExpr>()
+            {
                 // A cast keeps the type it wrote, with the typmod, and is no table column.
-                ast::Expr::Cast { ty, .. } => {
-                    brew_pgtypes::declared_type(ast.string(ty)).map(Origin::typed)
-                }
+                brew_pgtypes::declared_type(ast.string(ty)).map(Origin::typed)
+            } else if matches!(
+                target_node.downcast_ref::<ast::BinaryExpr>(),
+                Some(ast::BinaryExpr { op: ast::BinaryOp::Collate, .. })
+            ) {
                 // A `COLLATE` keeps the type of what it is written on and is no table column.
-                ast::Expr::Binary { op: ast::BinaryOp::Collate, .. } => {
-                    match ast.expr(crate::bind::expr::uncollated(ast, target.expr)) {
-                        ast::Expr::Cast { ty, .. } => {
-                            brew_pgtypes::declared_type(ast.string(ty)).map(Origin::typed)
-                        }
-                        ast::Expr::Column { .. } => {
-                            origin.and_then(|origin| origin.ty).map(Origin::typed)
-                        }
-                        _ => None,
-                    }
+                let inner = ast.expression(crate::bind::expr::uncollated(ast, target.expr));
+                if let Some(&ast::CastExpr { ty, .. }) = inner.downcast_ref::<ast::CastExpr>() {
+                    brew_pgtypes::declared_type(ast.string(ty)).map(Origin::typed)
+                } else if inner.is::<ast::ColumnExpr>() {
+                    origin.and_then(|origin| origin.ty).map(Origin::typed)
+                } else {
+                    None
                 }
-                _ => None,
+            } else {
+                None
             });
             exprs.push(self.over_aggregate(expr, input)?);
             names.push(if target.alias == NONE {
@@ -3051,7 +3057,7 @@ impl<'a> Binder<'a> {
     /// query used, so `SELECT USERID FROM hits` has a column called `UserID`. Identifiers match
     /// without regard to case and the catalog is the one that holds the case.
     pub(crate) fn output_name(&self, ast: &Ast, target: ast::ExprRef, input: &Scope) -> String {
-        if let ast::Expr::Column { name } = ast.expr(target) {
+        if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(target) {
             let parts: Vec<&str> = ast.name(name).collect();
             let compare = self.semantics.identifier_compare();
             if let Ok(found) = input.resolve(compare, &parts) {
@@ -3068,7 +3074,7 @@ impl<'a> Binder<'a> {
             }
             return brew_parser::quoted(parts.last().copied().unwrap_or_default());
         }
-        if let ast::Expr::Positional { index } = ast.expr(target)
+        if let Some(&ast::PositionalExpr { index }) = ast.expr_as::<ast::PositionalExpr>(target)
             && let Ok(found) = input.positional(index)
         {
             return found.name.clone();
@@ -3109,44 +3115,45 @@ impl<'a> Binder<'a> {
         targets: &[ast::Target],
         clause: &str,
     ) -> Result<Option<ast::ExprRef>> {
-        match ast.expr(item) {
-            ast::Expr::Literal { kind: LiteralKind::Number, text } => {
-                let written = ast.string(text);
-                let position: usize = written.parse().map_err(|_| {
-                    Error::binder(format!("{clause} term {written} is not a column"))
-                })?;
-                if position == 0 || position > targets.len() {
-                    return Err(Error::binder(format!(
-                        "{clause} term out of range - should be between 1 and {}",
-                        targets.len()
-                    ))
-                    .state(SqlState::INVALID_COLUMN_REFERENCE)
-                    .pg(format!("{clause} position {position} is not in select list"))
-                    .with_span(ast.expr_span(item)));
-                }
-                Ok(Some(targets[position - 1].expr))
+        let node = ast.expression(item);
+        if let Some(&ast::LiteralExpr { kind: LiteralKind::Number, text }) =
+            node.downcast_ref::<ast::LiteralExpr>()
+        {
+            let written = ast.string(text);
+            let position: usize = written.parse().map_err(|_| {
+                Error::binder(format!("{clause} term {written} is not a column"))
+            })?;
+            if position == 0 || position > targets.len() {
+                return Err(Error::binder(format!(
+                    "{clause} term out of range - should be between 1 and {}",
+                    targets.len()
+                ))
+                .state(SqlState::INVALID_COLUMN_REFERENCE)
+                .pg(format!("{clause} position {position} is not in select list"))
+                .with_span(ast.expr_span(item)));
             }
-            ast::Expr::Column { name } => {
-                let parts: Vec<&str> = ast.name(name).collect();
-                let [written] = parts.as_slice() else { return Ok(None) };
-                let mut found = None;
-                for target in targets {
-                    if target.alias != NONE
-                        && self
-                            .semantics
-                            .identifier_compare()
-                            .same(ast.string(target.alias), written)
-                    {
-                        if found.is_some() {
-                            return Ok(None);
-                        }
-                        found = Some(target.expr);
-                    }
-                }
-                Ok(found)
-            }
-            _ => Ok(None),
+            return Ok(Some(targets[position - 1].expr));
         }
+        if let Some(&ast::ColumnExpr { name }) = node.downcast_ref::<ast::ColumnExpr>() {
+            let parts: Vec<&str> = ast.name(name).collect();
+            let [written] = parts.as_slice() else { return Ok(None) };
+            let mut found = None;
+            for target in targets {
+                if target.alias != NONE
+                    && self
+                        .semantics
+                        .identifier_compare()
+                        .same(ast.string(target.alias), written)
+                {
+                    if found.is_some() {
+                        return Ok(None);
+                    }
+                    found = Some(target.expr);
+                }
+            }
+            return Ok(found);
+        }
+        Ok(None)
     }
 
     // -------------------------------------------------------------- modifiers
@@ -3326,30 +3333,31 @@ impl<'a> Binder<'a> {
         item: ast::ExprRef,
         output: &Scope,
     ) -> Result<Option<usize>> {
-        match ast.expr(item) {
-            ast::Expr::Literal { kind: LiteralKind::Number, text } => {
-                let written = ast.string(text);
-                if written.contains(['.', 'e', 'E']) {
-                    return Ok(None);
-                }
-                let position: usize = written.parse().map_err(|_| {
-                    Error::binder(format!("ORDER BY term {written} is not a column"))
-                })?;
-                Self::output_ordinal(ast, item, position, output).map(Some)
+        let node = ast.expression(item);
+        if let Some(&ast::LiteralExpr { kind: LiteralKind::Number, text }) =
+            node.downcast_ref::<ast::LiteralExpr>()
+        {
+            let written = ast.string(text);
+            if written.contains(['.', 'e', 'E']) {
+                return Ok(None);
             }
-            // `#2` in an `ORDER BY` is the second column of the select list, not of the `FROM`
-            // clause, as the pin's `OrderBinder` reads it.
-            ast::Expr::Positional { index } => {
-                let position = usize::try_from(index).unwrap_or(usize::MAX);
-                Self::output_ordinal(ast, item, position, output).map(Some)
-            }
-            ast::Expr::Column { name } => {
-                let parts: Vec<&str> = ast.name(name).collect();
-                let [written] = parts.as_slice() else { return Ok(None) };
-                Ok(output.position_of(self.semantics.identifier_compare(), None, written))
-            }
-            _ => Ok(None),
+            let position: usize = written.parse().map_err(|_| {
+                Error::binder(format!("ORDER BY term {written} is not a column"))
+            })?;
+            return Self::output_ordinal(ast, item, position, output).map(Some);
         }
+        // `#2` in an `ORDER BY` is the second column of the select list, not of the `FROM`
+        // clause, as the pin's `OrderBinder` reads it.
+        if let Some(&ast::PositionalExpr { index }) = node.downcast_ref::<ast::PositionalExpr>() {
+            let position = usize::try_from(index).unwrap_or(usize::MAX);
+            return Self::output_ordinal(ast, item, position, output).map(Some);
+        }
+        if let Some(&ast::ColumnExpr { name }) = node.downcast_ref::<ast::ColumnExpr>() {
+            let parts: Vec<&str> = ast.name(name).collect();
+            let [written] = parts.as_slice() else { return Ok(None) };
+            return Ok(output.position_of(self.semantics.identifier_compare(), None, written));
+        }
+        Ok(None)
     }
 
     /// The place in `output` of the column at `position`, counted from one.
@@ -3375,8 +3383,8 @@ impl<'a> Binder<'a> {
     fn check_order_literal(&self, ast: &Ast, item: ast::ExprRef) -> Result<()> {
         if !self.semantics.order_by_non_integer_literal()
             && matches!(
-                ast.expr(item),
-                ast::Expr::Literal { kind, text }
+                ast.expr_as::<ast::LiteralExpr>(item),
+                Some(&ast::LiteralExpr { kind, text })
                     if kind != LiteralKind::Number
                         || ast.string(text).contains(['.', 'e', 'E'])
             )
@@ -7494,7 +7502,7 @@ impl<'a> Binder<'a> {
         // function in an ordinary call: one counts rows and the other counts the rows where its
         // argument is not null. A star is not an expression and nothing below this binds one.
         let starred = args.iter().any(|&arg| {
-            matches!(ast.expr(arg), ast::Expr::Star { qualifier, replacements }
+            matches!(ast.expr_as::<ast::StarExpr>(arg), Some(&ast::StarExpr { qualifier, replacements })
                 if qualifier.is_empty() && replacements.is_empty())
         });
         let (name, args): (&str, &[ast::ExprRef]) = if starred {
@@ -8336,9 +8344,16 @@ fn side_type(
 ) -> (Option<ast::ExprRef>, SideType) {
     let ty = &scope.columns[at].ty;
     let written = written_column(ast, query, at, scope.len());
-    let unknown = match written.map(|expr| ast.expr(expr)) {
-        Some(ast::Expr::Parameter { .. }) => return (written, SideType::Parameter),
-        Some(ast::Expr::Literal { kind: LiteralKind::String, .. }) => true,
+    let unknown = match written.map(|expr| ast.expression(expr)) {
+        Some(node) if node.is::<ast::ParameterExpr>() => return (written, SideType::Parameter),
+        Some(node)
+            if matches!(
+                node.downcast_ref::<ast::LiteralExpr>(),
+                Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+            ) =>
+        {
+            true
+        }
         _ => *ty == LogicalType::Null,
     };
     if unknown {
@@ -8372,7 +8387,7 @@ fn written_column(
     };
     let targets = ast.target_list(ast.select(select).targets);
     let starred =
-        targets.iter().any(|target| matches!(ast.expr(target.expr), ast::Expr::Star { .. }));
+        targets.iter().any(|target| ast.is_expr::<ast::StarExpr>(target.expr));
     if starred || targets.len() != width {
         return None;
     }
@@ -8685,11 +8700,11 @@ fn share(value: &Value) -> Option<f64> {
 fn groups_everything(ast: &Ast, select: &ast::Select) -> Result<bool> {
     let written = ast.expr_list(select.group_by);
     let alone = match *written {
-        [only] => match ast.expr(only) {
-            ast::Expr::Star { replacements, .. } => {
+        [only] => match ast.expr_as::<ast::StarExpr>(only) {
+            Some(&ast::StarExpr { replacements, .. }) => {
                 replacements.is_empty() && ast.star_lists(only) == ast::StarLists::default()
             }
-            _ => false,
+            None => false,
         },
         _ => false,
     };

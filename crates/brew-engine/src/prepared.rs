@@ -206,15 +206,22 @@ fn equalities(ast: &Ast, filter: ast::ExprRef) -> Option<Vec<(Vec<String>, Item)
     let mut equal = Vec::new();
     let mut pending = vec![filter];
     while let Some(expr) = pending.pop() {
-        let ast::Expr::Binary { op, left, right } = ast.expr(expr) else { return None };
+        let Some(&ast::BinaryExpr { op, left, right }) = ast.expr_as::<ast::BinaryExpr>(expr) else {
+            return None;
+        };
         match op {
             ast::BinaryOp::And => pending.extend([right, left]),
             ast::BinaryOp::Eq => {
-                let (column, other) = match (ast.expr(left), ast.expr(right)) {
-                    (ast::Expr::Column { name }, _) => (name, right),
-                    (_, ast::Expr::Column { name }) => (name, left),
-                    _ => return None,
-                };
+                let (column, other) =
+                    if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(left) {
+                        (name, right)
+                    } else if let Some(&ast::ColumnExpr { name }) =
+                        ast.expr_as::<ast::ColumnExpr>(right)
+                    {
+                        (name, left)
+                    } else {
+                        return None;
+                    };
                 // A key is never equal to a `NULL`, which the plan answers with no rows.
                 match item(ast, other)? {
                     Item::Null => return None,
@@ -388,12 +395,12 @@ fn item(ast: &Ast, expr: ast::ExprRef) -> Option<Item> {
             Err(_) => written.parse::<i64>().ok().map(|value| Item::Value(Value::BigInt(value))),
         }
     };
-    match ast.expr(expr) {
-        ast::Expr::Parameter { name } => {
-            let name = ast.string(name);
-            Some(Item::Parameter(name.to_owned(), numbered(name)))
-        }
-        ast::Expr::Literal { kind, text } => match kind {
+    if let Some(&ast::ParameterExpr { name }) = ast.expr_as::<ast::ParameterExpr>(expr) {
+        let name = ast.string(name);
+        return Some(Item::Parameter(name.to_owned(), numbered(name)));
+    }
+    if let Some(&ast::LiteralExpr { kind, text }) = ast.expr_as::<ast::LiteralExpr>(expr) {
+        return match kind {
             ast::LiteralKind::Null => Some(Item::Null),
             ast::LiteralKind::True => Some(Item::Value(Value::Boolean(true))),
             ast::LiteralKind::False => Some(Item::Value(Value::Boolean(false))),
@@ -402,15 +409,16 @@ fn item(ast: &Ast, expr: ast::ExprRef) -> Option<Item> {
             }
             ast::LiteralKind::Number => integer(ast.string(text), false),
             ast::LiteralKind::Blob => None,
-        },
-        ast::Expr::Unary { op: ast::UnaryOp::Negate, operand } => match ast.expr(operand) {
-            ast::Expr::Literal { kind: ast::LiteralKind::Number, text } => {
-                integer(ast.string(text), true)
-            }
-            _ => None,
-        },
-        _ => None,
+        };
     }
+    if let Some(&ast::UnaryExpr { op: ast::UnaryOp::Negate, operand }) =
+        ast.expr_as::<ast::UnaryExpr>(expr)
+        && let Some(&ast::LiteralExpr { kind: ast::LiteralKind::Number, text }) =
+            ast.expr_as::<ast::LiteralExpr>(operand)
+    {
+        return integer(ast.string(text), true);
+    }
+    None
 }
 
 /// The values an execution was given, as a [`Direct`] insert reads them.
@@ -585,8 +593,8 @@ impl Upsert {
         }
         let [values @ .., condition] = ast.target_list(select.targets) else { return None };
         if !matches!(
-            ast.expr(condition.expr),
-            ast::Expr::Literal { kind: ast::LiteralKind::True, .. }
+            ast.expr_as::<ast::LiteralExpr>(condition.expr),
+            Some(&ast::LiteralExpr { kind: ast::LiteralKind::True, .. })
         ) {
             return None;
         }
@@ -594,14 +602,17 @@ impl Upsert {
         if columns.is_empty() || columns.len() != values.len() {
             return None;
         }
-        let source = |expr| match ast.expr(expr) {
-            ast::Expr::Column { name } => match ast.name(name).collect::<Vec<_>>().as_slice() {
-                [table, column] if table.eq_ignore_ascii_case("excluded") => {
-                    Some(Source::Excluded((*column).to_owned()))
+        let source = |expr| {
+            if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(expr) {
+                match ast.name(name).collect::<Vec<_>>().as_slice() {
+                    [table, column] if table.eq_ignore_ascii_case("excluded") => {
+                        Some(Source::Excluded((*column).to_owned()))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            },
-            _ => item(ast, expr).map(Source::Given),
+            } else {
+                item(ast, expr).map(Source::Given)
+            }
         };
         let mut changes = Vec::with_capacity(columns.len());
         for (column, value) in columns.into_iter().zip(values) {
@@ -609,22 +620,27 @@ impl Upsert {
                 return None;
             }
             // The held row's column itself, bare or by the table's label.
-            let itself = |expr| match ast.expr(expr) {
-                ast::Expr::Column { name } => match ast.name(name).collect::<Vec<_>>().as_slice() {
-                    [bare] => compare.same(bare, &column),
-                    [table, bare] => compare.same(table, &label) && compare.same(bare, &column),
-                    _ => false,
-                },
-                _ => false,
+            let itself = |expr| {
+                if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(expr) {
+                    match ast.name(name).collect::<Vec<_>>().as_slice() {
+                        [bare] => compare.same(bare, &column),
+                        [table, bare] => compare.same(table, &label) && compare.same(bare, &column),
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
             };
-            let change = match ast.expr(value.expr) {
-                ast::Expr::Binary { op: ast::BinaryOp::Add, left, right } if itself(left) => {
+            let change = match ast.expr_as::<ast::BinaryExpr>(value.expr) {
+                Some(&ast::BinaryExpr { op: ast::BinaryOp::Add, left, right }) if itself(left) => {
                     Change::Add(source(right)?, false)
                 }
-                ast::Expr::Binary { op: ast::BinaryOp::Add, left, right } if itself(right) => {
+                Some(&ast::BinaryExpr { op: ast::BinaryOp::Add, left, right }) if itself(right) => {
                     Change::Add(source(left)?, false)
                 }
-                ast::Expr::Binary { op: ast::BinaryOp::Subtract, left, right } if itself(left) => {
+                Some(&ast::BinaryExpr { op: ast::BinaryOp::Subtract, left, right })
+                    if itself(left) =>
+                {
                     Change::Add(source(right)?, true)
                 }
                 _ => Change::To(source(value.expr)?),
@@ -681,17 +697,21 @@ impl Lookup {
         let mut picks = Vec::new();
         for target in ast.target_list(select.targets) {
             let named = (target.alias != brew_parser::NONE).then(|| ast.string(target.alias));
-            picks.push(match ast.expr(target.expr) {
-                ast::Expr::Star { qualifier, replacements }
-                    if replacements.len == 0
-                        && named.is_none()
-                        && ast.star_lists(target.expr) == ast::StarLists::default() =>
-                {
-                    Pick::All(words(qualifier))
-                }
-                ast::Expr::Column { name } => Pick::Column(words(name), named.map(str::to_owned)),
-                _ => return None,
-            });
+            let pick = if let Some(&ast::StarExpr { qualifier, replacements }) =
+                ast.expr_as::<ast::StarExpr>(target.expr)
+                && replacements.len == 0
+                && named.is_none()
+                && ast.star_lists(target.expr) == ast::StarLists::default()
+            {
+                Pick::All(words(qualifier))
+            } else if let Some(&ast::ColumnExpr { name }) =
+                ast.expr_as::<ast::ColumnExpr>(target.expr)
+            {
+                Pick::Column(words(name), named.map(str::to_owned))
+            } else {
+                return None;
+            };
+            picks.push(pick);
         }
         Some(Self {
             name: words(name),
@@ -766,19 +786,28 @@ impl RangeRead {
         let select = ast.select(select);
         let mut lookup = Lookup::reading(ast, select, compare)?;
         let words = |slice| ast.name(slice).map(str::to_owned).collect::<Vec<_>>();
-        let ast::Expr::Binary { op, left, right } = ast.expr(select.filter) else { return None };
-        let (column, bound, flipped) = match (ast.expr(left), ast.expr(right)) {
-            (ast::Expr::Column { name }, _) => (words(name), item(ast, right)?, false),
-            (_, ast::Expr::Column { name }) => (words(name), item(ast, left)?, true),
-            _ => return None,
+        let Some(&ast::BinaryExpr { op, left, right }) =
+            ast.expr_as::<ast::BinaryExpr>(select.filter)
+        else {
+            return None;
         };
+        let (column, bound, flipped) =
+            if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(left) {
+                (words(name), item(ast, right)?, false)
+            } else if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(right) {
+                (words(name), item(ast, left)?, true)
+            } else {
+                return None;
+            };
         if matches!(bound, Item::Null) {
             return None;
         }
         let reach = reach_of(op, flipped)?;
         // The order is by the same column written the same way, and by nothing the select list
         // names, since an `ORDER BY` takes an output name before a column of the table.
-        let ast::Expr::Column { name } = ast.expr(order.expr) else { return None };
+        let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(order.expr) else {
+            return None;
+        };
         let ordered = words(name);
         let last = ordered.last()?;
         let renamed = lookup.picks.iter().any(|pick| match pick {
@@ -843,16 +872,16 @@ fn reach_of(op: ast::BinaryOp, flipped: bool) -> Option<brew_catalog::Reach> {
 
 /// The `LIMIT` of `query` when it is a number no more than [`RANGE_ROWS`] or a parameter.
 fn limit_of(ast: &Ast, query: ast::Query) -> Option<Limit> {
-    Some(match ast.expr(query.limit) {
-        ast::Expr::Literal { kind: ast::LiteralKind::Number, text } => {
-            Limit::Rows(ast.string(text).parse().ok().filter(|&rows| rows <= RANGE_ROWS)?)
-        }
-        ast::Expr::Parameter { name } => {
-            let name = ast.string(name);
-            Limit::Given(Item::Parameter(name.to_owned(), numbered(name)))
-        }
-        _ => return None,
-    })
+    if let Some(&ast::LiteralExpr { kind: ast::LiteralKind::Number, text }) =
+        ast.expr_as::<ast::LiteralExpr>(query.limit)
+    {
+        return Some(Limit::Rows(ast.string(text).parse().ok().filter(|&rows| rows <= RANGE_ROWS)?));
+    }
+    if let Some(&ast::ParameterExpr { name }) = ast.expr_as::<ast::ParameterExpr>(query.limit) {
+        let name = ast.string(name);
+        return Some(Limit::Given(Item::Parameter(name.to_owned(), numbered(name))));
+    }
+    None
 }
 
 impl FrontRead {
@@ -883,19 +912,27 @@ impl FrontRead {
         let mut bound = None;
         let mut pending = vec![select.filter];
         while let Some(expr) = pending.pop() {
-            let ast::Expr::Binary { op, left, right } = ast.expr(expr) else { return None };
+            let Some(&ast::BinaryExpr { op, left, right }) = ast.expr_as::<ast::BinaryExpr>(expr)
+            else {
+                return None;
+            };
             if op == ast::BinaryOp::And {
                 pending.extend([right, left]);
                 continue;
             }
-            let (column, item, flipped) = match (ast.expr(left), ast.expr(right)) {
-                (ast::Expr::Column { name }, ast::Expr::Parameter { name: item }) => {
-                    (words(name), parameter(item), false)
-                }
-                (ast::Expr::Parameter { name: item }, ast::Expr::Column { name }) => {
-                    (words(name), parameter(item), true)
-                }
-                _ => return None,
+            let (column, item, flipped) = if let Some(&ast::ColumnExpr { name }) =
+                ast.expr_as::<ast::ColumnExpr>(left)
+                && let Some(&ast::ParameterExpr { name: item }) =
+                    ast.expr_as::<ast::ParameterExpr>(right)
+            {
+                (words(name), parameter(item), false)
+            } else if let Some(&ast::ParameterExpr { name: item }) =
+                ast.expr_as::<ast::ParameterExpr>(left)
+                && let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(right)
+            {
+                (words(name), parameter(item), true)
+            } else {
+                return None;
             };
             if op == ast::BinaryOp::Eq {
                 equal.push((column, item));
@@ -913,7 +950,10 @@ impl FrontRead {
             [order] => {
                 // By a column written as it is, and by nothing the select list names, since an
                 // `ORDER BY` takes an output name before a column of the table.
-                let ast::Expr::Column { name } = ast.expr(order.expr) else { return None };
+                let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(order.expr)
+                else {
+                    return None;
+                };
                 let ordered = words(name);
                 let last = ordered.last()?;
                 let renamed = lookup.picks.iter().any(|pick| match pick {
@@ -993,8 +1033,8 @@ impl PointWrite {
         }
         let [star, hit, values @ ..] = ast.target_list(select.targets) else { return None };
         let bare_star = matches!(
-            ast.expr(star.expr),
-            ast::Expr::Star { qualifier, replacements }
+            ast.expr_as::<ast::StarExpr>(star.expr),
+            Some(&ast::StarExpr { qualifier, replacements })
                 if qualifier.len == 0 && replacements.len == 0
         ) && ast.star_lists(star.expr) == ast::StarLists::default();
         if !bare_star || star.alias != brew_parser::NONE || hit.alias != brew_parser::NONE {
@@ -1012,22 +1052,25 @@ impl PointWrite {
                 return None;
             }
             // The column itself, unqualified, which is the only way the shape reads it.
-            let itself = |expr| match ast.expr(expr) {
-                ast::Expr::Column { name } => {
+            let itself = |expr| {
+                if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(expr) {
                     let mut words = ast.name(name);
                     words.next().is_some_and(|word| compare.same(word, &column))
                         && words.next().is_none()
+                } else {
+                    false
                 }
-                _ => false,
             };
-            let set = match ast.expr(value.expr) {
-                ast::Expr::Binary { op: ast::BinaryOp::Add, left, right } if itself(left) => {
+            let set = match ast.expr_as::<ast::BinaryExpr>(value.expr) {
+                Some(&ast::BinaryExpr { op: ast::BinaryOp::Add, left, right }) if itself(left) => {
                     Set::Add(parameter(right)?, false)
                 }
-                ast::Expr::Binary { op: ast::BinaryOp::Add, left, right } if itself(right) => {
+                Some(&ast::BinaryExpr { op: ast::BinaryOp::Add, left, right }) if itself(right) => {
                     Set::Add(parameter(left)?, false)
                 }
-                ast::Expr::Binary { op: ast::BinaryOp::Subtract, left, right } if itself(left) => {
+                Some(&ast::BinaryExpr { op: ast::BinaryOp::Subtract, left, right })
+                    if itself(left) =>
+                {
                     Set::Add(parameter(right)?, true)
                 }
                 _ => Set::To(item(ast, value.expr)?),
