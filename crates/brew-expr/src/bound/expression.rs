@@ -51,12 +51,43 @@ pub enum ExpressionClass {
     Extension,
 }
 
+/// Object-safe cloning and owned arena insertion for [`Expression`] implementations, without
+/// requiring per-node heap allocation inside [`ExprArena`].
+#[doc(hidden)]
+pub trait CloneExpression {
+    /// Clones this expression behind a boxed trait object (`DuckDB::Copy`).
+    fn clone_expression(&self) -> Box<dyn Expression>;
+    /// Moves this boxed expression into `arena`'s concrete typed pool.
+    fn insert_owned(
+        self: Box<Self>,
+        arena: &mut ExprArena,
+        ty: LogicalType,
+        span: Span,
+    ) -> ExprRef;
+}
+
+impl<T: Expression + Clone> CloneExpression for T {
+    fn clone_expression(&self) -> Box<dyn Expression> {
+        Box::new(self.clone())
+    }
+
+    fn insert_owned(
+        self: Box<Self>,
+        arena: &mut ExprArena,
+        ty: LogicalType,
+        span: Span,
+    ) -> ExprRef {
+        arena.insert_expression(*self, ty, span)
+    }
+}
+
 /// Polymorphic contract for a bound expression node (aligned with DuckDB's `Expression`).
 ///
-/// Built-in [`Expr`] nodes and typed wrappers (`ColumnExpr`, `CastExpr`, `FunctionExpr`, ...) as
-/// well as custom extension expressions implement this trait so binder, optimizer, CSE, and
-/// planner passes can query expression semantics uniformly without duplicating variant switches.
-pub trait Expression: Any + Debug + Send + Sync {
+/// Built-in typed structs (`ColumnExpr`, `CastExpr`, `FunctionExpr`, ...) as well as custom
+/// extension expressions implement this trait and are stored contiguously in [`ExprArena`], so
+/// binder, optimizer, CSE, and planner passes can query expression semantics uniformly without
+/// duplicating variant switches.
+pub trait Expression: Any + Debug + Send + Sync + CloneExpression {
     /// Coarse class identifying the family of this expression.
     fn expression_class(&self) -> ExpressionClass;
 
@@ -185,8 +216,40 @@ pub trait Expression: Any + Debug + Send + Sync {
     /// Returns an internal error if this expression violates arena invariants.
     fn validate(&self, arena: &ExprArena, reference: ExprRef) -> Result<()>;
 
-    /// Clones this expression behind a boxed trait object (`DuckDB::Copy`).
-    fn clone_expression(&self) -> Box<dyn Expression>;
+    /// Projects a built-in expression node to its lightweight [`Expr`] enum view.
+    ///
+    /// Custom extension expressions return `None`, causing [`ExprAccess::expr`] to yield
+    /// [`Expr::Extension`].
+    fn to_builtin(&self) -> Option<Expr> {
+        None
+    }
+
+    /// Formats this expression for logical `EXPLAIN` output.
+    ///
+    /// # Errors
+    ///
+    /// Returns a formatting error if writing to `out` fails.
+    fn format_expr(
+        &self,
+        _arena: &dyn ExprAccess,
+        _reference: ExprRef,
+        out: &mut dyn std::fmt::Write,
+    ) -> std::fmt::Result {
+        write!(out, "<{}>", self.kind_name())
+    }
+
+    /// Rebuilds this expression with rewritten child references, in the same order emitted by
+    /// [`Self::for_each_child`].
+    ///
+    /// Custom extension expressions that own child [`ExprRef`]s should override this so
+    /// [`rewrite_expr`](super::rewrite_expr) can rebuild them after child rewrites.
+    fn with_new_children(
+        &self,
+        _arena: &mut ExprArena,
+        _children: &[ExprRef],
+    ) -> Option<Box<dyn Expression>> {
+        None
+    }
 }
 
 impl dyn Expression + '_ {
@@ -230,7 +293,7 @@ impl Debug for BoundExpr<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BoundExpr")
             .field("reference", &self.reference)
-            .field("expr", self.arena.expr(self.reference))
+            .field("expr", &self.as_expression())
             .field("return_type", self.return_type())
             .field("span", &self.span())
             .finish()
@@ -612,8 +675,8 @@ macro_rules! impl_typed_expression {
             fn validate(&self, arena: &ExprArena, reference: ExprRef) -> Result<()> {
                 Expr::from(*self).validate(arena, reference)
             }
-            fn clone_expression(&self) -> Box<dyn Expression> {
-                Box::new(*self)
+            fn to_builtin(&self) -> Option<Expr> {
+                Some(Expr::from(*self))
             }
         }
     };
@@ -647,6 +710,7 @@ impl Expression for Expr {
             Self::Case { .. } => ExpressionClass::BoundCase,
             Self::Lambda { .. } => ExpressionClass::BoundLambda,
             Self::LambdaParam(_) => ExpressionClass::BoundLambdaRef,
+            Self::Extension(_) => ExpressionClass::Extension,
         }
     }
 
@@ -664,12 +728,14 @@ impl Expression for Expr {
             Self::Case { .. } => "case",
             Self::Lambda { .. } => "lambda",
             Self::LambdaParam(_) => "lambda_param",
+            Self::Extension(_) => "extension",
         }
     }
 
     fn for_each_child(&self, arena: &dyn ExprAccess, visit: &mut dyn FnMut(ExprRef)) {
         match *self {
             Self::Column(_) | Self::Input(_) | Self::Constant(_) | Self::LambdaParam(_) => {}
+            Self::Extension(reference) => arena.expression(reference).for_each_child(arena, visit),
             Self::Cast { input, .. } | Self::Lambda { body: input, .. } => visit(input),
             Self::Compare { left, right, .. } => {
                 visit(left);
@@ -712,6 +778,9 @@ impl Expression for Expr {
     }
 
     fn is_aggregate(&self, arena: &dyn ExprAccess) -> bool {
+        if let Self::Extension(reference) = *self {
+            return arena.expression(reference).is_aggregate(arena);
+        }
         if matches!(self, Self::Aggregate { .. }) {
             return true;
         }
@@ -725,6 +794,9 @@ impl Expression for Expr {
     }
 
     fn is_window(&self, arena: &dyn ExprAccess) -> bool {
+        if let Self::Extension(reference) = *self {
+            return arena.expression(reference).is_window(arena);
+        }
         if matches!(self, Self::Window { .. }) {
             return true;
         }
@@ -738,7 +810,8 @@ impl Expression for Expr {
     }
 
     fn is_scalar(&self, arena: &dyn ExprAccess) -> bool {
-        match self {
+        match *self {
+            Self::Extension(reference) => arena.expression(reference).is_scalar(arena),
             Self::Column(_)
             | Self::Input(_)
             | Self::Aggregate { .. }
@@ -759,6 +832,9 @@ impl Expression for Expr {
     }
 
     fn has_lambda(&self, arena: &dyn ExprAccess) -> bool {
+        if let Self::Extension(reference) = *self {
+            return arena.expression(reference).has_lambda(arena);
+        }
         if matches!(self, Self::Lambda { .. } | Self::LambdaParam(_)) {
             return true;
         }
@@ -772,6 +848,9 @@ impl Expression for Expr {
     }
 
     fn is_volatile(&self, arena: &dyn ExprAccess) -> bool {
+        if let Self::Extension(reference) = *self {
+            return arena.expression(reference).is_volatile(arena);
+        }
         if let Self::Function { name, .. } = *self
             && arena.function(name).is_some_and(|f| {
                 f.descriptor().volatility == Volatility::Volatile || f.descriptor().side_effects
@@ -789,6 +868,9 @@ impl Expression for Expr {
     }
 
     fn requires_rebind(&self, arena: &dyn ExprAccess) -> bool {
+        if let Self::Extension(reference) = *self {
+            return arena.expression(reference).requires_rebind(arena);
+        }
         if let Self::Function { name, .. } = *self
             && arena.is_function_volatile(name)
         {
@@ -805,6 +887,7 @@ impl Expression for Expr {
 
     fn propagates_null_values(&self, arena: &dyn ExprAccess) -> bool {
         match *self {
+            Self::Extension(reference) => arena.expression(reference).propagates_null_values(arena),
             Self::Cast { .. } => true,
             Self::Compare { op, .. } => {
                 !matches!(op, CompareOp::DistinctFrom | CompareOp::NotDistinctFrom)
@@ -825,6 +908,9 @@ impl Expression for Expr {
     }
 
     fn is_foldable(&self, arena: &dyn ExprAccess) -> bool {
+        if let Self::Extension(reference) = *self {
+            return arena.expression(reference).is_foldable(arena);
+        }
         if let Self::Function { name, .. } = *self
             && arena.function(name).is_some_and(|f| {
                 f.descriptor().volatility != Volatility::Immutable
@@ -844,6 +930,7 @@ impl Expression for Expr {
 
     fn can_throw(&self, arena: &dyn ExprAccess) -> bool {
         match *self {
+            Self::Extension(reference) => arena.expression(reference).can_throw(arena),
             Self::Column(_) | Self::Input(_) | Self::Constant(_) | Self::LambdaParam(_) => false,
             Self::Cast { input, try_cast } => !try_cast || arena.expression(input).can_throw(arena),
             Self::Function { .. } => true,
@@ -860,68 +947,34 @@ impl Expression for Expr {
     }
 
     fn equals(&self, other: &dyn Expression, arena: &dyn ExprAccess) -> bool {
-        let Some(other_expr) = extract_expr(other) else {
+        if let Self::Extension(reference) = *self {
+            return arena.expression(reference).equals(other, arena);
+        }
+        let Some(other_expr) = other.to_builtin() else {
             return false;
         };
         expr_shape_equals(arena, self, &other_expr)
     }
 
     fn hash_expr(&self, arena: &dyn ExprAccess) -> u64 {
+        if let Self::Extension(reference) = *self {
+            return arena.expression(reference).hash_expr(arena);
+        }
         let mut hasher = DefaultHasher::new();
         hash_expr_into(arena, self, &mut hasher);
         hasher.finish()
     }
 
     fn validate(&self, arena: &ExprArena, reference: ExprRef) -> Result<()> {
+        if let Self::Extension(inner) = *self {
+            return arena.expression(inner).validate(arena, reference);
+        }
         validate_expr_node(arena, self, reference)
     }
 
-    fn clone_expression(&self) -> Box<dyn Expression> {
-        Box::new(self.clone())
+    fn to_builtin(&self) -> Option<Expr> {
+        if matches!(self, Self::Extension(_)) { None } else { Some(*self) }
     }
-}
-
-fn extract_expr(expr: &dyn Expression) -> Option<Expr> {
-    if let Some(e) = expr.downcast_ref::<Expr>() {
-        return Some(e.clone());
-    }
-    if let Some(e) = expr.downcast_ref::<ColumnExpr>() {
-        return Some((*e).into());
-    }
-    if let Some(e) = expr.downcast_ref::<InputExpr>() {
-        return Some((*e).into());
-    }
-    if let Some(e) = expr.downcast_ref::<ConstantExpr>() {
-        return Some((*e).into());
-    }
-    if let Some(e) = expr.downcast_ref::<CastExpr>() {
-        return Some((*e).into());
-    }
-    if let Some(e) = expr.downcast_ref::<CompareExpr>() {
-        return Some((*e).into());
-    }
-    if let Some(e) = expr.downcast_ref::<ConjunctionExpr>() {
-        return Some((*e).into());
-    }
-    if let Some(e) = expr.downcast_ref::<FunctionExpr>() {
-        return Some((*e).into());
-    }
-    if let Some(e) = expr.downcast_ref::<AggregateExpr>() {
-        return Some((*e).into());
-    }
-    if let Some(e) = expr.downcast_ref::<WindowExpr>() {
-        return Some((*e).into());
-    }
-    if let Some(e) = expr.downcast_ref::<CaseExpr>() {
-        return Some((*e).into());
-    }
-    if let Some(e) = expr.downcast_ref::<LambdaExpr>() {
-        return Some((*e).into());
-    }
-    if let Some(e) = expr.downcast_ref::<LambdaParamExpr>() {
-        return Some((*e).into());
-    }
-    None
 }
 
 fn expr_shape_equals(arena: &dyn ExprAccess, left: &Expr, right: &Expr) -> bool {
@@ -1040,7 +1093,7 @@ fn expr_shape_equals(arena: &dyn ExprAccess, left: &Expr, right: &Expr) -> bool 
 
 fn hash_child(arena: &dyn ExprAccess, reference: ExprRef, hasher: &mut impl Hasher) {
     hash_logical_type(arena.expr_type(reference), hasher);
-    hash_expr_into(arena, arena.expr(reference), hasher);
+    arena.expression(reference).hash_expr(arena).hash(hasher);
 }
 
 fn hash_logical_type(ty: &LogicalType, hasher: &mut impl Hasher) {
@@ -1162,6 +1215,9 @@ fn hash_expr_into(arena: &dyn ExprAccess, expr: &Expr, hasher: &mut impl Hasher)
             }
             hash_child(arena, body, hasher);
         }
+        Expr::Extension(reference) => {
+            arena.expression(reference).hash_expr(arena).hash(hasher);
+        }
     }
 }
 
@@ -1259,6 +1315,9 @@ pub(super) fn validate_expr_node(
             if let Some(otherwise) = otherwise {
                 backwards(otherwise)?;
             }
+        }
+        Expr::Extension(inner) => {
+            arena.expression(inner).validate(arena, reference)?;
         }
     }
     Ok(())

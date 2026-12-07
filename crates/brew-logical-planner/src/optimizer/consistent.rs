@@ -261,7 +261,7 @@ fn rewrite(
     // The extremes, each a plain column of one relation with the type the aggregate returns.
     let mut extremes = Vec::new();
     for &aggregate in plan.expr_list(aggregates) {
-        let Expr::Aggregate { name, args, filter, .. } = *plan.expr(aggregate) else {
+        let Expr::Aggregate { name, args, filter, .. } = plan.expr(aggregate) else {
             return because("holds something that is not an aggregate call");
         };
         let called = plan.string(name).to_ascii_lowercase();
@@ -825,7 +825,7 @@ fn gather(
 
 /// Splits a predicate into the conjuncts of its top level `AND`.
 fn conjuncts(plan: &Plan, predicate: ExprRef, into: &mut Vec<ExprRef>) {
-    match *plan.expr(predicate) {
+    match plan.expr(predicate) {
         Expr::Conjunction { op: ConjunctionOp::And, children } => {
             for &child in plan.expr_list(children) {
                 conjuncts(plan, child, into);
@@ -902,7 +902,7 @@ impl Resolver<'_> {
 
     /// The column an expression is, if it is nothing but a column.
     fn plain(&self, plan: &Plan, expr: ExprRef) -> Option<Place> {
-        match *plan.expr(expr) {
+        match plan.expr(expr) {
             Expr::Column(binding) => self.place(plan, binding),
             _ => None,
         }
@@ -921,7 +921,7 @@ fn equality(
     relations: &[Relation],
     condition: ExprRef,
 ) -> Option<(Place, Place)> {
-    let Expr::Compare { op: CompareOp::Equal, left, right } = *plan.expr(condition) else {
+    let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
         return None;
     };
     let one = key(plan, find, relations, left)?;
@@ -931,7 +931,7 @@ fn equality(
 
 /// One side of a join equality, as the column it reads.
 fn key(plan: &Plan, find: &Resolver<'_>, relations: &[Relation], side: ExprRef) -> Option<Place> {
-    let place = match *plan.expr(side) {
+    let place = match plan.expr(side) {
         Expr::Cast { input, try_cast: false } => {
             let place = find.plain(plan, input)?;
             if !widens(&field(plan, relations, place).ty, plan.expr_type(side)) {
@@ -2155,7 +2155,7 @@ fn rebound(
     moved: &HashMap<u32, u32>,
     find: &Resolver<'_>,
 ) -> ExprRef {
-    if let Expr::Column(binding) = *plan.expr(expr) {
+    if let Expr::Column(binding) = plan.expr(expr) {
         let (_, column) =
             find.place(plan, binding).expect("the predicate was checked to read this");
         let ty = plan.expr_type(expr).clone();

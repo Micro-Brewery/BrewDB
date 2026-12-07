@@ -296,7 +296,7 @@ impl Binder<'_> {
             return Ok(column);
         }
         let list = self.unnests[before].arg;
-        let Expr::Function { args: bound, .. } = *self.plan().expr(list) else {
+        let Expr::Function { args: bound, .. } = self.plan().expr(list) else {
             return Ok(column);
         };
         let bound = self.plan().expr_list(bound).to_vec();
@@ -333,7 +333,7 @@ impl Binder<'_> {
             }
             _ => {}
         }
-        let value = match *self.plan().expr(bound) {
+        let value = match self.plan().expr(bound) {
             Expr::Cast { input, .. } => input,
             _ => bound,
         };

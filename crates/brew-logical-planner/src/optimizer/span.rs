@@ -153,11 +153,11 @@ fn derived(plan: &Plan, links: &[Linked]) -> Vec<Derived> {
         }
         for &condition in plan.expr_list(conditions) {
             let Expr::Compare { op: CompareOp::Equal, left: one, right: two } =
-                *plan.expr(condition)
+                plan.expr(condition)
             else {
                 continue;
             };
-            let (&Expr::Column(one), &Expr::Column(two)) = (plan.expr(one), plan.expr(two)) else {
+            let (Expr::Column(one), Expr::Column(two)) = (plan.expr(one), plan.expr(two)) else {
                 continue;
             };
             let sides =
@@ -473,7 +473,7 @@ fn compare(
 fn conjoined(plan: &mut Plan, held: Option<ExprRef>, tests: &[ExprRef]) -> ExprRef {
     let mut all = Vec::with_capacity(tests.len() + 2);
     if let Some(held) = held {
-        match *plan.expr(held) {
+        match plan.expr(held) {
             Expr::Conjunction { op: ConjunctionOp::And, children } => {
                 all.extend_from_slice(plan.expr_list(children));
             }

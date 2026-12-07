@@ -212,7 +212,7 @@ fn holds(plan: &Plan, at: NodeRef, held: &mut Vec<Equal>) {
             {
                 let mut ands = vec![predicate];
                 while let Some(expr) = ands.pop() {
-                    match *plan.expr(expr) {
+                    match plan.expr(expr) {
                         Expr::Conjunction { op: ConjunctionOp::And, children } => {
                             ands.extend_from_slice(plan.expr_list(children));
                         }
@@ -581,10 +581,10 @@ fn multiplies(
 
 /// The two columns a condition says are equal, where it is `=` between two bare columns of one type.
 fn equated(plan: &Plan, condition: ExprRef) -> Option<Equal> {
-    let Expr::Compare { op: CompareOp::Equal, left, right } = *plan.expr(condition) else {
+    let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
         return None;
     };
-    let (&Expr::Column(one), &Expr::Column(other)) = (plan.expr(left), plan.expr(right)) else {
+    let (Expr::Column(one), Expr::Column(other)) = (plan.expr(left), plan.expr(right)) else {
         return None;
     };
     (plan.expr_type(left) == plan.expr_type(right)).then_some(((one, left), (other, right)))

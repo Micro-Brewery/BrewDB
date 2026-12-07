@@ -172,7 +172,7 @@ fn forwarded(
 ) -> Option<Vec<SortKey>> {
     let mut below = Vec::with_capacity(keys.len());
     for key in keys {
-        let Expr::Column(binding) = *plan.expr(key.expr) else {
+        let Expr::Column(binding) = plan.expr(key.expr) else {
             return None;
         };
         if binding.table != index {

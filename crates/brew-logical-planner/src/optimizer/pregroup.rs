@@ -135,7 +135,7 @@ fn split(plan: &mut Plan, at: NodeRef, stats: &Facts, free: bool) -> Option<Node
     }
     let keys = plan.expr_list(groups).to_vec();
     let column = only_column(plan, &keys)?;
-    if keys.iter().all(|&key| *plan.expr(key) == Expr::Column(column)) {
+    if keys.iter().all(|&key| plan.expr(key) == Expr::Column(column)) {
         return None;
     }
     let (_, column_ty) =
@@ -198,7 +198,7 @@ fn partial(
     never_null: &dyn Fn(&Plan, ExprRef) -> bool,
     partials: &mut Vec<ExprRef>,
 ) -> Option<Split> {
-    let Expr::Aggregate { name, args, distinct, filter } = *plan.expr(call) else { return None };
+    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(call) else { return None };
     if distinct || filter.is_some() {
         return None;
     }
@@ -217,7 +217,7 @@ fn partial(
             partials.push(call);
             Some(Split::Counted(at))
         }
-        ("min" | "max", [arg]) if *plan.expr(*arg) == Expr::Column(column) => Some(Split::Key),
+        ("min" | "max", [arg]) if plan.expr(*arg) == Expr::Column(column) => Some(Split::Key),
         ("min" | "max", [_]) => {
             partials.push(call);
             Some(Split::Again(at))
@@ -273,7 +273,7 @@ fn partial(
 /// Where a `count(*)` is among the partials, if one is.
 fn rows(plan: &Plan, partials: &[ExprRef]) -> Option<usize> {
     partials.iter().position(|&partial| {
-        matches!(*plan.expr(partial), Expr::Aggregate { name, args, distinct: false, filter: None }
+        matches!(plan.expr(partial), Expr::Aggregate { name, args, distinct: false, filter: None }
             if plan.string(name) == "count_star" && plan.expr_list(args).is_empty())
     })
 }
@@ -321,7 +321,7 @@ fn rewrite(
     for (&call, &split) in calls.iter().zip(splits) {
         let ty = plan.expr_type(call).clone();
         let span = plan.expr_span(call);
-        let Expr::Aggregate { name, .. } = *plan.expr(call) else { continue };
+        let Expr::Aggregate { name, .. } = plan.expr(call) else { continue };
         let name = plan.string(name).to_owned();
         match split {
             Split::Key => {

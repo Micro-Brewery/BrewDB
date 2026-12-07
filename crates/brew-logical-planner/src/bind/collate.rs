@@ -426,7 +426,7 @@ impl Binder<'_> {
         let inputs: Vec<ExprRef> = match plan.expr(expr) {
             Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
             Expr::Column(binding) => {
-                let binding = *binding;
+                let binding = binding;
                 let span = plan.expr_span(expr);
                 let collated = collatable(plan.expr_type(expr));
                 let result = match self.produced(binding)? {
@@ -443,21 +443,26 @@ impl Binder<'_> {
                 self.collated.derived.insert(expr, result);
                 return Ok(result);
             }
-            Expr::Cast { input, .. } => vec![*input],
-            Expr::Compare { left, right, .. } => vec![*left, *right],
+            Expr::Cast { input, .. } => vec![input],
+            Expr::Compare { left, right, .. } => vec![left, right],
             Expr::Conjunction { children: args, .. }
             | Expr::Function { args, .. }
             | Expr::Aggregate { args, .. }
-            | Expr::Window { args, .. } => plan.expr_list(*args).to_vec(),
+            | Expr::Window { args, .. } => plan.expr_list(args).to_vec(),
             Expr::Case { arms, otherwise } => {
-                let arms = plan.arm_list(*arms).to_vec();
-                let otherwise = *otherwise;
+                let arms = plan.arm_list(arms).to_vec();
+                let otherwise = otherwise;
                 for arm in &arms {
                     self.derive_collation(arm.when)?;
                 }
                 arms.iter().map(|arm| arm.then).chain(otherwise).collect()
             }
             Expr::Constant(_) | Expr::Lambda { .. } | Expr::LambdaParam(_) => Vec::new(),
+            Expr::Extension(_) => {
+                let mut kids = Vec::new();
+                plan.for_each_operand(expr, &mut |child| kids.push(child));
+                kids
+            }
         };
         let merged = self.merge_collations(&inputs)?;
         let unresolved = matches!(
@@ -468,10 +473,10 @@ impl Binder<'_> {
             let plan = self.plan();
             let what = match plan.expr(expr) {
                 Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
-                Expr::Compare { left, .. } if collatable(plan.expr_type(*left)) => {
+                Expr::Compare { left, .. } if collatable(plan.expr_type(left)) => {
                     Some("string comparison")
                 }
-                Expr::Function { name, .. } => needs_collation(plan.string(*name)),
+                Expr::Function { name, .. } => needs_collation(plan.string(name)),
                 _ => None,
             };
             if let Some(what) = what {

@@ -67,7 +67,7 @@ fn drop_keys(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
 
 /// Whether `expr`, read over the output of `below`, is the same value on every row.
 fn constant(plan: &Plan, below: NodeRef, expr: ExprRef) -> bool {
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Constant(_) => true,
         Expr::Cast { input, .. } => constant(plan, below, input),
         Expr::Column(binding) => written(plan, below, binding),

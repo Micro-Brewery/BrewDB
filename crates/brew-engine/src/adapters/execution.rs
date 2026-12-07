@@ -217,10 +217,10 @@ pub(crate) fn is_native_summary_aggregate(
         let Expr::Aggregate { name, args, distinct: false, filter: None } = plan.expr(expr) else {
             return false;
         };
-        if plan.string(*name) != expected {
+        if plan.string(name) != expected {
             return false;
         }
-        let args = plan.expr_list(*args);
+        let args = plan.expr_list(args);
         args.len() == arguments
             && args.iter().all(|arg| {
                 matches!(plan.expr(*arg), Expr::Column(column) if column.table == source_index)

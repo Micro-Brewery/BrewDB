@@ -194,7 +194,7 @@ fn matched(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<Push> {
     let mut aggregate = None;
     let mut pairs = Vec::new();
     for &condition in plan.expr_list(conditions) {
-        let Expr::Compare { op, left: one, right: other } = *plan.expr(condition) else {
+        let Expr::Compare { op, left: one, right: other } = plan.expr(condition) else {
             continue;
         };
         if !matches!(op, CompareOp::Equal | CompareOp::NotDistinctFrom) {
@@ -203,10 +203,10 @@ fn matched(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<Push> {
         // The condition is written either way round, and the two sides of a join produce disjoint
         // sets of columns, so trying both orders finds at most one of them.
         for (inner, held) in [(one, other), (other, one)] {
-            let Expr::Column(binding) = *plan.expr(inner) else {
+            let Expr::Column(binding) = plan.expr(inner) else {
                 continue;
             };
-            let Expr::Column(read) = *plan.expr(held) else {
+            let Expr::Column(read) = plan.expr(held) else {
                 continue;
             };
             if !outer.contains(read.table) {
@@ -226,7 +226,7 @@ fn matched(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<Push> {
             let Some(&group) = plan.expr_list(groups).get(position) else {
                 continue;
             };
-            if !matches!(*plan.expr(group), Expr::Column(_))
+            if !matches!(plan.expr(group), Expr::Column(_))
                 || plan.expr_type(group) != plan.expr_type(held)
             {
                 continue;
@@ -377,7 +377,7 @@ fn traced(plan: &Plan, at: NodeRef, binding: ColumnBinding) -> Option<(NodeRef, 
             {
                 let position = usize::try_from(binding.column).ok()?;
                 let &expr = plan.expr_list(exprs).get(position)?;
-                let Expr::Column(below) = *plan.expr(expr) else {
+                let Expr::Column(below) = plan.expr(expr) else {
                     return None;
                 };
                 traced(plan, input, below)
@@ -606,7 +606,7 @@ fn carry(plan: &mut Plan, was: u32, fresh: u32) {
 /// Appended rather than edited, because the expression it is written from is still read by the
 /// relation that was copied.
 pub(crate) fn renamed(plan: &mut Plan, expr: ExprRef, renames: &[(u32, u32)]) -> ExprRef {
-    if let Expr::Column(binding) = *plan.expr(expr) {
+    if let Expr::Column(binding) = plan.expr(expr) {
         let Some(&(_, fresh)) = renames.iter().find(|&&(was, _)| was == binding.table) else {
             return expr;
         };

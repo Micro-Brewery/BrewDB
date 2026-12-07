@@ -90,7 +90,7 @@ pub fn convert(plan: &mut Plan) {
         else {
             continue;
         };
-        let Expr::Column(tested) = *plan.expr(predicate) else {
+        let Expr::Column(tested) = plan.expr(predicate) else {
             continue;
         };
         // The marker is the last column the gathered side produces, which is what the operator
@@ -197,7 +197,7 @@ pub fn narrow(plan: &mut Plan) {
             continue;
         };
         let driving = produced(plan, left);
-        let grouped = plan.expr_list(groups).iter().all(|&group| match *plan.expr(group) {
+        let grouped = plan.expr_list(groups).iter().all(|&group| match plan.expr(group) {
             Expr::Column(binding) => driving.contains(binding.table),
             _ => false,
         });

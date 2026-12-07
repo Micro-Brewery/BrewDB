@@ -149,7 +149,7 @@ pub(crate) fn write_expr<W: Write + ?Sized>(
 }
 
 fn write_form<W: Write + ?Sized>(plan: &Plan, out: &mut W, expr: ExprRef) -> fmt::Result {
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Column(binding) => write!(out, "#{}.{}", binding.table, binding.column),
         Expr::Input(position) => write!(out, "$input.{position}"),
         Expr::Constant(value) => write_value(out, plan.value(value)),
@@ -261,6 +261,11 @@ fn write_form<W: Write + ?Sized>(plan: &Plan, out: &mut W, expr: ExprRef) -> fmt
                 write_expr(plan, out, otherwise)?;
             }
             out.write_str(" END")
+        }
+        Expr::Extension(reference) => {
+            let mut formatted = String::new();
+            plan.expression(reference).format_expr(plan, reference, &mut formatted)?;
+            out.write_str(&formatted)
         }
     }
 }

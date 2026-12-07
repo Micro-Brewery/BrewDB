@@ -68,72 +68,15 @@ where
     A: ExprAccess + ?Sized,
     V: ExprVisitor + ?Sized,
 {
-    match *arena.expr(expr) {
-        Expr::Column(_) | Expr::Input(_) | Expr::Constant(_) | Expr::LambdaParam(_) => {}
-        Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => {
-            if walk_expr(arena, input, visitor) == VisitControl::Stop {
-                return VisitControl::Stop;
-            }
+    let mut control = VisitControl::Continue;
+    arena.visit_operands(expr, &mut |child| {
+        if control == VisitControl::Continue
+            && walk_expr(arena, child, visitor) == VisitControl::Stop
+        {
+            control = VisitControl::Stop;
         }
-        Expr::Compare { left, right, .. } => {
-            if walk_expr(arena, left, visitor) == VisitControl::Stop
-                || walk_expr(arena, right, visitor) == VisitControl::Stop
-            {
-                return VisitControl::Stop;
-            }
-        }
-        Expr::Conjunction { children, .. } | Expr::Function { args: children, .. } => {
-            for &child in arena.expr_list(children) {
-                if walk_expr(arena, child, visitor) == VisitControl::Stop {
-                    return VisitControl::Stop;
-                }
-            }
-        }
-        Expr::Aggregate { args, filter, .. } => {
-            for &arg in arena.expr_list(args) {
-                if walk_expr(arena, arg, visitor) == VisitControl::Stop {
-                    return VisitControl::Stop;
-                }
-            }
-            if let Some(inner) = filter
-                && walk_expr(arena, inner, visitor) == VisitControl::Stop
-            {
-                return VisitControl::Stop;
-            }
-        }
-        Expr::Window { args, filter, order, .. } => {
-            for &arg in arena.expr_list(args) {
-                if walk_expr(arena, arg, visitor) == VisitControl::Stop {
-                    return VisitControl::Stop;
-                }
-            }
-            if let Some(inner) = filter
-                && walk_expr(arena, inner, visitor) == VisitControl::Stop
-            {
-                return VisitControl::Stop;
-            }
-            for key in arena.sort_key_list(order) {
-                if walk_expr(arena, key.expr, visitor) == VisitControl::Stop {
-                    return VisitControl::Stop;
-                }
-            }
-        }
-        Expr::Case { arms, otherwise } => {
-            for arm in arena.arm_list(arms) {
-                if walk_expr(arena, arm.when, visitor) == VisitControl::Stop
-                    || walk_expr(arena, arm.then, visitor) == VisitControl::Stop
-                {
-                    return VisitControl::Stop;
-                }
-            }
-            if let Some(inner) = otherwise
-                && walk_expr(arena, inner, visitor) == VisitControl::Stop
-            {
-                return VisitControl::Stop;
-            }
-        }
-    }
-    VisitControl::Continue
+    });
+    control
 }
 
 /// Visits `root` in pre-order using a closure with [`VisitControl`] short-circuiting.
@@ -210,7 +153,7 @@ pub fn rewrite_expr<R: ExprRewriter + ?Sized>(
         return Ok(replacement);
     }
 
-    let current = arena.expr(root).clone();
+    let current = arena.expr(root);
     let rebuilt = match current {
         Expr::Column(_) | Expr::Input(_) | Expr::Constant(_) | Expr::LambdaParam(_) => root,
         Expr::Cast { input, try_cast } => {
@@ -308,6 +251,29 @@ pub fn rewrite_expr<R: ExprRewriter + ?Sized>(
                     root,
                     Expr::Case { arms: next_arms, otherwise: next_otherwise },
                 )
+            }
+        }
+        Expr::Extension(_) => {
+            let mut orig_children = Vec::new();
+            arena.visit_operands(root, &mut |child| orig_children.push(child));
+            let mut next_children = Vec::with_capacity(orig_children.len());
+            let mut changed = false;
+            for &child in &orig_children {
+                let next = rewrite_expr(arena, child, rewriter)?;
+                changed |= next != child;
+                next_children.push(next);
+            }
+            if !changed {
+                root
+            } else {
+                let cloned = arena.expression(root).clone_expression();
+                if let Some(updated) = cloned.with_new_children(arena, &next_children) {
+                    let ty = arena.expr_type(root).clone();
+                    let span = arena.expr_span(root);
+                    arena.add_expression_at(updated, ty, span)
+                } else {
+                    root
+                }
             }
         }
     };
@@ -543,7 +509,7 @@ mod tests {
         }
         impl ExprRewriter for ReplaceColumn {
             fn post_rewrite(&mut self, arena: &mut ExprArena, expr: ExprRef) -> Result<ExprRef> {
-                if *arena.expr(expr) == Expr::Column(self.from) {
+                if arena.expr(expr) == Expr::Column(self.from) {
                     let ty = arena.expr_type(expr).clone();
                     let span = arena.expr_span(expr);
                     Ok(arena.add_expr_at(Expr::Column(self.to), ty, span))
@@ -559,18 +525,18 @@ mod tests {
         assert_ne!(rewritten, cmp);
         assert_eq!(arena.expr_span(rewritten), Span::new(0, 14));
         assert_eq!(*arena.expr_type(rewritten), LogicalType::Boolean);
-        let Expr::Compare { left: new_call, right: new_right, .. } = *arena.expr(rewritten) else {
+        let Expr::Compare { left: new_call, right: new_right, .. } = arena.expr(rewritten) else {
             panic!("expected compare");
         };
         assert_eq!(new_right, k5);
         assert_eq!(arena.expr_span(new_call), Span::new(0, 10));
-        let Expr::Function { name, args } = *arena.expr(new_call) else {
+        let Expr::Function { name, args } = arena.expr(new_call) else {
             panic!("expected function");
         };
         assert_eq!(name, fn_tok);
         assert!(arena.function(name).is_some());
         let new_arg = arena.expr_list(args)[0];
-        assert_eq!(*arena.expr(new_arg), Expr::Column(ColumnBinding::new(7, 3)));
+        assert_eq!(arena.expr(new_arg), Expr::Column(ColumnBinding::new(7, 3)));
         arena.validate()?;
         Ok(())
     }

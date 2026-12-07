@@ -709,7 +709,7 @@ impl Builder<'_> {
         };
         let mut quals: Vec<(f64, ExprRef)> = self
             .plan
-            .expr_list(*children)
+            .expr_list(children)
             .iter()
             .map(|&child| (self.operators(child), child))
             .collect();
@@ -1417,9 +1417,9 @@ impl Builder<'_> {
     #[expect(clippy::cast_precision_loss, reason = "an estimate")]
     fn series(&self, args: &[ExprRef]) -> Option<f64> {
         let integer = |at: ExprRef| match self.plan.expr(at) {
-            Expr::Constant(value) => self.plan.value(*value).as_i64(),
-            Expr::Cast { input, .. } => match self.plan.expr(*input) {
-                Expr::Constant(value) => self.plan.value(*value).as_i64(),
+            Expr::Constant(value) => self.plan.value(value).as_i64(),
+            Expr::Cast { input, .. } => match self.plan.expr(input) {
+                Expr::Constant(value) => self.plan.value(value).as_i64(),
                 _ => None,
             },
             _ => None,
@@ -1608,7 +1608,7 @@ impl Builder<'_> {
         let counts = !calls.is_empty()
             && calls.iter().all(|&call| {
                 matches!(self.plan.expr(call), Expr::Window { name, .. }
-                    if counting.contains(&function_name(self.plan.string(*name))))
+                    if counting.contains(&function_name(self.plan.string(name))))
             });
         let frame = match counts {
             true => WindowFrame {
@@ -1801,7 +1801,7 @@ impl Builder<'_> {
         outer: &HashSet<u32>,
         inner: &HashSet<u32>,
     ) -> Option<(ExprRef, ExprRef)> {
-        let Expr::Compare { op: CompareOp::Equal, left, right } = *self.plan.expr(condition) else {
+        let Expr::Compare { op: CompareOp::Equal, left, right } = self.plan.expr(condition) else {
             return None;
         };
         let reads = |at: ExprRef| {
@@ -1945,7 +1945,7 @@ impl Builder<'_> {
     fn operators(&self, at: ExprRef) -> f64 {
         let own = match self.plan.expr(at) {
             // `eval_const_expressions` folds a cast of a constant before anything is costed.
-            Expr::Cast { input, .. } if matches!(self.plan.expr(*input), Expr::Constant(_)) => {
+            Expr::Cast { input, .. } if matches!(self.plan.expr(input), Expr::Constant(_)) => {
                 return 0.0;
             }
             // `IS NULL` is a `NullTest` and `IS TRUE` a `BooleanTest`, which cost nothing.
@@ -1954,9 +1954,9 @@ impl Builder<'_> {
                 right,
                 ..
             } if matches!(
-                self.plan.expr(*right),
+                self.plan.expr(right),
                 Expr::Constant(value)
-                    if matches!(self.plan.value(*value), Value::Null | Value::Boolean(_))
+                    if matches!(self.plan.value(value), Value::Null | Value::Boolean(_))
             ) =>
             {
                 0.0
@@ -1977,18 +1977,18 @@ impl Builder<'_> {
         match self.plan.expr(at) {
             Expr::Conjunction { op: ConjunctionOp::And, children } => self
                 .plan
-                .expr_list(*children)
+                .expr_list(children)
                 .iter()
                 .map(|&child| self.selectivity(child))
                 .product(),
             Expr::Conjunction { op: ConjunctionOp::Or, children } => {
-                self.plan.expr_list(*children).iter().fold(0.0, |kept, &child| {
+                self.plan.expr_list(children).iter().fold(0.0, |kept, &child| {
                     let more = self.selectivity(child);
                     kept + more - kept * more
                 })
             }
             Expr::Compare { op, right, .. } => {
-                let null = matches!(self.plan.expr(*right), Expr::Constant(value) if self.plan.value(*value).is_null());
+                let null = matches!(self.plan.expr(right), Expr::Constant(value) if self.plan.value(value).is_null());
                 match op {
                     CompareOp::Equal => DEFAULT_EQ_SEL,
                     CompareOp::NotEqual => 1.0 - DEFAULT_EQ_SEL,
@@ -1999,13 +1999,13 @@ impl Builder<'_> {
                     _ => DEFAULT_INEQ_SEL,
                 }
             }
-            Expr::Function { name, args } if self.plan.string(*name) == "not" => {
-                match self.plan.expr_list(*args) {
+            Expr::Function { name, args } if self.plan.string(name) == "not" => {
+                match self.plan.expr_list(args) {
                     [operand] => 1.0 - self.selectivity(*operand),
                     _ => DEFAULT_INEQ_SEL,
                 }
             }
-            Expr::Constant(value) => match self.plan.value(*value) {
+            Expr::Constant(value) => match self.plan.value(value) {
                 Value::Boolean(true) => 1.0,
                 _ => 0.0,
             },

@@ -180,7 +180,7 @@ fn stage(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
 
     let mut outer_calls = Vec::with_capacity(calls.len());
     for &call in &calls {
-        let Expr::Aggregate { name, .. } = *plan.expr(call) else {
+        let Expr::Aggregate { name, .. } = plan.expr(call) else {
             return None;
         };
         let ty = plan.expr_type(call).clone();
@@ -208,7 +208,7 @@ fn stage(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
 fn shared_arguments(plan: &Plan, calls: &[ExprRef]) -> Option<Vec<ExprRef>> {
     let mut shared: Option<Vec<ExprRef>> = None;
     for &call in calls {
-        let Expr::Aggregate { name, args, distinct, filter } = *plan.expr(call) else {
+        let Expr::Aggregate { name, args, distinct, filter } = plan.expr(call) else {
             return None;
         };
         if !distinct || filter.is_some() || !SET_DETERMINED.contains(&plan.string(name)) {
@@ -254,7 +254,7 @@ fn already_cheap(plan: &Plan, args: &[ExprRef]) -> bool {
 fn one_count_distinct(plan: &Plan, calls: &[ExprRef]) -> bool {
     let [call] = calls else { return false };
     matches!(
-        *plan.expr(*call),
+        plan.expr(*call),
         Expr::Aggregate { name, distinct: true, filter: None, .. }
             if plan.string(name) == "count"
     )

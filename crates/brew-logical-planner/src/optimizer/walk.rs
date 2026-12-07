@@ -291,7 +291,7 @@ pub(crate) fn key_origin(
         {
             {
                 let group = *plan.expr_list(groups).get(usize::try_from(key.column).ok()?)?;
-                match *plan.expr(group) {
+                match plan.expr(group) {
                     Expr::Column(below) => key_origin(plan, input, below),
                     _ => None,
                 }
@@ -302,7 +302,7 @@ pub(crate) fn key_origin(
         {
             {
                 let forwarded = *plan.expr_list(exprs).get(usize::try_from(key.column).ok()?)?;
-                match *plan.expr(forwarded) {
+                match plan.expr(forwarded) {
                     Expr::Column(below) => key_origin(plan, input, below),
                     _ => None,
                 }
@@ -329,7 +329,7 @@ pub(crate) fn rebuild(
 ) -> ExprRef {
     let ty = plan.expr_type(expr).clone();
     let span = plan.expr_span(expr);
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
         Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => expr,
         Expr::Lambda { table, params, body } => {
@@ -418,6 +418,22 @@ pub(crate) fn rebuild(
             } else {
                 let arms = plan.add_arms(&rewritten);
                 plan.add_expr_at(Expr::Case { arms, otherwise: rewritten_otherwise }, ty, span)
+            }
+        }
+        Expr::Extension(_) => {
+            let mut orig_children = Vec::new();
+            plan.for_each_operand(expr, &mut |operand| orig_children.push(operand));
+            let mut next_children = Vec::with_capacity(orig_children.len());
+            let mut changed = false;
+            for operand in orig_children {
+                let next = child(plan, operand);
+                changed |= next != operand;
+                next_children.push(next);
+            }
+            if !changed {
+                expr
+            } else {
+                plan.rebuild_extension(expr, &next_children).unwrap_or(expr)
             }
         }
     }
@@ -519,7 +535,7 @@ pub fn volatile(plan: &Plan, expr: ExprRef) -> bool {
 ///
 /// [`crate::plan::Aggregate`]: crate::plan::Aggregate
 pub(crate) fn elementwise(plan: &Plan, expr: ExprRef) -> bool {
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
         Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => true,
         Expr::Aggregate { .. } | Expr::Window { .. } => false,
@@ -533,6 +549,9 @@ pub(crate) fn elementwise(plan: &Plan, expr: ExprRef) -> bool {
                 .iter()
                 .all(|arm| elementwise(plan, arm.when) && elementwise(plan, arm.then))
                 && otherwise.is_none_or(|inner| elementwise(plan, inner))
+        }
+        Expr::Extension(_) => {
+            !plan.expression(expr).is_aggregate(plan) && !plan.expression(expr).is_window(plan)
         }
     }
 }
@@ -553,7 +572,7 @@ fn all_elementwise(plan: &Plan, slice: Slice) -> bool {
 /// group and not across the input, and the difference between those two is not one this answer can
 /// carry, so it says the safe of the two.
 pub(crate) fn constant(plan: &Plan, expr: ExprRef) -> bool {
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
         Expr::Constant(_) => true,
         Expr::Column(_) | Expr::Aggregate { .. } | Expr::Window { .. } => false,
@@ -574,6 +593,7 @@ pub(crate) fn constant(plan: &Plan, expr: ExprRef) -> bool {
                 .all(|arm| constant(plan, arm.when) && constant(plan, arm.then))
                 && otherwise.is_none_or(|inner| constant(plan, inner))
         }
+        Expr::Extension(_) => brew_expr::ExprAccess::is_constant(plan, expr),
     }
 }
 
@@ -622,33 +642,33 @@ fn alike(plan: &Plan, one: ExprRef, other: ExprRef, map: Map<'_>) -> bool {
     match (plan.expr(one), plan.expr(other)) {
         (Expr::Column(left), Expr::Column(right)) => match map {
             None => left == right,
-            Some(map) => map(*right) == Some(*left),
+            Some(map) => map(right) == Some(left),
         },
         (Expr::Constant(left), Expr::Constant(right)) => {
-            plan.value(*left).identical(plan.value(*right))
+            plan.value(left).identical(plan.value(right))
         }
         (
             Expr::Cast { input: left, try_cast: left_try },
             Expr::Cast { input: right, try_cast: right_try },
-        ) => left_try == right_try && alike(plan, *left, *right, map),
+        ) => left_try == right_try && alike(plan, left, right, map),
         (
             Expr::Compare { op: left_op, left: left_one, right: left_other },
             Expr::Compare { op: right_op, left: right_one, right: right_other },
         ) => {
             left_op == right_op
-                && alike(plan, *left_one, *right_one, map)
-                && alike(plan, *left_other, *right_other, map)
+                && alike(plan, left_one, right_one, map)
+                && alike(plan, left_other, right_other, map)
         }
         (
             Expr::Conjunction { op: left_op, children: left },
             Expr::Conjunction { op: right_op, children: right },
-        ) => left_op == right_op && same_list(plan, *left, *right, map),
+        ) => left_op == right_op && same_list(plan, left, right, map),
         (
             Expr::Function { name: left_name, args: left },
             Expr::Function { name: right_name, args: right },
         ) => {
-            plan.string(*left_name) == plan.string(*right_name)
-                && same_list(plan, *left, *right, map)
+            plan.string(left_name) == plan.string(right_name)
+                && same_list(plan, left, right, map)
         }
         (
             Expr::Aggregate {
@@ -664,22 +684,24 @@ fn alike(plan: &Plan, one: ExprRef, other: ExprRef, map: Map<'_>) -> bool {
                 filter: right_filter,
             },
         ) => {
-            plan.string(*left_name) == plan.string(*right_name)
+            plan.string(left_name) == plan.string(right_name)
                 && left_distinct == right_distinct
-                && same_list(plan, *left, *right, map)
-                && same_option(plan, *left_filter, *right_filter, map)
+                && same_list(plan, left, right, map)
+                && same_option(plan, left_filter, right_filter, map)
         }
         (
             Expr::Case { arms: left, otherwise: left_otherwise },
             Expr::Case { arms: right, otherwise: right_otherwise },
         ) => {
-            let (left, right) = (plan.arm_list(*left).to_vec(), plan.arm_list(*right).to_vec());
-            let (left_otherwise, right_otherwise) = (*left_otherwise, *right_otherwise);
+            let (left, right) = (plan.arm_list(left).to_vec(), plan.arm_list(right).to_vec());
             left.len() == right.len()
                 && left.iter().zip(&right).all(|(one, other)| {
                     alike(plan, one.when, other.when, map) && alike(plan, one.then, other.then, map)
                 })
                 && same_option(plan, left_otherwise, right_otherwise, map)
+        }
+        (Expr::Extension(_), Expr::Extension(_)) if map.is_none() => {
+            plan.expression(one).equals(plan.expression(other), plan)
         }
         _ => false,
     }

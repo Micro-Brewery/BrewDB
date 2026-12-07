@@ -529,7 +529,7 @@ impl Lower<'_> {
                 let mut row_values = Vec::new();
                 for e in plan.expr_list(*row) {
                     match plan.expr(*e) {
-                        PlanExpr::Constant(v) => row_values.push(plan.value(*v).clone()),
+                        PlanExpr::Constant(v) => row_values.push(plan.value(v).clone()),
                         _ => {
                             return Err(Refusal::new(
                                 "Values",

@@ -106,7 +106,7 @@ impl Pass for FilterOrder {
 /// anything is written. A pass that rewrote first and checked afterwards would have to be able to
 /// put a predicate back, and the plan has no way of forgetting an expression it has already added.
 fn ordered(plan: &mut Plan, input: NodeRef, predicate: ExprRef, stats: &Facts) -> Option<Slice> {
-    let Expr::Conjunction { op: ConjunctionOp::And, children } = *plan.expr(predicate) else {
+    let Expr::Conjunction { op: ConjunctionOp::And, children } = plan.expr(predicate) else {
         return None;
     };
     let parts = plan.expr_list(children).to_vec();
@@ -185,7 +185,7 @@ fn modelled(conjuncts: &[Conjunct]) -> f64 {
 /// nothing reads the number itself, only which of two of them is larger, and the differences that
 /// decide an order are the big ones.
 fn cost(plan: &Plan, expr: ExprRef) -> f64 {
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
         // Read straight out of the chunk at the point it is wanted, so there is nothing to run.
         Expr::Column(_) => 0.0,
@@ -217,6 +217,11 @@ fn cost(plan: &Plan, expr: ExprRef) -> f64 {
         // A body runs once per element rather than once per row, and the list's length is not
         // known here, so it is charged as a `CASE` is, by what it holds and not by how often.
         Expr::Lambda { body, .. } => 4.0 + cost(plan, body),
+        Expr::Extension(_) => {
+            let mut total = 4.0;
+            plan.for_each_operand(expr, &mut |child| total += cost(plan, child));
+            total
+        }
     }
 }
 

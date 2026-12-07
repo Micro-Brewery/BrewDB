@@ -496,6 +496,15 @@ impl Plan {
         self.node_spans.pop();
     }
 
+    /// Rebuilds a custom extension expression with rewritten children, preserving its type and span.
+    pub fn rebuild_extension(&mut self, reference: ExprRef, children: &[ExprRef]) -> Option<ExprRef> {
+        let cloned = self.expression(reference).clone_expression();
+        let updated = cloned.with_new_children(&mut self.expressions, children)?;
+        let ty = self.expr_type(reference).clone();
+        let span = self.expr_span(reference);
+        Some(self.add_expression_at(updated, ty, span))
+    }
+
     /// Appends an expression and the type it evaluates to.
     pub fn add_expr(&mut self, expr: Expr, ty: LogicalType) -> ExprRef {
         self.expressions.add_expr(expr, ty)
@@ -504,6 +513,27 @@ impl Plan {
     /// Appends an expression and its type with the source range that produced it.
     pub fn add_expr_at(&mut self, expr: Expr, ty: LogicalType, span: Span) -> ExprRef {
         self.expressions.add_expr_at(expr, ty, span)
+    }
+
+    /// Appends any concrete [`brew_expr::Expression`] (built-in typed struct or custom extension)
+    /// or boxed `Box<dyn brew_expr::Expression>` and its return type.
+    pub fn add_expression(
+        &mut self,
+        expr: impl brew_expr::InsertExpression,
+        ty: LogicalType,
+    ) -> ExprRef {
+        self.expressions.add_expression(expr, ty)
+    }
+
+    /// Appends any concrete [`brew_expr::Expression`] or boxed `Box<dyn brew_expr::Expression>`
+    /// with an explicit source span.
+    pub fn add_expression_at(
+        &mut self,
+        expr: impl brew_expr::InsertExpression,
+        ty: LogicalType,
+        span: Span,
+    ) -> ExprRef {
+        self.expressions.add_expression_at(expr, ty, span)
     }
 
     /// Appends a constant.
@@ -584,13 +614,23 @@ impl Plan {
         &self.nodes[reference as usize]
     }
 
-    /// The expression at `reference`.
+    /// Polymorphic [`brew_expr::Expression`] trait object at `reference`.
     ///
     /// # Panics
     ///
     /// If the reference is not in the arena.
     #[must_use]
-    pub fn expr(&self, reference: ExprRef) -> &Expr {
+    pub fn expression(&self, reference: ExprRef) -> &dyn brew_expr::Expression {
+        self.expressions.expression(reference)
+    }
+
+    /// Lightweight [`Expr`] enum view of the expression at `reference`.
+    ///
+    /// # Panics
+    ///
+    /// If the reference is not in the arena.
+    #[must_use]
+    pub fn expr(&self, reference: ExprRef) -> Expr {
         self.expressions.expr(reference)
     }
 
@@ -964,7 +1004,7 @@ impl Plan {
             let aggregate_allowed = scope == crate::plan::ExpressionScope::Aggregate;
             let window_allowed = scope == crate::plan::ExpressionScope::Window;
             self.checked_expr(expr, reference)?;
-            if window_allowed && let Expr::Window { args, filter, order, .. } = *self.expr(expr) {
+            if window_allowed && let Expr::Window { args, filter, order, .. } = self.expr(expr) {
                 let keys: Vec<ExprRef> =
                     self.sort_key_list(order).iter().map(|key| key.expr).collect();
                 let nested =
@@ -979,7 +1019,7 @@ impl Plan {
             if self.reaches_a_window(expr) {
                 return fail("has a window function outside a window list");
             }
-            if aggregate_allowed && let Expr::Aggregate { args, filter, .. } = *self.expr(expr) {
+            if aggregate_allowed && let Expr::Aggregate { args, filter, .. } = self.expr(expr) {
                 let nested = self
                     .expr_list(args)
                     .iter()
@@ -1016,60 +1056,11 @@ impl Plan {
     /// A plain recursion terminates because operands point backwards, which is checked before this
     /// runs.
     fn reaches_an_aggregate(&self, reference: ExprRef) -> bool {
-        match *self.expr(reference) {
-            Expr::Aggregate { .. } => true,
-            Expr::Window { args, filter, order, .. } => {
-                self.expr_list(args).iter().any(|&child| self.reaches_an_aggregate(child))
-                    || filter.is_some_and(|child| self.reaches_an_aggregate(child))
-                    || self
-                        .sort_key_list(order)
-                        .iter()
-                        .any(|key| self.reaches_an_aggregate(key.expr))
-            }
-            Expr::Column(_) | Expr::Input(_) | Expr::Constant(_) | Expr::LambdaParam(_) => false,
-            Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => {
-                self.reaches_an_aggregate(input)
-            }
-            Expr::Compare { left, right, .. } => {
-                self.reaches_an_aggregate(left) || self.reaches_an_aggregate(right)
-            }
-            Expr::Conjunction { children: list, .. } | Expr::Function { args: list, .. } => {
-                self.expr_list(list).iter().any(|&child| self.reaches_an_aggregate(child))
-            }
-            Expr::Case { arms, otherwise } => {
-                self.arm_list(arms).iter().any(|arm| {
-                    self.reaches_an_aggregate(arm.when) || self.reaches_an_aggregate(arm.then)
-                }) || otherwise.is_some_and(|child| self.reaches_an_aggregate(child))
-            }
-        }
+        self.expression(reference).is_aggregate(self)
     }
 
     fn reaches_a_window(&self, reference: ExprRef) -> bool {
-        match *self.expr(reference) {
-            Expr::Window { .. } => true,
-            Expr::Column(_) | Expr::Input(_) | Expr::Constant(_) | Expr::LambdaParam(_) => false,
-            Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => {
-                self.reaches_a_window(input)
-            }
-            Expr::Compare { left, right, .. } => {
-                self.reaches_a_window(left) || self.reaches_a_window(right)
-            }
-            Expr::Conjunction { children, .. }
-            | Expr::Function { args: children, .. }
-            | Expr::Aggregate { args: children, filter: None, .. } => {
-                self.expr_list(children).iter().any(|&child| self.reaches_a_window(child))
-            }
-            Expr::Aggregate { args, filter: Some(filter), .. } => {
-                self.expr_list(args).iter().any(|&child| self.reaches_a_window(child))
-                    || self.reaches_a_window(filter)
-            }
-            Expr::Case { arms, otherwise } => {
-                self.arm_list(arms)
-                    .iter()
-                    .any(|arm| self.reaches_a_window(arm.when) || self.reaches_a_window(arm.then))
-                    || otherwise.is_some_and(|child| self.reaches_a_window(child))
-            }
-        }
+        self.expression(reference).is_window(self)
     }
 
     // Operators validate their own fields without exposing the owning pools.
@@ -1144,8 +1135,11 @@ fn extend<T>(pool: &mut Vec<T>, items: impl Iterator<Item = T>) -> Slice {
 }
 
 impl brew_expr::ExprAccess for Plan {
-    fn expr(&self, reference: ExprRef) -> &Expr {
-        self.expr(reference)
+    fn expression(&self, reference: ExprRef) -> &dyn brew_expr::Expression {
+        self.expression(reference)
+    }
+    fn as_access(&self) -> &dyn brew_expr::ExprAccess {
+        self
     }
     fn expr_type(&self, reference: ExprRef) -> &LogicalType {
         self.expr_type(reference)

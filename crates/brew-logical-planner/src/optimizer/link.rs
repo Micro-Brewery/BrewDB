@@ -626,13 +626,13 @@ fn child_key(plan: &mut Plan, parent: NodeRef, conditions: Slice) -> Option<Expr
     let logical::Get { index, .. } =
         (plan.node(stored(plan, parent))).downcast_ref::<logical::Get>().copied()?;
     let &[condition] = plan.expr_list(conditions) else { return None };
-    let Expr::Compare { op: CompareOp::Equal, left, right } = *plan.expr(condition) else {
+    let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
         return None;
     };
     let side = [left, right].into_iter().find(
-        |&side| matches!(*plan.expr(side), Expr::Column(binding) if binding.table != index),
+        |&side| matches!(plan.expr(side), Expr::Column(binding) if binding.table != index),
     )?;
-    let Expr::Column(key) = *plan.expr(side) else { return None };
+    let Expr::Column(key) = plan.expr(side) else { return None };
     let ty = plan.expr_type(side).clone();
     let column = plan.add_expr(Expr::Column(key), ty.clone());
     match ty {
@@ -1000,10 +1000,10 @@ fn equalities(plan: &Plan, conditions: Slice) -> Option<Vec<[ColumnBinding; 2]>>
     }
     let mut keys = Vec::with_capacity(conditions.len());
     for &condition in conditions {
-        let Expr::Compare { op: CompareOp::Equal, left, right } = *plan.expr(condition) else {
+        let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
             return None;
         };
-        let (&Expr::Column(left), &Expr::Column(right)) = (plan.expr(left), plan.expr(right))
+        let (Expr::Column(left), Expr::Column(right)) = (plan.expr(left), plan.expr(right))
         else {
             return None;
         };

@@ -894,7 +894,7 @@ impl Binder<'_> {
     fn grouped(&self, binding: crate::plan::ColumnBinding) -> bool {
         self.aggregation.as_ref().is_some_and(|aggregation| {
             aggregation.groups.iter().any(|&group| {
-                matches!(self.plan().expr(group), Expr::Column(column) if *column == binding)
+                matches!(self.plan().expr(group), Expr::Column(column) if column == binding)
             })
         })
     }
@@ -3114,10 +3114,10 @@ impl Binder<'_> {
         }
         match self.plan().expr(subject) {
             Expr::Function { name, args }
-                if self.plan().function_name(*name) == crate::bind::structs::STRUCT_PACK
-                    && !self.plan().expr_list(*args).is_empty() =>
+                if self.plan().function_name(name) == crate::bind::structs::STRUCT_PACK
+                    && !self.plan().expr_list(args).is_empty() =>
             {
-                self.plan().expr_list(*args).to_vec()
+                self.plan().expr_list(args).to_vec()
             }
             _ => Vec::new(),
         }
@@ -3463,7 +3463,7 @@ impl Binder<'_> {
                     }
                     let literals = args
                         .iter()
-                        .map(|&arg| match *self.plan().expr(arg) {
+                        .map(|&arg| match self.plan().expr(arg) {
                             Expr::Constant(value) => Some(self.plan().value(value).clone()),
                             _ => None,
                         })
@@ -3527,7 +3527,7 @@ impl Binder<'_> {
         };
         if let Some(only) = only {
             for arg in &mut args {
-                if let Expr::Constant(value) = *self.plan().expr(*arg)
+                if let Expr::Constant(value) = self.plan().expr(*arg)
                     && matches!(self.plan().value(value), Value::Varchar(_))
                 {
                     *arg = self.cast_to(*arg, &only);
@@ -3541,7 +3541,7 @@ impl Binder<'_> {
         if resolved_name == "parse_filename"
             && let [_, trim, separator] = args.as_mut_slice()
             && matches!(self.plan().expr_type(*separator), LogicalType::Varchar | LogicalType::Null)
-            && let Expr::Constant(value) = *self.plan().expr(*trim)
+            && let Expr::Constant(value) = self.plan().expr(*trim)
             && matches!(self.plan().value(value), Value::Varchar(_))
         {
             *trim = self.checked_cast_to(*trim, &LogicalType::Boolean, false)?;
@@ -4074,7 +4074,7 @@ impl Binder<'_> {
             self.setval_arguments(bound)?;
         }
         let call = self.call(name, bound.to_vec())?;
-        let Expr::Function { args, .. } = *self.plan().expr(call) else {
+        let Expr::Function { args, .. } = self.plan().expr(call) else {
             return Ok(Some(call));
         };
         let mut args = self.plan().expr_list(args).to_vec();
@@ -4170,13 +4170,13 @@ impl Binder<'_> {
         let (argument, missing_ok) = match *bound {
             [argument] => (argument, false),
             [argument, missing] => {
-                let Expr::Constant(held) = *self.plan().expr(missing) else { return Ok(None) };
+                let Expr::Constant(held) = self.plan().expr(missing) else { return Ok(None) };
                 let Value::Boolean(missing_ok) = *self.plan().value(held) else { return Ok(None) };
                 (argument, missing_ok)
             }
             _ => return Ok(None),
         };
-        let Expr::Constant(held) = *self.plan().expr(argument) else { return Ok(None) };
+        let Expr::Constant(held) = self.plan().expr(argument) else { return Ok(None) };
         let Value::Varchar(name) = self.plan().value(held) else { return Ok(None) };
         let name = name.clone();
         let session = self.session;
@@ -4198,7 +4198,7 @@ impl Binder<'_> {
     }
 
     fn setting(&mut self, argument: ExprRef) -> Result<Option<ExprRef>> {
-        let Expr::Constant(held) = *self.plan().expr(argument) else { return Ok(None) };
+        let Expr::Constant(held) = self.plan().expr(argument) else { return Ok(None) };
         let Value::Varchar(name) = self.plan().value(held) else { return Ok(None) };
         let name = name.clone();
         // The search path is on the catalog rather than in the session, because the catalog is
@@ -4253,7 +4253,7 @@ impl Binder<'_> {
     ///
     /// `None` for a name that is not a constant, which the table then refuses in the pin's words.
     fn variable(&mut self, argument: ExprRef) -> Option<ExprRef> {
-        let Expr::Constant(held) = *self.plan().expr(argument) else { return None };
+        let Expr::Constant(held) = self.plan().expr(argument) else { return None };
         let (value, ty) = match self.plan().value(held) {
             Value::Varchar(name) => match self.session.variable(name) {
                 Some(found) => (found.value.clone(), found.ty.clone()),
@@ -4292,7 +4292,7 @@ impl Binder<'_> {
             }
             pairs.push(format!("{}\u{1}{name}", database.to_ascii_lowercase()));
         }
-        let constant = |binder: &Self, at: ExprRef| match *binder.plan().expr(at) {
+        let constant = |binder: &Self, at: ExprRef| match binder.plan().expr(at) {
             Expr::Constant(held) => Some(binder.plan().value(held).clone()),
             _ => None,
         };
@@ -4495,7 +4495,7 @@ impl Binder<'_> {
             return returns;
         }
         let Some(&spec) = args.first() else { return returns };
-        let Expr::Constant(value) = *self.plan().expr(spec) else { return returns };
+        let Expr::Constant(value) = self.plan().expr(spec) else { return returns };
         let Value::Varchar(spelling) = self.plan().value(value) else { return returns };
         part_type(spelling)
     }
@@ -4748,7 +4748,7 @@ impl Binder<'_> {
         if !ast.string(text).bytes().all(|byte| byte.is_ascii_digit() || byte == b'_') {
             return None;
         }
-        let Expr::Constant(value) = *self.plan().expr(bound) else { return None };
+        let Expr::Constant(value) = self.plan().expr(bound) else { return None };
         match *self.plan().value(value) {
             Value::Integer(value) => Some(value.into()),
             Value::BigInt(value) => Some(value.into()),
@@ -4765,7 +4765,7 @@ impl Binder<'_> {
     /// gives the same answer whenever nothing can fail, so the `CASE` is only used when a later
     /// argument casts text, the one conversion that fails on the data rather than on the types.
     fn lazy_coalesce(&mut self, call: ExprRef) -> Result<ExprRef> {
-        let Expr::Function { args, .. } = *self.plan().expr(call) else { return Ok(call) };
+        let Expr::Function { args, .. } = self.plan().expr(call) else { return Ok(call) };
         let args = self.plan().expr_list(args).to_vec();
         if !args[1..].iter().any(|&arg| casts_text(self.plan(), arg)) {
             return Ok(call);
@@ -4923,13 +4923,13 @@ impl Binder<'_> {
             }
             let plan = self.plan();
             match plan.expr(expr) {
-                Expr::Cast { input, .. } if casts > 0 => pending.push((*input, ty, casts - 1)),
+                Expr::Cast { input, .. } if casts > 0 => pending.push((input, ty, casts - 1)),
                 Expr::Function { name, args }
-                    if plan.function_name(*name) == crate::bind::structs::STRUCT_PACK
+                    if plan.function_name(name) == crate::bind::structs::STRUCT_PACK
                         && matches!(ty, LogicalType::Struct(_)) =>
                 {
                     if let LogicalType::Struct(fields) = &ty {
-                        for (&arg, field) in plan.expr_list(*args).iter().zip(fields) {
+                        for (&arg, field) in plan.expr_list(args).iter().zip(fields) {
                             pending.push((arg, field.ty.clone(), casts));
                         }
                     }
@@ -5266,7 +5266,7 @@ enum Literal {
 /// Whether an expression casts text to another type anywhere inside it, which is the conversion
 /// that can fail on one row and not the next.
 fn casts_text(plan: &Plan, expr: ExprRef) -> bool {
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Cast { input, try_cast } => {
             (!try_cast && *plan.expr_type(input) == LogicalType::Varchar) || casts_text(plan, input)
         }

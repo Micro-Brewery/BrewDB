@@ -972,7 +972,7 @@ fn compared(plan: &Plan, walk: &Walk) -> Option<(usize, CompareOp, u32, ExprRef)
         found = Some((at, test));
     }
     let (at, test) = found?;
-    let &Expr::Compare { op, left, right } = plan.expr(test) else { return None };
+    let Expr::Compare { op, left, right } = plan.expr(test) else { return None };
     let flipped = match op {
         CompareOp::Equal | CompareOp::NotEqual => op,
         CompareOp::Less => CompareOp::Greater,
@@ -987,10 +987,10 @@ fn compared(plan: &Plan, walk: &Walk) -> Option<(usize, CompareOp, u32, ExprRef)
         reads
     };
     let (op, column, other) = match (plan.expr(left), plan.expr(right)) {
-        (&Expr::Column(column), _) if column.table == walk.index && !reads_sibling(right) => {
+        (Expr::Column(column), _) if column.table == walk.index && !reads_sibling(right) => {
             (op, column, right)
         }
-        (_, &Expr::Column(column)) if column.table == walk.index && !reads_sibling(left) => {
+        (_, Expr::Column(column)) if column.table == walk.index && !reads_sibling(left) => {
             (flipped, column, left)
         }
         _ => return None,

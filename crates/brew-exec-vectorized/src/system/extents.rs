@@ -62,8 +62,8 @@ impl Spread {
         width: usize,
     ) -> Option<Self> {
         let [expr] = residual else { return None };
-        let Expr::Compare { op, left, right } = *plan.expr(*expr) else { return None };
-        let place = |expr: ExprRef| match *plan.expr(expr) {
+        let Expr::Compare { op, left, right } = plan.expr(*expr) else { return None };
+        let place = |expr: ExprRef| match plan.expr(expr) {
             Expr::Column(binding) => combined.position_of(binding),
             _ => None,
         };

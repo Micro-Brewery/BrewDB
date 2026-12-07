@@ -1475,7 +1475,7 @@ fn aggregate(
 /// brew. `count(*)` is held as a call to `count_star` with no arguments and `count(x)` as a call to
 /// `count` with one, and both of them answer 0 over no rows.
 fn empty_answer(plan: &Plan, call: ExprRef) -> Option<Value> {
-    let Expr::Aggregate { name, .. } = *plan.expr(call) else {
+    let Expr::Aggregate { name, .. } = plan.expr(call) else {
         return None;
     };
     matches!(plan.string(name), "count" | "count_star").then_some(Value::BigInt(0))
@@ -1809,7 +1809,7 @@ pub(crate) fn remap(
     if map.is_empty() {
         return expr;
     }
-    if let Expr::Column(binding) = *plan.expr(expr) {
+    if let Expr::Column(binding) = plan.expr(expr) {
         let Some(&moved) = map.get(&binding) else {
             return expr;
         };

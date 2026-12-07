@@ -92,7 +92,7 @@ fn full_optimization_rewrites_extension_expressions_and_preserves_opaque_boundar
         .node(filter.input)
         .downcast_ref::<Opaque>()
         .expect("the extension remains in the plan");
-    let Expr::Constant(value) = *plan.expr(owner.expression) else {
+    let Expr::Constant(value) = plan.expr(owner.expression) else {
         panic!("the expression contract participates in constant folding");
     };
     assert_eq!(plan.value(value), &Value::Boolean(false));

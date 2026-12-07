@@ -260,33 +260,96 @@ impl Expression for CustomBetweenExpr {
         Ok(())
     }
 
-    fn clone_expression(&self) -> Box<dyn Expression> {
-        Box::new(self.clone())
+    fn format_expr(
+        &self,
+        _arena: &dyn ExprAccess,
+        _reference: ExprRef,
+        out: &mut dyn std::fmt::Write,
+    ) -> std::fmt::Result {
+        write!(out, "custom_between({}, {}, {})", self.input, self.lower, self.upper)
+    }
+
+    fn with_new_children(
+        &self,
+        _arena: &mut ExprArena,
+        children: &[ExprRef],
+    ) -> Option<Box<dyn Expression>> {
+        if children.len() == 3 {
+            Some(Box::new(Self { input: children[0], lower: children[1], upper: children[2] }))
+        } else {
+            None
+        }
     }
 }
 
 #[test]
-fn custom_extension_expression_works_polymorphically() {
+fn custom_extension_expression_stored_in_arena_works_polymorphically() -> Result<()> {
     let mut arena = ExprArena::default();
     let lo = arena.add_constant(Value::BigInt(1));
     let hi = arena.add_constant(Value::BigInt(10));
     let val = arena.add_constant(Value::BigInt(5));
-    let col = arena.add_expr(Expr::Column(ColumnBinding::new(0, 0)), LogicalType::BigInt);
+    let col = arena.add_expr_at(
+        Expr::Column(ColumnBinding::new(0, 0)),
+        LogicalType::BigInt,
+        Span::new(4, 5),
+    );
 
-    let foldable: Box<dyn Expression> =
-        Box::new(CustomBetweenExpr { input: val, lower: lo, upper: hi });
-    let non_foldable: Box<dyn Expression> =
-        Box::new(CustomBetweenExpr { input: col, lower: lo, upper: hi });
+    // Built-in expressions are stored as concrete typed structs and can be downcast directly.
+    assert!(arena.expression(col).downcast_ref::<ColumnExpr>().is_some());
+    assert!(arena.expression(val).downcast_ref::<ConstantExpr>().is_some());
 
-    let cloned = foldable.clone();
-    assert!(cloned.is::<CustomBetweenExpr>());
-    assert_eq!(cloned.expression_class(), ExpressionClass::Extension);
-    assert!(cloned.is_foldable(&arena));
-    assert!(cloned.propagates_null_values(&arena));
-    assert!(!cloned.can_throw(&arena));
-    assert!(foldable.equals(&*cloned, &arena));
-    assert_eq!(foldable.hash_expr(&arena), cloned.hash_expr(&arena));
+    // Custom extensions live directly in ExprArena's typed pool (zero per-node heap allocation).
+    let ext_foldable = arena.add_expression(
+        CustomBetweenExpr { input: val, lower: lo, upper: hi },
+        LogicalType::Boolean,
+    );
+    let ext_foldable_dup = arena.add_expression(
+        Box::new(CustomBetweenExpr { input: val, lower: lo, upper: hi }) as Box<dyn Expression>,
+        LogicalType::Boolean,
+    );
+    let ext_col = arena.add_expression(
+        CustomBetweenExpr { input: col, lower: lo, upper: hi },
+        LogicalType::Boolean,
+    );
 
-    assert!(!non_foldable.is_foldable(&arena));
-    assert!(!foldable.equals(&*non_foldable, &arena));
+    assert_eq!(arena.expr(ext_foldable), Expr::Extension(ext_foldable));
+    assert!(arena.expression(ext_foldable).downcast_ref::<CustomBetweenExpr>().is_some());
+    assert_eq!(arena.bound_expr(ext_foldable).expression_class(), ExpressionClass::Extension);
+    assert!(arena.bound_expr(ext_foldable).is_foldable());
+    assert!(arena.bound_expr(ext_foldable).propagates_null_values());
+    assert!(!arena.bound_expr(ext_foldable).can_throw());
+    assert!(arena.same_expr(ext_foldable, ext_foldable_dup));
+    assert_eq!(
+        arena.bound_expr(ext_foldable).hash_expr(),
+        arena.bound_expr(ext_foldable_dup).hash_expr()
+    );
+
+    assert!(!arena.bound_expr(ext_col).is_foldable());
+    assert!(!arena.same_expr(ext_foldable, ext_col));
+    assert_eq!(arena.expr_span(ext_col), Span::new(4, 5));
+    assert_eq!(arena.collect_columns(ext_col), vec![ColumnBinding::new(0, 0)]);
+
+    // Cloning the arena preserves concrete custom pools and all indices.
+    let cloned_arena = arena.clone();
+    assert!(cloned_arena.expression(ext_col).downcast_ref::<CustomBetweenExpr>().is_some());
+    assert!(cloned_arena.same_expr(ext_foldable, ext_foldable_dup));
+
+    // Rewriting children inside a custom extension uses with_new_children and preserves type/span.
+    struct ReplaceCol {
+        from: ExprRef,
+        to: ExprRef,
+    }
+    impl brew_expr::ExprRewriter for ReplaceCol {
+        fn post_rewrite(&mut self, _arena: &mut ExprArena, expr: ExprRef) -> Result<ExprRef> {
+            Ok(if expr == self.from { self.to } else { expr })
+        }
+    }
+    let rewritten =
+        brew_expr::rewrite_expr(&mut arena, ext_col, &mut ReplaceCol { from: col, to: val })?;
+    assert_ne!(rewritten, ext_col);
+    assert!(arena.same_expr(rewritten, ext_foldable));
+    assert_eq!(arena.expr_span(rewritten), Span::new(4, 5));
+
+    arena.validate()?;
+    Ok(())
 }

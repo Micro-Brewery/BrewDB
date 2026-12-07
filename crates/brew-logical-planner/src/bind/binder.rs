@@ -1425,7 +1425,7 @@ impl<'a> Binder<'a> {
         let Some(&found) = aggregates.get(at) else {
             return Err(Error::internal("a USING KEY aggregate that was not recorded"));
         };
-        let Expr::Aggregate { name, args, .. } = *self.plan.expr(found) else {
+        let Expr::Aggregate { name, args, .. } = self.plan.expr(found) else {
             return Err(Error::internal("a USING KEY aggregate that is not an aggregate"));
         };
         Ok(Fold {
@@ -1686,7 +1686,7 @@ impl<'a> Binder<'a> {
     /// is computed is nullable however strict its inputs were, which is both the safe reading and
     /// the one the reference binary gives.
     fn passes_through(&self, expr: ExprRef, input: &Scope) -> bool {
-        let Expr::Column(binding) = *self.plan.expr(expr) else { return false };
+        let Expr::Column(binding) = self.plan.expr(expr) else { return false };
         input.columns.iter().any(|column| column.binding == binding && column.not_null)
     }
 
@@ -1699,14 +1699,14 @@ impl<'a> Binder<'a> {
 
     /// The column a projected expression passes straight through from below, if it is one.
     pub(crate) fn through<'s>(&self, expr: ExprRef, input: &'s Scope) -> Option<&'s Visible> {
-        let Expr::Column(binding) = *self.plan.expr(expr) else { return None };
+        let Expr::Column(binding) = self.plan.expr(expr) else { return None };
         input.columns.iter().find(|column| column.binding == binding)
     }
 
     /// The table column that a target passes straight through, from below or, as PostgreSQL's
     /// `markTargetListOrigins` finds it, from a query around this one.
     fn origin_through(&self, expr: ExprRef, input: &Scope) -> Option<Origin> {
-        let Expr::Column(binding) = *self.plan.expr(expr) else { return None };
+        let Expr::Column(binding) = self.plan.expr(expr) else { return None };
         std::iter::once(input)
             .chain(self.outer_scopes.iter().rev())
             .flat_map(|visible| visible.columns.iter())
@@ -2727,7 +2727,7 @@ impl<'a> Binder<'a> {
     fn moved(&mut self, expr: ExprRef, carried: &[(ColumnBinding, ColumnBinding)]) -> ExprRef {
         let ty = self.plan.expr_type(expr).clone();
         let span = self.plan.expr_span(expr);
-        let copied = match *self.plan.expr(expr) {
+        let copied = match self.plan.expr(expr) {
             Expr::Column(binding) => {
                 let found = carried.iter().find(|&&(read, _)| read == binding);
                 Expr::Column(found.map_or(binding, |&(_, held)| held))
@@ -5147,7 +5147,7 @@ impl<'a> Binder<'a> {
     /// `pragma_table_info('t' || 'x')` is the pin's `tx` and is turned away here, which is the same
     /// missing constant folding [`Binder::named_argument`] writes about and closes the same day.
     fn pragma_name(&self, argument: ExprRef, function: TableFunction) -> Result<String> {
-        let Expr::Constant(reference) = *self.plan.expr(argument) else {
+        let Expr::Constant(reference) = self.plan.expr(argument) else {
             return Err(Error::not_implemented(format!(
                 "{}() given a name that is not a constant",
                 function.name()
@@ -6620,7 +6620,7 @@ impl<'a> Binder<'a> {
         while let Some(at) = pending.pop() {
             match self.plan.expr(at) {
                 Expr::Conjunction { op: ConjunctionOp::And, children } => {
-                    pending.extend(self.plan.expr_list(*children).iter().rev());
+                    pending.extend(self.plan.expr_list(children).iter().rev());
                 }
                 _ => conjuncts.push(at),
             }
@@ -6636,7 +6636,7 @@ impl<'a> Binder<'a> {
         };
         let mut comparisons = Vec::with_capacity(conjuncts.len());
         for &conjunct in &conjuncts {
-            let Expr::Compare { op, left, right } = *self.plan.expr(conjunct) else {
+            let Expr::Compare { op, left, right } = self.plan.expr(conjunct) else {
                 return Err(unsupported_mark());
             };
             let (a, b) = (sides(left), sides(right));
@@ -7860,7 +7860,7 @@ impl<'a> Binder<'a> {
     /// carries the sum and not the column.
     fn group_of(&self, read: ColumnBinding) -> Option<usize> {
         self.aggregation.as_ref()?.groups.iter().position(
-            |group| matches!(*self.plan.expr(*group), Expr::Column(binding) if binding == read),
+            |group| matches!(self.plan.expr(*group), Expr::Column(binding) if binding == read),
         )
     }
 
@@ -8040,6 +8040,22 @@ impl<'a> Binder<'a> {
                 };
                 let arms = self.plan.add_arms(&rewritten);
                 Ok(self.plan.add_expr(Expr::Case { arms, otherwise }, ty))
+            }
+            Expr::Extension(_) => {
+                let mut children = Vec::new();
+                self.plan.for_each_operand(expr, &mut |child| children.push(child));
+                let mut rewritten = Vec::with_capacity(children.len());
+                let mut changed = false;
+                for child in children {
+                    let next = self.over_aggregate(child, scope)?;
+                    changed |= next != child;
+                    rewritten.push(next);
+                }
+                if !changed {
+                    Ok(expr)
+                } else {
+                    Ok(self.plan.rebuild_extension(expr, &rewritten).unwrap_or(expr))
+                }
             }
         }
     }

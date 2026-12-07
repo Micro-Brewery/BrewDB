@@ -33,8 +33,8 @@ fn planned_scan_filter_project_has_one_source_resolution_and_fixed_slots() {
     let project = physical.operators()[2].node.downcast_ref::<Project>().expect("project");
     let (exprs, inputs) = (&project.exprs, &project.bindings);
     let view = inputs.expressions(&plan);
-    assert_eq!(view.expr(exprs[0]), &Expr::Input(1));
-    assert_eq!(view.expr(exprs[1]), &Expr::Input(0));
+    assert_eq!(view.expr(exprs[0]), Expr::Input(1));
+    assert_eq!(view.expr(exprs[1]), Expr::Input(0));
     assert_eq!(plan.to_string(), before);
     plan.validate().expect("logical arena unchanged");
     assert!(physical.explain().contains("Filter (in Scan)"));
@@ -49,8 +49,8 @@ fn a_filter_above_reordered_projection_stays_a_stream() {
     assert_eq!(filter.mode, FilterMode::Stream);
     let predicate = filter.predicate;
     let view = filter.bindings.expressions(&plan);
-    let Expr::Compare { left, .. } = *view.expr(predicate) else { panic!("comparison") };
-    assert_eq!(view.expr(left), &Expr::Input(0));
+    let Expr::Compare { left, .. } = view.expr(predicate) else { panic!("comparison") };
+    assert_eq!(view.expr(left), Expr::Input(0));
 }
 
 #[test]
@@ -187,20 +187,20 @@ fn lambda_expression_inside_project_plans_cleanly_with_captured_input_slot() {
     let physical = plan_physical(&plan, plan.root(), &mut Sources::default()).expect("lambda plan");
     let project = physical.root().node.downcast_ref::<Project>().expect("project");
     let view = project.bindings.expressions(&plan);
-    let Expr::Function { args, .. } = *view.expr(project.exprs[0]) else {
+    let Expr::Function { args, .. } = view.expr(project.exprs[0]) else {
         panic!("list_transform call");
     };
     let args_slice = view.expr_list(args);
-    assert_eq!(view.expr(args_slice[0]), &Expr::Input(0));
-    let Expr::Lambda { body, .. } = *view.expr(args_slice[1]) else {
+    assert_eq!(view.expr(args_slice[0]), Expr::Input(0));
+    let Expr::Lambda { body, .. } = view.expr(args_slice[1]) else {
         panic!("lambda expression");
     };
-    let Expr::Function { args: inner_args, .. } = *view.expr(body) else {
+    let Expr::Function { args: inner_args, .. } = view.expr(body) else {
         panic!("lambda body");
     };
     let inner = view.expr_list(inner_args);
-    assert_eq!(view.expr(inner[0]), &Expr::LambdaParam(param_binding));
-    assert_eq!(view.expr(inner[1]), &Expr::Input(1));
+    assert_eq!(view.expr(inner[0]), Expr::LambdaParam(param_binding));
+    assert_eq!(view.expr(inner[1]), Expr::Input(1));
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -16,7 +16,7 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 `brew-vector` (rank 1), vectors, physical forms, validity, selection vectors, string representation, block compression codecs, and encodings (`encoding/`, `compress/`). This is the widest interface in the system per document 7.1 and the boundary behind which new encodings and codecs land without changing anything above it.
 
-`brew-parser` (rank 1), dialect-neutral SQL AST, spans, `SqlDialect` and `SqlStatement` traits, lexer primitives, and textual round trip. Depends only on `brew-common`.
+`brew-parser` (rank 1), dialect-neutral SQL AST, spans, `SqlDialect`, `SqlStatement`, and `ParsedExpression` traits (with `Expr::Extension(ExtExprRef)`), lexer primitives, and textual round trip. Depends only on `brew-common`.
 
 `brew-pgwire` (rank 1), PostgreSQL wire protocol framing, startup negotiation, SCRAM authentication, and message codecs. Knows nothing about sockets or the query engine.
 
@@ -28,7 +28,7 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 `brew-pgtypes` (rank 2), PostgreSQL OID catalog, binary and text wire codecs, and type metadata.
 
-`brew-expr` (rank 2), bound expression types, the `Expression` trait (`ExpressionClass`, typed expression views, `ExprVisitor`, `ExprRewriter`), expression arena, read access (`ExprAccess`), function identities, descriptors, signatures, scalar, aggregate, window, and table-function contracts, `DataSource` scan traits, and lock-free `FunctionView` and `TableFunctionView` registration snapshots. Depends only on `brew-common` and `brew-vector`.
+`brew-expr` (rank 2), bound expression types, the `Expression` trait (`ExpressionClass`, typed expression structs, `BoundExpr`, `ExprVisitor`, `ExprRewriter`), heterogeneous contiguous `dyn Expression` arena (`ExprArena` with `TypedPool<T>` storage and `Expr::Extension`), read access (`ExprAccess`), function identities, descriptors, signatures, scalar, aggregate, window, and table-function contracts, `DataSource` scan traits, and lock-free `FunctionView` and `TableFunctionView` registration snapshots. Depends only on `brew-common` and `brew-vector`.
 
 `brew-functions` (rank 3), unified scalar, nested, aggregate, window, table-function, regex, kernel, and system metadata function library, organized into `common/`, `scalar/`, `nested/`, `aggregate/`, `window/`, `kernels/`, `regex/`, `table_functions.rs`, and `registry.rs`.
 
@@ -46,9 +46,9 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 **Logical and physical planning (Ranks 5 to 12).**
 
-`brew-logical-planner` (rank 5), logical query compilation organized into three explicit responsibility layers: `plan/` (immutable bound logical plan IR, `LogicalOperator` trait, `PlanAnnotations` side tables, validation, `Shape`, and textual round-trip), `bind/` (`BinderHost`, `StatementBinder`, SQL name, type, overload, subquery, and statement binding), and `optimizer/` (unified `Pass` / `OptimizerRule` trait, extensible `OptimizerPipeline`, cardinality estimation, join ordering, and predicate transfer). Language policy (`Dialect`, `Semantics`) is statically enforced by `cargo xtask layers` to stop at `bind/`.
+`brew-logical-planner` (rank 5), logical query compilation organized into four explicit responsibility areas: `plan/` (immutable bound logical plan IR, `OperatorArena`, `PlanAnnotations` side tables, validation, `Shape`, and textual round-trip), `operators/` (`LogicalOperator` trait and all 26 concrete logical operators in dedicated modules), `bind/` (`BinderHost`, `StatementBinder`, SQL name, type, overload, subquery, and statement binding), and `optimizer/` (unified `Pass` / `OptimizerRule` trait, extensible `OptimizerPipeline`, cardinality estimation, join ordering, and predicate transfer). Language policy (`Dialect`, `Semantics`) is statically enforced by `cargo xtask layers` to stop at `bind/`.
 
-`brew-physical-planner` (rank 12), single immutable `PhysicalPlan` IR, all 26 built-in `PhysicalOperator` implementations, expression compilation with `InputBindings`, and rule-driven `PhysicalPlanner` / `PhysicalPlannerRule` shared by both execution backends with zero legacy fallback, organized into `plan/`, `planner/`, `operators/`, and `expr/`.
+`brew-physical-planner` (rank 12), single immutable `PhysicalPlan` IR, all 26 built-in `PhysicalOperator` implementations, expression compilation with `InputBindings`, and rule-driven `PhysicalPlanner` / `PhysicalPlannerRule` split across per-operator-family `plan_*.rs` modules and shared by both execution backends with zero legacy fallback, organized into `plan/`, `planner/`, `operators/`, and `expr/`.
 
 **Execution backends (Rank 13 equal siblings).**
 

@@ -1119,7 +1119,7 @@ fn counted_by(
 /// A disjunction over one column is the sum of its branches, capped at every row. Branches that are
 /// equalities cannot overlap, and branches that are patterns can, which makes the sum a ceiling.
 fn sampled(plan: &Plan, input: NodeRef, conjunct: ExprRef) -> Option<f64> {
-    if let Expr::Conjunction { op: ConjunctionOp::Or, children } = *plan.expr(conjunct) {
+    if let Expr::Conjunction { op: ConjunctionOp::Or, children } = plan.expr(conjunct) {
         let branches = plan.expr_list(children);
         // Capped for the reason [`common`] caps.
         if branches.is_empty() || branches.len() > 32 {
@@ -1149,7 +1149,7 @@ fn sampled(plan: &Plan, input: NodeRef, conjunct: ExprRef) -> Option<f64> {
 /// whose other conditions the synopsis counts.
 fn evaluated(plan: &Plan, input: NodeRef, predicate: ExprRef) -> Option<u64> {
     let [conjunct] = conjuncts(plan, predicate)[..] else { return None };
-    let branches = match *plan.expr(conjunct) {
+    let branches = match plan.expr(conjunct) {
         Expr::Conjunction { op: ConjunctionOp::Or, children } => plan.expr_list(children),
         _ => std::slice::from_ref(&conjunct),
     };
@@ -1183,7 +1183,7 @@ fn condition(
     input: NodeRef,
     conjunct: ExprRef,
 ) -> Option<(&Arc<dyn Zones>, &str, usize, &str)> {
-    let (function, column, constant) = match *plan.expr(conjunct) {
+    let (function, column, constant) = match plan.expr(conjunct) {
         Expr::Function { name, args } => {
             let function = plan.string(name);
             if !matches!(function, "~~" | "!~~" | "~~*" | "!~~*") {
@@ -1212,7 +1212,7 @@ fn condition(
     else {
         return None;
     };
-    let Value::Varchar(constant) = plan.value(*constant) else { return None };
+    let Value::Varchar(constant) = plan.value(constant) else { return None };
     let index = bounds::scanned(plan, input)?;
     if binding.table != index {
         return None;
@@ -1243,7 +1243,7 @@ pub(crate) fn picked(
     key: &str,
     most: usize,
 ) -> Option<Vec<Bound>> {
-    let branches = match *plan.expr(conjunct) {
+    let branches = match plan.expr(conjunct) {
         Expr::Conjunction { op: ConjunctionOp::Or, children } => plan.expr_list(children),
         _ => std::slice::from_ref(&conjunct),
     };
@@ -1311,7 +1311,7 @@ pub(crate) fn kept_by(
 /// a million. Past a handful of conditions the product has stopped meaning anything anyway, and the
 /// cap is where it stops pretending to.
 fn conjuncts(plan: &Plan, predicate: ExprRef) -> Vec<ExprRef> {
-    let parts = match *plan.expr(predicate) {
+    let parts = match plan.expr(predicate) {
         Expr::Conjunction { op: ConjunctionOp::And, children } => plan.expr_list(children).to_vec(),
         _ => vec![predicate],
     };
@@ -1328,7 +1328,7 @@ fn conjuncts(plan: &Plan, predicate: ExprRef) -> Vec<ExprRef> {
 /// can multiply the groups by any number at all.
 pub(crate) fn keyed(plan: &Plan, keys: &[ExprRef]) -> Option<Vec<ColumnBinding>> {
     keys.iter()
-        .map(|&key| match *plan.expr(key) {
+        .map(|&key| match plan.expr(key) {
             Expr::Column(binding) => Some(binding),
             _ => None,
         })
@@ -1451,7 +1451,7 @@ fn held_by(plan: &Plan, binding: ColumnBinding, stats: &Facts) -> Option<u64> {
                 return None;
             }
         };
-        let &Expr::Column(carried) = plan.expr(carried) else { return None };
+        let Expr::Column(carried) = plan.expr(carried) else { return None };
         binding = carried;
     }
     None
@@ -1665,7 +1665,7 @@ fn passed_on(plan: &Plan, input: NodeRef, binding: ColumnBinding) -> (NodeRef, C
             break;
         };
         let Some(&expr) = plan.expr_list(exprs).get(binding.column as usize) else { break };
-        let Expr::Column(inner) = *plan.expr(expr) else { break };
+        let Expr::Column(inner) = plan.expr(expr) else { break };
         (input, binding) = (below, inner);
     }
     (input, binding)
@@ -1680,15 +1680,15 @@ fn passed_on(plan: &Plan, input: NodeRef, binding: ColumnBinding) -> (NodeRef, C
 ///
 /// [`Bound::of_value`]: brew_common::bounds::Bound::of_value
 fn compared(plan: &Plan, index: u32, conjunct: ExprRef) -> Option<(CompareOp, usize, Bound)> {
-    let Expr::Compare { op, left, right } = *plan.expr(conjunct) else {
+    let Expr::Compare { op, left, right } = plan.expr(conjunct) else {
         return None;
     };
     if !matches!(op, CompareOp::Equal | CompareOp::NotEqual) {
         return None;
     }
     let (binding, value) = match (plan.expr(left), plan.expr(right)) {
-        (&Expr::Column(binding), &Expr::Constant(value))
-        | (&Expr::Constant(value), &Expr::Column(binding)) => (binding, value),
+        (Expr::Column(binding), Expr::Constant(value))
+        | (Expr::Constant(value), Expr::Column(binding)) => (binding, value),
         _ => return None,
     };
     // The column has to belong to the scan this filter sits on. A binding naming anything else is a
@@ -1724,7 +1724,7 @@ fn missing(
     conjunct: ExprRef,
     reads: &mut Vec<Stat<u64>>,
 ) -> Option<(f64, Provenance)> {
-    let Expr::Compare { op, left, right } = *plan.expr(conjunct) else {
+    let Expr::Compare { op, left, right } = plan.expr(conjunct) else {
         return None;
     };
     let wants_null = match op {
@@ -1733,8 +1733,8 @@ fn missing(
         _ => return None,
     };
     let binding = match (plan.expr(left), plan.expr(right)) {
-        (&Expr::Column(binding), &Expr::Constant(value))
-        | (&Expr::Constant(value), &Expr::Column(binding))
+        (Expr::Column(binding), Expr::Constant(value))
+        | (Expr::Constant(value), Expr::Column(binding))
             if matches!(plan.value(value), Value::Null) =>
         {
             binding
@@ -1822,7 +1822,7 @@ fn common(
         blended = true;
         Some(held)
     };
-    let held = match *plan.expr(conjunct) {
+    let held = match plan.expr(conjunct) {
         Expr::Conjunction { op: ConjunctionOp::Or, children } => {
             let branches = plan.expr_list(children);
             // Capped for the reason [`conjuncts`] caps: a list written by a generator can be
@@ -1938,12 +1938,12 @@ fn values(
     stats: &Facts,
     reads: &mut Vec<Stat<u64>>,
 ) -> Option<(u64, Provenance)> {
-    let Expr::Compare { op: CompareOp::Equal, left, right } = *plan.expr(conjunct) else {
+    let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(conjunct) else {
         return None;
     };
     let binding = match (plan.expr(left), plan.expr(right)) {
-        (&Expr::Column(binding), _) if walk::constant(plan, right) => binding,
-        (_, &Expr::Column(binding)) if walk::constant(plan, left) => binding,
+        (Expr::Column(binding), _) if walk::constant(plan, right) => binding,
+        (_, Expr::Column(binding)) if walk::constant(plan, left) => binding,
         _ => return None,
     };
     // Recorded before it is read, and recorded even when it turns out to be unknown. A read that
@@ -2138,7 +2138,7 @@ fn follow(
                 let Some(&carried) = plan.expr_list(exprs).get(position) else {
                     return Stat::Unknown;
                 };
-                let &Expr::Column(carried) = plan.expr(carried) else {
+                let Expr::Column(carried) = plan.expr(carried) else {
                     return Stat::Unknown;
                 };
                 follow(plan, carried, stats, missing, depth)
@@ -2154,7 +2154,7 @@ fn follow(
                 let Some(&grouped) = plan.expr_list(groups).get(position) else {
                     return Stat::Unknown;
                 };
-                let &Expr::Column(grouped) = plan.expr(grouped) else {
+                let Expr::Column(grouped) = plan.expr(grouped) else {
                     return Stat::Unknown;
                 };
                 follow(plan, grouped, stats, missing, depth)
@@ -2222,11 +2222,11 @@ fn keyspace_into(
     let mut counted = false;
     for &condition in conditions {
         let Expr::Compare { op: CompareOp::Equal | CompareOp::NotDistinctFrom, left, right } =
-            *plan.expr(condition)
+            plan.expr(condition)
         else {
             return None;
         };
-        let (&Expr::Column(left), &Expr::Column(right)) = (plan.expr(left), plan.expr(right))
+        let (Expr::Column(left), Expr::Column(right)) = (plan.expr(left), plan.expr(right))
         else {
             return None;
         };
@@ -2419,10 +2419,10 @@ pub fn named(plan: &Plan, near: NodeRef, conditions: &[ExprRef]) -> Option<(f64,
     }
     let mut pair = None;
     for &condition in conditions {
-        let Expr::Compare { op: CompareOp::Equal, left, right } = *plan.expr(condition) else {
+        let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
             return None;
         };
-        let (&Expr::Column(left), &Expr::Column(right)) = (plan.expr(left), plan.expr(right))
+        let (Expr::Column(left), Expr::Column(right)) = (plan.expr(left), plan.expr(right))
         else {
             return None;
         };
@@ -2525,10 +2525,10 @@ fn split(
     condition: ExprRef,
     held: &(TableSet, TableSet),
 ) -> Option<(ColumnBinding, ColumnBinding)> {
-    let Expr::Compare { op: CompareOp::Equal, left, right } = *plan.expr(condition) else {
+    let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
         return None;
     };
-    let (&Expr::Column(left), &Expr::Column(right)) = (plan.expr(left), plan.expr(right)) else {
+    let (Expr::Column(left), Expr::Column(right)) = (plan.expr(left), plan.expr(right)) else {
         return None;
     };
     if held.0.contains(left.table) && held.1.contains(right.table) {
@@ -2603,7 +2603,7 @@ fn degree(plan: &Plan, at: NodeRef, column: ColumnBinding, depth: u32) -> Option
                 if groups.len() == 1 {
                     return Some(1);
                 }
-                let &Expr::Column(under) = plan.expr(group) else {
+                let Expr::Column(under) = plan.expr(group) else {
                     return None;
                 };
                 degree(plan, input, under, depth)
@@ -2614,7 +2614,7 @@ fn degree(plan: &Plan, at: NodeRef, column: ColumnBinding, depth: u32) -> Option
         {
             {
                 let carried = *plan.expr_list(exprs).get(column.column as usize)?;
-                let &Expr::Column(carried) = plan.expr(carried) else {
+                let Expr::Column(carried) = plan.expr(carried) else {
                     return None;
                 };
                 degree(plan, input, carried, depth)
