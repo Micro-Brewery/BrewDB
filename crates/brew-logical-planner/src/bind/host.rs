@@ -18,6 +18,7 @@ use brew_parser::statement::{ScopedStatementDispatcher, SqlStatement};
 use brew_parser_duckdb::DuckDbDialect;
 
 use crate::bind::binder::Binder;
+use crate::bind::expr_dispatcher::{ExprBinderDispatcher, default_expr_dispatcher};
 use crate::bind::parameters::{BindingContext, Parameters};
 use crate::bind::statement::{
     BindDispatchContext, BindRequest, Bound, default_statement_dispatcher,
@@ -61,6 +62,12 @@ pub trait BinderHost: Debug + Send + Sync {
         default_statement_dispatcher()
     }
 
+    /// Extensible expression dispatcher mapping open [`brew_parser::ParsedExpression`] nodes
+    /// to bound expressions.
+    fn expr_dispatcher(&self) -> &ExprBinderDispatcher {
+        default_expr_dispatcher()
+    }
+
     /// Whether Parquet scans may bind from file outlines before native mirrors are built.
     fn outlined(&self) -> bool {
         false
@@ -77,6 +84,7 @@ pub struct DefaultBinderHost<'a> {
     table_functions: TableFunctionView,
     dialect: Option<&'a dyn SqlDialect>,
     dispatcher: Option<&'a ScopedStatementDispatcher<BindDispatchContext, Bound>>,
+    expr_dispatcher: Option<&'a ExprBinderDispatcher>,
     outlined: bool,
 }
 
@@ -92,6 +100,7 @@ impl<'a> DefaultBinderHost<'a> {
             table_functions: brew_functions::builtin_table_function_view(),
             dialect: None,
             dispatcher: None,
+            expr_dispatcher: None,
             outlined: false,
         }
     }
@@ -124,6 +133,13 @@ impl<'a> DefaultBinderHost<'a> {
         dispatcher: &'a ScopedStatementDispatcher<BindDispatchContext, Bound>,
     ) -> Self {
         self.dispatcher = Some(dispatcher);
+        self
+    }
+
+    /// Overrides the expression dispatcher used to bind open [`brew_parser::ParsedExpression`] nodes.
+    #[must_use]
+    pub fn with_expr_dispatcher(mut self, expr_dispatcher: &'a ExprBinderDispatcher) -> Self {
+        self.expr_dispatcher = Some(expr_dispatcher);
         self
     }
 
@@ -166,6 +182,13 @@ impl BinderHost for DefaultBinderHost<'_> {
         }
     }
 
+    fn expr_dispatcher(&self) -> &ExprBinderDispatcher {
+        match self.expr_dispatcher {
+            Some(dispatcher) => dispatcher,
+            None => default_expr_dispatcher(),
+        }
+    }
+
     fn outlined(&self) -> bool {
         self.outlined
     }
@@ -204,7 +227,8 @@ impl<'a> StatementBinder<'a> {
             parameters,
             self.host.functions(),
             self.host.table_functions(),
-        );
+        )
+        .with_expr_dispatcher(self.host.expr_dispatcher());
         let mut req = BindRequest {
             catalog: self.host.catalog(),
             parameters: &context,
@@ -245,7 +269,8 @@ impl<'a> StatementBinder<'a> {
             parameters,
             self.host.functions(),
             self.host.table_functions(),
-        );
+        )
+        .with_expr_dispatcher(self.host.expr_dispatcher());
         let mut binder = Binder::with_context(self.host.catalog(), &context, self.host.session());
         binder.outlined = self.host.outlined();
         let (root, _) = binder.bind_query(ast, query)?;

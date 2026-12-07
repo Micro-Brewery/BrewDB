@@ -27,6 +27,7 @@ mod context;
 mod counted;
 mod explain;
 mod expr;
+mod expr_dispatcher;
 mod field_ids;
 mod figure;
 pub mod fold;
@@ -62,6 +63,10 @@ mod windoworder;
 pub use binder::{bind, bind_sql, bind_sql_with, bind_with, missing_relation};
 pub use collation::check_collation;
 pub use context::{is_session_word, micros_now};
+pub use expr_dispatcher::{
+    ExprBindContext, ExprBinderDispatcher, ExprBinderRule, default_expr_dispatcher,
+    new_expr_dispatcher,
+};
 pub use host::{BinderHost, DefaultBinderHost, StatementBinder, default_dialect};
 pub use kept::Kept;
 pub use macros::kept_macro;

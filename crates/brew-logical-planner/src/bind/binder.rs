@@ -430,6 +430,8 @@ pub(crate) struct Binder<'a> {
     pub(crate) functions: Option<brew_expr::function::FunctionView>,
     #[allow(dead_code)]
     pub(crate) table_functions: brew_expr::table_function::TableFunctionView,
+    /// Open `TypeId`-indexed dispatcher binding each [`brew_parser::ParsedExpression`].
+    pub(crate) expr_dispatcher: &'a crate::bind::expr_dispatcher::ExprBinderDispatcher,
     /// What the settings are now, which is what `current_setting()` folds to.
     pub(crate) session: &'a Session,
     /// Meaning-changing choices copied once and resolved into the plan above execution.
@@ -634,6 +636,7 @@ impl<'a> Binder<'a> {
         let mut binder = Self::with(catalog, context.parameters, session);
         binder.functions = Some(context.functions.clone());
         binder.table_functions = context.table_functions.clone();
+        binder.expr_dispatcher = context.expr_dispatcher;
         binder.plan.set_function_version(context.functions.version());
         binder
     }
@@ -655,6 +658,7 @@ impl<'a> Binder<'a> {
             parameters,
             functions: parameters.functions().cloned(),
             table_functions: brew_functions::builtin_table_function_view(),
+            expr_dispatcher: crate::bind::expr_dispatcher::default_expr_dispatcher(),
             session,
             semantics: session.semantics(),
             plan,

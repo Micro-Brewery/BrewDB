@@ -14,7 +14,7 @@ use brew_common::{
     CastInput, CastOutput, CharacterTypes, Collations, CommonTypes, ConditionTypes, CountTypes,
     DeclaredType, Error, ErrorTexts, Field, FloatRange, FunctionRules, LogicalType,
     MAX_DECIMAL_WIDTH, NumberCasts, NumberLiterals, OperatorRules, RegexRules, Result,
-    RowComparisons, RowNulls, Semantics, Session, SetFunctions, SqlState, StateKey, TypeNames,
+    RowComparisons, RowNulls, Semantics, Session, SqlState, StateKey, TypeNames,
     UnknownTypes, Value, is_clustering_setting, looks_like_rule, rule_names,
 };
 use brew_functions::{FunctionKind, kind_of, part_type, resolve};
@@ -25,7 +25,7 @@ use brew_parser::{Ast, NONE};
 use crate::plan as logical;
 use crate::plan::{Arm, CompareOp, ConjunctionOp, Expr, ExprRef, NodeRef, Plan};
 
-use crate::bind::binder::{AliasClause, Binder, PendingSubquery, WindowCall};
+use crate::bind::binder::{AliasClause, Binder, PendingSubquery};
 use crate::bind::fold;
 use crate::bind::pgcalls::{Operator, Written, pg_operator_exists};
 use crate::bind::scope::Scope;
@@ -46,7 +46,7 @@ const LIST_MACROS: &[(&str, &str, usize, bool)] = &[
 ];
 
 /// A function of PostgreSQL that gives a set of rows, which a select list and `FROM` unnest.
-fn set_function(name: &str, semantics: Semantics) -> bool {
+pub(crate) fn set_function(name: &str, semantics: Semantics) -> bool {
     let regexp = semantics.regex_rules() == RegexRules::Postgres
         && Function::named(name).is_some_and(Function::is_set);
     brew_catalog::same_name(name, "generate_series")
@@ -104,354 +104,9 @@ impl Binder<'_> {
     }
 
     fn bind_expr_inner(&mut self, ast: &Ast, expr: ast::ExprRef, scope: &Scope) -> Result<ExprRef> {
-        let written = ast.expression(expr);
-        // A lambda's body runs once per element and not once per row, and a query inside it would
-        // have to be joined in per element, which the pin does not do either. Its sentence.
-        if self.in_lambda()
-            && (written.is::<ast::SubqueryExpr>()
-                || written.is::<ast::ExistsExpr>()
-                || written.is::<ast::InSubqueryExpr>()
-                || written.is::<ast::QuantifiedSubqueryExpr>())
-        {
-            return Err(Error::binder("subqueries in lambda expressions are not supported"));
-        }
-        if self.trying && (written.is::<ast::SubqueryExpr>() || written.is::<ast::ExistsExpr>()) {
-            return Err(Error::binder("TRY can not be used in combination with a scalar subquery"));
-        }
-        if written.is::<ast::StarExpr>() {
-            if let Some(name) = self.star_name.clone() {
-                return Ok(self.add_constant(Value::Varchar(name)));
-            }
-            return match self.star_names(ast, expr)? {
-                Some(names) => Ok(names),
-                None if self.folding => Err(Error::binder("STAR expression is not supported here")),
-                None => Err(Error::binder(format!("* is not allowed in the {}", self.clause))),
-            };
-        }
-        if let Some(&ast::ColumnsExpr { unpacked, .. }) = written.downcast_ref::<ast::ColumnsExpr>()
-        {
-            if unpacked {
-                return Err(Error::binder("*COLUMNS() can not be used in this place"));
-            }
-            return self.bind_picked(ast, scope);
-        }
-        // A select list and a row take `(r).*` apart before they bind their items.
-        if written.is::<ast::FieldsExpr>() {
-            return Err(Error::binder("row expansion via \"*\" is not supported here")
-                .state(SqlState::FEATURE_NOT_SUPPORTED));
-        }
-        if let Some(&ast::ColumnExpr { name }) = written.downcast_ref::<ast::ColumnExpr>() {
-            return if ast.relation_row(expr) {
-                self.bind_relation_row(ast, name, scope)
-            } else {
-                self.bind_column(ast, name, scope)
-            };
-        }
-        if let Some(&ast::PositionalExpr { index }) = written.downcast_ref::<ast::PositionalExpr>()
-        {
-            let found = scope.positional(index).map_err(|total| {
-                Error::binder(format!(
-                    "Positional reference {index} out of range (total {total} columns)"
-                ))
-            })?;
-            let (table, column) = (found.table.clone(), found.name.clone());
-            return if table.is_empty() {
-                self.bind_column_parts(Some(ast), &[&column], scope)
-            } else {
-                self.bind_column_parts(Some(ast), &[&table, &column], scope)
-            };
-        }
-        if let Some(&ast::LiteralExpr { kind, text }) = written.downcast_ref::<ast::LiteralExpr>() {
-            return self.bind_literal(ast, kind, text);
-        }
-        if let Some(&ast::UnaryExpr { op, operand }) = written.downcast_ref::<ast::UnaryExpr>() {
-            return self.bind_unary(ast, op, operand, scope);
-        }
-        if let Some(&ast::BinaryExpr { op, left, right }) =
-            written.downcast_ref::<ast::BinaryExpr>()
-        {
-            return self.bind_binary(ast, op, left, right, scope);
-        }
-        if let Some(&ast::FunctionExpr { name, args, distinct, filter }) =
-            written.downcast_ref::<ast::FunctionExpr>()
-        {
-            // `s.upper()` is `upper(s)` when `s` is not a schema or a database, which is the pin's
-            // reading of it once no function of that name is found under the qualifier.
-            if name.len > 1
-                && self.semantics.function_rules() == FunctionRules::Pin
-                && self.receiver(ast, name)
-            {
-                return self.bind_expr(&method_call(ast, expr), expr, scope);
-            }
-            // A set-returning function in the select list of a PostgreSQL session makes a row per
-            // value. See `Binder::bind_series`.
-            if !distinct
-                && filter == NONE
-                && name.len == 1
-                && self.unnest_here
-                && !self.in_unnest
-                && !self.in_aggregate
-                && !self.in_window
-                && !self.in_lambda()
-                && self.semantics.set_functions() == SetFunctions::Postgres
-                && set_function(ast.name(name).last().unwrap_or_default(), self.semantics)
-            {
-                let args = ast.expr_list(args).to_vec();
-                let written = ast.name(name).last().unwrap_or_default();
-                return match brew_catalog::same_name(written, "generate_series") {
-                    true => self.bind_series(ast, expr, &args, scope),
-                    false => self.bind_unnest(ast, expr, &[expr], scope),
-                };
-            }
-            if ast.assignment(expr) {
-                return self.pg_assignment(ast, expr, scope);
-            }
-            if name.len == 1
-                && brew_catalog::same_name(ast.name(name).last().unwrap_or_default(), "unnest")
-            {
-                if distinct || filter != NONE {
-                    return Err(Error::binder("UNNEST not supported here"));
-                }
-                let args = ast.expr_list(args).to_vec();
-                return self.bind_unnest(ast, expr, &args, scope);
-            }
-            if name.len == 1
-                && !distinct
-                && filter == NONE
-                && ["make_type", "get_type"].iter().any(|called| {
-                    brew_catalog::same_name(ast.name(name).last().unwrap_or_default(), called)
-                })
-            {
-                let written = ast.name(name).last().unwrap_or_default().to_string();
-                return match self.type_call(ast, expr, &written, args, scope)? {
-                    Some(folded) => Ok(folded),
-                    None => self.bind_call(ast, name, args, distinct, filter, &[], scope),
-                };
-            }
-            if name.len == 1
-                && !distinct
-                && filter == NONE
-                && brew_catalog::same_name(
-                    ast.name(name).last().unwrap_or_default(),
-                    crate::bind::structs::UNION_VALUE,
-                )
-            {
-                let mut names = Vec::new();
-                let mut bound = Vec::new();
-                for &arg in ast.expr_list(args) {
-                    names.push(String::new());
-                    bound.push(self.bind_expr(ast, arg, scope)?);
-                }
-                for target in ast.named_args(expr).to_vec() {
-                    names.push(ast.string(target.alias).to_string());
-                    bound.push(self.bind_expr(ast, target.expr, scope)?);
-                }
-                if names.len() == 1 && names[0].is_empty() {
-                    return Err(Error::binder(
-                        "Need named argument for union tag, e.g. UNION_VALUE(a := b)",
-                    ));
-                }
-                return self.union_value(&names, &bound);
-            }
-            if self.catalog().macros().next().is_some()
-                && self
-                    .catalog()
-                    .resolve_macro(&ast.name(name).collect::<Vec<_>>(), None)
-                    .is_some()
-            {
-                let modified = distinct || filter != NONE || !ast.aggregate_order(expr).is_empty();
-                let expanded = self.user_macro(ast, expr, name, args, modified, scope)?;
-                return expanded
-                    .ok_or_else(|| Error::internal("a macro that went away while it was bound"));
-            }
-            if let Some(sorted) = ast.within_group(expr) {
-                let written = ast.name(name).last().unwrap_or_default();
-                let direct = ast.expr_list(args);
-                return self.bind_within_group(ast, expr, written, direct, sorted, filter, scope);
-            }
-            if self.semantics.function_rules() == FunctionRules::Postgres
-                && (ast.variadic(expr) || !ast.named_args(expr).is_empty())
-            {
-                let written = ast.name(name).last().unwrap_or_default();
-                let arguments = ast.expr_list(args);
-                let bound = self.pg_written_call(ast, expr, written, arguments, scope)?;
-                return Ok(self.postgres_result(written, bound));
-            }
-            if let Some((message, _)) = ast.misnamed(expr) {
-                return Err(Error::binder(message));
-            }
-            if !ast.named_args(expr).is_empty() {
-                let written = ast.name(name).last().unwrap_or_default().to_string();
-                let sorted = ast.aggregate_order(expr);
-                return self.refuse_named(ast, expr, &written, ast.expr_list(args), sorted, scope);
-            }
-            let sorted = ast.aggregate_order(expr);
-            // Only an aggregate reads this, and the pin lets any other call write it and
-            // ignores it, apart from the name of the column.
-            self.exporting = ast.exports_state(expr);
-            let bound = self.bind_call(ast, name, args, distinct, filter, sorted, scope);
-            self.exporting = false;
-            return match self.semantics.function_rules() {
-                FunctionRules::Postgres => {
-                    let written = ast.name(name).last().unwrap_or_default();
-                    let bound = bound?;
-                    if ast.null_treated(expr) {
-                        return Err(crate::bind::overcall::treated_call(written));
-                    }
-                    Ok(self.postgres_result(written, bound))
-                }
-                FunctionRules::Pin => bound,
-            };
-        }
-        if let Some(&ast::WindowExpr { name, args, distinct, filter, ignore_nulls, order, spec }) =
-            written.downcast_ref::<ast::WindowExpr>()
-        {
-            if self.catalog().macros().next().is_some()
-                && self
-                    .catalog()
-                    .resolve_macro(&ast.name(name).collect::<Vec<_>>(), Some(false))
-                    .is_some()
-            {
-                let written = ast.name(name).last().unwrap_or_default().to_string();
-                let listed = ast.expr_list(args).to_vec();
-                let call = WindowCall {
-                    call: expr,
-                    name: &written,
-                    args: &listed,
-                    distinct,
-                    filter,
-                    ignore_nulls,
-                    order,
-                    spec,
-                };
-                let expanded = self.user_window_macro(ast, expr, name, args, &call, scope)?;
-                return expanded
-                    .ok_or_else(|| Error::internal("a macro that went away while it was bound"));
-            }
-            if !ast.named_args(expr).is_empty() {
-                let written = ast.name(name).last().unwrap_or_default().to_string();
-                return self.refuse_named(ast, expr, &written, ast.expr_list(args), &[], scope);
-            }
-            let written = ast.name(name).last().unwrap_or_default().to_string();
-            let args = ast.expr_list(args).to_vec();
-            let call = WindowCall {
-                call: expr,
-                name: &written,
-                args: &args,
-                distinct,
-                filter,
-                ignore_nulls,
-                order,
-                spec,
-            };
-            return match self.builtin_window_macro(ast, &call, scope)? {
-                Some(expanded) => Ok(expanded),
-                None => self.bind_window(ast, &call, scope),
-            };
-        }
-        if let Some(&ast::CastExpr { operand, ty, try_cast }) =
-            written.downcast_ref::<ast::CastExpr>()
-        {
-            return self.bind_cast(ast, operand, ast.string(ty), try_cast, scope);
-        }
-        if let Some(&ast::CaseExpr { operand, arms, otherwise }) =
-            written.downcast_ref::<ast::CaseExpr>()
-        {
-            return self.bind_case(ast, operand, arms, otherwise, scope);
-        }
-        if let Some(&ast::BetweenExpr { operand, low, high, negated }) =
-            written.downcast_ref::<ast::BetweenExpr>()
-        {
-            return self.bind_between(ast, operand, low, high, negated, scope);
-        }
-        if let Some(&ast::InExpr { operand, list, negated }) = written.downcast_ref::<ast::InExpr>()
-        {
-            return self.bind_in(ast, operand, list, negated, scope);
-        }
-        if let Some(&ast::InSubqueryExpr { operand, query, negated }) =
-            written.downcast_ref::<ast::InSubqueryExpr>()
-        {
-            return self.bind_in_subquery(ast, operand, query, negated, scope);
-        }
-        if let Some(&ast::QuantifiedSubqueryExpr { operand, op, query, all }) =
-            written.downcast_ref::<ast::QuantifiedSubqueryExpr>()
-        {
-            return self.bind_quantified_subquery(ast, operand, op, query, all, scope);
-        }
-        if let Some(&ast::QuantifiedArrayExpr { operand, op, array, all }) =
-            written.downcast_ref::<ast::QuantifiedArrayExpr>()
-        {
-            return self.bind_quantified_array(ast, operand, op, array, all, scope);
-        }
-        // A row is a struct whose fields have no names, which the pin calls a TUPLE.
-        // `row((r).*, 3)` has a field for each field of `r`, then the `3`.
-        if let Some(&ast::RowExpr { items }) = written.downcast_ref::<ast::RowExpr>() {
-            let written = ast.expr_list(items).to_vec();
-            let mut bound = Vec::with_capacity(written.len());
-            for value in written {
-                if let Some(&ast::FieldsExpr { record }) = ast.expr_as::<ast::FieldsExpr>(value) {
-                    bound.extend(
-                        self.bind_fields(ast, record, scope)?.into_iter().map(|(expr, _)| expr),
-                    );
-                } else {
-                    bound.push(self.bind_expr(ast, value, scope)?);
-                }
-            }
-            return self.pack_struct(&vec![String::new(); bound.len()], &bound);
-        }
-        // A lambda that got here is not the argument of a function that takes one, since that
-        // function binds it itself. See `crate::bind::lambda`.
-        if written.is::<ast::LambdaExpr>() {
-            return Err(Error::binder("invalid lambda expression"));
-        }
-        if let Some(&ast::ListExpr { items }) = written.downcast_ref::<ast::ListExpr>() {
-            return self.bind_list(ast, items, scope);
-        }
-        if let Some(&ast::StructExpr { names, values }) = written.downcast_ref::<ast::StructExpr>()
-        {
-            let names: Vec<String> = ast.name(names).map(str::to_string).collect();
-            // A field has to have a name, and the one way to write one without is `{'': 1}`.
-            if names.iter().any(String::is_empty) {
-                return Err(Error::binder(
-                    "Need named argument for struct pack, e.g. STRUCT_PACK(a := b)",
-                ));
-            }
-            let written = ast.expr_list(values).to_vec();
-            let mut bound = Vec::with_capacity(written.len());
-            for value in written {
-                bound.push(self.bind_expr(ast, value, scope)?);
-            }
-            return self.pack_struct(&names, &bound);
-        }
-        if let Some(&ast::ParameterExpr { name }) = written.downcast_ref::<ast::ParameterExpr>() {
-            return self.bind_parameter(ast, name);
-        }
-        // A whole item of an insert's `VALUES` row is taken care of before it gets here, so a
-        // `DEFAULT` that reaches this is one written anywhere else.
-        if written.is::<ast::DefaultExpr>() {
-            return if self.default_as_null {
-                Ok(self.add_constant(Value::Null))
-            } else {
-                Err(Error::binder("DEFAULT is not allowed here!"))
-            };
-        }
-        if let Some(&ast::SubqueryExpr { query, array }) =
-            written.downcast_ref::<ast::SubqueryExpr>()
-        {
-            return self.bind_scalar_subquery(ast, query, array, scope);
-        }
-        if let Some(&ast::ExistsExpr { query, negated }) = written.downcast_ref::<ast::ExistsExpr>()
-        {
-            return self.bind_exists_subquery(ast, query, negated, scope);
-        }
-        if let Some(&ast::MultiAssignExpr { source, column, columns }) =
-            written.downcast_ref::<ast::MultiAssignExpr>()
-        {
-            return self.bind_multi_assign(ast, source, column, columns, scope);
-        }
-        let name = written.name();
-        Err(Error::not_implemented(format!("parsed expression `{name}` has no binder rule"))
-            .with_span(ast.expr_span(expr)))
+        let dispatcher = self.expr_dispatcher;
+        let mut ctx = crate::bind::expr_dispatcher::ExprBindContext::new(self, ast, expr, scope);
+        dispatcher.dispatch(ast.expression(expr), &mut ctx)
     }
 
     /// `operand::written`, or `TRY_CAST(operand AS written)` when `try_cast` is set. A literal is
@@ -564,7 +219,7 @@ impl Binder<'_> {
     /// aggregate, because the rows reach an aggregate in no particular order once there are
     /// several chunks of them. A sort under a limit stays where it is, since it decides which rows
     /// there are.
-    fn bind_scalar_subquery(
+    pub(crate) fn bind_scalar_subquery(
         &mut self,
         ast: &Ast,
         query: ast::QueryRef,
@@ -658,7 +313,7 @@ impl Binder<'_> {
     /// value of it. A query is joined in the way a scalar query is, so its one row gives the
     /// values, and a `ROW` gives a value for each field after `t.*` is taken apart. A source with
     /// another number of values than the list has columns is error 42601 at the source.
-    fn bind_multi_assign(
+    pub(crate) fn bind_multi_assign(
         &mut self,
         ast: &Ast,
         source: ast::ExprRef,
@@ -743,7 +398,7 @@ impl Binder<'_> {
     }
 
     /// Binds an uncorrelated existence test as a nullable marker joined once into the outer rows.
-    fn bind_exists_subquery(
+    pub(crate) fn bind_exists_subquery(
         &mut self,
         ast: &Ast,
         query: ast::QueryRef,
@@ -843,7 +498,7 @@ impl Binder<'_> {
     /// constant is which parameter's, so that a prepared statement can keep the plan and set the
     /// next execution's values into it rather than bind again, as long as nothing in binding read
     /// the value (see [`crate::bind::Kept`]).
-    fn bind_parameter(&mut self, ast: &Ast, name: ast::StrRef) -> Result<ExprRef> {
+    pub(crate) fn bind_parameter(&mut self, ast: &Ast, name: ast::StrRef) -> Result<ExprRef> {
         let name = ast.string(name);
         if let Some(inlined) = &self.inlined
             && let Ok(at) = name.trim_start_matches('$').parse::<usize>()
@@ -938,7 +593,7 @@ impl Binder<'_> {
     /// With the statement's tree in hand, a bare name may also be one of the block's aliases, in
     /// the order [`Self::alias_for`] and the clause being bound decide. Without it, which is the
     /// front of a struct path, it is never one, since the pin does not look into an alias's fields.
-    fn bind_column_parts(
+    pub(crate) fn bind_column_parts(
         &mut self,
         ast: Option<&Ast>,
         parts: &[&str],
@@ -1208,7 +863,12 @@ impl Binder<'_> {
         }
     }
 
-    fn bind_literal(&mut self, ast: &Ast, kind: LiteralKind, text: ast::StrRef) -> Result<ExprRef> {
+    pub(crate) fn bind_literal(
+        &mut self,
+        ast: &Ast,
+        kind: LiteralKind,
+        text: ast::StrRef,
+    ) -> Result<ExprRef> {
         let value = match kind {
             LiteralKind::Null => Value::Null,
             LiteralKind::True => Value::Boolean(true),
@@ -1238,7 +898,7 @@ impl Binder<'_> {
     ///
     /// The element type is what the items promote to and an empty list is `"NULL"[]`, both of which
     /// are the pin's answers and both of which are decided in `brew-functions` rather than here.
-    fn bind_list(&mut self, ast: &Ast, items: ast::Slice, scope: &Scope) -> Result<ExprRef> {
+    pub(crate) fn bind_list(&mut self, ast: &Ast, items: ast::Slice, scope: &Scope) -> Result<ExprRef> {
         let written = ast.expr_list(items).to_vec();
         let mut args = Vec::with_capacity(written.len());
         for &item in &written {
@@ -1297,7 +957,7 @@ impl Binder<'_> {
         Ok(None)
     }
 
-    fn bind_unary(
+    pub(crate) fn bind_unary(
         &mut self,
         ast: &Ast,
         op: UnaryOp,
@@ -1351,7 +1011,7 @@ impl Binder<'_> {
         }
     }
 
-    fn bind_binary(
+    pub(crate) fn bind_binary(
         &mut self,
         ast: &Ast,
         op: BinaryOp,
@@ -2063,7 +1723,7 @@ impl Binder<'_> {
     /// `s.a.upper()` is `upper(s.a)`. The schemas of the system database are left as qualifiers,
     /// because the pin keeps some functions in `pg_catalog` and reads `pg_catalog.upper()` as a
     /// column, and which are kept there is not something this binder knows.
-    fn receiver(&self, ast: &Ast, name: ast::Slice) -> bool {
+    pub(crate) fn receiver(&self, ast: &Ast, name: ast::Slice) -> bool {
         let parts: Vec<&str> = ast.name(name).collect();
         let catalog = self.catalog();
         match &parts[..parts.len() - 1] {
@@ -2078,7 +1738,7 @@ impl Binder<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn bind_call(
+    pub(crate) fn bind_call(
         &mut self,
         ast: &Ast,
         name: ast::Slice,
@@ -2822,7 +2482,7 @@ impl Binder<'_> {
         self.call("list_concat", args).map(Some)
     }
 
-    fn bind_case(
+    pub(crate) fn bind_case(
         &mut self,
         ast: &Ast,
         operand: ast::ExprRef,
@@ -2892,7 +2552,7 @@ impl Binder<'_> {
         Ok(self.add_expr(Expr::Case { arms, otherwise: Some(otherwise) }, result))
     }
 
-    fn bind_between(
+    pub(crate) fn bind_between(
         &mut self,
         ast: &Ast,
         operand: ast::ExprRef,
@@ -2918,7 +2578,7 @@ impl Binder<'_> {
         Ok(self.conjunction(op, vec![lower, upper]))
     }
 
-    fn bind_in(
+    pub(crate) fn bind_in(
         &mut self,
         ast: &Ast,
         operand: ast::ExprRef,
@@ -2969,7 +2629,7 @@ impl Binder<'_> {
     /// Binds an uncorrelated `IN` as a mark join. The mark join answers the three-valued `ANY`
     /// question directly, so it neither materialises a cross product nor loses the distinction
     /// between false and an unknown comparison.
-    fn bind_in_subquery(
+    pub(crate) fn bind_in_subquery(
         &mut self,
         ast: &Ast,
         operand: ast::ExprRef,
@@ -2983,7 +2643,7 @@ impl Binder<'_> {
         self.bind_mark_subquery(ast, subject, row, query, compared, negated, scope)
     }
 
-    fn bind_quantified_subquery(
+    pub(crate) fn bind_quantified_subquery(
         &mut self,
         ast: &Ast,
         operand: ast::ExprRef,
@@ -3014,7 +2674,7 @@ impl Binder<'_> {
     /// Both sides are cast to the type they compare at before the lambda, so the cast is made
     /// once a row and not once an element. An untyped parameter or string on the right is an
     /// array of the left side's type, which is what PostgreSQL gives `c = ANY($1)`.
-    fn bind_quantified_array(
+    pub(crate) fn bind_quantified_array(
         &mut self,
         ast: &Ast,
         operand: ast::ExprRef,
@@ -4435,7 +4095,7 @@ impl Binder<'_> {
     /// the function's lists of parameters or fit two of them in different orders. It is refused in
     /// the pin's words, with every argument spelled the way the pin spells it. The key of a
     /// `WITHIN GROUP` is the first argument there, since that is the place it fills.
-    fn refuse_named(
+    pub(crate) fn refuse_named(
         &mut self,
         ast: &Ast,
         call: ast::ExprRef,
@@ -6825,7 +6485,7 @@ fn reads_string(oid: u32) -> bool {
 ///
 /// The copy keeps every index the original has and only adds to them, so the call and everything
 /// else in the statement mean the same thing in both.
-fn method_call(ast: &Ast, call: ast::ExprRef) -> Ast {
+pub(crate) fn method_call(ast: &Ast, call: ast::ExprRef) -> Ast {
     let mut copy = ast.clone();
     let Some(&ast::FunctionExpr { name, args, distinct, filter }) =
         ast.expr_as::<ast::FunctionExpr>(call)
