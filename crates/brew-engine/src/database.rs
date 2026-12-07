@@ -53,6 +53,9 @@ impl Shared {
     pub(crate) fn function_view(&self) -> brew_expr::function::FunctionView {
         self.inner.functions.lock().unwrap_or_else(PoisonError::into_inner).view()
     }
+    pub(crate) fn table_function_view(&self) -> brew_expr::table_function::TableFunctionView {
+        self.inner.table_functions.snapshot()
+    }
     pub(crate) fn bind_sql_statement(
         &self,
         stmt: &dyn brew_parser::statement::SqlStatement,
@@ -106,6 +109,9 @@ impl Shared {
 #[derive(Debug)]
 pub(crate) struct Inner {
     pub(crate) functions: Mutex<brew_expr::function::FunctionRegistry>,
+    pub(crate) table_functions: brew_expr::table_function::TableFunctionRegistry,
+    #[allow(dead_code)]
+    pub(crate) copy_formats: brew_formats::CopyFormatRegistry,
     /// What every statement reads, under a lock whose readers write no line another thread does,
     /// see [`ReadMostly`].
     pub(crate) catalog: ReadMostly<Catalog>,
@@ -265,6 +271,21 @@ impl Database {
         self.shared.function_view()
     }
 
+    /// Register a table function (including any declared aliases) on this database instance.
+    pub fn register_table_function(
+        &self,
+        function: Arc<dyn brew_expr::table_function::TableFunction>,
+    ) {
+        self.shared.inner.table_functions.register(function);
+        self.shared.inner.settings_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Capture an immutable, lock-free snapshot of all registered table functions.
+    #[must_use]
+    pub fn table_functions(&self) -> brew_expr::table_function::TableFunctionView {
+        self.shared.table_function_view()
+    }
+
     /// An empty database with the default catalog and schema, held in memory.
     #[must_use]
     pub fn new() -> Self {
@@ -286,8 +307,12 @@ impl Database {
         let settings = Settings::new(config);
         let functions =
             crate::functions::builtins().expect("default function set has no conflicts");
+        let (table_functions, copy_formats) =
+            crate::functions::builtin_table_and_format_registries();
         let inner = Inner {
             functions: Mutex::new(functions),
+            table_functions,
+            copy_formats,
             catalog: ReadMostly::new(Catalog::new()),
             writer: Mutex::default(),
             registry: Arc::default(),
@@ -384,8 +409,12 @@ impl Database {
         let pool = runtime(&config);
         let settings = Settings::new(config);
         let functions = crate::functions::builtins()?;
+        let (table_functions, copy_formats) =
+            crate::functions::builtin_table_and_format_registries();
         let inner = Inner {
             functions: Mutex::new(functions),
+            table_functions,
+            copy_formats,
             catalog: ReadMostly::new(catalog),
             writer: Mutex::default(),
             registry: Arc::default(),
