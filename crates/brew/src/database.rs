@@ -121,7 +121,7 @@ impl Database {
     /// pipeline to the next, over this database's life, which only `SET qc_switch` makes them do.
     /// The tier differential reads it to know its switches landed inside live state.
     #[must_use]
-    pub fn tier_switches(&self) -> brew_qc::Switches {
+    pub fn tier_switches(&self) -> brew_exec_compiled::Switches {
         self.engine.tier_switches()
     }
 

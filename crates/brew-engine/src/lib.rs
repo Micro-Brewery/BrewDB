@@ -30,6 +30,7 @@ pub mod syntax;
 mod txn;
 mod upsert;
 
+pub use adapters::compiled_host::compiled_host;
 pub use adapters::native_query::NativeExtremaValues;
 pub use brew_common::{Cancel, Error, Result};
 pub use config::{Config, parse_size};

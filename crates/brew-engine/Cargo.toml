@@ -21,7 +21,7 @@ brew-parser-duckdb.workspace = true
 brew-parser-pg.workspace = true
 brew-logical-planner.workspace = true
 brew-exec-vectorized.workspace = true
-brew-qc.workspace = true
+brew-exec-compiled.workspace = true
 brew-pipeline.workspace = true
 brew-catalog.workspace = true
 brew-functions.workspace = true
@@ -35,7 +35,7 @@ iana-time-zone.workspace = true
 [features]
 default = []
 # The query compiler's second tier, see `brew-qc`.
-qc-clif = ["brew-qc/qc-clif"]
+qc-clif = ["brew-exec-compiled/qc-clif"]
 
 [dev-dependencies]
 brew-formats.workspace = true

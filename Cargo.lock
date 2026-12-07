@@ -59,6 +59,7 @@ dependencies = [
  "brew-catalog",
  "brew-common",
  "brew-engine",
+ "brew-exec-compiled",
  "brew-exec-vectorized",
  "brew-expr",
  "brew-formats",
@@ -67,7 +68,6 @@ dependencies = [
  "brew-logical-planner",
  "brew-parser",
  "brew-parser-duckdb",
- "brew-qc",
  "brew-storage",
  "brew-storage-native",
  "brew-vector",
@@ -107,6 +107,7 @@ version = "0.10.16"
 dependencies = [
  "brew-catalog",
  "brew-common",
+ "brew-exec-compiled",
  "brew-exec-vectorized",
  "brew-expr",
  "brew-formats",
@@ -118,7 +119,6 @@ dependencies = [
  "brew-parser-pg",
  "brew-pgtypes",
  "brew-pipeline",
- "brew-qc",
  "brew-storage",
  "brew-storage-native",
  "brew-vector",
@@ -129,11 +129,18 @@ dependencies = [
 name = "brew-exec-compiled"
 version = "0.10.16"
 dependencies = [
+ "brew-catalog",
  "brew-common",
  "brew-expr",
+ "brew-functions",
+ "brew-logical-planner",
  "brew-physical-planner",
  "brew-pipeline",
  "brew-vector",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "iced-x86",
+ "memchr",
 ]
 
 [[package]]
@@ -287,102 +294,6 @@ dependencies = [
  "brew-common",
  "brew-pgwire",
  "brew-server",
-]
-
-[[package]]
-name = "brew-qc"
-version = "0.10.16"
-dependencies = [
- "brew-catalog",
- "brew-common",
- "brew-exec-vectorized",
- "brew-functions",
- "brew-logical-planner",
- "brew-pipeline",
- "brew-qc-clif",
- "brew-qc-direct",
- "brew-qc-gen",
- "brew-qc-interp",
- "brew-qc-ir",
- "brew-qc-pipe",
- "brew-qc-plan",
- "brew-qc-rt",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-qc-clif"
-version = "0.10.16"
-dependencies = [
- "brew-qc-ir",
- "cranelift-codegen",
- "cranelift-frontend",
-]
-
-[[package]]
-name = "brew-qc-direct"
-version = "0.10.16"
-dependencies = [
- "brew-qc-ir",
- "iced-x86",
-]
-
-[[package]]
-name = "brew-qc-gen"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-expr",
- "brew-functions",
- "brew-logical-planner",
- "brew-qc-interp",
- "brew-qc-ir",
- "brew-qc-pipe",
- "brew-qc-plan",
- "brew-qc-rt",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-qc-interp"
-version = "0.10.16"
-dependencies = [
- "brew-qc-ir",
-]
-
-[[package]]
-name = "brew-qc-ir"
-version = "0.10.16"
-
-[[package]]
-name = "brew-qc-pipe"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-logical-planner",
- "brew-qc-ir",
- "brew-qc-plan",
- "brew-qc-rt",
-]
-
-[[package]]
-name = "brew-qc-plan"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-expr",
- "brew-logical-planner",
-]
-
-[[package]]
-name = "brew-qc-rt"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-functions",
- "brew-qc-interp",
- "brew-qc-ir",
- "memchr",
 ]
 
 [[package]]

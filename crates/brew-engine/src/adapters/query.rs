@@ -60,14 +60,14 @@ impl Shared {
 
 impl Shared {
     /// The tier and the switching the compiled engine is set to.
-    pub(crate) fn qc_options(&self) -> brew_qc::Options {
-        brew_qc::Options {
+    pub(crate) fn qc_options(&self) -> brew_exec_compiled::Options {
+        brew_exec_compiled::Options {
             tier: self.inner.settings.tier(),
             switch: self.inner.settings.switch(),
             morsel: self.inner.settings.morsel(),
             ablate: self.inner.settings.ablate(),
             walks: self.inner.settings.rules().enabled(Rule::GraphReduction),
-            ..brew_qc::Options::default()
+            ..brew_exec_compiled::Options::default()
         }
     }
 }
@@ -168,7 +168,13 @@ impl Shared {
                 }
             }
             let compiling = Span::start();
-            let compiled = brew_qc::compile_over(plan, Some(catalog), cancel, self.qc_options());
+            let compiled = brew_exec_compiled::compile_over(
+                plan,
+                Some(catalog),
+                Some(compiled_host::compiled_host()),
+                cancel,
+                self.qc_options(),
+            );
             let (codegen_ns, _) = compiling.stop();
             match compiled {
                 Ok(compiled) => {
@@ -185,7 +191,7 @@ impl Shared {
 
 impl Shared {
     /// Notes a query the compiled engine handed back, before the vectorized engine runs it.
-    pub(crate) fn refused(&self, sql: &str, refusal: &brew_qc::Refusal) {
+    pub(crate) fn refused(&self, sql: &str, refusal: &brew_exec_compiled::Refusal) {
         let mut log = self.inner.refusals.lock().unwrap_or_else(PoisonError::into_inner);
         if log.len() == REFUSALS_KEPT {
             log.remove(0);
