@@ -33,18 +33,31 @@ pub struct Parameters {
     functions: Option<brew_expr::function::FunctionView>,
 }
 
-/// A statement's borrowed parameters and the immutable function environment selected by its owner.
+/// A statement's borrowed parameters and the immutable function/table-function environments
+/// selected by its owner.
 #[derive(Debug)]
 pub(crate) struct BindingContext<'a> {
     pub(crate) parameters: &'a Parameters,
     pub(crate) functions: brew_expr::function::FunctionView,
+    pub(crate) table_functions: brew_expr::table_function::TableFunctionView,
 }
 impl<'a> BindingContext<'a> {
     pub(crate) fn new(
         parameters: &'a Parameters,
         functions: impl Into<brew_expr::function::FunctionView>,
     ) -> Self {
-        Self { parameters, functions: functions.into() }
+        Self {
+            parameters,
+            functions: functions.into(),
+            table_functions: brew_functions::builtin_table_function_view(),
+        }
+    }
+    pub(crate) fn with_tables(
+        parameters: &'a Parameters,
+        functions: impl Into<brew_expr::function::FunctionView>,
+        table_functions: brew_expr::table_function::TableFunctionView,
+    ) -> Self {
+        Self { parameters, functions: functions.into(), table_functions }
     }
     pub(crate) fn uncaught(&self) -> Parameters {
         self.parameters.uncaught().with_functions(self.functions.clone())

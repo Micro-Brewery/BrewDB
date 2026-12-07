@@ -428,6 +428,8 @@ pub(crate) struct Binder<'a> {
     /// What the parameters were given, empty for a statement that is not prepared.
     pub(crate) parameters: &'a Parameters,
     pub(crate) functions: Option<brew_expr::function::FunctionView>,
+    #[allow(dead_code)]
+    pub(crate) table_functions: brew_expr::table_function::TableFunctionView,
     /// What the settings are now, which is what `current_setting()` folds to.
     pub(crate) session: &'a Session,
     /// Meaning-changing choices copied once and resolved into the plan above execution.
@@ -631,6 +633,7 @@ impl<'a> Binder<'a> {
     ) -> Self {
         let mut binder = Self::with(catalog, context.parameters, session);
         binder.functions = Some(context.functions.clone());
+        binder.table_functions = context.table_functions.clone();
         binder.plan.set_function_version(context.functions.version());
         binder
     }
@@ -651,6 +654,7 @@ impl<'a> Binder<'a> {
             catalog,
             parameters,
             functions: parameters.functions().cloned(),
+            table_functions: brew_functions::builtin_table_function_view(),
             session,
             semantics: session.semantics(),
             plan,
