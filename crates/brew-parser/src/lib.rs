@@ -1,32 +1,28 @@
-//! The SQL lexer, parser and AST, with a textual form that round trips.
+//! Dialect-neutral SQL abstract syntax tree, open [`statement::SqlStatement`] contract,
+//! [`dialect::SqlDialect`] registry, deparser and identifier utilities.
 //!
 //! Rank 1 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
 //!
-//! The grammar under `grammar/` is DuckDB's own, vendored verbatim and checked by
-//! `cargo xtask grammar`. Everything derived from it lands in `generated` and is written by
-//! `cargo xtask gen-grammar`. `docs/specs/20-the-grammar.md` is the argument for doing it that way and
-//! the list of what it does and does not buy.
+//! Concrete SQL grammars live in dedicated dialect crates (`brew-parser-duckdb` for DuckDB's PEG
+//! grammar and `brew-parser-pg` for PostgreSQL's LALR grammar), both of which target the shared
+//! [`Ast`] and [`statement::SqlStatement`] types here and register via [`dialect::DialectRegistry`].
 
 #![forbid(unsafe_code)]
 
 pub mod ast;
 pub mod build;
-#[cfg(test)]
-mod corpus;
 pub mod deparse;
 pub mod dialect;
-pub mod generate;
-pub mod generated;
-pub mod matcher;
+pub mod identifier;
 pub mod parameters;
-mod reloptions;
-pub mod rules;
 pub mod shape;
-pub mod token;
-pub mod tokenize;
-pub mod transform;
+pub mod statement;
 
-pub use ast::Ast;
+pub use ast::{Ast, NONE};
+pub use brew_common::generated::keywords::{
+    COLUMN_NAME, FUNC_NAME, KEYWORDS, LONGEST, RESERVED, TYPE_NAME, UNRESERVED,
+};
+pub use identifier::{NOT_A_KEYWORD, classes, identifier_parts, lookup, quoted};
 
 /// The name a row trigger's body reads the rows that fired it under. It is quoted where the parser
 /// writes it into the body, and the space in it keeps it apart from the names people give tables.
@@ -39,14 +35,3 @@ pub const TRIGGER_ROWS: &str = "brew trigger rows";
 pub fn trigger_column(name: &str) -> String {
     format!("brew row {name}")
 }
-pub use generate::{Catalog, Generator, Table};
-pub use generated::keywords::{
-    COLUMN_NAME, FUNC_NAME, KEYWORDS, LONGEST, RESERVED, TYPE_NAME, UNRESERVED,
-};
-pub use matcher::{NONE, ParseNode, Tree, parse, parse_from, parse_tokens};
-pub use rules::{Node, Op, Rule, Suggestion, alternatives, rule, token_key};
-pub use token::{Flags, Kind, NOT_A_KEYWORD, Token};
-pub use tokenize::{classes, hints, identifier_parts, lookup, quoted, tokenize};
-pub use transform::{
-    parse_ast, parse_ast_postgres, parse_ast_with_case, transform, transform_with_case,
-};

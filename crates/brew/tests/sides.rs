@@ -1,6 +1,6 @@
 //! Which side of a join the executor gathers, from the SQL down to the rows that come back.
 //!
-//! `brew_optimizer`'s `sides` pass writes one field on each join, `crates/brew-exec/src/build.rs` reads
+//! `brew_logical_planner::optimizer`'s `sides` pass writes one field on each join, `crates/brew-exec/src/build.rs` reads
 //! it, and when it says the left input the executor runs the two inputs the other way round under
 //! the mirror of the join kind. That is a rewrite that cannot change an answer and can very easily
 //! change one, because a swapped join produces its columns in the other order and everything above

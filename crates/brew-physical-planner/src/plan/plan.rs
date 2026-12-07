@@ -1,0 +1,108 @@
+//! Topologically ordered plans over the open physical operator contract.
+
+use super::validation::Expressions;
+use crate::{Operator, OperatorContext, PhysicalOperator};
+use brew_common::{Error, Result};
+use brew_expr::ExprAccess;
+use std::fmt::Write;
+use std::sync::Arc;
+
+/// Shared physical descriptions in child-before-parent order; the last node is the root.
+#[derive(Debug, Clone)]
+pub struct PhysicalPlan {
+    operators: Vec<Operator>,
+}
+
+impl PhysicalPlan {
+    /// Construct a plan, checking topology and each node's own invariants.
+    ///
+    /// # Errors
+    /// If the plan is empty, has unreachable/forward inputs, or any node fails validation.
+    pub fn new(operators: Vec<Operator>, expressions: &impl ExprAccess) -> Result<Self> {
+        let plan = Self { operators };
+        plan.validate(expressions)?;
+        Ok(plan)
+    }
+    /// Nodes in preparation order, accessed through PhysicalOperator.
+    #[must_use]
+    pub fn operators(&self) -> &[Operator] {
+        &self.operators
+    }
+    /// Validate generic topology and dispatch semantic checks to every node implementation.
+    ///
+    /// # Errors
+    /// If topology, layouts, executable bindings or node-specific invariants are invalid.
+    pub fn validate(&self, source: &impl ExprAccess) -> Result<()> {
+        if self.operators.is_empty() {
+            return Err(Error::internal("an empty physical plan"));
+        }
+        let expressions = Expressions(source);
+        for (at, operator) in self.operators.iter().enumerate() {
+            for &input in operator.node.inputs() {
+                if input >= at {
+                    return Err(Error::internal("physical input is absent or points forwards"));
+                }
+            }
+            operator.node.validate(&OperatorContext::new(
+                operator.logical,
+                &expressions,
+                &self.operators[..at],
+            ))?;
+        }
+        let mut reached = vec![false; self.operators.len()];
+        reached[self.operators.len() - 1] = true;
+        for at in (0..self.operators.len()).rev() {
+            if reached[at] {
+                for &input in self.operators[at].node.inputs() {
+                    reached[input] = true;
+                }
+            }
+        }
+        if reached.iter().any(|&seen| !seen) {
+            return Err(Error::internal("physical plan has an unreachable operator"));
+        }
+        Ok(())
+    }
+    /// Rebuild children before their parents, rebinding inputs before invoking the node rewrite.
+    ///
+    /// # Errors
+    /// If a rewrite introduces an invalid layout, type, topology or stale executable binding.
+    pub fn rewrite(
+        &self,
+        source: &impl ExprAccess,
+        rewrite: &mut impl FnMut(
+            &dyn PhysicalOperator,
+            &OperatorContext<'_>,
+        ) -> Result<Arc<dyn PhysicalOperator>>,
+    ) -> Result<Self> {
+        let expressions = Expressions(source);
+        let mut operators = Vec::with_capacity(self.operators.len());
+        for operator in &self.operators {
+            let context = OperatorContext::new(operator.logical, &expressions, &operators);
+            let rebound = operator.node.with_new_inputs(operator.node.inputs(), &context)?;
+            let node = rewrite(rebound.as_ref(), &context)?;
+            node.validate(&context)?;
+            operators.push(Operator { logical: operator.logical, node });
+        }
+        Self::new(operators, source)
+    }
+    /// Explain each node using the common contract and stable physical/logical source mapping.
+    #[must_use]
+    pub fn explain(&self) -> String {
+        let mut out = String::new();
+        let Some(root) = self.operators.last() else {
+            return out;
+        };
+        for (id, operator) in self.operators.iter().enumerate().rev() {
+            let _ = writeln!(
+                out,
+                "{} [logical_root={}, physical={id}, logical={}, columns={}]",
+                operator.node.name(),
+                root.logical,
+                operator.logical,
+                operator.output().width()
+            );
+        }
+        out
+    }
+}

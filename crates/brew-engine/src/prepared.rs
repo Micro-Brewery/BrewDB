@@ -2,12 +2,15 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use brew_bind::{Kept, Parameters};
+use brew_logical_planner::bind::{Kept, Parameters};
 use brew_catalog::QualifiedName;
 use brew_common::{
     Cancel, DeclaredType, Error, Field, IdentifierCompare, LogicalType, Origin, Result, Value,
 };
 use brew_parser::ast::{self, Ast};
+use brew_parser::statement::{
+    DeleteStatement, InsertStatement, SelectStatement, SqlStatement, StatementKind, UpdateStatement,
+};
 
 use crate::connection::single;
 use crate::database::Shared;
@@ -66,7 +69,7 @@ pub struct Prepared {
     /// connection stops an execution, as it stops any other statement.
     cancel: Cancel,
     sql: String,
-    ast: Ast,
+    statements: Vec<Box<dyn SqlStatement>>,
     names: Vec<String>,
     short: Short,
     /// Whether the parameters are `1` to `n` and nothing else, so that `n` values by position are
@@ -453,10 +456,11 @@ fn numbered_one_to_n(names: &[String]) -> bool {
 }
 
 impl Direct {
-    /// The shape of `ast`, if it is one statement of it.
-    fn of(ast: &Ast, compare: IdentifierCompare) -> Option<Self> {
-        let [ast::Statement::Insert(at)] = ast.statements.as_slice() else { return None };
-        let insert = ast.insert(*at);
+    /// The shape of `stmt`, if it is a direct insert statement.
+    fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
+        let insert_stmt = stmt.downcast_ref::<InsertStatement>()?;
+        let ast = &insert_stmt.ast;
+        let insert = ast.insert(insert_stmt.insert);
         if insert.conflict.is_some() {
             return None;
         }
@@ -531,10 +535,11 @@ impl Direct {
 }
 
 impl Upsert {
-    /// The shape of `ast`, if it is one statement of it.
-    fn of(ast: &Ast, compare: IdentifierCompare) -> Option<Self> {
-        let [ast::Statement::Insert(at)] = ast.statements.as_slice() else { return None };
-        let insert = ast.insert(*at);
+    /// The shape of `stmt`, if it is a direct upsert statement.
+    fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
+        let insert_stmt = stmt.downcast_ref::<InsertStatement>()?;
+        let ast = &insert_stmt.ast;
+        let insert = ast.insert(insert_stmt.insert);
         let conflict = insert.conflict?;
         if insert.returning.is_some() {
             return None;
@@ -631,10 +636,11 @@ impl Upsert {
 }
 
 impl Lookup {
-    /// The shape of `ast`, if it is one statement of it.
-    fn of(ast: &Ast, compare: IdentifierCompare) -> Option<Self> {
-        let [ast::Statement::Query(at)] = ast.statements.as_slice() else { return None };
-        let query = ast.query(*at);
+    /// The shape of `stmt`, if it is a point lookup query.
+    fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
+        let select_stmt = stmt.downcast_ref::<SelectStatement>()?;
+        let ast = &select_stmt.ast;
+        let query = ast.query(select_stmt.query);
         let ast::QueryBody::Select(select) = query.body else { return None };
         if query != ast::Query::bare(query.body) {
             return None;
@@ -741,10 +747,11 @@ pub(crate) enum Limit {
 pub(crate) const RANGE_ROWS: usize = 1_000;
 
 impl RangeRead {
-    /// The shape of `ast`, if it is one statement of it.
-    fn of(ast: &Ast, compare: IdentifierCompare) -> Option<Self> {
-        let [ast::Statement::Query(at)] = ast.statements.as_slice() else { return None };
-        let query = ast.query(*at);
+    /// The shape of `stmt`, if it is a range-read query.
+    fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
+        let select_stmt = stmt.downcast_ref::<SelectStatement>()?;
+        let ast = &select_stmt.ast;
+        let query = ast.query(select_stmt.query);
         let ast::QueryBody::Select(select) = query.body else { return None };
         let [order] = ast.order_list(query.order_by) else { return None };
         if query.ctes.len != 0
@@ -849,10 +856,11 @@ fn limit_of(ast: &Ast, query: ast::Query) -> Option<Limit> {
 }
 
 impl FrontRead {
-    /// The shape of `ast`, if it is one statement of it.
-    fn of(ast: &Ast, compare: IdentifierCompare) -> Option<Self> {
-        let [ast::Statement::Query(at)] = ast.statements.as_slice() else { return None };
-        let query = ast.query(*at);
+    /// The shape of `stmt`, if it is a front-read query.
+    fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
+        let select_stmt = stmt.downcast_ref::<SelectStatement>()?;
+        let ast = &select_stmt.ast;
+        let query = ast.query(select_stmt.query);
         let ast::QueryBody::Select(select) = query.body else { return None };
         if query.ctes.len != 0
             || query.order_by_all
@@ -943,17 +951,19 @@ impl FrontRead {
 }
 
 impl PointWrite {
-    /// The shape of `ast`, if it is one statement of it.
+    /// The shape of `stmt`, if it is a point update or delete.
     ///
     /// The statement is held as `SELECT *, hit, values... FROM table`, see the parser's
     /// `changed_rows`, so that is the query looked for here.
-    fn of(ast: &Ast, compare: IdentifierCompare) -> Option<Self> {
-        let (at, delete) = match ast.statements.as_slice() {
-            [ast::Statement::Update(at)] => (at, false),
-            [ast::Statement::Delete(at)] => (at, true),
-            _ => return None,
+    fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
+        let (ast, at, delete) = if let Some(upd) = stmt.downcast_ref::<UpdateStatement>() {
+            (&upd.ast, upd.update, false)
+        } else if let Some(del) = stmt.downcast_ref::<DeleteStatement>() {
+            (&del.ast, del.delete, true)
+        } else {
+            return None;
         };
-        let update = ast.insert(*at);
+        let update = ast.insert(at);
         if update.returning.is_some()
             || update.conflict.is_some()
             || update.copy
@@ -1052,22 +1062,33 @@ pub(crate) struct Short {
 impl Short {
     /// The shapes `ast` has, with the names compared as `compare` says, which is the rule of the
     /// session that read the statement.
-    pub(crate) fn of(ast: &Ast, compare: IdentifierCompare) -> Self {
+    pub(crate) fn of(stmts: &[Box<dyn SqlStatement>], compare: IdentifierCompare) -> Self {
+        let [stmt] = stmts else {
+            return Self {
+                direct: None,
+                lookup: None,
+                write: None,
+                range: None,
+                front: None,
+                upsert: None,
+            };
+        };
+        let stmt = stmt.as_ref();
         Self {
-            direct: Direct::of(ast, compare),
-            lookup: Lookup::of(ast, compare),
-            write: PointWrite::of(ast, compare),
-            range: RangeRead::of(ast, compare),
-            front: FrontRead::of(ast, compare),
-            upsert: Upsert::of(ast, compare),
+            direct: Direct::of(stmt, compare),
+            lookup: Lookup::of(stmt, compare),
+            write: PointWrite::of(stmt, compare),
+            range: RangeRead::of(stmt, compare),
+            front: FrontRead::of(stmt, compare),
+            upsert: Upsert::of(stmt, compare),
         }
     }
 
-    /// The shapes of `ast` when it has its values written in. An insert of more than one row is a
+    /// The shapes of `stmts` when it has its values written in. An insert of more than one row is a
     /// load, which the plan streams into the file of a database, so only an insert of one row
     /// takes the short way.
-    pub(crate) fn written(ast: &Ast, compare: IdentifierCompare) -> Self {
-        let mut short = Self::of(ast, compare);
+    pub(crate) fn written(stmts: &[Box<dyn SqlStatement>], compare: IdentifierCompare) -> Self {
+        let mut short = Self::of(stmts, compare);
         short.direct = short.direct.filter(|direct| direct.rows.len() == 1);
         short
     }
@@ -1130,15 +1151,26 @@ impl Prepared {
     /// Parses `sql` and reads the parameters out of it.
     pub(crate) fn new(shared: Shared, sql: &str, cancel: Cancel) -> Result<Self> {
         let session = shared.session();
-        let ast = crate::adapters::query::parse_statement(&session, sql)?;
-        let names: Vec<String> = ast.parameters().into_iter().map(str::to_string).collect();
-        let short = Short::of(&ast, session.semantics().identifier_compare());
+        let statements = crate::adapters::query::parse_client_statements(&session, sql)?;
+        let names = crate::adapters::query::statement_parameters(&statements);
+        let short = Short::of(&statements, session.semantics().identifier_compare());
         let numbered = numbered_one_to_n(&names);
         let sql = sql.to_string();
         let described = Arc::default();
         let kept = Kept::default();
         let types = Vec::new();
-        Ok(Self { shared, cancel, sql, ast, names, short, numbered, described, types, kept })
+        Ok(Self {
+            shared,
+            cancel,
+            sql,
+            statements,
+            names,
+            short,
+            numbered,
+            described,
+            types,
+            kept,
+        })
     }
 
     /// Gives the parameters the PostgreSQL types that the client declared, in the order of
@@ -1172,11 +1204,14 @@ impl Prepared {
     #[must_use]
     pub fn binds_at_parse(&self) -> bool {
         matches!(
-            self.ast.statements.as_slice(),
-            [ast::Statement::Query(_)
-                | ast::Statement::Insert(_)
-                | ast::Statement::Update(_)
-                | ast::Statement::Delete(_)]
+            self.statements.as_slice(),
+            [stmt] if matches!(
+                stmt.kind(),
+                StatementKind::Select
+                    | StatementKind::Insert
+                    | StatementKind::Update
+                    | StatementKind::Delete
+            )
         )
     }
 
@@ -1209,7 +1244,8 @@ impl Prepared {
         {
             return Ok(held.description.clone());
         }
-        let described = self.shared.describe(&self.ast, &self.names, declared, &self.types)?;
+        let described =
+            self.shared.describe(&self.statements, &self.names, declared, &self.types)?;
         let parameters = self
             .names
             .iter()
@@ -1346,7 +1382,7 @@ impl Prepared {
         }
         // Zero for the parse, because this statement was parsed once at `PREPARE` and the whole
         // point of it is that this execution did not parse anything.
-        self.shared.execute_ast(&self.ast, &self.sql, parameters, token, 0)
+        self.shared.execute_statements(&self.statements, &self.sql, parameters, token, 0)
     }
 
     /// Both halves of the mismatch, in DuckDB's words.
@@ -1383,7 +1419,7 @@ impl Prepared {
 
 #[cfg(test)]
 mod tests {
-    use brew_bind::Parameters;
+    use brew_logical_planner::bind::Parameters;
     use brew_common::Value;
 
     use super::{Direct, Given};
@@ -1424,13 +1460,10 @@ mod tests {
         ] {
             assert!(db.prepare(sql).expect("prepares").short.direct.is_none(), "{sql}");
         }
-        assert!(
-            Direct::of(
-                &brew_parser::parse_ast("SELECT ?").expect("parses"),
-                brew_common::IdentifierCompare::default()
-            )
-            .is_none()
+        let stmts = brew_parser::statement::from_ast(
+            brew_parser_duckdb::parse_ast("SELECT ?").expect("parses"),
         );
+        assert!(Direct::of(stmts[0].as_ref(), brew_common::IdentifierCompare::default()).is_none());
     }
 
     #[test]

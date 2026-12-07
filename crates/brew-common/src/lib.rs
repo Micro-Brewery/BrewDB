@@ -22,7 +22,7 @@
 //! again, so the only place all of them can spell the answer is the bottom. [`Rules`] follows it,
 //! because a switch that turns a rule off has to be readable wherever the rule fires.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod advisory;
 pub mod bignum;
@@ -36,9 +36,11 @@ pub mod guc;
 pub mod heap;
 pub mod implicit;
 pub mod memory;
+pub mod metrics;
 pub mod notice;
 pub mod numeric;
 pub mod rules;
+pub mod seam;
 pub mod sequence;
 pub mod session;
 pub mod slow;

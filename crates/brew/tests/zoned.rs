@@ -24,7 +24,7 @@ use brew_common::{LogicalType, Value};
 
 /// The fixture, which is eight row groups of 2048 rows with `k` ascending across them.
 fn fixture() -> String {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../brew-parquet/testdata/sorted.parquet");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../brew-formats/testdata/parquet/sorted.parquet");
     format!("'{path}'")
 }
 
@@ -48,7 +48,7 @@ fn filter_line(text: &str) -> String {
 
 /// The other fixture, eight row groups of 1024 rows with a decimal and two timestamps ascending.
 fn scaled() -> String {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../brew-parquet/testdata/scaled.parquet");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../brew-formats/testdata/parquet/scaled.parquet");
     format!("'{path}'")
 }
 

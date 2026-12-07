@@ -17,7 +17,7 @@
 //! samples of `pg_hba.conf`, `pg_ident.conf` and `postgresql.conf` are the files that
 //! `brew-server init` writes.
 //!
-//! `gram.y` gives the parse tables of `brew-pgparser` through `postgres/gram.rs`, which removes the
+//! `gram.y` gives the parse tables of `brew-parser-pg` through `postgres/gram.rs`, which removes the
 //! C, and `postgres/lalr.rs`, which makes the LALR(1) tables as bison 2.3 makes them. `kwlist.h`
 //! gives its keywords. `nodes.h`, `lockoptions.h`, `primnodes.h`, `parsenodes.h` and `value.h`
 //! give the node types of its raw parse tree through `postgres/nodes.rs`. `scan.l` and `parser.c`
@@ -82,7 +82,7 @@ const VENDORS: [Vendor; 6] = [
         ],
     },
     Vendor {
-        dir: "crates/brew-kernels/vendor",
+        dir: "crates/brew-functions/vendor",
         files: &[
             ("src/include/common/unicode_norm_table.h", "unicode_norm_table.h"),
             ("src/include/common/unicode_case_table.h", "unicode_case_table.h"),
@@ -92,7 +92,7 @@ const VENDORS: [Vendor; 6] = [
         ],
     },
     Vendor {
-        dir: "crates/brew-pgparser/vendor",
+        dir: "crates/brew-parser-pg/vendor",
         files: &[
             ("src/backend/parser/gram.y", "gram.y"),
             ("src/backend/parser/scan.l", "scan.l"),
@@ -212,87 +212,87 @@ const GENERATED: [Generated; 18] = [
         generate: |texts| pgcollation(&texts[0]),
     },
     Generated {
-        output: "crates/brew-functions-scalar/src/pgnormalize/table.rs",
-        inputs: &["crates/brew-kernels/vendor/unicode_norm_table.h"],
+        output: "crates/brew-functions/src/scalar/pgnormalize/table.rs",
+        inputs: &["crates/brew-functions/vendor/unicode_norm_table.h"],
         generate: norm::tables,
     },
     Generated {
-        output: "crates/brew-functions-scalar/src/pgunicode/table.rs",
+        output: "crates/brew-functions/src/scalar/pgunicode/table.rs",
         inputs: &[
-            "crates/brew-kernels/vendor/unicode_case_table.h",
-            "crates/brew-kernels/vendor/unicode_category_table.h",
-            "crates/brew-kernels/vendor/unicode_category.h",
+            "crates/brew-functions/vendor/unicode_case_table.h",
+            "crates/brew-functions/vendor/unicode_category_table.h",
+            "crates/brew-functions/vendor/unicode_category.h",
         ],
         generate: unicode::tables,
     },
     Generated {
-        output: "crates/brew-pgparser/src/generated/gram.rules",
-        inputs: &["crates/brew-pgparser/vendor/gram.y"],
+        output: "crates/brew-parser-pg/src/generated/gram.rules",
+        inputs: &["crates/brew-parser-pg/vendor/gram.y"],
         generate: |texts| gram::rules(&texts[0]),
     },
     Generated {
-        output: "crates/brew-pgparser/src/generated/productions.txt",
-        inputs: &["crates/brew-pgparser/vendor/gram.y"],
+        output: "crates/brew-parser-pg/src/generated/productions.txt",
+        inputs: &["crates/brew-parser-pg/vendor/gram.y"],
         generate: |texts| gram::productions(&texts[0]),
     },
     Generated {
-        output: "crates/brew-pgparser/src/generated/tables.rs",
-        inputs: &["crates/brew-pgparser/vendor/gram.y"],
+        output: "crates/brew-parser-pg/src/generated/tables.rs",
+        inputs: &["crates/brew-parser-pg/vendor/gram.y"],
         generate: pgparse::tables,
     },
     Generated {
-        output: "crates/brew-pgparser/src/generated/keywords.rs",
-        inputs: &["crates/brew-pgparser/vendor/kwlist.h", "crates/brew-pgparser/vendor/gram.y"],
+        output: "crates/brew-parser-pg/src/generated/keywords.rs",
+        inputs: &["crates/brew-parser-pg/vendor/kwlist.h", "crates/brew-parser-pg/vendor/gram.y"],
         generate: pgparse::keywords,
     },
     Generated {
-        output: "crates/brew-pgparser/src/generated/nodes.rs",
+        output: "crates/brew-parser-pg/src/generated/nodes.rs",
         inputs: &[
-            "crates/brew-pgparser/vendor/nodes.h",
-            "crates/brew-pgparser/vendor/lockoptions.h",
-            "crates/brew-pgparser/vendor/primnodes.h",
-            "crates/brew-pgparser/vendor/parsenodes.h",
-            "crates/brew-pgparser/vendor/value.h",
-            "crates/brew-pgparser/vendor/pg_class.h",
-            "crates/brew-pgparser/vendor/pg_am.h",
-            "crates/brew-pgparser/vendor/pg_attribute.h",
-            "crates/brew-pgparser/vendor/pg_trigger.h",
-            "crates/brew-pgparser/vendor/index.h",
-            "crates/brew-pgparser/vendor/trigger.h",
-            "crates/brew-pgparser/vendor/datetime.h",
-            "crates/brew-pgparser/vendor/timestamp.h",
-            "crates/brew-pgparser/vendor/xml.h",
-            "crates/brew-pgparser/vendor/lockdefs.h",
-            "crates/brew-pgparser/vendor/relpath.h",
+            "crates/brew-parser-pg/vendor/nodes.h",
+            "crates/brew-parser-pg/vendor/lockoptions.h",
+            "crates/brew-parser-pg/vendor/primnodes.h",
+            "crates/brew-parser-pg/vendor/parsenodes.h",
+            "crates/brew-parser-pg/vendor/value.h",
+            "crates/brew-parser-pg/vendor/pg_class.h",
+            "crates/brew-parser-pg/vendor/pg_am.h",
+            "crates/brew-parser-pg/vendor/pg_attribute.h",
+            "crates/brew-parser-pg/vendor/pg_trigger.h",
+            "crates/brew-parser-pg/vendor/index.h",
+            "crates/brew-parser-pg/vendor/trigger.h",
+            "crates/brew-parser-pg/vendor/datetime.h",
+            "crates/brew-parser-pg/vendor/timestamp.h",
+            "crates/brew-parser-pg/vendor/xml.h",
+            "crates/brew-parser-pg/vendor/lockdefs.h",
+            "crates/brew-parser-pg/vendor/relpath.h",
             "crates/brew-common/vendor/errcodes.txt",
             "crates/brew-pgtypes/vendor/pg_type.dat",
-            "crates/brew-pgparser/vendor/gram.y",
+            "crates/brew-parser-pg/vendor/gram.y",
         ],
         generate: nodes::nodes,
     },
     Generated {
-        output: "crates/brew-pgparser/src/generated/glue.rs",
+        output: "crates/brew-parser-pg/src/generated/glue.rs",
         inputs: &[
-            "crates/brew-pgparser/vendor/nodes.h",
-            "crates/brew-pgparser/vendor/lockoptions.h",
-            "crates/brew-pgparser/vendor/primnodes.h",
-            "crates/brew-pgparser/vendor/parsenodes.h",
-            "crates/brew-pgparser/vendor/value.h",
-            "crates/brew-pgparser/vendor/pg_class.h",
-            "crates/brew-pgparser/vendor/pg_am.h",
-            "crates/brew-pgparser/vendor/pg_attribute.h",
-            "crates/brew-pgparser/vendor/pg_trigger.h",
-            "crates/brew-pgparser/vendor/index.h",
-            "crates/brew-pgparser/vendor/trigger.h",
-            "crates/brew-pgparser/vendor/datetime.h",
-            "crates/brew-pgparser/vendor/timestamp.h",
-            "crates/brew-pgparser/vendor/xml.h",
-            "crates/brew-pgparser/vendor/lockdefs.h",
-            "crates/brew-pgparser/vendor/relpath.h",
+            "crates/brew-parser-pg/vendor/nodes.h",
+            "crates/brew-parser-pg/vendor/lockoptions.h",
+            "crates/brew-parser-pg/vendor/primnodes.h",
+            "crates/brew-parser-pg/vendor/parsenodes.h",
+            "crates/brew-parser-pg/vendor/value.h",
+            "crates/brew-parser-pg/vendor/pg_class.h",
+            "crates/brew-parser-pg/vendor/pg_am.h",
+            "crates/brew-parser-pg/vendor/pg_attribute.h",
+            "crates/brew-parser-pg/vendor/pg_trigger.h",
+            "crates/brew-parser-pg/vendor/index.h",
+            "crates/brew-parser-pg/vendor/trigger.h",
+            "crates/brew-parser-pg/vendor/datetime.h",
+            "crates/brew-parser-pg/vendor/timestamp.h",
+            "crates/brew-parser-pg/vendor/xml.h",
+            "crates/brew-parser-pg/vendor/lockdefs.h",
+            "crates/brew-parser-pg/vendor/relpath.h",
             "crates/brew-common/vendor/errcodes.txt",
             "crates/brew-pgtypes/vendor/pg_type.dat",
-            "crates/brew-pgparser/vendor/gram.y",
-            "crates/brew-pgparser/src/actions/",
+            "crates/brew-parser-pg/vendor/gram.y",
+            "crates/brew-parser-pg/src/actions/",
         ],
         generate: glue::glue,
     },
@@ -387,7 +387,7 @@ pub(crate) fn vendor(checkout: Option<&str>) -> Result<(), String> {
 }
 
 /// Runs bison on the PostgreSQL grammar without its C and compares its tables with the generated
-/// tables of `brew-pgparser`, entry by entry.
+/// tables of `brew-parser-pg`, entry by entry.
 pub(crate) fn grammar() -> Result<(), String> {
     pgparse::compare_with_bison()
 }

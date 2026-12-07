@@ -176,8 +176,8 @@ fn from_paths(root: &Path, base: String, paths: Vec<String>) -> Focus {
         if path.ends_with(".md") {
             prose = true;
         }
-        if path.starts_with("crates/brew-parser/grammar/")
-            || path.starts_with("crates/brew-parser/src/generated/")
+        if path.starts_with("crates/brew-parser-duckdb/grammar/")
+            || path.starts_with("crates/brew-parser-duckdb/src/generated/")
             || path.starts_with("crates/brew-common/src/generated/")
         {
             grammar = true;

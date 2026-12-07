@@ -408,7 +408,7 @@ fn compare(lefts: &[Key], left: usize, rights: &[Key], right: usize) -> Ordering
                 // Two values of one column always compare, so an error here is a column of two
                 // types, and calling them equal leaves the rows in the order they came in.
                 (Key::Values(ones), Key::Values(others)) => {
-                    brew_functions_common::order(&ones[left], &others[right])
+                    brew_functions::common::order(&ones[left], &others[right])
                         .unwrap_or(Ordering::Equal)
                 }
                 _ => Ordering::Equal,
@@ -454,7 +454,7 @@ fn bucket(day: i32, width: Width) -> i32 {
 /// window and every column of it gathered at once, and the pieces are put back into the order's
 /// order with one more gather. What is held besides the table is a window, not a table.
 pub(crate) fn write(
-    open: &mut brew_native::Writer,
+    open: &mut brew_storage_native::Writer,
     rows: &Rows,
     order: &[u32],
     fields: &[Field],

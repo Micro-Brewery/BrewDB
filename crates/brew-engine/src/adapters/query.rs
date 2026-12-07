@@ -5,13 +5,13 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
-use brew_bind::{Bound, Parameters};
+use brew_logical_planner::bind::{Bound, Parameters};
 use brew_catalog::Catalog;
 use brew_common::stat::Provenance;
 use brew_common::{Error, LogicalType, Result, Rule, Session};
-use brew_metrics::Span;
-use brew_parser::ast::Ast;
-use brew_plan::Plan;
+use brew_common::metrics::Span;
+use brew_parser::statement::SqlStatement;
+use brew_logical_planner::Plan;
 
 use crate::result::QueryResult;
 use crate::settings::COMPILED_ENGINE;
@@ -52,7 +52,7 @@ impl Shared {
         // A database nothing has been written to yet has no file. Its first commit writes the card
         // down along with everything else.
         if path.exists() {
-            brew_native::Writer::keep_device_card(path)?;
+            brew_storage_native::Writer::keep_device_card(path)?;
         }
         Ok(())
     }
@@ -60,14 +60,14 @@ impl Shared {
 
 impl Shared {
     /// The tier and the switching the compiled engine is set to.
-    pub(crate) fn qc_options(&self) -> brew_qc::Options {
-        brew_qc::Options {
+    pub(crate) fn qc_options(&self) -> brew_exec_compiled::Options {
+        brew_exec_compiled::Options {
             tier: self.inner.settings.tier(),
             switch: self.inner.settings.switch(),
             morsel: self.inner.settings.morsel(),
             ablate: self.inner.settings.ablate(),
             walks: self.inner.settings.rules().enabled(Rule::GraphReduction),
-            ..brew_qc::Options::default()
+            ..brew_exec_compiled::Options::default()
         }
     }
 }
@@ -156,7 +156,7 @@ impl Shared {
         cancel: &crate::query::Query<'_>,
         under: Under<'_>,
     ) -> Result<QueryResult> {
-        let walked = brew_exec::sibling_reads(plan, catalog, under.session);
+        let walked = brew_exec_vectorized::sibling_reads(plan, catalog, under.session);
         self.inner.pages.rereads(&columns_read_twice(plan, &walked));
         if self.inner.settings.engine() == COMPILED_ENGINE {
             // A query the vectorized engine answers out of the statistics kept about its tables,
@@ -168,7 +168,13 @@ impl Shared {
                 }
             }
             let compiling = Span::start();
-            let compiled = brew_qc::compile_over(plan, Some(catalog), cancel, self.qc_options());
+            let compiled = brew_exec_compiled::compile_over(
+                plan,
+                Some(catalog),
+                Some(compiled_host::compiled_host()),
+                cancel,
+                self.qc_options(),
+            );
             let (codegen_ns, _) = compiling.stop();
             match compiled {
                 Ok(compiled) => {
@@ -185,7 +191,7 @@ impl Shared {
 
 impl Shared {
     /// Notes a query the compiled engine handed back, before the vectorized engine runs it.
-    pub(crate) fn refused(&self, sql: &str, refusal: &brew_qc::Refusal) {
+    pub(crate) fn refused(&self, sql: &str, refusal: &brew_exec_compiled::Refusal) {
         let mut log = self.inner.refusals.lock().unwrap_or_else(PoisonError::into_inner);
         if log.len() == REFUSALS_KEPT {
             log.remove(0);
@@ -199,11 +205,11 @@ impl Shared {
     pub(crate) fn remember_native_aggregate(
         &self,
         sql: &str,
-        ast: &Ast,
+        stmt: &dyn SqlStatement,
         plan: &Plan,
         catalog: &Catalog,
     ) {
-        if !is_native_summary_aggregate(ast, plan, catalog)
+        if !is_native_summary_aggregate(stmt, plan, catalog)
             || brew_common::notice::raised()
             || self.has_local()
         {
@@ -260,13 +266,13 @@ impl Shared {
     pub(crate) fn remember_simple(
         &self,
         sql: &str,
-        ast: &Ast,
+        stmt: &dyn SqlStatement,
         plan: &Plan,
         catalog: &Catalog,
         session: &Session,
     ) {
         // A hit does not parse, so a statement with notices of the parse is parsed each time.
-        if !simple_cacheable(ast, plan, catalog, session) || brew_common::notice::raised() {
+        if !simple_cacheable(stmt, plan, catalog, session) || brew_common::notice::raised() {
             return;
         }
 
@@ -295,10 +301,10 @@ impl Shared {
         noted: &mut Noted,
     ) -> Result<QueryResult> {
         let session = cancel.session(self.session());
-        let (ast, parse_ns) = timed(|| parse_statement(&session, sql))?;
+        let (stmts, parse_ns) = timed(|| parse_client_statements(&session, sql))?;
         noted.parse_ns = parse_ns;
-        let parameters = plain_parameters(&session, &ast)?;
-        self.read_mirrored(&ast, sql, &parameters, cancel, parse_ns, true, noted)
+        let parameters = plain_parameters_for(&session, &stmts)?;
+        self.read_mirrored(&stmts, sql, &parameters, cancel, parse_ns, true, noted)
     }
 }
 
@@ -313,7 +319,7 @@ impl Shared {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_mirrored(
         &self,
-        ast: &Ast,
+        stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
         cancel: &crate::query::Query<'_>,
@@ -321,6 +327,7 @@ impl Shared {
         mirror: bool,
         noted: &mut Noted,
     ) -> Result<QueryResult> {
+        let stmt = single_statement(stmts)?;
         let catalog = self.read();
         let seams = self.seams(sql)?;
         let context = self.optimizer(&catalog)?;
@@ -339,9 +346,9 @@ impl Shared {
                 return Ok(Bound::Query(plan));
             }
             if outlined {
-                self.bind_outlined(ast, &catalog, parameters, &session)
+                self.bind_sql_statement_outlined(stmt, &catalog, parameters, &session)
             } else {
-                self.bind_statement(ast, &catalog, parameters, &session)
+                self.bind_sql_statement(stmt, &catalog, parameters, &session)
             }
         })?;
         noted.bind_ns = bind_ns;
@@ -355,7 +362,7 @@ impl Shared {
                 drop(bound);
                 drop(catalog);
                 self.mirror(&wanted);
-                return self.read_mirrored(ast, sql, parameters, cancel, parse_ns, false, noted);
+                return self.read_mirrored(stmts, sql, parameters, cancel, parse_ns, false, noted);
             }
         }
         if let (Some(kept), Bound::Query(plan)) = (kept, &mut bound) {
@@ -365,8 +372,8 @@ impl Shared {
             Bound::Query(mut plan) => {
                 let (optimize_ns, rewrite_ns) = optimized(&mut plan, &context)?;
                 if parameters.is_empty() {
-                    self.remember_native_aggregate(sql, ast, &plan, &catalog);
-                    self.remember_simple(sql, ast, &plan, &catalog, &session);
+                    self.remember_native_aggregate(sql, stmt, &plan, &catalog);
+                    self.remember_simple(sql, stmt, &plan, &catalog, &session);
                 }
                 let budget = self.budget();
                 let under = Under::new(budget, context.facts(), &seams, &session, Rows::ForACaller)
@@ -385,7 +392,7 @@ impl Shared {
                 if codegen {
                     return explained_codegen(&plan, &catalog, cancel, self.qc_options());
                 }
-                let seams = brew_optimizer::explain::Seams::new(&seams, brew_exec::registries());
+                let seams = brew_logical_planner::optimizer::explain::Seams::new(&seams, brew_exec_vectorized::registries());
                 explaining(
                     &plan,
                     &catalog,
@@ -447,7 +454,7 @@ impl Shared {
             let added = crate::mirror::ensure(path, *binary_as_string, config, &self.inner.pages)
                 .and_then(|found| {
                     let Some((stamp, reader)) = found else { return Ok(false) };
-                    self.write().add_mirror(path, *binary_as_string, stamp, reader)?;
+                    self.write().add_mirror(path, *binary_as_string, stamp, Arc::new(reader))?;
                     Ok(true)
                 });
             if !matches!(added, Ok(true)) {
@@ -469,9 +476,9 @@ impl Shared {
     /// today is fail a statement whose hint names a seam nobody has, and feed the seam section of
     /// `EXPLAIN`, which is the half of the behaviour worth having before the other half arrives: a
     /// hint that is quietly ignored is a measurement of the wrong thing.
-    pub(crate) fn seams(&self, sql: &str) -> Result<brew_seam::Settings> {
+    pub(crate) fn seams(&self, sql: &str) -> Result<brew_common::seam::Settings> {
         let mut seams = self.inner.settings.seams();
-        for hint in brew_parser::hints(sql)? {
+        for hint in crate::dialects::duckdb().hints(sql)? {
             seams.hint(hint)?;
         }
         Ok(seams)
@@ -498,9 +505,9 @@ impl Shared {
     /// every caller is already holding that lock and one of them is holding it for writing. This
     /// is also the seam that stops the optimizer from reaching the catalog on its own: what it
     /// gets is a set of counts, which is the whole of what estimation reads today.
-    pub(crate) fn optimizer(&self, catalog: &Catalog) -> Result<brew_optimizer::pass::Context> {
+    pub(crate) fn optimizer(&self, catalog: &Catalog) -> Result<brew_logical_planner::optimizer::pass::Context> {
         let mut context =
-            brew_optimizer::pass::Context::without(&self.inner.settings.disabled_optimizers())?;
+            brew_logical_planner::optimizer::pass::Context::without(&self.inner.settings.disabled_optimizers())?;
         context.measure(self.estimates(catalog));
         context.relate(self.relationships(catalog));
         context.size(self.inner.settings.sizes());
@@ -534,7 +541,7 @@ impl Shared {
     pub(crate) fn relationships(
         &self,
         catalog: &Catalog,
-    ) -> Arc<Vec<brew_optimizer::link::Linked>> {
+    ) -> Arc<Vec<brew_logical_planner::optimizer::link::Linked>> {
         if !self.inner.settings.rules().enabled(Rule::GraphSections) {
             return Arc::default();
         }
@@ -545,11 +552,9 @@ impl Shared {
         if declared.is_empty()
             && catalog.tables().all(|table| {
                 table.foreign().is_empty()
-                    && match table.rows() {
-                        brew_catalog::table::Rows::Native(rows) => {
-                            !brew_native::graph::carries_links(rows)
-                        }
-                        _ => true,
+                    && match table.rows().stored().and_then(brew_storage_native::native_reader) {
+                        Some(rows) => !brew_storage_native::graph::carries_links(rows),
+                        None => true,
                     }
             })
         {
@@ -581,9 +586,9 @@ impl Shared {
     /// A declaration this cannot parse contributes nothing, which is the same silence
     /// `brew_links()` gives it: a setting the parser refused is one no build acted on either, so
     /// there is no link to find for it whatever this did.
-    pub(crate) fn related(catalog: &Catalog, declared: &str) -> Vec<brew_optimizer::link::Linked> {
+    pub(crate) fn related(catalog: &Catalog, declared: &str) -> Vec<brew_logical_planner::optimizer::link::Linked> {
         let mut found = Vec::new();
-        for link in brew_exec::known(catalog, declared) {
+        for link in brew_exec_vectorized::known(catalog, declared) {
             // One column each, or two each for a key like `partsupp`'s. Anything wider has no
             // stored form, so there is nothing to plan over.
             let (child_keys, parent_keys) = (&link.child.columns, &link.parent.columns);
@@ -615,16 +620,16 @@ impl Shared {
             };
             let linked = match built {
                 Some(head) if head.linked == head.children => {
-                    brew_optimizer::link::Linked::verified(sides.0, sides.1, sides.2, sides.3)
+                    brew_logical_planner::optimizer::link::Linked::verified(sides.0, sides.1, sides.2, sides.3)
                 }
-                Some(_) => brew_optimizer::link::Linked::built(sides.0, sides.1, sides.2, sides.3),
+                Some(_) => brew_logical_planner::optimizer::link::Linked::built(sides.0, sides.1, sides.2, sides.3),
                 None if counted.is_some_and(|(children, linked)| linked == children) => {
-                    brew_optimizer::link::Linked::certified(sides.0, sides.1, sides.2, sides.3)
+                    brew_logical_planner::optimizer::link::Linked::certified(sides.0, sides.1, sides.2, sides.3)
                 }
-                None => brew_optimizer::link::Linked::declared(sides.0, sides.1, sides.2, sides.3),
+                None => brew_logical_planner::optimizer::link::Linked::declared(sides.0, sides.1, sides.2, sides.3),
             };
             let linked = match built {
-                Some(head) if head.form == brew_graph::link::Form::Monotone => linked.monotone(),
+                Some(head) if head.form == brew_storage_native::graph_model::link::Form::Monotone => linked.monotone(),
                 _ => linked,
             };
             let linked = if built.is_some() && second.is_none() {
@@ -655,7 +660,7 @@ impl Shared {
     /// A poisoned lock is treated as a cache that is not there rather than as a failure, because
     /// what is behind it is a set of numbers that can always be built again and a statement that
     /// refused to run over it would be refusing for no reason.
-    pub(crate) fn facts(&self, catalog: &Catalog) -> Arc<brew_optimizer::estimate::Facts> {
+    pub(crate) fn facts(&self, catalog: &Catalog) -> Arc<brew_logical_planner::optimizer::estimate::Facts> {
         let generation = catalog.generation();
         let mut held = match self.inner.facts.lock() {
             Ok(held) => held,
@@ -678,8 +683,8 @@ impl Shared {
     /// statistic off is to not hand it over rather than to ask every reader to remember to check.
     ///
     /// Off leaves the row counts, because a row count is the length of the table rather than something
-    /// a store measured. `brew_optimizer::estimate::Facts::without_distincts` says why at more length.
-    pub(crate) fn estimates(&self, catalog: &Catalog) -> Arc<brew_optimizer::estimate::Facts> {
+    /// a store measured. `brew_logical_planner::optimizer::estimate::Facts::without_distincts` says why at more length.
+    pub(crate) fn estimates(&self, catalog: &Catalog) -> Arc<brew_logical_planner::optimizer::estimate::Facts> {
         let held = self.facts(catalog);
         if self.inner.settings.rules().enabled(Rule::StatsAll) {
             return held;
@@ -689,8 +694,8 @@ impl Shared {
 }
 
 impl Shared {
-    pub(crate) fn measured(catalog: &Catalog, generation: u64) -> brew_optimizer::estimate::Facts {
-        let mut facts = brew_optimizer::estimate::Facts::at(generation);
+    pub(crate) fn measured(catalog: &Catalog, generation: u64) -> brew_logical_planner::optimizer::estimate::Facts {
+        let mut facts = brew_logical_planner::optimizer::estimate::Facts::at(generation);
         for table in catalog.tables().chain(catalog.mirrored_tables()) {
             let name = table.name();
             let rows = u64::try_from(table.rows().len()).unwrap_or(u64::MAX);
@@ -758,14 +763,14 @@ pub(crate) fn kept(
     query: &crate::query::Query<'_>,
     statement: impl FnOnce(&mut Noted) -> Result<QueryResult>,
 ) -> Result<QueryResult> {
-    let before = brew_metrics::remembered_here();
+    let before = brew_common::metrics::remembered_here();
     let started = Instant::now();
     let mut noted = Noted { parse_ns, bind_ns: 0 };
     let answer = statement(&mut noted)?;
-    if brew_metrics::remembered_here() == before {
+    if brew_common::metrics::remembered_here() == before {
         let rest = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let total_ns = parse_ns.saturating_add(rest);
-        brew_metrics::remember_unplanned_execution(
+        brew_common::metrics::remember_unplanned_execution(
             sql,
             noted.parse_ns,
             noted.bind_ns,
@@ -779,9 +784,9 @@ pub(crate) fn kept(
 /// Optimize a plan and say how long it took and how much of that was the rewrites, in that order.
 pub(crate) fn optimized(
     plan: &mut Plan,
-    context: &brew_optimizer::pass::Context,
+    context: &brew_logical_planner::optimizer::pass::Context,
 ) -> Result<(u64, u64)> {
-    let (rewrite_ns, optimize_ns) = timed(|| brew_optimizer::optimize_timed(plan, context))?;
+    let (rewrite_ns, optimize_ns) = timed(|| brew_logical_planner::optimizer::optimize_timed(plan, context))?;
     Ok((optimize_ns, rewrite_ns))
 }
 
@@ -794,11 +799,32 @@ pub(crate) fn optimized(
 /// by [`parse_statement`], which raises them.
 /// The values of the parameters of a statement sent with none, which are the variables of the
 /// named ones, as [`supply_parameters`] finds them.
-pub(crate) fn plain_parameters(session: &Session, ast: &Ast) -> Result<Parameters> {
+/// Validates that `stmts` contains exactly one [`SqlStatement`].
+pub(crate) fn single_statement(stmts: &[Box<dyn SqlStatement>]) -> Result<&dyn SqlStatement> {
+    match stmts {
+        [stmt] => Ok(stmt.as_ref()),
+        [] => Err(Error::binder("no statement to bind")),
+        _ => Err(Error::not_implemented("a script of more than one statement")),
+    }
+}
+
+/// Collects parameter placeholder names across a parsed statement batch.
+pub(crate) fn statement_parameters(stmts: &[Box<dyn SqlStatement>]) -> Vec<String> {
+    stmts
+        .first()
+        .map(|stmt| stmt.parameters().into_iter().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn plain_parameters_for(
+    session: &Session,
+    stmts: &[Box<dyn SqlStatement>],
+) -> Result<Parameters> {
     let mut parameters = Parameters::new();
-    // PostgreSQL has no variables and says a parameter is missing the way its binder does.
-    if session.postgres().is_none() {
-        let names = ast.parameters();
+    if session.postgres().is_none()
+        && let Some(stmt) = stmts.first()
+    {
+        let names = stmt.parameters();
         if !names.is_empty() {
             supply_parameters(session, &names, &mut parameters)?;
         }
@@ -807,10 +833,7 @@ pub(crate) fn plain_parameters(session: &Session, ast: &Ast) -> Result<Parameter
 }
 
 /// Gives each named parameter with no value the variable `SET VARIABLE` left under its name, and
-/// refuses the statement when a parameter is still without one, which the pin does before it
-/// binds, so this error comes before any the binder would raise. A parameter that is a number
-/// never reads a variable, so `SET VARIABLE "1"` does not answer `$1`. The pin lists the missing
-/// ones by where each was declared, which for numbered ones is the order of their numbers.
+/// refuses the statement when a parameter is still without one.
 pub(crate) fn supply_parameters(
     session: &Session,
     names: &[impl AsRef<str>],
@@ -825,7 +848,6 @@ pub(crate) fn supply_parameters(
         if name.starts_with(|first: char| !first.is_ascii_digit())
             && let Some(variable) = session.variable(name)
         {
-            // A null keeps the type of the expression it was set from, as `typeof` shows.
             if variable.value.is_null() && variable.ty != LogicalType::Null {
                 parameters.type_null(name, variable.ty.clone());
             }
@@ -844,24 +866,32 @@ pub(crate) fn supply_parameters(
     )))
 }
 
-pub(crate) fn parse(session: &Session, sql: &str) -> Result<Ast> {
-    if session.postgres().is_some() {
-        brew_pgparser::transform::parse_ast(sql).map(|(ast, _)| ast)
-    } else {
-        brew_parser::parse_ast_with_case(sql, session.semantics().identifier_case())
-    }
+pub(crate) fn parse_statements(
+    session: &Session,
+    sql: &str,
+) -> Result<Vec<Box<dyn SqlStatement>>> {
+    crate::dialects::for_session(session)
+        .parse_statements_with_case(
+            sql,
+            brew_parser::dialect::ParseMode::Strict,
+            session.semantics().identifier_case(),
+        )
+        .map(|batch| batch.statements)
 }
 
-/// [`parse`] of a text that the client sent, which raises the notices of the grammar, such as the
-/// one for an identifier that is too long. A text that the engine made or kept, such as the body
-/// of a trigger, is parsed by [`parse`], because PostgreSQL does not read it again.
-pub(crate) fn parse_statement(session: &Session, sql: &str) -> Result<Ast> {
-    if session.postgres().is_none() {
-        return parse(session, sql);
-    }
-    let (ast, notices) = brew_pgparser::transform::parse_ast(sql)?;
-    notices.into_iter().for_each(brew_common::notice::raise);
-    Ok(ast)
+/// Parses client-supplied SQL into open [`SqlStatement`] trait objects and raises any dialect
+/// notices.
+pub(crate) fn parse_client_statements(
+    session: &Session,
+    sql: &str,
+) -> Result<Vec<Box<dyn SqlStatement>>> {
+    let batch = crate::dialects::for_session(session).parse_statements_with_case(
+        sql,
+        brew_parser::dialect::ParseMode::Strict,
+        session.semantics().identifier_case(),
+    )?;
+    batch.notices.into_iter().for_each(brew_common::notice::raise);
+    Ok(batch.statements)
 }
 
 /// Run something and say how long it took, in wall nanoseconds.

@@ -14,7 +14,7 @@ use crate::system::{
 use crate::table::Table;
 use crate::trigger::Trigger;
 use crate::view::View;
-use brew_native::Reader as NativeReader;
+use brew_storage::persisted::{PersistedTable, ViewEntry};
 
 use crate::mirror::{FileStamp, MIRROR_CATALOG, Mirror};
 
@@ -878,7 +878,7 @@ impl Catalog {
     /// # Errors
     ///
     /// If its name is already used or its stored schema is invalid.
-    pub fn create_native_table(&mut self, reader: NativeReader) -> Result<()> {
+    pub fn create_native_table(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
         let database = self.default_catalog.clone();
         self.create_native_table_in(&database, reader)
     }
@@ -889,9 +889,13 @@ impl Catalog {
     /// # Errors
     ///
     /// If the database is not attached or its name is already used by a table or a view.
-    pub fn create_native_table_in(&mut self, database: &str, reader: NativeReader) -> Result<()> {
+    pub fn create_native_table_in(
+        &mut self,
+        database: &str,
+        reader: Arc<dyn PersistedTable>,
+    ) -> Result<()> {
         self.changed();
-        let name = QualifiedName::new(database, DEFAULT_SCHEMA, reader.table().name());
+        let name = QualifiedName::new(database, DEFAULT_SCHEMA, reader.table_name());
         let mut table = Table::native(name.clone(), reader)?;
         table.stamp(self.stamp());
         table.stamp_indexes(|| self.stamp());
@@ -915,7 +919,7 @@ impl Catalog {
     /// # Errors
     ///
     /// If its name is already used by a table or another view.
-    pub fn create_native_view(&mut self, view: &brew_native::ViewEntry) -> Result<()> {
+    pub fn create_native_view(&mut self, view: &ViewEntry) -> Result<()> {
         let database = self.default_catalog.clone();
         self.create_native_view_in(&database, view)
     }
@@ -928,7 +932,7 @@ impl Catalog {
     pub fn create_native_view_in(
         &mut self,
         database: &str,
-        view: &brew_native::ViewEntry,
+        view: &ViewEntry,
     ) -> Result<()> {
         let name = QualifiedName::new(database, DEFAULT_SCHEMA, view.name.clone());
         self.create_view(View::new(
@@ -2171,7 +2175,7 @@ impl Catalog {
         path: &str,
         binary_as_string: bool,
         stamp: FileStamp,
-        reader: NativeReader,
+        reader: Arc<dyn PersistedTable>,
     ) -> Result<()> {
         self.changed();
         let at = self

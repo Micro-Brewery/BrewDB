@@ -4,7 +4,7 @@
 //! A checkpoint writes one section of kind [`section::KEY_RUNS`] for each key and plain unique index
 //! of a table with at least [`FEWEST_ROWS`] rows, under the id [`id`] gives its columns. The payload
 //! is, little endian, the rows of the file the run covers as a `u64`, the count of the key's columns
-//! as a `u32` and each column as a `u32`, then the run (see `brew_index::run`). Each entry is the
+//! as a `u32` and each column as a `u32`, then the run (see `brew_storage::index::run`). Each entry is the
 //! normalized key of one row with the row's place in the file as its rid. A row gone when the run
 //! was written has no entry, and neither has a row with a null in its key.
 //!
@@ -14,8 +14,8 @@
 //! quarter of the table, the next checkpoint writes the run again.
 
 use brew_common::{LogicalType, Result, Value};
-use brew_index::{Hit, Run, RunWriter, normalize};
-use brew_native::{Reader, section};
+use brew_storage::index::{Hit, Run, RunWriter, normalize};
+use brew_storage::persisted::{KEY_RUNS_SECTION, PersistedTable};
 
 use crate::gone::Gone;
 use crate::keys::{Encoded, Key, int_block};
@@ -39,7 +39,7 @@ pub fn id(columns: &[usize]) -> u64 {
     hash
 }
 
-/// The normalized key of one `INTEGER` or `BIGINT`, the bytes `brew_index::key::push` writes for it.
+/// The normalized key of one `INTEGER` or `BIGINT`, the bytes `brew_storage::index::key::push` writes for it.
 fn int_key(key: i64) -> [u8; 9] {
     let mut out = [1; 9];
     out[1..].copy_from_slice(&(key.cast_unsigned() ^ (1 << 63)).to_be_bytes());
@@ -69,7 +69,7 @@ fn text_of(key: &[u8]) -> Option<Box<[u8]>> {
 }
 
 /// The rows of the file `reader` reads, every part of it, gone rows included.
-fn file_rows(reader: &Reader) -> u64 {
+fn file_rows(reader: &dyn PersistedTable) -> u64 {
     (0..reader.parts()).map(|part| reader.part_rows(part) as u64).sum()
 }
 
@@ -86,8 +86,8 @@ fn sealable(types: &[&LogicalType]) -> bool {
 /// # Errors
 ///
 /// If a part of the file cannot be read.
-pub fn seal(reader: &Reader, columns: &[usize]) -> Result<Option<Vec<u8>>> {
-    let fields = reader.table().fields();
+pub fn seal(reader: &dyn PersistedTable, columns: &[usize]) -> Result<Option<Vec<u8>>> {
+    let fields = reader.fields();
     let Some(types) =
         columns.iter().map(|&at| fields.get(at).map(|field| &field.ty)).collect::<Option<Vec<_>>>()
     else {
@@ -110,7 +110,7 @@ pub fn seal(reader: &Reader, columns: &[usize]) -> Result<Option<Vec<u8>>> {
         let mut block = Vec::new();
         let mut first = 0_u64;
         for part in 0..reader.parts() {
-            let chunk = reader.read(part, columns)?;
+            let chunk = reader.read_part(part, columns)?;
             if int_block(&chunk, &projected, &mut block)? {
                 for (row, &key) in block.iter().enumerate() {
                     if !is_gone(part, row) {
@@ -145,7 +145,7 @@ pub fn seal(reader: &Reader, columns: &[usize]) -> Result<Option<Vec<u8>>> {
         let mut values = Vec::with_capacity(columns.len());
         let mut first = 0_u64;
         for part in 0..reader.parts() {
-            let chunk = reader.read(part, columns)?;
+            let chunk = reader.read_part(part, columns)?;
             'rows: for row in 0..chunk.len() {
                 if is_gone(part, row) {
                     continue;
@@ -191,17 +191,6 @@ pub fn head_bytes(columns: usize) -> usize {
     HEAD + 4 * columns
 }
 
-/// The section for the key over `columns`, when the table has one this build can read.
-fn section_of<'r>(reader: &'r Reader, columns: &[usize]) -> Option<&'r section::Section> {
-    let table = reader.table();
-    let id = id(columns);
-    table
-        .sections()
-        .iter()
-        .find(|held| held.kind == *section::KEY_RUNS && held.id == id)
-        .filter(|held| held.usable(table.generation()))
-}
-
 /// Reads the head of a payload: the rows covered, when the columns are `columns`.
 fn covered(head: &[u8], columns: &[usize]) -> Option<u64> {
     let covered = u64::from_le_bytes(head.get(..8)?.try_into().ok()?);
@@ -220,11 +209,12 @@ fn covered(head: &[u8], columns: &[usize]) -> Option<u64> {
 }
 
 /// Whether the table `reader` reads has a run for the key over `columns` that covers enough of its
-/// rows to not be written again: three quarters, the share `brew_native::postings` keeps too.
+/// rows to not be written again: three quarters.
 #[must_use]
-pub fn current(reader: &Reader, columns: &[usize]) -> bool {
-    let Some(held) = section_of(reader, columns) else { return false };
-    let Ok(head) = reader.payload_head(held, head_bytes(columns.len())) else { return false };
+pub fn current(reader: &dyn PersistedTable, columns: &[usize]) -> bool {
+    let Some(head) = reader.usable_section_head(KEY_RUNS_SECTION, id(columns), head_bytes(columns.len())) else {
+        return false;
+    };
     let rows = file_rows(reader);
     covered(&head, columns).is_some_and(|covered| {
         covered <= rows && covered.saturating_mul(4) >= rows.saturating_mul(3)
@@ -252,15 +242,14 @@ enum Keys {
 impl Sealed {
     /// The run for the key over `columns` of the table `reader` reads, when it has one this build
     /// can read.
-    pub(crate) fn read(reader: &Reader, columns: &[usize]) -> Option<Self> {
-        let held = section_of(reader, columns)?;
-        let payload = reader.payload(held).ok()?;
+    pub(crate) fn read(reader: &dyn PersistedTable, columns: &[usize]) -> Option<Self> {
+        let payload = reader.usable_section_payload(KEY_RUNS_SECTION, id(columns))?;
         let covered = covered(&payload, columns)?;
         if covered > file_rows(reader) {
             return None;
         }
         let run = Run::decode(payload.get(head_bytes(columns.len())..)?).ok()?;
-        let fields = reader.table().fields();
+        let fields = reader.fields();
         let types = columns
             .iter()
             .map(|&at| fields.get(at).map(|field| &field.ty))

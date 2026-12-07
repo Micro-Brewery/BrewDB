@@ -7,7 +7,7 @@
 //! however many times it had been queried, and the class histogram this is measured by recorded
 //! `Unknown` for every column of it.
 //!
-//! The counter is [`brew_encoding::sketch::Sketch`], which is a bottom-k sketch that was written for
+//! The counter is [`brew_vector::encoding::sketch::Sketch`], which is a bottom-k sketch that was written for
 //! the encoder's dictionary chooser and until now had no caller outside its own tests. Its module
 //! doc has the argument for it over HyperLogLog and the derivation of the estimate. What matters
 //! here is the one property that makes it safe to wire into a query answer rather than only into a
@@ -100,7 +100,7 @@
 use std::sync::Arc;
 
 use brew_common::{LogicalType, Value};
-use brew_encoding::sketch::{DEFAULT_K, Sketch, hash64, hash128};
+use brew_vector::encoding::sketch::{DEFAULT_K, Sketch, hash64, hash128};
 use brew_vector::{Chunk, Data, Form, Validity, Vector};
 
 use crate::tally::Tally;
@@ -1102,7 +1102,7 @@ pub fn countable(ty: &LogicalType) -> bool {
 #[cfg(test)]
 mod tests {
     use brew_common::{LogicalType, Value};
-    use brew_encoding::sketch::{DEFAULT_K, Sketch};
+    use brew_vector::encoding::sketch::{DEFAULT_K, Sketch};
     use brew_vector::{Chunk, Form, Vector};
 
     use super::{Counts, Partial, countable, hash_value};

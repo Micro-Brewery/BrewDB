@@ -2,8 +2,8 @@
 
 use brew_catalog::Catalog;
 use brew_common::{Result, Session};
-use brew_native::graph::Edge;
-use brew_plan::Plan;
+use brew_storage_native::graph::Edge;
+use brew_logical_planner::Plan;
 
 use crate::adapters::*;
 
@@ -16,14 +16,20 @@ use crate::adapters::*;
 pub(crate) fn planned(
     sql: &str,
     catalog: &Catalog,
-    context: &brew_optimizer::pass::Context,
+    context: &brew_logical_planner::optimizer::pass::Context,
     session: &Session,
     functions: brew_expr::function::FunctionView,
 ) -> Result<Plan> {
-    let ast = brew_parser::parse_ast_with_case(sql, session.semantics().identifier_case())?;
-    let parameters = brew_bind::Parameters::new().with_functions(functions);
-    let mut plan = brew_bind::bind_with(&ast, catalog, &parameters, session)?;
-    brew_optimizer::optimize_with(&mut plan, context)?;
+    let ast = crate::dialects::duckdb()
+        .parse_with_case(
+            sql,
+            brew_parser::dialect::ParseMode::Strict,
+            session.semantics().identifier_case(),
+        )?
+        .ast;
+    let parameters = brew_logical_planner::bind::Parameters::new().with_functions(functions);
+    let mut plan = brew_logical_planner::bind::bind_with(&ast, catalog, &parameters, session)?;
+    brew_logical_planner::optimizer::optimize_with(&mut plan, context)?;
     Ok(plan)
 }
 
@@ -45,8 +51,8 @@ pub(crate) fn stored_link(
     catalog: &Catalog,
     child: (&str, &[String]),
     parent: (&str, &[String]),
-) -> Option<brew_graph::link::Counts> {
-    on_edge(catalog, child, parent, brew_native::graph::stored_link_counts)
+) -> Option<brew_storage_native::graph_model::link::Counts> {
+    on_edge(catalog, child, parent, brew_storage_native::graph::stored_link_counts)
 }
 
 /// The children and the ones that found a parent, as the build counted them for a relationship it
@@ -59,7 +65,7 @@ pub(crate) fn measured_link(
     child: (&str, &[String]),
     parent: (&str, &[String]),
 ) -> Option<(u64, u64)> {
-    on_edge(catalog, child, parent, brew_native::graph::measured_counts)
+    on_edge(catalog, child, parent, brew_storage_native::graph::measured_counts)
 }
 
 /// What `read` finds in the child's file for the relationship between those columns, when both
@@ -68,15 +74,14 @@ pub(crate) fn on_edge<T>(
     catalog: &Catalog,
     child: (&str, &[String]),
     parent: (&str, &[String]),
-    read: impl FnOnce(&brew_native::Reader, &brew_native::Reader, &Edge) -> Option<T>,
+    read: impl FnOnce(&brew_storage_native::Reader, &brew_storage_native::Reader, &Edge) -> Option<T>,
 ) -> Option<T> {
     let child_table = table_named(catalog, child.0)?;
     let parent_table = table_named(catalog, parent.0)?;
-    let (
-        brew_catalog::table::Rows::Native(child_rows),
-        brew_catalog::table::Rows::Native(parent_rows),
-    ) = (child_table.rows(), parent_table.rows())
-    else {
+    let (Some(child_rows), Some(parent_rows)) = (
+        child_table.rows().stored().and_then(brew_storage_native::native_reader),
+        parent_table.rows().stored().and_then(brew_storage_native::native_reader),
+    ) else {
         return None;
     };
     let (Some(child_column), Some(parent_column)) =
@@ -103,29 +108,28 @@ pub(crate) fn stored_spans(
     catalog: &Catalog,
     child: (&str, &String),
     parent: (&str, &String),
-) -> Vec<brew_optimizer::link::Span> {
+) -> Vec<brew_logical_planner::optimizer::link::Span> {
     let (Some(child_table), Some(parent_table)) =
         (table_named(catalog, child.0), table_named(catalog, parent.0))
     else {
         return Vec::new();
     };
-    let (
-        brew_catalog::table::Rows::Native(child_rows),
-        brew_catalog::table::Rows::Native(parent_rows),
-    ) = (child_table.rows(), parent_table.rows())
-    else {
+    let (Some(child_rows), Some(parent_rows)) = (
+        child_table.rows().stored().and_then(brew_storage_native::native_reader),
+        parent_table.rows().stored().and_then(brew_storage_native::native_reader),
+    ) else {
         return Vec::new();
     };
     let Some(child_column) = key_in(child_table, std::slice::from_ref(child.1)) else {
         return Vec::new();
     };
     let (child_fields, parent_fields) = (child_rows.table().fields(), parent_rows.table().fields());
-    brew_native::graph::stored_spans(child_rows, child_column)
+    brew_storage_native::graph::stored_spans(child_rows, child_column)
         .into_iter()
         .filter_map(|span| {
             let child = child_fields.get(span.child as usize)?;
             let parent = parent_fields.get(span.parent as usize)?;
-            Some(brew_optimizer::link::Span {
+            Some(brew_logical_planner::optimizer::link::Span {
                 child_column: child.name.clone(),
                 parent_column: parent.name.clone(),
                 low: span.low,
@@ -140,17 +144,17 @@ pub(crate) fn stored_spans(
 /// Whether the parent's file holds a key map over its key column, which says the column is a key.
 pub(crate) fn parent_keyed(catalog: &Catalog, table: &str, columns: &[String]) -> bool {
     let Some(table) = table_named(catalog, table) else { return false };
-    let brew_catalog::table::Rows::Native(rows) = table.rows() else { return false };
-    key_in(table, columns).is_some_and(|column| brew_native::graph::holds_key_map(rows, column))
+    let Some(rows) = table.rows().stored().and_then(brew_storage_native::native_reader) else { return false };
+    key_in(table, columns).is_some_and(|column| brew_storage_native::graph::holds_key_map(rows, column))
 }
 
 /// Whether the parent holds a key map over these columns in the identity form, which a join can
 /// find a parent row through from the child's key alone.
 pub(crate) fn parent_identity(catalog: &Catalog, table: &str, columns: &[String]) -> bool {
     let Some(table) = table_named(catalog, table) else { return false };
-    let brew_catalog::table::Rows::Native(rows) = table.rows() else { return false };
+    let Some(rows) = table.rows().stored().and_then(brew_storage_native::native_reader) else { return false };
     key_in(table, columns)
-        .is_some_and(|column| brew_native::graph::holds_identity_key_map(rows, column))
+        .is_some_and(|column| brew_storage_native::graph::holds_identity_key_map(rows, column))
 }
 
 /// The first table of that name in any schema of any database.

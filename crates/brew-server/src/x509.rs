@@ -10,11 +10,11 @@
 
 /// The subject of a client certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Subject {
+pub struct Subject {
     /// The value of the first `commonName`, as its bytes in the certificate.
-    pub(crate) cn: Option<String>,
+    pub cn: Option<String>,
     /// The subject in the RFC 2253 form of OpenSSL.
-    pub(crate) dn: String,
+    pub dn: String,
 }
 
 /// The short names of OpenSSL for the attribute types of a subject, from `objects.txt`.
@@ -213,7 +213,7 @@ fn expect(input: &[u8], constructed: bool, number: u32) -> Option<(Tlv<'_>, &[u8
 
 /// The subject of a certificate in DER. `Err` holds the text of the log line of PostgreSQL, or
 /// `None` when the certificate cannot be read, and then the connection ends with no log line.
-pub(crate) fn subject(certificate: &[u8]) -> Result<Subject, Option<&'static str>> {
+pub fn subject(certificate: &[u8]) -> Result<Subject, Option<&'static str>> {
     let fields = fields(certificate).ok_or(None)?;
     let cn = fields.iter().find(|field| oid_text(field.oid) == "2.5.4.3");
     let cn = match cn {

@@ -83,7 +83,11 @@ fn demoted(database: &Database, column: usize) -> bool {
     database.with_catalog(|catalog| {
         let name = QualifiedName::new("memory".to_owned(), "main".to_owned(), "t".to_owned());
         match catalog.table(&name).expect("the table").rows() {
-            Rows::Native(reader) => reader.demoted(column),
+            Rows::Native(reader) => {
+                brew_storage_native::native_reader(reader.as_ref())
+                    .expect("native reader")
+                    .demoted(column)
+            }
             Rows::Memory(_) | Rows::Grown(_, _) | Rows::Masked(..) => {
                 panic!("the table is not in a file")
             }

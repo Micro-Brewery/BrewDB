@@ -41,7 +41,7 @@ fn segments(path: &Path) -> usize {
 /// since still has a segment.
 fn inserts(path: &Path) -> usize {
     use brew_io::RealFilesystem;
-    use brew_txn::log::{Kind, SegmentHeader, replay, segments};
+    use brew_storage::txn::log::{Kind, SegmentHeader, replay, segments};
 
     let fs = RealFilesystem::new();
     let dir = wal(path);
@@ -610,7 +610,7 @@ fn replayed_chunks_that_do_not_fit_a_part_together_still_checkpoint() {
 #[test]
 fn a_checkpoint_notes_the_tables_it_wrote_in_the_log_and_replay_skips_the_note() {
     use brew_io::RealFilesystem;
-    use brew_txn::log::{Checkpointed, Kind, SegmentHeader, replay, segments};
+    use brew_storage::txn::log::{Checkpointed, Kind, SegmentHeader, replay, segments};
 
     let path = path("checkpoint-record");
     let db = open(&path);

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use brew_catalog::Catalog;
 use brew_common::{Memory, Result};
-use brew_execution_common::{Pool, keep_pages};
+use brew_pipeline::{Pool, keep_pages};
 use brew_storage::{ReadGuard, ReadMostly, WriteGuard};
 
 use crate::config::Config;
@@ -53,15 +53,15 @@ impl Shared {
     pub(crate) fn function_view(&self) -> brew_expr::function::FunctionView {
         self.inner.functions.lock().unwrap_or_else(PoisonError::into_inner).view()
     }
-    pub(crate) fn bind_statement(
+    pub(crate) fn bind_sql_statement(
         &self,
-        ast: &brew_parser::ast::Ast,
+        stmt: &dyn brew_parser::statement::SqlStatement,
         catalog: &Catalog,
-        parameters: &brew_bind::Parameters,
+        parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
-    ) -> Result<brew_bind::Bound> {
-        brew_bind::bind_statement_functions(
-            ast,
+    ) -> Result<brew_logical_planner::bind::Bound> {
+        brew_logical_planner::bind::bind_sql_statement_functions(
+            stmt,
             catalog,
             parameters,
             session,
@@ -69,15 +69,15 @@ impl Shared {
             false,
         )
     }
-    pub(crate) fn bind_outlined(
+    pub(crate) fn bind_sql_statement_outlined(
         &self,
-        ast: &brew_parser::ast::Ast,
+        stmt: &dyn brew_parser::statement::SqlStatement,
         catalog: &Catalog,
-        parameters: &brew_bind::Parameters,
+        parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
-    ) -> Result<brew_bind::Bound> {
-        brew_bind::bind_statement_functions(
-            ast,
+    ) -> Result<brew_logical_planner::bind::Bound> {
+        brew_logical_planner::bind::bind_sql_statement_functions(
+            stmt,
             catalog,
             parameters,
             session,
@@ -142,7 +142,7 @@ pub(crate) struct Inner {
     pub(crate) pool: Pool,
     /// The pages every table of the file keeps between queries. One per database, and handed to
     /// the catalog each checkpoint opens, so a checkpoint does not start a second budget.
-    pub(crate) pages: brew_native::PagePool,
+    pub(crate) pages: brew_storage_native::PagePool,
     /// The counts the last statement planned from, kept for the next one.
     ///
     /// What is stored carries the catalog generation it was read at, so the next statement can tell
@@ -152,14 +152,14 @@ pub(crate) struct Inner {
     ///
     /// The lock is its own rather than the catalog's because this is not part of the catalog, and it
     /// is never contended: every caller is already holding the catalog lock when it gets here.
-    pub(crate) facts: Mutex<Arc<brew_optimizer::estimate::Facts>>,
+    pub(crate) facts: Mutex<Arc<brew_logical_planner::optimizer::estimate::Facts>>,
     /// The relationships the last statement planned from, kept for the next one.
     ///
     /// Cached the same way and for the same reason, and on one more key: what is declared comes
     /// from a setting, so a `SET graph_links` between two statements has to be seen even when the
     /// catalog has not moved. The pair that is stored is the generation and the setting text the
     /// list was read at, and either one changing rereads it.
-    pub(crate) relationships: Mutex<(u64, String, Arc<Vec<brew_optimizer::link::Linked>>)>,
+    pub(crate) relationships: Mutex<(u64, String, Arc<Vec<brew_logical_planner::optimizer::link::Linked>>)>,
     /// The Parquet files this database tried to mirror and could not, with the options they were
     /// read under, so that a file whose load fails pays for the failure once and not on every
     /// query. See [`crate::mirror`].
@@ -174,7 +174,7 @@ pub(crate) struct Inner {
     pub(crate) refusals: Mutex<Vec<String>>,
     /// How many times the compiled engine's queries moved between its tiers, for
     /// [`Database::tier_switches`].
-    pub(crate) switches: Mutex<brew_qc::Switches>,
+    pub(crate) switches: Mutex<brew_exec_compiled::Switches>,
     /// Whether a trigger was ever made here, which is what every `INSERT`, `UPDATE` and `DELETE`
     /// asks before it looks for one. Never set back, since a trigger in a transaction that rolled
     /// back costs a look and nothing more.
@@ -246,8 +246,8 @@ impl Database {
         function: Arc<dyn brew_expr::function::ScalarFunction>,
     ) -> Result<brew_expr::function::FunctionId> {
         let catalog = self.shared.read();
-        if brew_bind::registration_name_conflict(&descriptor.name, &catalog)
-            || descriptor.aliases.iter().any(|a| brew_bind::registration_name_conflict(a, &catalog))
+        if brew_logical_planner::bind::registration_name_conflict(&descriptor.name, &catalog)
+            || descriptor.aliases.iter().any(|a| brew_logical_planner::bind::registration_name_conflict(a, &catalog))
         {
             return Err(brew_common::Error::binder(
                 "user registration conflicts with a builtin function name",
@@ -300,7 +300,7 @@ impl Database {
             settings,
             memory,
             pool,
-            pages: brew_native::PagePool::default(),
+            pages: brew_storage_native::PagePool::default(),
             facts: Mutex::default(),
             relationships: Mutex::default(),
             declined: Mutex::default(),
@@ -376,7 +376,7 @@ impl Database {
         }
         let path = PathBuf::from(path);
         let mut catalog = Catalog::new();
-        let pages = brew_native::PagePool::new(page_budget(config.memory_limit()));
+        let pages = brew_storage_native::PagePool::new(page_budget(config.memory_limit()));
         let writable = !config.read_only();
         let anchor = restore_catalog(&mut catalog, &path, &pages)?;
         let journal = recover_database(&mut catalog, &path, anchor.as_ref(), writable)?;
@@ -423,6 +423,38 @@ impl Database {
     /// last one would have kept for it.
     pub fn last_statement(&self) {
         self.shared.inner.pages.last_statement();
+    }
+}
+
+impl Database {
+    /// Exposes a snapshot of all attached databases through the trait-based
+    /// [`brew_catalog::manager::CatalogManager`] and [`brew_storage::engine::TableStorage`] contracts.
+    ///
+    /// # Errors
+    /// Returns an error if an attached catalog snapshot cannot be registered.
+    pub fn catalog_snapshot_manager(&self) -> Result<brew_catalog::manager::CatalogManager> {
+        let snapshot = self.shared.read().clone();
+        let db_names: Vec<(String, bool)> = snapshot
+            .databases()
+            .iter()
+            .map(|db| {
+                let internal = db.name().eq_ignore_ascii_case(brew_catalog::SYSTEM_CATALOG)
+                    || db.name().eq_ignore_ascii_case(brew_catalog::TEMP_CATALOG);
+                (db.name().to_owned(), internal)
+            })
+            .collect();
+        let shared = Arc::new(std::sync::RwLock::new(snapshot));
+        let manager = brew_catalog::manager::CatalogManager::new();
+        for (name, internal) in db_names {
+            let adapter = brew_catalog::CatalogHandle::open(
+                Arc::clone(&shared),
+                &name,
+                internal,
+                self.config().read_only(),
+            )?;
+            manager.attach(Arc::new(adapter));
+        }
+        Ok(manager)
     }
 }
 
@@ -741,7 +773,7 @@ mod tests {
             )
             .unwrap();
         drop(database);
-        brew_native::build_run_projection(name, "events", "person", "zone").unwrap();
+        brew_storage_native::build_run_projection(name, "events", "person", "zone").unwrap();
 
         let database = Database::open(name).unwrap();
         let plain = "SELECT zone, COUNT(DISTINCT person) FROM events GROUP BY zone ORDER BY zone";
@@ -809,7 +841,7 @@ mod tests {
     #[test]
     fn cold_extrema_shape_accepts_only_direct_bounds() {
         let parsed =
-            brew_parser::parse_ast("SELECT MIN(EventDate), MAX(EventDate) FROM hits").unwrap();
+            brew_parser_duckdb::parse_ast("SELECT MIN(EventDate), MAX(EventDate) FROM hits").unwrap();
         assert_eq!(
             native_extrema_shape(&parsed),
             Some(("hits", "EventDate", ["min(EventDate)".into(), "max(EventDate)".into()]))
@@ -821,7 +853,7 @@ mod tests {
             "SELECT MIN(EventDate), MAX(OtherDate) FROM hits",
             "SELECT MIN(DISTINCT EventDate), MAX(EventDate) FROM hits",
         ] {
-            let parsed = brew_parser::parse_ast(sql).unwrap();
+            let parsed = brew_parser_duckdb::parse_ast(sql).unwrap();
             assert_eq!(native_extrema_shape(&parsed), None, "{sql}");
         }
     }
@@ -894,7 +926,7 @@ mod tests {
 
     #[test]
     fn cold_distinct_shape_accepts_only_a_direct_count() {
-        let parsed = brew_parser::parse_ast("SELECT COUNT(DISTINCT UserID) FROM hits").unwrap();
+        let parsed = brew_parser_duckdb::parse_ast("SELECT COUNT(DISTINCT UserID) FROM hits").unwrap();
         assert_eq!(
             native_single_distinct_shape(&parsed),
             Some(("hits", "UserID", "count(DISTINCT UserID)".into()))
@@ -906,7 +938,7 @@ mod tests {
             "SELECT COUNT(DISTINCT UserID) FROM hits LIMIT 1",
             "SELECT COUNT(DISTINCT UserID) FROM hits GROUP BY RegionID",
         ] {
-            let parsed = brew_parser::parse_ast(sql).unwrap();
+            let parsed = brew_parser_duckdb::parse_ast(sql).unwrap();
             assert_eq!(native_single_distinct_shape(&parsed), None, "{sql}");
         }
     }
@@ -969,12 +1001,12 @@ mod tests {
 
     #[test]
     fn cold_average_shape_accepts_only_a_direct_aggregate() {
-        let parsed = brew_parser::parse_ast("SELECT AVG(UserID) FROM hits").unwrap();
+        let parsed = brew_parser_duckdb::parse_ast("SELECT AVG(UserID) FROM hits").unwrap();
         assert_eq!(
             native_single_average_shape(&parsed),
             Some(("hits", "UserID", "avg(UserID)".into()))
         );
-        let aliased = brew_parser::parse_ast("SELECT AVG(UserID) AS mean_user FROM hits").unwrap();
+        let aliased = brew_parser_duckdb::parse_ast("SELECT AVG(UserID) AS mean_user FROM hits").unwrap();
         assert_eq!(
             native_single_average_shape(&aliased),
             Some(("hits", "UserID", "mean_user".into()))
@@ -986,7 +1018,7 @@ mod tests {
             "SELECT AVG(UserID) FROM hits LIMIT 1",
             "SELECT AVG(UserID) FROM hits GROUP BY RegionID",
         ] {
-            let parsed = brew_parser::parse_ast(sql).unwrap();
+            let parsed = brew_parser_duckdb::parse_ast(sql).unwrap();
             assert_eq!(native_single_average_shape(&parsed), None, "{sql}");
         }
     }
@@ -1046,7 +1078,7 @@ mod tests {
 
     #[test]
     fn cold_three_aggregate_shape_accepts_only_the_certified_query() {
-        let parsed = brew_parser::parse_ast(
+        let parsed = brew_parser_duckdb::parse_ast(
             "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits",
         )
         .unwrap();
@@ -1065,7 +1097,7 @@ mod tests {
             "SELECT SUM(DISTINCT AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits",
             "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits GROUP BY RegionID",
         ] {
-            let parsed = brew_parser::parse_ast(sql).unwrap();
+            let parsed = brew_parser_duckdb::parse_ast(sql).unwrap();
             assert_eq!(native_three_aggregate_shape(&parsed), None, "{sql}");
         }
     }
@@ -1159,7 +1191,7 @@ mod tests {
 
     #[test]
     fn cold_count_shape_accepts_only_the_certified_query() {
-        let parsed = brew_parser::parse_ast("SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0")
+        let parsed = brew_parser_duckdb::parse_ast("SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0")
             .expect("query parses");
         assert_eq!(native_nonzero_shape(&parsed), Some(("hits", "AdvEngineID", "count_star()")));
         for sql in [
@@ -1168,7 +1200,7 @@ mod tests {
             "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0 AND RegionID = 1",
             "SELECT COUNT(DISTINCT AdvEngineID) FROM hits WHERE AdvEngineID <> 0",
         ] {
-            let parsed = brew_parser::parse_ast(sql).expect("query parses");
+            let parsed = brew_parser_duckdb::parse_ast(sql).expect("query parses");
             assert_eq!(native_nonzero_shape(&parsed), None, "{sql}");
         }
     }
@@ -1308,8 +1340,8 @@ mod tests {
         assert!(!std::sync::Arc::ptr_eq(&first, &after), "the catalog changed under it");
         assert!(after.generation() > first.generation(), "and it says which version it is");
 
-        let rows = |facts: &brew_optimizer::estimate::Facts| {
-            facts.get(&brew_optimizer::estimate::Key::Rows {
+        let rows = |facts: &brew_logical_planner::optimizer::estimate::Facts| {
+            facts.get(&brew_logical_planner::optimizer::estimate::Key::Rows {
                 catalog: "memory",
                 schema: "main",
                 table: "t",
@@ -1405,6 +1437,74 @@ mod tests {
             vec![("orders", true, true), ("returns", true, false), ("visits", false, false)],
             "one unmatched child row costs the relationship its totality and not its link"
         );
+
+        drop(database);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn catalog_snapshot_manager_exposes_memory_and_native_table_storage() {
+        use brew_catalog::entry::EntryKind;
+        use brew_common::Value;
+        use brew_expr::datasource::{ScanHints, ScanRequest, SourceStatus};
+        use brew_storage::engine::{ExactAggregateOp, TxnContext, TxnId};
+        use brew_vector::Chunk;
+
+        let path = std::env::temp_dir().join(format!(
+            "brew-catalog-api-test-{}-{}.brew",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let database =
+            Database::open(path.to_str().expect("UTF-8 path")).expect("open database");
+        database.execute("CREATE TABLE t (id BIGINT, label VARCHAR)").unwrap();
+        database.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')").unwrap();
+
+        let txn = TxnContext::read_only(TxnId(1), 0);
+        // An in-memory database exposes MemoryTableStorage.
+        let mem_db = Database::open(":memory:").expect("open memory db");
+        mem_db.execute("CREATE TABLE m (id BIGINT)").unwrap();
+        mem_db.execute("INSERT INTO m VALUES (10), (20)").unwrap();
+        let mgr_mem = mem_db.catalog_snapshot_manager().expect("snapshot manager");
+        let cat = mgr_mem.get("memory").expect("memory catalog");
+        let schema = cat.get_schema(&txn, "main").unwrap().expect("main schema");
+        let entry = schema.lookup(&txn, EntryKind::Table, "m").unwrap().expect("table m");
+        let tbl = entry.as_table().expect("table entry");
+        assert_eq!(tbl.storage().backend_name(), "memory");
+
+        // File-backed database exposes NativeTableStorage with exact aggregates and scan.
+        database.execute("CHECKPOINT").unwrap();
+        let default_name = database.shared.read().default_catalog().to_owned();
+        let mgr_native = database.catalog_snapshot_manager().expect("snapshot manager");
+        let cat = mgr_native.get(&default_name).expect("default catalog");
+        let schema = cat.get_schema(&txn, "main").unwrap().expect("main schema");
+        let entry = schema.lookup(&txn, EntryKind::Table, "t").unwrap().expect("table t");
+        let tbl = entry.as_table().expect("table entry");
+        assert_eq!(tbl.storage().backend_name(), "native");
+        assert_eq!(
+            tbl.storage().exact_aggregate().and_then(|a| a.evaluate(ExactAggregateOp::CountStar)),
+            Some(Value::BigInt(3))
+        );
+
+        let scan = tbl
+            .storage()
+            .create_scan(&txn, &ScanRequest { columns: vec![0], ..ScanRequest::default() })
+            .unwrap();
+        scan.prepare(&ScanHints::default()).unwrap();
+        let mut cursor = scan.init_local().unwrap();
+        let mut out = Chunk::empty(&[]);
+        let mut sum = 0i64;
+        while cursor.next_chunk(&mut out).unwrap() == SourceStatus::HaveMore {
+            for r in 0..out.len() {
+                if let Value::BigInt(v) = out.value_at(r, 0) {
+                    sum += v;
+                }
+            }
+        }
+        assert_eq!(sum, 6);
 
         drop(database);
         std::fs::remove_file(&path).ok();

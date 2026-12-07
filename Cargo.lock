@@ -56,68 +56,21 @@ dependencies = [
 name = "brew"
 version = "0.10.16"
 dependencies = [
- "brew-arrow",
- "brew-bind",
  "brew-catalog",
  "brew-common",
- "brew-csv",
  "brew-engine",
- "brew-exec",
+ "brew-exec-compiled",
+ "brew-exec-vectorized",
  "brew-expr",
+ "brew-formats",
  "brew-functions",
- "brew-functions-common",
- "brew-graph",
  "brew-io",
- "brew-kernels",
- "brew-metrics",
- "brew-native",
- "brew-optimizer",
+ "brew-logical-planner",
  "brew-parser",
- "brew-plan",
- "brew-qc",
- "brew-seam",
- "brew-txn",
+ "brew-parser-duckdb",
+ "brew-storage",
+ "brew-storage-native",
  "brew-vector",
-]
-
-[[package]]
-name = "brew-arrow"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-bind"
-version = "0.10.16"
-dependencies = [
- "brew-catalog",
- "brew-common",
- "brew-expr",
- "brew-functions",
- "brew-functions-aggregate",
- "brew-functions-common",
- "brew-functions-nested",
- "brew-functions-scalar",
- "brew-functions-window",
- "brew-kernels",
- "brew-parquet",
- "brew-parser",
- "brew-pgtypes",
- "brew-plan",
- "brew-regex",
- "brew-seam",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-c-api"
-version = "0.10.16"
-dependencies = [
- "brew",
- "brew-common",
- "brew-extension",
 ]
 
 [[package]]
@@ -125,14 +78,11 @@ name = "brew-catalog"
 version = "0.10.16"
 dependencies = [
  "brew-common",
- "brew-encoding",
+ "brew-expr",
  "brew-functions",
- "brew-index",
- "brew-native",
  "brew-parser",
  "brew-pgtypes",
  "brew-storage",
- "brew-txn",
  "brew-vector",
 ]
 
@@ -152,132 +102,64 @@ dependencies = [
 ]
 
 [[package]]
-name = "brew-compress"
-version = "0.10.16"
-dependencies = [
- "brew-common",
-]
-
-[[package]]
-name = "brew-csv"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-functions-common",
- "brew-io",
- "brew-kernels",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-delta"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-io",
- "brew-parquet",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-duckdb-format"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-encoding",
- "brew-io",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-encoding"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-vector",
-]
-
-[[package]]
 name = "brew-engine"
 version = "0.10.16"
 dependencies = [
- "brew-arrow",
- "brew-bind",
  "brew-catalog",
  "brew-common",
- "brew-compress",
- "brew-csv",
- "brew-exec",
- "brew-execution-common",
+ "brew-exec-compiled",
+ "brew-exec-vectorized",
  "brew-expr",
+ "brew-formats",
  "brew-functions",
- "brew-functions-aggregate",
- "brew-functions-common",
- "brew-functions-nested",
- "brew-functions-scalar",
- "brew-functions-window",
- "brew-graph",
  "brew-io",
- "brew-kernels",
- "brew-metrics",
- "brew-native",
- "brew-optimizer",
- "brew-parquet",
+ "brew-logical-planner",
  "brew-parser",
- "brew-pgparser",
+ "brew-parser-duckdb",
+ "brew-parser-pg",
  "brew-pgtypes",
- "brew-plan",
- "brew-qc",
- "brew-seam",
+ "brew-pipeline",
  "brew-storage",
- "brew-txn",
+ "brew-storage-native",
  "brew-vector",
  "iana-time-zone",
 ]
 
 [[package]]
-name = "brew-exec"
+name = "brew-exec-compiled"
 version = "0.10.16"
 dependencies = [
  "brew-catalog",
  "brew-common",
- "brew-csv",
- "brew-encoding",
- "brew-execution-common",
  "brew-expr",
  "brew-functions",
- "brew-functions-aggregate",
- "brew-functions-common",
- "brew-functions-nested",
- "brew-functions-window",
- "brew-graph",
- "brew-io",
- "brew-kernels",
- "brew-metrics",
- "brew-native",
- "brew-optimizer",
- "brew-parquet",
- "brew-parser",
- "brew-plan",
- "brew-seam",
- "brew-storage",
- "brew-txn",
+ "brew-logical-planner",
+ "brew-physical-planner",
+ "brew-pipeline",
  "brew-vector",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "iced-x86",
+ "memchr",
 ]
 
 [[package]]
-name = "brew-execution-common"
+name = "brew-exec-vectorized"
 version = "0.10.16"
 dependencies = [
+ "brew-catalog",
  "brew-common",
  "brew-expr",
- "brew-functions-common",
- "brew-functions-nested",
- "brew-kernels",
- "brew-metrics",
- "brew-optimizer",
- "brew-plan",
- "brew-seam",
+ "brew-formats",
+ "brew-functions",
+ "brew-io",
+ "brew-logical-planner",
+ "brew-parser",
+ "brew-parser-duckdb",
+ "brew-physical-planner",
+ "brew-pipeline",
+ "brew-storage",
+ "brew-storage-native",
  "brew-vector",
 ]
 
@@ -290,7 +172,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "brew-extension"
+name = "brew-ffi"
 version = "0.10.16"
 dependencies = [
  "brew",
@@ -298,107 +180,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "brew-formats"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
+ "brew-expr",
+ "brew-functions",
+ "brew-io",
+ "brew-storage",
+ "brew-vector",
+]
+
+[[package]]
 name = "brew-functions"
 version = "0.10.16"
 dependencies = [
  "brew-common",
- "brew-compress",
- "brew-csv",
  "brew-expr",
- "brew-functions-aggregate",
- "brew-functions-common",
- "brew-functions-nested",
- "brew-functions-scalar",
- "brew-functions-window",
- "brew-io",
- "brew-kernels",
- "brew-parquet",
  "brew-parser",
  "brew-pgtypes",
  "brew-vector",
-]
-
-[[package]]
-name = "brew-functions-aggregate"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-encoding",
- "brew-expr",
- "brew-functions-common",
- "brew-pgtypes",
- "brew-vector",
- "libm",
-]
-
-[[package]]
-name = "brew-functions-common"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-encoding",
- "brew-pgtypes",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-functions-nested"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-expr",
- "brew-functions-common",
- "brew-pgtypes",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-functions-scalar"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-encoding",
- "brew-expr",
- "brew-functions-common",
- "brew-pgtypes",
- "brew-regex",
- "brew-vector",
  "libm",
  "memchr",
-]
-
-[[package]]
-name = "brew-functions-window"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-expr",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-graph"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-encoding",
-]
-
-[[package]]
-name = "brew-iceberg"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-io",
- "brew-parquet",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-index"
-version = "0.10.16"
-dependencies = [
- "brew-common",
 ]
 
 [[package]]
@@ -409,80 +212,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "brew-json"
+name = "brew-logical-planner"
 version = "0.10.16"
 dependencies = [
- "brew-common",
- "brew-io",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-kernels"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-encoding",
- "brew-functions-aggregate",
- "brew-functions-common",
- "brew-functions-nested",
- "brew-functions-scalar",
- "brew-functions-window",
- "brew-pgtypes",
- "brew-regex",
- "brew-vector",
- "libm",
- "memchr",
-]
-
-[[package]]
-name = "brew-metrics"
-version = "0.10.16"
-dependencies = [
- "brew-common",
-]
-
-[[package]]
-name = "brew-native"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-encoding",
- "brew-graph",
- "brew-io",
- "brew-kernels",
- "brew-metrics",
- "brew-stats",
- "brew-storage",
- "brew-vector",
-]
-
-[[package]]
-name = "brew-optimizer"
-version = "0.10.16"
-dependencies = [
- "brew-bind",
  "brew-catalog",
  "brew-common",
+ "brew-expr",
+ "brew-formats",
  "brew-functions",
- "brew-metrics",
+ "brew-parser",
+ "brew-parser-duckdb",
  "brew-pgtypes",
- "brew-plan",
- "brew-seam",
  "brew-storage",
  "brew-vector",
  "libm",
-]
-
-[[package]]
-name = "brew-parquet"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-compress",
- "brew-encoding",
- "brew-io",
- "brew-vector",
 ]
 
 [[package]]
@@ -493,11 +236,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "brew-pgparser"
+name = "brew-parser-duckdb"
 version = "0.10.16"
 dependencies = [
  "brew-common",
  "brew-parser",
+]
+
+[[package]]
+name = "brew-parser-pg"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
+ "brew-parser",
+ "brew-parser-duckdb",
 ]
 
 [[package]]
@@ -513,131 +265,43 @@ name = "brew-pgwire"
 version = "0.10.16"
 
 [[package]]
-name = "brew-plan"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-expr",
- "brew-seam",
-]
-
-[[package]]
-name = "brew-projection"
-version = "0.10.16"
-dependencies = [
- "brew-native",
-]
-
-[[package]]
-name = "brew-qc"
+name = "brew-physical-planner"
 version = "0.10.16"
 dependencies = [
  "brew-catalog",
  "brew-common",
- "brew-exec",
- "brew-execution-common",
- "brew-functions-common",
- "brew-kernels",
- "brew-plan",
- "brew-qc-clif",
- "brew-qc-direct",
- "brew-qc-gen",
- "brew-qc-interp",
- "brew-qc-ir",
- "brew-qc-pipe",
- "brew-qc-plan",
- "brew-qc-rt",
- "brew-seam",
+ "brew-expr",
+ "brew-functions",
+ "brew-logical-planner",
+ "brew-pipeline",
+ "brew-storage",
  "brew-vector",
 ]
 
 [[package]]
-name = "brew-qc-clif"
-version = "0.10.16"
-dependencies = [
- "brew-qc-ir",
- "cranelift-codegen",
- "cranelift-frontend",
-]
-
-[[package]]
-name = "brew-qc-direct"
-version = "0.10.16"
-dependencies = [
- "brew-qc-ir",
- "iced-x86",
-]
-
-[[package]]
-name = "brew-qc-gen"
+name = "brew-pipeline"
 version = "0.10.16"
 dependencies = [
  "brew-common",
  "brew-expr",
- "brew-kernels",
- "brew-plan",
- "brew-qc-interp",
- "brew-qc-ir",
- "brew-qc-pipe",
- "brew-qc-plan",
- "brew-qc-rt",
  "brew-vector",
 ]
 
 [[package]]
-name = "brew-qc-interp"
+name = "brew-protocol-pg"
 version = "0.10.16"
 dependencies = [
- "brew-qc-ir",
-]
-
-[[package]]
-name = "brew-qc-ir"
-version = "0.10.16"
-
-[[package]]
-name = "brew-qc-pipe"
-version = "0.10.16"
-dependencies = [
+ "brew",
  "brew-common",
- "brew-plan",
- "brew-qc-ir",
- "brew-qc-plan",
- "brew-qc-rt",
-]
-
-[[package]]
-name = "brew-qc-plan"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-expr",
- "brew-plan",
-]
-
-[[package]]
-name = "brew-qc-rt"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-qc-interp",
- "brew-qc-ir",
- "brew-regex",
+ "brew-functions",
+ "brew-pgtypes",
+ "brew-pgwire",
+ "brew-server",
+ "chrono",
+ "libc",
  "memchr",
-]
-
-[[package]]
-name = "brew-regex"
-version = "0.10.16"
-dependencies = [
- "brew-common",
-]
-
-[[package]]
-name = "brew-seam"
-version = "0.10.16"
-dependencies = [
- "brew-common",
+ "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]
@@ -647,23 +311,12 @@ dependencies = [
  "aws-lc-rs",
  "brew",
  "brew-common",
- "brew-pgtypes",
+ "brew-functions",
  "brew-pgwire",
- "brew-regex",
- "chrono",
  "libc",
- "memchr",
  "ring",
  "rustls",
  "rustls-pki-types",
-]
-
-[[package]]
-name = "brew-stats"
-version = "0.10.16"
-dependencies = [
- "brew-common",
- "brew-encoding",
 ]
 
 [[package]]
@@ -671,19 +324,22 @@ name = "brew-storage"
 version = "0.10.16"
 dependencies = [
  "brew-common",
- "brew-encoding",
+ "brew-expr",
  "brew-io",
  "brew-vector",
  "libm",
 ]
 
 [[package]]
-name = "brew-txn"
+name = "brew-storage-native"
 version = "0.10.16"
 dependencies = [
  "brew-common",
+ "brew-expr",
+ "brew-functions",
  "brew-io",
  "brew-storage",
+ "brew-vector",
 ]
 
 [[package]]
@@ -1495,16 +1151,14 @@ version = "0.10.16"
 dependencies = [
  "brew",
  "brew-common",
- "brew-compress",
- "brew-encoding",
- "brew-exec",
- "brew-functions-common",
+ "brew-exec-vectorized",
+ "brew-formats",
+ "brew-functions",
  "brew-io",
- "brew-kernels",
- "brew-native",
- "brew-parquet",
+ "brew-logical-planner",
  "brew-parser",
- "brew-plan",
+ "brew-parser-duckdb",
+ "brew-storage-native",
  "brew-vector",
 ]
 

@@ -170,7 +170,7 @@ pub mod heap {
 /// ```
 #[must_use]
 pub fn optimizers() -> Vec<&'static str> {
-    brew_optimizer::PASSES.iter().map(|pass| pass.name()).collect()
+    brew_logical_planner::optimizer::PASSES.iter().map(|pass| pass.name()).collect()
 }
 
 /// The seams, which are the parts of the engine there is more than one published way to build.
@@ -179,7 +179,7 @@ pub fn optimizers() -> Vec<&'static str> {
 /// each seam and `Settings` in `brew-cli` is how a result is printed, and a name that has to be
 /// read in context is a name worth qualifying. [`Database::seams`] is what hands one back.
 pub mod seam {
-    pub use brew_seam::{
+    pub use brew_common::seam::{
         ChoiceReason, Determinism, Policy, PolicyMode, Provenance, SEAM_PREFIX, SeamId, Settings,
     };
 }
@@ -191,7 +191,7 @@ pub mod seam {
 /// telling apart at a call site. The shell writes [`metrics::Document::render`] out under
 /// `--metrics` for per-operator analysis. Querybrew currently reads shell timers instead.
 pub mod metrics {
-    pub use brew_metrics::{Document, Operator, Pipeline};
+    pub use brew_common::metrics::{Document, Operator, Pipeline};
 }
 
 /// Which kernel calls took the row at a time path, and on which pair of physical forms.
@@ -206,7 +206,7 @@ pub mod metrics {
 /// query's figures calls [`fallback::reset`] in front of it. A shell run prints the table at the
 /// end under `--fallbacks`.
 pub mod fallback {
-    pub use brew_functions_common::fallback::{report, reset};
+    pub use brew_functions::common::fallback::{report, reset};
 }
 
 /// Statements written out of the grammar, for a harness that needs queries nobody wrote.
@@ -221,7 +221,7 @@ pub mod fallback {
 /// could only reach by depending on an internal crate would be a generator that teaches us nothing
 /// about the boundary.
 pub mod generate {
-    pub use brew_parser::generate::{Catalog, Generator, Table};
+    pub use brew_parser_duckdb::generate::{Catalog, Generator, Table};
 }
 
 /// What a native file holds beside its rows, for a tool that checks a file without it.
@@ -230,8 +230,8 @@ pub mod generate {
 /// show that an answer does not depend on a graph or statistics section, which the settings that
 /// turn those off cannot show because they only keep a plan from using one.
 pub mod native {
-    pub use brew_native::section::{GRAPH_KINDS, LINK_COUNTS, STATISTICS_KINDS};
-    pub use brew_native::strip_sections;
+    pub use brew_storage_native::section::{GRAPH_KINDS, LINK_COUNTS, STATISTICS_KINDS};
+    pub use brew_storage_native::strip_sections;
 }
 
 /// Arrow interchange, which is what [`QueryResult::to_arrow`] hands back.
@@ -240,5 +240,5 @@ pub mod native {
 /// so do we, and two types called `Field` in one namespace is a worse trade than four extra
 /// characters at the call site.
 pub mod arrow {
-    pub use brew_arrow::{Array, DataType, Field, RecordBatch, Schema, TimeUnit};
+    pub use brew_formats::arrow::{Array, DataType, Field, RecordBatch, Schema, TimeUnit};
 }

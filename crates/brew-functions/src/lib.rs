@@ -1,45 +1,38 @@
-//! The scalar, aggregate and window function library.
+//! Unified scalar, nested, aggregate, window, regex, and metadata function library.
 //!
-//! Rank 7 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
+//! Rank 3 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
 //!
-//! Most of what is here is the signature half: given a name and the types of the arguments, which
-//! function is that and what does it return. The implementations are separate work and they go
-//! behind the same names, so the binder does not change when they arrive.
-//!
-//! [`mod@file`] is the exception and it reads a file. A table function that scans a Parquet file cannot
-//! be resolved from a table of names, because its columns are in the file, so resolving one means
-//! opening it. That is the only I/O in this crate and it is the reason `brew-io` and `brew-parquet`
-//! are dependencies of it.
+//! External file-format table functions (`read_parquet`, `read_csv`, Hive partitioning) live in
+//! `brew-formats` above this crate so `brew-functions` stays completely free of I/O and file
+//! formats.
 
 #![forbid(unsafe_code)]
 
+pub mod aggregate;
+pub mod common;
 pub mod entrycatalog;
 pub mod evaluation;
-pub mod file;
 pub mod functioncatalog;
-pub mod hive;
 pub use brew_common::implicit;
+pub mod kernels;
+pub mod nested;
 pub mod pragmacatalog;
+pub mod regex;
+pub mod scalar;
 pub mod settingcatalog;
 pub mod signature;
 pub mod table;
 pub mod typecatalog;
+pub mod window;
 
-pub use brew_csv::{Given, Retype};
 pub use entrycatalog::{
     DUCKDB, canonical, column_fields, constraint_fields, database_fields, dependency_fields,
     index_fields, numeric_facts, schema_fields, sequence_fields, show_database_fields,
     show_expanded_fields, show_table_fields, table_fields, trigger_fields, view_fields,
 };
-pub use file::{
-    Footers, MAIN_FILE, TYPES_SET, content_files, csv_candidates, csv_columns, csv_fields,
-    csv_given, csv_types, files, is_file, is_pattern, json_text, open_csv, open_parquet,
-    parquet_bloom_excludes, parquet_footer, parquet_footers, parquet_outline, union_fields,
-};
 pub use functioncatalog::{
     CONSISTENT, FUNCTION_CATALOG, FUNCTION_SCHEMA, FunctionEntry, function_entries, function_fields,
 };
-pub use hive::{Extras, add_extras, extras, filename_column, hive_value, partitions};
 pub use pragmacatalog::{PRAGMAS, PragmaEntry, pragma_named};
 pub use settingcatalog::{
     Behaviour, GLOBAL, Kept, LOCAL, SETTINGS, SettingEntry, UNLISTED, UNSET, every_setting, kept,

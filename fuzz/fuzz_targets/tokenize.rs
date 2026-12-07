@@ -15,7 +15,7 @@
 
 use libfuzzer_sys::fuzz_target;
 
-#[path = "../../crates/brew-parser/tests/support/front_end.rs"]
+#[path = "../../crates/brew-parser-duckdb/tests/support/front_end.rs"]
 mod front_end;
 
 fuzz_target!(|data: &[u8]| {

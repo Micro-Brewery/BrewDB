@@ -120,7 +120,7 @@ const CODESETS: &[(&str, &str)] = &[
 
 /// The kind of locale that a check is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Category {
+pub enum Category {
     Collate,
     Ctype,
 }
@@ -148,7 +148,7 @@ fn environment(category: Category) -> String {
 
 /// `check_locale`: the name of the locale when the C library knows it, `None` when it does not.
 /// An empty name is the locale of the environment.
-pub(crate) fn check(category: Category, name: &str) -> Option<String> {
+pub fn check(category: Category, name: &str) -> Option<String> {
     let name = if name.is_empty() { environment(category) } else { name.to_owned() };
     let text = CString::new(name.as_str()).ok()?;
     // SAFETY: `text` is a valid C string for the whole call, and a locale that the call gives is
@@ -165,7 +165,7 @@ pub(crate) fn check(category: Category, name: &str) -> Option<String> {
 
 /// What `pg_get_encoding_from_locale` finds for a locale.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Codeset {
+pub enum Codeset {
     /// The locale works with any encoding: `C`, `POSIX`, or a locale that the C library does not
     /// know.
     Any,
@@ -177,7 +177,7 @@ pub(crate) enum Codeset {
 }
 
 /// `pg_get_encoding_from_locale`: the encoding that the `LC_CTYPE` locale needs.
-pub(crate) fn encoding(name: &str) -> Codeset {
+pub fn encoding(name: &str) -> Codeset {
     if name.eq_ignore_ascii_case("C") || name.eq_ignore_ascii_case("POSIX") {
         return Codeset::Encoding("SQL_ASCII");
     }
@@ -217,7 +217,7 @@ pub(crate) fn encoding(name: &str) -> Codeset {
 
 /// True for a locale that compares text as brew does, by bytes: `C`, `POSIX` and the `C.`
 /// locales such as `C.UTF-8`.
-pub(crate) fn bytewise(name: &str) -> bool {
+pub fn bytewise(name: &str) -> bool {
     name.eq_ignore_ascii_case("C")
         || name.eq_ignore_ascii_case("POSIX")
         || name.get(..2).is_some_and(|head| head.eq_ignore_ascii_case("C."))

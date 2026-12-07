@@ -25,9 +25,9 @@ use std::path::Path;
 use crate::sha256;
 
 /// Where the table goes, relative to the workspace root.
-const DEST: &str = "crates/brew-functions-scalar/src/graphemes/table.rs";
+const DEST: &str = "crates/brew-functions/src/scalar/graphemes/table.rs";
 /// Where the normalization tables go.
-const NORMALIZE_DEST: &str = "crates/brew-functions-scalar/src/normalize/table.rs";
+const NORMALIZE_DEST: &str = "crates/brew-functions/src/scalar/normalize/table.rs";
 /// The duckdb commit the pinned binary was built from, which the source has to come from.
 const COMMIT: &str = "cc7e7bac7f";
 

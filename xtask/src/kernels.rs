@@ -53,10 +53,10 @@ use std::hint::black_box;
 use std::path::Path;
 
 use brew_common::{Field, LogicalType, Value};
-use brew_exec::{Prepared, Schema, evaluate_all};
-use brew_functions_common::{Comparison, compare, fallback, selection};
-use brew_kernels::call;
-use brew_plan::{Plan, Project};
+use brew_exec_vectorized::{Prepared, Schema, evaluate_all};
+use brew_functions::common::{Comparison, compare, fallback, selection};
+use brew_functions::kernels::call;
+use brew_logical_planner::{Plan, Project};
 use brew_vector::{Chunk, Data, Selection, StringColumn, VECTOR_SIZE, Validity, Vector};
 
 use crate::timing::{Number, build_line, rebuild, shared_caveats, time};

@@ -7,7 +7,7 @@
 //! a generator that tests one binder. None of those can be answered by reading a statement, and all
 //! of them move when somebody edits the weights, so they belong in a tool rather than in a comment.
 //!
-//! The test module in `crates/brew-parser/src/generate.rs` asserts floors under two of these numbers
+//! The test module in `crates/brew-parser-duckdb/src/generate.rs` asserts floors under two of these numbers
 //! so they cannot quietly collapse. This prints them, over as many seeds as somebody asks for, and
 //! it is where the figures in `docs/specs/sql/duckdb/10-generation-and-fuzzing.md` section 10.2.1 came
 //! from.
@@ -31,7 +31,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use brew::generate::Generator;
-use brew_parser::parse_from;
+use brew_parser_duckdb::parse_from;
 
 use crate::timing::{build_line, percentile, rebuild};
 

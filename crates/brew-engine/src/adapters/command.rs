@@ -6,10 +6,14 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
-use brew_bind::{Bound, Parameters, Returns, Write, missing_relation};
+use brew_logical_planner::bind::{Bound, Parameters, Returns, Write, missing_relation};
 use brew_catalog::{Alteration, Catalog, DEFAULT_CATALOG, Entry, QualifiedName, View, same_name};
 use brew_common::{Cancel, Error, Field, LogicalType, Result, Session, SqlState, Value};
-use brew_parser::ast::{self, Ast};
+use brew_parser::ast;
+use brew_parser::statement::{
+    DeleteStatement, InsertStatement, SelectStatement, SqlStatement, StatementKind, TypeStatement,
+    UpdateStatement,
+};
 use brew_storage::WriteGuard;
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
@@ -62,21 +66,23 @@ impl Shared {
                 return Ok(answer);
             }
             let session = cancel.session(self.session());
-            let (ast, parse_ns) = timed(|| parse_statement(&session, sql))?;
-            if let Some(answer) = self.prepared_statement(&ast, sql, cancel) {
+            let (stmts, parse_ns) = timed(|| parse_client_statements(&session, sql))?;
+            if let Some(answer) = self.prepared_statement(&stmts, sql, cancel) {
                 return answer;
             }
             // A statement with its values written in takes the short ways of a prepared one, so an
             // update of one row by its key does not bind and plan a write of the whole table.
-            if ast.parameters().is_empty()
-                && let Some(answer) =
-                    crate::prepared::Short::written(&ast, session.semantics().identifier_compare())
-                        .run(self, crate::prepared::Given::Positional(&[]), sql, cancel)
+            if stmts.first().is_none_or(|stmt| stmt.parameters().is_empty())
+                && let Some(answer) = crate::prepared::Short::written(
+                    &stmts,
+                    session.semantics().identifier_compare(),
+                )
+                .run(self, crate::prepared::Given::Positional(&[]), sql, cancel)
             {
                 return answer;
             }
-            let parameters = plain_parameters(&session, &ast)?;
-            self.execute_ast(&ast, sql, &parameters, cancel, parse_ns)
+            let parameters = plain_parameters_for(&session, &stmts)?;
+            self.execute_statements(&stmts, sql, &parameters, cancel, parse_ns)
         })
     }
 }
@@ -117,43 +123,48 @@ impl Shared {
     /// a missing measurement: the parse happened once at `PREPARE` and charging it again to every
     /// execution would make a statement prepared once and run a thousand times report the same
     /// parse a thousand times.
-    pub(crate) fn execute_ast(
+    pub(crate) fn execute_statements(
         &self,
-        ast: &Ast,
+        stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
         cancel: &crate::query::Query<'_>,
         parse_ns: u64,
     ) -> Result<QueryResult> {
-        if let Some(&ast::Statement::Delete(at)) = ast.statements.first()
-            && let Some(options) = ast.inserts[at as usize].truncate
+        if let Some(delete) = stmts.first().and_then(|s| s.downcast_ref::<DeleteStatement>())
+            && let Some(options) = delete.truncate_options()
         {
-            return self.truncate(ast, options, sql, parameters, cancel);
+            return self.truncate(stmts, options, sql, parameters, cancel);
         }
-        if let [prelude @ .., _] = ast.statements.as_slice()
+        if let [prelude @ .., _] = stmts
             && !prelude.is_empty()
-            && prelude.iter().all(|&statement| pivot_type(ast, statement))
+            && prelude.iter().all(|statement| pivot_type(statement.as_ref()))
         {
             // A pivot that takes its values from the data, after the types it reads them from.
             let mut last = None;
-            for &statement in &ast.statements {
-                let mut step = ast.clone();
-                step.statements = vec![statement];
-                last = Some(self.execute_ast(&step, sql, parameters, cancel, parse_ns)?);
+            for statement in stmts {
+                last = Some(self.execute_statements(
+                    std::slice::from_ref(statement),
+                    sql,
+                    parameters,
+                    cancel,
+                    parse_ns,
+                )?);
             }
             return last.ok_or_else(|| Error::internal("a pivot with no statement"));
         }
-        let unwritten = unwritten_definitions(ast, parameters);
+        let unwritten = unwritten_definitions(stmts, parameters);
         if !unwritten.is_empty() {
-            return self.execute_written(ast, sql, parameters, cancel, parse_ns, &unwritten);
+            return self.execute_written(stmts, sql, parameters, cancel, parse_ns, &unwritten);
         }
         if self.inner.triggered.load(Ordering::Acquire)
-            && let Some(fired) = self.fired(ast)?
+            && let Some(fired) = self.fired(stmts)?
         {
-            return self
-                .atomically(|| self.run_triggered(ast, sql, parameters, cancel, parse_ns, fired));
+            return self.atomically(|| {
+                self.run_triggered(stmts, sql, parameters, cancel, parse_ns, fired)
+            });
         }
-        self.execute_unfired(ast, sql, parameters, cancel, parse_ns)
+        self.execute_unfired(stmts, sql, parameters, cancel, parse_ns)
     }
 }
 
@@ -169,7 +180,7 @@ impl Shared {
     /// transaction, so a rollback leaves it where the truncate put it.
     pub(crate) fn truncate(
         &self,
-        ast: &Ast,
+        stmts: &[Box<dyn SqlStatement>],
         options: ast::Truncate,
         sql: &str,
         parameters: &Parameters,
@@ -179,9 +190,10 @@ impl Shared {
         let mut notices = Vec::new();
         {
             let catalog = self.read();
-            for statement in &ast.statements {
-                let ast::Statement::Delete(at) = *statement else { continue };
-                let parts: Vec<&str> = ast.name(ast.inserts[at as usize].name).collect();
+            for statement in stmts {
+                let Some(delete) = statement.downcast_ref::<DeleteStatement>() else { continue };
+                let parts: Vec<&str> =
+                    delete.ast.name(delete.ast.inserts[delete.delete as usize].name).collect();
                 let name = catalog
                     .resolve(&parts)
                     .map_err(|missing| missing_relation(missing, &parts).unplaced())?;
@@ -244,8 +256,8 @@ impl Shared {
                     brew_parser::quoted(&name.schema),
                     brew_parser::quoted(&name.table)
                 );
-                let step = parse(&session, &delete)?;
-                last = Some(self.execute_ast(&step, sql, parameters, cancel, 0)?);
+                let step = parse_statements(&session, &delete)?;
+                last = Some(self.execute_statements(&step, sql, parameters, cancel, 0)?);
             }
             if options.restart {
                 let catalog = self.read();
@@ -277,7 +289,7 @@ impl Shared {
     /// [`Shared::execute_ast`] for a statement no trigger fires on, or the one a trigger fired on.
     pub(crate) fn execute_unfired(
         &self,
-        ast: &Ast,
+        stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
         cancel: &crate::query::Query<'_>,
@@ -286,7 +298,7 @@ impl Shared {
         let mut deadline = None;
         loop {
             self.conn.blocked.store(0, Ordering::Release);
-            let result = self.execute_once(ast, sql, parameters, cancel, parse_ns);
+            let result = self.execute_once(stmts, sql, parameters, cancel, parse_ns);
             self.keep_temporary(result.is_ok());
             let holder = self.conn.blocked.swap(0, Ordering::AcqRel);
             if result.is_ok() || holder == 0 {
@@ -315,14 +327,14 @@ impl Shared {
     /// undoes the rest.
     pub(crate) fn execute_written(
         &self,
-        ast: &Ast,
+        stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
         cancel: &crate::query::Query<'_>,
         parse_ns: u64,
         unwritten: &[u32],
     ) -> Result<QueryResult> {
-        self.atomically(|| self.run_written(ast, sql, parameters, cancel, parse_ns, unwritten))
+        self.atomically(|| self.run_written(stmts, sql, parameters, cancel, parse_ns, unwritten))
     }
 }
 
@@ -361,13 +373,20 @@ impl Shared {
     ///
     /// The refusals the pin makes of the statement because of a trigger on its table are made here,
     /// before anything runs, so they hold for a statement that would change no rows as well.
-    pub(crate) fn fired(&self, ast: &Ast) -> Result<Option<Vec<brew_catalog::Trigger>>> {
+    pub(crate) fn fired(
+        &self,
+        stmts: &[Box<dyn SqlStatement>],
+    ) -> Result<Option<Vec<brew_catalog::Trigger>>> {
         use brew_catalog::Event;
-        let (at, event) = match ast.statements.as_slice() {
-            [ast::Statement::Insert(at)] => (*at, Event::Insert),
-            [ast::Statement::Update(at)] => (*at, Event::Update),
-            [ast::Statement::Delete(at)] => (*at, Event::Delete),
-            _ => return Ok(None),
+        let [stmt] = stmts else { return Ok(None) };
+        let (ast, at, event) = if let Some(s) = stmt.downcast_ref::<InsertStatement>() {
+            (&s.ast, s.insert, Event::Insert)
+        } else if let Some(s) = stmt.downcast_ref::<UpdateStatement>() {
+            (&s.ast, s.update, Event::Update)
+        } else if let Some(s) = stmt.downcast_ref::<DeleteStatement>() {
+            (&s.ast, s.delete, Event::Delete)
+        } else {
+            return Ok(None);
         };
         let written = &ast.inserts[at as usize];
         let parts: Vec<&str> = ast.name(written.name).collect();
@@ -412,7 +431,7 @@ impl Shared {
         }
         for held in fired.iter().filter(|held| held.row) {
             if catalog.triggers_on(&held.writes).any(|next| next.row && next.event == held.does) {
-                return Err(brew_bind::cascading(held));
+                return Err(brew_logical_planner::bind::cascading(held));
             }
         }
         // Each side in the order of the names, which is the order the pin runs them in.
@@ -426,7 +445,7 @@ impl Shared {
     /// the statement, catching the rows it changed, then the `AFTER` ones with those rows.
     pub(crate) fn run_triggered(
         &self,
-        ast: &Ast,
+        stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
         cancel: &crate::query::Query<'_>,
@@ -434,14 +453,14 @@ impl Shared {
         fired: Vec<brew_catalog::Trigger>,
     ) -> Result<QueryResult> {
         let (before, after): (Vec<_>, Vec<_>) = fired.into_iter().partition(|held| held.before);
-        let mut caught = brew_bind::Caught::default();
+        let mut caught = brew_logical_planner::bind::Caught::default();
         for trigger in &before {
             self.fire(trigger, &caught, cancel)?;
         }
-        let capture = brew_bind::Capture::default();
+        let capture = brew_logical_planner::bind::Capture::default();
         let mut catching = parameters.clone();
         catching.catch_into(capture.clone());
-        let answer = self.execute_unfired(ast, sql, &catching, cancel, parse_ns)?;
+        let answer = self.execute_unfired(stmts, sql, &catching, cancel, parse_ns)?;
         caught = capture.take();
         for trigger in &after {
             self.fire(trigger, &caught, cancel)?;
@@ -456,11 +475,11 @@ impl Shared {
     pub(crate) fn fire(
         &self,
         trigger: &brew_catalog::Trigger,
-        caught: &brew_bind::Caught,
+        caught: &brew_logical_planner::bind::Caught,
         cancel: &crate::query::Query<'_>,
     ) -> Result<()> {
         let fields = self.read().table(&trigger.table)?.columns().to_vec();
-        let rows = |values: &[Vec<Value>]| brew_bind::Written {
+        let rows = |values: &[Vec<Value>]| brew_logical_planner::bind::Written {
             names: fields.iter().map(|field| field.name.clone()).collect(),
             types: fields.iter().map(|field| field.ty.clone()).collect(),
             rows: values.to_vec(),
@@ -484,8 +503,8 @@ impl Shared {
         if let Some(name) = &trigger.old_table {
             given.relate(name.clone(), rows(&caught.old));
         }
-        let body = parse(&cancel.session(self.session()), &trigger.fired)?;
-        self.execute_ast(&body, &trigger.fired, &given, &cancel.internal(), 0)?;
+        let body = parse_statements(&cancel.session(self.session()), &trigger.fired)?;
+        self.execute_statements(&body, &trigger.fired, &given, &cancel.internal(), 0)?;
         Ok(())
     }
 }
@@ -494,27 +513,41 @@ impl Shared {
     /// The part of [`Shared::execute_written`] that runs inside the transaction.
     pub(crate) fn run_written(
         &self,
-        ast: &Ast,
+        stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
         cancel: &crate::query::Query<'_>,
         parse_ns: u64,
         unwritten: &[u32],
     ) -> Result<QueryResult> {
+        let Some(ast) = stmts.first().and_then(|s| s.ast()) else {
+            return self.execute_statements(stmts, sql, parameters, cancel, parse_ns);
+        };
         let mut provided = parameters.clone();
         for &cte in unwritten {
             let Some(statement) = ast.cte(cte).dml else { continue };
-            let returning = match statement {
-                ast::Statement::Insert(at)
-                | ast::Statement::Update(at)
-                | ast::Statement::Delete(at) => ast.inserts[at as usize].returning.is_some(),
-                _ => false,
+            let step_stmt: Box<dyn SqlStatement> = match statement {
+                ast::Statement::Insert(insert) => {
+                    Box::new(InsertStatement { ast: Arc::new(ast.clone()), insert })
+                }
+                ast::Statement::Update(update) => {
+                    Box::new(UpdateStatement { ast: Arc::new(ast.clone()), update })
+                }
+                ast::Statement::Delete(delete) => {
+                    Box::new(DeleteStatement { ast: Arc::new(ast.clone()), delete })
+                }
+                _ => continue,
             };
-            let mut step = ast.clone();
-            step.statements = vec![statement];
-            let answer = self.execute_ast(&step, sql, &provided, &cancel.internal(), 0)?;
+            let returning = step_stmt.properties().returns_rows;
+            let answer = self.execute_statements(
+                std::slice::from_ref(&step_stmt),
+                sql,
+                &provided,
+                &cancel.internal(),
+                0,
+            )?;
             let written = if returning {
-                brew_bind::Written {
+                brew_logical_planner::bind::Written {
                     names: answer.names().to_vec(),
                     types: answer.types().to_vec(),
                     rows: answer.rows().collect(),
@@ -522,35 +555,35 @@ impl Shared {
                 }
             } else {
                 let changed = answer.changes().unwrap_or(0);
-                brew_bind::Written { rows: vec![Vec::new(); changed], ..Default::default() }
+                brew_logical_planner::bind::Written { rows: vec![Vec::new(); changed], ..Default::default() }
             };
             provided.write(cte, written);
         }
-        self.execute_ast(ast, sql, &provided, cancel, parse_ns)
+        self.execute_statements(stmts, sql, &provided, cancel, parse_ns)
     }
 }
 
 impl Shared {
-    /// [`Shared::execute_ast`] once, without waiting for a held row.
+    /// [`Shared::execute_statements`] once, without waiting for a held row.
     pub(crate) fn execute_once(
         &self,
-        ast: &Ast,
+        stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
         cancel: &crate::query::Query<'_>,
         parse_ns: u64,
     ) -> Result<QueryResult> {
-        if self.private_statement(ast) {
+        if self.private_statement(stmts) {
             return kept(sql, parse_ns, cancel, |noted| {
-                self.execute_mirrored(ast, sql, parameters, cancel, parse_ns, true, noted)
+                self.execute_mirrored(stmts, sql, parameters, cancel, parse_ns, true, noted)
             });
         }
-        if self.implicit_statement(ast) {
+        if self.implicit_statement(stmts) {
             // A transaction of its own, so the rows are found and changed on a copy of the
             // catalog without the writer lock, and only the commit waits for it.
             *self.open() = Some(Open::new(false));
             let result = kept(sql, parse_ns, cancel, |noted| {
-                self.execute_mirrored(ast, sql, parameters, cancel, parse_ns, true, noted)
+                self.execute_mirrored(stmts, sql, parameters, cancel, parse_ns, true, noted)
             });
             let closed = self.open().take();
             let writing = self.writing();
@@ -564,13 +597,13 @@ impl Shared {
             settled?;
             return Ok(result);
         }
-        if self.reading_statement(ast) {
+        if self.reading_statement(stmts) {
             // A query runs without the writer lock, as a caller's `query` does, so a long one
             // keeps no writer and no other query waiting on it. It settles only what it moved,
             // which is the counters of a `nextval`, because settling writes the catalog and so
             // waits for every query still reading it.
             let result = kept(sql, parse_ns, cancel, |noted| {
-                self.execute_mirrored(ast, sql, parameters, cancel, parse_ns, true, noted)
+                self.execute_mirrored(stmts, sql, parameters, cancel, parse_ns, true, noted)
             });
             let moved = self.read().sequences().any(|held| held.counter().moved());
             let settled = if moved { self.settle(self.writing()) } else { Ok(()) };
@@ -580,7 +613,7 @@ impl Shared {
         }
         let writing = self.writing();
         let result = kept(sql, parse_ns, cancel, |noted| {
-            self.execute_mirrored(ast, sql, parameters, cancel, parse_ns, true, noted)
+            self.execute_mirrored(stmts, sql, parameters, cancel, parse_ns, true, noted)
         });
         let settled = self.settle(writing);
         let result = result?;
@@ -590,11 +623,11 @@ impl Shared {
 }
 
 impl Shared {
-    /// [`Shared::execute_ast`], asking for mirrors the way [`Shared::query_mirrored`] does.
+    /// [`Shared::execute_statements`], asking for mirrors the way [`Shared::query_mirrored`] does.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_mirrored(
         &self,
-        ast: &Ast,
+        stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
         cancel: &crate::query::Query<'_>,
@@ -602,9 +635,10 @@ impl Shared {
         mirror: bool,
         noted: &mut Noted,
     ) -> Result<QueryResult> {
-        if matches!(ast.statements.as_slice(), [ast::Statement::Query(_)]) {
-            return self.read_mirrored(ast, sql, parameters, cancel, parse_ns, mirror, noted);
+        if matches!(stmts, [stmt] if stmt.kind() == StatementKind::Select) {
+            return self.read_mirrored(stmts, sql, parameters, cancel, parse_ns, mirror, noted);
         }
+        let stmt = single_statement(stmts)?;
         let seams = self.seams(sql)?;
         let mut catalog = self.write();
         let context = self.optimizer(&catalog)?;
@@ -622,9 +656,9 @@ impl Shared {
                 return Ok(Bound::Query(plan));
             }
             if outlined {
-                self.bind_outlined(ast, &catalog, parameters, &session)
+                self.bind_sql_statement_outlined(stmt, &catalog, parameters, &session)
             } else {
-                self.bind_statement(ast, &catalog, parameters, &session)
+                self.bind_sql_statement(stmt, &catalog, parameters, &session)
             }
         })?;
         noted.bind_ns = bind_ns;
@@ -635,7 +669,9 @@ impl Shared {
                 drop(bound);
                 drop(catalog);
                 self.mirror(&wanted);
-                return self.execute_mirrored(ast, sql, parameters, cancel, parse_ns, false, noted);
+                return self.execute_mirrored(
+                    stmts, sql, parameters, cancel, parse_ns, false, noted,
+                );
             }
         }
         if let (Some(kept), Bound::Query(plan)) = (kept, &mut bound) {
@@ -692,8 +728,8 @@ impl Shared {
                 let catalog = WriteGuard::downgrade(catalog);
                 let (optimize_ns, rewrite_ns) = optimized(&mut plan, &context)?;
                 if parameters.is_empty() {
-                    self.remember_native_aggregate(sql, ast, &plan, &catalog);
-                    self.remember_simple(sql, ast, &plan, &catalog, &session);
+                    self.remember_native_aggregate(sql, stmt, &plan, &catalog);
+                    self.remember_simple(sql, stmt, &plan, &catalog, &session);
                 }
                 let budget = self.budget();
                 let under = Under::new(budget, context.facts(), &seams, &session, Rows::ForACaller)
@@ -714,7 +750,7 @@ impl Shared {
                 if codegen {
                     return explained_codegen(&plan, &catalog, cancel, self.qc_options());
                 }
-                let seams = brew_optimizer::explain::Seams::new(&seams, brew_exec::registries());
+                let seams = brew_logical_planner::optimizer::explain::Seams::new(&seams, brew_exec_vectorized::registries());
                 explaining(
                     &plan,
                     &catalog,
@@ -950,7 +986,7 @@ impl Shared {
                     let alone = fresh && !path.exists() && catalog.stored_tables().count() == 0;
                     if fresh && (alone || appendable(path, &catalog, &create.name)?) {
                         let plan = create.source.as_mut().expect("a source, asked for above");
-                        brew_optimizer::optimize_with(plan, &context)?;
+                        brew_logical_planner::optimizer::optimize_with(plan, &context)?;
                         let table = create.name.table.clone();
                         let fields = create.columns.clone();
                         // No declaration to carry. The table is being created by this statement, so
@@ -985,7 +1021,7 @@ impl Shared {
                             let _ = told.send(());
                         }
                         cancel.note(plan, &reading);
-                        let query = brew_exec::build_measured_into(
+                        let query = brew_exec_vectorized::build_measured_into(
                             plan,
                             &reading,
                             cancel,
@@ -997,10 +1033,10 @@ impl Shared {
                         query.run_loading(cancel, &self.inner.pool)?;
                         drop(query);
                         drop(reading);
-                        let reader = brew_native::Catalog::open(path)?.table(&table)?;
+                        let reader = brew_storage_native::Catalog::open(path)?.table(&table)?;
                         let mut catalog = self.write();
                         catalog.create_table(create.name.clone(), create.columns)?;
-                        catalog.table_mut(&create.name)?.commit_native(reader)?;
+                        catalog.table_mut(&create.name)?.commit_native(Arc::new(reader))?;
                         let written = catalog.table(&create.name)?.rows().len();
                         return QueryResult::created(Some(written));
                     }
@@ -1113,7 +1149,7 @@ impl Shared {
                             if value.is_null() {
                                 continue;
                             }
-                            let text = match brew_functions_common::cast::cast_value(
+                            let text = match brew_functions::common::cast::cast_value(
                                 &value,
                                 &LogicalType::Varchar,
                                 false,
@@ -1293,7 +1329,7 @@ impl Shared {
                             )?
                         });
                         cancel.note(&insert.source, &catalog);
-                        let query = brew_exec::build_measured_into(
+                        let query = brew_exec_vectorized::build_measured_into(
                             &insert.source,
                             &catalog,
                             cancel,
@@ -1317,9 +1353,9 @@ impl Shared {
                                 // By name out of the file's catalog rather than as the one table
                                 // in the file, because after an append it is not the one table in
                                 // the file.
-                                let reader = brew_native::Catalog::open(path)?.table(&table)?;
+                                let reader = brew_storage_native::Catalog::open(path)?.table(&table)?;
                                 let added = reader.table().rows();
-                                catalog.table_mut(&insert.name)?.commit_native(reader)?;
+                                catalog.table_mut(&insert.name)?.commit_native(Arc::new(reader))?;
                                 // The rows are in the file already. What is left is a file the
                                 // sink may have written without an anchor, which the checkpoint
                                 // puts back, and which costs a new catalog and nothing else.
@@ -1578,7 +1614,7 @@ impl Shared {
                 let held = catalog.table_mut(&insert.name)?.stand_in(written, workers)?;
                 let answer = (|| {
                     let context = self.optimizer(&catalog)?;
-                    brew_optimizer::optimize_with(&mut returning, &context)?;
+                    brew_logical_planner::optimizer::optimize_with(&mut returning, &context)?;
                     let under = Under::new(
                         self.budget(),
                         context.facts(),
@@ -1665,7 +1701,7 @@ impl Shared {
         }
         let session = self.session();
         if let Some(mut checks) =
-            brew_bind::bind_checks(&catalog, &Parameters::default(), &session, name)?
+            brew_logical_planner::bind::bind_checks(&catalog, &Parameters::default(), &session, name)?
         {
             let seams = self.inner.settings.seams();
             let scope = self.scope("", Cancel::new());
@@ -1705,9 +1741,9 @@ impl Shared {
         &self,
         sql: &str,
         catalog: &mut Catalog,
-        (cancel, seams, session): (&crate::query::Query<'_>, &brew_seam::Settings, &Session),
+        (cancel, seams, session): (&crate::query::Query<'_>, &brew_common::seam::Settings, &Session),
         name: &QualifiedName,
-        checks: &mut brew_bind::Checks,
+        checks: &mut brew_logical_planner::bind::Checks,
         rows: &[Chunk],
     ) -> Result<()> {
         if rows.iter().all(|chunk| chunk.is_empty()) {
@@ -1717,7 +1753,7 @@ impl Shared {
         let before = catalog.table_mut(name)?.stand_in(rows.to_vec(), workers)?;
         let answer = (|| {
             let context = self.optimizer(catalog)?;
-            brew_optimizer::optimize_with(&mut checks.plan, &context)?;
+            brew_logical_planner::optimizer::optimize_with(&mut checks.plan, &context)?;
             let under =
                 Under::new(self.budget(), context.facts(), seams, session, Rows::ForACaller);
             run(sql, &checks.plan, catalog, &cancel.internal(), under)
@@ -1749,9 +1785,9 @@ impl Shared {
         &self,
         sql: &str,
         catalog: &mut Catalog,
-        (cancel, seams, session): (&crate::query::Query<'_>, &brew_seam::Settings, &Session),
+        (cancel, seams, session): (&crate::query::Query<'_>, &brew_common::seam::Settings, &Session),
         name: &QualifiedName,
-        (conflict, checks): (brew_bind::Conflict, Option<&mut brew_bind::Checks>),
+        (conflict, checks): (brew_logical_planner::bind::Conflict, Option<&mut brew_logical_planner::bind::Checks>),
         chunks: Vec<Chunk>,
     ) -> Result<(usize, Vec<Chunk>)> {
         let workers = self.inner.pool.threads();
@@ -1778,8 +1814,8 @@ impl Shared {
         }
         let mut updated = Vec::new();
         match conflict.action {
-            brew_bind::ConflictAction::Nothing => {}
-            brew_bind::ConflictAction::Replace(columns) => {
+            brew_logical_planner::bind::ConflictAction::Nothing => {}
+            brew_logical_planner::bind::ConflictAction::Replace(columns) => {
                 for (at, row) in clashes {
                     for &column in &columns {
                         held[at][column] = row[column].clone();
@@ -1787,7 +1823,7 @@ impl Shared {
                     updated.push(at);
                 }
             }
-            brew_bind::ConflictAction::Update { columns, mut plan, generate }
+            brew_logical_planner::bind::ConflictAction::Update { columns, mut plan, generate }
                 if !clashes.is_empty() =>
             {
                 let matched: Vec<Vec<Value>> =
@@ -1805,7 +1841,7 @@ impl Shared {
                     let before = catalog.table_mut(name)?.stand_in(rows, workers)?;
                     let answer = (|| {
                         let context = self.optimizer(catalog)?;
-                        brew_optimizer::optimize_with(&mut plan, &context)?;
+                        brew_logical_planner::optimizer::optimize_with(&mut plan, &context)?;
                         let under = Under::new(
                             self.budget(),
                             context.facts(),
@@ -1836,7 +1872,7 @@ impl Shared {
                     let before = catalog.table_mut(name)?.stand_in(rows, workers)?;
                     let answer = (|| {
                         let context = self.optimizer(catalog)?;
-                        brew_optimizer::optimize_with(&mut generate, &context)?;
+                        brew_logical_planner::optimizer::optimize_with(&mut generate, &context)?;
                         let under = Under::new(
                             self.budget(),
                             context.facts(),
@@ -1853,7 +1889,7 @@ impl Shared {
                     }
                 }
             }
-            brew_bind::ConflictAction::Update { .. } => {}
+            brew_logical_planner::bind::ConflictAction::Update { .. } => {}
         }
         let count = updated.len() + added.len();
         let mut written: Vec<Vec<Value>> = updated.iter().map(|&at| held[at].clone()).collect();
@@ -1878,7 +1914,7 @@ impl Shared {
 ///
 /// There is nothing to run. The body was bound by the binder to check that it can be, and what is
 /// kept is the text, so this is the two modifiers and a catalog call.
-pub(crate) fn create_view(create: brew_bind::CreateView, catalog: &mut Catalog) -> Result<()> {
+pub(crate) fn create_view(create: brew_logical_planner::bind::CreateView, catalog: &mut Catalog) -> Result<()> {
     if create.if_not_exists && catalog.entry(&create.name).is_ok() {
         return Ok(());
     }
@@ -1899,12 +1935,12 @@ pub(crate) fn create_view(create: brew_bind::CreateView, catalog: &mut Catalog) 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_table(
     sql: &str,
-    mut create: brew_bind::CreateTable,
+    mut create: brew_logical_planner::bind::CreateTable,
     catalog: &mut Catalog,
     cancel: &crate::query::Query<'_>,
     budget: Budget<'_>,
-    context: &brew_optimizer::pass::Context,
-    seams: &brew_seam::Settings,
+    context: &brew_logical_planner::optimizer::pass::Context,
+    seams: &brew_common::seam::Settings,
     session: &Session,
 ) -> Result<Option<usize>> {
     if create.if_not_exists && catalog.entry(&create.name).is_ok() {
@@ -1930,7 +1966,7 @@ pub(crate) fn create_table(
     // t` reads the table it is about to replace rather than the empty new one.
     let rows = match &mut create.source {
         Some(plan) => {
-            brew_optimizer::optimize_with(plan, context)?;
+            brew_logical_planner::optimizer::optimize_with(plan, context)?;
             let under = Under::new(budget, context.facts(), seams, session, Rows::ForATable);
             Some(run(sql, plan, catalog, cancel, under)?)
         }
@@ -2006,9 +2042,10 @@ pub(crate) fn writes_in_with(sql: &str) -> bool {
 
 /// Whether a statement is one of the types the parser writes in front of a pivot that takes its
 /// values from the data, which hold those values as their labels.
-pub(crate) fn pivot_type(ast: &Ast, statement: ast::Statement) -> bool {
-    matches!(statement, ast::Statement::Type(at)
-        if ast.name_text(ast.types[at as usize].name).starts_with("__pivot_enum_"))
+pub(crate) fn pivot_type(statement: &dyn SqlStatement) -> bool {
+    statement.downcast_ref::<TypeStatement>().is_some_and(|ty| {
+        ty.ast.name_text(ty.ast.types[ty.user_type as usize].name).starts_with("__pivot_enum_")
+    })
 }
 
 /// Whether a statement may pivot, which needs the path that may write, since a pivot that takes its
@@ -2017,19 +2054,23 @@ pub(crate) fn mentions_pivot(sql: &str) -> bool {
     sql.to_ascii_lowercase().contains("pivot")
 }
 
-/// The data changing `WITH` definitions of the statement in `ast` that have not run yet, in the
+/// The data changing `WITH` definitions of `stmts` that have not run yet, in the
 /// order they were written, which is the order they run in.
-///
-/// A statement's own definitions are on its query, and on the source of a written statement, which
-/// carries every definition the statement's `WITH` holds.
-pub(crate) fn unwritten_definitions(ast: &Ast, parameters: &Parameters) -> Vec<u32> {
-    let [statement] = ast.statements.as_slice() else { return Vec::new() };
-    let query = match *statement {
-        ast::Statement::Query(query) => query,
-        ast::Statement::Insert(at) | ast::Statement::Update(at) | ast::Statement::Delete(at) => {
-            ast.inserts[at as usize].source
-        }
-        _ => return Vec::new(),
+pub(crate) fn unwritten_definitions(
+    stmts: &[Box<dyn SqlStatement>],
+    parameters: &Parameters,
+) -> Vec<u32> {
+    let [statement] = stmts else { return Vec::new() };
+    let (ast, query) = if let Some(s) = statement.downcast_ref::<SelectStatement>() {
+        (&s.ast, s.query)
+    } else if let Some(s) = statement.downcast_ref::<InsertStatement>() {
+        (&s.ast, s.ast.inserts[s.insert as usize].source)
+    } else if let Some(s) = statement.downcast_ref::<UpdateStatement>() {
+        (&s.ast, s.ast.inserts[s.update as usize].source)
+    } else if let Some(s) = statement.downcast_ref::<DeleteStatement>() {
+        (&s.ast, s.ast.inserts[s.delete as usize].source)
+    } else {
+        return Vec::new();
     };
     // `INSERT ... DEFAULT VALUES` has no source.
     if query == brew_parser::NONE {

@@ -15,12 +15,9 @@ readme.workspace = true
 [dependencies]
 brew-common.workspace = true
 brew-vector.workspace = true
-brew-encoding.workspace = true
-brew-index.workspace = true
+brew-expr.workspace = true
 brew-storage.workspace = true
-brew-txn.workspace = true
 brew-functions.workspace = true
-brew-native.workspace = true
 brew-parser.workspace = true
 brew-pgtypes.workspace = true
 

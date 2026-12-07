@@ -7,7 +7,7 @@
 //!
 //! # What it is measuring, and why the answer is two tables
 //!
-//! `brew_encoding::string::encode` and `brew_encoding::integer::encode` are exhaustive choosers.
+//! `brew_vector::encoding::string::encode` and `brew_vector::encoding::integer::encode` are exhaustive choosers.
 //! They encode every candidate that applies, in full, and keep whichever came out smallest, and the
 //! candidates that build a dictionary or a front coded chain go back through the same chooser on
 //! their own output. So the cost of encoding a chunk is not the cost of the encoding that wins. It
@@ -40,8 +40,8 @@ use std::time::Instant;
 
 use brew::Database;
 use brew_common::{LogicalType, Value};
-use brew_encoding::chooser::{Chooser, EXHAUSTIVE, Sampled};
-use brew_encoding::{integer, string};
+use brew_vector::encoding::chooser::{Chooser, EXHAUSTIVE, Sampled};
+use brew_vector::encoding::{integer, string};
 
 use crate::timing::{build_line, percentile, rebuild};
 

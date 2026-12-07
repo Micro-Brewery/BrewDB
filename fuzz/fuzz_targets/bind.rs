@@ -32,7 +32,7 @@ use brew_parser::ast::{
     self, Ast, CaseArm, ColumnDef, Distinct, Expr, ExprRef, LiteralKind, Nulls, Order, OrderItem,
     Query, QueryBody, QueryRef, Select, SelectRef, Slice, Source, SourceRef, StrRef, Target,
 };
-use brew_parser::matcher::NONE;
+use brew_parser::NONE;
 
 /// The catalog every input binds against.
 ///

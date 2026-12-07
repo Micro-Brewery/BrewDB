@@ -9,31 +9,32 @@ A query arrives as text or as a prepared plan. The parser produces an AST, the b
 ## 4.2 Layers
 
 ```
-  brew-cli   brew-c-api   brew-python   (clients)
-       \         |          /
-        \        |         /
-         brew  (embedding API, connections, prepared statements)
-           |
-     brew-engine  (scheduler, pipelines, operators)
-       /       \
-brew-plan     brew-exec-jit
-  |    \           |
-  |   brew-optimizer   brew-codegen
-  |      |
-brew-bind  ---- brew-catalog
-  |
-brew-parser
-       \
-     brew-vector  (vectors, validity, selection, encoded views)
-       |
-     brew-storage (row groups, blocks, buffer manager, WAL)
-       |
-     brew-io      (files, io_uring, direct I/O, object stores)
-       |
-     brew-common  (types, values, errors, arena, allocator)
+  brew-cli    brew-ffi    brew-protocol-pg (brew-server binary)
+       \          |              |
+        \         |         brew-server (protocol-agnostic host)
+         \        |        /
+          brew  (embedding API, connections, prepared statements)
+            |
+      brew-engine  (database, sessions, backend coordination)
+        /                      \
+brew-exec-vectorized     brew-exec-compiled   (equal sibling backends, rank 13)
+        \                      /
+         brew-physical-planner  (plan/, planner/, operators/, expr/)
+                   |
+         brew-logical-planner   (plan/, bind/, optimizer/)
+        /          |          \
+brew-catalog  brew-storage-native  brew-formats   (equal siblings, rank 4)
+        \          |          /
+brew-pipeline  brew-functions  brew-storage       (rank 3)
+        |          |          |
+brew-parser-pg  brew-parser-duckdb  brew-pgtypes  brew-expr
+        \          |          /
+      brew-parser  brew-vector  brew-io  brew-pgwire
+                   |
+               brew-common  (types, values, errors, metrics, seam)
 ```
 
-Document 18 gives the exact crate list, the dependency rules and the stability tiers. Two rules matter here. Dependencies point downward only, enforced in CI by a graph check rather than by convention. And `brew-vector` is the widest interface in the system, so it is specified in document 07 before any operator is written and changed by RFC afterwards.
+Document 18 gives the exact 25-crate list, the dependency rules and the stability tiers. Two rules matter here. Dependencies point downward only, enforced in CI by `cargo xtask layers` rather than by convention. And `brew-vector` is the widest interface in the system, so it is specified in document 07 before any operator is written and changed by RFC afterwards.
 
 ## 4.3 The unit of data
 

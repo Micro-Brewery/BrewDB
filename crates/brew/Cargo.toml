@@ -13,20 +13,18 @@ categories.workspace = true
 readme.workspace = true
 
 [dependencies]
-brew-functions-common.workspace = true
+brew-functions.workspace = true
 brew-expr.workspace = true
 brew-engine.workspace = true
 brew-common.workspace = true
 brew-catalog.workspace = true
 brew-parser.workspace = true
-brew-seam.workspace = true
-brew-optimizer.workspace = true
-brew-qc.workspace = true
+brew-parser-duckdb.workspace = true
+brew-logical-planner.workspace = true
+brew-exec-compiled.workspace = true
 brew-vector.workspace = true
-brew-kernels.workspace = true
-brew-metrics.workspace = true
-brew-native.workspace = true
-brew-arrow.workspace = true
+brew-storage-native.workspace = true
+brew-formats.workspace = true
 
 [features]
 default = []
@@ -34,15 +32,14 @@ default = []
 qc-clif = ["brew-engine/qc-clif"]
 
 [dev-dependencies]
-brew-bind.workspace = true
-brew-plan.workspace = true
-brew-exec.workspace = true
+brew-logical-planner.workspace = true
+brew-exec-vectorized.workspace = true
 
-brew-csv.workspace = true
+brew-formats.workspace = true
 brew-functions.workspace = true
-brew-graph.workspace = true
+brew-storage-native.workspace = true
 brew-io.workspace = true
-brew-txn.workspace = true
+brew-storage.workspace = true
 
 [lints]
 workspace = true

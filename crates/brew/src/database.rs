@@ -121,7 +121,7 @@ impl Database {
     /// pipeline to the next, over this database's life, which only `SET qc_switch` makes them do.
     /// The tier differential reads it to know its switches landed inside live state.
     #[must_use]
-    pub fn tier_switches(&self) -> brew_qc::Switches {
+    pub fn tier_switches(&self) -> brew_exec_compiled::Switches {
         self.engine.tier_switches()
     }
 
@@ -151,7 +151,7 @@ impl Database {
     /// is a `SET` the shell runs before anything else, and a per query hint is this with the
     /// query's own pins laid on top, which is [`Database::seams_for`].
     #[must_use]
-    pub fn seams(&self) -> brew_seam::Settings {
+    pub fn seams(&self) -> brew_common::seam::Settings {
         self.engine.seams()
     }
 
@@ -165,7 +165,7 @@ impl Database {
     /// # Errors
     ///
     /// A parse error, and everything a hint naming a seam nobody has raises.
-    pub fn seams_for(&self, sql: &str) -> Result<brew_seam::Settings> {
+    pub fn seams_for(&self, sql: &str) -> Result<brew_common::seam::Settings> {
         self.engine.seams_for(sql)
     }
 
@@ -384,7 +384,7 @@ impl Database {
     ///
     /// The same plan `EXPLAIN` prints, without the estimates and as a `String` rather than a result
     /// set, which is what the plan tests and the optimizer work read. The text round trips:
-    /// `brew_plan::Plan::parse` of this string gives back the plan it was printed from, and that is
+    /// `brew_logical_planner::Plan::parse` of this string gives back the plan it was printed from, and that is
     /// why the estimates are not on it.
     ///
     /// # Errors

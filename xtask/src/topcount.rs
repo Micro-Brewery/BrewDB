@@ -22,7 +22,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use brew_io::{File, Filesystem, OpenMode, RealFilesystem};
-use brew_parquet::Reader;
+use brew_formats::parquet::Reader;
 
 /// How many counters the first pass keeps, unless `--buckets` says otherwise.
 const BUCKETS: usize = 1 << 24;

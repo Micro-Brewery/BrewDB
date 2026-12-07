@@ -31,12 +31,12 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::rc::Rc;
 
-use brew_bind::{CopyTo, Existing, NamePiece};
+use brew_logical_planner::bind::{CopyTo, Existing, NamePiece};
 use brew_common::{Error, Field, LogicalType, Memory, Result, SessionTimeZone, Value};
-use brew_compress::Codec;
-use brew_functions_common::cast::{cast_in_time_zone, cast_value};
-use brew_functions_common::compare::order_with_nulls;
-use brew_kernels::strftime::Format;
+use brew_vector::compress::Codec;
+use brew_functions::common::cast::{cast_in_time_zone, cast_value};
+use brew_functions::common::compare::order_with_nulls;
+use brew_functions::kernels::strftime::Format;
 use brew_vector::{Chunk, Vector};
 
 use crate::QueryResult;
@@ -54,7 +54,7 @@ pub(crate) struct Wrote {
     /// How many bytes a Parquet file's footer metadata takes, and 0 for the other formats.
     pub(crate) footer: u64,
     /// For a Parquet file, what each column holds.
-    pub(crate) columns: Vec<brew_parquet::ColumnStatistics>,
+    pub(crate) columns: Vec<brew_formats::parquet::ColumnStatistics>,
     /// For a Parquet file, how many row groups it has.
     pub(crate) row_groups: usize,
     /// The partition columns and their values cast to VARCHAR, for a partitioned `COPY`.
@@ -578,7 +578,7 @@ fn file_name(pattern: &[NamePiece], number: usize, context: FileNames<'_>) -> Re
             NamePiece::Offset => out.push_str(&number.to_string()),
             NamePiece::Uuid | NamePiece::Uuid7 => {
                 let kind = if *piece == NamePiece::Uuid { "uuidv4" } else { "uuidv7" };
-                let drawn = brew_kernels::drawn(context.random, kind, 1)?;
+                let drawn = brew_functions::kernels::drawn(context.random, kind, 1)?;
                 let value = drawn.try_value_at(0)?;
                 out.push_str(&text(&value, &LogicalType::Uuid, zone)?.unwrap_or_default());
             }
@@ -612,7 +612,7 @@ enum Body {
         moments: Moments,
     },
     Parquet {
-        writer: Box<brew_parquet::Writer<Counted>>,
+        writer: Box<brew_formats::parquet::Writer<Counted>>,
         /// The type each column is cast to before it is stored.
         stored: Vec<LogicalType>,
         /// The chunks of the row group not written yet, and how many rows they hold.
@@ -659,7 +659,7 @@ impl<'a> Sink<'a> {
             let mut fields = Vec::with_capacity(types.len());
             for (name, ty) in names.iter().zip(types) {
                 fields.push(Field::new(name.clone(), ty.clone()));
-                stored.push(brew_parquet::storage(ty)?);
+                stored.push(brew_formats::parquet::storage(ty)?);
             }
             let codec = match copy.compression.as_str() {
                 "snappy" => Codec::Snappy,
@@ -669,9 +669,9 @@ impl<'a> Sink<'a> {
                 "zstd" => Codec::Zstd,
                 _ => Codec::Uncompressed,
             };
-            let mut writer = brew_parquet::Writer::new(out, &fields, codec, CREATED_BY)?;
+            let mut writer = brew_formats::parquet::Writer::new(out, &fields, codec, CREATED_BY)?;
             writer.set_key_values(copy.kv_metadata.clone());
-            writer.set_limits(brew_parquet::Limits {
+            writer.set_limits(brew_formats::parquet::Limits {
                 dictionary: copy.dictionary_size_limit,
                 string_dictionary: copy.string_dictionary_page_size_limit,
                 data_page: copy.data_page_size_limit,

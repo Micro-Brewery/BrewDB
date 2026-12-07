@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use brew_catalog::Catalog;
 use brew_common::{Cancel, Session};
-use brew_execution_common::{Budget, Execution};
-use brew_plan::Plan;
+use brew_pipeline::{Budget, Execution};
+use brew_logical_planner::Plan;
 
 use crate::database::Shared;
 use crate::serial::Reads;
@@ -28,7 +28,7 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 impl Shared {
     pub(crate) fn scope<'a>(&'a self, sql: &'a str, cancel: Cancel) -> Query<'a> {
         let statement = self.conn.received.load(Ordering::Acquire);
-        let statement = if statement == 0 { brew_bind::micros_now() } else { statement };
+        let statement = if statement == 0 { brew_logical_planner::bind::micros_now() } else { statement };
         let transaction = self.conn.begun.load(Ordering::Acquire);
         let query_id = NEXT.fetch_add(1, Ordering::Relaxed);
         Query {
@@ -56,8 +56,8 @@ impl Query<'_> {
         }
     }
 
-    pub(crate) fn document(&self, sql: &str) -> brew_metrics::Document {
-        let mut document = brew_metrics::Document::new(sql);
+    pub(crate) fn document(&self, sql: &str) -> brew_common::metrics::Document {
+        let mut document = brew_common::metrics::Document::new(sql);
         document.query.query_id = Some(self.query_id);
         document
     }
@@ -173,8 +173,10 @@ mod tests {
         let prepared = db.prepare("INSERT INTO cancelled VALUES (?)").expect("prepares");
         let scope = db.shared.scope(prepared.sql(), Cancel::after(Duration::ZERO));
         let given = [Value::BigInt(1)];
-        let ast = brew_parser::parse_ast(prepared.sql()).expect("parses");
-        let short = crate::prepared::Short::of(&ast, Default::default());
+        let stmts = brew_parser::statement::from_ast(
+            brew_parser_duckdb::parse_ast(prepared.sql()).expect("parses"),
+        );
+        let short = crate::prepared::Short::of(&stmts, Default::default());
         let failed = short
             .run(&db.shared, crate::prepared::Given::Positional(&given), prepared.sql(), &scope)
             .expect("shortcut")
@@ -193,7 +195,7 @@ mod tests {
             db.execute("PREPARE scoped AS SELECT $1::BIGINT + 100239").expect("names");
             let result = db.execute("EXECUTE scoped(4)").expect("executes");
             let query_id = result.metrics().expect("metrics").query.query_id.expect("identity");
-            let rows = brew_metrics::recent_statements();
+            let rows = brew_common::metrics::recent_statements();
             let nested: Vec<_> = rows.iter().filter(|row| row.query_id == Some(query_id)).collect();
             assert!(nested.len() >= 2, "parameter expression and prepared query share identity");
             let next = db.query("SELECT 100239").expect("next");

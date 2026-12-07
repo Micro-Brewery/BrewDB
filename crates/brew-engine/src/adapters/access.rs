@@ -1,14 +1,14 @@
 //! Transitional access implementation; see README.md for removal owners.
 
-use brew_plan as logical;
+use brew_logical_planner as logical;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use brew_bind::{Bound, Parameters, Placeholders, Write};
+use brew_logical_planner::bind::{Bound, Parameters, Placeholders, Write};
 use brew_catalog::{Catalog, DEFAULT_CATALOG, DETACHED, Entry, QualifiedName};
 use brew_common::{DeclaredType, Error, LogicalType, Memory, Origin, Result, Session, Value};
-use brew_parser::ast::{self, Ast};
-use brew_plan::{NodeRef, Plan};
+use brew_parser::statement::{SqlStatement, StatementKind};
+use brew_logical_planner::{NodeRef, Plan};
 use brew_vector::{Chunk, Vector};
 
 use crate::journal::Journal;
@@ -173,7 +173,7 @@ impl Shared {
                         if *ty == LogicalType::BigInt {
                             next
                         } else {
-                            brew_functions_common::cast::cast_value(&next, ty, false)?
+                            brew_functions::common::cast::cast_value(&next, ty, false)?
                         }
                     }
                     Fill::Now => {
@@ -575,7 +575,7 @@ impl Shared {
             } else if value.is_null() || value.is_of(ty) {
                 Some(value)
             } else if widens(&value.logical_type(), ty) {
-                brew_functions_common::cast::cast_value(&value, ty, false).ok()
+                brew_functions::common::cast::cast_value(&value, ty, false).ok()
             } else {
                 None
             }
@@ -766,7 +766,7 @@ impl Shared {
                     } else if value.is_null() || value.is_of(ty) {
                         value
                     } else if widens(&value.logical_type(), ty) {
-                        brew_functions_common::cast::cast_value(&value, ty, false).ok()?
+                        brew_functions::common::cast::cast_value(&value, ty, false).ok()?
                     } else {
                         return None;
                     }
@@ -922,23 +922,24 @@ impl Shared {
     /// `now()` or `current_schema()`.
     pub(crate) fn result_types(
         &self,
-        ast: &Ast,
+        stmts: &[Box<dyn SqlStatement>],
         names: &[String],
         session: &Session,
     ) -> Option<Vec<LogicalType>> {
+        let [stmt] = stmts else { return None };
         if !matches!(
-            ast.statements.as_slice(),
-            [ast::Statement::Query(_)
-                | ast::Statement::Insert(_)
-                | ast::Statement::Update(_)
-                | ast::Statement::Delete(_)]
+            stmt.kind(),
+            StatementKind::Select
+                | StatementKind::Insert
+                | StatementKind::Update
+                | StatementKind::Delete
         ) {
             return None;
         }
         let placeholders =
             Placeholders::new(names.iter().map(|name| (name.clone(), None)).collect());
         let parameters = Parameters::describing(placeholders.clone());
-        let bound = self.bind_statement(ast, &self.read(), &parameters, session).ok()?;
+        let bound = self.bind_sql_statement(stmt.as_ref(), &self.read(), &parameters, session).ok()?;
         let reads = |plan: &Plan| {
             (0..plan.node_count())
                 .filter_map(|at| NodeRef::try_from(at).ok())
@@ -1078,7 +1079,7 @@ pub(crate) fn typed_row(
         } else if value.is_of(ty) {
             value
         } else if widens(&value.logical_type(), ty) {
-            brew_functions_common::cast::cast_value(&value, ty, false).ok()?
+            brew_functions::common::cast::cast_value(&value, ty, false).ok()?
         } else {
             return None;
         };
@@ -1274,7 +1275,7 @@ pub(crate) fn fill_of(
     } else if value.is_of(&field.ty) {
         value
     } else if widens(&value.logical_type(), &field.ty) {
-        brew_functions_common::cast::cast_value(&value, &field.ty, false).ok()?
+        brew_functions::common::cast::cast_value(&value, &field.ty, false).ok()?
     } else {
         return None;
     };

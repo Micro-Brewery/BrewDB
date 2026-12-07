@@ -1,4 +1,4 @@
-//! The generated files of `brew-pgparser`: the parse tables from `gram.y` and the keyword table
+//! The generated files of `brew-parser-pg`: the parse tables from `gram.y` and the keyword table
 //! from `kwlist.h`.
 
 use std::fmt::Write as _;
@@ -42,7 +42,7 @@ pub(super) fn tables(texts: &[String]) -> Result<String, String> {
     let tokens = grammar.tokens;
     let mut out = header(
         "The LALR(1) tables of the PostgreSQL grammar, with the state numbers of `bison -v`.",
-        "`crates/brew-pgparser/vendor/gram.y`",
+        "`crates/brew-parser-pg/vendor/gram.y`",
     );
     out.push_str(
         "//!\n//! An action row is read at `ACTION_BASE[state] + token` and a goto column at\n//! `GOTO_BASE[nonterminal] + state`. The entry in `ENTRIES` is the one there when `CHECK` has the same\n//! token or state, and the default otherwise. A row with the base `NO_BASE` has no entries.\n",
@@ -305,7 +305,7 @@ pub(super) fn keywords(texts: &[String]) -> Result<String, String> {
 
     let mut out = header(
         "The keywords of PostgreSQL, with their tokens and categories.",
-        "`crates/brew-pgparser/vendor/kwlist.h` and\n//! `gram.y`",
+        "`crates/brew-parser-pg/vendor/kwlist.h` and\n//! `gram.y`",
     );
     out.push_str(
         "//!\n//! A lookup is one perfect hash probe and one comparison. The words are in the order of\n//! `kwlist.h`, which is sorted.\n\
@@ -369,8 +369,8 @@ fn c_define(c: &str, name: &str) -> Result<i64, String> {
 /// the action of every state for every token and the goto of every state for every nonterminal.
 pub(super) fn compare_with_bison() -> Result<(), String> {
     let root = crate::root();
-    let rules = root.join("crates/brew-pgparser/src/generated/gram.rules");
-    let gram = std::fs::read_to_string(root.join("crates/brew-pgparser/vendor/gram.y"))
+    let rules = root.join("crates/brew-parser-pg/src/generated/gram.rules");
+    let gram = std::fs::read_to_string(root.join("crates/brew-parser-pg/vendor/gram.y"))
         .map_err(|e| format!("could not read gram.y: {e}"))?;
     let grammar = gram::read(&gram)?;
     let tables = lalr::tables(&grammar)?;

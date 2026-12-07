@@ -19,7 +19,7 @@ const SQL: &str = include_str!("../../brew/testdata/clickbench.sql");
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../brew/testdata/hits.parquet");
 
 /// A second, different Parquet file, to write over the first.
-const OTHER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../brew-parquet/testdata/mixed.parquet");
+const OTHER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../brew-formats/testdata/parquet/mixed.parquet");
 
 /// How much of each query's answer is settled, from the recorded answers: `exact`, `last` or
 /// `count`, which the ClickBench test's documentation explains.

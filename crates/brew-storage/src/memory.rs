@@ -931,7 +931,7 @@ impl MemoryTable {
     ///
     /// Exact means the sketch never filled up, so it is holding every distinct hash there was and
     /// counting them is counting the column. `None` otherwise, which is a column with at least
-    /// [`brew_encoding::sketch::DEFAULT_K`] distinct values in it or a column of a type `count.rs`
+    /// [`brew_vector::encoding::sketch::DEFAULT_K`] distinct values in it or a column of a type `count.rs`
     /// has no rule for. This is the one a `COUNT(DISTINCT c)` may be answered out of.
     #[must_use]
     pub fn distinct_values(&self, column: usize) -> Option<u64> {

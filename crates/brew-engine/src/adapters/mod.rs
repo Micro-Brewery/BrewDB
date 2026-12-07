@@ -3,6 +3,7 @@
 pub(crate) mod access;
 pub(crate) mod command;
 pub(crate) use command::*;
+pub(crate) mod compiled_host;
 pub(crate) mod execution;
 pub(crate) use execution::*;
 pub(crate) mod native_query;

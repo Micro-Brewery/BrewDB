@@ -16,23 +16,23 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::roles::{BOOTSTRAP_SUPERUSER, FIRST_NORMAL_OID, escape, save, unescape};
 
 /// The file of the databases, relative to the data directory.
-pub(crate) const FILE: &str = "global/databases";
+pub const FILE: &str = "global/databases";
 
 /// The header line of the file.
 const HEADER: &str = "brew databases 1";
 
 /// The fixed OIDs of the databases that `initdb` makes, `Template1DbOid`, `Template0DbOid` and
 /// `PostgresDbOid`.
-pub(crate) const TEMPLATE1: u32 = 1;
-pub(crate) const TEMPLATE0: u32 = 4;
-pub(crate) const POSTGRES: u32 = 5;
+pub const TEMPLATE1: u32 = 1;
+pub const TEMPLATE0: u32 = 4;
+pub const POSTGRES: u32 = 5;
 
 /// The code of `UTF8`, the only encoding that brew stores.
-pub(crate) const UTF8: i32 = 6;
+pub const UTF8: i32 = 6;
 
 /// The names of the server encodings by code, `pg_enc2name_tbl` up to `PG_ENCODING_BE_LAST`. Code
 /// 7 is not used since PostgreSQL 19 removed `MULE_INTERNAL`.
-pub(crate) const SERVER_ENCODINGS: [&str; 35] = [
+pub const SERVER_ENCODINGS: [&str; 35] = [
     "SQL_ASCII",
     "EUC_JP",
     "EUC_CN",
@@ -71,12 +71,12 @@ pub(crate) const SERVER_ENCODINGS: [&str; 35] = [
 ];
 
 /// The name of a server encoding, `pg_encoding_to_char`, empty for a code that is not one.
-pub(crate) fn encoding_name(code: i32) -> &'static str {
+pub fn encoding_name(code: i32) -> &'static str {
     usize::try_from(code).ok().and_then(|at| SERVER_ENCODINGS.get(at)).copied().unwrap_or("")
 }
 
 /// The code of a server encoding from its name or an alias, `pg_valid_server_encoding`.
-pub(crate) fn encoding_code(name: &str) -> Option<i32> {
+pub fn encoding_code(name: &str) -> Option<i32> {
     let canonical = brew_common::guc::encoding(name)?;
     let at = SERVER_ENCODINGS.iter().position(|known| !known.is_empty() && *known == canonical)?;
     i32::try_from(at).ok()
@@ -84,27 +84,27 @@ pub(crate) fn encoding_code(name: &str) -> Option<i32> {
 
 /// One row of `pg_database`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Row {
-    pub(crate) oid: u32,
-    pub(crate) name: String,
-    pub(crate) owner: u32,
-    pub(crate) encoding: i32,
+pub struct Row {
+    pub oid: u32,
+    pub name: String,
+    pub owner: u32,
+    pub encoding: i32,
     /// `datlocprovider`: `b` for builtin, `c` for libc, `i` for ICU.
-    pub(crate) provider: char,
-    pub(crate) template: bool,
-    pub(crate) allow_connections: bool,
+    pub provider: char,
+    pub template: bool,
+    pub allow_connections: bool,
     /// The connection limit, -1 for no limit.
-    pub(crate) connlimit: i32,
-    pub(crate) collate: String,
-    pub(crate) ctype: String,
-    pub(crate) locale: Option<String>,
-    pub(crate) icu_rules: Option<String>,
-    pub(crate) collversion: Option<String>,
+    pub connlimit: i32,
+    pub collate: String,
+    pub ctype: String,
+    pub locale: Option<String>,
+    pub icu_rules: Option<String>,
+    pub collversion: Option<String>,
 }
 
 impl Row {
     /// A database with the settings of the databases that `initdb --no-locale` makes.
-    pub(crate) fn new(oid: u32, name: &str, owner: u32) -> Row {
+    pub fn new(oid: u32, name: &str, owner: u32) -> Row {
         Row {
             oid,
             name: name.to_owned(),
@@ -126,14 +126,14 @@ impl Row {
 /// All the databases of the cluster, in the order of their last change of owner, which is the
 /// order in which PostgreSQL lists them in the `DETAIL` of `DROP ROLE`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Catalog {
-    pub(crate) rows: Vec<Row>,
+pub struct Catalog {
+    pub rows: Vec<Row>,
 }
 
 impl Catalog {
     /// The databases after `init`: `template1`, `template0` and `postgres`, owned by the
     /// bootstrap superuser.
-    pub(crate) fn bootstrap() -> Catalog {
+    pub fn bootstrap() -> Catalog {
         let template1 =
             Row { template: true, ..Row::new(TEMPLATE1, "template1", BOOTSTRAP_SUPERUSER) };
         let template0 = Row {
@@ -145,26 +145,26 @@ impl Catalog {
         Catalog { rows: vec![template1, template0, postgres] }
     }
 
-    pub(crate) fn find(&self, name: &str) -> Option<&Row> {
+    pub fn find(&self, name: &str) -> Option<&Row> {
         self.rows.iter().find(|row| row.name == name)
     }
 
-    pub(crate) fn by_oid(&self, oid: u32) -> Option<&Row> {
+    pub fn by_oid(&self, oid: u32) -> Option<&Row> {
         self.rows.iter().find(|row| row.oid == oid)
     }
 
-    pub(crate) fn by_oid_mut(&mut self, oid: u32) -> Option<&mut Row> {
+    pub fn by_oid_mut(&mut self, oid: u32) -> Option<&mut Row> {
         self.rows.iter_mut().find(|row| row.oid == oid)
     }
 
     /// The OID for a new database.
-    pub(crate) fn next_oid(&self) -> u32 {
+    pub fn next_oid(&self) -> u32 {
         self.rows.iter().map(|row| row.oid + 1).max().unwrap_or(0).max(FIRST_NORMAL_OID)
     }
 
     /// Gives the database a new owner and moves its row to the end, as the new `pg_shdepend` row
     /// of PostgreSQL goes after the others.
-    pub(crate) fn set_owner(&mut self, oid: u32, owner: u32) {
+    pub fn set_owner(&mut self, oid: u32, owner: u32) {
         if let Some(at) = self.rows.iter().position(|row| row.oid == oid) {
             let mut row = self.rows.remove(at);
             row.owner = owner;
@@ -247,12 +247,12 @@ impl Catalog {
 }
 
 /// The file of a database.
-pub(crate) fn path(data: &Path, oid: u32) -> PathBuf {
+pub fn path(data: &Path, oid: u32) -> PathBuf {
     data.join("base").join(format!("{oid}.brew"))
 }
 
 /// The journal directory of a database file, `brew`'s `<file>.wal`.
-pub(crate) fn journal(file: &Path) -> PathBuf {
+pub fn journal(file: &Path) -> PathBuf {
     let mut name = file.as_os_str().to_owned();
     name.push(".wal");
     PathBuf::from(name)
@@ -263,13 +263,13 @@ pub(crate) fn journal(file: &Path) -> PathBuf {
 /// # Errors
 ///
 /// The text of the error of the system.
-pub(crate) fn write(data: &Path, catalog: &Catalog) -> Result<(), String> {
+pub fn write(data: &Path, catalog: &Catalog) -> Result<(), String> {
     save(data, FILE, &catalog.text())
 }
 
 /// The databases of a running server.
 #[derive(Debug)]
-pub(crate) struct Databases {
+pub struct Databases {
     data: PathBuf,
     catalog: Mutex<Arc<Catalog>>,
 }
@@ -282,7 +282,7 @@ impl Databases {
     /// # Errors
     ///
     /// A file that cannot be read, renamed or written, or that is not valid.
-    pub(crate) fn open(data: &Path) -> Result<Databases, String> {
+    pub fn open(data: &Path) -> Result<Databases, String> {
         let file = data.join(FILE);
         let catalog = match std::fs::read_to_string(&file) {
             Ok(text) => Catalog::parse(&text)
@@ -294,13 +294,13 @@ impl Databases {
     }
 
     /// The databases now. A change after this call does not change the copy that it gives.
-    pub(crate) fn snapshot(&self) -> Arc<Catalog> {
+    pub fn snapshot(&self) -> Arc<Catalog> {
         self.catalog.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Runs `change` on a copy of the databases, writes the copy to the file, and makes it the
     /// databases of the server, as [`crate::roles::Roles::change`] does.
-    pub(crate) fn change<T, E>(
+    pub fn change<T, E>(
         &self,
         change: impl FnOnce(&mut Catalog) -> Result<T, E>,
         write_failed: impl FnOnce(String) -> E,

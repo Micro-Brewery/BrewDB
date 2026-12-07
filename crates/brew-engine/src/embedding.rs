@@ -26,7 +26,7 @@ impl Database {
     /// pipeline to the next, over this database's life, which only `SET qc_switch` makes them do.
     /// The tier differential reads it to know its switches landed inside live state.
     #[must_use]
-    pub fn tier_switches(&self) -> brew_qc::Switches {
+    pub fn tier_switches(&self) -> brew_exec_compiled::Switches {
         *self.shared.inner.switches.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -37,7 +37,7 @@ impl Database {
     /// their own and are counted when they are done.
     #[must_use]
     pub fn tier_ups(&self) -> u64 {
-        brew_qc::moved_up()
+        brew_exec_compiled::moved_up()
     }
 }
 
@@ -73,7 +73,7 @@ impl Database {
     /// is a `SET` the shell runs before anything else, and a per query hint is this with the
     /// query's own pins laid on top, which is [`Database::seams_for`].
     #[must_use]
-    pub fn seams(&self) -> brew_seam::Settings {
+    pub fn seams(&self) -> brew_common::seam::Settings {
         self.shared.inner.settings.seams()
     }
 }
@@ -89,7 +89,7 @@ impl Database {
     /// # Errors
     ///
     /// A parse error, and everything a hint naming a seam nobody has raises.
-    pub fn seams_for(&self, sql: &str) -> Result<brew_seam::Settings> {
+    pub fn seams_for(&self, sql: &str) -> Result<brew_common::seam::Settings> {
         self.shared.seams(sql)
     }
 }
@@ -231,7 +231,7 @@ impl Database {
             let row = row
                 .iter()
                 .zip(&types)
-                .map(|(value, ty)| brew_functions_common::cast::cast_value(value, ty, false))
+                .map(|(value, ty)| brew_functions::common::cast::cast_value(value, ty, false))
                 .collect::<Result<Vec<Value>>>()?;
             converted.push(row);
         }
@@ -362,7 +362,7 @@ impl Database {
     ///
     /// The same plan `EXPLAIN` prints, without the estimates and as a `String` rather than a result
     /// set, which is what the plan tests and the optimizer work read. The text round trips:
-    /// `brew_plan::Plan::parse` of this string gives back the plan it was printed from, and that is
+    /// `brew_logical_planner::Plan::parse` of this string gives back the plan it was printed from, and that is
     /// why the estimates are not on it.
     ///
     /// # Errors

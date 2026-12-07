@@ -2,7 +2,7 @@
 use brew_common::{LogicalType, Result, Value};
 use brew_expr::function::evaluation::{self, ConstantSemantics};
 use brew_expr::{CompareOp, ConjunctionOp, ExprAccess, ExprRef};
-use brew_functions_common::{Comparison, Connective, cast_value, combine, compare_values};
+use crate::common::{Comparison, Connective, cast_value, combine, compare_values};
 use brew_vector::Vector;
 
 pub use evaluation::caught;
@@ -18,7 +18,7 @@ pub fn planned_value(plan: &impl ExprAccess, expr: ExprRef) -> Result<Option<Val
 struct Builtins;
 impl ConstantSemantics for Builtins {
     fn cast_is_constant(&self, from: &LogicalType, to: &LogicalType) -> bool {
-        !brew_functions_common::cast::reads_time_zone(from, to)
+        !crate::common::cast::reads_time_zone(from, to)
     }
     fn cast(
         &self,
@@ -28,9 +28,9 @@ impl ConstantSemantics for Builtins {
         try_cast: bool,
     ) -> Result<Value> {
         if matches!(to, LogicalType::Union(_)) {
-            return brew_functions_common::cast::cast_to_union(value, from, to, try_cast);
+            return crate::common::cast::cast_to_union(value, from, to, try_cast);
         }
-        match brew_functions_common::json::cast_typed(value, from, to, try_cast, None) {
+        match crate::common::json::cast_typed(value, from, to, try_cast, None) {
             Some(answer) => answer,
             None => cast_value(value, to, try_cast),
         }
@@ -56,20 +56,20 @@ impl ConstantSemantics for Builtins {
         returns: &LogicalType,
         access: &impl ExprAccess,
     ) -> Result<Option<Value>> {
-        if brew_kernels::json::BUILDERS.contains(&name) {
+        if crate::kernels::json::BUILDERS.contains(&name) {
             let types = args.iter().map(|&a| access.expr_type(a).clone()).collect::<Vec<_>>();
-            return brew_kernels::json::build(name, values, &types, None);
+            return crate::kernels::json::build(name, values, &types, None);
         }
-        brew_kernels::call_values(name, values, returns, None).map(Some)
+        crate::kernels::call_values(name, values, returns, None).map(Some)
     }
 }
 
 /// Compatibility names and registered definitions share the scalar family's property source.
-pub use brew_functions_scalar::properties::VOLATILE;
+pub use crate::scalar::properties::VOLATILE;
 pub fn volatile_function(name: &str) -> bool {
-    brew_functions_scalar::properties::named(name).volatility
+    crate::scalar::properties::named(name).volatility
         != brew_expr::function::Volatility::Immutable
-        || brew_kernels::pgproc::volatile(name)
+        || crate::kernels::pgproc::volatile(name)
 }
 
 /// The prefix of the name of a kernel that the binder writes by hand for a function of a
@@ -87,7 +87,7 @@ fn planner_folds(name: &str, count: usize) -> bool {
     static SOURCES: std::sync::OnceLock<std::collections::HashMap<&str, bool>> =
         std::sync::OnceLock::new();
     let folds = |proc: &brew_pgtypes::Proc| proc.volatility == b'i' && !proc.retset;
-    if let Some(src) = name.strip_prefix(brew_kernels::pgproc::PREFIX) {
+    if let Some(src) = name.strip_prefix(crate::kernels::pgproc::PREFIX) {
         let sources = SOURCES.get_or_init(|| {
             let mut sources = std::collections::HashMap::new();
             for proc in brew_pgtypes::builtin_procs().iter().filter(|proc| proc.kind == b'f') {

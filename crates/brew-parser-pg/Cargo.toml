@@ -1,0 +1,21 @@
+[package]
+name = "brew-parser-pg"
+description = "PostgreSQL SQL dialect parser: LALR(1) grammar tables from gram.y, AST transform and SqlDialect implementation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+
+[dependencies]
+brew-common.workspace = true
+brew-parser.workspace = true
+brew-parser-duckdb.workspace = true
+
+[lints]
+workspace = true

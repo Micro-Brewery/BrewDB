@@ -8,6 +8,7 @@ mod adapters;
 mod config;
 mod connection;
 mod database;
+mod dialects;
 mod embedding;
 mod export;
 mod foreign;
@@ -29,6 +30,7 @@ pub mod syntax;
 mod txn;
 mod upsert;
 
+pub use adapters::compiled_host::compiled_host;
 pub use adapters::native_query::NativeExtremaValues;
 pub use brew_common::{Cancel, Error, Result};
 pub use config::{Config, parse_size};
@@ -40,9 +42,9 @@ pub use statements::{Statement, is_complete, statements};
 pub use stream::{RowSink, streaming};
 /// Types returned by the compatibility Arrow adapter.
 pub mod arrow {
-    pub use brew_arrow::{Array, DataType, Field, RecordBatch, Schema, TimeUnit};
+    pub use brew_formats::arrow::{Array, DataType, Field, RecordBatch, Schema, TimeUnit};
 }
 /// Engine measurements.
 pub mod metrics {
-    pub use brew_metrics::{Document, Operator, Pipeline};
+    pub use brew_common::metrics::{Document, Operator, Pipeline};
 }

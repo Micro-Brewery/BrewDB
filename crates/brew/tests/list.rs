@@ -13,12 +13,12 @@ use brew_common::Value;
 
 /// A path to one of the Parquet fixtures, as it would be written inside a list.
 fn parquet(name: &str) -> String {
-    format!("'{}/../brew-parquet/testdata/parts/{name}'", env!("CARGO_MANIFEST_DIR"))
+    format!("'{}/../brew-formats/testdata/parquet/parts/{name}'", env!("CARGO_MANIFEST_DIR"))
 }
 
 /// A path to one of the CSV fixtures, as it would be written inside a list.
 fn csv(name: &str) -> String {
-    format!("'{}/../brew-csv/testdata/parts/{name}'", env!("CARGO_MANIFEST_DIR"))
+    format!("'{}/../brew-formats/testdata/csv/parts/{name}'", env!("CARGO_MANIFEST_DIR"))
 }
 
 /// `SELECT <what> FROM <from>`, as one value.

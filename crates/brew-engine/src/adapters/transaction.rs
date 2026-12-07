@@ -5,10 +5,11 @@ use std::sync::atomic::Ordering;
 use std::sync::{MutexGuard, PoisonError};
 use std::time::Instant;
 
-use brew_bind::Parameters;
+use brew_logical_planner::bind::Parameters;
 use brew_catalog::{Catalog, DEFAULT_CATALOG, QualifiedName};
 use brew_common::{Error, Field, Result, Value};
-use brew_parser::ast::{self, Ast};
+use brew_parser::ast;
+use brew_parser::statement::{SqlStatement, StatementKind};
 use brew_vector::{Chunk, Vector};
 
 use crate::journal::Journal;
@@ -96,8 +97,10 @@ impl Shared {
             // The pin binds before it looks at the transaction, so a statement that would not bind
             // anyway says why rather than that the transaction is aborted.
             let session = self.session();
-            let ast = parse(&session, sql)?;
-            let bound = self.bind_statement(&ast, &self.read(), &Parameters::default(), &session);
+            let stmts = parse_statements(&session, sql)?;
+            let bound = single_statement(&stmts).and_then(|stmt| {
+                self.bind_sql_statement(stmt, &self.read(), &Parameters::default(), &session)
+            });
             if let Err(error) = bound
                 && matches!(
                     error.code(),
@@ -671,39 +674,40 @@ impl Shared {
     /// file there, and what they did reaches the committed catalog at `COMMIT`, which takes the
     /// lock. Everything else still takes it: a schema change, which the committed catalog will
     /// have to hold, and anything that writes the file or ends the transaction.
-    pub(crate) fn private_statement(&self, ast: &Ast) -> bool {
+    pub(crate) fn private_statement(&self, stmts: &[Box<dyn SqlStatement>]) -> bool {
         self.transacting()
-            && ast.statements.iter().all(|statement| {
+            && stmts.iter().all(|statement| {
                 matches!(
-                    statement,
-                    ast::Statement::Query(_)
-                        | ast::Statement::Insert(_)
-                        | ast::Statement::Update(_)
-                        | ast::Statement::Delete(_)
+                    statement.kind(),
+                    StatementKind::Select
+                        | StatementKind::Insert
+                        | StatementKind::Update
+                        | StatementKind::Delete
                 )
             })
     }
 }
 
 impl Shared {
-    /// Whether `ast` is a statement outside a transaction that runs as a transaction of its own,
+    /// Whether `stmts` is a statement outside a transaction that runs as a transaction of its own,
     /// so it finds and changes its rows without the writer lock: an update or a delete, which can
     /// scan a whole table and would keep every other writer waiting for that long.
-    pub(crate) fn implicit_statement(&self, ast: &Ast) -> bool {
+    pub(crate) fn implicit_statement(&self, stmts: &[Box<dyn SqlStatement>]) -> bool {
         // An insert stays on the writer lock: appends under it are cheaper than a snapshot each,
         // and they never hold the lock long enough to keep a reader waiting.
-        let [statement] = ast.statements.as_slice() else { return false };
-        matches!(statement, ast::Statement::Update(_) | ast::Statement::Delete(_))
+        let [statement] = stmts else { return false };
+        matches!(statement.kind(), StatementKind::Update | StatementKind::Delete)
             && self.inner.writable
             && !self.transacting()
     }
 }
 
 impl Shared {
-    /// Whether `ast` is one query outside a transaction, which reads its rows under the catalog
+    /// Whether `stmts` is one query outside a transaction, which reads its rows under the catalog
     /// and changes none, so it needs no writer lock while it runs. A `WITH` that changes rows, a
     /// pivot and a trigger take their own paths before this is asked.
-    pub(crate) fn reading_statement(&self, ast: &Ast) -> bool {
-        matches!(ast.statements.as_slice(), [ast::Statement::Query(_)]) && !self.transacting()
+    pub(crate) fn reading_statement(&self, stmts: &[Box<dyn SqlStatement>]) -> bool {
+        matches!(stmts, [statement] if statement.kind() == StatementKind::Select)
+            && !self.transacting()
     }
 }

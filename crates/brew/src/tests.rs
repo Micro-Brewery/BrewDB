@@ -4044,7 +4044,7 @@ fn the_settings_table_reads_back_what_set_left_behind() {
     let db = database();
     let text = |value: &str| Value::Varchar(value.to_string());
     // A value read through a database is a real one, unlike the same table built with no database
-    // behind it, which is what `brew_exec` tests against. What the default is depends on how much
+    // behind it, which is what `brew_exec_vectorized` tests against. What the default is depends on how much
     // memory the machine has, so what is checked is that something answered rather than what.
     assert!(
         rows(
@@ -5482,7 +5482,7 @@ fn value_returns_one_cell_and_refuses_anything_else() {
 }
 
 /// The plan text is the interface the optimizer tests are written against, so it is worth one test
-/// here that a bound query prints in the form `brew_plan` parses.
+/// here that a bound query prints in the form `brew_logical_planner` parses.
 #[test]
 fn a_plan_prints_parent_before_child() {
     let db = database();
@@ -6507,7 +6507,7 @@ fn an_aggregate_over_a_wide_result_keeps_every_chunk_as_its_own_batch() {
     let result = db.query(&format!("SELECT range FROM range({total})")).unwrap();
     let batches = result.to_arrow().unwrap();
     assert!(batches.len() > 1, "{total} rows is more than one chunk");
-    let rows: usize = batches.iter().map(brew_arrow::RecordBatch::len).sum();
+    let rows: usize = batches.iter().map(brew_formats::arrow::RecordBatch::len).sum();
     assert_eq!(rows, total);
     let bytes: usize = batches.iter().map(|batch| batch.column(0).unwrap().values().len()).sum();
     assert_eq!(bytes, total * 8);
@@ -6857,14 +6857,14 @@ fn every_name_the_binary_accepts_is_a_name_the_statement_accepts() {
     // The list is written down rather than discovered, so the thing that can go wrong with it is a
     // typo, and a typo in it is a corpus file that fails on a name the binary is happy with.
     let db = Database::new();
-    for name in brew_optimizer::UPSTREAM {
+    for name in brew_logical_planner::optimizer::UPSTREAM {
         db.execute(&format!("SET disabled_optimizers = '{name}'")).expect(name);
         assert_eq!(db.setting("disabled_optimizers").unwrap(), name);
     }
-    assert_eq!(brew_optimizer::UPSTREAM.len(), 44, "the pinned binary lists forty four");
+    assert_eq!(brew_logical_planner::optimizer::UPSTREAM.len(), 44, "the pinned binary lists forty four");
     // The table remains DuckDB's list. A local pass may have a local name, but adding one must not
     // make an introspection query claim that DuckDB has it too.
-    assert!(!brew_optimizer::UPSTREAM.contains(&"dependent_group_keys"));
+    assert!(!brew_logical_planner::optimizer::UPSTREAM.contains(&"dependent_group_keys"));
 }
 
 #[test]
@@ -6917,12 +6917,12 @@ fn a_relationship_is_declared_by_a_setting_and_read_back_from_one() {
          orders(o_custkey) -> customer(c_custkey)'",
     )
     .unwrap();
-    let declared = brew_graph::parse_links(&db.setting("graph_links").unwrap()).unwrap();
+    let declared = brew_storage_native::graph_model::parse_links(&db.setting("graph_links").unwrap()).unwrap();
     assert_eq!(declared.len(), 2);
     assert_eq!(declared[0].name(), "lineitem(l_orderkey) -> orders(o_orderkey)");
     assert_eq!(
         declared[0].cardinality,
-        brew_graph::Cardinality::Unverified,
+        brew_storage_native::graph_model::Cardinality::Unverified,
         "a declaration says what the author believes and the build says what is true"
     );
 
@@ -6931,7 +6931,7 @@ fn a_relationship_is_declared_by_a_setting_and_read_back_from_one() {
     let error = db.execute("SET graph_links = 'lineitem(l_orderkey)'").unwrap_err();
     assert!(error.to_string().contains("child(column) -> parent(column)"), "{error}");
     assert_eq!(
-        brew_graph::parse_links(&db.setting("graph_links").unwrap()).unwrap().len(),
+        brew_storage_native::graph_model::parse_links(&db.setting("graph_links").unwrap()).unwrap().len(),
         2,
         "and the declaration that worked is still there"
     );
@@ -7181,7 +7181,7 @@ fn a_join_over_a_built_relationship_is_planned_as_a_link_join_and_answers_the_sa
     // rule working rather than the pass failing. The setting is what a test uses to ask about the
     // other side of the crossover without writing a parent that really does not fit.
     // The query reads a column of the parent, because a join that reads none of it finds the
-    // parent by its key map whatever its size, which is `brew_optimizer::link::Why::Keyed`.
+    // parent by its key map whatever its size, which is `brew_logical_planner::optimizer::link::Why::Keyed`.
     let sql = "SELECT count(*), sum(o_orderkey), max(c_name) FROM orders JOIN customer \
                ON o_custkey = c_custkey";
     let explained = |db: &Database, sql: &str| match db
@@ -7629,7 +7629,7 @@ fn brew_strategies_takes_no_arguments() {
 }
 
 /// The operator of this kind, for a test that wants to look at one.
-fn operator<'a>(metrics: &'a brew_metrics::Document, kind: &str) -> &'a brew_metrics::Operator {
+fn operator<'a>(metrics: &'a brew_common::metrics::Document, kind: &str) -> &'a brew_common::metrics::Operator {
     metrics
         .operators
         .iter()
@@ -7925,12 +7925,12 @@ fn a_join_says_what_it_built_and_what_it_chose() {
     let result = db.query("SELECT t.x FROM t JOIN t AS u ON t.x = u.x").unwrap();
     let metrics = result.metrics().expect("a query that ran has metrics");
     let joined = operator(metrics, "Probe").joined.clone().expect("a join reports what it did");
-    assert_eq!(joined.algorithm, brew_metrics::Algorithm::Hash);
+    assert_eq!(joined.algorithm, brew_common::metrics::Algorithm::Hash);
     assert_eq!(joined.build_rows, 4, "the whole gathered side went into the table");
     assert!(joined.build_bytes > 0, "a table that holds four rows cost something to hold them");
     let declined = &joined.declined;
     assert_eq!(declined.len(), 1, "the nested loop was the only other answer");
-    assert_eq!(declined[0].algorithm, brew_metrics::Algorithm::Loop);
+    assert_eq!(declined[0].algorithm, brew_common::metrics::Algorithm::Loop);
     assert!(declined[0].reason.contains("equality"), "{}", declined[0].reason);
 }
 
@@ -7943,10 +7943,10 @@ fn a_join_with_no_lookup_says_why_it_had_to_walk_every_pair() {
     let result = db.query("SELECT t.x FROM t JOIN t AS u ON t.x < u.x").unwrap();
     let metrics = result.metrics().expect("a query that ran has metrics");
     let joined = operator(metrics, "Join").joined.clone().expect("a join reports what it did");
-    assert_eq!(joined.algorithm, brew_metrics::Algorithm::Loop);
+    assert_eq!(joined.algorithm, brew_common::metrics::Algorithm::Loop);
     assert_eq!(joined.build_rows, 4, "the gathered side is walked once per driving row");
     assert_eq!(joined.declined.len(), 1, "the table was the only other answer");
-    assert_eq!(joined.declined[0].algorithm, brew_metrics::Algorithm::Hash);
+    assert_eq!(joined.declined[0].algorithm, brew_common::metrics::Algorithm::Hash);
     assert!(joined.declined[0].reason.contains("no conjunct"), "{}", joined.declined[0].reason);
 }
 
@@ -8200,7 +8200,7 @@ fn a_query_on_several_threads_says_so_in_its_metrics() {
     assert_eq!(metrics.settings.threads, 8, "the document says what the query was allowed");
     let widest = metrics.pipelines.iter().map(|pipeline| pipeline.instances).max().unwrap();
     assert_eq!(widest, 8, "and the scan says it used all of them");
-    if brew_metrics::thread_cpu_ns().is_some() {
+    if brew_common::metrics::thread_cpu_ns().is_some() {
         assert!(metrics.resource.cpu_ns > 0);
     }
 }

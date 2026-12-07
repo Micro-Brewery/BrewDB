@@ -70,6 +70,9 @@ fn corpus(root: &Path, harness: &Path) -> Result<(), String> {
     let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .args(["test", "--test", "corpus"])
         .arg(format!("--config={}", patch(root)))
+        // Full variable/type debug info makes LLVM's SROA pass extremely slow on the generated
+        // PostgreSQL reduce function when compiled at opt-level = 2.
+        .arg("--config=profile.dev.package.brew-parser-pg.debug=1")
         .current_dir(harness)
         // The corpus runs against the library and against the shell, and this is the shell. Without
         // it the harness would find one on PATH, which on a development machine is an installed

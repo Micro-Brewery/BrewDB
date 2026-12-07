@@ -66,14 +66,14 @@ use brew_common::{
     Result, Rules, Session, ShowBehavior, Value, Variable, human, looks_like_rule,
     parse_clustering, rule_names,
 };
-use brew_execution_common::Pool;
+use brew_pipeline::Pool;
 use brew_functions::{
     Behaviour, Kept, LOCAL, SettingEntry, UNSET, every_setting, unknown_enum_value,
 };
 use brew_parser::ast::Scope;
-use brew_seam::SEAM_PREFIX;
+use brew_common::seam::SEAM_PREFIX;
 use brew_storage::ReadMostly;
-use brew_txn::log::CommitSync;
+use brew_storage::txn::log::CommitSync;
 
 /// The values `lambda_syntax` takes, in the order the pin declares them.
 const LAMBDA_SYNTAXES: [&str; 3] = ["DEFAULT", "ENABLE_SINGLE_ARROW", "DISABLE_SINGLE_ARROW"];
@@ -213,7 +213,7 @@ pub(crate) struct Settings {
     current: ReadMostly<Config>,
     /// The passes turned off, as written, empty for none.
     ///
-    /// Kept as the text rather than as an `brew_optimizer::Context`, because the text is what `RESET`
+    /// Kept as the text rather than as an `brew_logical_planner::optimizer::Context`, because the text is what `RESET`
     /// compares against and what a read of the setting has to hand back. It is validated when it is
     /// set, so the context it builds later cannot fail.
     disabled: RwLock<String>,
@@ -277,7 +277,7 @@ pub(crate) struct Settings {
     /// is a value a program copies. The session settings are the middle of the three surfaces in
     /// `docs/specs/17-milestones.md`: the process flag sets them by running a `SET` at startup, and a
     /// per query hint is this with the query's own pins laid over a copy.
-    seams: RwLock<brew_seam::Settings>,
+    seams: RwLock<brew_common::seam::Settings>,
     /// Which optimization rules may fire, as `SET stats.<name>` and `SET graph.sections` have left
     /// them.
     ///
@@ -306,8 +306,8 @@ pub(crate) struct Settings {
     /// machine the query is running on. The first is how much of a parent has to fit for its hash
     /// table to stay in the last level cache, which is a property of the processor, and the second
     /// is the projected width at which the build stops paying for itself, which is a crossover a
-    /// measurement moves. Both start where `brew_optimizer` has them.
-    sizes: RwLock<brew_optimizer::link::Sizes>,
+    /// measurement moves. Both start where `brew_logical_planner::optimizer` has them.
+    sizes: RwLock<brew_logical_planner::optimizer::link::Sizes>,
     /// Which engine runs a query, as `SET engine` has left it: `vectorized` for the vectorized engine
     /// and `compiled` for the query compiler of `docs/specs/compiler`, which hands back what it refuses.
     ///
@@ -317,17 +317,17 @@ pub(crate) struct Settings {
     /// `interp`, `clif` or `direct`. Only read when the engine is `compiled`.
     ///
     /// Not a DuckDB setting either, for the same reason.
-    tier: RwLock<brew_qc::Tier>,
+    tier: RwLock<brew_exec_compiled::Tier>,
     /// Whether the compiled engine moves a query between its tiers at morsel boundaries, as
     /// `SET qc_switch` has left it: `off`, `every:<n>` or `random:<seed>`. Only the tier
     /// differential sets it.
-    switch: RwLock<brew_qc::Switch>,
+    switch: RwLock<brew_exec_compiled::Switch>,
     /// The most rows one call of a compiled body covers, as `SET qc_morsel` has left it, zero
     /// for a whole chunk of the scan. Only the morsel size sweep of question Q7 sets it.
     morsel: RwLock<usize>,
     /// The techniques the compiled engine leaves out, as `SET qc_ablate` has left them. Only the
     /// ablation runs of section 17.8 of the measurement spec set it.
-    ablate: RwLock<brew_qc::Ablate>,
+    ablate: RwLock<brew_exec_compiled::Ablate>,
     /// What a commit waits for before it returns, as `SET commit_sync` has left it: `full`, `os`
     /// or `none`. Read by the log at every commit, so a change takes effect at the next one.
     ///
@@ -466,15 +466,15 @@ impl Settings {
                 INVALIDATION_POLICIES[0].to_string(),
             ),
             carried: RwLock::new(BTreeMap::new()),
-            seams: RwLock::new(brew_seam::Settings::new()),
+            seams: RwLock::new(brew_common::seam::Settings::new()),
             rules: RwLock::new(Rules::new()),
             links: RwLock::new(String::new()),
-            sizes: RwLock::new(brew_optimizer::link::Sizes::default()),
+            sizes: RwLock::new(brew_logical_planner::optimizer::link::Sizes::default()),
             engine: RwLock::new(VECTORIZED_ENGINE.to_string()),
-            tier: RwLock::new(brew_qc::Tier::Auto),
-            switch: RwLock::new(brew_qc::Switch::Off),
+            tier: RwLock::new(brew_exec_compiled::Tier::Auto),
+            switch: RwLock::new(brew_exec_compiled::Switch::Off),
             morsel: RwLock::new(0),
-            ablate: RwLock::new(brew_qc::Ablate::NONE),
+            ablate: RwLock::new(brew_exec_compiled::Ablate::NONE),
             commit_sync: RwLock::new(CommitSync::Full),
             lock_timeout: RwLock::new(LOCK_TIMEOUT),
             log_lanes: RwLock::new(None),
@@ -523,7 +523,7 @@ impl Settings {
     /// A copy, because a statement reads them once at plan time and a reference would be a lock
     /// held for the length of the query. Twenty seven seams is a small map and most sessions pin
     /// none of them, so the copy is a copy of nothing much.
-    pub(crate) fn seams(&self) -> brew_seam::Settings {
+    pub(crate) fn seams(&self) -> brew_common::seam::Settings {
         self.seams.read().unwrap_or_else(|held| held.into_inner()).clone()
     }
 
@@ -541,7 +541,7 @@ impl Settings {
     }
 
     /// The two link join numbers as the statements have left them.
-    pub(crate) fn sizes(&self) -> brew_optimizer::link::Sizes {
+    pub(crate) fn sizes(&self) -> brew_logical_planner::optimizer::link::Sizes {
         *self.sizes.read().unwrap_or_else(|held| held.into_inner())
     }
 
@@ -588,12 +588,12 @@ impl Settings {
     }
 
     /// The tier `SET qc_tier` picked.
-    pub(crate) fn tier(&self) -> brew_qc::Tier {
+    pub(crate) fn tier(&self) -> brew_exec_compiled::Tier {
         *self.tier.read().unwrap_or_else(|held| held.into_inner())
     }
 
     /// The switches `SET qc_switch` asked for.
-    pub(crate) fn switch(&self) -> brew_qc::Switch {
+    pub(crate) fn switch(&self) -> brew_exec_compiled::Switch {
         *self.switch.read().unwrap_or_else(|held| held.into_inner())
     }
 
@@ -603,7 +603,7 @@ impl Settings {
     }
 
     /// The techniques `SET qc_ablate` left out, none unless it was set.
-    pub(crate) fn ablate(&self) -> brew_qc::Ablate {
+    pub(crate) fn ablate(&self) -> brew_exec_compiled::Ablate {
         *self.ablate.read().unwrap_or_else(|held| held.into_inner())
     }
 
@@ -797,9 +797,9 @@ impl Settings {
             return Ok(());
         }
         if is_tier(name) {
-            let written = value.map_or_else(|| brew_qc::Tier::Auto.name().to_string(), text_of);
-            let names: Vec<&str> = brew_qc::Tier::ALL.iter().map(|t| t.name()).collect();
-            let tier = brew_qc::Tier::from_name(&written).ok_or_else(|| {
+            let written = value.map_or_else(|| brew_exec_compiled::Tier::Auto.name().to_string(), text_of);
+            let names: Vec<&str> = brew_exec_compiled::Tier::ALL.iter().map(|t| t.name()).collect();
+            let tier = brew_exec_compiled::Tier::from_name(&written).ok_or_else(|| {
                 Error::invalid_input(format!(
                     "qc_tier is one of {}, not {written}",
                     names.join(", ")
@@ -812,8 +812,8 @@ impl Settings {
             return Ok(());
         }
         if is_switch(name) {
-            let written = value.map_or_else(|| brew_qc::Switch::Off.to_string(), text_of);
-            let switch = brew_qc::Switch::from_name(&written).ok_or_else(|| {
+            let written = value.map_or_else(|| brew_exec_compiled::Switch::Off.to_string(), text_of);
+            let switch = brew_exec_compiled::Switch::from_name(&written).ok_or_else(|| {
                 Error::invalid_input(format!(
                     "qc_switch is off, every:<n> or random:<seed>, not {written}"
                 ))
@@ -914,8 +914,8 @@ impl Settings {
         }
         if is_ablate(name) {
             let written = value.map_or_else(String::new, text_of);
-            let ablate = brew_qc::Ablate::parse(&written).ok_or_else(|| {
-                let names: Vec<&str> = brew_qc::Ablate::ALL.iter().map(|&(n, _)| n).collect();
+            let ablate = brew_exec_compiled::Ablate::parse(&written).ok_or_else(|| {
+                let names: Vec<&str> = brew_exec_compiled::Ablate::ALL.iter().map(|&(n, _)| n).collect();
                 Error::invalid_input(format!(
                     "qc_ablate is a list of {}, all or none, not {written}",
                     names.join(", ")
@@ -929,7 +929,7 @@ impl Settings {
             // statement somebody just typed, so it is refused where they can see it rather than
             // carried to a checkpoint that quietly builds nothing.
             let written = value.map_or_else(String::new, text_of);
-            brew_graph::parse_links(&written)?;
+            brew_storage_native::graph_model::parse_links(&written)?;
             *self.links.write().unwrap_or_else(|held| held.into_inner()) = written;
             return Ok(());
         }
@@ -942,7 +942,7 @@ impl Settings {
         }
         if let Some(which) = graph_size(name) {
             let mut sizes = self.sizes.write().unwrap_or_else(|held| held.into_inner());
-            let default = brew_optimizer::link::Sizes::default();
+            let default = brew_logical_planner::optimizer::link::Sizes::default();
             match (which, value) {
                 (Size::Cache, None) => sizes.cache_bytes = default.cache_bytes,
                 (Size::Cache, Some(value)) => sizes.cache_bytes = size_of(value, name)?,
@@ -1050,7 +1050,7 @@ impl Settings {
             }
             "default_collation" => {
                 let written = value.map_or(String::new(), text_of);
-                brew_bind::check_collation(&written)?;
+                brew_logical_planner::bind::check_collation(&written)?;
                 *self.default_collation.write().unwrap_or_else(|held| held.into_inner()) = written;
             }
             "default_null_order" => {
@@ -1079,7 +1079,7 @@ impl Settings {
                 // that named a pass nobody has is the statement that should fail. What is kept is
                 // what was understood rather than what was written, which is what the binary reads
                 // back and so what `SELECT current_setting('disabled_optimizers')` has to say.
-                let tidy = brew_optimizer::pass::Context::tidy(&text)?;
+                let tidy = brew_logical_planner::optimizer::pass::Context::tidy(&text)?;
                 *self.disabled.write().unwrap_or_else(|held| held.into_inner()) = tidy;
             }
             "disable_timestamptz_casts" => {
@@ -1384,7 +1384,7 @@ impl Settings {
     /// not text or a list of text, a named parameter it does not take, a level that is not a level,
     /// a storage it has not registered, a configuration the storage does not read, and a type it
     /// does not log.
-    pub(crate) fn call(&self, call: &brew_bind::Call) -> Result<()> {
+    pub(crate) fn call(&self, call: &brew_logical_planner::bind::Call) -> Result<()> {
         let writes = if call.name.eq_ignore_ascii_case("disable_logging") {
             disable_logging(call)?
         } else {
@@ -1835,7 +1835,7 @@ fn is_seam(name: &str) -> bool {
     if brew_functions::setting_named(name).is_some() {
         return false;
     }
-    name.starts_with(SEAM_PREFIX) || brew_seam::seam_named(name).is_some()
+    name.starts_with(SEAM_PREFIX) || brew_common::seam::seam_named(name).is_some()
 }
 
 /// The engine a query runs on when nothing says otherwise.
@@ -2220,7 +2220,7 @@ fn boolean_of(value: &Value) -> Result<bool> {
 /// `current` is the storage in use, which is the one kept when the call names none and gives no
 /// path. Several types are written back in the reverse of the order they were first named, with a
 /// type named twice kept once, which is the order the pin reads them back in.
-fn enable_logging(call: &brew_bind::Call, current: &str) -> Result<Vec<(&'static str, String)>> {
+fn enable_logging(call: &brew_logical_planner::bind::Call, current: &str) -> Result<Vec<(&'static str, String)>> {
     let mut level = None;
     let mut storage = None;
     let mut shape = None;
@@ -2347,7 +2347,7 @@ fn enable_logging(call: &brew_bind::Call, current: &str) -> Result<Vec<(&'static
 /// # Errors
 ///
 /// For any argument, in the words the pin uses for a function that takes none.
-fn disable_logging(call: &brew_bind::Call) -> Result<Vec<(&'static str, String)>> {
+fn disable_logging(call: &brew_logical_planner::bind::Call) -> Result<Vec<(&'static str, String)>> {
     if let Some((name, _)) = call.named.first() {
         return Err(Error::binder(format!(
             "Invalid named parameter \"{name}\" for function disable_logging\nFunction does not accept any named parameters."
@@ -2494,7 +2494,7 @@ mod tests {
     use super::{Catalog, Local, Settings, bytes_of, zone_in};
     use crate::config::Config;
     use brew_common::{Memory, Value};
-    use brew_execution_common::Pool;
+    use brew_pipeline::Pool;
     use brew_parser::ast::Scope;
 
     /// A settings object over a database opened with no limit at all.

@@ -12,8 +12,14 @@ use std::path::Path;
 
 use crate::source::{collect, names, without_comment, without_strings};
 
-const POLICY_FREE_CRATES: [&str; 4] =
-    ["brew-plan", "brew-optimizer", "brew-execution-common", "brew-exec"];
+const POLICY_FREE_PATHS: [&str; 6] = [
+    "brew-logical-planner/src/plan",
+    "brew-logical-planner/src/optimizer",
+    "brew-pipeline/src",
+    "brew-physical-planner/src",
+    "brew-exec-vectorized/src",
+    "brew-exec-compiled/src",
+];
 const POLICY_TYPES: [&str; 2] = ["Dialect", "Semantics"];
 
 pub(crate) fn check(root: &Path) -> Result<(), String> {
@@ -76,8 +82,8 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
 
 /// The plan and both passes below the binder receive decisions, not the policy that made them.
 fn check_language_policy(crates_dir: &Path, problems: &mut Vec<String>) -> Result<(), String> {
-    for name in POLICY_FREE_CRATES {
-        let src = crates_dir.join(name).join("src");
+    for rel in POLICY_FREE_PATHS {
+        let src = crates_dir.join(rel);
         let mut files = Vec::new();
         collect(&src, &mut files)?;
         files.sort();

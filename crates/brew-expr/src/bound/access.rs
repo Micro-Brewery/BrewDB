@@ -134,8 +134,15 @@ pub trait ExprAccess {
                 Expr::Function { name: left_name, args: left_args },
                 Expr::Function { name: right_name, args: right_args },
             ) => {
-                self.string(*left_name) == self.string(*right_name)
-                    && lists(*left_args, *right_args)
+                let same_function = self.string(*left_name) == self.string(*right_name)
+                    || match (self.function(*left_name), self.function(*right_name)) {
+                        (Some(left), Some(right)) => {
+                            left.version() == right.version()
+                                && left.descriptor() == right.descriptor()
+                        }
+                        _ => false,
+                    };
+                same_function && lists(*left_args, *right_args)
             }
             (
                 Expr::Aggregate {

@@ -3,7 +3,7 @@ use brew::functions::{
     ErrorBehavior, FunctionDescriptor, NullBehavior, ScalarFunction, Vector, Volatility,
 };
 use brew::{Database, Error, LogicalType, Result, Value};
-use brew_plan as logical;
+use brew_logical_planner as logical;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -212,16 +212,16 @@ fn a_registration_during_constant_folding_cannot_stamp_an_old_plan_as_current() 
 fn a_bound_plan_retains_its_selected_implementation_after_the_registry_owner_is_dropped() {
     let db = Database::new();
     register(&db, "leased_add", LogicalType::BigInt, 9, true, false);
-    let parameters = brew_bind::Parameters::new().with_functions(db.functions());
-    let ast = brew_parser::parse_ast("SELECT leased_add(1::BIGINT)").unwrap();
+    let parameters = brew_logical_planner::bind::Parameters::new().with_functions(db.functions());
+    let ast = brew_parser_duckdb::parse_ast("SELECT leased_add(1::BIGINT)").unwrap();
     let catalog = brew_catalog::Catalog::new();
     let plan =
-        brew_bind::bind_with(&ast, &catalog, &parameters, &brew_common::Session::new()).unwrap();
+        brew_logical_planner::bind::bind_with(&ast, &catalog, &parameters, &brew_common::Session::new()).unwrap();
     let mut cloned = plan.clone();
     drop(plan);
     drop(parameters);
     drop(db);
-    brew_optimizer::optimize(&mut cloned).unwrap();
+    brew_logical_planner::optimizer::optimize(&mut cloned).unwrap();
     let root = cloned.root();
     let Some(logical::Project { exprs, .. }) =
         (cloned.node(root)).downcast_ref::<logical::Project>().copied()
@@ -229,11 +229,11 @@ fn a_bound_plan_retains_its_selected_implementation_after_the_registry_owner_is_
         panic!("projection")
     };
     let expr = cloned.expr_list(exprs)[0];
-    let schema = brew_exec::Schema::new(Vec::new(), Vec::new()).unwrap();
+    let schema = brew_exec_vectorized::Schema::new(Vec::new(), Vec::new()).unwrap();
     let chunk = brew_vector::Chunk::with_rows(Vec::new(), 1).unwrap();
-    let walked = brew_exec::evaluate(&cloned, expr, &schema, &chunk).unwrap();
+    let walked = brew_exec_vectorized::evaluate(&cloned, expr, &schema, &chunk).unwrap();
     assert_eq!(walked.value_at(0), Value::BigInt(10));
-    let prepared = brew_exec::Prepared::new(&cloned, &[expr], &schema).unwrap();
+    let prepared = brew_exec_vectorized::Prepared::new(&cloned, &[expr], &schema).unwrap();
     drop(cloned);
     assert_eq!(
         prepared.evaluate_one(&chunk, &mut prepared.scratch()).unwrap().value_at(0),
@@ -282,15 +282,15 @@ fn unsupported_or_mismatched_execution_families_fail_during_binding() {
             panic!("an unsupported execution family must not execute");
         }
     }
-    let ast = brew_parser::parse_ast("SELECT not_a_scalar(1::BIGINT)").unwrap();
+    let ast = brew_parser_duckdb::parse_ast("SELECT not_a_scalar(1::BIGINT)").unwrap();
     let catalog = brew_catalog::Catalog::new();
     let mut descriptor =
         FunctionDescriptor::scalar("not_a_scalar", vec![LogicalType::BigInt], LogicalType::BigInt);
     descriptor.kind = brew_expr::function::FunctionKind::Window;
     let mut functions = brew_expr::function::FunctionRegistry::default();
     functions.register_window(descriptor.clone(), Arc::new(Window)).unwrap();
-    let parameters = brew_bind::Parameters::new().with_functions(functions.view());
-    let error = brew_bind::bind_with(&ast, &catalog, &parameters, &brew_common::Session::new())
+    let parameters = brew_logical_planner::bind::Parameters::new().with_functions(functions.view());
+    let error = brew_logical_planner::bind::bind_with(&ast, &catalog, &parameters, &brew_common::Session::new())
         .unwrap_err();
     assert_eq!(error.code(), brew::ErrorCode::Binder);
     assert!(error.message().contains("execution family"));
@@ -301,8 +301,8 @@ fn unsupported_or_mismatched_execution_families_fail_during_binding() {
     generic
         .register(descriptor, brew_expr::function::FunctionImplementation::Window(Arc::new(Window)))
         .unwrap();
-    let parameters = brew_bind::Parameters::new().with_functions(generic.view());
-    let error = brew_bind::bind_with(&ast, &catalog, &parameters, &brew_common::Session::new())
+    let parameters = brew_logical_planner::bind::Parameters::new().with_functions(generic.view());
+    let error = brew_logical_planner::bind::bind_with(&ast, &catalog, &parameters, &brew_common::Session::new())
         .unwrap_err();
     assert_eq!(error.code(), brew::ErrorCode::Binder);
 }

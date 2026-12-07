@@ -262,7 +262,7 @@ impl Connection {
             } else {
                 values
                     .iter()
-                    .map(|value| brew_functions_common::cast::cast_value(value, ty, false))
+                    .map(|value| brew_functions::common::cast::cast_value(value, ty, false))
                     .collect::<Result<Vec<_>>>()?
             };
             full[at] = Some(values);
