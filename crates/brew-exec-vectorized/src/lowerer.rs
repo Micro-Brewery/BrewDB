@@ -10,7 +10,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
-use brew_physical_planner::tree::{PhysicalOperator, PhysicalPlan, PhysicalScan};
+use brew_physical_planner::{DataSourceScan, PhysicalOperator, PhysicalPlan};
 use brew_pipeline::{
     DataSourceAdapter, ExecutableOperator, ExecutableSink, ExecutableSource, MetaPipeline,
     PipelineBuilder, PipelineKey,
@@ -44,7 +44,7 @@ pub trait VectorizedOperatorLowerer: Debug + Send + Sync {
     fn try_lower(&self, operator: &dyn PhysicalOperator) -> Result<Option<LoweredStage>>;
 }
 
-/// Built-in lowerer translating [`PhysicalScan`] directly into [`DataSourceAdapter`].
+/// Built-in lowerer translating [`DataSourceScan`] directly into [`DataSourceAdapter`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ScanLowerer;
 
@@ -54,7 +54,7 @@ impl VectorizedOperatorLowerer for ScanLowerer {
     }
 
     fn try_lower(&self, operator: &dyn PhysicalOperator) -> Result<Option<LoweredStage>> {
-        let Some(scan) = operator.downcast_ref::<PhysicalScan>() else {
+        let Some(scan) = operator.downcast_ref::<DataSourceScan>() else {
             return Ok(None);
         };
         Ok(Some(LoweredStage::Source(Arc::new(DataSourceAdapter::new(scan.source().clone())))))
@@ -95,19 +95,23 @@ impl VectorizedLowerer {
         root_sink: Arc<dyn ExecutableSink>,
     ) -> Result<MetaPipeline> {
         let mut meta = MetaPipeline::new();
-        let _ = self.lower_subtree(plan.root().as_ref(), root_sink, &mut meta)?;
+        let root_idx = plan.operators().len().checked_sub(1).ok_or_else(|| {
+            Error::internal("cannot lower an empty PhysicalPlan")
+        })?;
+        let _ = self.lower_subtree(plan, root_idx, root_sink, &mut meta)?;
         Ok(meta)
     }
 
     fn lower_subtree(
         &self,
-        root: &dyn PhysicalOperator,
+        plan: &PhysicalPlan,
+        root_idx: usize,
         sink: Arc<dyn ExecutableSink>,
         meta: &mut MetaPipeline,
     ) -> Result<PipelineKey> {
         let mut builder = PipelineBuilder::new(sink);
         let mut operators_top_down = Vec::new();
-        self.walk_linear(root, &mut builder, &mut operators_top_down, meta)?;
+        self.walk_linear(plan, root_idx, &mut builder, &mut operators_top_down, meta)?;
         for op in operators_top_down.into_iter().rev() {
             builder.push_operator(op);
         }
@@ -116,11 +120,13 @@ impl VectorizedLowerer {
 
     fn walk_linear(
         &self,
-        node: &dyn PhysicalOperator,
+        plan: &PhysicalPlan,
+        node_idx: usize,
         builder: &mut PipelineBuilder,
         operators_top_down: &mut Vec<Arc<dyn ExecutableOperator>>,
         meta: &mut MetaPipeline,
     ) -> Result<()> {
+        let node = plan.operators()[node_idx].node.as_ref();
         let stage = self.match_rule(node)?;
         match stage {
             LoweredStage::Source(source) => {
@@ -128,23 +134,23 @@ impl VectorizedLowerer {
                 Ok(())
             }
             LoweredStage::Streaming(op) => {
-                let child = node.children().first().ok_or_else(|| {
+                let &child_idx = node.inputs().first().ok_or_else(|| {
                     Error::internal(format!(
                         "streaming physical operator `{}` has no child",
                         node.name()
                     ))
                 })?;
                 operators_top_down.push(op);
-                self.walk_linear(child.as_ref(), builder, operators_top_down, meta)
+                self.walk_linear(plan, child_idx, builder, operators_top_down, meta)
             }
             LoweredStage::Breaker { sink, source } => {
-                let child = node.children().first().ok_or_else(|| {
+                let &child_idx = node.inputs().first().ok_or_else(|| {
                     Error::internal(format!(
                         "pipeline breaker `{}` has no child",
                         node.name()
                     ))
                 })?;
-                let child_id = self.lower_subtree(child.as_ref(), sink, meta)?;
+                let child_id = self.lower_subtree(plan, child_idx, sink, meta)?;
                 builder.add_dependency(child_id);
                 builder.set_source(source);
                 Ok(())
@@ -171,7 +177,8 @@ mod tests {
 
     use brew_common::{Cancel, Field, LogicalType, Memory, Value};
     use brew_expr::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
-    use brew_physical_planner::tree::{PhysicalPlan, PhysicalProperties, PhysicalScan};
+    use brew_expr::ExprArena;
+    use brew_physical_planner::{DataSourceScan, Operator, PhysicalPlan};
     use brew_pipeline::meta::GlobalSinkState;
     use brew_pipeline::{ExecutionContext, LocalSinkState, PipelineExecutor, SinkStatus};
     use brew_vector::{Chunk, Vector};
@@ -292,9 +299,10 @@ mod tests {
         .expect("vector");
         let chunk = Chunk::new(vec![vec]).expect("chunk");
         let source = Arc::new(StaticSource { schema, chunks: vec![chunk] });
-        let scan = Arc::new(PhysicalScan::new(source, PhysicalProperties::default()));
-        let plan = PhysicalPlan::new(scan).expect("valid physical plan");
-        assert!(plan.explain().contains("PhysicalScan (static)"));
+        let scan = Arc::new(DataSourceScan::new(source, 0).expect("scan"));
+        let plan = PhysicalPlan::new(vec![Operator { logical: 0, node: scan }], &ExprArena::default())
+            .expect("valid physical plan");
+        assert!(plan.explain().contains("DataSourceScan (static)"));
 
         let out = Arc::new(Mutex::new(Vec::new()));
         let sink: Arc<dyn ExecutableSink> = Arc::new(CollectSink { out: out.clone() });

@@ -7,11 +7,10 @@ pub(crate) mod plan;
 pub(crate) mod properties;
 pub(crate) mod schema;
 pub(crate) mod source;
-pub mod tree;
 pub(crate) mod validation;
 
 pub use execution::{ExecutionCapabilities, OperatorStates, PrepareContext, ScanCursor};
-pub use operator::{Operator, PhysicalOperator};
+pub use operator::{Operator, PhysicalOperator, PhysicalRole};
 pub use operator_context::{ExpressionBinder, OperatorContext};
 pub use plan::PhysicalPlan;
 pub use properties::{Boundedness, Properties};

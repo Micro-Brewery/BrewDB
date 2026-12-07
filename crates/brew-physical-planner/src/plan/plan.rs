@@ -28,6 +28,15 @@ impl PhysicalPlan {
     pub fn operators(&self) -> &[Operator] {
         &self.operators
     }
+    /// Root operator of this validated physical plan (always the last entry in topological order).
+    ///
+    /// # Panics
+    ///
+    /// Never panics on a constructed `PhysicalPlan` because `PhysicalPlan::new` rejects empty plans.
+    #[must_use]
+    pub fn root(&self) -> &Operator {
+        self.operators.last().expect("validated physical plan is non-empty")
+    }
     /// Validate generic topology and dispatch semantic checks to every node implementation.
     ///
     /// # Errors
@@ -94,14 +103,28 @@ impl PhysicalPlan {
             return out;
         };
         for (id, operator) in self.operators.iter().enumerate().rev() {
-            let _ = writeln!(
-                out,
-                "{} [logical_root={}, physical={id}, logical={}, columns={}]",
-                operator.node.name(),
-                root.logical,
-                operator.logical,
-                operator.output().width()
-            );
+            match operator.node.explain_detail() {
+                Some(detail) => {
+                    let _ = writeln!(
+                        out,
+                        "{} ({detail}) [logical_root={}, physical={id}, logical={}, columns={}]",
+                        operator.node.name(),
+                        root.logical,
+                        operator.logical,
+                        operator.output().width()
+                    );
+                }
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "{} [logical_root={}, physical={id}, logical={}, columns={}]",
+                        operator.node.name(),
+                        root.logical,
+                        operator.logical,
+                        operator.output().width()
+                    );
+                }
+            }
         }
         out
     }

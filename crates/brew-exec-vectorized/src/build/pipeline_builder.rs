@@ -54,19 +54,23 @@ impl<'a> Building<'a, '_> {
     ) -> Result<Segment<'a>> {
         // Admit the complete graph before a cursor opens or any execution program is prepared.
         let mut consumers = vec![0_usize; physical.operators().len()];
-        let mut capabilities = Vec::with_capacity(physical.operators().len());
         for operator in physical.operators() {
-            let kind = operator.node.execution_capabilities()?;
-            let arity = match kind {
-                ExecutionCapabilities::SOURCE => 0,
-                ExecutionCapabilities::STREAM | ExecutionCapabilities::PASS_THROUGH => 1,
-                _ => {
-                    return Err(Error::not_implemented(
-                        "physical execution capabilities require a pipeline breaker",
-                    ));
+            let expected_arity = if let Some(arity) = builtin_physical_arity(operator.node.as_ref())
+            {
+                arity
+            } else {
+                let kind = operator.node.execution_capabilities()?;
+                match kind {
+                    ExecutionCapabilities::SOURCE => 0,
+                    ExecutionCapabilities::STREAM | ExecutionCapabilities::PASS_THROUGH => 1,
+                    _ => {
+                        return Err(Error::not_implemented(
+                            "physical execution capabilities require a pipeline breaker",
+                        ));
+                    }
                 }
             };
-            if operator.node.inputs().len() != arity {
+            if operator.node.inputs().len() != expected_arity {
                 return Err(Error::internal(
                     "physical execution role has incompatible input arity",
                 ));
@@ -79,98 +83,214 @@ impl<'a> Building<'a, '_> {
                     ));
                 }
             }
-            capabilities.push(kind);
         }
-        let mut prepared: Vec<Option<Segment<'a>>> =
-            (0..physical.operators().len()).map(|_| None).collect();
-        for (at, operator) in physical.operators().iter().enumerate() {
-            let below = operator
-                .node
-                .inputs()
-                .first()
-                .map(|&input| {
-                    prepared[input]
-                        .take()
-                        .ok_or_else(|| Error::internal("physical input has already been consumed"))
-                })
-                .transpose()?;
-            let kind = capabilities[at];
-            let reference = operator.logical;
-            let fused = operator.node.fused_predicate().or_else(|| {
-                (kind == ExecutionCapabilities::SOURCE)
-                    .then(|| self.pushing.as_ref().map(|p| p.node))
-                    .flatten()
-            });
-            let counters = (kind != ExecutionCapabilities::PASS_THROUGH).then(|| {
-                self.watch_doing(
-                    reference,
-                    fused,
-                    self.shape.operator(reference),
-                    self.shape.pipeline(reference),
-                    operator.node.name(),
-                    operator.node.source_name(),
-                )
-            });
-            let context = PrepareContext {
-                plan: self.plan,
-                logical: reference,
-                input: below.as_ref().map(|s| &s.schema),
-                seams: self.seams,
-                session: self.session,
-                marking: self.marking == Some(reference),
-            };
-            let role = match native_scan::try_prepare(
-                self,
-                operator,
-                &sources.tables,
-                counters.clone(),
-            )? {
-                Some(state) => state,
-                None => operator.node.clone().create_state(&context)?,
-            };
-            if role.capabilities() != kind {
-                return Err(Error::internal(
-                    "physical operator prepared different execution capabilities",
-                ));
-            }
-            prepared[at] = Some(match (kind, role, below) {
-                (
-                    ExecutionCapabilities::SOURCE,
-                    OperatorStates { source: Some(source), .. },
-                    None,
-                ) => Segment::new(
-                    brew_pipeline::watch_source(source, counters.expect("source counters")),
-                    operator.output().clone(),
-                )
-                .reads(),
-                (
-                    ExecutionCapabilities::STREAM,
-                    OperatorStates { stream: Some(stream), .. },
-                    Some(below),
-                ) => below.then(
-                    brew_pipeline::watch_stream(stream, counters.expect("stream counters")),
-                    operator.output().clone(),
-                ),
-                (
-                    ExecutionCapabilities::PASS_THROUGH,
-                    OperatorStates { pass_through: true, .. },
-                    Some(below),
-                ) => below,
-                _ => {
-                    return Err(Error::internal(
-                        "physical operator prepared a different execution role",
-                    ));
-                }
-            });
-        }
+        let root_idx = physical
+            .operators()
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| Error::internal("physical plan produced no root"))?;
+        let segment = self.lower_physical_node(physical, root_idx, sources)?;
         self.pruning.clear();
         self.needles.clear();
         self.pushing = None;
-        prepared
-            .last_mut()
-            .and_then(Option::take)
-            .ok_or_else(|| Error::internal("physical plan produced no source"))
+        Ok(segment)
     }
+
+    fn lower_physical_node(
+        &mut self,
+        physical: &PhysicalPlan,
+        at: usize,
+        sources: &CatalogSources<'a>,
+    ) -> Result<Segment<'a>> {
+        let operator = &physical.operators()[at];
+        let reference = operator.logical;
+        let id = self.shape.operator(reference);
+        let pipeline = self.shape.pipeline(reference);
+        let plan = self.plan;
+        let memory = self.memory;
+
+        if operator.node.downcast_ref::<brew_physical_planner::Dummy>().is_some() {
+            let dummy = Dummy::new();
+            let schema = dummy.schema().clone();
+            let counters = self.watch(reference, id, pipeline, "Dummy", None);
+            return Ok(Segment::new(Arc::new(Watched::new(dummy, counters)), schema));
+        }
+
+        if let Some(values_op) = operator.node.downcast_ref::<brew_physical_planner::Values>() {
+            let values =
+                Values::new(plan, values_op.index, values_op.columns, values_op.rows, self.session)?;
+            let schema = values.schema().clone();
+            let counters = self.watch(reference, id, pipeline, "Values", None);
+            return Ok(Segment::new(Arc::new(Watched::new(values, counters)), schema));
+        }
+
+        if let Some(limit_op) = operator.node.downcast_ref::<brew_physical_planner::Limit>() {
+            let below = self.lower_physical_node(physical, limit_op.input, sources)?;
+            let schema = below.schema.clone();
+            let limit = Limit::new(
+                edge(plan, limit_op.count, &schema)?,
+                edge(plan, limit_op.offset, &schema)?,
+            )
+            .in_session(self.session);
+            let counters = self.watch(reference, id, pipeline, "Limit", None);
+            return Ok(below.then(Arc::new(Watched::new(limit, counters)), schema));
+        }
+
+        if let Some(ties_op) = operator.node.downcast_ref::<brew_physical_planner::LimitTies>() {
+            let below = self.lower_physical_node(physical, ties_op.input, sources)?;
+            let schema = below.schema.clone();
+            let exprs: Vec<ExprRef> =
+                plan.sort_key_list(ties_op.keys).iter().map(|key| key.expr).collect();
+            let limit = Limit::new(
+                edge(plan, ties_op.count, &schema)?,
+                edge(plan, ties_op.offset, &schema)?,
+            )
+            .with_ties(Prepared::new(plan, &exprs, &schema)?)
+            .in_session(self.session);
+            let counters = self.watch(reference, id, pipeline, "Limit", None);
+            return Ok(below.then(Arc::new(Watched::new(limit, counters)), schema));
+        }
+
+        if let Some(pct_op) = operator.node.downcast_ref::<brew_physical_planner::LimitPercent>() {
+            let below = self.lower_physical_node(physical, pct_op.input, sources)?;
+            let schema = below.schema.clone();
+            let (limit, out) = LimitPercent::new(
+                portion(plan, pct_op.percent, &schema)?,
+                edge(plan, pct_op.offset, &schema)?,
+                memory,
+                self.session,
+            );
+            let counters = self.watch(reference, id, pipeline, "LimitPercent", None);
+            let reading = Arc::clone(&counters);
+            self.close(below, pipeline, Arc::new(Watched::new(limit, counters)));
+            return Ok(Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline));
+        }
+
+        if let Some(sort_op) = operator.node.downcast_ref::<brew_physical_planner::Sort>() {
+            let below = self.lower_physical_node(physical, sort_op.input, sources)?;
+            let schema = below.schema.clone();
+            let (sort, out) = Sort::new(plan, &schema, sort_op.keys, memory)?;
+            let sort = sort.in_session(self.session);
+            let counters = self.watch(reference, id, pipeline, "Sort", None);
+            let reading = Arc::clone(&counters);
+            self.close(below, pipeline, Arc::new(Watched::new(sort, counters)));
+            return Ok(Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline));
+        }
+
+        if let Some(top_op) = operator.node.downcast_ref::<brew_physical_planner::TopN>() {
+            let input_logical = physical.operators()[top_op.input].logical;
+            let cutoff = Cutoff::new();
+            let prev_cutoff = self.cutoff.replace(Arc::clone(&cutoff));
+            let below = self.lower_physical_node(physical, top_op.input, sources)?;
+            self.cutoff = prev_cutoff;
+            let _ = cutoff::arm(&cutoff, plan, input_logical, top_op.keys);
+            let schema = below.schema.clone();
+            let (top, out) =
+                TopN::new(plan, &schema, top_op.keys, top_op.count, top_op.offset, memory)?;
+            let top = top.telling(cutoff).in_session(self.session);
+            let counters = self.watch(reference, id, pipeline, "TopN", None);
+            let reading = Arc::clone(&counters);
+            self.close(below, pipeline, Arc::new(Watched::new(top, counters)));
+            return Ok(Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline));
+        }
+
+        if let Some(distinct_op) = operator.node.downcast_ref::<brew_physical_planner::Distinct>() {
+            let below = self.lower_physical_node(physical, distinct_op.input, sources)?;
+            let schema = below.schema.clone();
+            let (distinct, out) = Distinct::new(plan, &schema, distinct_op.on, memory)?;
+            let distinct = distinct.in_session(self.session);
+            let counters = self.watch(reference, id, pipeline, "Distinct", None);
+            let reading = Arc::clone(&counters);
+            self.close(below, pipeline, Arc::new(Watched::new(distinct, counters)));
+            return Ok(Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline));
+        }
+
+        // Scan, Filter, Project, and any custom executable PhysicalOperator.
+        let kind = operator.node.execution_capabilities()?;
+        let below = match operator.node.inputs() {
+            [] => None,
+            [child] => Some(self.lower_physical_node(physical, *child, sources)?),
+            _ => {
+                return Err(Error::internal(
+                    "physical execution role has incompatible input arity",
+                ));
+            }
+        };
+        let fused = operator.node.fused_predicate().or_else(|| {
+            (kind == ExecutionCapabilities::SOURCE)
+                .then(|| self.pushing.as_ref().map(|p| p.node))
+                .flatten()
+        });
+        let counters = (kind != ExecutionCapabilities::PASS_THROUGH).then(|| {
+            self.watch_doing(
+                reference,
+                fused,
+                id,
+                pipeline,
+                operator.node.name(),
+                operator.node.source_name(),
+            )
+        });
+        let context = PrepareContext {
+            plan: self.plan,
+            logical: reference,
+            input: below.as_ref().map(|s| &s.schema),
+            seams: self.seams,
+            session: self.session,
+            marking: self.marking == Some(reference),
+        };
+        let role = match native_scan::try_prepare(self, operator, &sources.tables, counters.clone())?
+        {
+            Some(state) => state,
+            None => operator.node.clone().create_state(&context)?,
+        };
+        if role.capabilities() != kind {
+            return Err(Error::internal(
+                "physical operator prepared different execution capabilities",
+            ));
+        }
+        match (kind, role, below) {
+            (ExecutionCapabilities::SOURCE, OperatorStates { source: Some(source), .. }, None) => {
+                Ok(Segment::new(
+                    brew_pipeline::watch_source(source, counters.expect("source counters")),
+                    operator.output().clone(),
+                )
+                .reads())
+            }
+            (
+                ExecutionCapabilities::STREAM,
+                OperatorStates { stream: Some(stream), .. },
+                Some(below),
+            ) => Ok(below.then(
+                brew_pipeline::watch_stream(stream, counters.expect("stream counters")),
+                operator.output().clone(),
+            )),
+            (
+                ExecutionCapabilities::PASS_THROUGH,
+                OperatorStates { pass_through: true, .. },
+                Some(below),
+            ) => Ok(below),
+            _ => Err(Error::internal("physical operator prepared a different execution role")),
+        }
+    }
+}
+
+fn builtin_physical_arity(node: &dyn brew_physical_planner::PhysicalOperator) -> Option<usize> {
+    if node.downcast_ref::<brew_physical_planner::Dummy>().is_some()
+        || node.downcast_ref::<brew_physical_planner::Values>().is_some()
+    {
+        return Some(0);
+    }
+    if node.downcast_ref::<brew_physical_planner::Limit>().is_some()
+        || node.downcast_ref::<brew_physical_planner::LimitPercent>().is_some()
+        || node.downcast_ref::<brew_physical_planner::LimitTies>().is_some()
+        || node.downcast_ref::<brew_physical_planner::Sort>().is_some()
+        || node.downcast_ref::<brew_physical_planner::TopN>().is_some()
+        || node.downcast_ref::<brew_physical_planner::Distinct>().is_some()
+    {
+        return Some(1);
+    }
+    None
 }
 
 #[cfg(test)]

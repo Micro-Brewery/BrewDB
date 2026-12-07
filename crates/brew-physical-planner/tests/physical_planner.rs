@@ -61,14 +61,46 @@ fn a_filter_above_reordered_projection_stays_a_stream() {
 
 #[test]
 fn unsupported_relation_is_explicit_and_does_not_open_sources() {
-    let plan = Plan::parse("Limit 1 offset 0\n  Get memory.main.t AS t #0 [a::INTEGER]")
-        .expect("logical plan");
+    let plan = Plan::parse(
+        "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  Get memory.main.t AS t #0 [a::INTEGER]",
+    )
+    .expect("logical plan");
     let mut sources = Sources::default();
     assert!(matches!(
         plan_physical(&plan, plan.root(), &mut sources).expect("adapter"),
         PlanAttempt::Legacy { reason: LegacyReason::Relation, .. }
     ));
     assert_eq!(sources.calls, 0);
+}
+
+#[test]
+fn batch1_operators_plan_into_validated_physical_plans() {
+    let cases = [
+        ("Dummy", "Dummy", 1usize),
+        ("Values #0 [a::INTEGER] rows=[[1::INTEGER], [2::INTEGER]]", "Values", 1),
+        ("Limit 1 offset 0\n  Get memory.main.t AS t #0 [a::INTEGER]", "Limit", 2),
+        (
+            "TopN 5 offset 1 [#0.0::INTEGER ASC NULLS FIRST]\n  Get memory.main.t AS t #0 [a::INTEGER]",
+            "TopN",
+            2,
+        ),
+        (
+            "Sort [#0.0::INTEGER DESC NULLS LAST]\n  Get memory.main.t AS t #0 [a::INTEGER]",
+            "Sort",
+            2,
+        ),
+        ("Distinct on=[]\n  Get memory.main.t AS t #0 [a::INTEGER]", "Distinct", 2),
+    ];
+    for (text, root_name, expected_len) in cases {
+        let plan = Plan::parse(text).expect("logical plan");
+        let PlanAttempt::Planned(physical) =
+            plan_physical(&plan, plan.root(), &mut Sources::default()).expect("plan")
+        else {
+            panic!("Batch 1 operator `{root_name}` must plan into PhysicalPlan: {text}");
+        };
+        assert_eq!(physical.operators().len(), expected_len, "{text}");
+        assert_eq!(physical.root().node.name(), root_name, "{text}");
+    }
 }
 
 #[test]
