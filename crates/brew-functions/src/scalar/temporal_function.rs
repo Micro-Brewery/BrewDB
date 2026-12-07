@@ -16,6 +16,13 @@ struct TemporalFunction {
     zone: SessionTimeZone,
     lowering: bool,
 }
+fn uses_session_zone(name: &str, signature: &Signature) -> bool {
+    matches!(name, "timezone" | "make_timestamptz")
+        || crate::scalar::pgformat::formats(name)
+        || signature.returns == LogicalType::TimestampTz
+        || signature.arguments.contains(&LogicalType::TimestampTz)
+}
+
 impl TemporalDefinition {
     fn selected(
         &self,
@@ -49,12 +56,9 @@ impl TemporalDefinition {
                 ),
             };
         descriptor.null_behavior = brew_expr::function::NullBehavior::Strict;
-        let lowering = zone.is_utc();
-        if !lowering
-            || self.name == "timezone"
-            || signature.returns == LogicalType::TimestampTz
-            || signature.arguments.contains(&LogicalType::TimestampTz)
-        {
+        let zoned = uses_session_zone(self.name, signature);
+        let lowering = zone.is_utc() || !zoned;
+        if zoned {
             descriptor.volatility = brew_expr::function::Volatility::Stable;
         }
         Some(ScalarFunctionBinding {
@@ -88,8 +92,9 @@ impl ScalarFunctionFactory for TemporalDefinition {
         signature: &Signature,
         context: brew_expr::function::ScalarBindContext<'_>,
     ) -> Result<Option<ScalarFunctionBinding>> {
-        // UTC is a value-only specialization and may share the signature cache.
-        if context.session.session_time_zone().is_utc() {
+        // UTC and non-zoned DATE/TIMESTAMP calls are value-only specializations and share the signature cache.
+        if context.session.session_time_zone().is_utc() || !uses_session_zone(self.name, signature)
+        {
             return Ok(None);
         }
 
