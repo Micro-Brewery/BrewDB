@@ -308,27 +308,27 @@ impl Deparse<'_> {
             Expr::Input(_) => {
                 unreachable!("physical input slots cannot enter logical optimization")
             }
-            Expr::Column(binding) | Expr::LambdaParam(binding) => self.column(*binding),
-            Expr::Constant(value) => self.constant(plan.value(*value), plan.expr_type(at)),
-            Expr::Cast { input, .. } => self.cast(*input, plan.expr_type(at)),
-            Expr::Compare { op, left, right } => self.compare(*op, *left, *right),
+            Expr::Column(binding) | Expr::LambdaParam(binding) => self.column(binding),
+            Expr::Constant(value) => self.constant(plan.value(value), plan.expr_type(at)),
+            Expr::Cast { input, .. } => self.cast(input, plan.expr_type(at)),
+            Expr::Compare { op, left, right } => self.compare(op, left, right),
             Expr::Conjunction { op, children } => {
                 let parts: Vec<String> =
-                    plan.expr_list(*children).iter().map(|&child| self.expr(child)).collect();
+                    plan.expr_list(children).iter().map(|&child| self.expr(child)).collect();
                 format!("({})", parts.join(&format!(" {} ", op.keyword())))
             }
-            Expr::Function { name, args } => self.function(at, plan.string(*name), *args),
+            Expr::Function { name, args } => self.function(at, plan.string(name), args),
             Expr::Aggregate { name, args, distinct, filter } => {
-                self.aggregate(plan.string(*name), *args, *distinct, *filter)
+                self.aggregate(plan.string(name), args, distinct, filter)
             }
             Expr::Window { name, args, distinct, filter, .. } => {
-                let call = self.aggregate(plan.string(*name), *args, *distinct, *filter);
+                let call = self.aggregate(plan.string(name), args, distinct, filter);
                 let window = self.names.windows.get(&at).map_or("w1", String::as_str);
                 format!("{call} OVER {window}")
             }
             Expr::Case { arms, otherwise } => {
                 let mut out = "CASE".to_owned();
-                for arm in plan.arm_list(*arms) {
+                for arm in plan.arm_list(arms) {
                     out.push_str(&format!(
                         " WHEN {} THEN {}",
                         self.expr(arm.when),
@@ -336,12 +336,17 @@ impl Deparse<'_> {
                     ));
                 }
                 let otherwise = match otherwise {
-                    Some(otherwise) => self.expr(*otherwise),
+                    Some(otherwise) => self.expr(otherwise),
                     None => self.constant(&Value::Null, plan.expr_type(at)),
                 };
                 format!("{out} ELSE {otherwise} END")
             }
-            Expr::Lambda { body, .. } => self.expr(*body),
+            Expr::Lambda { body, .. } => self.expr(body),
+            Expr::Extension(reference) => {
+                let mut formatted = String::new();
+                let _ = plan.expression(reference).format_expr(plan, reference, &mut formatted);
+                formatted
+            }
         }
     }
 
@@ -386,7 +391,7 @@ impl Deparse<'_> {
         if matches!(op, CompareOp::DistinctFrom | CompareOp::NotDistinctFrom) {
             let not = if op == CompareOp::DistinctFrom { "NOT " } else { "" };
             if let Expr::Constant(value) = self.plan.expr(right) {
-                match self.plan.value(*value) {
+                match self.plan.value(value) {
                     Value::Null => return format!("({operand} IS {not}NULL)"),
                     Value::Boolean(true) => return format!("({operand} IS {not}TRUE)"),
                     Value::Boolean(false) => return format!("({operand} IS {not}FALSE)"),
@@ -457,7 +462,7 @@ impl Deparse<'_> {
     /// before `EXPLAIN` sees it.
     fn cast(&self, input: ExprRef, to: &LogicalType) -> String {
         if let Expr::Constant(value) = self.plan.expr(input) {
-            let value = self.plan.value(*value);
+            let value = self.plan.value(value);
             if value.is_null() {
                 return self.constant(value, to);
             }

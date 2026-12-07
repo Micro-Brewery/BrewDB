@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use brew_common::{Error, LogicalType, Result, Span, Value};
-use brew_expr::{Arm, Expr, ExprAccess, ExprRef, Slice, SortKey, StrRef, ValueRef};
+use brew_expr::{
+    Arm, Expr, ExprAccess, ExprRef, Expression, InputExpr, Slice, SortKey, StrRef, ValueRef,
+};
 
 use crate::Schema;
 
@@ -13,7 +15,7 @@ use crate::Schema;
 /// bindings can resolve the same expression against different input layouts without modifying it.
 #[derive(Debug, Clone, Default)]
 pub struct InputBindings {
-    columns: BTreeMap<ExprRef, Expr>,
+    columns: BTreeMap<ExprRef, InputExpr>,
 }
 
 impl InputBindings {
@@ -40,7 +42,7 @@ impl InputBindings {
         if !visited.insert(at) {
             return Ok(());
         }
-        match *source.expr(at) {
+        match source.expr(at) {
             Expr::Column(binding) => {
                 let position = input.position_of(binding).ok_or_else(|| {
                     Error::internal(format!(
@@ -53,7 +55,7 @@ impl InputBindings {
                 }
                 let position = u32::try_from(position)
                     .map_err(|_| Error::internal("physical input has too many columns"))?;
-                self.columns.insert(at, Expr::Input(position));
+                self.columns.insert(at, InputExpr { index: position });
             }
             Expr::Input(_) => {
                 return Err(Error::internal("physical binding was given an execution slot"));
@@ -106,8 +108,15 @@ pub struct InputExpressions<'a, E> {
 }
 
 impl<E: ExprAccess> ExprAccess for InputExpressions<'_, E> {
-    fn expr(&self, reference: ExprRef) -> &Expr {
-        self.bindings.columns.get(&reference).unwrap_or_else(|| self.source.expr(reference))
+    fn expression(&self, reference: ExprRef) -> &dyn Expression {
+        self.bindings
+            .columns
+            .get(&reference)
+            .map_or_else(|| self.source.expression(reference), |input| input as &dyn Expression)
+    }
+
+    fn as_access(&self) -> &dyn ExprAccess {
+        self
     }
 
     fn expr_type(&self, reference: ExprRef) -> &LogicalType {

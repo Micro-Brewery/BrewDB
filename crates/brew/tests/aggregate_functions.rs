@@ -14,7 +14,7 @@ fn a_standalone_scalar_only_registry_keeps_builtin_aggregates() {
     )
     .expect("a partial function registry does not remove builtin aggregates");
     let aggregate = (0..plan.expr_count())
-        .find_map(|reference| match *plan.expr(u32::try_from(reference).unwrap()) {
+        .find_map(|reference| match plan.expr(u32::try_from(reference).unwrap()) {
             brew_logical_planner::Expr::Aggregate { name, .. } => Some(name),
             _ => None,
         })
@@ -41,7 +41,7 @@ fn group_and_window_calls_retain_the_selected_aggregate_definition() {
     let mut aggregates = 0;
     let mut windows = 0;
     for reference in 0..plan.expr_count() {
-        let name = match *plan.expr(u32::try_from(reference).unwrap()) {
+        let name = match plan.expr(u32::try_from(reference).unwrap()) {
             brew_logical_planner::Expr::Aggregate { name, .. } => {
                 aggregates += 1;
                 name

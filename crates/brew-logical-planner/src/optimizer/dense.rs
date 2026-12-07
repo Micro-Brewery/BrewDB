@@ -131,9 +131,9 @@ fn densify(plan: &mut Plan, stats: &Facts) {
         };
         // One column and one only, for the reason in the module doc.
         let &[key] = plan.expr_list(groups) else { continue };
-        let &Expr::Column(binding) = plan.expr(key) else { continue };
+        let Expr::Column(binding) = plan.expr(key) else { continue };
         let wide_sum = match plan.expr_list(aggregates) {
-            &[call] => match *plan.expr(call) {
+            &[call] => match plan.expr(call) {
                 Expr::Aggregate { name, args, distinct: false, filter: None } => {
                     plan.string(name) == "sum"
                         && plan.expr_type(call).physical() == PhysicalType::Int128

@@ -210,7 +210,7 @@ impl Binder<'_> {
     /// is a null list and anything but a boolean falls through to the table.
     pub(crate) fn current_schemas(&mut self, argument: ExprRef) -> Result<Option<ExprRef>> {
         let list = LogicalType::list(LogicalType::Varchar);
-        let Expr::Constant(held) = *self.plan().expr(argument) else {
+        let Expr::Constant(held) = self.plan().expr(argument) else {
             return Err(Error::binder(
                 "The \"include_implicit\" argument in function \"current_schemas\" must be a \
                  constant expression",

@@ -74,11 +74,11 @@ fn keyed(plan: &Plan, facts: &Facts) -> BTreeMap<NodeRef, BTreeSet<u32>> {
             continue;
         };
         for &condition in plan.expr_list(conditions) {
-            let Expr::Compare { op: CompareOp::Equal, left, right } = *plan.expr(condition) else {
+            let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
                 continue;
             };
             for side in [left, right] {
-                let Expr::Column(binding) = *plan.expr(side) else { continue };
+                let Expr::Column(binding) = plan.expr(side) else { continue };
                 let Some(scan) = walk::scan_of(plan, at, binding.table) else { continue };
                 if often_null(plan, scan, binding.column, facts) {
                     found.entry(scan).or_default().insert(binding.column);
@@ -201,7 +201,7 @@ fn present(plan: &mut Plan, column: ColumnBinding, ty: LogicalType) -> ExprRef {
 
 /// The parts of a conjunction, or the predicate itself when it is not one.
 fn conjuncts(plan: &Plan, predicate: ExprRef) -> Vec<ExprRef> {
-    match *plan.expr(predicate) {
+    match plan.expr(predicate) {
         Expr::Conjunction { op: ConjunctionOp::And, children } => plan.expr_list(children).to_vec(),
         _ => vec![predicate],
     }

@@ -1,19 +1,138 @@
 //! Owned expression storage shared by binding, rewriting and execution preparation.
 
-use std::collections::BTreeMap;
+use std::any::{Any, TypeId};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Debug;
 
 use brew_common::{Error, LogicalType, Result, Span, Value};
 
-use super::{Arm, ColumnBinding, Expr, ExprAccess, ExprRef, Slice, SortKey, StrRef, ValueRef};
+use super::{
+    AggregateExpr, Arm, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr,
+    ConjunctionExpr, ConstantExpr, Expr, ExprAccess, ExprRef, Expression, FunctionExpr, InputExpr,
+    LambdaExpr, LambdaParamExpr, Slice, SortKey, StrRef, ValueRef, WindowExpr,
+};
+
+/// Input accepted by [`ExprArena::add_expression`]; owned trait objects are unpacked into
+/// concrete typed pools.
+#[doc(hidden)]
+pub trait InsertExpression {
+    /// Insert the concrete expression with its return type and source range.
+    fn insert(self, arena: &mut ExprArena, ty: LogicalType, span: Span) -> ExprRef;
+}
+
+impl<T: Expression + Clone> InsertExpression for T {
+    fn insert(self, arena: &mut ExprArena, ty: LogicalType, span: Span) -> ExprRef {
+        arena.insert_expression(self, ty, span)
+    }
+}
+
+impl InsertExpression for Box<dyn Expression> {
+    fn insert(self, arena: &mut ExprArena, ty: LogicalType, span: Span) -> ExprRef {
+        self.insert_owned(arena, ty, span)
+    }
+}
+
+trait Pool: Debug + Send + Sync {
+    fn clone_pool(&self) -> Box<dyn Pool>;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+    fn get(&self, at: usize) -> &dyn Expression;
+    fn get_mut(&mut self, at: usize) -> &mut dyn Expression;
+}
+
+#[derive(Debug, Clone)]
+struct TypedPool<T> {
+    values: Vec<T>,
+}
+
+impl<T: Expression + Clone> Pool for TypedPool<T> {
+    fn clone_pool(&self) -> Box<dyn Pool> {
+        Box::new(self.clone())
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn get(&self, at: usize) -> &dyn Expression {
+        &self.values[at]
+    }
+
+    fn get_mut(&mut self, at: usize) -> &mut dyn Expression {
+        &mut self.values[at]
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Position {
+    pool: u32,
+    at: u32,
+}
+
+/// Heterogeneous expressions stored in contiguous pools of concrete values.
+#[derive(Debug, Default)]
+struct ExpressionPool {
+    nodes: Vec<Position>,
+    pools: Vec<Box<dyn Pool>>,
+    types: HashMap<TypeId, usize>,
+}
+
+impl Clone for ExpressionPool {
+    fn clone(&self) -> Self {
+        Self {
+            nodes: self.nodes.clone(),
+            pools: self.pools.iter().map(|pool| pool.clone_pool()).collect(),
+            types: self.types.clone(),
+        }
+    }
+}
+
+impl ExpressionPool {
+    fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    fn push<T: Expression + Clone>(&mut self, value: T) -> ExprRef {
+        let pool = *self.types.entry(TypeId::of::<T>()).or_insert_with(|| {
+            let id = self.pools.len();
+            self.pools.push(Box::new(TypedPool::<T> { values: Vec::new() }));
+            id
+        });
+        let values = self.pools[pool]
+            .as_any_mut()
+            .downcast_mut::<TypedPool<T>>()
+            .expect("type-indexed expression pool");
+        let at = values.values.len();
+        values.values.push(value);
+        let id = self.nodes.len();
+        self.nodes.push(Position {
+            pool: pool.try_into().expect("expression pool count fits u32"),
+            at: at.try_into().expect("expression pool length fits u32"),
+        });
+        id.try_into().expect("a plan arena cannot hold four billion entries")
+    }
+
+    fn get(&self, at: usize) -> &dyn Expression {
+        let pos = self.nodes[at];
+        self.pools[pos.pool as usize].get(pos.at as usize)
+    }
+
+    fn get_mut(&mut self, at: usize) -> &mut dyn Expression {
+        let pos = self.nodes[at];
+        self.pools[pos.pool as usize].get_mut(pos.at as usize)
+    }
+}
 
 /// Bound expressions and their parallel types, source spans, constants and list pools.
 ///
-/// One owner holds every pool. A relational plan embeds this arena and uses its interned strings,
-/// expression lists and ordering keys directly, so moving expressions between layers requires no
-/// conversion or per-node allocation. Cloning keeps indices stable and shares function leases.
+/// One owner holds every pool. Built-in typed expressions (`ColumnExpr`, `CompareExpr`,
+/// `FunctionExpr`, ...) and custom [`Expression`] extensions live in contiguous typed pools
+/// without per-node heap allocations. A relational plan embeds this arena and uses its interned
+/// strings, expression lists and ordering keys directly, so moving expressions between layers
+/// requires no conversion or per-node allocation. Cloning keeps indices stable and shares
+/// function leases.
 #[derive(Debug, Clone, Default)]
 pub struct ExprArena {
-    exprs: Vec<Expr>,
+    exprs: ExpressionPool,
     has_input_slots: bool,
     expr_spans: Vec<Span>,
     types: Vec<LogicalType>,
@@ -84,86 +203,97 @@ impl ExprArena {
 
     /// Appends an expression and the type it evaluates to.
     pub fn add_expr(&mut self, expr: Expr, ty: LogicalType) -> ExprRef {
-        let span = self.inferred_expr_span(&expr);
-        self.add_expr_at(expr, ty, span)
+        let id = self.add_expr_at(expr, ty, Span::new(0, 0));
+        let span = self.inferred_expr_span(self.expression(id));
+        self.expr_spans[id as usize] = span;
+        id
     }
 
-    /// Appends a typed expression node (`ColumnExpr`, `CastExpr`, `FunctionExpr`, etc.) and its
-    /// return type, inferring its span from its operands.
-    pub fn add_expression<E: Into<Expr>>(&mut self, expr: E, ty: LogicalType) -> ExprRef {
-        self.add_expr(expr.into(), ty)
+    /// Appends any concrete [`Expression`] (built-in typed struct or custom extension) or boxed
+    /// `Box<dyn Expression>` and its return type, inferring its span from its operands.
+    pub fn add_expression(&mut self, expr: impl InsertExpression, ty: LogicalType) -> ExprRef {
+        let id = expr.insert(self, ty, Span::new(0, 0));
+        let span = self.inferred_expr_span(self.expression(id));
+        self.expr_spans[id as usize] = span;
+        id
     }
 
-    /// Appends a typed expression node with an explicit source span.
-    pub fn add_expression_at<E: Into<Expr>>(
+    /// Appends any concrete [`Expression`] or boxed `Box<dyn Expression>` with an explicit source
+    /// span.
+    pub fn add_expression_at(
         &mut self,
-        expr: E,
+        expr: impl InsertExpression,
         ty: LogicalType,
         span: Span,
     ) -> ExprRef {
-        self.add_expr_at(expr.into(), ty, span)
+        expr.insert(self, ty, span)
+    }
+
+    pub(crate) fn insert_expression<T: Expression + Clone>(
+        &mut self,
+        expr: T,
+        ty: LogicalType,
+        span: Span,
+    ) -> ExprRef {
+        if TypeId::of::<T>() == TypeId::of::<Expr>() {
+            let unpacked = *(&expr as &dyn Any).downcast_ref::<Expr>().expect("checked Expr type");
+            return self.add_expr_at(unpacked, ty, span);
+        }
+        self.has_input_slots |= TypeId::of::<T>() == TypeId::of::<InputExpr>();
+        self.types.push(ty);
+        self.expr_spans.push(span);
+        self.exprs.push(expr)
     }
 
     /// Appends an expression and its type with the source range that produced it.
     pub fn add_expr_at(&mut self, expr: Expr, ty: LogicalType, span: Span) -> ExprRef {
-        self.has_input_slots |= matches!(expr, Expr::Input(_));
-        self.types.push(ty);
-        self.expr_spans.push(span);
-        push(&mut self.exprs, expr)
-    }
-
-    fn inferred_expr_span(&self, expr: &Expr) -> Span {
-        let mut span = Span::new(0, 0);
-        let mut include = |reference: ExprRef| {
-            span = merge_span(span, self.expr_span(reference));
-        };
-        match *expr {
-            Expr::Column(_) | Expr::Input(_) | Expr::Constant(_) | Expr::LambdaParam(_) => {}
-            Expr::Cast { input, .. } => include(input),
-            Expr::Lambda { body, .. } => include(body),
-            Expr::Compare { left, right, .. } => {
-                include(left);
-                include(right);
+        match expr {
+            Expr::Column(binding) => self.insert_expression(ColumnExpr { binding }, ty, span),
+            Expr::Input(index) => self.insert_expression(InputExpr { index }, ty, span),
+            Expr::Constant(value) => self.insert_expression(ConstantExpr { value }, ty, span),
+            Expr::Cast { input, try_cast } => {
+                self.insert_expression(CastExpr { input, try_cast }, ty, span)
             }
-            Expr::Conjunction { children, .. } => {
-                for &child in self.expr_list(children) {
-                    include(child);
-                }
+            Expr::Compare { op, left, right } => {
+                self.insert_expression(CompareExpr { op, left, right }, ty, span)
             }
-            Expr::Function { args, .. } => {
-                for &arg in self.expr_list(args) {
-                    include(arg);
-                }
+            Expr::Conjunction { op, children } => {
+                self.insert_expression(ConjunctionExpr { op, children }, ty, span)
             }
-            Expr::Aggregate { args, filter, .. } => {
-                for &arg in self.expr_list(args) {
-                    include(arg);
-                }
-                if let Some(filter) = filter {
-                    include(filter);
-                }
+            Expr::Function { name, args } => {
+                self.insert_expression(FunctionExpr { name, args }, ty, span)
             }
-            Expr::Window { args, filter, order, .. } => {
-                for &arg in self.expr_list(args) {
-                    include(arg);
-                }
-                if let Some(filter) = filter {
-                    include(filter);
-                }
-                for key in self.sort_key_list(order) {
-                    include(key.expr);
-                }
+            Expr::Aggregate { name, args, distinct, filter } => {
+                self.insert_expression(AggregateExpr { name, args, distinct, filter }, ty, span)
+            }
+            Expr::Window { name, args, distinct, filter, ignore_nulls, order } => {
+                self.insert_expression(
+                    WindowExpr { name, args, distinct, filter, ignore_nulls, order },
+                    ty,
+                    span,
+                )
             }
             Expr::Case { arms, otherwise } => {
-                for arm in self.arm_list(arms) {
-                    include(arm.when);
-                    include(arm.then);
-                }
-                if let Some(otherwise) = otherwise {
-                    include(otherwise);
-                }
+                self.insert_expression(CaseExpr { arms, otherwise }, ty, span)
+            }
+            Expr::Lambda { table, params, body } => {
+                self.insert_expression(LambdaExpr { table, params, body }, ty, span)
+            }
+            Expr::LambdaParam(binding) => {
+                self.insert_expression(LambdaParamExpr { binding }, ty, span)
+            }
+            Expr::Extension(src) => {
+                let cloned = self.expression(src).clone_expression();
+                self.add_expression_at(cloned, ty, span)
             }
         }
+    }
+
+    fn inferred_expr_span(&self, expr: &dyn Expression) -> Span {
+        let mut span = Span::new(0, 0);
+        expr.for_each_child(self, &mut |reference| {
+            span = merge_span(span, self.expr_span(reference));
+        });
         span
     }
 
@@ -231,14 +361,27 @@ impl ExprArena {
         extend(&mut self.arms, arms.iter().copied())
     }
 
-    /// The expression at `reference`.
+    /// Polymorphic [`Expression`] trait object stored at `reference`.
     ///
     /// # Panics
     ///
     /// If the reference is not in the arena.
     #[must_use]
-    pub fn expr(&self, reference: ExprRef) -> &Expr {
-        &self.exprs[reference as usize]
+    pub fn expression(&self, reference: ExprRef) -> &dyn Expression {
+        self.exprs.get(reference as usize)
+    }
+
+    /// Lightweight [`Expr`] enum view of the expression at `reference`.
+    ///
+    /// Returns [`Expr::Extension`] for custom extension expressions stored outside the built-in
+    /// family.
+    ///
+    /// # Panics
+    ///
+    /// If the reference is not in the arena.
+    #[must_use]
+    pub fn expr(&self, reference: ExprRef) -> Expr {
+        self.expression(reference).to_builtin().unwrap_or(Expr::Extension(reference))
     }
 
     /// The type the expression at `reference` evaluates to.
@@ -339,9 +482,11 @@ impl ExprArena {
     /// If the reference is not in the arena, or if it is not a column reference, both of which are
     /// bugs in the pass rather than anything a plan can be.
     pub fn rebind(&mut self, reference: ExprRef, binding: ColumnBinding) {
-        match &mut self.exprs[reference as usize] {
-            Expr::Column(held) => *held = binding,
-            other => panic!("expression {reference} is {other:?}, not a column"),
+        let node = self.exprs.get_mut(reference as usize);
+        if let Some(column) = node.downcast_mut::<ColumnExpr>() {
+            column.binding = binding;
+        } else {
+            panic!("expression {reference} is {node:?}, not a column");
         }
     }
 
@@ -369,7 +514,7 @@ impl ExprArena {
     }
 
     fn validate_expr(&self, reference: ExprRef) -> Result<()> {
-        super::Expression::validate(self.expr(reference), self, reference)
+        self.expression(reference).validate(self, reference)
     }
 
     /// Number of entries in the value table.
@@ -436,8 +581,11 @@ impl ExprArena {
 }
 
 impl ExprAccess for ExprArena {
-    fn expr(&self, reference: ExprRef) -> &Expr {
-        self.expr(reference)
+    fn expression(&self, reference: ExprRef) -> &dyn Expression {
+        self.expression(reference)
+    }
+    fn as_access(&self) -> &dyn ExprAccess {
+        self
     }
     fn expr_type(&self, reference: ExprRef) -> &LogicalType {
         self.expr_type(reference)

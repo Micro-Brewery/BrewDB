@@ -85,7 +85,7 @@ pub fn expression_nullability(
     access: &impl crate::ExprAccess,
     expr: crate::ExprRef,
 ) -> Nullability {
-    match *access.expr(expr) {
+    match access.expr(expr) {
         crate::Expr::Constant(value) => {
             if access.value(value).is_null() {
                 Nullability::Nullable

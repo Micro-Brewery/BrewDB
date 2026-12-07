@@ -1099,7 +1099,7 @@ fn valued(
     session: &Session,
     bindings: Option<&brew_physical_planner::InputBindings>,
 ) -> Vec<Valued> {
-    let conjuncts = match *plan.expr(predicate) {
+    let conjuncts = match plan.expr(predicate) {
         Expr::Conjunction { op: ConjunctionOp::And, children } => plan.expr_list(children).to_vec(),
         _ => vec![predicate],
     };
@@ -1184,7 +1184,7 @@ struct Stored {
 /// by comparing codes. JOB asks that of `movie_info.info` in a third of its queries, and part of
 /// that column is compressed text rather than a dictionary.
 fn stored_like(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<Stored> {
-    let conjuncts = match *plan.expr(predicate) {
+    let conjuncts = match plan.expr(predicate) {
         Expr::Conjunction { op: ConjunctionOp::And, children } => plan.expr_list(children).to_vec(),
         _ => vec![predicate],
     };
@@ -1198,7 +1198,7 @@ fn stored_like(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<Store
         if found.is_some() {
             return None;
         }
-        found = Some(match *plan.expr(conjunct) {
+        found = Some(match plan.expr(conjunct) {
             Expr::Conjunction { op: ConjunctionOp::Or, children } => {
                 let children = plan.expr_list(children);
                 let mut input = None;
@@ -1240,15 +1240,15 @@ fn stored_like(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<Store
 
 /// The column of an `IS NOT NULL`, which is written as `IS DISTINCT FROM NULL`.
 fn present_column(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<usize> {
-    let Expr::Compare { op: CompareOp::DistinctFrom, left, right } = *plan.expr(predicate) else {
+    let Expr::Compare { op: CompareOp::DistinctFrom, left, right } = plan.expr(predicate) else {
         return None;
     };
-    let Expr::Column(binding) = *plan.expr(left) else { return None };
-    let right = match *plan.expr(right) {
+    let Expr::Column(binding) = plan.expr(left) else { return None };
+    let right = match plan.expr(right) {
         Expr::Cast { input, .. } => input,
         _ => right,
     };
-    let Expr::Constant(value) = *plan.expr(right) else { return None };
+    let Expr::Constant(value) = plan.expr(right) else { return None };
     if !plan.value(value).is_null() {
         return None;
     }
@@ -1258,12 +1258,12 @@ fn present_column(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<us
 /// One equality of [`stored_like`] between a string column and a string, as the column and the
 /// string's bytes.
 fn one_equal(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<(usize, Vec<u8>)> {
-    let Expr::Compare { op: CompareOp::Equal, left, right } = *plan.expr(predicate) else {
+    let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(predicate) else {
         return None;
     };
     let (column, constant) = match (plan.expr(left), plan.expr(right)) {
-        (Expr::Column(binding), Expr::Constant(value)) => (*binding, *value),
-        (Expr::Constant(value), Expr::Column(binding)) => (*binding, *value),
+        (Expr::Column(binding), Expr::Constant(value)) => (binding, value),
+        (Expr::Constant(value), Expr::Column(binding)) => (binding, value),
         _ => return None,
     };
     let Value::Varchar(spelling) = plan.value(constant) else { return None };
@@ -1276,15 +1276,15 @@ fn one_equal(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<(usize,
 
 /// One `LIKE` of [`stored_like`], as its column, its pieces and whether it is negated.
 fn one_like(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<(usize, Sequence, bool)> {
-    let Expr::Function { name, args } = *plan.expr(predicate) else { return None };
+    let Expr::Function { name, args } = plan.expr(predicate) else { return None };
     let negated = match plan.string(name) {
         "~~" => false,
         "!~~" => true,
         _ => return None,
     };
     let [column, constant] = plan.expr_list(args) else { return None };
-    let Expr::Column(binding) = *plan.expr(*column) else { return None };
-    let Expr::Constant(value) = *plan.expr(*constant) else { return None };
+    let Expr::Column(binding) = plan.expr(*column) else { return None };
+    let Expr::Constant(value) = plan.expr(*constant) else { return None };
     let Value::Varchar(spelling) = plan.value(value) else { return None };
     let inner = spelling.strip_prefix('%')?.strip_suffix('%')?;
     if inner.contains('_') {
@@ -1306,25 +1306,25 @@ fn late_like(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<(usize,
     if schema.width() != 2 {
         return None;
     }
-    let Expr::Conjunction { op: ConjunctionOp::And, children } = *plan.expr(predicate) else {
+    let Expr::Conjunction { op: ConjunctionOp::And, children } = plan.expr(predicate) else {
         return None;
     };
     let [left, right] = plan.expr_list(children) else { return None };
     for (candidate, other) in [(*left, *right), (*right, *left)] {
-        let Expr::Function { name, args } = *plan.expr(candidate) else { continue };
+        let Expr::Function { name, args } = plan.expr(candidate) else { continue };
         if plan.string(name) != "~~" {
             continue;
         }
         let [column, constant] = plan.expr_list(args) else { continue };
-        let Expr::Column(binding) = *plan.expr(*column) else { continue };
-        if !matches!(*plan.expr(*constant), Expr::Constant(_)) {
+        let Expr::Column(binding) = plan.expr(*column) else { continue };
+        if !matches!(plan.expr(*constant), Expr::Constant(_)) {
             continue;
         }
         let Some(input) = schema.position_of(binding) else { continue };
-        let Expr::Compare { left, right, .. } = *plan.expr(other) else { continue };
+        let Expr::Compare { left, right, .. } = plan.expr(other) else { continue };
         let compared = match (plan.expr(left), plan.expr(right)) {
             (Expr::Column(binding), Expr::Constant(_))
-            | (Expr::Constant(_), Expr::Column(binding)) => *binding,
+            | (Expr::Constant(_), Expr::Column(binding)) => binding,
             _ => continue,
         };
         if schema.position_of(compared) == Some(1 - input) {

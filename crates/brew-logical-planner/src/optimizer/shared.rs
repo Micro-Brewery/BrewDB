@@ -156,7 +156,7 @@ fn asked_once(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
 
 /// Whether `call` is an aggregate with no `FILTER` whose arguments are all columns.
 fn columns_only(plan: &Plan, call: ExprRef) -> bool {
-    let Expr::Aggregate { args, filter: None, .. } = *plan.expr(call) else { return false };
+    let Expr::Aggregate { args, filter: None, .. } = plan.expr(call) else { return false };
     plan.expr_list(args).iter().all(|&arg| matches!(plan.expr(arg), Expr::Column(_)))
 }
 
@@ -326,7 +326,7 @@ fn shifted(plan: &Plan, call: ExprRef) -> Option<(ExprRef, i128)> {
         return None;
     }
     let arg = plain(plan, call, "sum")?;
-    let Expr::Function { name, args } = *plan.expr(arg) else { return None };
+    let Expr::Function { name, args } = plan.expr(arg) else { return None };
     let [left, right] = *plan.expr_list(args) else { return None };
     let (base, by) = match (plan.string(name), constant(plan, left), constant(plan, right)) {
         ("+", None, Some(by)) => (left, by),
@@ -341,13 +341,13 @@ fn shifted(plan: &Plan, call: ExprRef) -> Option<(ExprRef, i128)> {
 
 /// The value of an integer constant that is not null.
 fn constant(plan: &Plan, expr: ExprRef) -> Option<i128> {
-    let Expr::Constant(value) = *plan.expr(expr) else { return None };
+    let Expr::Constant(value) = plan.expr(expr) else { return None };
     plan.value(value).as_i64().map(i128::from)
 }
 
 /// `expr` with every cast that takes a signed integer to a wider one taken off the top of it.
 fn widened(plan: &Plan, mut expr: ExprRef) -> ExprRef {
-    while let Expr::Cast { input, try_cast: false } = *plan.expr(expr) {
+    while let Expr::Cast { input, try_cast: false } = plan.expr(expr) {
         match (rank(plan.expr_type(input)), rank(plan.expr_type(expr))) {
             (Some(from), Some(to)) if from <= to => expr = input,
             _ => break,
@@ -400,7 +400,7 @@ fn summed(plan: &Plan, call: ExprRef, arg: ExprRef) -> bool {
 
 /// The one argument of a call to `name` with no `DISTINCT` and no `FILTER`.
 fn plain(plan: &Plan, call: ExprRef, name: &str) -> Option<ExprRef> {
-    let Expr::Aggregate { name: called, args, distinct, filter } = *plan.expr(call) else {
+    let Expr::Aggregate { name: called, args, distinct, filter } = plan.expr(call) else {
         return None;
     };
     let [arg] = plan.expr_list(args) else { return None };

@@ -107,7 +107,7 @@ pub fn into_scan(plan: &Plan, filter: crate::plan::NodeRef) -> Option<Moved> {
         return None;
     }
     let index = scanned(plan, input)?;
-    let conjuncts = match *plan.expr(predicate) {
+    let conjuncts = match plan.expr(predicate) {
         Expr::Conjunction { op: ConjunctionOp::And, children } => plan
             .expr_list(children)
             .iter()
@@ -149,7 +149,7 @@ pub fn needles(
 
 /// Every piece of every `LIKE` conjunct of `predicate` on the scan numbered `index`, appended.
 fn likes(plan: &Plan, predicate: ExprRef, index: u32, out: &mut Vec<(usize, Vec<u8>)>) {
-    match *plan.expr(predicate) {
+    match plan.expr(predicate) {
         Expr::Conjunction { op: ConjunctionOp::And, children } => {
             for child in plan.expr_list(children) {
                 likes(plan, *child, index, out);
@@ -157,10 +157,10 @@ fn likes(plan: &Plan, predicate: ExprRef, index: u32, out: &mut Vec<(usize, Vec<
         }
         Expr::Function { name, args } if plan.string(name) == "~~" => {
             let [column, pattern] = plan.expr_list(args) else { return };
-            let Expr::Column(ColumnBinding { table, column }) = *plan.expr(*column) else {
+            let Expr::Column(ColumnBinding { table, column }) = plan.expr(*column) else {
                 return;
             };
-            let Expr::Constant(value) = *plan.expr(*pattern) else { return };
+            let Expr::Constant(value) = plan.expr(*pattern) else { return };
             let brew_common::Value::Varchar(pattern) = plan.value(value) else { return };
             if table == index {
                 out.extend(pieces(pattern).into_iter().map(|piece| (column as usize, piece)));
@@ -215,7 +215,7 @@ pub fn scanned(plan: &Plan, node: crate::plan::NodeRef) -> Option<u32> {
 
 /// Every conjunct of `predicate` that reads as a test on the scan numbered `index`, appended.
 fn conjuncts(plan: &Plan, predicate: ExprRef, index: u32, out: &mut Vec<Test>) {
-    match *plan.expr(predicate) {
+    match plan.expr(predicate) {
         Expr::Conjunction { op: ConjunctionOp::And, children } => {
             for child in plan.expr_list(children) {
                 conjuncts(plan, *child, index, out);
@@ -238,7 +238,7 @@ fn conjuncts(plan: &Plan, predicate: ExprRef, index: u32, out: &mut Vec<Test>) {
 /// nothing about the row when it is false. This one has to call it unreadable, since a predicate with
 /// an `OR` in it is a predicate the tests do not add up to.
 fn every_conjunct(plan: &Plan, predicate: ExprRef, index: u32, out: &mut Vec<Test>) -> bool {
-    match *plan.expr(predicate) {
+    match plan.expr(predicate) {
         // Stops at the first conjunct it cannot read, which leaves `out` holding the ones before it
         // and is why the caller throws the whole list away rather than using it on a `false`. Half a
         // predicate in there is not a smaller filter, it is the wrong one.
@@ -278,8 +278,8 @@ fn comparison(
         CompareOp::NotEqual | CompareOp::DistinctFrom | CompareOp::NotDistinctFrom => return None,
     };
     let (op, binding, value) = match (plan.expr(left), plan.expr(right)) {
-        (Expr::Column(binding), Expr::Constant(value)) => (op, *binding, *value),
-        (Expr::Constant(value), Expr::Column(binding)) => (op.flipped(), *binding, *value),
+        (Expr::Column(binding), Expr::Constant(value)) => (op, binding, value),
+        (Expr::Constant(value), Expr::Column(binding)) => (op.flipped(), binding, value),
         _ => return None,
     };
     let ColumnBinding { table, column } = binding;

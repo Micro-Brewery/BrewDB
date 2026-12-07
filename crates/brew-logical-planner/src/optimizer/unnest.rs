@@ -150,7 +150,7 @@ fn scalar_correlated_filter(
     let mut projected_names = plan.name_list(names).to_vec();
     let mut outputs = HashMap::new();
     for (position, &expr) in projected.iter().enumerate() {
-        if let Expr::Column(binding) = *plan.expr(expr) {
+        if let Expr::Column(binding) = plan.expr(expr) {
             outputs.insert(binding, position);
         }
     }
@@ -717,7 +717,7 @@ fn scalar_count_aggregate(
         return None;
     }
     let counts = plan.expr_list(aggregates).iter().any(|&call| {
-        matches!(*plan.expr(call), Expr::Aggregate { name, .. } if matches!(plan.string(name), "count" | "count_star"))
+        matches!(plan.expr(call), Expr::Aggregate { name, .. } if matches!(plan.string(name), "count" | "count_star"))
     });
     let padded =
         plan.expr_list(exprs).iter().any(|&expr| !null_over_nulls(plan, expr, aggregate_index));
@@ -866,7 +866,7 @@ fn scalar_count_aggregate(
 }
 
 fn null_safe_equality(plan: &mut Plan, expr: ExprRef) -> ExprRef {
-    let Expr::Compare { op: CompareOp::Equal, left, right } = *plan.expr(expr) else {
+    let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(expr) else {
         return expr;
     };
     plan.add_expr_at(
@@ -883,7 +883,7 @@ fn null_safe_equality(plan: &mut Plan, expr: ExprRef) -> ExprRef {
 /// arithmetic or a comparison with one as an operand do. `coalesce`, a `CASE`, a constant and
 /// anything this does not know are taken not to.
 fn null_over_nulls(plan: &Plan, expr: ExprRef, index: u32) -> bool {
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
         Expr::Column(binding) => binding.table == index,
         Expr::Cast { input, .. } => null_over_nulls(plan, input, index),
@@ -904,7 +904,7 @@ fn null_over_nulls(plan: &Plan, expr: ExprRef, index: u32) -> bool {
 /// `count(*)` becomes a count of the presence column, and every other call gets a filter that the
 /// presence column is not null, so it answers what it answers over no rows.
 fn with_presence(plan: &mut Plan, call: ExprRef, presence: ExprRef) -> ExprRef {
-    let Expr::Aggregate { name, args, distinct, filter } = *plan.expr(call) else {
+    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(call) else {
         return call;
     };
     let span = plan.expr_span(call);
@@ -958,7 +958,7 @@ fn scalar_aggregate(
     let logical::Aggregate { input: filtered, index: aggregate_index, groups, aggregates } =
         (plan.node(grouped)).downcast_ref::<logical::Aggregate>().copied()?;
     if plan.expr_list(aggregates).iter().any(|&call| {
-        matches!(*plan.expr(call), Expr::Aggregate { name, .. } if matches!(plan.string(name), "count" | "count_star"))
+        matches!(plan.expr(call), Expr::Aggregate { name, .. } if matches!(plan.string(name), "count" | "count_star"))
     }) {
         return None;
     }
@@ -1059,7 +1059,7 @@ fn shift_aggregate_outputs(
     groups: usize,
     added: usize,
 ) -> ExprRef {
-    if let Expr::Column(binding) = *plan.expr(expr) {
+    if let Expr::Column(binding) = plan.expr(expr) {
         if binding.table == aggregate_index && binding.column as usize >= groups {
             let ty = plan.expr_type(expr).clone();
             let span = plan.expr_span(expr);
@@ -1127,14 +1127,14 @@ fn mark(
     let mut selected_output_names = plan.name_list(selected_names).to_vec();
     let mut outputs = HashMap::new();
     for (position, &expr) in projected[..projected.len() - 1].iter().enumerate() {
-        let Expr::Column(binding) = *plan.expr(expr) else {
+        let Expr::Column(binding) = plan.expr(expr) else {
             continue;
         };
         if binding.table != selected_index {
             continue;
         }
         let source = *selected_outputs.get(binding.column as usize)?;
-        if let Expr::Column(source_binding) = *plan.expr(source) {
+        if let Expr::Column(source_binding) = plan.expr(source) {
             outputs.insert(source_binding, position);
         }
     }
@@ -1314,19 +1314,19 @@ fn equality_pair(
     outer: &crate::optimizer::tables::TableSet,
     inner: &crate::optimizer::tables::TableSet,
 ) -> Option<(ColumnBinding, ExprRef, ExprRef)> {
-    let Expr::Compare { op: CompareOp::Equal, left, right } = *plan.expr(expr) else {
+    let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(expr) else {
         return None;
     };
     match (plan.expr(left), plan.expr(right)) {
         (Expr::Column(inner_column), Expr::Column(outer_column))
             if inner.contains(inner_column.table) && outer.contains(outer_column.table) =>
         {
-            Some((*inner_column, left, right))
+            Some((inner_column, left, right))
         }
         (Expr::Column(outer_column), Expr::Column(inner_column))
             if outer.contains(outer_column.table) && inner.contains(inner_column.table) =>
         {
-            Some((*inner_column, right, left))
+            Some((inner_column, right, left))
         }
         _ => None,
     }
@@ -1383,7 +1383,7 @@ fn independent_leaf(plan: &Plan, input: NodeRef, outer: &crate::optimizer::table
 }
 
 fn split(plan: &Plan, expr: ExprRef, found: &mut impl FnMut(ExprRef)) {
-    if let Expr::Conjunction { op: ConjunctionOp::And, children } = *plan.expr(expr) {
+    if let Expr::Conjunction { op: ConjunctionOp::And, children } = plan.expr(expr) {
         for &child in plan.expr_list(children) {
             split(plan, child, found);
         }
@@ -1413,7 +1413,7 @@ fn replace_inner(
     index: u32,
     outputs: &HashMap<ColumnBinding, usize>,
 ) -> ExprRef {
-    if let Expr::Column(binding) = *plan.expr(expr) {
+    if let Expr::Column(binding) = plan.expr(expr) {
         let Some(&position) = outputs.get(&binding) else {
             return expr;
         };
@@ -1432,10 +1432,10 @@ fn replace_inner(
 }
 
 fn find_column_expr(plan: &Plan, expr: ExprRef, wanted: ColumnBinding) -> Option<ExprRef> {
-    if matches!(*plan.expr(expr), Expr::Column(binding) if binding == wanted) {
+    if matches!(plan.expr(expr), Expr::Column(binding) if binding == wanted) {
         return Some(expr);
     }
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
         Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => None,
         Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => {
@@ -1466,6 +1466,15 @@ fn find_column_expr(plan: &Plan, expr: ExprRef, wanted: ColumnBinding) -> Option
             .flat_map(|arm| [arm.when, arm.then])
             .chain(otherwise)
             .find_map(|child| find_column_expr(plan, child, wanted)),
+        Expr::Extension(_) => {
+            let mut found = None;
+            plan.for_each_operand(expr, &mut |child| {
+                if found.is_none() {
+                    found = find_column_expr(plan, child, wanted);
+                }
+            });
+            found
+        }
     }
 }
 

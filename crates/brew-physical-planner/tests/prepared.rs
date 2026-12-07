@@ -768,7 +768,7 @@ fn registered_builtin_like_reads_only_survivors_and_untagged_calls_stay_opaque()
             "(#0.0::INTEGER > 2::INTEGER)::BOOLEAN AS keep, \
              \"~~\"(#0.1::VARCHAR, '%a%'::VARCHAR)::BOOLEAN AS pattern",
         );
-        let Expr::Function { args, .. } = *plan.expr(list[1]) else {
+        let Expr::Function { args, .. } = plan.expr(list[1]) else {
             panic!("a LIKE call");
         };
         let rows = Arc::new(AtomicUsize::new(0));

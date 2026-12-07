@@ -133,7 +133,7 @@ pub fn prune(plan: &mut Plan) {
             read.entry(binding.table).or_default().insert(binding.column);
         }
         for &expr in &found.order[mark..] {
-            if let Expr::Column(binding) = *plan.expr(expr) {
+            if let Expr::Column(binding) = plan.expr(expr) {
                 read.entry(binding.table).or_default().insert(binding.column);
             }
         }
@@ -143,7 +143,7 @@ pub fn prune(plan: &mut Plan) {
         return;
     }
     for &expr in &found.order {
-        let Expr::Column(binding) = *plan.expr(expr) else { continue };
+        let Expr::Column(binding) = plan.expr(expr) else { continue };
         let Some(positions) = moved.get(&binding.table) else { continue };
         let to = positions[binding.column as usize];
         plan.rebind(expr, ColumnBinding::new(binding.table, to));
@@ -321,7 +321,7 @@ fn narrow(
 /// Whether `call` is a plain `count(*)`.
 fn counts(plan: &Plan, call: ExprRef) -> bool {
     matches!(
-        *plan.expr(call),
+        plan.expr(call),
         Expr::Aggregate { name, args, filter: None, .. }
             if plan.string(name) == "count_star" && args.is_empty()
     )
@@ -395,7 +395,7 @@ pub fn forward(plan: &mut Plan) {
         let bindings: Option<Vec<ColumnBinding>> = plan
             .expr_list(exprs)
             .iter()
-            .map(|&expr| match *plan.expr(expr) {
+            .map(|&expr| match plan.expr(expr) {
                 Expr::Input(_) => {
                     unreachable!("physical input slots cannot enter logical optimization")
                 }
@@ -416,7 +416,7 @@ pub fn forward(plan: &mut Plan) {
         expressions(plan, node, &mut found);
     }
     for &expr in &found.order {
-        let Expr::Column(mut binding) = *plan.expr(expr) else { continue };
+        let Expr::Column(mut binding) = plan.expr(expr) else { continue };
         let mut moved = false;
         while let Some(to) =
             forwarded.get(&binding.table).and_then(|columns| columns.get(binding.column as usize))
@@ -754,7 +754,7 @@ fn walk(plan: &Plan, expr: ExprRef, found: &mut Found) {
         return;
     }
     found.order.push(expr);
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
         Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => {}
         // A body reads the columns it captures once per element, and they are read all the same.
@@ -787,6 +787,13 @@ fn walk(plan: &Plan, expr: ExprRef, found: &mut Found) {
             }
             if let Some(otherwise) = otherwise {
                 walk(plan, otherwise, found);
+            }
+        }
+        Expr::Extension(_) => {
+            let mut children = Vec::new();
+            plan.for_each_operand(expr, &mut |child| children.push(child));
+            for child in children {
+                walk(plan, child, found);
             }
         }
     }

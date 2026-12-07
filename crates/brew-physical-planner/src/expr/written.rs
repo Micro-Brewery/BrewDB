@@ -37,7 +37,7 @@ fn form<W: Write>(
     expr: ExprRef,
     schema: &Schema,
 ) -> fmt::Result {
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Input(position) => match schema.fields().get(position as usize) {
             Some(field) => out.write_str(&field.name),
             None => write!(out, "$input.{position}"),
@@ -125,6 +125,11 @@ fn form<W: Write>(
                 Err(_) => form(plan, out, body, schema)?,
             }
             out.write_char(')')
+        }
+        Expr::Extension(reference) => {
+            let mut formatted = String::new();
+            plan.expression(reference).format_expr(plan.as_access(), reference, &mut formatted)?;
+            out.write_str(&formatted)
         }
     }
 }

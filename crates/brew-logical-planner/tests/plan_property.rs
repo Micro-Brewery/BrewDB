@@ -192,7 +192,7 @@ fn has_a_form(ty: &LogicalType) -> bool {
     }
 }
 
-fn form_of(expr: &Expr) -> &'static str {
+fn form_of(expr: Expr) -> &'static str {
     match expr {
         Expr::Column(_) => "Column",
         Expr::Input(_) => "Input",
@@ -206,6 +206,7 @@ fn form_of(expr: &Expr) -> &'static str {
         Expr::Case { .. } => "Case",
         Expr::Lambda { .. } => "Lambda",
         Expr::LambdaParam(_) => "LambdaParam",
+        Expr::Extension(_) => "Extension",
     }
 }
 

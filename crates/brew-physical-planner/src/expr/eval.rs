@@ -51,7 +51,7 @@ pub(crate) fn evaluate_in_time_zone(
     time_zone: SessionTimeZone,
 ) -> Result<Vector> {
     let ty = plan.expr_type(expr).clone();
-    let result = match *plan.expr(expr) {
+    let result = match plan.expr(expr) {
         Expr::Input(position) => chunk
             .columns()
             .get(position as usize)
@@ -124,7 +124,7 @@ pub(crate) fn evaluate_in_time_zone(
             }
             if let (name, [only, column]) = (plan.string(name), plan.expr_list(args))
                 && name == brew_logical_planner::GENERATED
-                && let Expr::Constant(column) = *plan.expr(*column)
+                && let Expr::Constant(column) = plan.expr(*column)
             {
                 let column = plan.value(column).as_str().unwrap_or_default();
                 return evaluate_in_time_zone(plan, *only, schema, chunk, time_zone)
@@ -133,7 +133,7 @@ pub(crate) fn evaluate_in_time_zone(
             if let Some((lambda, inputs)) = super::lambda::lambda_call(plan, args) {
                 let runner =
                     super::lambda::Lambda::new(plan, plan.string(name), lambda, &inputs, schema)?;
-                let Expr::Lambda { body, .. } = *plan.expr(lambda) else {
+                let Expr::Lambda { body, .. } = plan.expr(lambda) else {
                     return Err(Error::internal("a lambda call without a lambda"));
                 };
                 let inputs = evaluate_all_in_time_zone(plan, &inputs, schema, chunk, time_zone)?;
@@ -213,6 +213,10 @@ pub(crate) fn evaluate_in_time_zone(
             }
             Vector::from_values(ty, &answers)
         }
+        Expr::Extension(reference) => Err(Error::not_implemented(format!(
+            "expression extension `{}` has no built-in evaluator",
+            plan.expression(reference).kind_name()
+        ))),
     };
     result.map_err(|error| error.with_fallback_span(plan.expr_span(expr)))
 }

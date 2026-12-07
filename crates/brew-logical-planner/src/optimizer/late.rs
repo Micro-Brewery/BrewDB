@@ -130,7 +130,7 @@ fn fetch(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     // produce the key columns and the new keys can be written against it without copying a tree.
     let mut wanted = Vec::with_capacity(ordering.len());
     for key in &ordering {
-        match *plan.expr(key.expr) {
+        match plan.expr(key.expr) {
             Expr::Column(binding) if binding.table == index => {
                 let at = binding.column as usize;
                 wanted.push((*held.get(at)?, *labels.get(at)?));
@@ -330,7 +330,7 @@ fn replay(
 
 /// Copies one expression while changing the table indexes of its column references.
 fn rebase(plan: &mut Plan, expr: u32, tables: &HashMap<u32, u32>) -> u32 {
-    if let Expr::Column(binding) = *plan.expr(expr) {
+    if let Expr::Column(binding) = plan.expr(expr) {
         let table = tables.get(&binding.table).copied().unwrap_or(binding.table);
         let ty = plan.expr_type(expr).clone();
         let span = plan.expr_span(expr);
@@ -481,7 +481,7 @@ fn chain(plan: &Plan, at: NodeRef) -> Option<Vec<NodeRef>> {
 fn file_columns(plan: &Plan, chain: &[NodeRef], exprs: &[u32]) -> Option<Vec<u32>> {
     let mut carried = Vec::with_capacity(exprs.len());
     for &expr in exprs {
-        match *plan.expr(expr) {
+        match plan.expr(expr) {
             Expr::Column(binding) => carried.push(binding),
             _ => return None,
         }
@@ -500,7 +500,7 @@ fn file_columns(plan: &Plan, chain: &[NodeRef], exprs: &[u32]) -> Option<Vec<u32
                         if binding.table != index {
                             return None;
                         }
-                        match *plan.expr(*held.get(binding.column as usize)?) {
+                        match plan.expr(*held.get(binding.column as usize)?) {
                             Expr::Column(below) => next.push(below),
                             _ => return None,
                         }

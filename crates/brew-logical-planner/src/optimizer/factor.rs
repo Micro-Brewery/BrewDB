@@ -171,7 +171,7 @@ fn split(plan: &mut Plan, at: NodeRef, stats: &Facts) -> Option<NodeRef> {
     let mut keyed = Vec::new();
     let mut groups_below: u64 = 1;
     for &key in &keys {
-        let Expr::Column(binding) = *plan.expr(key) else { return None };
+        let Expr::Column(binding) = plan.expr(key) else { return None };
         let &distinct = estimate::stated(plan, binding, stats).value()?;
         groups_below = groups_below.checked_mul(distinct.max(1))?;
         keyed.push(binding);
@@ -186,7 +186,7 @@ fn split(plan: &mut Plan, at: NodeRef, stats: &Facts) -> Option<NodeRef> {
     let mut sums: Vec<Option<Factors>> = Vec::with_capacity(calls.len());
     for &call in &calls {
         sums.push(None);
-        let Expr::Aggregate { name, args, distinct, filter } = *plan.expr(call) else {
+        let Expr::Aggregate { name, args, distinct, filter } = plan.expr(call) else {
             return None;
         };
         if distinct || filter.is_some() {
@@ -257,7 +257,7 @@ fn split(plan: &mut Plan, at: NodeRef, stats: &Facts) -> Option<NodeRef> {
 
 /// The name of the aggregate call `expr` is.
 fn aggregate_name(plan: &Plan, expr: ExprRef) -> Option<&str> {
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Aggregate { name, .. } => Some(plan.string(name)),
         _ => None,
     }
@@ -279,7 +279,7 @@ fn narrow(ty: &LogicalType) -> bool {
 
 /// The factors of a product, a nested `*` taken apart.
 fn flatten(plan: &Plan, expr: ExprRef, into: &mut Vec<ExprRef>) {
-    if let Expr::Function { name, args } = *plan.expr(expr)
+    if let Expr::Function { name, args } = plan.expr(expr)
         && plan.string(name) == "*"
         && let [left, right] = *plan.expr_list(args)
     {
@@ -294,7 +294,7 @@ fn flatten(plan: &Plan, expr: ExprRef, into: &mut Vec<ExprRef>) {
 /// widened at the same scale. `sum(p)` and `sum(CAST(p AS DECIMAL(18,2)))` are the same total and
 /// the binder writes the second inside a product, so taking the cast off lets the two share one.
 fn uncast(plan: &Plan, mut expr: ExprRef) -> ExprRef {
-    while let Expr::Cast { input, try_cast: false } = *plan.expr(expr) {
+    while let Expr::Cast { input, try_cast: false } = plan.expr(expr) {
         let keeps = match (plan.expr_type(input), plan.expr_type(expr)) {
             (
                 LogicalType::Decimal { width: one, scale: held },
@@ -344,7 +344,7 @@ fn keep(
         None => (Vec::new(), LogicalType::BigInt),
     };
     for (at, &held) in partials.iter().enumerate() {
-        let Expr::Aggregate { name: held_name, args: held_args, .. } = *plan.expr(held) else {
+        let Expr::Aggregate { name: held_name, args: held_args, .. } = plan.expr(held) else {
             continue;
         };
         let held_args = plan.expr_list(held_args).to_vec();
@@ -402,7 +402,7 @@ fn partial(
     factored: &[ColumnBinding],
     partials: &mut Vec<ExprRef>,
 ) -> Option<Split> {
-    let Expr::Aggregate { name, args, .. } = *plan.expr(call) else { return None };
+    let Expr::Aggregate { name, args, .. } = plan.expr(call) else { return None };
     let args = plan.expr_list(args).to_vec();
     let returns = plan.expr_type(call).clone();
     let span = plan.expr_span(call);
@@ -501,7 +501,7 @@ fn rewrite(
     // Every column the keys and the small factors read, pointed at where the grouping below puts it.
     let mut moved = HashMap::new();
     for (at, &key) in inner_keys.iter().enumerate() {
-        if let Expr::Column(binding) = *plan.expr(key) {
+        if let Expr::Column(binding) = plan.expr(key) {
             moved.insert(binding, ColumnBinding::new(below, u32::try_from(at).ok()?));
         }
     }
@@ -538,7 +538,7 @@ fn rewrite(
     for (&call, &split) in calls.iter().zip(splits) {
         let ty = plan.expr_type(call).clone();
         let span = plan.expr_span(call);
-        let Expr::Aggregate { name, .. } = *plan.expr(call) else { return None };
+        let Expr::Aggregate { name, .. } = plan.expr(call) else { return None };
         let name = plan.string(name).to_owned();
         match split {
             Split::Sum(of) => {

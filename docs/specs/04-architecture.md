@@ -21,7 +21,7 @@ brew-exec-vectorized     brew-exec-compiled   (equal sibling backends, rank 13)
         \                      /
          brew-physical-planner  (plan/, planner/, operators/, expr/)
                    |
-         brew-logical-planner   (plan/, bind/, optimizer/)
+         brew-logical-planner   (plan/, operators/, bind/, optimizer/)
         /          |          \
 brew-catalog  brew-storage-native  brew-formats   (equal siblings, rank 4)
         \          |          /
@@ -64,7 +64,7 @@ Document 18 gives the exact 25-crate list, the dependency rules and the stabilit
 
 **Parser.** A PEG matcher driven by DuckDB's own grammar, vendored verbatim. This document originally said hand-written recursive descent and that we start where DuckDB ended up minus the generator, and the second half of that was wrong: where they ended up is the generator. Their v2.0 parser is driven by sixty one kilobytes of declarative PEG text under the MIT license, with no semantic actions in it, and that text is the definition of the dialect this project claims compatibility with. Transcribing 1,086 rules into Rust by hand, and then transcribing the diff of those rules on every upstream release, is 1,086 chances to reject valid DuckDB SQL, which is the one failure mode document 00 promises we do not have. So we take the file. Document 20 is the whole argument, the measurements behind it, and the three places where fidelity still leaks.
 
-**The tokenizer and everything after the parse tree are still ours.** The grammar has no tokenizer in it, so string literals, dollar quoting, numeric literal forms, case folding and the operator rules are matched to DuckDB by behaviour and checked by a differential fuzzer, which document 20.7 enumerates. The transformer from parse tree to brewdb's AST is ours and has to be total over the rule table. The AST is arena-allocated with `u32` indices rather than `Box`, which is the standard Rust idiom for tree-shaped data and avoids a pointer chase per node.
+**The tokenizer and everything after the parse tree are still ours.** The grammar has no tokenizer in it, so string literals, dollar quoting, numeric literal forms, case folding and the operator rules are matched to DuckDB by behaviour and checked by a differential fuzzer, which document 20.7 enumerates. The transformer from parse tree to brewdb's AST is ours and has to be total over the rule table. The AST is arena-allocated with `u32` indices rather than `Box`, which is the standard Rust idiom for tree-shaped data and avoids a pointer chase per node, while exposing a `ParsedExpression` trait and `Expr::Extension(ExtExprRef)` extension slot so custom parsed expressions participate in traversal and deparsing without inflating the 36-byte `Copy` `Expr` enum.
 
 **Error recovery is a tooling feature and it is not on the query path.** A PEG parse stops at the first failure, and a matcher that resynchronizes past an error accepts strings DuckDB rejects, which puts a hole in the compatibility claim to buy a better message. So there are two entry points over the same rule table. The query path parses strictly and reports one error with DuckDB's own text and caret. The tooling path, which is what a language server or an editor integration calls, is allowed to continue past a failure and report multiple diagnostics with spans, because a client tool that gets one error at a time makes the user edit their query fifteen times. Spans are byte offsets into the original text and every diagnostic carries one, on both paths.
 
