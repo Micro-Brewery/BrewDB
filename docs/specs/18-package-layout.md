@@ -6,89 +6,79 @@ The failure mode being avoided is a crate tree that looks modular and is not: fo
 
 ## 18.1 The tree
 
-**Foundation.**
+The workspace consists of 25 crates organized into strict downward-only ranks enforced by `xtask/layers.toml` and `cargo xtask layers`.
 
-`brew-common`, the types, values, error types, arena allocator, hashing, and the small utilities everything needs. Depends on nothing in the workspace. Kept small on purpose, because a common crate is where a codebase's cyclic dependencies go to hide.
+**Foundation (Ranks 0 to 1).**
 
-`brew-io`, files, direct I/O, io_uring, the thread pool backend, object storage, and the interception shim from document 16.5. Depends on `brew-common`.
+`brew-common` (rank 0), the types, values, error types, metrics, seam machinery (`Strategy` trait, registries, provenance, session settings), arena utilities, hashing, and GUC parameters everything needs. Depends on nothing in the workspace.
 
-`brew-compress`, the block compression codecs, written rather than depended on because the zero dependency rule in 18.4 leaves no alternative. Snappy first, since Snappy is what almost every Parquet writer emits. Depends on `brew-common`. Rank 1 and not higher because a codec turns bytes into bytes and knows nothing about a vector or a page, so everything between it and the format readers that use it is free to not know it exists.
+`brew-io` (rank 1), files, direct I/O, io_uring, the thread pool backend, object storage, and the interception shim from document 16.5. Depends on `brew-common`.
 
-`brew-metrics`, the document one execution reports about itself and the JSON it is written as: the timings, the resources it used, the strategy chosen at every seam, a row per pipeline, a row per operator, and a list of warnings generated from those numbers rather than written by hand. Rank 1 and not higher, because everything with a number to report is above it, including the instrumentation in `brew-execution-common`, and a crate that collects from the whole engine has to sit under all of it rather than beside the first part that reports into it. Depends on `brew-common`.
+`brew-vector` (rank 1), vectors, physical forms, validity, selection vectors, string representation, block compression codecs, and encodings (`encoding/`, `compress/`). This is the widest interface in the system per document 7.1 and the boundary behind which new encodings and codecs land without changing anything above it.
 
-**Data representation.**
+`brew-parser` (rank 1), dialect-neutral SQL AST, spans, `SqlDialect` and `SqlStatement` traits, lexer primitives, and textual round trip. Depends only on `brew-common`.
 
-`brew-seam`, the seam machinery: the `Strategy` trait, the registries, the provenance a strategy cites, the session settings that pin one, and the policy that picks one when nobody has. It holds no implementation of anything. Rank 2, which is low enough that every crate with a swappable mechanism in it can reach the registry and high enough that the planning context can grow a vector form field without the rank moving. Depends on `brew-common`.
+`brew-pgwire` (rank 1), PostgreSQL wire protocol framing, startup negotiation, SCRAM authentication, and message codecs. Knows nothing about sockets or the query engine.
 
-`brew-vector`, vectors, physical forms, validity, selection vectors, string representation, and the type-specific buffers. This is the widest interface in the system per document 7.1 and it is the crate with the strongest stability requirement inside the workspace.
+**Dialects, expressions, and runtime primitives (Ranks 2 to 3).**
 
-`brew-encoding`, every encoding from document 06: the kernels, the cascade machinery, the cost model, the multi-column detection. **This is the most important boundary in the tree.** A new encoding from a paper is a new module here plus a row in the candidate table, and nothing above this crate changes. If adding ALP's successor requires editing the execution engine, this boundary was drawn wrong.
+`brew-parser-duckdb` (rank 2), DuckDB PEG grammar and dialect implementation producing `brew-parser` ASTs.
 
-`brew-kernels` retains preparation, remaining function families and transitional forwarding at rank 5. Aggregate definitions, native state and batch/export computation are owned by brew-functions-aggregate at rank 4. Numeric and encoding adapters depend on the migrated scalar implementations at rank 4; remaining callers use temporary forwarding entry points. Shared conversions, comparisons, logic, selection, membership and sort bytes live in `brew-functions-common`; consumers use common directly. Remaining families use shared helpers through transitional aliases while their implementations move.
+`brew-parser-pg` (rank 3), PostgreSQL LALR grammar and dialect implementation producing `brew-parser` ASTs.
 
-**Storage.**
+`brew-pgtypes` (rank 2), PostgreSQL OID catalog, binary and text wire codecs, and type metadata.
 
-`brew-storage`, blocks, row groups, column chunks, the buffer manager, statistics, the free list, the header. Depends on `brew-io`, `brew-vector`, `brew-encoding`.
+`brew-expr` (rank 2), bound expression types, expression arena, read access (`ExprAccess`), function identities, descriptors, signatures, scalar/aggregate/window contracts, `DataSource` scan traits, and immutable registration views. Depends only on `brew-common` and `brew-vector`.
 
-`brew-txn`, MVCC, the WAL, checkpointing, versions.
+`brew-functions` (rank 3), unified scalar, nested, aggregate, window, regex, kernel, and system metadata function library, organized into `common/`, `scalar/`, `nested/`, `aggregate/`, `window/`, `kernels/`, and `regex/`.
 
-`brew-catalog`, schemas, tables, views, sequences, constraints, dependency tracking, and the global dictionary and symbol table objects.
+`brew-pipeline` (rank 3), pure morsel-driven pipeline execution runtime, `MetaPipeline`, `PipelineExecutor`, worker `Pool`, `Lease`, `Progress`, instrumentation, and operator state contracts, decoupled from concrete relational operators.
 
-**Front end.**
+`brew-storage` (rank 3), unified storage engine contracts (`StorageEngine`, `TableStorage`, `PersistedTable`), in-memory table storage, MVCC transactions and WAL, key indexes, and column synopses.
 
-`brew-parser`, lexer, parser, AST, textual round trip. Depends only on `brew-common`, which means it can be used standalone as a SQL parser and that is a genuinely useful artifact in its own right.
+**Storage engines, formats, and catalog (Rank 4 equal siblings).**
 
-`brew-bind`, name resolution, type resolution, overload resolution, subquery binding, and the logical plan.
+`brew-catalog` (rank 4), versioned schemas, tables, views, sequences, constraints, dependency tracking, and catalog snapshots. Depends on `brew-storage` traits rather than any concrete storage engine or format crate.
 
-`brew-expr` owns bound expression types, arena storage and read access, together with function identities, descriptors, signatures, scalar/aggregate/window contracts and immutable registration views at rank 2. It depends only on `brew-common` and `brew-vector`; concrete function implementations and planning consumers depend on it.
+`brew-storage-native` (rank 4), persistent columnar native storage engine, row-group stripes, graph links (`graph_model/`), checkpointing, and `NativeStorageEngine` implementing `brew-storage` contracts.
 
-`brew-functions-common` contains shared native batch computation at rank 3, below function implementations and above vector encoding and PostgreSQL type conversion. It has no SQL name registration or function-family dependency. `brew-functions-scalar` owns numeric, bitwise, encoding and digest signatures, implementations and registered factories at rank 4. Engine owns and assembles the instance registry. `brew-functions-nested` owns native collection/VARIANT and PostgreSQL array definitions at rank 4. `brew-functions-aggregate` owns aggregate signatures, inline states, sketches/quantiles, native batch loops and state export at rank 4. Engine supplies their shared capabilities and registry assembly; each family depends on expr/common and lower layers. `brew-functions-window` owns dedicated window signatures, ranking/value/offset computation and interpolation at rank 4; partition sorting and frame scheduling stay in exec. Table-function implementations retain their existing owners until their migration. [Function contracts and registration](22-function-registry.md) and [shared computation](23-common-computation.md) specify the implemented boundaries.
+`brew-formats` (rank 4), standalone external file format readers, writers, table functions, and Arrow interop (`parquet/`, `csv/`, `arrow/`, `registry.rs`). Depends only on `brew-vector`, `brew-expr`, `brew-storage`, and foundation crates, with zero dependency on the execution engine.
 
-**Optimization and planning.**
+**Logical and physical planning (Ranks 5 to 12).**
 
-`brew-plan` owns the bound logical relation tree, its textual form, relational validation and the existing Shape mapping for operator/pipeline identities. It embeds the common expression arena. Physical input slots are rejected at logical optimization entry points.
+`brew-logical-planner` (rank 5), logical query compilation organized into three explicit responsibility layers: `plan/` (immutable bound logical plan IR, operators, validation, `Shape`, and textual round-trip), `bind/` (SQL name, type, overload, subquery, and statement binding), and `optimizer/` (fixed-sequence logical rewrite passes, cardinality estimation, join ordering, and predicate transfer). Language policy (`Dialect`, `Semantics`) is statically enforced by `cargo xtask layers` to stop at `bind/`.
 
-Physical planning lives in `brew-execution-common` alongside the operators it selects. Its `plan_physical` entry dispatches to separate `plan_get`, `plan_filter` and `plan_project` modules through a narrow source resolver. It reuses the existing optimizer predicate analysis without invoking logical optimization. That dependency still brings the optimizer's catalog/storage dependencies transitively; direct resource access remains in the upper adapters. [The physical operator contract](32-physical-operator-contract.md) specifies implemented state and remaining adapters.
+`brew-physical-planner` (rank 12), immutable physical plan IR, executable physical operators, expression compilation, and extensible `PhysicalPlanner` shared by both execution backends, organized into `plan/`, `planner/`, `operators/`, and `expr/`.
 
-`brew-optimizer`, the rewrite passes, cardinality estimation, join ordering, RPT, layout adaptation. Each pass is a module with a uniform interface, which is what makes document 9.1's per-pass disabling and document 14.2's automatic bisection possible.
+**Execution backends (Rank 13 equal siblings).**
 
-**Execution.**
+`brew-exec-vectorized` (rank 13), morsel-driven vectorized pipeline construction and operator execution organized by domain (`scan/`, `aggregate/`, `join/`, `sort/`, `system/`, `build/`, `lowerer.rs`).
 
-`brew-execution-common` owns physical planning, PhysicalPlan/PhysicalOperator, executable Scan/Filter/Project, Schema/Properties, input bindings, Prepared/Step and compaction at rank 12. It also owns OperatorState and shared source/operator/sink state, Pipeline/Morsel/Progress, serial/parallel drivers, instrumentation, result delivery, Executor and the existing Pool/Lease/resource views. These responsibilities have separate modules within one crate. The former physical-plan, physical-planner and pipeline packages are removed. Common has no dependency on engine or either backend. Executor validates ordered dependencies and drives them on the existing Pool/Lease; ready queues and Blocked wakeup scheduling remain later work. The database retains ownership of Memory, Pool and PagePool. Temporary typed Stream/Sink protocols for unmigrated families are isolated in `legacy`.
+`brew-exec-compiled` (rank 13), equal sibling compiled execution backend with zero dependency on `brew-exec-vectorized`, consolidating QIR (`ir/`), interpreter (`interp/`), single-pass x86-64 emitter (`direct/`), optional Cranelift JIT (`clif/`, gated by `qc-clif`), runtime ABI and code arena (`rt/`), compiled physical planning (`plan/`), pipeline splitting (`pipe/`), QIR codegen (`codegen/`), tiered driver with `CompiledHost` seam (`driver/`), and `lowerer.rs`.
 
-`brew-exec` builds vectorized pipelines from executable physical operators at rank 13. Stored Scan/Filter/Project subtrees retain those same operator Arcs and create fresh execution state. Query owns result delivery and delegates driving to brew_execution_common::Executor. Unmigrated families, sorting/spilling and native resource adapters retain their existing ownership until their migrations. Shape/Counters identities remain stable. Public brew_exec paths re-export the shared Schema and expression execution implementations.
+**Engine, embedding, clients, and network protocols (Ranks 16 to 20).**
 
-`brew-qc-ir` and the other `brew-qc-*` crates, the compiled engine of `docs/specs/compiler/`. Their ranks and what each may depend on are in `docs/specs/compiler/19-crate-layout.md`. They replace `brew-ir` and `brew-jit`, which were nine line scaffolds for the four tier design of document 8.
+`brew-engine` (rank 16), database instance ownership, session state, function/storage/format assembly, `CompiledHost` scan bridge, and execution backend routing.
 
-Compiled consumers use common execution components at their existing fusion granularity. Common does not require generated code to pass through a vectorized driver once per physical node. Compiled planning still consumes its existing representation and uses the existing scan bridge; convergence on the common physical plan remains separate migration work.
+`brew` (rank 17), the stable Rust embedding facade (`Database`, `Connection`, `Prepared`, `Appender`, `QueryResult`).
 
-**Formats.**
+`brew-ffi` (rank 19), C FFI surface (`libduckdb`-compatible and native C bindings).
 
-`brew-parquet`, `brew-arrow`, `brew-csv`, `brew-json`, `brew-iceberg`, `brew-delta`. Each independent, each depending only on `brew-vector` and the foundation crates. None of them depends on the execution engine, which means each can be used standalone and each can be tested standalone.
+`brew-cli` (rank 19), the interactive and batch `brew` CLI binary (the only crate permitted to configure an optional global allocator feature).
 
-`brew-duckdb-format`, reading and writing DuckDB's storage format per document 12.1. Isolated deliberately, because it is the crate most likely to need a version-specific fork and because it is the one whose churn is driven entirely by someone else's release schedule.
+`brew-server` (rank 19), protocol-agnostic server host owning TCP and Unix listeners, session thread pooling, `poll(2)` wake pipes, TLS/X509 termination, HBA/role/database catalogs, cooperative cancellation, and pluggable `ProtocolHandler` dispatch.
 
-**Top level.**
-
-`brew-engine`, database instances, sessions and engine coordination at rank 16. `database::Inner` owns the existing Memory, Pool and PagePool; `session::Conn` owns connection state and cleanup. Transitional query, command, transaction and storage services have explicit replacement owners in [the adapter inventory](../../crates/brew-engine/src/adapters/README.md).
-
-`brew`, the embedding API at rank 17. Database methods forward to brew-engine, Appender retains its row buffer and flush API, and connections, prepared statements, configuration and results retain their public brew paths through reexports. The engine has no dependency on this facade.
-
-`brew-c-api`, the `libduckdb`-compatible C surface, plus a native C surface.
-
-`brew-cli`, the shell.
-
-`brew-extension`, the host side of DuckDB's extension ABI.
+`brew-protocol-pg` (rank 20), PostgreSQL wire protocol handler plugin implementing `brew-server::ProtocolHandler` and shipping the `brew-server` binary.
 
 **Tools.**
 
-`xtask`, the build and benchmark and codegen driver, in the workspace, not a shell script.
+`xtask`, the workspace build, conformance, architecture gate (`layers`, `rids`, `seams`, `style`, `pg-check`), and benchmark driver.
 
 ## 18.2 Dependency rules
 
 **Dependencies point downward only, and it is checked in CI by a graph tool, not by convention.** A cycle is a build failure.
 
-**Backend selection and query lifecycle belong in `brew-engine`.** Vectorized pipeline construction belongs in `brew-exec`, and dependency driving belongs in `brew-pipeline::Executor`. In particular no format crate depends on an executor, no encoding crate does, and no storage crate does. This keeps format readers usable standalone and keeps the encoding layer from acquiring an execution dependency. The brew facade depends on brew-engine rather than directly on brew-exec.
+**Backend selection and query lifecycle belong in `brew-engine`.** Vectorized pipeline construction belongs in `brew-exec-vectorized`, compiled query execution belongs in `brew-exec-compiled`, and pipeline dependency driving belongs in `brew-pipeline`. Neither execution backend depends on the other. No format crate, encoding layer, or storage crate depends on an executor, keeping format readers and storage engines usable and testable standalone. The `brew` facade depends on `brew-engine` rather than directly on either backend.
 
 **`brew-vector` is depended on by almost everything and depends on almost nothing.** Its interface is specified before the operators are written and changed only by RFC, per document 7.1.
 
@@ -104,9 +94,9 @@ Three tiers, because "we might change this" and "we will never change this" are 
 
 **Tier 1, stable and semantically versioned.** The `brew` crate's public API, the C API, the SQL surface, the storage format, and the four compatibility levels. Breaking changes require a major version and a migration path. The storage format additionally requires that an old file always opens in a new version, forever.
 
-**Tier 2, public but versioned with the workspace.** `brew-parser`, `brew-plan`, `brew-arrow`, `brew-parquet`. Useful standalone, published to crates.io, may break at a minor version with a changelog entry. These are the crates someone builds a different tool on and they are worth publishing for that reason.
+**Tier 2, public but versioned with the workspace.** `brew-parser`, `brew-logical-planner`, `brew-physical-planner`, `brew-formats`. Useful standalone, published to crates.io, may break at a minor version with a changelog entry. These are the crates someone builds a different tool on and they are worth publishing for that reason.
 
-**Tier 3, internal.** Everything else. Published to crates.io so that the workspace builds from a registry, documented as internal, no stability promise at all. Anyone depending on `brew-exec`'s internals has been told what they are doing.
+**Tier 3, internal.** Everything else. Published to crates.io so that the workspace builds from a registry, documented as internal, no stability promise at all. Anyone depending on `brew-exec-vectorized` or `brew-exec-compiled` internals has been told what they are doing.
 
 ## 18.4 How research gets absorbed
 
