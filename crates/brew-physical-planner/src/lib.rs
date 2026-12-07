@@ -4,11 +4,10 @@
 //! Organized into four explicit layers:
 //! - [`plan`]: physical plan IR, single canonical [`PhysicalOperator`] contract, properties,
 //!   schemas, and validation.
-//! - [`planner`]: extensible [`PhysicalPlanner`] / [`PhysicalPlannerRule`] translation and
-//!   compaction policies.
-//! - [`operators`]: shared physical operator descriptors and runtime states (`Scan`,
-//!   `DataSourceScan`, `Filter`, `Project`, `Dummy`, `Values`, `Limit`, `LimitPercent`,
-//!   `LimitTies`, `Sort`, `TopN`, `Distinct`).
+//! - [`planner`]: extensible [`PhysicalPlanner`] / [`PhysicalPlannerRule`] covering all 26
+//!   logical operators with zero legacy fallback, plus compaction policies.
+//! - [`operators`]: shared physical operator descriptors and runtime states for all 26 operator
+//!   families plus [`DataSourceScan`].
 //! - [`expr`]: compiled physical expressions, ordering, fusion, and vectorized evaluation.
 
 #![forbid(unsafe_code)]
@@ -30,8 +29,10 @@ pub use expr::{
     evaluate_all_in_time_zone, written,
 };
 pub use operators::{
-    DataSourceScan, Distinct, Dummy, Filter, FilterState, Filtering, Limit, LimitPercent,
-    LimitTies, Project, ProjectState, Projecting, Scan, ScanState, Sort, TopN, Values,
+    Aggregate, Consistent, CrossProduct, CteScan, DataSourceScan, DependentJoin, Distinct, Dummy,
+    Fetch, Filter, FilterState, Filtering, Join, LateralFunction, Limit, LimitPercent, LimitTies,
+    LinkJoin, MaterializedCte, Project, ProjectState, Projecting, RecursiveCte, Scan, ScanState,
+    SetOp, Sort, TableFetch, TableFunction, TopN, Values, Window,
 };
 pub use plan::{
     Boundedness, ExecutionCapabilities, ExpressionBinder, FilterMode, Operator, OperatorContext,
@@ -39,6 +40,5 @@ pub use plan::{
     ScanCursor, ScanPredicate, Schema, SourceBinding, SourceId, TableReference,
 };
 pub use planner::{
-    LegacyReason, PhysicalPlanner, PhysicalPlannerRule, PlanAttempt, RuleMatch, SourceResolver,
-    later_passes, marking_pays, plan_physical,
+    PhysicalPlanner, PhysicalPlannerRule, SourceResolver, later_passes, marking_pays, plan_physical,
 };

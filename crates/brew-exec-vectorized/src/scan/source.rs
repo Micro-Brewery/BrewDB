@@ -1478,6 +1478,7 @@ impl<'a> NativeScanCursor<'a> {
     ///
     /// If the plan asks for a column the table does not have, which means the catalog changed under
     /// a plan that was bound against it.
+    #[cfg(test)]
     pub(crate) fn new(
         plan: &Plan,
         table: &'a Table,
@@ -2873,11 +2874,6 @@ impl<'a> NativeScanCursor<'a> {
             live.push(Live { parts: parts.clone().collect(), rows: held });
         }
         (live, rows)
-    }
-
-    /// What this scan produces.
-    pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
     }
 
     /// Connects this scan's part counts to the operator row that owns it.
