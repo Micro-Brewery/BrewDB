@@ -20,7 +20,7 @@ brew-common.workspace = true
 brew-catalog.workspace = true
 brew-parser.workspace = true
 brew-parser-duckdb.workspace = true
-brew-optimizer.workspace = true
+brew-logical-planner.workspace = true
 brew-qc.workspace = true
 brew-vector.workspace = true
 brew-storage-native.workspace = true
@@ -32,8 +32,7 @@ default = []
 qc-clif = ["brew-engine/qc-clif"]
 
 [dev-dependencies]
-brew-bind.workspace = true
-brew-plan.workspace = true
+brew-logical-planner.workspace = true
 brew-exec-vectorized.workspace = true
 
 brew-formats.workspace = true

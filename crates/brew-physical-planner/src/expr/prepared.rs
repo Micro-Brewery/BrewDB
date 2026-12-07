@@ -42,7 +42,7 @@ use brew_functions::common::{
     compare_prepared, in_set, refine_flags, refine_prepared, select_prepared, selection,
 };
 use brew_functions::kernels::Recipe;
-use brew_plan::{CompareOp, ConjunctionOp, Expr, ExprRef};
+use brew_logical_planner::{CompareOp, ConjunctionOp, Expr, ExprRef};
 use brew_vector::{Assembly, Chunk, Selection, Vector};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1390,7 +1390,7 @@ impl Prepared {
                 inner
                     .evaluate_one(chunk, &mut inner.scratch())
                     .cloned()
-                    .map_err(|error| brew_plan::incorrect_generated(column, error))?,
+                    .map_err(|error| brew_logical_planner::incorrect_generated(column, error))?,
             ),
             Step::Fused { fused, fallback } => Some(match fused.run(chunk) {
                 Some(answer) => answer,
@@ -1696,7 +1696,7 @@ impl Prepared {
                 };
                 Step::Try { inner: Box::new(Self::one(plan, only, schema)?) }
             }
-            Expr::Function { name, args } if plan.string(name) == brew_plan::GENERATED => {
+            Expr::Function { name, args } if plan.string(name) == brew_logical_planner::GENERATED => {
                 let [only, column] = plan.expr_list(args)[..] else {
                     return Err(Error::internal("a generated column without its operand and name"));
                 };

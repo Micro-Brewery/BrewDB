@@ -25,8 +25,7 @@ brew-storage.workspace = true
 brew-storage-native.workspace = true
 brew-formats.workspace = true
 brew-catalog.workspace = true
-brew-plan.workspace = true
-brew-optimizer.workspace = true
+brew-logical-planner.workspace = true
 brew-physical-planner.workspace = true
 
 [lints]

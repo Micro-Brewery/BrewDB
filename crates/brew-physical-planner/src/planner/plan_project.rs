@@ -3,8 +3,8 @@
 use crate::Project;
 use crate::{InputBindings, Operator, PhysicalOperator, Schema};
 use brew_common::{Error, Field, Result};
-use brew_plan as logical;
-use brew_plan::{NodeRef, Plan};
+use brew_logical_planner as logical;
+use brew_logical_planner::{NodeRef, Plan};
 use std::sync::Arc;
 
 pub(super) fn plan_project(

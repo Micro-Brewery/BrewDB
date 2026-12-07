@@ -66,7 +66,7 @@
 //! the plan. It is the edge the lookup above builds on too: the gathered side is the side the table
 //! is built from, and the table can be built because that pipeline has finished.
 //!
-//! Which of the plan's two inputs is gathered is `build` on `brew_plan::Join`, chosen by `brew_optimizer`'s
+//! Which of the plan's two inputs is gathered is `build` on `brew_logical_planner::Join`, chosen by `brew_logical_planner::optimizer`'s
 //! `sides` pass from a cardinality estimate. Everything below is written as though the gathered side
 //! were the right one, because when it is not, `crates/brew-exec/src/build.rs` hands this operator
 //! the two inputs the other way round and the mirror of the plan's join kind. `LEFT` with its inputs
@@ -95,7 +95,7 @@ use brew_functions::common::{Connective, combine, is_true};
 use brew_pipeline::legacy::{Sink, Stream};
 use brew_pipeline::{Lease, Progress};
 use brew_common::metrics::{Algorithm, Counters, Declined, Joined};
-use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Plan, Slice};
+use brew_logical_planner::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Plan, Slice};
 use brew_vector::{Chunk, Data, Selection, VECTOR_SIZE, Validity, Vector};
 
 use crate::scan::buffer::Buffered;
@@ -2094,7 +2094,7 @@ impl Stream for Probe<'_> {
 /// [`Sink`]. That is the same argument [`streamed`] gives for `RIGHT` and `FULL`.
 ///
 /// What it costs is that the answer is materialised instead of streaming on, and what it saves is
-/// gathering the larger side. `brew_optimizer`'s `sides` pass only turns a join around when it estimates
+/// gathering the larger side. `brew_logical_planner::optimizer`'s `sides` pass only turns a join around when it estimates
 /// the subject to be the smaller of the two, so the copy that is made is the smaller one and the
 /// copy that is avoided is the larger one.
 ///
@@ -2391,7 +2391,7 @@ impl Sink for Marking<'_> {
 /// A join that keeps one side's rows whatever they match cannot gather that side and stay a
 /// stream, because a gathered row nothing has matched yet may still be matched, so nothing can be
 /// said about it until the last driving row has been through. That is why [`streamed`] leaves
-/// `RIGHT` and `FULL` off its list, and why `brew_optimizer`'s `sides` pass used to refuse to gather an
+/// `RIGHT` and `FULL` off its list, and why `brew_logical_planner::optimizer`'s `sides` pass used to refuse to gather an
 /// outer join's kept side at all: gathering it handed the join to [`Join`], which pairs rows one
 /// at a time and runs on one thread.
 ///
@@ -2911,7 +2911,7 @@ fn constant(plan: &Plan, expr: ExprRef) -> bool {
 
 /// Calls `found` for every column `expr` reads.
 ///
-/// The same walk `brew_optimizer`'s `walk::columns` does, written again here because that one is private
+/// The same walk `brew_logical_planner::optimizer`'s `walk::columns` does, written again here because that one is private
 /// to the optimizer and this crate does not depend on it. Total over [`Expr`] on purpose rather than
 /// with a catch-all arm: a variant added later that holds expressions has to be added here too, and
 /// a match that compiles while quietly missing one would make a join key out of an expression whose
@@ -3264,7 +3264,7 @@ fn widen(left_row: &[Value], left_types: &[LogicalType], right: &Chunk) -> Resul
 #[cfg(test)]
 mod tests {
     use brew_common::{Cancel, Field, LogicalType, Memory, Value};
-    use brew_plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Plan, Slice};
+    use brew_logical_planner::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Plan, Slice};
     use brew_vector::{Data, Validity, Vector};
 
     use super::{

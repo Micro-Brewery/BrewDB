@@ -213,7 +213,7 @@ pub fn explain(plan: &Plan, catalog: &Catalog) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use brew_physical_planner::{Operator, PhysicalOperator};
-    use brew_plan as logical;
+    use brew_logical_planner as logical;
 
     use std::cell::RefCell;
 

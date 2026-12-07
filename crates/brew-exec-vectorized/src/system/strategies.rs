@@ -10,7 +10,7 @@
 
 use brew_common::{Result, Value};
 use brew_functions::strategy_fields;
-use brew_plan::{Plan, Slice};
+use brew_logical_planner::{Plan, Slice};
 use brew_common::seam::{SeamId, StrategyRow};
 
 use crate::system::metadata::{Metadata, text};

@@ -23,7 +23,7 @@
 use brew_common::{Error, Result, SessionTimeZone, Value};
 use brew_functions::common::{cast_in_time_zone, combine, compare, is_true};
 
-use brew_plan::{Expr, ExprRef, Plan};
+use brew_logical_planner::{Expr, ExprRef, Plan};
 use brew_vector::{Chunk, Vector};
 
 use crate::Schema;
@@ -123,12 +123,12 @@ pub(crate) fn evaluate_in_time_zone(
                 });
             }
             if let (name, [only, column]) = (plan.string(name), plan.expr_list(args))
-                && name == brew_plan::GENERATED
+                && name == brew_logical_planner::GENERATED
                 && let Expr::Constant(column) = *plan.expr(*column)
             {
                 let column = plan.value(column).as_str().unwrap_or_default();
                 return evaluate_in_time_zone(plan, *only, schema, chunk, time_zone)
-                    .map_err(|error| brew_plan::incorrect_generated(column, error));
+                    .map_err(|error| brew_logical_planner::incorrect_generated(column, error));
             }
             if let Some((lambda, inputs)) = super::lambda::lambda_call(plan, args) {
                 let runner =

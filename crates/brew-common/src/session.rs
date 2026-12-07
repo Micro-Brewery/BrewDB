@@ -1134,7 +1134,7 @@ pub enum WindowOrder {
     #[default]
     Pin,
     /// As in PostgreSQL: in the order `select_active_windows` puts them in, which compares the
-    /// sort keys of the windows. See `brew_bind::windoworder`.
+    /// sort keys of the windows. See `brew_logical_planner::bind::windoworder`.
     Postgres,
 }
 

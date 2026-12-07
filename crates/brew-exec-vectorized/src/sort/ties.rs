@@ -20,7 +20,7 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use brew_common::{LogicalType, Value};
-use brew_plan::SortKey;
+use brew_logical_planner::SortKey;
 
 use crate::sort::sort::Arrival;
 

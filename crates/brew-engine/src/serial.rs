@@ -19,14 +19,14 @@
 //! serializable at its snapshot as it is: every commit that wrote is placed at its commit, where
 //! its reads still hold.
 
-use brew_plan as logical;
+use brew_logical_planner as logical;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use brew_catalog::{Catalog, QualifiedName, Table};
 use brew_common::{Error, Field, Result, Value};
 use brew_exec_vectorized::Schema;
-use brew_plan::{ExprRef, NodeRef, Plan};
+use brew_logical_planner::{ExprRef, NodeRef, Plan};
 use brew_vector::{Chunk, Selection};
 
 use crate::txn::Marks;

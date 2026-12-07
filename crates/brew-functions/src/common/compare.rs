@@ -6,7 +6,7 @@
 //! NULL` and for a `USING` join under some rewrites. One enum with the null rule attached to the
 //! variant is what stops that difference from being re-decided in every operator.
 //!
-//! The comparison enum here is this crate's own rather than `brew_plan`'s, because the plan sits
+//! The comparison enum here is this crate's own rather than `brew_logical_planner`'s, because the plan sits
 //! nine ranks above the kernels and a kernel that imports a plan type is a kernel that cannot be
 //! called from anywhere else. The executor maps one to the other, which is four lines it writes
 //! once.

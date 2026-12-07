@@ -4,9 +4,9 @@ use brew::{Database, Value};
 #[test]
 fn a_standalone_scalar_only_registry_keeps_builtin_aggregates() {
     let parameters =
-        brew_bind::Parameters::new().with_functions(brew::functions::FunctionView::default());
+        brew_logical_planner::bind::Parameters::new().with_functions(brew::functions::FunctionView::default());
     let ast = brew_parser_duckdb::parse_ast("SELECT sum(i) FROM range(3) t(i)").unwrap();
-    let plan = brew_bind::bind_with(
+    let plan = brew_logical_planner::bind::bind_with(
         &ast,
         &brew_catalog::Catalog::new(),
         &parameters,
@@ -15,7 +15,7 @@ fn a_standalone_scalar_only_registry_keeps_builtin_aggregates() {
     .expect("a partial function registry does not remove builtin aggregates");
     let aggregate = (0..plan.expr_count())
         .find_map(|reference| match *plan.expr(u32::try_from(reference).unwrap()) {
-            brew_plan::Expr::Aggregate { name, .. } => Some(name),
+            brew_logical_planner::Expr::Aggregate { name, .. } => Some(name),
             _ => None,
         })
         .expect("sum aggregate");
@@ -26,12 +26,12 @@ fn a_standalone_scalar_only_registry_keeps_builtin_aggregates() {
 #[test]
 fn group_and_window_calls_retain_the_selected_aggregate_definition() {
     let database = Database::new();
-    let parameters = brew_bind::Parameters::new().with_functions(database.functions());
+    let parameters = brew_logical_planner::bind::Parameters::new().with_functions(database.functions());
     let ast = brew_parser_duckdb::parse_ast(
         "SELECT sum(i), list(i ORDER BY i DESC), sum(count(i)) OVER () FROM range(5) t(i)",
     )
     .unwrap();
-    let plan = brew_bind::bind_with(
+    let plan = brew_logical_planner::bind::bind_with(
         &ast,
         &brew_catalog::Catalog::new(),
         &parameters,
@@ -42,11 +42,11 @@ fn group_and_window_calls_retain_the_selected_aggregate_definition() {
     let mut windows = 0;
     for reference in 0..plan.expr_count() {
         let name = match *plan.expr(u32::try_from(reference).unwrap()) {
-            brew_plan::Expr::Aggregate { name, .. } => {
+            brew_logical_planner::Expr::Aggregate { name, .. } => {
                 aggregates += 1;
                 name
             }
-            brew_plan::Expr::Window { name, .. } => {
+            brew_logical_planner::Expr::Window { name, .. } => {
                 windows += 1;
                 name
             }

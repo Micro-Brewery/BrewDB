@@ -213,7 +213,7 @@ pub(crate) struct Settings {
     current: ReadMostly<Config>,
     /// The passes turned off, as written, empty for none.
     ///
-    /// Kept as the text rather than as an `brew_optimizer::Context`, because the text is what `RESET`
+    /// Kept as the text rather than as an `brew_logical_planner::optimizer::Context`, because the text is what `RESET`
     /// compares against and what a read of the setting has to hand back. It is validated when it is
     /// set, so the context it builds later cannot fail.
     disabled: RwLock<String>,
@@ -306,8 +306,8 @@ pub(crate) struct Settings {
     /// machine the query is running on. The first is how much of a parent has to fit for its hash
     /// table to stay in the last level cache, which is a property of the processor, and the second
     /// is the projected width at which the build stops paying for itself, which is a crossover a
-    /// measurement moves. Both start where `brew_optimizer` has them.
-    sizes: RwLock<brew_optimizer::link::Sizes>,
+    /// measurement moves. Both start where `brew_logical_planner::optimizer` has them.
+    sizes: RwLock<brew_logical_planner::optimizer::link::Sizes>,
     /// Which engine runs a query, as `SET engine` has left it: `vectorized` for the vectorized engine
     /// and `compiled` for the query compiler of `docs/specs/compiler`, which hands back what it refuses.
     ///
@@ -469,7 +469,7 @@ impl Settings {
             seams: RwLock::new(brew_common::seam::Settings::new()),
             rules: RwLock::new(Rules::new()),
             links: RwLock::new(String::new()),
-            sizes: RwLock::new(brew_optimizer::link::Sizes::default()),
+            sizes: RwLock::new(brew_logical_planner::optimizer::link::Sizes::default()),
             engine: RwLock::new(VECTORIZED_ENGINE.to_string()),
             tier: RwLock::new(brew_qc::Tier::Auto),
             switch: RwLock::new(brew_qc::Switch::Off),
@@ -541,7 +541,7 @@ impl Settings {
     }
 
     /// The two link join numbers as the statements have left them.
-    pub(crate) fn sizes(&self) -> brew_optimizer::link::Sizes {
+    pub(crate) fn sizes(&self) -> brew_logical_planner::optimizer::link::Sizes {
         *self.sizes.read().unwrap_or_else(|held| held.into_inner())
     }
 
@@ -942,7 +942,7 @@ impl Settings {
         }
         if let Some(which) = graph_size(name) {
             let mut sizes = self.sizes.write().unwrap_or_else(|held| held.into_inner());
-            let default = brew_optimizer::link::Sizes::default();
+            let default = brew_logical_planner::optimizer::link::Sizes::default();
             match (which, value) {
                 (Size::Cache, None) => sizes.cache_bytes = default.cache_bytes,
                 (Size::Cache, Some(value)) => sizes.cache_bytes = size_of(value, name)?,
@@ -1050,7 +1050,7 @@ impl Settings {
             }
             "default_collation" => {
                 let written = value.map_or(String::new(), text_of);
-                brew_bind::check_collation(&written)?;
+                brew_logical_planner::bind::check_collation(&written)?;
                 *self.default_collation.write().unwrap_or_else(|held| held.into_inner()) = written;
             }
             "default_null_order" => {
@@ -1079,7 +1079,7 @@ impl Settings {
                 // that named a pass nobody has is the statement that should fail. What is kept is
                 // what was understood rather than what was written, which is what the binary reads
                 // back and so what `SELECT current_setting('disabled_optimizers')` has to say.
-                let tidy = brew_optimizer::pass::Context::tidy(&text)?;
+                let tidy = brew_logical_planner::optimizer::pass::Context::tidy(&text)?;
                 *self.disabled.write().unwrap_or_else(|held| held.into_inner()) = tidy;
             }
             "disable_timestamptz_casts" => {
@@ -1384,7 +1384,7 @@ impl Settings {
     /// not text or a list of text, a named parameter it does not take, a level that is not a level,
     /// a storage it has not registered, a configuration the storage does not read, and a type it
     /// does not log.
-    pub(crate) fn call(&self, call: &brew_bind::Call) -> Result<()> {
+    pub(crate) fn call(&self, call: &brew_logical_planner::bind::Call) -> Result<()> {
         let writes = if call.name.eq_ignore_ascii_case("disable_logging") {
             disable_logging(call)?
         } else {
@@ -2220,7 +2220,7 @@ fn boolean_of(value: &Value) -> Result<bool> {
 /// `current` is the storage in use, which is the one kept when the call names none and gives no
 /// path. Several types are written back in the reverse of the order they were first named, with a
 /// type named twice kept once, which is the order the pin reads them back in.
-fn enable_logging(call: &brew_bind::Call, current: &str) -> Result<Vec<(&'static str, String)>> {
+fn enable_logging(call: &brew_logical_planner::bind::Call, current: &str) -> Result<Vec<(&'static str, String)>> {
     let mut level = None;
     let mut storage = None;
     let mut shape = None;
@@ -2347,7 +2347,7 @@ fn enable_logging(call: &brew_bind::Call, current: &str) -> Result<Vec<(&'static
 /// # Errors
 ///
 /// For any argument, in the words the pin uses for a function that takes none.
-fn disable_logging(call: &brew_bind::Call) -> Result<Vec<(&'static str, String)>> {
+fn disable_logging(call: &brew_logical_planner::bind::Call) -> Result<Vec<(&'static str, String)>> {
     if let Some((name, _)) = call.named.first() {
         return Err(Error::binder(format!(
             "Invalid named parameter \"{name}\" for function disable_logging\nFunction does not accept any named parameters."

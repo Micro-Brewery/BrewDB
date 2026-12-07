@@ -14,7 +14,7 @@
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Cancel, Field, LogicalType, Memory, Value};
 use brew_pipeline::Pool;
-use brew_plan::Plan;
+use brew_logical_planner::Plan;
 use brew_common::seam::Settings;
 use brew_vector::VECTOR_SIZE;
 
@@ -1287,7 +1287,7 @@ fn the_ids_the_builder_tags_its_counters_with_are_the_ones_the_plan_says() {
         "  Get memory.main.empty AS empty #1 [x::INTEGER]\n",
     );
     let plan = Plan::parse(text).expect("the plan parses");
-    let shape = brew_plan::Shape::of(&plan);
+    let shape = brew_logical_planner::Shape::of(&plan);
     let report = brew_common::metrics::Report::new();
     let catalog = catalog();
     let query = crate::build_measured(

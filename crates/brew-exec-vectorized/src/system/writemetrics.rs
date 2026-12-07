@@ -18,7 +18,7 @@ use brew_common::{Result, Value};
 use brew_vector::encoding::tally;
 use brew_functions::{codec_metric_fields, statement_metric_fields, write_metric_fields};
 use brew_common::metrics::{LoadProfile, Stage, StageTotals, recent_loads, recent_statements};
-use brew_plan::{Plan, Slice};
+use brew_logical_planner::{Plan, Slice};
 
 use crate::system::metadata::{Metadata, text};
 

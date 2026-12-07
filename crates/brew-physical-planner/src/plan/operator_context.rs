@@ -3,7 +3,7 @@
 use crate::{InputBindings, Operator, Schema};
 use brew_common::{Error, LogicalType, Result};
 use brew_expr::ExprRef;
-use brew_plan::NodeRef;
+use brew_logical_planner::NodeRef;
 
 /// Object-safe expression binding over the original bound expression owner.
 pub trait ExpressionBinder {

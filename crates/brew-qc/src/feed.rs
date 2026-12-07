@@ -32,7 +32,7 @@ use brew_common::{Cancel, Error, ErrorCode, LogicalType, Result};
 use brew_exec_vectorized::TopCut;
 use brew_pipeline::legacy::Sink;
 use brew_pipeline::{Lease, Morsel as Cut, Progress};
-use brew_plan::Plan;
+use brew_logical_planner::Plan;
 use brew_qc_gen::{AccOp, Body, Grouping, Out};
 use brew_qc_ir::status::{Kind, Status};
 use brew_qc_ir::{ErrorKind, Module};

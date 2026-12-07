@@ -1,6 +1,6 @@
 //! Reading the rest of a row back out of the file once something below has picked the row.
 //!
-//! This is the top half of late materialisation and the reason [`brew_plan::Fetch`](brew_plan::Fetch)
+//! This is the top half of late materialisation and the reason [`brew_logical_planner::Fetch`](brew_logical_planner::Fetch)
 //! exists. `SELECT * FROM hits ORDER BY EventTime LIMIT 10` needs one column of every row to decide
 //! which ten rows win and all hundred and five columns of the ten that did. A plan that carries the
 //! wide rows through the top N reads the whole file to throw almost all of it away, and measured on
@@ -29,7 +29,7 @@ use brew_formats::open_parquet;
 use brew_functions::common::cast;
 use brew_common::metrics::Counters;
 use brew_formats::parquet::Reader;
-use brew_plan::{ExprRef, Plan, Slice};
+use brew_logical_planner::{ExprRef, Plan, Slice};
 use brew_vector::{Chunk, Data};
 
 use crate::schema::Schema;

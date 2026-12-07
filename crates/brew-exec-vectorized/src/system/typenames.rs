@@ -26,7 +26,7 @@
 use brew_catalog::{Catalog, DEFAULT_SCHEMA};
 use brew_common::{LogicalType, Result, Value};
 use brew_functions::{TYPE_NAMES, canonical, type_category, type_fields, type_size};
-use brew_plan::{Plan, Slice};
+use brew_logical_planner::{Plan, Slice};
 
 use crate::system::metadata::{Metadata, text};
 

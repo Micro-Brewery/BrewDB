@@ -112,7 +112,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Session, TieOrder, Value};
 use brew_pipeline::legacy::Sink;
 use brew_pipeline::{Lease, Progress};
-use brew_plan::{Plan, Slice, SortKey};
+use brew_logical_planner::{Plan, Slice, SortKey};
 use brew_vector::{
     Buffer, Chunk, Data, VECTOR_SIZE, Validity, Vector, interleave_placed, placed_string_rows,
     strings_placeable,

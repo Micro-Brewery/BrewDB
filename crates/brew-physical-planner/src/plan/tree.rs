@@ -14,7 +14,7 @@ use brew_catalog::manager::CatalogManager;
 use brew_common::{Error, Field, Result, Stat};
 use brew_expr::datasource::DataSource;
 use brew_expr::table_function::TableFunctionRegistry;
-use brew_plan::{NodeRef, Plan};
+use brew_logical_planner::{NodeRef, Plan};
 use brew_storage::engine::TxnContext;
 
 /// Pipeline-topology classification of a physical plan node, independent of backend runtime.

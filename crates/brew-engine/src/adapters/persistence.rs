@@ -43,7 +43,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, MutexGuard};
 
-use brew_bind::{Bound, Write};
+use brew_logical_planner::bind::{Bound, Write};
 use brew_catalog::{Catalog, DEFAULT_CATALOG, QualifiedName, same_name};
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_io::{Filesystem, RealFilesystem};
@@ -1283,7 +1283,7 @@ pub(crate) fn create_native_entry(
         return create_kept_type(catalog, database, name, view);
     }
     let aggregating: Vec<bool> = view.sql.chars().map(|flag| flag == '1').collect();
-    let made = brew_bind::kept_macro(&view.statement, database, &aggregating)?;
+    let made = brew_logical_planner::bind::kept_macro(&view.statement, database, &aggregating)?;
     catalog.create_macro(made, false, false)
 }
 
@@ -1316,7 +1316,7 @@ pub(crate) fn written_database(bound: &Bound) -> Option<(&'static str, &str)> {
 /// detached, when it is checkpointed by name, and when the database closes. A file that is not
 /// there yet is made empty now, the way the pin makes one.
 pub(crate) fn attach_database(
-    attach: brew_bind::Attach,
+    attach: brew_logical_planner::bind::Attach,
     catalog: &mut Catalog,
     pages: &brew_storage_native::PagePool,
 ) -> Result<()> {

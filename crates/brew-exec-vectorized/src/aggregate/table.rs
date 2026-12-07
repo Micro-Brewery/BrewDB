@@ -150,7 +150,7 @@ pub(crate) struct Table {
 /// # Why the buckets stay
 ///
 /// Because a range is a statistic and a wrong answer is not an acceptable failure for one. The range
-/// comes from the two ends a store wrote, through `brew_optimizer`'s `dense` pass, and every link in that
+/// comes from the two ends a store wrote, through `brew_logical_planner::optimizer`'s `dense` pass, and every link in that
 /// chain is a place a range could come out narrower than the column. So this is only ever consulted
 /// as a shortcut: a value with no cell for it, a key column in a form this cannot read, and a batch
 /// with anything unusual in it all fall back to the buckets, and the buckets hold every group either
@@ -254,7 +254,7 @@ impl Table {
     /// already in it. Asking for the room once is one allocation and no rewrites.
     ///
     /// The count is a number the planner is willing to stand behind rather than a guess, which is
-    /// `brew_optimizer`'s `presize` pass and the reasoning in its module documentation. A table that is
+    /// `brew_logical_planner::optimizer`'s `presize` pass and the reasoning in its module documentation. A table that is
     /// given too small a number grows the way it always did, and nothing here depends on the number
     /// being right for the answer to be right: it is a capacity and the keys decide everything else.
     pub(crate) fn with_groups(types: &[brew_common::LogicalType], groups: u64) -> Self {

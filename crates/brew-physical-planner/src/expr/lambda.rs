@@ -5,7 +5,7 @@ use crate::Schema;
 use brew_common::{Error, Field, LogicalType, Result};
 use brew_expr::function::LambdaFunction;
 use brew_functions::nested::lambda::Kind;
-use brew_plan::{ColumnBinding, Expr, ExprRef, Slice};
+use brew_logical_planner::{ColumnBinding, Expr, ExprRef, Slice};
 use brew_vector::{Chunk, Vector};
 pub(crate) fn lambda_call(
     plan: &impl brew_expr::ExprAccess,

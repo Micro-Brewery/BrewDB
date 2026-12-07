@@ -6,13 +6,13 @@
 //! same way: each key is a cell with a null byte after it, and each accumulator is finished into a
 //! cell by the rule its [`AccOp`] names.
 
-use brew_plan as logical;
+use brew_logical_planner as logical;
 use std::cmp::{Ordering, Reverse};
 
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Error, LogicalType, PhysicalType, Result, Value};
 use brew_functions::common::compare::order;
-use brew_plan::{NodeRef, Plan};
+use brew_logical_planner::{NodeRef, Plan};
 use brew_qc_gen::{AccOp, Grouping, qir_type};
 use brew_qc_ir::eval::pow10;
 use brew_qc_plan::{Column, Key, Kind};

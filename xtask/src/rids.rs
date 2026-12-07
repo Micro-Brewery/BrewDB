@@ -1,6 +1,6 @@
 //! The rule that every plan node has a test saying whether its output carries a row id.
 //!
-//! `crates/brew-plan/src/rid.rs` answers, for every operator, whether a row of its output is still a
+//! `crates/brew-logical-planner/src/plan/rid.rs` answers, for every operator, whether a row of its output is still a
 //! row of a base table. `docs/specs/graph/05-execution.md` section 5.1 says every wrong answer the graph
 //! layer can produce is a row id used after the operator that invalidated it, so the answer for one
 //! operator being wrong is not a slow query, it is a wrong one.
@@ -17,17 +17,18 @@ use std::path::Path;
 use crate::source::body_ends_at;
 
 /// The operators.
-const NODES: &str = "crates/brew-plan/src/lib.rs";
+const NODES: &str = "crates/brew-logical-planner/src/plan/mod.rs";
 
 /// Where each of them has to be answered for and tested.
-const RIDS: &str = "crates/brew-plan/src/rid.rs";
+const RIDS: &str = "crates/brew-logical-planner/src/plan/rid.rs";
 
 pub(crate) fn check(root: &Path) -> Result<(), String> {
     let nodes = read(root, NODES)?;
     let rids = read(root, RIDS)?;
     let mut variants = Vec::new();
     for (module, name) in exports(&nodes) {
-        let implementation = read(root, &format!("crates/brew-plan/src/{module}.rs"))?;
+        let implementation =
+            read(root, &format!("crates/brew-logical-planner/src/plan/{module}.rs"))?;
         if implements_operator(&implementation, &name) {
             variants.push(name);
         }

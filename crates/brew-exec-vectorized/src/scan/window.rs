@@ -49,7 +49,7 @@ use brew_functions::window::{
     kind::{Kind, Looks, Picks, Ranking},
     ordered::{FramePosition, Placement, ShiftTarget},
 };
-use brew_plan::{
+use brew_logical_planner::{
     ColumnBinding, Expr, ExprRef, Plan, Slice, SortKey, WindowBound, WindowExclude, WindowFrame,
     WindowUnit,
 };

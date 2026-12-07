@@ -1,12 +1,12 @@
 //! Registered nested definitions retain leases, batch semantics and backend compatibility.
 use brew::{Database, Value};
-use brew_plan as logical;
+use brew_logical_planner as logical;
 #[test]
 fn specialized_binder_calls_retain_implementations() {
     let database = Database::new();
-    let parameters = brew_bind::Parameters::new().with_functions(database.functions());
+    let parameters = brew_logical_planner::bind::Parameters::new().with_functions(database.functions());
     let ast = brew_parser_duckdb::parse_ast("SELECT list_reverse([1,2]), map_keys(map([1],[2])), struct_pack(a:=1), union_value(a:=1), list_aggr([1,2],'sum')").unwrap();
-    let plan = brew_bind::bind_with(
+    let plan = brew_logical_planner::bind::bind_with(
         &ast,
         &brew_catalog::Catalog::new(),
         &parameters,
@@ -19,7 +19,7 @@ fn specialized_binder_calls_retain_implementations() {
         panic!("project")
     };
     for &expr in plan.expr_list(exprs) {
-        let brew_plan::Expr::Function { name, .. } = *plan.expr(expr) else { panic!("function") };
+        let brew_logical_planner::Expr::Function { name, .. } = *plan.expr(expr) else { panic!("function") };
         assert!(plan.function(name).is_some(), "{}", plan.function_name(name));
     }
 }

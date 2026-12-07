@@ -18,7 +18,7 @@
 use brew_catalog::Catalog;
 use brew_common::{LogicalType, Result, Value};
 use brew_functions::{FUNCTION_CATALOG, FUNCTION_SCHEMA, function_entries, function_fields};
-use brew_plan::{Plan, Slice};
+use brew_logical_planner::{Plan, Slice};
 
 use crate::system::metadata::{Metadata, text};
 

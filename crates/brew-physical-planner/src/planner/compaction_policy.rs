@@ -1,6 +1,6 @@
 //! Existing row-pass policy, shared during migration of the remaining physical families.
-use brew_plan as logical;
-use brew_plan::{NodeRef, Plan};
+use brew_logical_planner as logical;
+use brew_logical_planner::{NodeRef, Plan};
 
 /// Whether a filter that feeds an aggregate should mark the rows it kept rather than cut them out.
 ///
@@ -44,7 +44,7 @@ fn passes_between(plan: &Plan, node: NodeRef, filter: NodeRef) -> Option<u32> {
 /// them and is where the paper's ten percent comes from. The numbers themselves are first estimates
 /// and the sweep over this seam is what turns them into measurements, which is the same status the
 /// nanosecond constants in the gain function have.
-fn reads(node: &dyn brew_plan::LogicalOperator) -> u32 {
+fn reads(node: &dyn brew_logical_planner::LogicalOperator) -> u32 {
     {
         let matched_relation = node;
         // A limit hands rows on without looking at them, and a source is never above a filter.

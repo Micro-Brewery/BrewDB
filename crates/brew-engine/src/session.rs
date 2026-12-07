@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use brew_bind::{Bound, Described, Parameters, Placeholders};
+use brew_logical_planner::bind::{Bound, Described, Parameters, Placeholders};
 use brew_catalog::{Catalog, Entry, QualifiedName, TEMP_CATALOG, same_name};
 use brew_common::session::Postgres;
 use brew_common::{
@@ -16,7 +16,7 @@ use brew_parser::statement::{
     DeallocateStatement, ExecuteStatement, PrepareStatement, SelectStatement, SqlStatement,
     StatementKind,
 };
-use brew_plan::Plan;
+use brew_logical_planner::Plan;
 use brew_storage::ReadMostly;
 use brew_storage::txn::log::CommitSync;
 
@@ -123,7 +123,7 @@ pub(crate) struct Named {
     pub(crate) statements: Vec<Box<dyn SqlStatement>>,
     pub(crate) names: Vec<String>,
     pub(crate) listed: PreparedStatement,
-    pub(crate) kept: brew_bind::Kept,
+    pub(crate) kept: brew_logical_planner::bind::Kept,
 }
 
 impl Conn {
@@ -449,7 +449,7 @@ impl Shared {
             parameters: names.len(),
             results: self.result_types(&statements, &names, &session),
         };
-        let kept = brew_bind::Kept::default();
+        let kept = brew_logical_planner::bind::Kept::default();
         let named = Arc::new(Named { sql: text.to_string(), statements, names, listed, kept });
         let mut prepared = self.prepared();
         prepared.insert(name.to_lowercase(), named);

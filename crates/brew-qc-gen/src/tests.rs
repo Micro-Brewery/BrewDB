@@ -1,7 +1,7 @@
 #![allow(unsafe_code)]
 
 use brew_common::Cancel;
-use brew_plan::Plan;
+use brew_logical_planner::Plan;
 use brew_qc_interp::Program;
 use brew_qc_rt::abi::{Col, Morsel};
 

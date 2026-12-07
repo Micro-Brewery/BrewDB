@@ -29,7 +29,7 @@
 
 #![allow(unsafe_code)]
 
-use brew_plan as logical;
+use brew_logical_planner as logical;
 mod feed;
 mod finish;
 mod merge;
@@ -41,7 +41,7 @@ use brew_catalog::{Catalog, QualifiedName};
 use brew_common::bounds::Bound;
 use brew_common::{Cancel, LogicalType, Result, Value};
 use brew_pipeline::Progress;
-use brew_plan::{NodeRef, Plan};
+use brew_logical_planner::{NodeRef, Plan};
 use brew_qc_gen::{Known, Out, Query};
 use brew_qc_pipe::{Graph, Source, Stage};
 pub use brew_qc_plan::Refusal;

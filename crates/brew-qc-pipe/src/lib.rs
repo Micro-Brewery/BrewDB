@@ -28,7 +28,7 @@
 use std::fmt;
 
 use brew_common::Value;
-use brew_plan::NodeRef;
+use brew_logical_planner::NodeRef;
 use brew_qc_plan::{Aggregate, BuildSide, Column, Expr, JoinType, Key, Kind, Rel, Runs};
 
 pub use brew_qc_ir::status::Status;
@@ -740,7 +740,7 @@ impl fmt::Display for Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brew_plan::Plan;
+    use brew_logical_planner::Plan;
 
     fn graph(text: &str) -> Graph {
         let plan = Plan::parse(text).expect("the test plan parses");

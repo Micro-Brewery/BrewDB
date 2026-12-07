@@ -118,7 +118,7 @@ use brew_functions::common::{
 
 use brew_pipeline::legacy::Sink;
 use brew_pipeline::{Lease, Progress};
-use brew_plan::{Plan, Slice, SortKey};
+use brew_logical_planner::{Plan, Slice, SortKey};
 use brew_vector::{Chunk, Selection, Vector};
 
 use crate::scan::buffer::Buffered;

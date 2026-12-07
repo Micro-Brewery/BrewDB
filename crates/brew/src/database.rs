@@ -384,7 +384,7 @@ impl Database {
     ///
     /// The same plan `EXPLAIN` prints, without the estimates and as a `String` rather than a result
     /// set, which is what the plan tests and the optimizer work read. The text round trips:
-    /// `brew_plan::Plan::parse` of this string gives back the plan it was printed from, and that is
+    /// `brew_logical_planner::Plan::parse` of this string gives back the plan it was printed from, and that is
     /// why the estimates are not on it.
     ///
     /// # Errors

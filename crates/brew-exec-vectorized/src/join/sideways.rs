@@ -67,7 +67,7 @@
 //! passing one through ends the walk with nothing, because a fact about a value says nothing about
 //! what an expression over it produces.
 
-use brew_plan as logical;
+use brew_logical_planner as logical;
 use std::sync::{Arc, OnceLock};
 
 use brew_common::bounds::{Bound, Op};
@@ -75,7 +75,7 @@ use brew_common::{LogicalType, Result, SessionTimeZone};
 use brew_storage_native::graph_model::link::Form;
 use brew_storage_native::graph_model::{Adjacency, KeyMap, Link, PART_ROWS, Pushed, Rids, Spans};
 use brew_common::metrics::Reduced;
-use brew_plan::{BuildSide, ColumnBinding, Expr, ExprRef, JoinKind, NodeRef, Plan};
+use brew_logical_planner::{BuildSide, ColumnBinding, Expr, ExprRef, JoinKind, NodeRef, Plan};
 use brew_storage::{Blocked, Range};
 use brew_vector::members::Members;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
@@ -1285,7 +1285,7 @@ pub(crate) fn beneath(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Opt
 /// A link join streams its child and finds each row's parent, so an inner or a semi one passes the
 /// child's rows on unchanged and the child is its driving side. On TPC-H q18 that is the orders
 /// scan under the join to customer, which the semi join on the 57 big orders cuts to 57 rows.
-pub(crate) fn through(node: &dyn brew_plan::LogicalOperator) -> Option<NodeRef> {
+pub(crate) fn through(node: &dyn brew_logical_planner::LogicalOperator) -> Option<NodeRef> {
     {
         let matched_relation = node;
 
@@ -2193,7 +2193,7 @@ impl Found {
 mod tests {
     use brew_common::bounds::{Bound, Op};
     use brew_common::{Field, LogicalType, SessionTimeZone, Value};
-    use brew_plan::{ColumnBinding, Expr, ExprRef, Plan};
+    use brew_logical_planner::{ColumnBinding, Expr, ExprRef, Plan};
     use brew_storage::Blocked;
     use brew_vector::{Chunk, Validity, Vector};
 

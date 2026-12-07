@@ -1,17 +1,17 @@
 //! Transitional execution implementation; see README.md for removal owners.
 
-use brew_plan as logical;
+use brew_logical_planner as logical;
 use std::cell::RefCell;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use brew_bind::Bound;
+use brew_logical_planner::bind::Bound;
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{DeclaredType, LogicalType, Memory, Origin, Result, Session, Value};
 use brew_common::metrics::{Report, Span};
 use brew_parser::ast::{self, Ast};
 use brew_parser::statement::{SelectStatement, SqlStatement};
-use brew_plan::{Expr, NodeRef, Plan};
+use brew_logical_planner::{Expr, NodeRef, Plan};
 use brew_vector::{Chunk, Vector};
 
 use crate::result::QueryResult;
@@ -112,7 +112,7 @@ pub(crate) struct Noted {
 #[derive(Clone, Copy)]
 pub(crate) struct Under<'a> {
     pub(crate) budget: Budget<'a>,
-    pub(crate) facts: &'a brew_optimizer::estimate::Facts,
+    pub(crate) facts: &'a brew_logical_planner::optimizer::estimate::Facts,
     pub(crate) seams: &'a brew_common::seam::Settings,
     pub(crate) session: &'a Session,
     pub(crate) going: Rows,
@@ -123,7 +123,7 @@ pub(crate) struct Under<'a> {
 impl<'a> Under<'a> {
     pub(crate) fn new(
         budget: Budget<'a>,
-        facts: &'a brew_optimizer::estimate::Facts,
+        facts: &'a brew_logical_planner::optimizer::estimate::Facts,
         seams: &'a brew_common::seam::Settings,
         session: &'a Session,
         going: Rows,
@@ -306,7 +306,7 @@ pub(crate) fn simple_cacheable(
         | ast::Expr::Lambda { .. }
         | ast::Expr::Default => false,
         ast::Expr::Column { name } => {
-            name.len != 1 || !ast.name(name).any(brew_bind::is_session_word)
+            name.len != 1 || !ast.name(name).any(brew_logical_planner::bind::is_session_word)
         }
         ast::Expr::Literal { kind: ast::LiteralKind::String, text } => {
             let text = ast.string(text).trim();
@@ -616,7 +616,7 @@ pub(crate) fn finish(
     metrics.resource.build_cpu_ns = built_cpu;
     metrics.resource.peak_bytes = memory.peak();
     report.fill(&mut metrics);
-    brew_optimizer::explain::record_estimates(plan, facts, &mut metrics);
+    brew_logical_planner::optimizer::explain::record_estimates(plan, facts, &mut metrics);
     brew_common::metrics::remember(&metrics);
     let result = QueryResult::new(names, types, chunks, held).in_session(session.clone());
     Ok(result.measured(metrics).streaming(streamed))
@@ -635,7 +635,7 @@ pub(crate) const STREAM_FROM: u64 = 50_000;
 /// while the query runs. See [`crate::stream`].
 pub(crate) fn streams(
     plan: &Plan,
-    facts: &brew_optimizer::estimate::Facts,
+    facts: &brew_logical_planner::optimizer::estimate::Facts,
     query: &brew_exec_vectorized::Query<'_>,
     session: &Session,
     cancel: &crate::query::Query<'_>,
@@ -643,7 +643,7 @@ pub(crate) fn streams(
     session.postgres().is_some()
         && query.reads_tables()
         && cancel.waits()
-        && brew_optimizer::estimate::rows(plan, plan.root(), facts)
+        && brew_logical_planner::optimizer::estimate::rows(plan, plan.root(), facts)
             .is_none_or(|rows| rows >= STREAM_FROM)
 }
 
@@ -733,8 +733,8 @@ pub(crate) fn explaining(
     catalog: &Catalog,
     cancel: &crate::query::Query<'_>,
     budget: Budget<'_>,
-    context: &brew_optimizer::pass::Context,
-    seams: brew_optimizer::explain::Seams<'_>,
+    context: &brew_logical_planner::optimizer::pass::Context,
+    seams: brew_logical_planner::optimizer::explain::Seams<'_>,
     session: &Session,
     asked: Asked,
     sql: &str,
@@ -748,7 +748,7 @@ pub(crate) fn explaining(
     let facts = context.facts();
     let statistics = asked.statistics();
     if !asked.analyze {
-        let mut text = brew_optimizer::explain::explain_with(plan, context, seams, statistics);
+        let mut text = brew_logical_planner::optimizer::explain::explain_with(plan, context, seams, statistics);
         text.push('\n');
         text.push_str(&brew_exec_vectorized::physical_explain(plan, catalog)?);
         return explained("logical_plan", &text);
@@ -768,7 +768,7 @@ pub(crate) fn explaining(
         Under::new(budget, facts, seams.settings(), &profiled, Rows::ForACaller).after(planning);
     let result = run(sql, plan, catalog, &cancel.internal(), under)?;
     let measured = result.metrics().expect("a query that ran reports what it did");
-    let text = brew_optimizer::explain::analyzed(plan, context, seams, measured, statistics);
+    let text = brew_logical_planner::optimizer::explain::analyzed(plan, context, seams, measured, statistics);
     explained("analyzed_plan", &text)
 }
 
@@ -788,12 +788,12 @@ pub(crate) struct Run<'a> {
 /// is what `ExplainQuery` sends, and JSON and XML are one row of the type `json` or `xml`.
 pub(crate) fn explained_postgres(
     plan: &Plan,
-    context: &brew_optimizer::pass::Context,
-    options: &brew_plan::explain::Options,
+    context: &brew_logical_planner::optimizer::pass::Context,
+    options: &brew_logical_planner::explain::Options,
     run: Run<'_>,
     planning: Planning,
 ) -> Result<QueryResult> {
-    use brew_plan::explain::Format;
+    use brew_logical_planner::explain::Format;
     let measured = if options.analyze {
         let mut profiled = run.session.clone();
         profiled.set("enable_profiling", "query_tree");
@@ -818,12 +818,12 @@ pub(crate) fn explained_postgres(
         bytea_output: brew_pgtypes::ByteaOutput::Hex,
         time_zone: &zone,
     };
-    let analyzed = measured.as_ref().map(|(result, execution_ns)| brew_optimizer::pgexplain::Run {
+    let analyzed = measured.as_ref().map(|(result, execution_ns)| brew_logical_planner::optimizer::pgexplain::Run {
         document: result.metrics().expect("a query that ran reports what it did"),
         execution_ns: *execution_ns,
         output_bytes: sent_bytes(result),
     });
-    let text = brew_optimizer::pgexplain::Explain {
+    let text = brew_logical_planner::optimizer::pgexplain::Explain {
         plan,
         facts: context.facts(),
         options,
@@ -931,16 +931,16 @@ pub(crate) struct Asked {
     /// Print what the planner knew: the use and the class behind every number in the plan.
     pub(crate) statistics: bool,
     /// The options of a PostgreSQL `EXPLAIN`, which prints the plan in PostgreSQL's format.
-    pub(crate) postgres: Option<brew_plan::explain::Options>,
+    pub(crate) postgres: Option<brew_logical_planner::explain::Options>,
 }
 
 impl Asked {
     /// The statistics flag, in the words the printer takes it in.
-    pub(crate) fn statistics(self) -> brew_optimizer::explain::Statistics {
+    pub(crate) fn statistics(self) -> brew_logical_planner::optimizer::explain::Statistics {
         if self.statistics {
-            brew_optimizer::explain::Statistics::Asked
+            brew_logical_planner::optimizer::explain::Statistics::Asked
         } else {
-            brew_optimizer::explain::Statistics::NotAsked
+            brew_logical_planner::optimizer::explain::Statistics::NotAsked
         }
     }
 }

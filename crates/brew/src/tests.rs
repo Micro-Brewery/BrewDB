@@ -5482,7 +5482,7 @@ fn value_returns_one_cell_and_refuses_anything_else() {
 }
 
 /// The plan text is the interface the optimizer tests are written against, so it is worth one test
-/// here that a bound query prints in the form `brew_plan` parses.
+/// here that a bound query prints in the form `brew_logical_planner` parses.
 #[test]
 fn a_plan_prints_parent_before_child() {
     let db = database();
@@ -6857,14 +6857,14 @@ fn every_name_the_binary_accepts_is_a_name_the_statement_accepts() {
     // The list is written down rather than discovered, so the thing that can go wrong with it is a
     // typo, and a typo in it is a corpus file that fails on a name the binary is happy with.
     let db = Database::new();
-    for name in brew_optimizer::UPSTREAM {
+    for name in brew_logical_planner::optimizer::UPSTREAM {
         db.execute(&format!("SET disabled_optimizers = '{name}'")).expect(name);
         assert_eq!(db.setting("disabled_optimizers").unwrap(), name);
     }
-    assert_eq!(brew_optimizer::UPSTREAM.len(), 44, "the pinned binary lists forty four");
+    assert_eq!(brew_logical_planner::optimizer::UPSTREAM.len(), 44, "the pinned binary lists forty four");
     // The table remains DuckDB's list. A local pass may have a local name, but adding one must not
     // make an introspection query claim that DuckDB has it too.
-    assert!(!brew_optimizer::UPSTREAM.contains(&"dependent_group_keys"));
+    assert!(!brew_logical_planner::optimizer::UPSTREAM.contains(&"dependent_group_keys"));
 }
 
 #[test]
@@ -7181,7 +7181,7 @@ fn a_join_over_a_built_relationship_is_planned_as_a_link_join_and_answers_the_sa
     // rule working rather than the pass failing. The setting is what a test uses to ask about the
     // other side of the crossover without writing a parent that really does not fit.
     // The query reads a column of the parent, because a join that reads none of it finds the
-    // parent by its key map whatever its size, which is `brew_optimizer::link::Why::Keyed`.
+    // parent by its key map whatever its size, which is `brew_logical_planner::optimizer::link::Why::Keyed`.
     let sql = "SELECT count(*), sum(o_orderkey), max(c_name) FROM orders JOIN customer \
                ON o_custkey = c_custkey";
     let explained = |db: &Database, sql: &str| match db

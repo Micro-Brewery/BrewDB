@@ -1,8 +1,8 @@
-use brew_plan as logical;
+use brew_logical_planner as logical;
 
 use brew_common::{Field, LogicalType, Value};
 use brew_functions::common::is_true;
-use brew_plan::{ExprRef, Plan};
+use brew_logical_planner::{ExprRef, Plan};
 use brew_vector::{Chunk, Selection, Vector};
 
 use super::{Ordering, Prepared, Scratch, narrow};
@@ -733,7 +733,7 @@ fn a_selective_conjunct_evaluates_later_like_on_its_survivors() {
 #[test]
 fn registered_builtin_like_reads_only_survivors_and_untagged_calls_stay_opaque() {
     use brew_expr::function::{FunctionDescriptor, FunctionRegistry, ScalarFunction};
-    use brew_plan::{ConjunctionOp, Expr};
+    use brew_logical_planner::{ConjunctionOp, Expr};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},

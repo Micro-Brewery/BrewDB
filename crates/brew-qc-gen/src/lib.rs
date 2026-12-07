@@ -48,7 +48,7 @@ mod range;
 use std::collections::HashMap;
 
 use brew_common::{LogicalType, PhysicalType, Value};
-use brew_plan::CompareOp;
+use brew_logical_planner::CompareOp;
 use brew_qc_ir::catalogue::proxy;
 use brew_qc_ir::eval::pow10;
 use brew_qc_ir::func::INV;
@@ -1762,7 +1762,7 @@ impl Gen<'_> {
         if name == "try" {
             return Err(refuse("TRY is not generated"));
         }
-        if name == brew_plan::GENERATED {
+        if name == brew_logical_planner::GENERATED {
             return Err(refuse("a generated column's value is not generated"));
         }
         let ty = qir_type(&e.ty)?;

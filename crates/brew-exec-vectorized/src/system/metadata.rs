@@ -26,7 +26,7 @@
 use brew_common::{Error, Field, Result, Value};
 use brew_pipeline::GlobalSourceState;
 use brew_pipeline::{Morsel, Progress};
-use brew_plan::{Plan, Slice};
+use brew_logical_planner::{Plan, Slice};
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
 use crate::schema::Schema;

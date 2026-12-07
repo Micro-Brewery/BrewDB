@@ -22,7 +22,7 @@ use brew_pipeline::Progress;
 use brew_pipeline::legacy::Stream;
 use brew_functions::{TableFunction, series_length};
 use brew_functions::kernels::Stepping;
-use brew_plan::{ExprRef, Plan, Slice};
+use brew_logical_planner::{ExprRef, Plan, Slice};
 use brew_vector::{Chunk, VECTOR_SIZE};
 
 use crate::sort::rows;

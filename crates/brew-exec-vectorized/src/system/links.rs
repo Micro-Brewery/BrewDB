@@ -20,7 +20,7 @@ use brew_common::{Result, Session, Value};
 use brew_functions::link_fields;
 use brew_storage_native::graph_model::{Cardinality, Degrees, Relationship, Side, parse_links};
 use brew_storage_native::graph::Edge;
-use brew_plan::{Plan, Slice};
+use brew_logical_planner::{Plan, Slice};
 
 use crate::system::metadata::{Metadata, text};
 

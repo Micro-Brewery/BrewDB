@@ -1,14 +1,14 @@
 //! Transitional access implementation; see README.md for removal owners.
 
-use brew_plan as logical;
+use brew_logical_planner as logical;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use brew_bind::{Bound, Parameters, Placeholders, Write};
+use brew_logical_planner::bind::{Bound, Parameters, Placeholders, Write};
 use brew_catalog::{Catalog, DEFAULT_CATALOG, DETACHED, Entry, QualifiedName};
 use brew_common::{DeclaredType, Error, LogicalType, Memory, Origin, Result, Session, Value};
 use brew_parser::statement::{SqlStatement, StatementKind};
-use brew_plan::{NodeRef, Plan};
+use brew_logical_planner::{NodeRef, Plan};
 use brew_vector::{Chunk, Vector};
 
 use crate::journal::Journal;

@@ -22,7 +22,7 @@ brew-storage-native.workspace = true
 brew-formats.workspace = true
 brew-parser.workspace = true
 brew-parser-duckdb.workspace = true
-brew-plan.workspace = true
+brew-logical-planner.workspace = true
 brew-vector.workspace = true
 
 [features]

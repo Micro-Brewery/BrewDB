@@ -170,7 +170,7 @@ pub mod heap {
 /// ```
 #[must_use]
 pub fn optimizers() -> Vec<&'static str> {
-    brew_optimizer::PASSES.iter().map(|pass| pass.name()).collect()
+    brew_logical_planner::optimizer::PASSES.iter().map(|pass| pass.name()).collect()
 }
 
 /// The seams, which are the parts of the engine there is more than one published way to build.

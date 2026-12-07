@@ -39,7 +39,7 @@ impl PhysicalOperator for Scan {
     ) -> Result<OperatorStates<'a>> {
         Err(Error::internal("scan state must be initialized with its resolved read resources"))
     }
-    fn fused_predicate(&self) -> Option<brew_plan::NodeRef> {
+    fn fused_predicate(&self) -> Option<brew_logical_planner::NodeRef> {
         self.predicate.as_ref().map(|p| p.logical)
     }
     fn source_name(&self) -> Option<&str> {

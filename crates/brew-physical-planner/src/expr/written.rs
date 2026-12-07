@@ -16,7 +16,7 @@
 use std::fmt::{self, Write};
 
 use brew_common::{Field, LogicalType, Value};
-use brew_plan::{ColumnBinding, Expr, ExprRef};
+use brew_logical_planner::{ColumnBinding, Expr, ExprRef};
 
 use crate::Schema;
 
@@ -140,7 +140,7 @@ fn call<W: Write>(
     plan: &impl brew_expr::ExprAccess,
     out: &mut W,
     name: &str,
-    args: brew_plan::Slice,
+    args: brew_logical_planner::Slice,
     schema: &Schema,
 ) -> fmt::Result {
     let name = match name {

@@ -4,11 +4,11 @@ use brew::{Database, Value};
 #[test]
 fn a_partial_registry_keeps_builtin_windows_and_their_aggregate_neighbors() {
     let parameters =
-        brew_bind::Parameters::new().with_functions(brew::functions::FunctionView::default());
+        brew_logical_planner::bind::Parameters::new().with_functions(brew::functions::FunctionView::default());
     let ast = brew_parser_duckdb::parse_ast(
         "SELECT rank_dense() OVER (ORDER BY i), lag(i) OVER (ORDER BY i), sum(i) OVER () FROM range(4) t(i)",
     ).unwrap();
-    let plan = brew_bind::bind_with(
+    let plan = brew_logical_planner::bind::bind_with(
         &ast,
         &brew_catalog::Catalog::new(),
         &parameters,
@@ -18,7 +18,7 @@ fn a_partial_registry_keeps_builtin_windows_and_their_aggregate_neighbors() {
     let mut windows = 0;
     let mut aggregates = 0;
     for reference in 0..plan.expr_count() {
-        let brew_plan::Expr::Window { name, .. } = *plan.expr(u32::try_from(reference).unwrap())
+        let brew_logical_planner::Expr::Window { name, .. } = *plan.expr(u32::try_from(reference).unwrap())
         else {
             continue;
         };

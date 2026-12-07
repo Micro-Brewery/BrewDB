@@ -1,7 +1,7 @@
 use crate::{Filter, FilterMode, Project, SourceBinding, SourceId, TableReference};
 use brew_common::{Field, Result};
 use brew_expr::{Expr, ExprAccess};
-use brew_plan::Plan;
+use brew_logical_planner::Plan;
 
 use crate::{LegacyReason, PlanAttempt, SourceResolver, plan_physical};
 
@@ -76,7 +76,7 @@ fn physical_slots_are_rejected_before_logical_optimization_or_source_lookup() {
     let mut plan = Plan::parse("Get memory.main.t AS t #0 [a::INTEGER]").expect("logical plan");
     plan.add_expr(Expr::Input(0), brew_common::LogicalType::Integer);
     assert!(plan.validate().is_err());
-    assert!(brew_optimizer::optimize(&mut plan).is_err());
+    assert!(brew_logical_planner::optimizer::optimize(&mut plan).is_err());
     let mut sources = Sources::default();
     assert!(plan_physical(&plan, plan.root(), &mut sources).is_err());
     assert_eq!(sources.calls, 0);
