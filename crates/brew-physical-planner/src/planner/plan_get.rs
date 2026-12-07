@@ -12,7 +12,7 @@ use crate::SourceResolver;
 pub(super) fn plan_get(
     plan: &Plan,
     reference: NodeRef,
-    resolver: &mut impl SourceResolver,
+    resolver: &mut dyn SourceResolver,
 ) -> Result<Arc<dyn PhysicalOperator>> {
     let Some(logical::Get { catalog, schema, table, index, columns, .. }) =
         (plan.node(reference)).downcast_ref::<logical::Get>().copied()

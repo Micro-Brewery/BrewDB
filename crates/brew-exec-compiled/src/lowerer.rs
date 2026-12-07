@@ -12,7 +12,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use brew_physical_planner::tree::PhysicalPlan;
+use brew_physical_planner::PhysicalPlan;
 use brew_pipeline::{ExecutableSink, MetaPipeline};
 
 /// Reason the compiled backend declined a physical plan or sub-pipeline, triggering clean fallback
@@ -83,8 +83,8 @@ impl CompiledLowerer {
         _root_sink: Arc<dyn ExecutableSink>,
     ) -> Result<MetaPipeline, CompileRefusal> {
         Err(CompileRefusal::new(
-            plan.root().name(),
-            "compiled lowering consolidates from legacy brew-qc-* crates in Phase 5",
+            plan.root().node.name(),
+            "compiled lowering through unified PhysicalPlan is wired in Phase R7",
         ))
     }
 }
@@ -93,7 +93,8 @@ impl CompiledLowerer {
 mod tests {
     use brew_common::{Field, LogicalType, Result};
     use brew_expr::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
-    use brew_physical_planner::tree::{PhysicalPlan, PhysicalProperties, PhysicalScan};
+    use brew_expr::ExprArena;
+    use brew_physical_planner::{DataSourceScan, Operator, PhysicalPlan};
     use brew_pipeline::meta::GlobalSinkState;
     use brew_pipeline::{ExecutionContext, LocalSinkState, SinkStatus};
     use brew_vector::Chunk;
@@ -187,11 +188,12 @@ mod tests {
     #[test]
     fn refuses_cleanly_until_phase_5_consolidation() {
         let source = Arc::new(EmptySource { schema: vec![Field::new("x", LogicalType::BigInt)] });
+        let scan = Arc::new(DataSourceScan::new(source, 0).expect("scan"));
         let plan =
-            PhysicalPlan::new(Arc::new(PhysicalScan::new(source, PhysicalProperties::default())))
+            PhysicalPlan::new(vec![Operator { logical: 0, node: scan }], &ExprArena::default())
                 .expect("plan");
         let lowerer = CompiledLowerer::new(CompileTier::Auto);
         let refusal = lowerer.try_lower(&plan, Arc::new(NullSink)).expect_err("refusal");
-        assert_eq!(refusal.what, "PhysicalScan");
+        assert_eq!(refusal.what, "DataSourceScan");
     }
 }

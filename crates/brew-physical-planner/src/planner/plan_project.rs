@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub(super) fn plan_project(
     plan: &Plan,
     reference: NodeRef,
+    input: usize,
     operators: &[Operator],
 ) -> Result<Arc<dyn PhysicalOperator>> {
     let Some(logical::Project { index, exprs, names, .. }) =
@@ -17,10 +18,9 @@ pub(super) fn plan_project(
     else {
         unreachable!("Project generation is dispatched only for a logical Project");
     };
-    let input = operators
-        .len()
-        .checked_sub(1)
-        .ok_or_else(|| Error::internal("physical projection has no input"))?;
+    if input >= operators.len() {
+        return Err(Error::internal("physical projection has no input"));
+    }
     let exprs = plan.expr_list(exprs).to_vec();
     let names = plan.name_list(names);
     if exprs.len() != names.len() {

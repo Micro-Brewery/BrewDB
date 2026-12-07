@@ -7,4 +7,7 @@ pub(crate) mod plan_get;
 pub(crate) mod plan_project;
 
 pub use compaction_policy::{later_passes, marking_pays};
-pub use physical_planner::{LegacyReason, PlanAttempt, SourceResolver, plan_physical};
+pub use physical_planner::{
+    LegacyReason, PhysicalPlanner, PhysicalPlannerRule, PlanAttempt, RuleMatch, SourceResolver,
+    plan_physical,
+};

@@ -2,9 +2,13 @@
 //! expression evaluation shared by both execution backends.
 //!
 //! Organized into four explicit layers:
-//! - [`plan`]: physical plan IR, operator contracts, properties, schemas, and validation.
-//! - [`planner`]: logical-to-physical translation rules and compaction policies.
-//! - [`operators`]: shared physical operator descriptors and runtime states (`Scan`, `Filter`, `Project`).
+//! - [`plan`]: physical plan IR, single canonical [`PhysicalOperator`] contract, properties,
+//!   schemas, and validation.
+//! - [`planner`]: extensible [`PhysicalPlanner`] / [`PhysicalPlannerRule`] translation and
+//!   compaction policies.
+//! - [`operators`]: shared physical operator descriptors and runtime states (`Scan`,
+//!   `DataSourceScan`, `Filter`, `Project`, `Dummy`, `Values`, `Limit`, `LimitPercent`,
+//!   `LimitTies`, `Sort`, `TopN`, `Distinct`).
 //! - [`expr`]: compiled physical expressions, ordering, fusion, and vectorized evaluation.
 
 #![forbid(unsafe_code)]
@@ -25,12 +29,16 @@ pub use expr::{
     InputBindings, InputExpressions, Prepared, Scratch, evaluate, evaluate_all,
     evaluate_all_in_time_zone, written,
 };
-pub use operators::{Filter, FilterState, Filtering, Project, ProjectState, Projecting, Scan, ScanState};
+pub use operators::{
+    DataSourceScan, Distinct, Dummy, Filter, FilterState, Filtering, Limit, LimitPercent,
+    LimitTies, Project, ProjectState, Projecting, Scan, ScanState, Sort, TopN, Values,
+};
 pub use plan::{
     Boundedness, ExecutionCapabilities, ExpressionBinder, FilterMode, Operator, OperatorContext,
-    OperatorStates, PhysicalOperator, PhysicalPlan, PrepareContext, Properties, ScanCursor,
-    ScanPredicate, Schema, SourceBinding, SourceId, TableReference, tree,
+    OperatorStates, PhysicalOperator, PhysicalPlan, PhysicalRole, PrepareContext, Properties,
+    ScanCursor, ScanPredicate, Schema, SourceBinding, SourceId, TableReference,
 };
 pub use planner::{
-    LegacyReason, PlanAttempt, SourceResolver, later_passes, marking_pays, plan_physical,
+    LegacyReason, PhysicalPlanner, PhysicalPlannerRule, PlanAttempt, RuleMatch, SourceResolver,
+    later_passes, marking_pays, plan_physical,
 };

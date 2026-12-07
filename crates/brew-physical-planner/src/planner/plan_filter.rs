@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub(super) fn plan_filter(
     plan: &Plan,
     reference: NodeRef,
+    input: usize,
     operators: &mut [Operator],
 ) -> Result<Arc<dyn PhysicalOperator>> {
     let Some(logical::Filter { input: logical_input, predicate }) =
@@ -17,10 +18,9 @@ pub(super) fn plan_filter(
     else {
         unreachable!("Filter generation is dispatched only for a logical Filter");
     };
-    let input = operators
-        .len()
-        .checked_sub(1)
-        .ok_or_else(|| Error::internal("physical filter has no input"))?;
+    if input >= operators.len() {
+        return Err(Error::internal("physical filter has no input"));
+    }
     let output = operators[input].output().clone();
     let inputs = InputBindings::resolve(plan, &[predicate], &output)?;
     let moved = brew_logical_planner::optimizer::bounds::into_scan(plan, reference);
