@@ -26,7 +26,7 @@ impl Database {
     /// pipeline to the next, over this database's life, which only `SET qc_switch` makes them do.
     /// The tier differential reads it to know its switches landed inside live state.
     #[must_use]
-    pub fn tier_switches(&self) -> brew_qc::Switches {
+    pub fn tier_switches(&self) -> brew_exec_compiled::Switches {
         *self.shared.inner.switches.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -37,7 +37,7 @@ impl Database {
     /// their own and are counted when they are done.
     #[must_use]
     pub fn tier_ups(&self) -> u64 {
-        brew_qc::moved_up()
+        brew_exec_compiled::moved_up()
     }
 }
 

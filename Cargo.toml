@@ -81,15 +81,6 @@ brew-physical-planner = { version = "=0.10.16", path = "crates/brew-physical-pla
 brew-pipeline = { version = "=0.10.16", path = "crates/brew-pipeline" }
 brew-protocol-pg = { version = "=0.10.16", path = "crates/brew-protocol-pg" }
 brew-server = { version = "=0.10.16", path = "crates/brew-server" }
-brew-qc-ir = { version = "=0.10.16", path = "crates/brew-qc-ir" }
-brew-qc-interp = { version = "=0.10.16", path = "crates/brew-qc-interp" }
-brew-qc-clif = { version = "=0.10.16", path = "crates/brew-qc-clif" }
-brew-qc-direct = { version = "=0.10.16", path = "crates/brew-qc-direct" }
-brew-qc-rt = { version = "=0.10.16", path = "crates/brew-qc-rt" }
-brew-qc-plan = { version = "=0.10.16", path = "crates/brew-qc-plan" }
-brew-qc-pipe = { version = "=0.10.16", path = "crates/brew-qc-pipe" }
-brew-qc-gen = { version = "=0.10.16", path = "crates/brew-qc-gen" }
-brew-qc = { version = "=0.10.16", path = "crates/brew-qc" }
 brew-storage = { version = "=0.10.16", path = "crates/brew-storage" }
 brew-storage-native = { version = "=0.10.16", path = "crates/brew-storage-native" }
 brew-vector = { version = "=0.10.16", path = "crates/brew-vector" }

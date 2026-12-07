@@ -317,17 +317,17 @@ pub(crate) struct Settings {
     /// `interp`, `clif` or `direct`. Only read when the engine is `compiled`.
     ///
     /// Not a DuckDB setting either, for the same reason.
-    tier: RwLock<brew_qc::Tier>,
+    tier: RwLock<brew_exec_compiled::Tier>,
     /// Whether the compiled engine moves a query between its tiers at morsel boundaries, as
     /// `SET qc_switch` has left it: `off`, `every:<n>` or `random:<seed>`. Only the tier
     /// differential sets it.
-    switch: RwLock<brew_qc::Switch>,
+    switch: RwLock<brew_exec_compiled::Switch>,
     /// The most rows one call of a compiled body covers, as `SET qc_morsel` has left it, zero
     /// for a whole chunk of the scan. Only the morsel size sweep of question Q7 sets it.
     morsel: RwLock<usize>,
     /// The techniques the compiled engine leaves out, as `SET qc_ablate` has left them. Only the
     /// ablation runs of section 17.8 of the measurement spec set it.
-    ablate: RwLock<brew_qc::Ablate>,
+    ablate: RwLock<brew_exec_compiled::Ablate>,
     /// What a commit waits for before it returns, as `SET commit_sync` has left it: `full`, `os`
     /// or `none`. Read by the log at every commit, so a change takes effect at the next one.
     ///
@@ -471,10 +471,10 @@ impl Settings {
             links: RwLock::new(String::new()),
             sizes: RwLock::new(brew_logical_planner::optimizer::link::Sizes::default()),
             engine: RwLock::new(VECTORIZED_ENGINE.to_string()),
-            tier: RwLock::new(brew_qc::Tier::Auto),
-            switch: RwLock::new(brew_qc::Switch::Off),
+            tier: RwLock::new(brew_exec_compiled::Tier::Auto),
+            switch: RwLock::new(brew_exec_compiled::Switch::Off),
             morsel: RwLock::new(0),
-            ablate: RwLock::new(brew_qc::Ablate::NONE),
+            ablate: RwLock::new(brew_exec_compiled::Ablate::NONE),
             commit_sync: RwLock::new(CommitSync::Full),
             lock_timeout: RwLock::new(LOCK_TIMEOUT),
             log_lanes: RwLock::new(None),
@@ -588,12 +588,12 @@ impl Settings {
     }
 
     /// The tier `SET qc_tier` picked.
-    pub(crate) fn tier(&self) -> brew_qc::Tier {
+    pub(crate) fn tier(&self) -> brew_exec_compiled::Tier {
         *self.tier.read().unwrap_or_else(|held| held.into_inner())
     }
 
     /// The switches `SET qc_switch` asked for.
-    pub(crate) fn switch(&self) -> brew_qc::Switch {
+    pub(crate) fn switch(&self) -> brew_exec_compiled::Switch {
         *self.switch.read().unwrap_or_else(|held| held.into_inner())
     }
 
@@ -603,7 +603,7 @@ impl Settings {
     }
 
     /// The techniques `SET qc_ablate` left out, none unless it was set.
-    pub(crate) fn ablate(&self) -> brew_qc::Ablate {
+    pub(crate) fn ablate(&self) -> brew_exec_compiled::Ablate {
         *self.ablate.read().unwrap_or_else(|held| held.into_inner())
     }
 
@@ -797,9 +797,9 @@ impl Settings {
             return Ok(());
         }
         if is_tier(name) {
-            let written = value.map_or_else(|| brew_qc::Tier::Auto.name().to_string(), text_of);
-            let names: Vec<&str> = brew_qc::Tier::ALL.iter().map(|t| t.name()).collect();
-            let tier = brew_qc::Tier::from_name(&written).ok_or_else(|| {
+            let written = value.map_or_else(|| brew_exec_compiled::Tier::Auto.name().to_string(), text_of);
+            let names: Vec<&str> = brew_exec_compiled::Tier::ALL.iter().map(|t| t.name()).collect();
+            let tier = brew_exec_compiled::Tier::from_name(&written).ok_or_else(|| {
                 Error::invalid_input(format!(
                     "qc_tier is one of {}, not {written}",
                     names.join(", ")
@@ -812,8 +812,8 @@ impl Settings {
             return Ok(());
         }
         if is_switch(name) {
-            let written = value.map_or_else(|| brew_qc::Switch::Off.to_string(), text_of);
-            let switch = brew_qc::Switch::from_name(&written).ok_or_else(|| {
+            let written = value.map_or_else(|| brew_exec_compiled::Switch::Off.to_string(), text_of);
+            let switch = brew_exec_compiled::Switch::from_name(&written).ok_or_else(|| {
                 Error::invalid_input(format!(
                     "qc_switch is off, every:<n> or random:<seed>, not {written}"
                 ))
@@ -914,8 +914,8 @@ impl Settings {
         }
         if is_ablate(name) {
             let written = value.map_or_else(String::new, text_of);
-            let ablate = brew_qc::Ablate::parse(&written).ok_or_else(|| {
-                let names: Vec<&str> = brew_qc::Ablate::ALL.iter().map(|&(n, _)| n).collect();
+            let ablate = brew_exec_compiled::Ablate::parse(&written).ok_or_else(|| {
+                let names: Vec<&str> = brew_exec_compiled::Ablate::ALL.iter().map(|&(n, _)| n).collect();
                 Error::invalid_input(format!(
                     "qc_ablate is a list of {}, all or none, not {written}",
                     names.join(", ")

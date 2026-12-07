@@ -22,9 +22,6 @@ brew-pgwire = 1
 
 # Data representation. The encoding layer sits above vectors and below everything that consumes
 # them, so a new encoding from a paper is a module here and nothing above changes.
-# The query compiler's IR, per docs/specs/compiler/06-qir.md. Rank 2 because it knows nothing but its own
-# types: a backend at rank 3 reads it, and the generator far above writes it.
-brew-qc-ir = 2
 # The seam machinery. Rank 2 so that it can see a vector when F1 gives `Context` the forms field,
 # and no higher, because everything from the kernels upward has a seam in it and a registry that
 # sits above its own users is a registry nobody below can reach.
@@ -41,19 +38,6 @@ brew-functions = 3
 brew-pipeline = 3
 # Unified storage contracts, in-memory storage, MVCC WAL, key indexes, and column synopses.
 brew-storage = 3
-brew-qc-interp = 3
-# The query compiler's second tier, which lowers QIR through Cranelift. Rank 3, beside the
-# interpreter, because it reads the IR and writes bytes and relocations and nothing else: the code
-# arena that loads them and the runtime entries they call are in brew-qc-rt above, and the driver
-# joins the two.
-brew-qc-clif = 3
-# The query compiler's single pass x86-64 backend. Rank 3 beside `clif` for the same reason: it reads
-# the IR and writes bytes and relocations, and the arena that loads them is in brew-qc-rt above.
-brew-qc-direct = 3
-# The query compiler's runtime: the pipeline ABI, strings, the hash table and every function compiled
-# code calls. Rank 4 because it needs the interpreter's `Runtime` trait and the regex engine and
-# nothing that knows about a plan, so the generator and the driver above can both reach it.
-brew-qc-rt = 4
 
 # Storage and the format readers. None of these depends on the execution engine, which is what
 # keeps each of them usable and testable on its own.
@@ -70,20 +54,11 @@ brew-logical-planner = 5
 # brew-pgcatalog = 11, which goes in with the crate.
 # Pure immutable physical plan, concrete operators, and extensible PhysicalPlanner shared by vectorized and compiled backends.
 brew-physical-planner = 12
-# Vectorized pipeline construction consumes the common physical planner and executable operators.
-# Equal sibling execution backends lowering brew-physical-planner into brew-pipeline MetaPipelines.
+# Equal sibling execution backends with zero cross-dependency.
 brew-exec-vectorized = 13
-brew-exec-compiled = 14
+brew-exec-compiled = 13
 
-# The compiled engine above the planner, per docs/specs/compiler/19-crate-layout.md. The physical plan
-# reads the optimized plan and must never be called by the optimizer, the pipelines read the
-# physical plan, and so on up to the engine entry that `brew` routes to.
-brew-qc-plan = 12
-brew-qc-pipe = 13
-brew-qc-gen = 14
-brew-qc = 15
-
-# Instance and session ownership sits above the compiled engine. The embedding facade sits above
+# Instance and session ownership sits above both execution backends. The embedding facade sits above
 # that owner, followed by extensions and client protocols.
 brew-engine = 16
 brew = 17

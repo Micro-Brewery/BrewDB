@@ -664,7 +664,12 @@ pub(crate) fn run_compiled(
     }
     memory.forget_peak();
     let driving = Span::start();
-    let qc = brew_qc::Under { catalog, execution: cancel.execution(under.budget, session), seams };
+    let qc = brew_exec_compiled::Under {
+        catalog,
+        execution: cancel.execution(under.budget, session),
+        seams,
+        host: super::compiled_host::compiled_host(),
+    };
     let answer = compiled.run(plan, qc)?;
     // Each pipeline compiled its function as it started, so that time is in the run's.
     let report = answer.report.clone();
@@ -894,12 +899,12 @@ pub(crate) fn count(n: usize) -> u64 {
 /// counted.
 pub(crate) struct Codegen<'a> {
     /// The query.
-    pub(crate) compiled: brew_qc::Compiled,
-    /// The wall time `brew_qc::compile_with` took, which is planning and generation. The tier's
+    pub(crate) compiled: brew_exec_compiled::Compiled,
+    /// The wall time `brew_exec_compiled::compile_with` took, which is planning and generation. The tier's
     /// compile happens as each pipeline starts and is added once the run says how long it took.
     pub(crate) codegen_ns: u64,
     /// The database's count of tier switches, which the run adds to.
-    pub(crate) switches: &'a Mutex<brew_qc::Switches>,
+    pub(crate) switches: &'a Mutex<brew_exec_compiled::Switches>,
 }
 
 /// What the compiled engine makes of a plan, for `EXPLAIN (CODEGEN)`: its stages, the QIR of
@@ -912,9 +917,15 @@ pub(crate) fn explained_codegen(
     plan: &Plan,
     catalog: &Catalog,
     cancel: &crate::query::Query<'_>,
-    options: brew_qc::Options,
+    options: brew_exec_compiled::Options,
 ) -> Result<QueryResult> {
-    match brew_qc::compile_over(plan, Some(catalog), cancel, options) {
+    match brew_exec_compiled::compile_over(
+        plan,
+        Some(catalog),
+        Some(super::compiled_host::compiled_host()),
+        cancel,
+        options,
+    ) {
         Ok(compiled) => explained("codegen", &compiled.explain()),
         Err(refusal) => explained("codegen", &format!("refused: {refusal}")),
     }

@@ -174,7 +174,7 @@ pub(crate) struct Inner {
     pub(crate) refusals: Mutex<Vec<String>>,
     /// How many times the compiled engine's queries moved between its tiers, for
     /// [`Database::tier_switches`].
-    pub(crate) switches: Mutex<brew_qc::Switches>,
+    pub(crate) switches: Mutex<brew_exec_compiled::Switches>,
     /// Whether a trigger was ever made here, which is what every `INSERT`, `UPDATE` and `DELETE`
     /// asks before it looks for one. Never set back, since a trigger in a transaction that rolled
     /// back costs a look and nothing more.
