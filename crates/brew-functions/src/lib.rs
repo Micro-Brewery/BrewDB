@@ -18,10 +18,12 @@ pub mod kernels;
 pub mod nested;
 pub mod pragmacatalog;
 pub mod regex;
+pub mod registry;
 pub mod scalar;
 pub mod settingcatalog;
 pub mod signature;
 pub mod table;
+pub mod table_functions;
 pub mod typecatalog;
 pub mod window;
 
@@ -49,6 +51,10 @@ pub use table::{
     optimizer_fields, platform_fields, prepared_statement_fields, resolve_pragma, resolve_table,
     series, series_length, statement_metric_fields, strategy_fields, user_agent_fields,
     variable_fields, version_fields, write_metric_fields,
+};
+pub use registry::{
+    builtin_function_view, builtin_table_function_view, register_all_functions,
+    register_builtin_table_functions,
 };
 pub use typecatalog::{
     Signature, TYPE_NAMES, TypeEntry, representative, sort_key, type_category, type_fields,

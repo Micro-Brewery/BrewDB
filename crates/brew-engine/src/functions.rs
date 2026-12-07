@@ -1,24 +1,23 @@
-//! Instance assembly selects function-family ownership and supplies aggregate capabilities.
+//! Instance assembly for function, table-function, and export-format registries.
+
 use brew_common::Result;
 use brew_expr::function::FunctionRegistry;
-use std::sync::Arc;
+use brew_expr::table_function::TableFunctionRegistry;
+use brew_formats::CopyFormatRegistry;
+
+/// Assembles the default scalar, nested, aggregate, and window function registry.
 pub(crate) fn builtins() -> Result<FunctionRegistry> {
     let mut registry = FunctionRegistry::default();
-    brew_functions::aggregate::register_all(&mut registry)?;
-    brew_functions::window::register_all(&mut registry)?;
-    let mut text = Vec::new();
-    brew_functions::scalar::register_with_text(&mut registry, |name, factory| {
-        if brew_functions::nested::takes_text_overload(name) {
-            text.push((name, factory));
-            None
-        } else {
-            Some(factory)
-        }
-    })?;
-    brew_functions::nested::register_with(
-        &mut registry,
-        text,
-        Some(Arc::new(brew_functions::aggregate::list_aggregate::CollectionAggregate)),
-    )?;
+    brew_functions::register_all_functions(&mut registry)?;
     Ok(registry)
+}
+
+/// Assembles the default table-function and export-format registries combining pure in-memory
+/// functions from `brew-functions` with external file readers/writers from `brew-formats`.
+pub(crate) fn builtin_table_and_format_registries() -> (TableFunctionRegistry, CopyFormatRegistry) {
+    let table_functions = TableFunctionRegistry::new();
+    let copy_formats = CopyFormatRegistry::new();
+    brew_functions::register_builtin_table_functions(&table_functions);
+    brew_formats::register_builtins(&table_functions, &copy_formats);
+    (table_functions, copy_formats)
 }
