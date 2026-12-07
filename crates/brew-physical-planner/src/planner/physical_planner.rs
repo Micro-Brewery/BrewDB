@@ -114,13 +114,20 @@ pub fn plan_physical(
 }
 
 fn scalar_scope(plan: &Plan, expr: ExprRef) -> bool {
-    if matches!(
-        plan.expr(expr),
-        Expr::Lambda { .. } | Expr::LambdaParam(_) | Expr::Aggregate { .. } | Expr::Window { .. }
-    ) {
-        return false;
-    }
     let mut scalar = true;
-    plan.for_each_operand(expr, &mut |child| scalar &= scalar_scope(plan, child));
+    brew_expr::visit_expr(plan, expr, &mut |reference| {
+        if matches!(
+            plan.expr(reference),
+            Expr::Lambda { .. }
+                | Expr::LambdaParam(_)
+                | Expr::Aggregate { .. }
+                | Expr::Window { .. }
+        ) {
+            scalar = false;
+            brew_expr::VisitControl::Stop
+        } else {
+            brew_expr::VisitControl::Continue
+        }
+    });
     scalar
 }

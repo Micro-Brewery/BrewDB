@@ -14,7 +14,7 @@ pub type ValueRef = u32;
 /// Which pool is decided by the field that holds the slice, the same way a `u32` reference is only
 /// meaningful in the arena it came from. A slice is `Copy` and eight bytes, so a node holding four
 /// of them is still a node that fits in a cache line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Slice {
     /// Index of the first element.
     pub start: u32,

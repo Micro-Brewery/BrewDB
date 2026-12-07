@@ -88,6 +88,22 @@ impl ExprArena {
         self.add_expr_at(expr, ty, span)
     }
 
+    /// Appends a typed expression node (`ColumnExpr`, `CastExpr`, `FunctionExpr`, etc.) and its
+    /// return type, inferring its span from its operands.
+    pub fn add_expression<E: Into<Expr>>(&mut self, expr: E, ty: LogicalType) -> ExprRef {
+        self.add_expr(expr.into(), ty)
+    }
+
+    /// Appends a typed expression node with an explicit source span.
+    pub fn add_expression_at<E: Into<Expr>>(
+        &mut self,
+        expr: E,
+        ty: LogicalType,
+        span: Span,
+    ) -> ExprRef {
+        self.add_expr_at(expr.into(), ty, span)
+    }
+
     /// Appends an expression and its type with the source range that produced it.
     pub fn add_expr_at(&mut self, expr: Expr, ty: LogicalType, span: Span) -> ExprRef {
         self.has_input_slots |= matches!(expr, Expr::Input(_));
@@ -353,103 +369,19 @@ impl ExprArena {
     }
 
     fn validate_expr(&self, reference: ExprRef) -> Result<()> {
-        let fail = |what: &str| Err(Error::internal(format!("expression {reference} {what}")));
-        let backwards = |operand: ExprRef| -> Result<()> {
-            if operand < reference {
-                Ok(())
-            } else {
-                Err(Error::internal(format!(
-                    "expression {reference} refers to expression {operand}, which is not behind it"
-                )))
-            }
-        };
-        match *self.expr(reference) {
-            Expr::Column(_) | Expr::Input(_) | Expr::LambdaParam(_) => {}
-            Expr::Lambda { body, .. } => backwards(body)?,
-            Expr::Constant(value) => {
-                if value as usize >= self.values.len() {
-                    return fail("names a constant that is not in the value table");
-                }
-                // A null literal takes its type from context, so it is the one case where the
-                // stored type is allowed to disagree with the value. A `TYPE`, a `JSON` and a
-                // `JSONB` are held as their text, which is a string. Read past `value`, since
-                // checking a parameter's type is not reading the value a kept plan would have to
-                // bind again.
-                let held = &self.values[value as usize];
-                let ty = self.expr_type(reference);
-                let text = matches!(ty, LogicalType::Type | LogicalType::Json | LogicalType::Jsonb)
-                    && matches!(held, Value::Varchar(_));
-                if !held.is_null() && !text && held.logical_type() != *ty {
-                    return fail("is a constant whose type disagrees with the value it holds");
-                }
-            }
-            Expr::Cast { input, .. } => backwards(input)?,
-            Expr::Compare { left, right, .. } => {
-                backwards(left)?;
-                backwards(right)?;
-                if *self.expr_type(reference) != LogicalType::Boolean {
-                    return fail("is a comparison that does not produce BOOLEAN");
-                }
-            }
-            Expr::Conjunction { children, .. } => {
-                if children.len < 2 {
-                    return fail("is a conjunction with fewer than two operands");
-                }
-                for &child in self.checked_expr_list(children, reference)? {
-                    backwards(child)?;
-                }
-                if *self.expr_type(reference) != LogicalType::Boolean {
-                    return fail("is a conjunction that does not produce BOOLEAN");
-                }
-            }
-            Expr::Function { name, args }
-            | Expr::Aggregate { name, args, .. }
-            | Expr::Window { name, args, .. } => {
-                if name as usize >= self.strings.len() {
-                    return fail("names a function that is not in the string table");
-                }
-                for &arg in self.checked_expr_list(args, reference)? {
-                    backwards(arg)?;
-                }
-                if let Expr::Aggregate { filter: Some(filter), .. }
-                | Expr::Window { filter: Some(filter), .. } = *self.expr(reference)
-                {
-                    backwards(filter)?;
-                    if *self.expr_type(filter) != LogicalType::Boolean {
-                        return fail("has a FILTER that is not BOOLEAN");
-                    }
-                }
-                if let Expr::Window { order, .. } = *self.expr(reference) {
-                    let end = order.start as usize + order.len as usize;
-                    if end > self.sort_keys.len() {
-                        return fail("names an argument order run that is not in the pool");
-                    }
-                    for key in self.sort_key_list(order) {
-                        backwards(key.expr)?;
-                    }
-                }
-            }
-            Expr::Case { arms, otherwise } => {
-                if arms.is_empty() {
-                    return fail("is a CASE with no arms");
-                }
-                let end = arms.start as usize + arms.len as usize;
-                if end > self.arms.len() {
-                    return fail("names an arm run that is not in the pool");
-                }
-                for arm in self.arm_list(arms) {
-                    backwards(arm.when)?;
-                    backwards(arm.then)?;
-                    if *self.expr_type(arm.when) != LogicalType::Boolean {
-                        return fail("has a WHEN that is not BOOLEAN");
-                    }
-                }
-                if let Some(otherwise) = otherwise {
-                    backwards(otherwise)?;
-                }
-            }
-        }
-        Ok(())
+        super::Expression::validate(self.expr(reference), self, reference)
+    }
+
+    /// Number of entries in the value table.
+    #[must_use]
+    pub fn value_count(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Number of entries in the `CASE` arm pool.
+    #[must_use]
+    pub fn arm_count(&self) -> usize {
+        self.arms.len()
     }
 
     /// Number of interned strings, including names used by the enclosing relational plan.

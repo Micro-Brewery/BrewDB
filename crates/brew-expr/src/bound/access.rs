@@ -2,7 +2,9 @@
 
 use brew_common::{LogicalType, Span, Value};
 
-use super::{Arm, ColumnBinding, Expr, ExprRef, Slice, SortKey, StrRef, ValueRef};
+use super::{
+    Arm, BoundExpr, ColumnBinding, Expr, ExprRef, Expression, Slice, SortKey, StrRef, ValueRef,
+};
 
 /// Borrows the existing expression pools without copying trees or constructing a new view.
 ///
@@ -86,6 +88,21 @@ pub trait ExprAccess {
     #[must_use]
     fn function_name(&self, name: StrRef) -> &str {
         self.function(name).map_or_else(|| self.string(name), |f| f.descriptor().name.as_str())
+    }
+
+    /// Polymorphic [`Expression`] view of the expression at `reference`.
+    #[must_use]
+    fn expression(&self, reference: ExprRef) -> &dyn Expression {
+        self.expr(reference)
+    }
+
+    /// Ergonomic DuckDB-style bound expression handle pairing this arena with `reference`.
+    #[must_use]
+    fn bound_expr(&self, reference: ExprRef) -> BoundExpr<'_>
+    where
+        Self: Sized,
+    {
+        BoundExpr::new(self, reference)
     }
 
     /// Registry version selected before binding, including calls later folded to constants.
@@ -229,12 +246,8 @@ pub trait ExprAccess {
         }
     }
 
-    /// Calls `visit` with every expression one expression is made of, one level down.
-    ///
-    /// # Panics
-    ///
-    /// If the reference is not in the arena.
-    fn for_each_operand(&self, reference: ExprRef, visit: &mut impl FnMut(ExprRef)) {
+    /// Calls `visit` with every direct operand expression, object-safe for `&dyn ExprAccess`.
+    fn visit_operands(&self, reference: ExprRef, visit: &mut dyn FnMut(ExprRef)) {
         match *self.expr(reference) {
             Expr::Column(_) | Expr::Input(_) | Expr::Constant(_) | Expr::LambdaParam(_) => {}
             Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => visit(input),
@@ -278,6 +291,18 @@ pub trait ExprAccess {
         }
     }
 
+    /// Calls `visit` with every expression one expression is made of, one level down.
+    ///
+    /// # Panics
+    ///
+    /// If the reference is not in the arena.
+    fn for_each_operand(&self, reference: ExprRef, visit: &mut impl FnMut(ExprRef))
+    where
+        Self: Sized,
+    {
+        self.visit_operands(reference, visit);
+    }
+
     /// Calls `found` for every column one expression reads, with the reference that reads it.
     ///
     /// The reference and not only the binding, because a caller that has to write one of these
@@ -291,7 +316,10 @@ pub trait ExprAccess {
     /// # Panics
     ///
     /// If the reference is not in the arena.
-    fn read_columns(&self, reference: ExprRef, found: &mut impl FnMut(ExprRef, ColumnBinding)) {
+    fn read_columns(&self, reference: ExprRef, found: &mut impl FnMut(ExprRef, ColumnBinding))
+    where
+        Self: Sized,
+    {
         match *self.expr(reference) {
             Expr::Column(binding) => found(reference, binding),
             // A parameter is not a column any operator produces, so nothing below has to keep one.
@@ -352,10 +380,85 @@ pub trait ExprAccess {
     /// # Panics
     ///
     /// If the reference is not in the arena.
-    fn read_parameters(&self, reference: ExprRef, found: &mut impl FnMut(ColumnBinding)) {
+    fn read_parameters(&self, reference: ExprRef, found: &mut impl FnMut(ColumnBinding))
+    where
+        Self: Sized,
+    {
         if let Expr::LambdaParam(binding) = *self.expr(reference) {
             found(binding);
         }
         self.for_each_operand(reference, &mut |operand| self.read_parameters(operand, found));
+    }
+
+    /// Whether `reference` is a direct column reference (`Expr::Column`).
+    #[must_use]
+    fn is_column(&self, reference: ExprRef) -> bool {
+        matches!(self.expr(reference), Expr::Column(_))
+    }
+
+    /// Whether a bound function token has side effects or non-immutable volatility.
+    #[must_use]
+    fn is_function_volatile(&self, name: StrRef) -> bool {
+        self.function(name).is_some_and(|f| {
+            f.descriptor().volatility != crate::function::Volatility::Immutable
+                || f.descriptor().side_effects
+        })
+    }
+
+    /// Whether `reference` or any of its operands calls a volatile or side-effecting bound
+    /// function.
+    #[must_use]
+    fn has_volatile_expr(&self, reference: ExprRef) -> bool {
+        let mut volatile = false;
+        super::visit_expr(self, reference, &mut |expr| {
+            if let Expr::Function { name, .. } = *self.expr(expr)
+                && self.is_function_volatile(name)
+            {
+                volatile = true;
+                super::VisitControl::Stop
+            } else {
+                super::VisitControl::Continue
+            }
+        });
+        volatile
+    }
+
+    /// Whether `reference` evaluates to a row-independent constant value (references no columns,
+    /// physical input slots, lambda parameters, aggregates, windows, or volatile functions).
+    #[must_use]
+    fn is_constant(&self, reference: ExprRef) -> bool {
+        let mut constant = true;
+        super::visit_expr(self, reference, &mut |expr| match *self.expr(expr) {
+            Expr::Column(_)
+            | Expr::Input(_)
+            | Expr::Lambda { .. }
+            | Expr::LambdaParam(_)
+            | Expr::Aggregate { .. }
+            | Expr::Window { .. } => {
+                constant = false;
+                super::VisitControl::Stop
+            }
+            Expr::Function { name, .. } if self.is_function_volatile(name) => {
+                constant = false;
+                super::VisitControl::Stop
+            }
+            _ => super::VisitControl::Continue,
+        });
+        constant
+    }
+
+    /// Collects all distinct column bindings read by `reference` in encounter order.
+    #[must_use]
+    fn collect_columns(&self, reference: ExprRef) -> Vec<ColumnBinding> {
+        let mut columns = Vec::new();
+        super::visit_expr(self, reference, &mut |expr| {
+            if let Expr::Column(binding) = *self.expr(expr)
+                && !columns.contains(&binding)
+            {
+                columns.push(binding);
+            }
+            super::VisitControl::Continue
+        });
+        columns
     }
 }

@@ -301,6 +301,18 @@ impl TableFunction for ParquetTableFunction {
         "read_parquet"
     }
 
+    fn aliases(&self) -> &[&str] {
+        &["parquet_scan"]
+    }
+
+    fn description(&self) -> &str {
+        "Read one or more Parquet files"
+    }
+
+    fn supports_projection_pushdown(&self) -> bool {
+        true
+    }
+
     fn bind(&self, args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
         let paths = extract_paths(args, "read_parquet")?;
         let first = open_parquet(&paths[0])?;
@@ -482,6 +494,18 @@ pub struct CsvTableFunction;
 impl TableFunction for CsvTableFunction {
     fn name(&self) -> &str {
         "read_csv"
+    }
+
+    fn aliases(&self) -> &[&str] {
+        &["read_csv_auto"]
+    }
+
+    fn description(&self) -> &str {
+        "Read one or more CSV files"
+    }
+
+    fn supports_projection_pushdown(&self) -> bool {
+        true
     }
 
     fn bind(&self, args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
@@ -842,7 +866,12 @@ mod tests {
         let copies = CopyFormatRegistry::new();
         register_builtins(&tables, &copies);
         assert!(tables.get("read_parquet").is_some());
+        assert!(tables.get("parquet_scan").is_some());
         assert!(tables.get("read_csv").is_some());
+        assert!(tables.get("read_csv_auto").is_some());
+        let snapshot = tables.snapshot();
+        assert!(snapshot.contains("parquet_scan"));
+        assert!(snapshot.contains("read_csv_auto"));
         assert!(copies.get("PARQUET").is_some());
         assert!(copies.get("csv").is_some());
     }
