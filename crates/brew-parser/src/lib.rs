@@ -13,12 +13,14 @@ pub mod ast;
 pub mod build;
 pub mod deparse;
 pub mod dialect;
+pub mod expression;
 pub mod identifier;
 pub mod parameters;
 pub mod shape;
 pub mod statement;
 
-pub use ast::{Ast, NONE};
+pub use ast::{Ast, ExtExprRef, NONE};
+pub use expression::{ParsedExpression, ParsedExpressionClass};
 pub use brew_common::generated::keywords::{
     COLUMN_NAME, FUNC_NAME, KEYWORDS, LONGEST, RESERVED, TYPE_NAME, UNRESERVED,
 };

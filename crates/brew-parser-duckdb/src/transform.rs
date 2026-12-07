@@ -7912,6 +7912,7 @@ mod tests {
                 format!("{} {op:?} {quantifier} ({})", show(ast, operand), show(ast, array))
             }
             Expr::MultiAssign { source, column, .. } => format!("{}[{column}]", show(ast, source)),
+            Expr::Extension(_) => brew_parser::deparse::expression(ast, expr),
         }
     }
 

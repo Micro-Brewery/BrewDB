@@ -50,6 +50,8 @@ impl Slice {
 
 /// An index into `Ast::strings`.
 pub type StrRef = u32;
+/// An index into `Ast::extension_exprs`.
+pub type ExtExprRef = u32;
 /// An index into `Ast::exprs`.
 pub type ExprRef = u32;
 /// An index into `Ast::sources`.
@@ -1678,6 +1680,8 @@ pub enum Expr {
         /// How many columns the list has, which is how many the query must give.
         columns: u32,
     },
+    /// Dialect or extension parsed expression stored in [`Ast::extension_exprs`].
+    Extension(ExtExprRef),
 }
 
 /// One `WHEN a THEN b`.
@@ -1878,6 +1882,10 @@ pub struct Ast {
     pub exprs: Vec<Expr>,
     /// Source ranges parallel to `exprs`.
     pub expr_spans: Vec<Span>,
+    /// Extension parsed expressions referenced by [`Expr::Extension`].
+    ///
+    /// Empty (zero heap allocation) for standard SQL parsed into built-in [`Expr`] variants.
+    pub extension_exprs: Vec<Box<dyn crate::expression::ParsedExpression>>,
     /// The from-item arena.
     pub sources: Vec<Source>,
     /// Source ranges parallel to `sources`. For a table, the range is its name, which is where an
@@ -2118,6 +2126,43 @@ impl Ast {
         self.exprs[index as usize]
     }
 
+    /// Appends a custom [`crate::expression::ParsedExpression`] extension node into this AST and
+    /// returns its [`ExprRef`].
+    pub fn add_extension_expr(
+        &mut self,
+        node: Box<dyn crate::expression::ParsedExpression>,
+        span: Span,
+    ) -> ExprRef {
+        let ext = self.extension_exprs.len() as ExtExprRef;
+        self.extension_exprs.push(node);
+        let idx = self.exprs.len() as ExprRef;
+        self.exprs.push(Expr::Extension(ext));
+        self.expr_spans.push(span);
+        idx
+    }
+
+    /// Returns the custom extension expression at `ext`, if present.
+    #[must_use]
+    pub fn extension_expr(
+        &self,
+        ext: ExtExprRef,
+    ) -> Option<&dyn crate::expression::ParsedExpression> {
+        self.extension_exprs.get(ext as usize).map(Box::as_ref)
+    }
+
+    /// Returns a trait-object view of any expression in this AST (built-in or extension).
+    #[must_use]
+    pub fn parsed_expr(&self, index: ExprRef) -> &dyn crate::expression::ParsedExpression {
+        match &self.exprs[index as usize] {
+            Expr::Extension(ext) => self
+                .extension_exprs
+                .get(*ext as usize)
+                .map(Box::as_ref)
+                .unwrap_or(&self.exprs[index as usize]),
+            builtin => builtin,
+        }
+    }
+
     /// One from item.
     pub fn source(&self, index: SourceRef) -> Source {
         self.sources[index as usize]
@@ -2197,6 +2242,13 @@ impl Ast {
             }
             Expr::List { items } | Expr::Row { items } => list(items),
             Expr::Struct { values, .. } => list(values),
+            Expr::Extension(ext) => {
+                let mut children = Vec::new();
+                if let Some(node) = ast.extension_expr(ext) {
+                    node.visit_children(ast, expr, &mut |child| children.push(child));
+                }
+                children
+            }
         };
         out.retain(|&child| child != NONE);
         out
