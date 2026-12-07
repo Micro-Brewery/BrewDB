@@ -63,14 +63,10 @@ impl Shared {
         parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
     ) -> Result<brew_logical_planner::bind::Bound> {
-        brew_logical_planner::bind::bind_sql_statement_functions(
-            stmt,
-            catalog,
-            parameters,
-            session,
-            self.function_view(),
-            false,
-        )
+        let host = brew_logical_planner::bind::DefaultBinderHost::new(catalog, session)
+            .with_functions(self.function_view())
+            .with_table_functions(self.table_function_view());
+        brew_logical_planner::bind::StatementBinder::new(&host).bind_statement(stmt, parameters)
     }
     pub(crate) fn bind_sql_statement_outlined(
         &self,

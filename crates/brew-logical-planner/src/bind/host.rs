@@ -1,0 +1,257 @@
+//! Abstract binder host contract ([`BinderHost`]) and unified [`StatementBinder`] entry point.
+//!
+//! Decouples SQL binding from concrete database/engine structs by exposing every external
+//! dependency of the binder layer — catalog, session, scalar/aggregate/window [`FunctionView`],
+//! [`TableFunctionView`], [`SqlDialect`], and [`ScopedStatementDispatcher`] — behind one cohesive
+//! trait boundary.
+
+use std::fmt::Debug;
+use std::sync::OnceLock;
+
+use brew_catalog::Catalog;
+use brew_common::{Error, Result, Session};
+use brew_expr::function::FunctionView;
+use brew_expr::table_function::TableFunctionView;
+use brew_parser::ast::{self, Ast};
+use brew_parser::dialect::{ParseMode, SqlDialect};
+use brew_parser::statement::{ScopedStatementDispatcher, SqlStatement};
+use brew_parser_duckdb::DuckDbDialect;
+
+use crate::bind::binder::Binder;
+use crate::bind::parameters::{BindingContext, Parameters};
+use crate::bind::statement::{
+    BindDispatchContext, BindRequest, Bound, default_statement_dispatcher,
+};
+use crate::plan::Plan;
+
+/// Returns the default process-wide DuckDB [`SqlDialect`] instance.
+#[must_use]
+pub fn default_dialect() -> &'static dyn SqlDialect {
+    static DIALECT: OnceLock<DuckDbDialect> = OnceLock::new();
+    DIALECT.get_or_init(DuckDbDialect::new)
+}
+
+/// Abstract host environment required by the binder layer.
+///
+/// Implementations supply read-only snapshots of catalog metadata, function and table-function
+/// registries, active session settings, SQL dialect parsing, and statement dispatch without
+/// coupling the binder to engine internals.
+pub trait BinderHost: Debug + Send + Sync {
+    /// Catalog snapshot used for table, view, schema, macro, type, and sequence resolution.
+    fn catalog(&self) -> &Catalog;
+
+    /// Active session settings and language semantics.
+    fn session(&self) -> &Session;
+
+    /// Lock-free snapshot of registered scalar, aggregate, and window functions.
+    fn functions(&self) -> FunctionView;
+
+    /// Lock-free snapshot of registered table functions and external format readers.
+    fn table_functions(&self) -> TableFunctionView {
+        brew_functions::builtin_table_function_view()
+    }
+
+    /// SQL dialect parser used for raw SQL text, view definitions, and macro bodies.
+    fn dialect(&self) -> &dyn SqlDialect {
+        default_dialect()
+    }
+
+    /// Extensible statement dispatcher mapping open [`SqlStatement`] nodes to [`Bound`].
+    fn statement_dispatcher(&self) -> &ScopedStatementDispatcher<BindDispatchContext, Bound> {
+        default_statement_dispatcher()
+    }
+
+    /// Whether Parquet scans may bind from file outlines before native mirrors are built.
+    fn outlined(&self) -> bool {
+        false
+    }
+}
+
+/// Zero-overhead borrowed [`BinderHost`] bundling a catalog, session, and optional registry,
+/// dialect, or dispatcher overrides.
+#[derive(Debug)]
+pub struct DefaultBinderHost<'a> {
+    catalog: &'a Catalog,
+    session: &'a Session,
+    functions: FunctionView,
+    table_functions: TableFunctionView,
+    dialect: Option<&'a dyn SqlDialect>,
+    dispatcher: Option<&'a ScopedStatementDispatcher<BindDispatchContext, Bound>>,
+    outlined: bool,
+}
+
+impl<'a> DefaultBinderHost<'a> {
+    /// Creates a host backed by `catalog` and `session` with built-in table functions and an empty
+    /// exact-function view (call [`Self::with_functions`] to attach an instance's [`FunctionView`]).
+    #[must_use]
+    pub fn new(catalog: &'a Catalog, session: &'a Session) -> Self {
+        Self {
+            catalog,
+            session,
+            functions: FunctionView::default(),
+            table_functions: brew_functions::builtin_table_function_view(),
+            dialect: None,
+            dispatcher: None,
+            outlined: false,
+        }
+    }
+
+    /// Attaches an explicit scalar/aggregate/window [`FunctionView`] snapshot.
+    #[must_use]
+    pub fn with_functions(mut self, functions: FunctionView) -> Self {
+        self.functions = functions;
+        self
+    }
+
+    /// Attaches an explicit [`TableFunctionView`] snapshot.
+    #[must_use]
+    pub fn with_table_functions(mut self, table_functions: TableFunctionView) -> Self {
+        self.table_functions = table_functions;
+        self
+    }
+
+    /// Overrides the [`SqlDialect`] used when parsing SQL text.
+    #[must_use]
+    pub fn with_dialect(mut self, dialect: &'a dyn SqlDialect) -> Self {
+        self.dialect = Some(dialect);
+        self
+    }
+
+    /// Overrides the statement dispatcher used to bind open [`SqlStatement`] values.
+    #[must_use]
+    pub fn with_dispatcher(
+        mut self,
+        dispatcher: &'a ScopedStatementDispatcher<BindDispatchContext, Bound>,
+    ) -> Self {
+        self.dispatcher = Some(dispatcher);
+        self
+    }
+
+    /// Controls whether Parquet scans may bind from file outlines before mirrors are constructed.
+    #[must_use]
+    pub fn with_outlined(mut self, outlined: bool) -> Self {
+        self.outlined = outlined;
+        self
+    }
+}
+
+impl BinderHost for DefaultBinderHost<'_> {
+    fn catalog(&self) -> &Catalog {
+        self.catalog
+    }
+
+    fn session(&self) -> &Session {
+        self.session
+    }
+
+    fn functions(&self) -> FunctionView {
+        self.functions.clone()
+    }
+
+    fn table_functions(&self) -> TableFunctionView {
+        self.table_functions.clone()
+    }
+
+    fn dialect(&self) -> &dyn SqlDialect {
+        match self.dialect {
+            Some(dialect) => dialect,
+            None => default_dialect(),
+        }
+    }
+
+    fn statement_dispatcher(&self) -> &ScopedStatementDispatcher<BindDispatchContext, Bound> {
+        match self.dispatcher {
+            Some(dispatcher) => dispatcher,
+            None => default_statement_dispatcher(),
+        }
+    }
+
+    fn outlined(&self) -> bool {
+        self.outlined
+    }
+}
+
+/// Unified binder facade operating strictly against a [`BinderHost`].
+#[derive(Debug, Clone, Copy)]
+pub struct StatementBinder<'a> {
+    host: &'a dyn BinderHost,
+}
+
+impl<'a> StatementBinder<'a> {
+    /// Creates a statement binder over `host`.
+    #[must_use]
+    pub fn new(host: &'a dyn BinderHost) -> Self {
+        Self { host }
+    }
+
+    /// Returns the underlying host environment.
+    #[must_use]
+    pub fn host(&self) -> &'a dyn BinderHost {
+        self.host
+    }
+
+    /// Binds one open [`SqlStatement`] through the host's statement dispatcher.
+    ///
+    /// # Errors
+    ///
+    /// Returns any binding error or `NotImplemented` if no statement handler is registered.
+    pub fn bind_statement(
+        &self,
+        stmt: &dyn SqlStatement,
+        parameters: &Parameters,
+    ) -> Result<Bound> {
+        let context = BindingContext::with_tables(
+            parameters,
+            self.host.functions(),
+            self.host.table_functions(),
+        );
+        let mut req = BindRequest {
+            catalog: self.host.catalog(),
+            parameters: &context,
+            session: self.host.session(),
+            outlined: self.host.outlined(),
+        };
+        self.host.statement_dispatcher().dispatch(stmt, &mut req)
+    }
+
+    /// Parses one SQL statement using the host's [`SqlDialect`] and binds it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a parse error if SQL parsing fails, a binder error if the script is empty, or
+    /// `NotImplemented` if more than one statement is present.
+    pub fn bind_sql(&self, sql: &str, parameters: &Parameters) -> Result<Bound> {
+        let parsed = self.host.dialect().parse_statements(sql, ParseMode::Strict)?;
+        match parsed.statements.as_slice() {
+            [] => Err(Error::binder("no statement to bind")),
+            [only] => self.bind_statement(only.as_ref(), parameters),
+            _ => Err(Error::not_implemented("a script of more than one statement")),
+        }
+    }
+
+    /// Binds a single query [`Ast`] directly into a validated logical [`Plan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a binder error if `ast` is not a single query or if binding/validation fails.
+    pub fn bind_query(&self, ast: &Ast, parameters: &Parameters) -> Result<Plan> {
+        let query = match ast.statements.as_slice() {
+            [ast::Statement::Query(query)] => *query,
+            [] => return Err(Error::binder("no statement to bind")),
+            [_] => return Err(Error::not_implemented("a statement that is not a query")),
+            _ => return Err(Error::not_implemented("a script of more than one statement")),
+        };
+        let context = BindingContext::with_tables(
+            parameters,
+            self.host.functions(),
+            self.host.table_functions(),
+        );
+        let mut binder = Binder::with_context(self.host.catalog(), &context, self.host.session());
+        binder.outlined = self.host.outlined();
+        let (root, _) = binder.bind_query(ast, query)?;
+        let mut plan = binder.into_plan();
+        plan.set_root(root);
+        plan.validate()?;
+        Ok(plan)
+    }
+}

@@ -732,6 +732,18 @@ impl<'a> BindRequest<'a> {
     pub fn parameters(&self) -> &'a Parameters {
         self.parameters.parameters
     }
+
+    /// Returns the immutable function snapshot attached to this binding request.
+    #[must_use]
+    pub fn functions(&self) -> &'a brew_expr::function::FunctionView {
+        &self.parameters.functions
+    }
+
+    /// Returns the immutable table-function snapshot attached to this binding request.
+    #[must_use]
+    pub fn table_functions(&self) -> &'a brew_expr::table_function::TableFunctionView {
+        &self.parameters.table_functions
+    }
 }
 
 impl DispatchContext for BindDispatchContext {
