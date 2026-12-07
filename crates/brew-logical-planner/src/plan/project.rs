@@ -112,4 +112,13 @@ impl LogicalOperator for Project {
         use brew_common::seam::SeamId;
         &[SeamId::ExprEval]
     }
+    fn preserves_order(&self) -> bool {
+        true
+    }
+    fn preserves_row_count(&self) -> bool {
+        true
+    }
+    fn supports_filter_pushdown(&self) -> bool {
+        true
+    }
 }

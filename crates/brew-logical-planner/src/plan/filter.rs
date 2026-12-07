@@ -85,4 +85,10 @@ impl LogicalOperator for Filter {
         use brew_common::seam::SeamId;
         &[SeamId::ExprEval, SeamId::KernelCompare, SeamId::KernelFilter, SeamId::ChunkCompaction]
     }
+    fn preserves_order(&self) -> bool {
+        true
+    }
+    fn supports_filter_pushdown(&self) -> bool {
+        true
+    }
 }
