@@ -21,7 +21,8 @@ use crate::bind::binder::Binder;
 use crate::bind::expr_dispatcher::{ExprBinderDispatcher, default_expr_dispatcher};
 use crate::bind::parameters::{BindingContext, Parameters};
 use crate::bind::statement::{
-    BindDispatchContext, BindRequest, Bound, default_statement_dispatcher,
+    BindDispatchContext, BindRequest, Bound, bind_statement_with_visitor,
+    default_statement_dispatcher,
 };
 use crate::plan::Plan;
 
@@ -235,7 +236,7 @@ impl<'a> StatementBinder<'a> {
             session: self.host.session(),
             outlined: self.host.outlined(),
         };
-        self.host.statement_dispatcher().dispatch(stmt, &mut req)
+        bind_statement_with_visitor(stmt, &mut req, Some(self.host.statement_dispatcher()))
     }
 
     /// Parses one SQL statement using the host's [`SqlDialect`] and binds it.

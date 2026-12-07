@@ -17,6 +17,8 @@ use crate::ast::{Ast, BinaryOp, ExprRef, LiteralKind, NONE, QueryRef, Slice, Str
 /// Object-safe cloning and owned pool insertion for [`ParsedExpression`] implementations.
 #[doc(hidden)]
 pub trait CloneParsedExpression {
+    /// Borrows this concrete parsed expression as `&dyn ParsedExpression`.
+    fn as_parsed_expression(&self) -> &dyn ParsedExpression;
     /// Clones this expression behind an owned trait object.
     fn clone_expression(&self) -> Box<dyn ParsedExpression>;
     /// Moves this owned trait object into `pool`'s concrete typed storage.
@@ -26,6 +28,10 @@ pub trait CloneParsedExpression {
 }
 
 impl<T: ParsedExpression + Clone> CloneParsedExpression for T {
+    fn as_parsed_expression(&self) -> &dyn ParsedExpression {
+        self
+    }
+
     fn clone_expression(&self) -> Box<dyn ParsedExpression> {
         Box::new(self.clone())
     }
@@ -66,6 +72,76 @@ pub trait ParsedExpression: Any + Debug + Send + Sync + CloneParsedExpression {
         self.deparse(ast, expr, &mut deparsed)?;
         write!(out, "extension{{{}, {deparsed}}}", self.name())
     }
+
+    /// Dispatches this parsed expression to a [`ParsedExprVisitor`] via static double dispatch.
+    ///
+    /// Built-in parsed expressions override this to call their typed `visit_*` method; custom
+    /// out-of-crate parsed expressions automatically route to [`ParsedExprVisitor::visit_extension`].
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_extension(self.as_parsed_expression());
+    }
+}
+
+/// Visitor over all 26 built-in [`ParsedExpression`] structs plus open extension expressions.
+///
+/// Gives expression binders, column-name describers, and AST analyses compile-time exhaustiveness
+/// and zero-`HashMap` static double dispatch while keeping [`Self::visit_extension`] open for
+/// custom dialect or plugin expressions.
+pub trait ParsedExprVisitor {
+    /// Visits a `*` or `t.*` star expression.
+    fn visit_star(&mut self, expr: &StarExpr);
+    /// Visits a `COLUMNS(...)` or `*COLUMNS(...)` expression.
+    fn visit_columns(&mut self, expr: &ColumnsExpr);
+    /// Visits a `(r).*` field expansion expression.
+    fn visit_fields(&mut self, expr: &FieldsExpr);
+    /// Visits a column reference expression.
+    fn visit_column(&mut self, expr: &ColumnExpr);
+    /// Visits a `#n` positional reference expression.
+    fn visit_positional(&mut self, expr: &PositionalExpr);
+    /// Visits a literal expression.
+    fn visit_literal(&mut self, expr: &LiteralExpr);
+    /// Visits a unary operator expression.
+    fn visit_unary(&mut self, expr: &UnaryExpr);
+    /// Visits a binary operator expression.
+    fn visit_binary(&mut self, expr: &BinaryExpr);
+    /// Visits a function call expression.
+    fn visit_function(&mut self, expr: &FunctionExpr);
+    /// Visits a window function expression.
+    fn visit_window(&mut self, expr: &WindowExpr);
+    /// Visits a `CAST` or `TRY_CAST` expression.
+    fn visit_cast(&mut self, expr: &CastExpr);
+    /// Visits a `CASE` expression.
+    fn visit_case(&mut self, expr: &CaseExpr);
+    /// Visits a `BETWEEN` expression.
+    fn visit_between(&mut self, expr: &BetweenExpr);
+    /// Visits an `IN (list)` expression.
+    fn visit_in(&mut self, expr: &InExpr);
+    /// Visits an `IN (subquery)` expression.
+    fn visit_in_subquery(&mut self, expr: &InSubqueryExpr);
+    /// Visits a quantified subquery (`op ANY/ALL (subquery)`) expression.
+    fn visit_quantified_subquery(&mut self, expr: &QuantifiedSubqueryExpr);
+    /// Visits a quantified array (`op ANY/ALL (array)`) expression.
+    fn visit_quantified_array(&mut self, expr: &QuantifiedArrayExpr);
+    /// Visits a `DEFAULT` expression.
+    fn visit_default(&mut self, expr: &DefaultExpr);
+    /// Visits a query parameter (`$1`, `?`, `$name`) expression.
+    fn visit_parameter(&mut self, expr: &ParameterExpr);
+    /// Visits a list/array literal (`[...]`) expression.
+    fn visit_list(&mut self, expr: &ListExpr);
+    /// Visits a lambda (`x -> body`) expression.
+    fn visit_lambda(&mut self, expr: &LambdaExpr);
+    /// Visits a struct literal (`{a: 1}`) expression.
+    fn visit_struct(&mut self, expr: &StructExpr);
+    /// Visits a tuple / `ROW(...)` expression.
+    fn visit_row(&mut self, expr: &RowExpr);
+    /// Visits a scalar or `ARRAY(...)` subquery expression.
+    fn visit_subquery(&mut self, expr: &SubqueryExpr);
+    /// Visits an `EXISTS (...)` subquery expression.
+    fn visit_exists(&mut self, expr: &ExistsExpr);
+    /// Visits a multi-column assignment expression.
+    fn visit_multi_assign(&mut self, expr: &MultiAssignExpr);
+    /// Visits a custom out-of-crate [`ParsedExpression`] extension.
+    fn visit_extension(&mut self, expr: &dyn ParsedExpression);
 }
 
 impl dyn ParsedExpression {
@@ -404,6 +480,9 @@ impl ParsedExpression for StarExpr {
         out.push_str(&crate::shape::shape_star(ast, expr, *self));
         Ok(())
     }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_star(self);
+    }
 }
 
 impl ParsedExpression for ColumnsExpr {
@@ -432,6 +511,9 @@ impl ParsedExpression for ColumnsExpr {
             self.unpacked
         )
     }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_columns(self);
+    }
 }
 
 impl ParsedExpression for FieldsExpr {
@@ -450,6 +532,9 @@ impl ParsedExpression for FieldsExpr {
     fn shape(&self, ast: &Ast, _expr: ExprRef, out: &mut String) -> fmt::Result {
         write!(out, "fields{{{}}}", crate::shape::expression(ast, self.record))
     }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_fields(self);
+    }
 }
 
 impl ParsedExpression for ColumnExpr {
@@ -467,6 +552,9 @@ impl ParsedExpression for ColumnExpr {
     fn shape(&self, ast: &Ast, _expr: ExprRef, out: &mut String) -> fmt::Result {
         write!(out, "column{}", crate::shape::shape_names(ast, self.name))
     }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_column(self);
+    }
 }
 
 impl ParsedExpression for PositionalExpr {
@@ -482,6 +570,9 @@ impl ParsedExpression for PositionalExpr {
     fn visit_children(&self, _ast: &Ast, _expr: ExprRef, _visitor: &mut dyn FnMut(ExprRef)) {}
     fn shape(&self, _ast: &Ast, _expr: ExprRef, out: &mut String) -> fmt::Result {
         write!(out, "#{}", self.index)
+    }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_positional(self);
     }
 }
 
@@ -513,6 +604,9 @@ impl ParsedExpression for LiteralExpr {
         }
         Ok(())
     }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_literal(self);
+    }
 }
 
 impl ParsedExpression for UnaryExpr {
@@ -531,6 +625,9 @@ impl ParsedExpression for UnaryExpr {
     }
     fn shape(&self, ast: &Ast, _expr: ExprRef, out: &mut String) -> fmt::Result {
         write!(out, "{:?}({})", self.op, crate::shape::expression(ast, self.operand))
+    }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_unary(self);
     }
 }
 
@@ -560,6 +657,9 @@ impl ParsedExpression for BinaryExpr {
             crate::shape::expression(ast, self.left),
             crate::shape::expression(ast, self.right)
         )
+    }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_binary(self);
     }
 }
 
@@ -591,6 +691,9 @@ impl ParsedExpression for FunctionExpr {
     fn shape(&self, ast: &Ast, expr: ExprRef, out: &mut String) -> fmt::Result {
         out.push_str(&crate::shape::shape_function(ast, expr, *self));
         Ok(())
+    }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_function(self);
     }
 }
 
@@ -627,6 +730,9 @@ impl ParsedExpression for WindowExpr {
         out.push_str(&crate::shape::shape_window(ast, expr, *self));
         Ok(())
     }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_window(self);
+    }
 }
 
 impl ParsedExpression for CastExpr {
@@ -651,6 +757,9 @@ impl ParsedExpression for CastExpr {
             crate::shape::expression(ast, self.operand),
             crate::shape::shape_string(ast, self.ty)
         )
+    }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_cast(self);
     }
 }
 
@@ -680,6 +789,9 @@ impl ParsedExpression for CaseExpr {
     fn shape(&self, ast: &Ast, _expr: ExprRef, out: &mut String) -> fmt::Result {
         out.push_str(&crate::shape::shape_case(ast, *self));
         Ok(())
+    }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_case(self);
     }
 }
 
@@ -719,6 +831,9 @@ impl ParsedExpression for BetweenExpr {
             self.negated
         )
     }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_between(self);
+    }
 }
 
 impl ParsedExpression for InExpr {
@@ -756,6 +871,9 @@ impl ParsedExpression for InExpr {
             self.negated
         )
     }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_in(self);
+    }
 }
 
 impl ParsedExpression for InSubqueryExpr {
@@ -790,6 +908,9 @@ impl ParsedExpression for InSubqueryExpr {
             self.negated
         )
     }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_in_subquery(self);
+    }
 }
 
 impl ParsedExpression for QuantifiedSubqueryExpr {
@@ -815,6 +936,9 @@ impl ParsedExpression for QuantifiedSubqueryExpr {
             self.all,
             crate::shape::query(ast, self.query)
         )
+    }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_quantified_subquery(self);
     }
 }
 
@@ -843,6 +967,9 @@ impl ParsedExpression for QuantifiedArrayExpr {
             crate::shape::expression(ast, self.array)
         )
     }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_quantified_array(self);
+    }
 }
 
 impl ParsedExpression for DefaultExpr {
@@ -861,6 +988,9 @@ impl ParsedExpression for DefaultExpr {
         out.push_str("default");
         Ok(())
     }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_default(self);
+    }
 }
 
 impl ParsedExpression for ParameterExpr {
@@ -876,6 +1006,9 @@ impl ParsedExpression for ParameterExpr {
     fn visit_children(&self, _ast: &Ast, _expr: ExprRef, _visitor: &mut dyn FnMut(ExprRef)) {}
     fn shape(&self, ast: &Ast, _expr: ExprRef, out: &mut String) -> fmt::Result {
         write!(out, "${}", ast.string(self.name))
+    }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_parameter(self);
     }
 }
 
@@ -897,6 +1030,9 @@ impl ParsedExpression for ListExpr {
     fn shape(&self, ast: &Ast, expr: ExprRef, out: &mut String) -> fmt::Result {
         let array = if ast.written_as_array(expr) { "array" } else { "list" };
         write!(out, "{array}{}", crate::shape::shape_exprs(ast, self.items))
+    }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_list(self);
     }
 }
 
@@ -921,6 +1057,9 @@ impl ParsedExpression for LambdaExpr {
             crate::shape::shape_names(ast, self.params),
             crate::shape::expression(ast, self.body)
         )
+    }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_lambda(self);
     }
 }
 
@@ -954,6 +1093,9 @@ impl ParsedExpression for StructExpr {
             crate::shape::shape_exprs(ast, self.values)
         )
     }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_struct(self);
+    }
 }
 
 impl ParsedExpression for RowExpr {
@@ -974,6 +1116,9 @@ impl ParsedExpression for RowExpr {
     fn shape(&self, ast: &Ast, _expr: ExprRef, out: &mut String) -> fmt::Result {
         write!(out, "row{}", crate::shape::shape_exprs(ast, self.items))
     }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_row(self);
+    }
 }
 
 impl ParsedExpression for SubqueryExpr {
@@ -993,6 +1138,9 @@ impl ParsedExpression for SubqueryExpr {
     fn visit_children(&self, _ast: &Ast, _expr: ExprRef, _visitor: &mut dyn FnMut(ExprRef)) {}
     fn shape(&self, ast: &Ast, _expr: ExprRef, out: &mut String) -> fmt::Result {
         write!(out, "subquery{{{}, array: {}}}", crate::shape::query(ast, self.query), self.array)
+    }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_subquery(self);
     }
 }
 
@@ -1021,6 +1169,9 @@ impl ParsedExpression for ExistsExpr {
             self.negated
         )
     }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_exists(self);
+    }
 }
 
 impl ParsedExpression for MultiAssignExpr {
@@ -1045,6 +1196,9 @@ impl ParsedExpression for MultiAssignExpr {
             self.column,
             self.columns
         )
+    }
+    fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
+        visitor.visit_multi_assign(self);
     }
 }
 

@@ -20,7 +20,11 @@ pub mod shape;
 pub mod statement;
 
 pub use ast::{Ast, NONE};
-pub use expression::{CloneParsedExpression, InsertParsedExpression, ParsedExprPool, ParsedExpression};
+pub use expression::{
+    CloneParsedExpression, InsertParsedExpression, ParsedExprPool, ParsedExprVisitor,
+    ParsedExpression,
+};
+pub use statement::StatementVisitor;
 pub use brew_common::generated::keywords::{
     COLUMN_NAME, FUNC_NAME, KEYWORDS, LONGEST, RESERVED, TYPE_NAME, UNRESERVED,
 };

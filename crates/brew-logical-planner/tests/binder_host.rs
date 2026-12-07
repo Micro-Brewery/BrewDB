@@ -295,7 +295,7 @@ fn custom_parsed_expression_binds_via_expr_dispatcher_into_custom_bound_expressi
 
     // Custom dispatcher binds the custom parsed expression end-to-end into a custom bound Expression.
     let mut expr_dispatcher = new_expr_dispatcher();
-    assert_eq!(expr_dispatcher.len(), 26);
+    assert!(expr_dispatcher.is_empty());
     expr_dispatcher.register::<CustomBonusParsedExpr>(Arc::new(CustomBonusBinder));
     assert!(expr_dispatcher.supports::<CustomBonusParsedExpr>());
 

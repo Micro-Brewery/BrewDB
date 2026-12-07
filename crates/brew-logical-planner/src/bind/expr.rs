@@ -21,7 +21,7 @@ use brew_functions::{FunctionKind, kind_of, part_type, resolve};
 use brew_functions::kernels::pgjson::JsonSet;
 use brew_functions::kernels::pgregexp::Function;
 use brew_parser::ast::{self, BinaryOp, LiteralKind, UnaryOp};
-use brew_parser::{Ast, NONE};
+use brew_parser::{Ast, NONE, ParsedExprVisitor, ParsedExpression};
 use crate::plan as logical;
 use crate::plan::{Arm, CompareOp, ConjunctionOp, Expr, ExprRef, NodeRef, Plan};
 
@@ -5166,52 +5166,62 @@ fn named_filter(ast: &Ast, filter: ast::ExprRef, semantics: Semantics) -> String
 /// under test in `crates/brew/tests/clickbench.rs`, which compares the whole result of all forty
 /// three against the answers duckdb gives for the same file.
 pub(crate) fn describe(ast: &Ast, expr: ast::ExprRef, semantics: Semantics) -> String {
-    let node = ast.expression(expr);
-    if let Some(&ast::StarExpr { qualifier, .. }) = node.downcast_ref::<ast::StarExpr>() {
-        return if qualifier.is_empty() {
+    let mut visitor = DescribeVisitor { ast, expr, semantics, out: String::new() };
+    ast.expression(expr).accept(&mut visitor);
+    visitor.out
+}
+
+struct DescribeVisitor<'a> {
+    ast: &'a Ast,
+    expr: ast::ExprRef,
+    semantics: Semantics,
+    out: String,
+}
+
+impl ParsedExprVisitor for DescribeVisitor<'_> {
+    fn visit_star(&mut self, expr: &ast::StarExpr) {
+        self.out = if expr.qualifier.is_empty() {
             "*".to_string()
         } else {
-            format!("{}.*", ast.name_text(qualifier))
+            format!("{}.*", self.ast.name_text(expr.qualifier))
         };
     }
-    // A column inside an expression keeps every part it was written with, so `a.i + 1` is
-    // named `(a.i + 1)`. A column on its own is named by its last part, which the caller sees
-    // to before it gets here.
-    if let Some(&ast::ColumnExpr { name }) = node.downcast_ref::<ast::ColumnExpr>() {
-        return ast.name(name).map(quoted).collect::<Vec<_>>().join(".");
+
+    fn visit_columns(&mut self, _expr: &ast::ColumnsExpr) {
+        self.out = brew_parser::deparse::expression(self.ast, self.expr);
     }
-    if node.is::<ast::ColumnsExpr>()
-        || node.is::<ast::PositionalExpr>()
-        || node.is::<ast::FieldsExpr>()
-        || node.is::<ast::WindowExpr>()
-    {
-        return brew_parser::deparse::expression(ast, expr);
+
+    fn visit_fields(&mut self, _expr: &ast::FieldsExpr) {
+        self.out = brew_parser::deparse::expression(self.ast, self.expr);
     }
-    if let Some(&ast::LiteralExpr { kind, text }) = node.downcast_ref::<ast::LiteralExpr>() {
-        return match kind {
+
+    fn visit_column(&mut self, expr: &ast::ColumnExpr) {
+        self.out = self.ast.name(expr.name).map(quoted).collect::<Vec<_>>().join(".");
+    }
+
+    fn visit_positional(&mut self, _expr: &ast::PositionalExpr) {
+        self.out = brew_parser::deparse::expression(self.ast, self.expr);
+    }
+
+    fn visit_literal(&mut self, expr: &ast::LiteralExpr) {
+        self.out = match expr.kind {
             LiteralKind::Null => "NULL".to_string(),
             LiteralKind::True => "true".to_string(),
             LiteralKind::False => "false".to_string(),
-            LiteralKind::String => format!("'{}'", ast.string(text)),
-            LiteralKind::Blob => format!("'{}'::BLOB", ast.string(text)),
-            LiteralKind::Number => number_name(ast.string(text)),
+            LiteralKind::String => format!("'{}'", self.ast.string(expr.text)),
+            LiteralKind::Blob => format!("'{}'::BLOB", self.ast.string(expr.text)),
+            LiteralKind::Number => number_name(self.ast.string(expr.text)),
         };
     }
-    // A prefix operator is a function call with the argument in brackets, so `-i` is named
-    // `-(i)` rather than `-i`. A minus in front of a whole number is the exception, because
-    // DuckDB's grammar folds that sign into the number as it reads it: `-1` and `-(1)` are
-    // both named `-1` and `-(-1)` is named `1`. It is whole numbers only and it is the minus
-    // only, so `-(1.5)` is `-(1.5)` and `+1` is `+(1)`.
-    //
-    // The four `IS TRUE` spellings are named after what they mean rather than what was
-    // written, since each of them is a comparison against a boolean that treats null as a
-    // value. `IS UNKNOWN` is `IS NULL` with a word that only makes sense for a boolean, and
-    // the name is the one it shares.
-    if let Some(&ast::UnaryExpr { op, operand }) = node.downcast_ref::<ast::UnaryExpr>() {
-        let inner = describe(ast, operand, semantics);
-        return match op {
+
+    fn visit_unary(&mut self, expr: &ast::UnaryExpr) {
+        let inner = describe(self.ast, expr.operand, self.semantics);
+        self.out = match expr.op {
             UnaryOp::Not => format!("(NOT {inner})"),
-            UnaryOp::Negate => match (whole_number(ast, operand), signed(ast, expr, operand)) {
+            UnaryOp::Negate => match (
+                whole_number(self.ast, expr.operand),
+                signed(self.ast, self.expr, expr.operand),
+            ) {
                 (Some(number), _) => flip(&number),
                 (None, Some(number)) => number,
                 (None, None) => format!("-({inner})"),
@@ -5219,68 +5229,59 @@ pub(crate) fn describe(ast: &Ast, expr: ast::ExprRef, semantics: Semantics) -> S
             UnaryOp::Plus => format!("+({inner})"),
             UnaryOp::BitNot => format!("~({inner})"),
             UnaryOp::Factorial => format!("factorial({inner})"),
-            UnaryOp::Named(symbol) => format!("{}({inner})", ast.string(symbol)),
+            UnaryOp::Named(symbol) => format!("{}({inner})", self.ast.string(symbol)),
             UnaryOp::IsNull => format!("({inner} IS NULL)"),
             UnaryOp::IsNotNull => format!("({inner} IS NOT NULL)"),
             UnaryOp::IsTrue => format!("(CAST({inner} AS BOOLEAN) IS NOT DISTINCT FROM true)"),
             UnaryOp::IsNotTrue => format!("(CAST({inner} AS BOOLEAN) IS DISTINCT FROM true)"),
-            UnaryOp::IsFalse => {
-                format!("(CAST({inner} AS BOOLEAN) IS NOT DISTINCT FROM false)")
-            }
+            UnaryOp::IsFalse => format!("(CAST({inner} AS BOOLEAN) IS NOT DISTINCT FROM false)"),
             UnaryOp::IsNotFalse => format!("(CAST({inner} AS BOOLEAN) IS DISTINCT FROM false)"),
             UnaryOp::IsUnknown => format!("({inner} IS NULL)"),
             UnaryOp::IsNotUnknown => format!("({inner} IS NOT NULL)"),
         };
     }
-    // Most binary operators are named as they were written, in brackets. The ones that are
-    // not are the ones that resolve to a function with a different name, and a name that says
-    // the operator where DuckDB says the function is a name a client keys a row by and does
-    // not find.
-    if let Some(&ast::BinaryExpr { op, left, right }) = node.downcast_ref::<ast::BinaryExpr>() {
-        let right_written = right;
-        let (left, right) = (describe(ast, left, semantics), describe(ast, right, semantics));
-        return match op {
-            BinaryOp::Regex => regex_name(&left, &right, false, false, semantics),
-            BinaryOp::NotRegex => regex_name(&left, &right, false, true, semantics),
-            BinaryOp::RegexInsensitive => regex_name(&left, &right, true, false, semantics),
-            BinaryOp::NotRegexInsensitive => regex_name(&left, &right, true, true, semantics),
+
+    fn visit_binary(&mut self, expr: &ast::BinaryExpr) {
+        let (left, right) =
+            (describe(self.ast, expr.left, self.semantics), describe(self.ast, expr.right, self.semantics));
+        self.out = match expr.op {
+            BinaryOp::Regex => regex_name(&left, &right, false, false, self.semantics),
+            BinaryOp::NotRegex => regex_name(&left, &right, false, true, self.semantics),
+            BinaryOp::RegexInsensitive => regex_name(&left, &right, true, false, self.semantics),
+            BinaryOp::NotRegexInsensitive => regex_name(&left, &right, true, true, self.semantics),
             BinaryOp::SimilarTo => format!("regexp_full_match({left}, {right})"),
             BinaryOp::NotSimilarTo => format!("(NOT regexp_full_match({left}, {right}))"),
-            // The one operator DuckDB names with no brackets around it at all, with the name of
-            // the collation as one identifier however it was written.
             BinaryOp::Collate => {
-                match crate::bind::collation::written_collation(ast, right_written) {
-                    Some(name) if semantics.collations() == Collations::Pin => {
+                match crate::bind::collation::written_collation(self.ast, expr.right) {
+                    Some(name) if self.semantics.collations() == Collations::Pin => {
                         format!("{left} COLLATE {}", quoted(&name))
                     }
                     _ => format!("{left} COLLATE {right}"),
                 }
             }
-            BinaryOp::Divide if semantics.integer_division() => {
+            BinaryOp::Divide if self.semantics.integer_division() => {
                 format!("({left} // {right})")
             }
-            _ => format!("({left} {} {right})", name_spelling(ast, op)),
+            _ => format!("({left} {} {right})", name_spelling(self.ast, expr.op)),
         };
     }
-    if let Some(&ast::FunctionExpr { name, args, distinct, filter }) =
-        node.downcast_ref::<ast::FunctionExpr>()
-    {
-        let written = ast.name(name).last().unwrap_or_default();
-        // `count(t.*)` is not `count(*)` and keeps the name it was written with.
-        let starred = ast.expr_list(args).iter().any(|&arg| {
-            matches!(ast.expr_as::<ast::StarExpr>(arg), Some(&ast::StarExpr { qualifier, .. }) if qualifier.is_empty())
+
+    fn visit_function(&mut self, expr: &ast::FunctionExpr) {
+        let &ast::FunctionExpr { name, args, distinct, filter } = expr;
+        let written = self.ast.name(name).last().unwrap_or_default();
+        let starred = self.ast.expr_list(args).iter().any(|&arg| {
+            matches!(self.ast.expr_as::<ast::StarExpr>(arg), Some(&ast::StarExpr { qualifier, .. }) if qualifier.is_empty())
         });
-        // `count()` with nothing in it is named after the function it really is, the same way
-        // `count(*)` is, and it is the one spelling of the three that does not survive as
-        // written.
-        let empty = ast.expr_list(args).is_empty();
-        // A call that hands out its state says so after everything else it was written with.
-        let exported = if ast.exports_state(expr) { " EXPORT_STATE" } else { "" };
+        let empty = self.ast.expr_list(args).is_empty();
+        let exported = if self.ast.exports_state(self.expr) { " EXPORT_STATE" } else { "" };
         if (starred || empty) && brew_catalog::same_name(written, "count") {
-            return format!("count_star(){}{exported}", named_filter(ast, filter, semantics));
+            self.out =
+                format!("count_star(){}{exported}", named_filter(self.ast, filter, self.semantics));
+            return;
         }
-        if let Some(name) = subscript_name(ast, expr, written, args, semantics) {
-            return name;
+        if let Some(name) = subscript_name(self.ast, self.expr, written, args, self.semantics) {
+            self.out = name;
+            return;
         }
         let name = if brew_catalog::same_name(written, "coalesce") {
             "COALESCE".to_string()
@@ -5290,25 +5291,26 @@ pub(crate) fn describe(ast: &Ast, expr: ast::ExprRef, semantics: Semantics) -> S
             quoted(&written.to_ascii_lowercase())
         };
         let word = if distinct { "DISTINCT " } else { "" };
-        let (list, named) = ast.written_args(expr, args);
+        let (list, named) = self.ast.written_args(self.expr, args);
         let mut arguments: Vec<String> =
-            list.iter().map(|&arg| describe(ast, arg, semantics)).collect();
+            list.iter().map(|&arg| describe(self.ast, arg, self.semantics)).collect();
         for target in named {
-            let value = describe(ast, target.expr, semantics);
-            arguments.push(format!("{} := {value}", quoted(ast.string(target.alias))));
+            let value = describe(self.ast, target.expr, self.semantics);
+            arguments.push(format!("{} := {value}", quoted(self.ast.string(target.alias))));
         }
-        let sorted: Vec<String> = ast
-            .aggregate_order(expr)
+        let sorted: Vec<String> = self
+            .ast
+            .aggregate_order(self.expr)
             .iter()
             .map(|item| {
-                let mut key = describe(ast, item.expr, semantics);
+                let mut key = describe(self.ast, item.expr, self.semantics);
                 match item.order {
                     ast::Order::Unstated => {}
                     ast::Order::Ascending => key += " ASC",
                     ast::Order::Descending => key += " DESC",
                     ast::Order::Using { operator, .. } => {
                         key += " USING ";
-                        key += ast.string(operator);
+                        key += self.ast.string(operator);
                     }
                 }
                 key += match item.nulls {
@@ -5324,141 +5326,170 @@ pub(crate) fn describe(ast: &Ast, expr: ast::ExprRef, semantics: Semantics) -> S
         } else {
             format!(" ORDER BY {}", sorted.join(", "))
         };
-        return format!(
+        self.out = format!(
             "{name}({word}{}{sorted}){}{exported}",
             arguments.join(", "),
-            named_filter(ast, filter, semantics)
+            named_filter(self.ast, filter, self.semantics)
         );
     }
-    if let Some(&ast::CastExpr { operand, ty, try_cast }) = node.downcast_ref::<ast::CastExpr>() {
-        let word = if try_cast { "TRY_CAST" } else { "CAST" };
-        let ty = brew_parser::deparse::typename(ast.string(ty));
-        return format!("{word}({} AS {ty})", describe(ast, operand, semantics));
+
+    fn visit_window(&mut self, _expr: &ast::WindowExpr) {
+        self.out = brew_parser::deparse::expression(self.ast, self.expr);
     }
-    if let Some(&ast::CaseExpr { operand, arms, otherwise }) = node.downcast_ref::<ast::CaseExpr>()
-    {
+
+    fn visit_cast(&mut self, expr: &ast::CastExpr) {
+        let word = if expr.try_cast { "TRY_CAST" } else { "CAST" };
+        let ty = brew_parser::deparse::typename(self.ast.string(expr.ty));
+        self.out = format!("{word}({} AS {ty})", describe(self.ast, expr.operand, self.semantics));
+    }
+
+    fn visit_case(&mut self, expr: &ast::CaseExpr) {
         let mut text = "CASE ".to_string();
-        for arm in ast.arm_list(arms) {
-            let when = if operand == NONE {
-                describe(ast, arm.when, semantics)
+        for arm in self.ast.arm_list(expr.arms) {
+            let when = if expr.operand == NONE {
+                describe(self.ast, arm.when, self.semantics)
             } else {
                 format!(
                     "({} = {})",
-                    describe(ast, operand, semantics),
-                    describe(ast, arm.when, semantics)
+                    describe(self.ast, expr.operand, self.semantics),
+                    describe(self.ast, arm.when, self.semantics)
                 )
             };
             text.push_str(&format!(
                 " WHEN ({when}) THEN ({})",
-                describe(ast, arm.then, semantics)
+                describe(self.ast, arm.then, self.semantics)
             ));
         }
-        let fallback = if otherwise == NONE {
+        let fallback = if expr.otherwise == NONE {
             "NULL".to_string()
         } else {
-            describe(ast, otherwise, semantics)
+            describe(self.ast, expr.otherwise, self.semantics)
         };
-        return format!("{text} ELSE {fallback} END");
+        self.out = format!("{text} ELSE {fallback} END");
     }
-    if let Some(&ast::BetweenExpr { operand, low, high, negated }) =
-        node.downcast_ref::<ast::BetweenExpr>()
-    {
+
+    fn visit_between(&mut self, expr: &ast::BetweenExpr) {
         let text = format!(
             "({} BETWEEN {} AND {})",
-            describe(ast, operand, semantics),
-            describe(ast, low, semantics),
-            describe(ast, high, semantics)
+            describe(self.ast, expr.operand, self.semantics),
+            describe(self.ast, expr.low, self.semantics),
+            describe(self.ast, expr.high, self.semantics)
         );
-        return if negated { format!("(NOT {text})") } else { text };
+        self.out = if expr.negated { format!("(NOT {text})") } else { text };
     }
-    if let Some(&ast::InExpr { operand, list, negated }) = node.downcast_ref::<ast::InExpr>() {
-        let items: Vec<String> =
-            ast.expr_list(list).iter().map(|&item| describe(ast, item, semantics)).collect();
-        let text = format!("({} IN ({}))", describe(ast, operand, semantics), items.join(", "));
-        return if negated { format!("(NOT {text})") } else { text };
+
+    fn visit_in(&mut self, expr: &ast::InExpr) {
+        let items: Vec<String> = self
+            .ast
+            .expr_list(expr.list)
+            .iter()
+            .map(|&item| describe(self.ast, item, self.semantics))
+            .collect();
+        let text =
+            format!("({} IN ({}))", describe(self.ast, expr.operand, self.semantics), items.join(", "));
+        self.out = if expr.negated { format!("(NOT {text})") } else { text };
     }
-    if let Some(&ast::InSubqueryExpr { operand, query, negated }) =
-        node.downcast_ref::<ast::InSubqueryExpr>()
-    {
+
+    fn visit_in_subquery(&mut self, expr: &ast::InSubqueryExpr) {
         let any = format!(
             "({} = ANY({}))",
-            describe(ast, operand, semantics),
-            brew_parser::deparse::query(ast, query)
+            describe(self.ast, expr.operand, self.semantics),
+            brew_parser::deparse::query(self.ast, expr.query)
         );
-        return if negated { format!("(NOT {any})") } else { any };
+        self.out = if expr.negated { format!("(NOT {any})") } else { any };
     }
-    if let Some(&ast::QuantifiedSubqueryExpr { operand, op, query, all }) =
-        node.downcast_ref::<ast::QuantifiedSubqueryExpr>()
-    {
-        let op = if all { negate_binary_comparison(op) } else { op };
+
+    fn visit_quantified_subquery(&mut self, expr: &ast::QuantifiedSubqueryExpr) {
+        let op = if expr.all { negate_binary_comparison(expr.op) } else { expr.op };
         let any = format!(
             "({} {} ANY({}))",
-            describe(ast, operand, semantics),
-            name_spelling(ast, op),
-            brew_parser::deparse::query(ast, query)
+            describe(self.ast, expr.operand, self.semantics),
+            name_spelling(self.ast, op),
+            brew_parser::deparse::query(self.ast, expr.query)
         );
-        return if all { format!("(NOT {any})") } else { any };
+        self.out = if expr.all { format!("(NOT {any})") } else { any };
     }
-    if let Some(&ast::QuantifiedArrayExpr { operand, op, array, all }) =
-        node.downcast_ref::<ast::QuantifiedArrayExpr>()
-    {
-        return format!(
+
+    fn visit_quantified_array(&mut self, expr: &ast::QuantifiedArrayExpr) {
+        self.out = format!(
             "({} {} {}({}))",
-            describe(ast, operand, semantics),
-            name_spelling(ast, op),
-            if all { "ALL" } else { "ANY" },
-            describe(ast, array, semantics)
+            describe(self.ast, expr.operand, self.semantics),
+            name_spelling(self.ast, expr.op),
+            if expr.all { "ALL" } else { "ANY" },
+            describe(self.ast, expr.array, self.semantics)
         );
     }
-    if let Some(&ast::LambdaExpr { params, body }) = node.downcast_ref::<ast::LambdaExpr>() {
-        let params: Vec<String> = ast.name(params).map(quoted).collect();
-        return format!("(lambda {}: {})", params.join(", "), describe(ast, body, semantics));
+
+    fn visit_default(&mut self, _expr: &ast::DefaultExpr) {
+        self.out = "DEFAULT".to_string();
     }
-    if let Some(&ast::RowExpr { items }) = node.downcast_ref::<ast::RowExpr>() {
-        let items: Vec<String> =
-            ast.expr_list(items).iter().map(|&item| describe(ast, item, semantics)).collect();
-        return format!("\"row\"({})", items.join(", "));
+
+    fn visit_parameter(&mut self, expr: &ast::ParameterExpr) {
+        self.out = format!("${}", self.ast.string(expr.name));
     }
-    if let Some(&ast::ListExpr { items }) = node.downcast_ref::<ast::ListExpr>() {
-        let items: Vec<String> =
-            ast.expr_list(items).iter().map(|&item| describe(ast, item, semantics)).collect();
-        return if ast.written_as_array(expr) {
+
+    fn visit_list(&mut self, expr: &ast::ListExpr) {
+        let items: Vec<String> = self
+            .ast
+            .expr_list(expr.items)
+            .iter()
+            .map(|&item| describe(self.ast, item, self.semantics))
+            .collect();
+        self.out = if self.ast.written_as_array(self.expr) {
             format!("(ARRAY[{}])", items.join(", "))
         } else {
             format!("list_value({})", items.join(", "))
         };
     }
-    if let Some(&ast::StructExpr { names, values }) = node.downcast_ref::<ast::StructExpr>() {
-        let fields: Vec<String> = ast
-            .name(names)
-            .zip(ast.expr_list(values))
+
+    fn visit_lambda(&mut self, expr: &ast::LambdaExpr) {
+        let params: Vec<String> = self.ast.name(expr.params).map(quoted).collect();
+        self.out =
+            format!("(lambda {}: {})", params.join(", "), describe(self.ast, expr.body, self.semantics));
+    }
+
+    fn visit_struct(&mut self, expr: &ast::StructExpr) {
+        let fields: Vec<String> = self
+            .ast
+            .name(expr.names)
+            .zip(self.ast.expr_list(expr.values))
             .map(|(name, &value)| {
-                format!("{} := {}", quoted(name), describe(ast, value, semantics))
+                format!("{} := {}", quoted(name), describe(self.ast, value, self.semantics))
             })
             .collect();
-        return format!("struct_pack({})", fields.join(", "));
+        self.out = format!("struct_pack({})", fields.join(", "));
     }
-    if let Some(&ast::ParameterExpr { name }) = node.downcast_ref::<ast::ParameterExpr>() {
-        return format!("${}", ast.string(name));
+
+    fn visit_row(&mut self, expr: &ast::RowExpr) {
+        let items: Vec<String> = self
+            .ast
+            .expr_list(expr.items)
+            .iter()
+            .map(|&item| describe(self.ast, item, self.semantics))
+            .collect();
+        self.out = format!("\"row\"({})", items.join(", "));
     }
-    if node.is::<ast::DefaultExpr>() {
-        return "DEFAULT".to_string();
-    }
-    if let Some(&ast::SubqueryExpr { query, array }) = node.downcast_ref::<ast::SubqueryExpr>() {
-        return if array {
-            format!("ARRAY({})", brew_parser::deparse::query(ast, query))
+
+    fn visit_subquery(&mut self, expr: &ast::SubqueryExpr) {
+        self.out = if expr.array {
+            format!("ARRAY({})", brew_parser::deparse::query(self.ast, expr.query))
         } else {
             "subquery".to_string()
         };
     }
-    if let Some(&ast::ExistsExpr { query, negated }) = node.downcast_ref::<ast::ExistsExpr>() {
-        let exists = format!("EXISTS({})", brew_parser::deparse::query(ast, query));
-        return if negated { format!("(NOT {exists})") } else { exists };
+
+    fn visit_exists(&mut self, expr: &ast::ExistsExpr) {
+        let exists = format!("EXISTS({})", brew_parser::deparse::query(self.ast, expr.query));
+        self.out = if expr.negated { format!("(NOT {exists})") } else { exists };
     }
-    if node.is::<ast::MultiAssignExpr>() {
-        return "subquery".to_string();
+
+    fn visit_multi_assign(&mut self, _expr: &ast::MultiAssignExpr) {
+        self.out = "subquery".to_string();
     }
-    brew_parser::deparse::expression(ast, expr)
+
+    fn visit_extension(&mut self, _expr: &dyn ParsedExpression) {
+        self.out = brew_parser::deparse::expression(self.ast, self.expr);
+    }
 }
 
 /// The type a comparison of these two happens in.
