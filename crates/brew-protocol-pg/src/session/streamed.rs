@@ -27,7 +27,7 @@ use super::{
     FLUSH_AT, Failure, Format, Runner, Severity, column_type, field, leading_words, output,
     write_notice,
 };
-use crate::stream::Stream;
+use brew_server::stream::Stream;
 
 /// What the rows of the statement go out after.
 pub(super) enum Flow {

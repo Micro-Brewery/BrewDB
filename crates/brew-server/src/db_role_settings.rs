@@ -15,31 +15,31 @@ use brew_common::guc::Source;
 use crate::roles::{escape, save, unescape};
 
 /// The file of the rows, relative to the data directory.
-pub(crate) const FILE: &str = "global/db_role_settings";
+pub const FILE: &str = "global/db_role_settings";
 
 /// The header line of the file.
 const HEADER: &str = "brew db_role_settings 1";
 
 /// A row of `pg_db_role_setting`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Row {
+pub struct Row {
     /// `setdatabase`, 0 for each database.
-    pub(crate) database: u32,
+    pub database: u32,
     /// `setrole`, 0 for each role.
-    pub(crate) role: u32,
+    pub role: u32,
     /// `setconfig`: the items `name=value` in the order in which they were first set.
-    pub(crate) config: Vec<String>,
+    pub config: Vec<String>,
 }
 
 /// All the rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Catalog {
-    pub(crate) rows: Vec<Row>,
+pub struct Catalog {
+    pub rows: Vec<Row>,
 }
 
 impl Catalog {
     /// The items of a database and a role.
-    pub(crate) fn config(&self, database: u32, role: u32) -> &[String] {
+    pub fn config(&self, database: u32, role: u32) -> &[String] {
         self.rows
             .iter()
             .find(|row| row.database == database && row.role == role)
@@ -48,7 +48,7 @@ impl Catalog {
 
     /// The items that a session of a role in a database starts with, with their sources, in the
     /// order of `process_settings`: the most specific row first.
-    pub(crate) fn session(&self, database: u32, role: u32) -> Vec<(&str, Source)> {
+    pub fn session(&self, database: u32, role: u32) -> Vec<(&str, Source)> {
         [
             (database, role, Source::DatabaseUser),
             (0, role, Source::User),
@@ -64,7 +64,7 @@ impl Catalog {
 
     /// `GUCArrayAdd`: the item for `name` takes the place of the item with the same name, or comes
     /// last.
-    pub(crate) fn add(&mut self, database: u32, role: u32, name: &str, value: &str) {
+    pub fn add(&mut self, database: u32, role: u32, name: &str, value: &str) {
         let item = format!("{name}={value}");
         match self.rows.iter_mut().find(|row| row.database == database && row.role == role) {
             Some(row) => match row.config.iter_mut().find(|old| is_item(old, name)) {
@@ -76,12 +76,12 @@ impl Catalog {
     }
 
     /// `GUCArrayDelete`: the item for `name` goes, and the row goes when it has no item left.
-    pub(crate) fn delete(&mut self, database: u32, role: u32, name: &str) {
+    pub fn delete(&mut self, database: u32, role: u32, name: &str) {
         self.retain(database, role, |item| !is_item(item, name));
     }
 
     /// Keeps the items of a row for which `keep` is true, and drops the row when none is left.
-    pub(crate) fn retain(&mut self, database: u32, role: u32, keep: impl Fn(&str) -> bool) {
+    pub fn retain(&mut self, database: u32, role: u32, keep: impl Fn(&str) -> bool) {
         for row in &mut self.rows {
             if row.database == database && row.role == role {
                 row.config.retain(|item| keep(item));
@@ -138,13 +138,13 @@ fn is_item(item: &str, name: &str) -> bool {
 }
 
 /// Splits an item into its name and its value.
-pub(crate) fn split(item: &str) -> Option<(&str, &str)> {
+pub fn split(item: &str) -> Option<(&str, &str)> {
     item.split_once('=')
 }
 
 /// The rows of a running server.
 #[derive(Debug)]
-pub(crate) struct DbRoleSettings {
+pub struct DbRoleSettings {
     data: PathBuf,
     catalog: Mutex<Arc<Catalog>>,
 }
@@ -155,7 +155,7 @@ impl DbRoleSettings {
     /// # Errors
     ///
     /// A file that cannot be read or that is not valid.
-    pub(crate) fn open(data: &Path) -> Result<DbRoleSettings, String> {
+    pub fn open(data: &Path) -> Result<DbRoleSettings, String> {
         let file = data.join(FILE);
         let catalog = match std::fs::read_to_string(&file) {
             Ok(text) => Catalog::parse(&text)
@@ -167,13 +167,13 @@ impl DbRoleSettings {
     }
 
     /// The rows now. A change after this call does not change the copy that it gives.
-    pub(crate) fn snapshot(&self) -> Arc<Catalog> {
+    pub fn snapshot(&self) -> Arc<Catalog> {
         self.catalog.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Runs `change` on a copy of the rows, writes the copy to the file, and makes it the rows of
     /// the server, as [`crate::roles::Roles::change`] does.
-    pub(crate) fn change<T, E>(
+    pub fn change<T, E>(
         &self,
         change: impl FnOnce(&mut Catalog) -> Result<T, E>,
         write_failed: impl FnOnce(String) -> E,

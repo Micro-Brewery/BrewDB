@@ -324,7 +324,7 @@ impl Tokenizer<'_> {
 /// `GetConfFilesInDir`: the files of the directory `name` that end in `.conf`, in the order of
 /// their names. `name` is relative to the directory of the file `outer`. An error is the text of
 /// the log line and the short text of the error.
-pub(crate) fn conf_files(outer: &str, name: &str) -> Result<Vec<String>, (String, String)> {
+pub fn conf_files(outer: &str, name: &str) -> Result<Vec<String>, (String, String)> {
     if name.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
         return Err((
             format!("empty configuration directory name: \"{name}\""),
@@ -400,7 +400,7 @@ fn next_token(line: &[u8], at: &mut usize) -> Option<(String, bool, bool)> {
 }
 
 /// `AbsoluteConfigLocation`: a path relative to the directory of the file that names it.
-pub(crate) fn absolute_location(location: &str, calling: Option<&str>) -> String {
+pub fn absolute_location(location: &str, calling: Option<&str>) -> String {
     let path = Path::new(location);
     if path.is_absolute() {
         return location.to_owned();
@@ -410,7 +410,7 @@ pub(crate) fn absolute_location(location: &str, calling: Option<&str>) -> String
 }
 
 /// `canonicalize_path`, which works on the text and does not follow links.
-pub(crate) fn canonical(path: &Path) -> String {
+pub fn canonical(path: &Path) -> String {
     let mut parts: Vec<&str> = Vec::new();
     let absolute = path.is_absolute();
     let mut ups = 0;
@@ -447,7 +447,7 @@ fn tokenize(path: &str, log: &mut Vec<String>) -> Option<Vec<TokenLine>> {
 
 /// The kind of connection of a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
+pub enum Kind {
     Local,
     Host,
     HostSsl,
@@ -471,7 +471,7 @@ enum Address {
 
 /// The authentication method of a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Method {
+pub enum Method {
     Trust,
     Reject,
     Ident,
@@ -485,7 +485,7 @@ pub(crate) enum Method {
 
 impl Method {
     /// `auth_failed`: the text of the error after a failed authentication, and its SQLSTATE.
-    pub(crate) fn failed(self, user: &str) -> (&'static str, String) {
+    pub fn failed(self, user: &str) -> (&'static str, String) {
         match self {
             Method::Reject => {
                 ("28000", format!("authentication failed for user \"{user}\": host rejected"))
@@ -510,7 +510,7 @@ impl Method {
 
 /// The `clientcert` option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ClientCert {
+pub enum ClientCert {
     Off,
     VerifyCa,
     VerifyFull,
@@ -518,25 +518,25 @@ pub(crate) enum ClientCert {
 
 /// The `clientname` option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ClientName {
+pub enum ClientName {
     Cn,
     Dn,
 }
 
 /// One line of `pg_hba.conf`, `HbaLine`.
 #[derive(Debug, Clone)]
-pub(crate) struct HbaLine {
-    pub(crate) file: String,
-    pub(crate) number: usize,
-    pub(crate) raw: String,
-    pub(crate) kind: Kind,
+pub struct HbaLine {
+    pub file: String,
+    pub number: usize,
+    pub raw: String,
+    pub kind: Kind,
     databases: Vec<Token>,
     roles: Vec<Token>,
     address: Address,
-    pub(crate) method: Method,
-    pub(crate) map: Option<String>,
-    pub(crate) clientcert: ClientCert,
-    pub(crate) clientname: ClientName,
+    pub method: Method,
+    pub map: Option<String>,
+    pub clientcert: ClientCert,
+    pub clientname: ClientName,
 }
 
 /// The methods that only other builds of PostgreSQL have.
@@ -567,9 +567,9 @@ const OTHER_OPTIONS: [(&str, &str); 19] = [
 
 /// The settings of the server that the parse of a line needs.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ParseSettings {
+pub struct ParseSettings {
     /// `ssl` is on.
-    pub(crate) ssl: bool,
+    pub ssl: bool,
 }
 
 /// `parse_hba_line`. An error goes to `log` and gives `None`.
@@ -1087,18 +1087,18 @@ enum Resolved {
 
 /// A connection that wants to log in.
 #[derive(Debug)]
-pub(crate) struct Client<'a> {
+pub struct Client<'a> {
     /// The address of the client, `None` on a Unix socket.
-    pub(crate) address: Option<IpAddr>,
+    pub address: Option<IpAddr>,
     /// The connection uses TLS.
-    pub(crate) ssl: bool,
-    pub(crate) user: &'a str,
-    pub(crate) database: &'a str,
+    pub ssl: bool,
+    pub user: &'a str,
+    pub database: &'a str,
     resolved: RefCell<Resolved>,
 }
 
 impl<'a> Client<'a> {
-    pub(crate) fn new(
+    pub fn new(
         address: Option<IpAddr>,
         ssl: bool,
         user: &'a str,
@@ -1108,13 +1108,13 @@ impl<'a> Client<'a> {
     }
 
     /// The text for the host in an error: the address, or `[local]` on a Unix socket.
-    pub(crate) fn host(&self) -> String {
+    pub fn host(&self) -> String {
         self.address.map_or_else(|| "[local]".to_owned(), |ip| ip.to_string())
     }
 
     /// The `DETAIL` for the log of a connection that no line matched, from the host name
     /// lookups, `HOSTNAME_LOOKUP_DETAIL`.
-    pub(crate) fn lookup_detail(&self) -> Option<String> {
+    pub fn lookup_detail(&self) -> Option<String> {
         match &*self.resolved.borrow() {
             Resolved::Unknown => None,
             Resolved::Name(name, Some(true)) => {
@@ -1186,14 +1186,14 @@ fn lookup_text(error: &std::io::Error) -> String {
 
 /// The loaded `pg_hba.conf`.
 #[derive(Debug, Clone)]
-pub(crate) struct Hba {
-    pub(crate) lines: Vec<HbaLine>,
+pub struct Hba {
+    pub lines: Vec<HbaLine>,
 }
 
 impl Hba {
     /// `load_hba`. The messages for the log go to `log`. `None` means that the file has an error
     /// or no entry, and the caller adds the `FATAL` or keeps the old file.
-    pub(crate) fn load(path: &str, settings: ParseSettings, log: &mut Vec<String>) -> Option<Hba> {
+    pub fn load(path: &str, settings: ParseSettings, log: &mut Vec<String>) -> Option<Hba> {
         let lines = tokenize(path, log)?;
         let mut ok = true;
         let mut parsed = Vec::new();
@@ -1215,7 +1215,7 @@ impl Hba {
     }
 
     /// `check_hba`: the first line that matches the client, or `None` for the implicit reject.
-    pub(crate) fn find(&self, client: &Client<'_>, catalog: &Catalog) -> Option<&HbaLine> {
+    pub fn find(&self, client: &Client<'_>, catalog: &Catalog) -> Option<&HbaLine> {
         let oid = catalog.find(client.user).map(|role| role.oid);
         let mut interfaces_cache: Option<Vec<(IpAddr, IpAddr)>> = None;
         self.lines.iter().find(|line| {
@@ -1332,13 +1332,13 @@ struct IdentLine {
 
 /// The loaded `pg_ident.conf`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Ident {
+pub struct Ident {
     lines: Vec<IdentLine>,
 }
 
 impl Ident {
     /// `load_ident`. `None` means that the file has an error, which is in `log`.
-    pub(crate) fn load(path: &str, log: &mut Vec<String>) -> Option<Ident> {
+    pub fn load(path: &str, log: &mut Vec<String>) -> Option<Ident> {
         let lines = tokenize(path, log)?;
         let mut ok = true;
         let mut parsed = Vec::new();
@@ -1357,7 +1357,7 @@ impl Ident {
 
     /// `check_usermap`: the system user `system_user` may log in as `pg_user` with the map
     /// `map`. A failure writes the reason to the log.
-    pub(crate) fn check(
+    pub fn check(
         &self,
         map: Option<&str>,
         pg_user: &str,
@@ -1467,7 +1467,7 @@ fn parse_ident_line(line: &TokenLine, log: &mut Vec<String>) -> Option<IdentLine
 }
 
 /// The text of a sample file with each `@name@` put in place, as `initdb` writes it.
-pub(crate) fn fill_sample(sample: &str, values: &[(&str, &str)]) -> String {
+pub fn fill_sample(sample: &str, values: &[(&str, &str)]) -> String {
     let mut text = sample.to_owned();
     for (name, value) in values {
         text = text.replace(name, value);
@@ -1476,7 +1476,7 @@ pub(crate) fn fill_sample(sample: &str, values: &[(&str, &str)]) -> String {
 }
 
 /// The name of the system user with the ID `uid`, from `getpwuid_r`.
-pub(crate) fn system_user_name(uid: libc::uid_t) -> Option<String> {
+pub fn system_user_name(uid: libc::uid_t) -> Option<String> {
     let mut buf = vec![0 as libc::c_char; 16 << 10];
     // SAFETY: `passwd` and `buf` are valid for the whole call, and `found` is set by it.
     unsafe {
@@ -1493,7 +1493,7 @@ pub(crate) fn system_user_name(uid: libc::uid_t) -> Option<String> {
 
 /// The absolute path of a file in the configuration directory, as the names of `hba_file` and
 /// `ident_file` that PostgreSQL logs.
-pub(crate) fn config_path(data: &Path, file: &Path) -> PathBuf {
+pub fn config_path(data: &Path, file: &Path) -> PathBuf {
     let path = if file.is_absolute() { file.to_owned() } else { data.join(file) };
     let path = std::path::absolute(&path).unwrap_or(path);
     PathBuf::from(canonical(&path))

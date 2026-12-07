@@ -14,7 +14,7 @@ use std::sync::{Mutex, PoisonError};
 /// # Errors
 ///
 /// An error of `poll` other than `EINTR`, which only starts the wait again.
-pub(crate) fn readable<const N: usize>(fds: [RawFd; N]) -> io::Result<[bool; N]> {
+pub fn readable<const N: usize>(fds: [RawFd; N]) -> io::Result<[bool; N]> {
     let mut polled = fds.map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
     wait(&mut polled, -1)?;
     Ok(polled.map(ready))
@@ -26,7 +26,7 @@ pub(crate) fn readable<const N: usize>(fds: [RawFd; N]) -> io::Result<[bool; N]>
 /// # Errors
 ///
 /// An error of `poll` other than `EINTR`.
-pub(crate) fn readable_within<const N: usize>(
+pub fn readable_within<const N: usize>(
     fds: [RawFd; N],
     millis: i32,
 ) -> io::Result<Option<[bool; N]>> {
@@ -42,7 +42,7 @@ pub(crate) fn readable_within<const N: usize>(
 /// # Errors
 ///
 /// An error of `poll` other than `EINTR`.
-pub(crate) fn readable_any(fds: &[RawFd]) -> io::Result<Vec<bool>> {
+pub fn readable_any(fds: &[RawFd]) -> io::Result<Vec<bool>> {
     let mut polled: Vec<libc::pollfd> =
         fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
     wait(&mut polled, -1)?;
@@ -76,7 +76,7 @@ fn ready(polled: libc::pollfd) -> bool {
 ///
 /// It does nothing on a system other than Linux and macOS.
 #[inline(never)]
-pub(crate) fn trim_stack() {
+pub fn trim_stack() {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let Some(low) = stack_low() else { return };
@@ -152,7 +152,7 @@ fn stack_low() -> Option<usize> {
 ///
 /// When the system has no random source, which is not a state in which the server can make a
 /// cancel key that is safe.
-pub(crate) fn random<const N: usize>() -> [u8; N] {
+pub fn random<const N: usize>() -> [u8; N] {
     static POOL: Mutex<Pool> = Mutex::new(Pool { left: 0, bytes: [0; POOL_LEN] });
     let mut buf = [0u8; N];
     if N > POOL_LEN {

@@ -44,14 +44,14 @@ use extended::Extended;
 use setting::Command;
 use zone::Zone;
 
-use crate::conf;
-use crate::db_role_settings;
-use crate::poll;
-use crate::roles::{Catalog, Roles};
-use crate::server::{Defaults, Refusal, Shared, log};
-use crate::stream::Stream;
-use crate::tls::{self, Tls};
-use crate::x509;
+use brew_server::conf;
+use brew_server::db_role_settings;
+use brew_server::poll;
+use brew_server::roles::{Catalog, Roles};
+use brew_server::server::{Defaults, Refusal, Shared, log};
+use brew_server::stream::Stream;
+use brew_server::tls::{self, Tls};
+use brew_server::x509;
 
 /// The size of the output at which the session writes it to the socket before the end of the
 /// result, the size of the send buffer of PostgreSQL.
@@ -69,10 +69,6 @@ const FIRST_READ: usize = 1 << 10;
 /// The largest size of a read from the socket. A read that fills all the space it had makes the
 /// next read twice as large, up to this size.
 const READ_SIZE: usize = 16 << 10;
-
-/// The version that `server_version` gives. `libpq` and the drivers read the number before the
-/// space, so they see version 19.0.
-const SERVER_VERSION: &str = concat!("19.0 (brew ", env!("CARGO_PKG_VERSION"), ")");
 
 /// The text of `version()`, in the shape of `PG_VERSION_STR`. SQLAlchemy and DBeaver parse it.
 const VERSION: &str = concat!(
@@ -555,50 +551,6 @@ fn current_user(guc: &Settings, catalog: &Catalog, login: u32) -> u32 {
 /// of the files, then the values of the command line. The values that depend on the session,
 /// which are the user and whether it is a superuser and uses TLS, come later in
 /// `session_settings`.
-pub(crate) fn base_settings(
-    file: &[(String, String)],
-    args: &[(String, String)],
-    paths: &[(&'static str, String)],
-) -> Settings {
-    let mut settings = Settings::new(false);
-    let internal = [
-        ("server_version", SERVER_VERSION),
-        ("server_encoding", "UTF8"),
-        ("client_encoding", "UTF8"),
-        ("TimeZone", "UTC"),
-        ("log_timezone", "UTC"),
-        ("lc_messages", "C"),
-        ("lc_monetary", "C"),
-        ("lc_numeric", "C"),
-        ("lc_time", "C"),
-        // The values that PostgreSQL works out at startup or that initdb writes.
-        ("max_stack_depth", "2MB"),
-        ("timezone_abbreviations", "Default"),
-        ("default_text_search_config", "pg_catalog.english"),
-        ("huge_pages_status", "off"),
-        ("io_max_concurrency", "64"),
-        ("wal_buffers", "4MB"),
-        ("commit_timestamp_buffers", "256kB"),
-        ("subtransaction_buffers", "256kB"),
-        ("transaction_buffers", "256kB"),
-        ("ssl_library", "rustls"),
-    ];
-    for (name, value) in internal {
-        settings.set_internal(name, value).expect("a value that the server owns is valid");
-    }
-    conf::start_session(&mut settings, file);
-    // The server checked the values of the command line when it started.
-    for (name, value) in args {
-        let _ = settings.set_argument(name, value);
-    }
-    for (name, value) in paths {
-        let _ = settings.set_argument(name, value);
-    }
-    // Each session shares these slots and holds only the ones it changes.
-    settings.share();
-    settings
-}
-
 /// The `FATAL` error for an error of a setting at startup.
 fn refusal(error: &brew::Error) -> Refusal {
     let state = error.reported_state();

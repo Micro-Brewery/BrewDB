@@ -291,9 +291,17 @@ dependencies = [
 name = "brew-protocol-pg"
 version = "0.10.16"
 dependencies = [
+ "brew",
  "brew-common",
+ "brew-functions",
+ "brew-pgtypes",
  "brew-pgwire",
  "brew-server",
+ "chrono",
+ "libc",
+ "memchr",
+ "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]
@@ -304,11 +312,8 @@ dependencies = [
  "brew",
  "brew-common",
  "brew-functions",
- "brew-pgtypes",
  "brew-pgwire",
- "chrono",
  "libc",
- "memchr",
  "ring",
  "rustls",
  "rustls-pki-types",

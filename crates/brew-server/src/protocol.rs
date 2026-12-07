@@ -10,6 +10,9 @@ use std::sync::Arc;
 
 use brew_common::Result;
 
+use crate::server::Shared;
+use crate::stream::Stream;
+
 /// Metadata describing one accepted client network connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionInfo {
@@ -61,4 +64,107 @@ pub trait ProtocolHandler: Debug + Send + Sync {
         stream: Box<dyn ConnectionStream>,
         context: ProtocolContext,
     ) -> Result<()>;
+
+    /// Drives one accepted server socket with direct access to shared server runtime state
+    /// (listeners, TLS upgrade, HBA/role catalogs, session registry, and wake-pipe polling).
+    ///
+    /// Protocol plugins that only need a byte stream and [`ServerHost`] inherit this default
+    /// implementation forwarding into [`Self::handle_connection`].
+    ///
+    /// # Errors
+    /// Returns an error if the protocol handler fails unrecoverably.
+    fn handle_session(&self, shared: &Arc<Shared>, stream: Stream) -> Result<()> {
+        let connection = connection_info(&stream);
+        let context = ProtocolContext { host: Arc::clone(shared) as Arc<dyn ServerHost>, connection };
+        self.handle_connection(Box::new(stream), context)
+    }
+}
+
+fn connection_info(stream: &Stream) -> ConnectionInfo {
+    match stream {
+        Stream::Tcp(sock) => ConnectionInfo {
+            peer_addr: sock
+                .peer_addr()
+                .map_or_else(|_| "tcp".to_owned(), |addr| addr.to_string()),
+            is_tls: false,
+            database: None,
+        },
+        Stream::Unix(_) => ConnectionInfo {
+            peer_addr: "unix".to_owned(),
+            is_tls: false,
+            database: None,
+        },
+        Stream::Tls(tls) => ConnectionInfo {
+            peer_addr: tls
+                .sock
+                .peer_addr()
+                .map_or_else(|_| "tls".to_owned(), |addr| addr.to_string()),
+            is_tls: true,
+            database: None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{Config, Init, Server, Shutdown, init};
+
+    #[derive(Debug)]
+    struct CustomEchoProtocol;
+
+    impl ProtocolHandler for CustomEchoProtocol {
+        fn name(&self) -> &'static str {
+            "custom-echo"
+        }
+
+        fn default_port(&self) -> u16 {
+            0
+        }
+
+        fn handle_connection(
+            &self,
+            mut stream: Box<dyn ConnectionStream>,
+            context: ProtocolContext,
+        ) -> Result<()> {
+            let mut dbs = context.host.database_names();
+            dbs.sort();
+            let reply = format!("{}|{}\n", context.connection.peer_addr, dbs.join(","));
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn custom_protocol_handler_serves_connections_through_server_host() {
+        let root =
+            std::env::temp_dir().join(format!("brew-server-custom-proto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sock")).expect("create sock dir");
+        init(&root.join("data"), &Init::new("admin")).expect("init data dir");
+        let mut config = Config::new(root.join("data"));
+        config.port = 0;
+        config.listen_addresses.clear();
+        config.unix_socket_directories = root.join("sock").display().to_string();
+
+        let handler = Arc::new(CustomEchoProtocol);
+        let server = Server::start(config, Arc::clone(&handler) as Arc<dyn ProtocolHandler>)
+            .expect("start server");
+        let (server_end, mut client) = UnixStream::pair().expect("unix socket pair");
+        handler
+            .handle_session(server.shared(), Stream::Unix(server_end))
+            .expect("handle session");
+        let mut line = String::new();
+        client.read_to_string(&mut line).expect("read reply");
+        assert_eq!(line, "unix|postgres,template0,template1\n");
+
+        server.request(Shutdown::Fast);
+        server.stop().expect("stop server");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

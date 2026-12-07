@@ -1,16 +1,23 @@
-//! PostgreSQL network protocol handler plugin for [`brew_server::protocol::ProtocolHandler`].
+//! PostgreSQL network protocol handler plugin for [`brew_server::ProtocolHandler`].
 //!
-//! During `codex/arch-v2`, this crate establishes the protocol plugin boundary so `brew-server`
-//! becomes protocol-agnostic while PostgreSQL session state, HBA rules, and extended query
-//! handling migrate here in Phase 5 alongside `brew-pgwire`.
+//! Owns the PostgreSQL wire-protocol session state machine, authentication flows, simple and
+//! extended query protocols, `COPY`, cursors, prepared statements, and `SET`/`RESET`/`SHOW`
+//! session commands, plugging into the protocol-agnostic [`brew_server::Server`].
 
-#![forbid(unsafe_code)]
 #![cfg(unix)]
+
+mod session;
+
+use std::sync::Arc;
 
 use brew_common::{Error, Result};
 use brew_server::protocol::{ConnectionStream, ProtocolContext, ProtocolHandler};
+use brew_server::server::Shared;
+use brew_server::stream::Stream;
 
-/// PostgreSQL wire-protocol handler registered on `brew-server`.
+pub use brew_server::{Config, Init, Server, Shutdown, init, os_user};
+
+/// PostgreSQL wire-protocol handler registered on [`brew_server::Server`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PostgresProtocolHandler;
 
@@ -37,9 +44,23 @@ impl ProtocolHandler for PostgresProtocolHandler {
         _context: ProtocolContext,
     ) -> Result<()> {
         Err(Error::not_implemented(
-            "PostgreSQL session handler migrates from brew-server into brew-protocol-pg in Phase 5",
+            "PostgreSQL protocol requires a native Unix/TCP/TLS server session via handle_session",
         ))
     }
+
+    fn handle_session(&self, shared: &Arc<Shared>, stream: Stream) -> Result<()> {
+        session::run(shared, stream);
+        Ok(())
+    }
+}
+
+/// Starts a [`Server`] serving the PostgreSQL wire protocol using [`PostgresProtocolHandler`].
+///
+/// # Errors
+/// Returns an error if the configuration, data directory, listeners, or authentication files fail
+/// to initialize.
+pub fn start(config: Config) -> std::result::Result<Server, String> {
+    Server::start(config, Arc::new(PostgresProtocolHandler::new()))
 }
 
 #[cfg(test)]

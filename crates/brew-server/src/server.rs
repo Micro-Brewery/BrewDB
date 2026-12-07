@@ -30,8 +30,8 @@ use crate::databases::{self, Catalog, Databases, Row};
 use crate::db_role_settings::DbRoleSettings;
 use crate::hba::{self, Hba, Ident, ParseSettings};
 use crate::poll;
+use crate::protocol::{ProtocolHandler, ServerHost};
 use crate::roles::{self, Role, Roles};
-use crate::session;
 use crate::stream::Stream;
 use crate::tls::{self, Tls};
 
@@ -60,7 +60,7 @@ const THREAD_WAIT: Duration = Duration::from_secs(30);
 /// Writes one message to the log, which is the standard error, in the format of PostgreSQL. The
 /// message can hold `DETAIL`, `HINT` and `CONTEXT` lines, and each other line after the first
 /// starts with a tab, as PostgreSQL writes a message of more than one line.
-pub(crate) fn log(level: &str, message: &str) {
+pub fn log(level: &str, message: &str) {
     let mut out = format!("{level}:  ");
     for (at, line) in message.split('\n').enumerate() {
         if at > 0 {
@@ -90,12 +90,12 @@ pub struct Server {
 
 /// One session in the registry.
 #[derive(Debug)]
-pub(crate) struct Entry {
+pub struct Entry {
     /// The key, from the end of the startup. A session that has no key yet does not count against
     /// `max_connections` and cannot be canceled.
-    pub(crate) key: Option<CancelKey>,
+    pub key: Option<CancelKey>,
     /// The connection to the database, which a cancel request interrupts.
-    pub(crate) connection: Option<Connection>,
+    pub connection: Option<Connection>,
     /// The write end of the wake pipe of the session.
     wake: UnixStream,
     /// A second handle on the socket of the client, which a stop shuts down when the session does
@@ -111,7 +111,7 @@ pub(crate) struct Entry {
 
 /// The sessions by process ID.
 #[derive(Debug)]
-pub(crate) struct Sessions {
+pub struct Sessions {
     next: i32,
     map: HashMap<i32, Entry>,
     /// The databases that a statement copies, renames or drops. A new session on one of them
@@ -121,22 +121,22 @@ pub(crate) struct Sessions {
 
 /// The values of the configuration files and of the command line that a session starts with.
 #[derive(Debug)]
-pub(crate) struct Defaults {
+pub struct Defaults {
     /// The items of the files that the server took, in the order of the files.
-    pub(crate) file: Vec<(String, String)>,
+    pub file: Vec<(String, String)>,
     /// The values that the server owns, the values of the files, the parameters of the command
     /// line, and `data_directory`, `config_file`, `hba_file` and `ident_file`, as one set of
     /// values. Each session starts from a copy of it, so a new session does not read the files
     /// and the parameters again.
-    pub(crate) base: guc::Settings,
+    pub base: guc::Settings,
     /// True when the files or the command line give `ssl`. Then the session keeps that value and
     /// does not show whether its own connection uses TLS.
-    pub(crate) ssl_given: bool,
+    pub ssl_given: bool,
 }
 
 /// The state that the acceptor and all sessions share.
 #[derive(Debug)]
-pub(crate) struct Shared {
+pub struct Shared {
     /// The configuration that the caller gave, under the values of the files.
     base: Config,
     /// The configuration with the values of the files, which a reload changes.
@@ -147,16 +147,16 @@ pub(crate) struct Shared {
     /// The TLS configuration, when `ssl` is on.
     tls: Mutex<Option<Arc<Tls>>>,
     /// The nonce of the cluster that makes the mock SCRAM secret of a role with no secret.
-    pub(crate) mock_nonce: [u8; MOCK_NONCE_LEN],
+    pub mock_nonce: [u8; MOCK_NONCE_LEN],
     hba: Mutex<Arc<Hba>>,
     ident: Mutex<Arc<Ident>>,
     /// The roles of the cluster.
-    pub(crate) roles: Arc<Roles>,
+    pub roles: Arc<Roles>,
     /// The databases of the cluster.
-    pub(crate) databases: Databases,
-    pub(crate) advisory: Arc<brew_common::advisory::Locks>,
+    pub databases: Databases,
+    pub advisory: Arc<brew_common::advisory::Locks>,
     /// The values that `ALTER DATABASE SET` and `ALTER ROLE SET` keep.
-    pub(crate) db_role_settings: DbRoleSettings,
+    pub db_role_settings: DbRoleSettings,
     /// The open databases by OID. The lock goes after the lock of the sessions and after the lock
     /// of the databases.
     open: Mutex<HashMap<u32, Arc<Database>>>,
@@ -167,8 +167,33 @@ pub(crate) struct Shared {
     /// The session threads that wait for a new connection, each with a number and the sender of
     /// its connection. The newest one is last.
     waiting: Mutex<Waiting>,
+    /// The protocol handler driving accepted client connections.
+    handler: Arc<dyn ProtocolHandler>,
     /// The shutdown in progress, as a [`Shutdown`] number, or 0 when the server runs.
     shutdown: AtomicU8,
+}
+
+impl ServerHost for Shared {
+    fn database_names(&self) -> Vec<String> {
+        self.databases.snapshot().rows.iter().map(|row| row.name.clone()).collect()
+    }
+
+    fn cancel_query(&self, process_id: i32, secret_key: i32) -> bool {
+        let key = secret_key.to_be_bytes();
+        let cancel = Cancel { pid: process_id, key: &key };
+        let sessions = lock(&self.sessions);
+        match cancel_target(&cancel, |pid| sessions.map.get(&pid).and_then(|entry| entry.key)) {
+            Ok(pid) => {
+                if let Some(connection) = sessions.map.get(&pid).and_then(|e| e.connection.as_ref())
+                {
+                    connection.interrupt();
+                    return true;
+                }
+                false
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 /// The shutdown modes of PostgreSQL, in the order in which a later request takes over an earlier
@@ -186,7 +211,7 @@ pub enum Shutdown {
 }
 
 /// A reason why a session cannot start, with the SQLSTATE and the text of PostgreSQL.
-pub(crate) type Refusal = (&'static str, String);
+pub type Refusal = (&'static str, String);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -194,17 +219,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Shared {
     /// The configuration of the server now.
-    pub(crate) fn config(&self) -> Arc<Config> {
+    pub fn config(&self) -> Arc<Config> {
         lock(&self.config).clone()
     }
 
     /// The TLS configuration that new connections use.
-    pub(crate) fn tls(&self) -> Option<Arc<Tls>> {
+    pub fn tls(&self) -> Option<Arc<Tls>> {
         lock(&self.tls).clone()
     }
 
     /// The values that new sessions start with, and that sessions take after a reload.
-    pub(crate) fn defaults(&self) -> Arc<Defaults> {
+    pub fn defaults(&self) -> Arc<Defaults> {
         lock(&self.defaults).clone()
     }
 
@@ -258,27 +283,27 @@ impl Shared {
     }
 
     /// The `pg_hba.conf` that new connections use.
-    pub(crate) fn hba(&self) -> Arc<Hba> {
+    pub fn hba(&self) -> Arc<Hba> {
         lock(&self.hba).clone()
     }
 
     /// The `pg_ident.conf` that new connections use.
-    pub(crate) fn ident(&self) -> Arc<Ident> {
+    pub fn ident(&self) -> Arc<Ident> {
         lock(&self.ident).clone()
     }
 
     /// True after a fast or an immediate shutdown started, which ends each session.
-    pub(crate) fn stopping(&self) -> bool {
+    pub fn stopping(&self) -> bool {
         self.shutdown.load(Ordering::Acquire) >= Shutdown::Fast as u8
     }
 
     /// True after a shutdown of any mode started, which refuses new sessions.
-    pub(crate) fn refusing(&self) -> bool {
+    pub fn refusing(&self) -> bool {
         self.shutdown.load(Ordering::Acquire) >= Shutdown::Smart as u8
     }
 
     /// True after an immediate shutdown started.
-    pub(crate) fn immediate(&self) -> bool {
+    pub fn immediate(&self) -> bool {
         self.shutdown.load(Ordering::Acquire) == Shutdown::Immediate as u8
     }
 
@@ -310,7 +335,7 @@ impl Shared {
 
     /// Adds a session that has just connected, and gives its process ID. `wake` is the write end
     /// of its wake pipe.
-    pub(crate) fn register(&self, wake: UnixStream, stream: Option<Stream>) -> i32 {
+    pub fn register(&self, wake: UnixStream, stream: Option<Stream>) -> i32 {
         let mut sessions = lock(&self.sessions);
         let mut pid = sessions.next;
         while sessions.map.contains_key(&pid) {
@@ -334,7 +359,7 @@ impl Shared {
 
     /// Gives the session its cancel key at the end of the startup, unless `max_connections`
     /// sessions already have one.
-    pub(crate) fn admit(&self, pid: i32, protocol: u32) -> Result<CancelKey, Refusal> {
+    pub fn admit(&self, pid: i32, protocol: u32) -> Result<CancelKey, Refusal> {
         let mut sessions = lock(&self.sessions);
         let started = sessions.map.values().filter(|entry| entry.key.is_some()).count();
         if started >= self.config().max_connections {
@@ -349,7 +374,7 @@ impl Shared {
 
     /// The checks of `InitializeSessionUserId` on the role of a new session: the role exists, it
     /// can log in, and it has fewer sessions than its connection limit. A superuser has no limit.
-    pub(crate) fn login(&self, pid: i32, user: &str) -> Result<Role, Refusal> {
+    pub fn login(&self, pid: i32, user: &str) -> Result<Role, Refusal> {
         let catalog = self.roles.snapshot();
         let Some(role) = catalog.find(user) else {
             return Err(("28000", format!("role \"{user}\" does not exist")));
@@ -371,20 +396,20 @@ impl Shared {
     }
 
     /// Keeps a handle on the connection of a session, for cancel requests.
-    pub(crate) fn attach(&self, pid: i32, connection: Connection) {
+    pub fn attach(&self, pid: i32, connection: Connection) {
         if let Some(entry) = lock(&self.sessions).map.get_mut(&pid) {
             entry.connection = Some(connection);
         }
     }
 
     /// Removes a session that ended.
-    pub(crate) fn unregister(&self, pid: i32) {
+    pub fn unregister(&self, pid: i32) {
         lock(&self.sessions).map.remove(&pid);
     }
 
     /// Acts on a `CancelRequest`. The client gets no answer in any case, so a request that cancels
     /// nothing only writes a line to the log.
-    pub(crate) fn cancel(&self, cancel: &Cancel<'_>) {
+    pub fn cancel(&self, cancel: &Cancel<'_>) {
         let sessions = lock(&self.sessions);
         match cancel_target(cancel, |pid| sessions.map.get(&pid).and_then(|entry| entry.key)) {
             Ok(pid) => {
@@ -401,7 +426,7 @@ impl Shared {
     /// session: the database exists, it takes connections, and it has fewer sessions than its
     /// connection limit. A superuser has no limit. Gives the OID of the database and the database,
     /// which is open once for the whole server.
-    pub(crate) fn connect(
+    pub fn connect(
         &self,
         pid: i32,
         name: &str,
@@ -508,18 +533,18 @@ impl Shared {
     }
 
     /// Lets one statement on the databases run at a time.
-    pub(crate) fn ddl(&self) -> MutexGuard<'_, ()> {
+    pub fn ddl(&self) -> MutexGuard<'_, ()> {
         lock(&self.ddl)
     }
 
     /// Stops new sessions on the database until the guard goes.
-    pub(crate) fn hold(&self, oid: u32) -> Hold<'_> {
+    pub fn hold(&self, oid: u32) -> Hold<'_> {
         lock(&self.sessions).held.insert(oid);
         Hold { shared: self, oid }
     }
 
     /// The roles of the other sessions on the database.
-    pub(crate) fn others(&self, oid: u32, me: i32) -> Vec<u32> {
+    pub fn others(&self, oid: u32, me: i32) -> Vec<u32> {
         let sessions = lock(&self.sessions);
         sessions
             .map
@@ -531,7 +556,7 @@ impl Shared {
 
     /// The number of other sessions on the database. When there are some, it waits up to five
     /// seconds for them to end, as `CountOtherDBBackends` does.
-    pub(crate) fn wait_others(&self, oid: u32, me: i32) -> usize {
+    pub fn wait_others(&self, oid: u32, me: i32) -> usize {
         let count = || {
             let sessions = lock(&self.sessions);
             sessions
@@ -551,7 +576,7 @@ impl Shared {
     }
 
     /// Ends the other sessions on the database, as `TerminateOtherDBBackends` does.
-    pub(crate) fn terminate(&self, oid: u32, me: i32) {
+    pub fn terminate(&self, oid: u32, me: i32) {
         let mut sessions = lock(&self.sessions);
         for (_, entry) in sessions
             .map
@@ -567,19 +592,19 @@ impl Shared {
     }
 
     /// True after another session ended this session.
-    pub(crate) fn terminating(&self, pid: i32) -> bool {
+    pub fn terminating(&self, pid: i32) -> bool {
         lock(&self.sessions).map.get(&pid).is_some_and(|entry| entry.terminate)
     }
 
     /// True when a file of a database with this OID exists, which a new database cannot take.
-    pub(crate) fn file_conflict(&self, oid: u32) -> bool {
+    pub fn file_conflict(&self, oid: u32) -> bool {
         let path = databases::path(&self.config().data, oid);
         path.exists() || databases::journal(&path).exists()
     }
 
     /// Copies the database `from` to a new file for the database `to`. The copy has all the
     /// changes up to now, because the copy writes the open database to its file first.
-    pub(crate) fn copy_database(&self, from: u32, to: u32) -> Result<(), String> {
+    pub fn copy_database(&self, from: u32, to: u32) -> Result<(), String> {
         let data = self.config().data.clone();
         let source = databases::path(&data, from);
         let target = databases::path(&data, to);
@@ -602,7 +627,7 @@ impl Shared {
     }
 
     /// Removes the files of a database that is no more in the catalog.
-    pub(crate) fn remove_database(&self, oid: u32) -> Result<(), String> {
+    pub fn remove_database(&self, oid: u32) -> Result<(), String> {
         let database = lock(&self.open).remove(&oid);
         drop(database);
         let file = databases::path(&self.config().data, oid);
@@ -620,7 +645,8 @@ impl Shared {
 }
 
 /// A database that new sessions wait for, from [`Shared::hold`].
-pub(crate) struct Hold<'a> {
+#[derive(Debug)]
+pub struct Hold<'a> {
     shared: &'a Shared,
     oid: u32,
 }
@@ -678,7 +704,7 @@ fn defaults(config: &Config, state: &conf::State) -> Defaults {
         ("hba_file", hba),
         ("ident_file", ident),
     ];
-    let base = session::base_settings(&file, &args, &paths);
+    let base = conf::base_settings(&file, &args, &paths);
     let ssl_given = file.iter().chain(&args).any(|(name, _)| name.eq_ignore_ascii_case("ssl"));
     Defaults { file, base, ssl_given }
 }
@@ -969,7 +995,7 @@ impl Server {
     /// A configuration file that is missing or has errors, a data directory that is not there or
     /// that another server uses, an address or a socket that the server cannot bind, or no
     /// listener at all.
-    pub fn start(base: Config) -> Result<Server, String> {
+    pub fn start(base: Config, handler: Arc<dyn ProtocolHandler>) -> Result<Server, String> {
         let mut state = conf::State::new(&base.data, &base.args);
         let mut lines = Vec::new();
         let started = state.start(&mut lines);
@@ -1034,6 +1060,7 @@ impl Server {
             }),
             threads: Mutex::new(Vec::new()),
             waiting: Mutex::new(Waiting::default()),
+            handler,
             shutdown: AtomicU8::new(0),
         });
         let acceptor = {
@@ -1139,6 +1166,12 @@ impl Server {
             return Err("no socket created for listening".to_owned());
         }
         Ok((listeners, addresses, sockets))
+    }
+
+    /// Returns the shared server host state.
+    #[must_use]
+    pub fn shared(&self) -> &Arc<Shared> {
+        &self.shared
     }
 
     /// The TCP addresses that the server listens on, with the port that it uses.
@@ -1329,7 +1362,9 @@ fn spawn(shared: &Arc<Shared>, stream: Stream) {
 fn serve(shared: &Arc<Shared>, stream: Stream) {
     let mut stream = stream;
     loop {
-        session::run(shared, stream);
+        if let Err(err) = shared.handler.handle_session(shared, stream) {
+            log("LOG", &format!("{} protocol handler error: {err}", shared.handler.name()));
+        }
         let (give, take) = mpsc::sync_channel(1);
         let number = {
             let mut waiting = lock(&shared.waiting);

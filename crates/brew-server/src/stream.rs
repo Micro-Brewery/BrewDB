@@ -9,7 +9,7 @@ use crate::tls::TlsStream;
 
 /// The socket of one client.
 #[derive(Debug)]
-pub(crate) enum Stream {
+pub enum Stream {
     Tcp(TcpStream),
     Unix(UnixStream),
     Tls(Box<TlsStream>),
@@ -18,7 +18,7 @@ pub(crate) enum Stream {
 impl Stream {
     /// A second handle on the same socket, so that the server can shut it down from another
     /// thread.
-    pub(crate) fn try_clone(&self) -> io::Result<Stream> {
+    pub fn try_clone(&self) -> io::Result<Stream> {
         Ok(match self {
             Stream::Tcp(s) => Stream::Tcp(s.try_clone()?),
             Stream::Unix(s) => Stream::Unix(s.try_clone()?),
@@ -28,7 +28,7 @@ impl Stream {
 
     /// True when a read gives bytes or the end without a wait on the socket: TLS can hold
     /// plaintext that it decrypted from the last read, which `poll(2)` does not see.
-    pub(crate) fn buffered(&mut self) -> bool {
+    pub fn buffered(&mut self) -> bool {
         match self {
             Stream::Tls(s) => match s.conn.process_new_packets() {
                 Ok(state) => state.plaintext_bytes_to_read() > 0 || state.peer_has_closed(),
@@ -40,7 +40,7 @@ impl Stream {
     }
 
     /// Ends both directions, which wakes a thread that waits on the socket.
-    pub(crate) fn shutdown(&self) {
+    pub fn shutdown(&self) {
         // The socket can already be closed by the client, and then there is nothing to do.
         let _ = match self {
             Stream::Tcp(s) => s.shutdown(Shutdown::Both),

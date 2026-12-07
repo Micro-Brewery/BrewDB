@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 #[cfg(unix)]
-use brew_server::{Config, Init, Server, Shutdown, init};
+use brew_protocol_pg::{Config, Init, Shutdown, init, os_user, start};
 
 /// The server waits with `poll(2)` and listens on Unix sockets, so it is built for Unix only. On
 /// any other system the binary says so and stops.
@@ -101,7 +101,7 @@ fn init_args(args: &[String]) -> Result<(PathBuf, Init), String> {
     let data = data
         .or_else(|| std::env::var_os("PGDATA").map(PathBuf::from))
         .ok_or_else(|| "no data directory specified".to_owned())?;
-    options.superuser = superuser.unwrap_or_else(brew_server::os_user);
+    options.superuser = superuser.unwrap_or_else(os_user);
     if options.superuser.is_empty() {
         return Err("superuser name must not be empty".to_owned());
     }
@@ -141,7 +141,7 @@ fn run(args: &[String]) -> ExitCode {
         // SAFETY: the default action is valid for each of these signals, and they are blocked.
         unsafe { libc::signal(signal, libc::SIG_DFL) };
     }
-    let server = match Server::start(config) {
+    let server = match start(config) {
         Ok(server) => server,
         // PostgreSQL checks the configuration file before its log starts, so that error has the
         // name of the program and not a level.

@@ -13,9 +13,9 @@ use brew_pgwire::{CommandTag, OutBuf, PasswordType, md5_encrypt, verify_password
 
 use super::setting::{self, Clause, Keep, Token, spanned};
 use super::{Failure, Severity};
-use crate::crypto::Provider;
-use crate::db_role_settings::DbRoleSettings;
-use crate::roles::{BOOTSTRAP_SUPERUSER, Catalog, Member, Role, Roles, scram};
+use brew_server::crypto::Provider;
+use brew_server::db_role_settings::DbRoleSettings;
+use brew_server::roles::{BOOTSTRAP_SUPERUSER, Catalog, Member, Role, Roles, scram};
 
 /// The longest name, `NAMEDATALEN - 1`. The scanner cuts a longer name.
 const NAME_LIMIT: usize = 63;
@@ -606,7 +606,7 @@ pub(in crate::session) struct Context<'a> {
     pub(in crate::session) guc: &'a Settings,
     pub(in crate::session) datetime: DateTimeInput<'a>,
     /// The databases, for the owners that `DROP ROLE` checks.
-    pub(in crate::session) databases: &'a crate::databases::Catalog,
+    pub(in crate::session) databases: &'a brew_server::databases::Catalog,
     /// The values that `ALTER ROLE SET` keeps.
     pub(in crate::session) settings: &'a DbRoleSettings,
 }

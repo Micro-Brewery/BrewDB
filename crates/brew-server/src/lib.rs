@@ -1,37 +1,31 @@
-//! `brew-server`: a server that speaks the PostgreSQL protocol in front of brew databases.
+//! `brew-server`: protocol-agnostic database server host.
 //!
-//! The server listens on TCP and on Unix sockets with the names and the defaults of PostgreSQL,
-//! and runs each session on a thread of its own. The thread waits with `poll(2)` on the socket of
-//! the client and on a wake pipe, so another thread can stop the session at any time. The codec
-//! of the protocol is `brew-pgwire`, the format of the values is `brew-pgtypes`, and the queries
-//! run in `brew`.
-//!
-//! A data directory holds one brew file for each database in `base/`. `brew-server init` makes
-//! the directory with the databases `postgres`, `template1` and `template0`, as `initdb` does.
-//!
-//! Document 05 of the PostgreSQL compatibility notes is the plan for this crate.
+//! Owns TCP and Unix domain socket listeners, session thread pooling, `poll(2)` wake pipes,
+//! TLS/X509 termination, HBA/role/database catalogs, cooperative cancellation, and pluggable
+//! [`protocol::ProtocolHandler`] dispatch. Concrete wire protocols (such as PostgreSQL in
+//! `brew-protocol-pg`) implement [`protocol::ProtocolHandler`] and plug into [`Server::start`].
 //!
 //! The crate is empty on a system that is not Unix, because it waits with `poll(2)` and listens on
 //! Unix sockets.
 
 #![cfg(unix)]
 
-mod conf;
-mod config;
-mod crypto;
-mod databases;
-mod db_role_settings;
-mod hba;
-mod locale;
-mod poll;
+pub mod conf;
+pub mod config;
+pub mod crypto;
+pub mod databases;
+pub mod db_role_settings;
+pub mod hba;
+pub mod locale;
+pub mod poll;
 pub mod protocol;
-mod roles;
-mod server;
-mod session;
-mod stream;
-mod tls;
-mod x509;
+pub mod roles;
+pub mod server;
+pub mod stream;
+pub mod tls;
+pub mod x509;
 
 pub use config::Config;
+pub use protocol::{ConnectionInfo, ConnectionStream, ProtocolContext, ProtocolHandler, ServerHost};
 pub use roles::os_user;
 pub use server::{Init, Server, Shutdown, init};

@@ -11,8 +11,8 @@ use brew_pgtypes::keywords::{Category, category};
 
 use super::role::{Invalid, Notices, failure, notice};
 use super::{Failure, Severity, database, role};
-use crate::db_role_settings::{DbRoleSettings, split};
-use crate::roles;
+use brew_server::db_role_settings::{DbRoleSettings, split};
+use brew_server::roles;
 
 /// A statement that the server runs on the settings of the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
