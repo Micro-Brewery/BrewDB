@@ -17,7 +17,7 @@ use std::path::Path;
 use crate::source::body_ends_at;
 
 /// The operators.
-const NODES: &str = "crates/brew-logical-planner/src/plan/mod.rs";
+const NODES: &str = "crates/brew-logical-planner/src/operators/mod.rs";
 
 /// Where each of them has to be answered for and tested.
 const RIDS: &str = "crates/brew-logical-planner/src/plan/rid.rs";
@@ -28,7 +28,7 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
     let mut variants = Vec::new();
     for (module, name) in exports(&nodes) {
         let implementation =
-            read(root, &format!("crates/brew-logical-planner/src/plan/{module}.rs"))?;
+            read(root, &format!("crates/brew-logical-planner/src/operators/{module}.rs"))?;
         if implements_operator(&implementation, &name) {
             variants.push(name);
         }
