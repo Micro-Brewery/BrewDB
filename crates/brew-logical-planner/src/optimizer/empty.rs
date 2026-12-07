@@ -169,7 +169,7 @@ fn empty(plan: &Plan, at: NodeRef) -> bool {
 /// A null predicate keeps nothing, the same as a false one. That is `WHERE`'s rule rather than
 /// `=`'s, and it is the difference between a `WHERE` and a `CHECK` constraint.
 fn never(plan: &Plan, predicate: ExprRef) -> bool {
-    let Expr::Constant(value) = *plan.expr(predicate) else {
+    let Expr::Constant(value) = plan.expr(predicate) else {
         return false;
     };
     let value = plan.value(value);

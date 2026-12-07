@@ -147,7 +147,7 @@ fn rejects(plan: &Plan, expr: ExprRef, nulled: &TableSet) -> bool {
 
 /// What `expr` evaluates to when every column binding into `nulled` is null.
 fn known(plan: &Plan, expr: ExprRef, nulled: &TableSet) -> Known {
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
         Expr::Column(binding) => {
             if nulled.contains(binding.table) {
@@ -185,6 +185,19 @@ fn known(plan: &Plan, expr: ExprRef, nulled: &TableSet) -> Known {
         | Expr::Case { .. }
         | Expr::Lambda { .. }
         | Expr::LambdaParam(_) => Known::Unknown,
+        Expr::Extension(_) => {
+            if plan.expression(expr).propagates_null_values(plan) {
+                let mut any_null = false;
+                plan.for_each_operand(expr, &mut |child| {
+                    if !any_null && matches!(known(plan, child, nulled), Known::Null) {
+                        any_null = true;
+                    }
+                });
+                if any_null { Known::Null } else { Known::Unknown }
+            } else {
+                Known::Unknown
+            }
+        }
     }
 }
 

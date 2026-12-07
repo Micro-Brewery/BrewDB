@@ -2,7 +2,10 @@
 
 use brew_common::{LogicalType, Span, Value};
 
-use super::{Arm, ColumnBinding, Expr, ExprRef, Slice, SortKey, StrRef, ValueRef};
+use super::{
+    Arm, BoundExpr, ColumnBinding, ColumnExpr, Expr, ExprRef, Expression, LambdaParamExpr, Slice,
+    SortKey, StrRef, ValueRef,
+};
 
 /// Borrows the existing expression pools without copying trees or constructing a new view.
 ///
@@ -10,13 +13,30 @@ use super::{Arm, ColumnBinding, Expr, ExprRef, Slice, SortKey, StrRef, ValueRef}
 /// parameter. Generic consumers retain that behavior by reading through this contract.
 /// References and slices belong to this owner and must come from its validated arena.
 pub trait ExprAccess {
-    /// The expression at `reference`.
+    /// Polymorphic [`Expression`] trait object at `reference`.
     ///
     /// # Panics
     ///
     /// If the reference is not in the arena.
     #[must_use]
-    fn expr(&self, reference: ExprRef) -> &Expr;
+    fn expression(&self, reference: ExprRef) -> &dyn Expression;
+
+    /// Borrows this owner as a trait object so default trait methods can dispatch polymorphically.
+    #[must_use]
+    fn as_access(&self) -> &dyn ExprAccess;
+
+    /// Lightweight [`Expr`] enum view of the expression at `reference`.
+    ///
+    /// Built-in nodes project directly to their enum variant; custom extensions project to
+    /// [`Expr::Extension`].
+    ///
+    /// # Panics
+    ///
+    /// If the reference is not in the arena.
+    #[must_use]
+    fn expr(&self, reference: ExprRef) -> Expr {
+        self.expression(reference).to_builtin().unwrap_or(Expr::Extension(reference))
+    }
 
     /// The type the expression at `reference` evaluates to.
     ///
@@ -88,6 +108,12 @@ pub trait ExprAccess {
         self.function(name).map_or_else(|| self.string(name), |f| f.descriptor().name.as_str())
     }
 
+    /// Ergonomic DuckDB-style bound expression handle pairing this arena with `reference`.
+    #[must_use]
+    fn bound_expr(&self, reference: ExprRef) -> BoundExpr<'_> {
+        BoundExpr::new(self.as_access(), reference)
+    }
+
     /// Registry version selected before binding, including calls later folded to constants.
     #[must_use]
     fn function_version(&self) -> Option<u64>;
@@ -96,137 +122,14 @@ pub trait ExprAccess {
     /// reference.
     #[must_use]
     fn same_expr(&self, left: ExprRef, right: ExprRef) -> bool {
-        if left == right {
-            return true;
-        }
-        if self.expr_type(left) != self.expr_type(right) {
-            return false;
-        }
-        let lists = |left, right| {
-            let left: &[ExprRef] = self.expr_list(left);
-            let right: &[ExprRef] = self.expr_list(right);
-            left.len() == right.len()
-                && left.iter().zip(right).all(|(&left, &right)| self.same_expr(left, right))
-        };
-        match (self.expr(left), self.expr(right)) {
-            (Expr::Column(left), Expr::Column(right)) => left == right,
-            (Expr::Input(left), Expr::Input(right)) => left == right,
-            (Expr::Constant(left), Expr::Constant(right)) => {
-                self.value(*left).identical(self.value(*right))
-            }
-            (
-                Expr::Cast { input: left, try_cast: left_try },
-                Expr::Cast { input: right, try_cast: right_try },
-            ) => left_try == right_try && self.same_expr(*left, *right),
-            (
-                Expr::Compare { op: left_op, left: left_a, right: left_b },
-                Expr::Compare { op: right_op, left: right_a, right: right_b },
-            ) => {
-                left_op == right_op
-                    && self.same_expr(*left_a, *right_a)
-                    && self.same_expr(*left_b, *right_b)
-            }
-            (
-                Expr::Conjunction { op: left_op, children: left_children },
-                Expr::Conjunction { op: right_op, children: right_children },
-            ) => left_op == right_op && lists(*left_children, *right_children),
-            (
-                Expr::Function { name: left_name, args: left_args },
-                Expr::Function { name: right_name, args: right_args },
-            ) => {
-                let same_function = self.string(*left_name) == self.string(*right_name)
-                    || match (self.function(*left_name), self.function(*right_name)) {
-                        (Some(left), Some(right)) => {
-                            left.version() == right.version()
-                                && left.descriptor() == right.descriptor()
-                        }
-                        _ => false,
-                    };
-                same_function && lists(*left_args, *right_args)
-            }
-            (
-                Expr::Aggregate {
-                    name: left_name,
-                    args: left_args,
-                    distinct: left_distinct,
-                    filter: left_filter,
-                },
-                Expr::Aggregate {
-                    name: right_name,
-                    args: right_args,
-                    distinct: right_distinct,
-                    filter: right_filter,
-                },
-            ) => {
-                self.string(*left_name) == self.string(*right_name)
-                    && left_distinct == right_distinct
-                    && match (left_filter, right_filter) {
-                        (None, None) => true,
-                        (Some(left), Some(right)) => self.same_expr(*left, *right),
-                        _ => false,
-                    }
-                    && lists(*left_args, *right_args)
-            }
-            // The partition, the order and the frame are not compared here and do not need to be.
-            // Two window calls are only ever asked about when they are already in the same run,
-            // which is what agreeing on all three means.
-            (
-                Expr::Window {
-                    name: left_name,
-                    args: left_args,
-                    distinct: left_distinct,
-                    filter: left_filter,
-                    ignore_nulls: left_nulls,
-                    order: left_order,
-                },
-                Expr::Window {
-                    name: right_name,
-                    args: right_args,
-                    distinct: right_distinct,
-                    filter: right_filter,
-                    ignore_nulls: right_nulls,
-                    order: right_order,
-                },
-            ) => {
-                // The keys inside the brackets are compared, unlike the ones in the `OVER`, because
-                // two calls in the same run can still read their frame in different orders.
-                let left_keys = self.sort_key_list(*left_order);
-                let right_keys = self.sort_key_list(*right_order);
-                self.string(*left_name) == self.string(*right_name)
-                    && left_distinct == right_distinct
-                    && left_nulls == right_nulls
-                    && left_keys.len() == right_keys.len()
-                    && left_keys.iter().zip(right_keys).all(|(left, right)| {
-                        left.descending == right.descending
-                            && left.nulls_first == right.nulls_first
-                            && self.same_expr(left.expr, right.expr)
-                    })
-                    && match (left_filter, right_filter) {
-                        (None, None) => true,
-                        (Some(left), Some(right)) => self.same_expr(*left, *right),
-                        _ => false,
-                    }
-                    && lists(*left_args, *right_args)
-            }
-            (
-                Expr::Case { arms: left_arms, otherwise: left_otherwise },
-                Expr::Case { arms: right_arms, otherwise: right_otherwise },
-            ) => {
-                let left_arms = self.arm_list(*left_arms);
-                let right_arms = self.arm_list(*right_arms);
-                left_arms.len() == right_arms.len()
-                    && left_arms.iter().zip(right_arms).all(|(left, right)| {
-                        self.same_expr(left.when, right.when)
-                            && self.same_expr(left.then, right.then)
-                    })
-                    && match (left_otherwise, right_otherwise) {
-                        (None, None) => true,
-                        (Some(left), Some(right)) => self.same_expr(*left, *right),
-                        _ => false,
-                    }
-            }
-            _ => false,
-        }
+        left == right
+            || (self.expr_type(left) == self.expr_type(right)
+                && self.expression(left).equals(self.expression(right), self.as_access()))
+    }
+
+    /// Calls `visit` with every direct operand expression, object-safe for `&dyn ExprAccess`.
+    fn visit_operands(&self, reference: ExprRef, visit: &mut dyn FnMut(ExprRef)) {
+        self.expression(reference).for_each_child(self.as_access(), visit);
     }
 
     /// Calls `visit` with every expression one expression is made of, one level down.
@@ -234,48 +137,11 @@ pub trait ExprAccess {
     /// # Panics
     ///
     /// If the reference is not in the arena.
-    fn for_each_operand(&self, reference: ExprRef, visit: &mut impl FnMut(ExprRef)) {
-        match *self.expr(reference) {
-            Expr::Column(_) | Expr::Input(_) | Expr::Constant(_) | Expr::LambdaParam(_) => {}
-            Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => visit(input),
-            Expr::Compare { left, right, .. } => {
-                visit(left);
-                visit(right);
-            }
-            Expr::Conjunction { children, .. } | Expr::Function { args: children, .. } => {
-                for &child in self.expr_list(children) {
-                    visit(child);
-                }
-            }
-            Expr::Aggregate { args, filter, .. } => {
-                for &arg in self.expr_list(args) {
-                    visit(arg);
-                }
-                if let Some(inner) = filter {
-                    visit(inner);
-                }
-            }
-            Expr::Window { args, filter, order, .. } => {
-                for &arg in self.expr_list(args) {
-                    visit(arg);
-                }
-                if let Some(inner) = filter {
-                    visit(inner);
-                }
-                for key in self.sort_key_list(order) {
-                    visit(key.expr);
-                }
-            }
-            Expr::Case { arms, otherwise } => {
-                for arm in self.arm_list(arms) {
-                    visit(arm.when);
-                    visit(arm.then);
-                }
-                if let Some(inner) = otherwise {
-                    visit(inner);
-                }
-            }
-        }
+    fn for_each_operand(&self, reference: ExprRef, visit: &mut impl FnMut(ExprRef))
+    where
+        Self: Sized,
+    {
+        self.visit_operands(reference, visit);
     }
 
     /// Calls `found` for every column one expression reads, with the reference that reads it.
@@ -284,63 +150,18 @@ pub trait ExprAccess {
     /// columns down somewhere else needs its type and its span, and the plan records both per
     /// expression rather than per binding.
     ///
-    /// This lives here rather than in a pass because more than one crate asks the question and
-    /// there is one match arm per `Expr` variant, so a variant added and forgotten about should be
-    /// a compile error in one file instead of several.
-    ///
     /// # Panics
     ///
     /// If the reference is not in the arena.
-    fn read_columns(&self, reference: ExprRef, found: &mut impl FnMut(ExprRef, ColumnBinding)) {
-        match *self.expr(reference) {
-            Expr::Column(binding) => found(reference, binding),
-            // A parameter is not a column any operator produces, so nothing below has to keep one.
-            Expr::Input(_) | Expr::Constant(_) | Expr::LambdaParam(_) => {}
-            Expr::Cast { input, .. } => self.read_columns(input, found),
-            // The body is read for every element of the list, and what it reads besides its own
-            // parameters are columns of the row the list is in, which the operator has to keep.
-            Expr::Lambda { body, .. } => self.read_columns(body, found),
-            Expr::Compare { left, right, .. } => {
-                self.read_columns(left, found);
-                self.read_columns(right, found);
-            }
-            Expr::Conjunction { children, .. } | Expr::Function { args: children, .. } => {
-                for &child in self.expr_list(children) {
-                    self.read_columns(child, found);
-                }
-            }
-            Expr::Aggregate { args, filter, .. } => {
-                for &arg in self.expr_list(args) {
-                    self.read_columns(arg, found);
-                }
-                if let Some(inner) = filter {
-                    self.read_columns(inner, found);
-                }
-            }
-            // The keys a window call reads its frame in are operands like the arguments are, so a
-            // caller that walks the children and does not reach them goes on to prune a column the
-            // call still needs.
-            Expr::Window { args, filter, order, .. } => {
-                for &arg in self.expr_list(args) {
-                    self.read_columns(arg, found);
-                }
-                if let Some(inner) = filter {
-                    self.read_columns(inner, found);
-                }
-                for key in self.sort_key_list(order) {
-                    self.read_columns(key.expr, found);
-                }
-            }
-            Expr::Case { arms, otherwise } => {
-                for arm in self.arm_list(arms) {
-                    self.read_columns(arm.when, found);
-                    self.read_columns(arm.then, found);
-                }
-                if let Some(inner) = otherwise {
-                    self.read_columns(inner, found);
-                }
-            }
+    fn read_columns(&self, reference: ExprRef, found: &mut impl FnMut(ExprRef, ColumnBinding))
+    where
+        Self: Sized,
+    {
+        if let Some(column) = self.expression(reference).downcast_ref::<ColumnExpr>() {
+            found(reference, column.binding);
+            return;
         }
+        self.for_each_operand(reference, &mut |operand| self.read_columns(operand, found));
     }
 
     /// Calls `found` for every lambda parameter one expression reads.
@@ -352,10 +173,60 @@ pub trait ExprAccess {
     /// # Panics
     ///
     /// If the reference is not in the arena.
-    fn read_parameters(&self, reference: ExprRef, found: &mut impl FnMut(ColumnBinding)) {
-        if let Expr::LambdaParam(binding) = *self.expr(reference) {
-            found(binding);
+    fn read_parameters(&self, reference: ExprRef, found: &mut impl FnMut(ColumnBinding))
+    where
+        Self: Sized,
+    {
+        if let Some(param) = self.expression(reference).downcast_ref::<LambdaParamExpr>() {
+            found(param.binding);
         }
         self.for_each_operand(reference, &mut |operand| self.read_parameters(operand, found));
+    }
+
+    /// Whether `reference` is a direct column reference (`Expr::Column`).
+    #[must_use]
+    fn is_column(&self, reference: ExprRef) -> bool {
+        self.expression(reference).is::<ColumnExpr>()
+    }
+
+    /// Whether a bound function token has side effects or non-immutable volatility.
+    #[must_use]
+    fn is_function_volatile(&self, name: StrRef) -> bool {
+        self.function(name).is_some_and(|f| {
+            f.descriptor().volatility != crate::function::Volatility::Immutable
+                || f.descriptor().side_effects
+        })
+    }
+
+    /// Whether `reference` or any of its operands calls a volatile or side-effecting bound
+    /// function.
+    #[must_use]
+    fn has_volatile_expr(&self, reference: ExprRef) -> bool {
+        let access = self.as_access();
+        let node = self.expression(reference);
+        node.requires_rebind(access) || node.is_volatile(access)
+    }
+
+    /// Whether `reference` evaluates to a row-independent constant value (references no columns,
+    /// physical input slots, lambda parameters, aggregates, windows, or volatile functions).
+    #[must_use]
+    fn is_constant(&self, reference: ExprRef) -> bool {
+        let access = self.as_access();
+        self.expression(reference).is_scalar(access) && !self.has_volatile_expr(reference)
+    }
+
+    /// Collects all distinct column bindings read by `reference` in encounter order.
+    #[must_use]
+    fn collect_columns(&self, reference: ExprRef) -> Vec<ColumnBinding> {
+        let mut columns = Vec::new();
+        super::visit_expr(self, reference, &mut |expr| {
+            if let Some(column) = self.expression(expr).downcast_ref::<ColumnExpr>()
+                && !columns.contains(&column.binding)
+            {
+                columns.push(column.binding);
+            }
+            super::VisitControl::Continue
+        });
+        columns
     }
 }

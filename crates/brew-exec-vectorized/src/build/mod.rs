@@ -41,7 +41,6 @@
 //! node is and wrap it.
 
 use brew_logical_planner as logical;
-mod legacy_execution;
 mod native_scan;
 mod pipeline_builder;
 
@@ -607,7 +606,7 @@ fn build_from<'a>(
         pruning_only,
         held,
     };
-    let segment = building.node(top)?;
+    let segment = building.prepare_root(top)?;
     let schema = segment.schema.clone();
     // A query whose rows come out of a sort or a top n is already in the order somebody asked for,
     // and holding chunks back to restore the source order would only add latency to an order nobody
@@ -703,7 +702,7 @@ fn count_top_aggregate(plan: &Plan, input: NodeRef, keys: Slice) -> Option<(Node
     if !key.descending {
         return None;
     }
-    let Expr::Column(ordered) = *plan.expr(key.expr) else { return None };
+    let Expr::Column(ordered) = plan.expr(key.expr) else { return None };
     let mut aggregate = input;
     let mut output = ordered;
     'count_top_aggregate_loop: loop {
@@ -716,7 +715,7 @@ fn count_top_aggregate(plan: &Plan, input: NodeRef, keys: Slice) -> Option<(Node
             {
                 {
                     let projected = *plan.expr_list(exprs).get(output.column as usize)?;
-                    let Expr::Column(next) = *plan.expr(projected) else { return None };
+                    let Expr::Column(next) = plan.expr(projected) else { return None };
                     output = next;
                     aggregate = input;
                 }
@@ -737,7 +736,7 @@ fn count_top_aggregate(plan: &Plan, input: NodeRef, keys: Slice) -> Option<(Node
     }
     let call = (output.column as usize).checked_sub(plan.expr_list(groups).len())?;
     let aggregate_call = *plan.expr_list(aggregates).get(call)?;
-    let Expr::Aggregate { name, args, distinct, filter } = *plan.expr(aggregate_call) else {
+    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(aggregate_call) else {
         return None;
     };
     let count_star = plan.string(name) == "count_star"
@@ -762,16 +761,16 @@ fn count_having_aggregate(
 ) -> Option<(NodeRef, usize, i64)> {
     let logical::Aggregate { index, groups, aggregates, .. } =
         (plan.node(input)).downcast_ref::<logical::Aggregate>().copied()?;
-    let Expr::Compare { op, left, right } = *plan.expr(predicate) else { return None };
-    let Expr::Column(column) = *plan.expr(left) else { return None };
-    let Expr::Constant(value) = *plan.expr(right) else { return None };
+    let Expr::Compare { op, left, right } = plan.expr(predicate) else { return None };
+    let Expr::Column(column) = plan.expr(left) else { return None };
+    let Expr::Constant(value) = plan.expr(right) else { return None };
     let Value::BigInt(value) = *plan.value(value) else { return None };
     if column.table != index {
         return None;
     }
     let call = (column.column as usize).checked_sub(plan.expr_list(groups).len())?;
     let aggregate = *plan.expr_list(aggregates).get(call)?;
-    let Expr::Aggregate { name, args, distinct, filter } = *plan.expr(aggregate) else {
+    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(aggregate) else {
         return None;
     };
     if plan.string(name) != "count_star"
@@ -803,9 +802,9 @@ fn total_having_aggregate(
 ) -> Option<(NodeRef, usize, i128)> {
     let logical::Aggregate { index, groups, aggregates, .. } =
         (plan.node(input)).downcast_ref::<logical::Aggregate>().copied()?;
-    let Expr::Compare { op, left, right } = *plan.expr(predicate) else { return None };
-    let Expr::Column(column) = *plan.expr(left) else { return None };
-    let Expr::Constant(value) = *plan.expr(right) else { return None };
+    let Expr::Compare { op, left, right } = plan.expr(predicate) else { return None };
+    let Expr::Column(column) = plan.expr(left) else { return None };
+    let Expr::Constant(value) = plan.expr(right) else { return None };
     if column.table != index {
         return None;
     }
@@ -840,7 +839,7 @@ fn mark_binding(plan: &Plan, right: NodeRef, kind: JoinKind) -> Option<usize> {
         .iter()
         .enumerate()
         .filter_map(|(position, &expr)| {
-            let Expr::Constant(value) = *plan.expr(expr) else {
+            let Expr::Constant(value) = plan.expr(expr) else {
                 return None;
             };
             (*plan.value(value) == Value::Boolean(true)).then_some(position)
@@ -884,12 +883,12 @@ fn native_host_groups(
         return Ok(None);
     };
     let [group] = plan.expr_list(groups) else { return Ok(None) };
-    let Expr::Function { name, args } = *plan.expr(*group) else { return Ok(None) };
+    let Expr::Function { name, args } = plan.expr(*group) else { return Ok(None) };
     if plan.string(name) != "regexp_replace" {
         return Ok(None);
     }
     let [subject, pattern, replacement] = plan.expr_list(args) else { return Ok(None) };
-    let Expr::Column(binding) = *plan.expr(*subject) else { return Ok(None) };
+    let Expr::Column(binding) = plan.expr(*subject) else { return Ok(None) };
     if binding.table != index {
         return Ok(None);
     }
@@ -898,33 +897,33 @@ fn native_host_groups(
     else {
         return Ok(None);
     };
-    if plan.value(*pattern) != &Value::Varchar("^https?://(?:www\\.)?([^/]+)/.*$".into())
-        || plan.value(*replacement) != &Value::Varchar("\\1".into())
+    if plan.value(pattern) != &Value::Varchar("^https?://(?:www\\.)?([^/]+)/.*$".into())
+        || plan.value(replacement) != &Value::Varchar("\\1".into())
     {
         return Ok(None);
     }
-    let Expr::Compare { op: CompareOp::NotEqual, left, right } = *plan.expr(predicate) else {
+    let Expr::Compare { op: CompareOp::NotEqual, left, right } = plan.expr(predicate) else {
         return Ok(None);
     };
     let filtered = match (plan.expr(left), plan.expr(right)) {
         (Expr::Column(held), Expr::Constant(value))
-            if plan.value(*value) == &Value::Varchar(String::new()) =>
+            if plan.value(value) == &Value::Varchar(String::new()) =>
         {
             held
         }
         (Expr::Constant(value), Expr::Column(held))
-            if plan.value(*value) == &Value::Varchar(String::new()) =>
+            if plan.value(value) == &Value::Varchar(String::new()) =>
         {
             held
         }
         _ => return Ok(None),
     };
-    if filtered != &binding {
+    if filtered != binding {
         return Ok(None);
     }
     let [average, count, minimum_value] = plan.expr_list(aggregates) else { return Ok(None) };
     let check = |reference: &ExprRef, wanted: &str, argument: Option<ExprRef>| {
-        let Expr::Aggregate { name, args, distinct: false, filter: None } = *plan.expr(*reference)
+        let Expr::Aggregate { name, args, distinct: false, filter: None } = plan.expr(*reference)
         else {
             return false;
         };
@@ -937,17 +936,17 @@ fn native_host_groups(
     if !check(count, "count_star", None) || !check(minimum_value, "min", Some(*subject)) {
         return Ok(None);
     }
-    let Expr::Aggregate { name, args, distinct: false, filter: None } = *plan.expr(*average) else {
+    let Expr::Aggregate { name, args, distinct: false, filter: None } = plan.expr(*average) else {
         return Ok(None);
     };
     if plan.string(name) != "avg" || plan.expr_list(args).len() != 1 {
         return Ok(None);
     }
     let mut length = plan.expr_list(args)[0];
-    if let Expr::Cast { input, try_cast: false } = *plan.expr(length) {
+    if let Expr::Cast { input, try_cast: false } = plan.expr(length) {
         length = input;
     }
-    let Expr::Function { name, args } = *plan.expr(length) else { return Ok(None) };
+    let Expr::Function { name, args } = plan.expr(length) else { return Ok(None) };
     if plan.string(name) != "strlen" || plan.expr_list(args) != [*subject] {
         return Ok(None);
     }
@@ -992,9 +991,9 @@ fn native_value_frequencies(
         return Ok(None);
     };
     let [group] = plan.expr_list(groups) else { return Ok(None) };
-    let Expr::Column(binding) = *plan.expr(*group) else { return Ok(None) };
+    let Expr::Column(binding) = plan.expr(*group) else { return Ok(None) };
     let [aggregate] = plan.expr_list(aggregates) else { return Ok(None) };
-    let Expr::Aggregate { name, args, distinct, filter } = *plan.expr(*aggregate) else {
+    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(*aggregate) else {
         return Ok(None);
     };
     if top == 0
@@ -1047,8 +1046,8 @@ fn native_pair_frequencies(
         return Ok(None);
     };
     let [first_expr, second_expr] = plan.expr_list(groups) else { return Ok(None) };
-    let Expr::Column(first) = *plan.expr(*first_expr) else { return Ok(None) };
-    let Expr::Column(second) = *plan.expr(*second_expr) else { return Ok(None) };
+    let Expr::Column(first) = plan.expr(*first_expr) else { return Ok(None) };
+    let Expr::Column(second) = plan.expr(*second_expr) else { return Ok(None) };
     if first.table != index
         || second.table != index
         || plan.expr_type(*first_expr) != &LogicalType::BigInt
@@ -1057,7 +1056,7 @@ fn native_pair_frequencies(
         return Ok(None);
     }
     let [aggregate] = plan.expr_list(aggregates) else { return Ok(None) };
-    let Expr::Aggregate { name, args, distinct, filter } = *plan.expr(*aggregate) else {
+    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(*aggregate) else {
         return Ok(None);
     };
     if top == 0
@@ -1256,7 +1255,7 @@ fn native_coded_counts(
         return Ok(None);
     };
     let [aggregate] = plan.expr_list(aggregates) else { return Ok(None) };
-    let Expr::Aggregate { name, args, distinct, filter } = *plan.expr(*aggregate) else {
+    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(*aggregate) else {
         return Ok(None);
     };
     let keys = plan.expr_list(groups);
@@ -1277,7 +1276,7 @@ fn native_coded_counts(
     }
     let mut found = None;
     for &key in keys {
-        if let Expr::Column(binding) = *plan.expr(key)
+        if let Expr::Column(binding) = plan.expr(key)
             && binding.table == index
             && plan.expr_type(key) == &LogicalType::Varchar
             && let Some(&column) = stored.get(binding.column as usize)
@@ -1296,12 +1295,12 @@ fn native_coded_counts(
     let mut tests = Vec::new();
     let mut untested = false;
     if let Some(predicate) = predicate {
-        let conjuncts = match *plan.expr(predicate) {
+        let conjuncts = match plan.expr(predicate) {
             Expr::Conjunction { op: ConjunctionOp::And, children } => plan.expr_list(children),
             _ => std::slice::from_ref(&predicate),
         };
         for &conjunct in conjuncts {
-            let Expr::Compare { op, left, right } = *plan.expr(conjunct) else { continue };
+            let Expr::Compare { op, left, right } = plan.expr(conjunct) else { continue };
             let keeps = match op {
                 CompareOp::Equal => true,
                 CompareOp::NotEqual => false,
@@ -1310,9 +1309,9 @@ fn native_coded_counts(
             let value = match (plan.expr(left), plan.expr(right)) {
                 (Expr::Column(held), Expr::Constant(value))
                 | (Expr::Constant(value), Expr::Column(held))
-                    if *held == binding =>
+                    if held == binding =>
                 {
-                    plan.value(*value)
+                    plan.value(value)
                 }
                 _ => continue,
             };
@@ -1356,7 +1355,7 @@ fn native_coded_counts(
         &[left, right] if !untested => {
             let (other, first) =
                 if is_binding(plan, left, binding) { (right, false) } else { (left, true) };
-            match *plan.expr(other) {
+            match plan.expr(other) {
                 Expr::Column(beside)
                     if beside.table == index
                         && beside != binding
@@ -1389,7 +1388,7 @@ fn native_coded_counts(
 
 /// Whether `expr` is the column `binding` names.
 fn is_binding(plan: &Plan, expr: ExprRef, binding: ColumnBinding) -> bool {
-    matches!(*plan.expr(expr), Expr::Column(held) if held == binding)
+    matches!(plan.expr(expr), Expr::Column(held) if held == binding)
 }
 
 /// The groups of [`native_coded_counts`] when the other key is a signed integer read beside the
@@ -1473,7 +1472,7 @@ impl<'a> Anchored<'a> {
             return Ok(None);
         };
         let [aggregate] = plan.expr_list(aggregates) else { return Ok(None) };
-        let Expr::Aggregate { name, args, distinct, filter } = *plan.expr(*aggregate) else {
+        let Expr::Aggregate { name, args, distinct, filter } = plan.expr(*aggregate) else {
             return Ok(None);
         };
         let keys = plan.expr_list(groups);
@@ -1493,7 +1492,7 @@ impl<'a> Anchored<'a> {
         }
         let mut anchored = None;
         for &key in keys {
-            if let Expr::Column(column) = *plan.expr(key)
+            if let Expr::Column(column) = plan.expr(key)
                 && column.table == index
                 && let Some(&at) = stored.get(column.column as usize)
                 && let Some(occurrences) = table.rows().frequency_occurrences(at)?
@@ -1624,7 +1623,7 @@ fn exact(
 ) -> Option<Exact> {
     let parent = match parent {
         Some((parent, key)) => {
-            let Expr::Column(key) = *plan.expr(key) else { return None };
+            let Expr::Column(key) = plan.expr(key) else { return None };
             Some((parent, key))
         }
         None => None,
@@ -1883,7 +1882,7 @@ fn traced(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Option<ColumnBi
             {
                 let binding = if binding.table == index {
                     let at = *plan.expr_list(exprs).get(binding.column as usize)?;
-                    let Expr::Column(inner) = *plan.expr(at) else { return None };
+                    let Expr::Column(inner) = plan.expr(at) else { return None };
                     inner
                 } else {
                     binding
@@ -1901,11 +1900,11 @@ fn traced(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Option<ColumnBi
 /// Anything else is `None`, including one equality between a column and something computed, because
 /// a link is indexed by a column and an expression over one is not that column.
 fn equated(plan: &Plan, condition: ExprRef) -> Option<[ColumnBinding; 2]> {
-    let Expr::Compare { op: CompareOp::Equal, left, right } = *plan.expr(condition) else {
+    let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
         return None;
     };
     match (plan.expr(left), plan.expr(right)) {
-        (&Expr::Column(left), &Expr::Column(right)) => Some([left, right]),
+        (Expr::Column(left), Expr::Column(right)) => Some([left, right]),
         _ => None,
     }
 }
@@ -1944,7 +1943,7 @@ fn grouped_column<'a>(
         return Ok(None);
     }
     let [group] = plan.expr_list(groups) else { return Ok(None) };
-    let Expr::Column(binding) = *plan.expr(*group) else { return Ok(None) };
+    let Expr::Column(binding) = plan.expr(*group) else { return Ok(None) };
     let Some((table, index, columns)) = whole_table(plan, catalog, input)? else {
         return Ok(None);
     };
@@ -2037,7 +2036,7 @@ fn certain_filter(plan: &Plan, catalog: &Catalog, node: NodeRef) -> Result<Optio
     let Some((table, index, columns)) = whole_table(plan, catalog, input)? else {
         return Ok(None);
     };
-    let Expr::Compare { op, left, right } = *plan.expr(predicate) else { return Ok(None) };
+    let Expr::Compare { op, left, right } = plan.expr(predicate) else { return Ok(None) };
     let differs = match op {
         CompareOp::Equal => false,
         CompareOp::NotEqual => true,
@@ -2045,8 +2044,8 @@ fn certain_filter(plan: &Plan, catalog: &Catalog, node: NodeRef) -> Result<Optio
     };
     // Written either way round is the same question, since neither side depends on the other.
     let (binding, constant) = match (plan.expr(left), plan.expr(right)) {
-        (&Expr::Column(binding), &Expr::Constant(value))
-        | (&Expr::Constant(value), &Expr::Column(binding)) => (binding, value),
+        (Expr::Column(binding), Expr::Constant(value))
+        | (Expr::Constant(value), Expr::Column(binding)) => (binding, value),
         _ => return Ok(None),
     };
     let against = plan.value(constant).clone();
@@ -2151,7 +2150,7 @@ fn stored_summary(
     let below = whole_table(plan, catalog, input)?;
     let mut values = Vec::with_capacity(plan.expr_list(aggregates).len());
     for &aggregate in plan.expr_list(aggregates) {
-        let Expr::Aggregate { name, args, distinct, filter: None } = *plan.expr(aggregate) else {
+        let Expr::Aggregate { name, args, distinct, filter: None } = plan.expr(aggregate) else {
             return Ok(None);
         };
         let call = plan.string(name);
@@ -2166,7 +2165,7 @@ fn stored_summary(
                 return Ok(None);
             }
             let [only] = args else { return Ok(None) };
-            let Expr::Column(binding) = *plan.expr(*only) else { return Ok(None) };
+            let Expr::Column(binding) = plan.expr(*only) else { return Ok(None) };
             let Some((table, index, columns)) = below else { return Ok(None) };
             let Some(column) = stored_column(plan, table, index, columns, binding) else {
                 return Ok(None);
@@ -2181,7 +2180,7 @@ fn stored_summary(
             continue;
         }
         let [only] = args else { return Ok(None) };
-        let Expr::Column(binding) = *plan.expr(*only) else { return Ok(None) };
+        let Expr::Column(binding) = plan.expr(*only) else { return Ok(None) };
         // Counting the one column a grouping produced is counting its distinct values, which is the
         // other half of how `COUNT(DISTINCT column)` is planned. The count drops the null group and
         // the distinct count never had it, so the two agree.
@@ -2244,7 +2243,7 @@ fn stored_summary(
 fn summary_schema(plan: &Plan, index: u32, aggregates: Slice) -> Result<Schema> {
     let mut fields = Vec::with_capacity(plan.expr_list(aggregates).len());
     for &reference in plan.expr_list(aggregates) {
-        let Expr::Aggregate { name, .. } = *plan.expr(reference) else {
+        let Expr::Aggregate { name, .. } = plan.expr(reference) else {
             return Err(Error::internal("an aggregate list holds something that is not a call"));
         };
         fields.push(Field::new(plan.string(name).to_string(), plan.expr_type(reference).clone()));
@@ -2267,9 +2266,9 @@ fn covering_grouped_distinct<'a>(
         return Ok(None);
     };
     let [group] = plan.expr_list(groups) else { return Ok(None) };
-    let Expr::Column(group_binding) = *plan.expr(*group) else { return Ok(None) };
+    let Expr::Column(group_binding) = plan.expr(*group) else { return Ok(None) };
     let [aggregate] = plan.expr_list(aggregates) else { return Ok(None) };
-    let Expr::Aggregate { name, args, distinct: true, filter: None } = *plan.expr(*aggregate)
+    let Expr::Aggregate { name, args, distinct: true, filter: None } = plan.expr(*aggregate)
     else {
         return Ok(None);
     };
@@ -2277,7 +2276,7 @@ fn covering_grouped_distinct<'a>(
         return Ok(None);
     }
     let [argument] = plan.expr_list(args) else { return Ok(None) };
-    let Expr::Column(order_binding) = *plan.expr(*argument) else { return Ok(None) };
+    let Expr::Column(order_binding) = plan.expr(*argument) else { return Ok(None) };
     let (Some(group_column), Some(order_column)) = (
         stored_column(plan, table, index, columns, group_binding),
         stored_column(plan, table, index, columns, order_binding),
@@ -2499,7 +2498,7 @@ fn pragma_name(plan: &Plan, args: Slice) -> Result<String> {
     let [argument] = plan.expr_list(args) else {
         return Err(Error::internal("a pragma that resolved to more than one name"));
     };
-    let Expr::Constant(reference) = *plan.expr(*argument) else {
+    let Expr::Constant(reference) = plan.expr(*argument) else {
         return Err(Error::not_implemented(
             "pragma_storage_info() given a name that is not a constant",
         ));
@@ -2887,471 +2886,6 @@ impl<'a> Building<'a, '_> {
         })
     }
 
-    /// The hash join, and the three operators that are it done better.
-    ///
-    /// Its own function rather than an arm of [`Self::node`] because [`Self::node`] recurses once
-    /// per plan node and a debug frame carries every local of every arm it might take. This arm
-    /// holds four operators by value before any of them is behind an `Arc`, which made it the
-    /// largest of them by some way, and a plan deep enough to matter ran out of stack on the
-    /// platform with the smallest one before it ran out of nodes. Moving it here costs a call and
-    /// buys back the depth for every plan that is not a join.
-    ///
-    /// It reads the node again rather than being handed the five fields, for the reason
-    /// [`Self::table_function`] does.
-    fn join(&mut self, reference: NodeRef) -> Result<Segment<'a>> {
-        let plan = self.plan;
-        let memory = self.memory;
-        let id = self.shape.operator(reference);
-        let pipeline = self.shape.pipeline(reference);
-        let Some(logical::Join { left, right, kind, conditions, build }) =
-            (plan.node(reference)).downcast_ref::<logical::Join>().copied()
-        else {
-            return Err(Error::internal("a join was built from a node that is not one"));
-        };
-        // A semi or an anti join over a child table's siblings never reads the other side at all.
-        // The rows it keeps or drops stream through, and each walks to its siblings. See
-        // `crate::join::siblings`.
-        if self.session.rules().enabled(Rule::GraphReduction)
-            && let Some(found) = walk(plan, self.catalog, kind, right, conditions)
-        {
-            // A walk straight over another to the same siblings runs as one, so that each row's
-            // siblings are found and read once. TPC-H q21's `EXISTS` sits on its `NOT EXISTS`.
-            if let Some(logical::Join { left: under, right: inner, kind, conditions, .. }) =
-                (plan.node(left)).downcast_ref::<logical::Join>().copied()
-                && let Some(first) = walk(plan, self.catalog, kind, inner, conditions)
-                && first.fuses_with(plan, &found)
-            {
-                let below = self.node(under)?;
-                let operator =
-                    Siblings::new(plan, first, &below.schema, self.seams, self.cancel.clone())?
-                        .also(plan, found, &below.schema)?
-                        .in_session(self.session);
-                let schema = below.schema.clone();
-                let counters = self.watch(reference, id, pipeline, "Siblings", None);
-                return Ok(below.then(Arc::new(Watched::new(operator, counters)), schema));
-            }
-            let below = self.node(left)?;
-            let operator =
-                Siblings::new(plan, found, &below.schema, self.seams, self.cancel.clone())?
-                    .in_session(self.session);
-            let schema = below.schema.clone();
-            let counters = self.watch(reference, id, pipeline, "Siblings", None);
-            return Ok(below.then(Arc::new(Watched::new(operator, counters)), schema));
-        }
-        // One side runs first, because no row of the other one can be answered until every
-        // row it might match has been seen. That is the dependency edge, and it is the same
-        // one the hash join builds on. The driving side is a pipeline of its own rather than
-        // part of the one above it, because it ends in a sink, and it waits for the build
-        // side.
-        //
-        // Which side is which is the flag, written by `brew_logical_planner::optimizer`'s `sides` pass from an
-        // estimate of how many rows each input produces. Running the two the other way
-        // round means running the mirror of the join kind, because a kind names its sides:
-        // a `LEFT` join with its inputs swapped is a `RIGHT` join over the same rows. The
-        // pass only ever sets the flag on the kinds that have a mirror, and this refuses
-        // the rest rather than producing the wrong answer quietly.
-        let marker = mark_binding(plan, right, kind);
-        let swapped = build == BuildSide::Left;
-        let (held, driving) = if swapped { (left, right) } else { (right, left) };
-        // A semi or an anti join has no mirror, because the kind it would be mirrored into
-        // is not a kind: its left input is the subject rather than a side and swapping the
-        // two does not give a join anybody can write down. What it gives is a different
-        // operator over the same join, one that gathers the subject and marks it as the
-        // other side streams past, and `crate::join::join::Marking` is that operator. The kind
-        // stays the plan's own, so the swap costs no new spelling of anything either.
-        let marking = swapped && matches!(kind, JoinKind::Semi | JoinKind::Anti);
-        let kind = if swapped && !marking {
-            kind.mirrored().ok_or_else(|| {
-                Error::internal(format!(
-                    "a {} join was given a build side it has no mirror for",
-                    kind.keyword()
-                ))
-            })?
-        } else {
-            kind
-        };
-        let gather_id = self.gathered(reference);
-        let gathering = self.shape.pipeline(held);
-        let parent = held;
-        // Not for the gathered side, which is read once per match and whose rows say nothing about
-        // which driving rows the joins above will drop.
-        let above = std::mem::take(&mut self.above);
-        let held = self.node(held)?;
-        self.above = above;
-        let held_schema = held.schema.clone();
-        // The edge this join's runtime filter crosses, made before either side is built
-        // because the sink on one side fills it and the scan on the other reads it. It stays
-        // inert unless the join arms it below, which most joins cannot. See
-        // `crate::join::sideways`.
-        let sideways = Sideways::new();
-        // The chunks as chunks rather than a row per row. A join reads this side by
-        // position, to build its table and then once per match, so taking it apart into a
-        // `Vec<Value>` per row here would be an allocation per row for a layout the join
-        // then has to transpose back into columns. See `crate::join::side::Build`.
-        // A positional join pairs row `n` of one side with row `n` of the other, so for that
-        // one the order this side is kept in is the answer and the pipeline under it runs
-        // on one thread. Every other kind reads this side through a table or by position
-        // and the order only decides which of two equal rows comes out first.
-        let ordered = kind == JoinKind::Positional;
-        let (gather, gathered) = Keep::watching(memory, Some(Arc::clone(&sideways)), ordered);
-        let watched = self.watch(reference, gather_id, gathering, "Gather", None);
-        self.close(held, gathering, Arc::new(Watched::new(gather, watched)));
-        // Offered to the driving side while it is built, which is how it reaches the scan
-        // down there. Cleared afterwards so that nothing built later picks it up.
-        self.sideways = Some(Arc::clone(&sideways));
-        let from = self.armed.len();
-        let mut left = self.node(driving)?;
-        self.sideways = None;
-        self.above.clear();
-        // The filters of the joins on the driving side, which are the only ones this join may use
-        // on its own table, and then its own for the joins above it.
-        let below: Vec<Arc<Sideways<'a>>> = self.armed[from..].to_vec();
-        self.armed.push(Arc::clone(&sideways));
-        let side = Gathered { schema: &held_schema, chunks: gathered, marker, swapped };
-        // A lookup answers this join and the kind decides about a driving row from that
-        // row's own matches, so nothing has to be held and the driving side streams
-        // through. That is one less copy of a side, an answer that is never collected, and
-        // a pipeline no longer pinned to one thread by a sink that refuses to run twice.
-        //
-        // The plan's shape does not know about this and counts a pipeline here that the
-        // built query then fuses away, the same way it would if a cross product were a join
-        // node. Nothing runs wrong because of it: what the driver waits on is `after` on
-        // the segment, which is set right below, and the shape is only where the numbers on
-        // the counters come from. What it costs is that a profile divides the time between
-        // two pipeline ids that are really one, and what it would take to fix is teaching
-        // `brew_logical_planner` the same question this line asks, in a second place, where the two
-        // could disagree and the disagreement would be a wrong plan rather than a coarse
-        // profile.
-        // Armed now rather than when the filter was made, because whether there is a key
-        // to hand over is a question about the conditions and only the operator has split
-        // them. A join that answers nothing leaves the filter inert, which is a scan that
-        // reads everything exactly as it did before.
-        // The binding the join knows is the one the projection above the scan hands it, so
-        // it is turned into the scan's own before either half is armed. Both halves
-        // together, because the build side pass that fills the filter is only worth making
-        // when there is a scan that will read it.
-        let zone = self.session.session_time_zone();
-        let (catalog, reducing) =
-            (self.catalog, self.session.rules().enabled(Rule::GraphReduction));
-        let arm = |keyed: Vec<(ExprRef, ColumnBinding)>| {
-            let Some((key, binding)) = keyed.into_iter().find_map(|(key, binding)| {
-                sideways::beneath(plan, driving, binding).map(|binding| (key, binding))
-            }) else {
-                return;
-            };
-            if reducing
-                && let Some(exact) = exact(plan, catalog, Some((parent, key)), driving, binding)
-            {
-                sideways.exactly(exact);
-            }
-            sideways.keying(Keyed::new(plan, key, held_schema.clone(), zone));
-            sideways.about(binding);
-        };
-        // The join turned around, which is the subject side gathered and marked while the
-        // other side streams past. It ends the pipeline rather than sitting in it, because
-        // no gathered row can be said to have matched nothing until the last driving row
-        // has been through. See `crate::join::join::Marking`.
-        if marking {
-            let made =
-                Marking::new(plan, &left.schema, &side, kind, conditions, self.cancel, memory);
-            let Some((mark, out)) = made else {
-                return Err(Error::internal(format!(
-                    "a {} join was given a build side no lookup can answer it from",
-                    kind.keyword()
-                )));
-            };
-            let mark = mark.in_session(self.session);
-            arm(mark.sideways());
-            let schema = mark.schema().clone();
-            let counters = self.watch(reference, id, pipeline, "Mark", None);
-            let reading = Arc::clone(&counters);
-            let mark = mark.watched(Arc::clone(&counters));
-            left.after.push(gathering);
-            self.close(left, pipeline, Arc::new(Watched::new(mark, counters)));
-            let reader = Arc::new(Watched::new(out, reading));
-            return Ok(Segment::reading(reader, schema, pipeline));
-        }
-        // An outer join that gathered the side it keeps. It streams the pairs like any
-        // probe and owes a padded row for every gathered row nothing matched, which it
-        // hands over once the driving side is finished. See `crate::join::join::Padding`.
-        if let Some(pad) =
-            Padding::new(plan, &left.schema, &side, kind, conditions, self.cancel, memory)
-        {
-            let pad = pad.in_session(self.session);
-            arm(pad.sideways());
-            let schema = pad.schema().clone();
-            // Named for what it does rather than for the kind, because the kind on the
-            // plan line above it already says which outer join this is and what a reader
-            // of a profile wants to know here is which of the two operators ran.
-            let counters = self.watch(reference, id, pipeline, "Pad", None);
-            let pad = pad.watched(Arc::clone(&counters));
-            left.after.push(gathering);
-            return Ok(left.then(Arc::new(Watched::new(pad, counters)), schema));
-        }
-        // A scalar subquery with nothing to correlate on. The gathered row goes beside every
-        // driving chunk, in the driving pipeline, rather than through the nested loop below,
-        // which gathers the driving side as rows on one thread. See `crate::join::join::Broadcast`.
-        if kind == JoinKind::Single && conditions.is_empty() && !swapped {
-            let broadcast = Broadcast::new(&left.schema, side.schema, side.chunks.clone());
-            let schema = broadcast.schema().clone();
-            let counters = self.watch(reference, id, pipeline, "Broadcast", None);
-            left.after.push(gathering);
-            return Ok(left.then(Arc::new(Watched::new(broadcast, counters)), schema));
-        }
-        if let Some(probe) =
-            Probe::new(plan, &left.schema, &side, kind, conditions, self.cancel, memory)
-        {
-            let probe = probe.in_session(self.session);
-            arm(probe.sideways());
-            // A filter below is about the scan's column, so this join's driving column is named
-            // the same way before the two are compared.
-            let narrowing = probe
-                .driving_columns()
-                .into_iter()
-                .filter_map(|(at, binding)| {
-                    let binding = sideways::beneath(plan, driving, binding)?;
-                    let found = below.iter().find(|below| below.binding() == Some(binding))?;
-                    found.wanted();
-                    Some((at, Arc::clone(found)))
-                })
-                .collect();
-            let probe = probe.narrowed_by(narrowing);
-            // A join nothing above reads the gathered side of, whose driving scan is reduced to
-            // exactly the rows that match, is a join that only has to hand its rows on. The plan
-            // cannot tell which joins those are, because the reduction is decided once the build
-            // side has finished, so the probe asks then. See `crate::join::join::Probe::settled_by`.
-            let read = brew_logical_planner::optimizer::eliminate::read_above(plan, reference, parent);
-            // Only the gathered columns something above reads are gathered, and none at all when
-            // the join can hand its driving rows on. See `crate::join::join::Probe::read_above`.
-            let probe = match read {
-                Some(read) => {
-                    let flags = held_schema.bindings().iter().map(|at| read.contains(at)).collect();
-                    let probe = probe.read_above(flags);
-                    if read.is_empty() { probe.settled_by(Arc::clone(&sideways)) } else { probe }
-                }
-                None => probe,
-            };
-            let schema = probe.schema().clone();
-            let counters = self.watch(reference, id, pipeline, "Probe", None);
-            let probe = probe.watched(Arc::clone(&counters));
-            left.after.push(gathering);
-            return Ok(left.then(Arc::new(Watched::new(probe, counters)), schema));
-        }
-        let (join, out) =
-            Join::new(plan, &left.schema, side, kind, conditions, self.cancel, memory);
-        let join = join.in_session(self.session);
-        let schema = join.schema().clone();
-        let counters = self.watch(reference, id, pipeline, "Join", None);
-        let reading = Arc::clone(&counters);
-        let join = join.watched(Arc::clone(&counters));
-        left.after.push(gathering);
-        self.close(left, pipeline, Arc::new(Watched::new(join, counters)));
-        Ok(Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline))
-    }
-
-    fn aggregate(
-        &mut self,
-        reference: NodeRef,
-        input: NodeRef,
-        index: u32,
-        groups: Slice,
-        aggregates: Slice,
-        bound: AggregateBound,
-    ) -> Result<Segment<'a>> {
-        // Only the host groups and the pair frequencies are behind `stored_answers`, because they
-        // are a result kept for a query shape rather than a statistic of a column. The whole table
-        // summary and the value frequencies are per column statistics and the run projection keeps
-        // every row, so those answer whatever the switch says, and so does the any groups path,
-        // which reads the rows of the values it picks.
-        let stored = self.session.rules().enabled(Rule::StoredAnswers);
-        if bound.max_groups.is_none()
-            && bound.having_count.is_none()
-            && let Some((reader, order, covered, group_type)) =
-                covering_grouped_distinct(self.plan, self.catalog, input, groups, aggregates)?
-        {
-            let schema = Schema::numbered(
-                vec![
-                    Field::new("group".to_string(), group_type),
-                    Field::new("count".to_string(), LogicalType::BigInt),
-                ],
-                index,
-            );
-            let source = ProjectionDistinct::new(reader, order, covered, schema.clone());
-            let id = self.shape.operator(reference);
-            let pipeline = self.shape.pipeline(reference);
-            let counters =
-                self.watch(reference, id, pipeline, "Aggregate", Some("covering grouped distinct"));
-            return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
-        }
-        // Before the input is built, because building it is what puts it in a pipeline and a
-        // pipeline that exists is a pipeline that runs. A summary that let the rows be counted
-        // underneath it would answer in no time and take exactly as long as it always did.
-        if bound.max_groups.is_none()
-            && bound.having_count.is_none()
-            && let Some(values) =
-                stored_summary(self.plan, self.catalog, input, groups, aggregates)?
-        {
-            let schema = summary_schema(self.plan, index, aggregates)?;
-            let source = Summary::new(&schema, &values)?;
-            let id = self.shape.operator(reference);
-            let pipeline = self.shape.pipeline(reference);
-            let counters = self.watch(reference, id, pipeline, "Aggregate", Some("stored summary"));
-            return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
-        }
-        self.marking = marks_through(self.plan, input, groups, aggregates).then_some(input);
-        let below = self.node(input);
-        self.marking = None;
-        let below = below?;
-        let (aggregate, out) =
-            Aggregate::new(self.plan, &below.schema, index, groups, aggregates, self.memory)?;
-        let aggregate = aggregate.in_session(self.session);
-        let aggregate = match bound.max_groups {
-            Some(limit) => aggregate.limit_groups(limit),
-            None => aggregate,
-        };
-        // Never more room than the cap a pushed down limit already put on the groups. A table that
-        // is going to stop at ten groups and took room for a million would be holding it for groups
-        // the operator above is about to refuse to open.
-        // Not for an aggregate that closes its groups, whose tables only ever see the first and last
-        // run of each chunk, so room for every group would be room taken per instance for nothing.
-        let aggregate = match self.plan.presized(index).filter(|_| !self.plan.clustered(index)) {
-            Some(groups) => aggregate.presize(match bound.max_groups {
-                Some(limit) => groups.min(u64::try_from(limit).unwrap_or(u64::MAX)),
-                None => groups,
-            }),
-            None => aggregate,
-        };
-        let aggregate = match count_scan_bound(self.plan, self.catalog, input)? {
-            Some(rows) => aggregate.counted_input(rows),
-            None => aggregate,
-        };
-        let aggregate = if self.session.rules().enabled(Rule::MemoryReservation) {
-            aggregate.reserved()
-        } else {
-            aggregate
-        };
-        // The range of the one integer grouping key, where the planner found one. Not capped by the
-        // group limit the way the presize above is, because this is the range the key lies in and
-        // not a number of groups to take room for: narrowing it would leave values with no cell,
-        // which is exactly what it is not allowed to be.
-        let aggregate = match self.plan.dense(index) {
-            Some((low, values)) => aggregate.over_range(low, values),
-            None => aggregate,
-        };
-        // The ends of a key too sparse for that, which its map of values starts from.
-        let aggregate = match self.plan.key_ends(index) {
-            Some((low, values)) => aggregate.within(low, values),
-            None => aggregate,
-        };
-        // Whether the key arrives in ascending order, where the planner could say so.
-        let aggregate = if self.plan.grouped(index) {
-            aggregate.grouped()
-        } else if self.plan.clustered(index) {
-            aggregate.clustered()
-        } else {
-            aggregate
-        };
-        let aggregate = match bound.top_counts {
-            Some((bound, call)) => aggregate.top_counts(bound, call),
-            None => aggregate,
-        };
-        let aggregate = match bound.having_count {
-            Some((call, minimum)) => aggregate.having_count(call, minimum),
-            None => aggregate,
-        };
-        let aggregate = match bound.having_total {
-            Some((call, minimum)) => aggregate.having_total(call, minimum),
-            None => aggregate,
-        };
-        let schema = aggregate.schema().clone();
-        let id = self.shape.operator(reference);
-        let pipeline = self.shape.pipeline(reference);
-        if stored
-            && bound.max_groups.is_none()
-            && let Some(records) = native_host_groups(
-                self.plan,
-                self.catalog,
-                input,
-                groups,
-                aggregates,
-                bound.having_count,
-            )?
-        {
-            let source = Frequencies::records(schema.clone(), records)?;
-            let counters =
-                self.watch(reference, id, pipeline, "Aggregate", Some("native host groups"));
-            return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
-        }
-        if let Some(wanted) = bound.max_groups
-            && bound.top_counts.is_none()
-            && bound.having_count.is_none()
-            && let Some(frequencies) =
-                native_any_groups(self.plan, self.catalog, input, groups, aggregates, wanted)?
-        {
-            let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
-            let counters =
-                self.watch(reference, id, pipeline, "Aggregate", Some("native any groups"));
-            return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
-        }
-        if bound.max_groups.is_none() && bound.having_count.is_none() {
-            let top = bound.top_counts.map(|(bound, _)| bound);
-            if let Some(top) = top
-                && let Some(frequencies) = native_value_frequencies(
-                    self.plan,
-                    self.catalog,
-                    input,
-                    groups,
-                    aggregates,
-                    top,
-                )?
-            {
-                let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
-                let counters = self.watch(
-                    reference,
-                    id,
-                    pipeline,
-                    "Aggregate",
-                    Some("native value frequencies"),
-                );
-                return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
-            }
-            if stored
-                && let Some(top) = top
-                && let Some(frequencies) = native_pair_frequencies(
-                    self.plan,
-                    self.catalog,
-                    input,
-                    groups,
-                    aggregates,
-                    top,
-                )?
-            {
-                let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
-                let counters = self.watch(
-                    reference,
-                    id,
-                    pipeline,
-                    "Aggregate",
-                    Some("native pair frequencies"),
-                );
-                return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
-            }
-            if let Some(top) = top
-                && let Some(frequencies) =
-                    native_coded_counts(self.plan, self.catalog, input, groups, aggregates, top)?
-            {
-                let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
-                let counters =
-                    self.watch(reference, id, pipeline, "Aggregate", Some("native coded counts"));
-                return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
-            }
-        }
-        let counters = self.watch(reference, id, pipeline, "Aggregate", None);
-        let reading = Arc::clone(&counters);
-        self.close(below, pipeline, Arc::new(Watched::new(aggregate, counters)));
-        Ok(Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline))
-    }
-
     /// Everything a link join needs out of the catalog, or the reason it cannot be built.
     ///
     /// The edge is derived here rather than carried in the plan, and the derivation is the reason
@@ -3580,911 +3114,6 @@ impl<'a> Building<'a, '_> {
         Ok(Resolve::Link(link))
     }
 
-    /// The segment a node produces, closing any pipeline that ends underneath it.
-    fn node(&mut self, reference: NodeRef) -> Result<Segment<'a>> {
-        if {
-            let matched_relation = self.plan.node(reference);
-
-            (matched_relation.is::<logical::Get>())
-                || ((matched_relation.is::<logical::Filter>())
-                    || (matched_relation.is::<logical::Project>()))
-        } && let Some(segment) = self.try_prepare_physical(reference)?
-        {
-            return Ok(segment);
-        }
-        let plan = self.plan;
-        let memory = self.memory;
-        let id = self.shape.operator(reference);
-        let pipeline = self.shape.pipeline(reference);
-        // A runtime filter reaches a scan through a filter and a projection and through nothing
-        // else, because everything else either rebinds the column it is about or decides which rows
-        // come out by counting them. See `Builder::sideways`. A table function is a scan for this
-        // purpose when it reads a file, and the branch below takes the filter whether it is one or
-        // not, so a table function that is not a file scan drops it here all the same.
-        if !{
-            let matched_relation = plan.node(reference);
-
-            (matched_relation.is::<logical::Get>())
-                || ((matched_relation.is::<logical::Filter>())
-                    || ((matched_relation.is::<logical::Project>())
-                        || (matched_relation.is::<logical::TableFunction>())))
-        } {
-            // A join that passes a driving row through unchanged passes the filters about it on
-            // too, and they go into `above` so that its own can take the place of the one it got.
-            let inherited = self.sideways.take();
-            if sideways::through(plan.node(reference)).is_some() {
-                self.above.extend(inherited);
-            } else {
-                self.above.clear();
-            }
-        }
-        // A cutoff travels the same way and stops one node short of it, for the reason on the field.
-        if !{
-            let matched_relation = plan.node(reference);
-
-            (matched_relation.is::<logical::Get>())
-                || ((matched_relation.is::<logical::Filter>())
-                    || (matched_relation.is::<logical::Project>()))
-        } {
-            self.cutoff = None;
-        }
-        let segment = {
-            let matched_relation = plan.node(reference);
-
-            if let Some(logical::Get { catalog: database, schema, table, index, columns, .. }) =
-                matched_relation.downcast_ref::<logical::Get>().copied()
-            {
-                {
-                    let name = QualifiedName::new(
-                        plan.string(database),
-                        plan.string(schema),
-                        plan.string(table),
-                    );
-                    for aside in &self.above {
-                        aside.set_aside();
-                    }
-                    if let Some(own) = self.sideways.as_ref() {
-                        own.own();
-                    }
-                    let filters = Filters {
-                        pruning: std::mem::take(&mut self.pruning),
-                        needles: std::mem::take(&mut self.needles),
-                        pushed: self.pushing.take(),
-                        sideways: self.sideways.take(),
-                        also: std::mem::take(&mut self.above),
-                        cutoff: self.cutoff.take(),
-                    };
-                    // Read before the filters are handed over, because it is the one thing the scan's
-                    // row in the document needs out of them and the scan owns them after this line.
-                    let moved = filters.pushed.as_ref().map(|pushed| pushed.node);
-                    let counters = self.watch_doing(
-                        reference,
-                        moved,
-                        id,
-                        pipeline,
-                        "Scan",
-                        Some(plan.string(table)),
-                    );
-                    let (schema_name, table_name) = (schema, table);
-                    let table = self.catalog.table(&name)?;
-                    let scan = NativeScanCursor::new(
-                        plan,
-                        table,
-                        index,
-                        columns,
-                        filters,
-                        self.seams,
-                        self.session,
-                    )?
-                    .watched(counters.clone());
-                    let schema = scan.schema().clone();
-                    let operator = Arc::new(brew_physical_planner::Scan {
-                        output: schema.clone(),
-                        binding: brew_physical_planner::SourceBinding {
-                            source: brew_physical_planner::SourceId(0),
-                            columns: crate::scan::source::scan_columns(table, schema.fields())?,
-                        },
-                        table: brew_physical_planner::TableReference {
-                            catalog: plan.string(database).to_owned(),
-                            schema: plan.string(schema_name).to_owned(),
-                            table: plan.string(table_name).to_owned(),
-                        },
-                        index,
-                        pruning: vec![],
-                        needles: vec![],
-                        predicate: None,
-                    });
-                    let cursor: Box<dyn brew_physical_planner::ScanCursor + 'a> = Box::new(scan);
-                    let state = operator.prepare_source_state(cursor);
-                    Segment::new(brew_pipeline::watch_source(state, counters), schema)
-                        .reads()
-                }
-            } else if matched_relation.is::<logical::Dummy>() {
-                {
-                    let dummy = Dummy::new();
-                    let schema = dummy.schema().clone();
-                    let counters = self.watch(reference, id, pipeline, "Dummy", None);
-                    Segment::new(Arc::new(Watched::new(dummy, counters)), schema)
-                }
-            } else if let Some(logical::Values { index, columns, rows }) =
-                matched_relation.downcast_ref::<logical::Values>().copied()
-            {
-                {
-                    let values = Values::new(plan, index, columns, rows, self.session)?;
-                    let schema = values.schema().clone();
-                    let counters = self.watch(reference, id, pipeline, "Values", None);
-                    Segment::new(Arc::new(Watched::new(values, counters)), schema)
-                }
-            } else if matched_relation.is::<logical::TableFunction>() {
-                self.table_function(reference)?.reads()
-            } else if let Some(logical::LateralFunction {
-                input,
-                index,
-                function,
-                args,
-                columns,
-                ordinality,
-                ..
-            }) = matched_relation.downcast_ref::<logical::LateralFunction>().copied()
-            {
-                {
-                    let below = self.node(input)?;
-                    let name = plan.string(function);
-                    if TableFunction::lookup(name) == Some(TableFunction::Unnest) {
-                        let unnest = LateralUnnest::new(
-                            plan,
-                            &below.schema,
-                            index,
-                            args,
-                            columns,
-                            ordinality,
-                            self.cancel,
-                        )?
-                        .in_session(self.session);
-                        let schema = unnest.schema().clone();
-                        let counters = self.watch(reference, id, pipeline, "Unnest", None);
-                        return Ok(below.then(Arc::new(Watched::new(unnest, counters)), schema));
-                    }
-                    if matches!(
-                        TableFunction::lookup(name),
-                        Some(TableFunction::JsonEach | TableFunction::JsonTree)
-                    ) {
-                        let walk = LateralJson::new(
-                            plan,
-                            &below.schema,
-                            index,
-                            name,
-                            args,
-                            columns,
-                            ordinality,
-                            self.cancel,
-                        )?
-                        .in_session(self.session);
-                        let schema = walk.schema().clone();
-                        let counters = self.watch(reference, id, pipeline, "JsonWalk", Some(name));
-                        return Ok(below.then(Arc::new(Watched::new(walk, counters)), schema));
-                    }
-                    let lateral = LateralSeries::new(
-                        plan,
-                        &below.schema,
-                        index,
-                        name,
-                        args,
-                        columns,
-                        ordinality,
-                        self.cancel,
-                    )?
-                    .in_session(self.session);
-                    let schema = lateral.schema().clone();
-                    let counters = self.watch(reference, id, pipeline, "Series", Some(name));
-                    below.then(Arc::new(Watched::new(lateral, counters)), schema)
-                }
-            } else if let Some(logical::Fetch { input, index, args, columns, row }) =
-                matched_relation.downcast_ref::<logical::Fetch>().copied()
-            {
-                {
-                    let below = self.node(input)?;
-                    let counters = self.watch(reference, id, pipeline, "Fetch", None);
-                    let fetch = Fetch::new(plan, &below.schema, index, args, columns, row)?
-                        .in_session(self.session)
-                        .watched(counters.clone());
-                    let schema = fetch.schema().clone();
-                    below.then(Arc::new(Watched::new(fetch, counters)), schema)
-                }
-            } else if let Some(logical::TableFetch {
-                input,
-                index,
-                catalog,
-                schema,
-                table,
-                columns,
-                row,
-            }) = matched_relation.downcast_ref::<logical::TableFetch>().copied()
-            {
-                {
-                    let below = self.node(input)?;
-                    let name = QualifiedName::new(
-                        plan.string(catalog),
-                        plan.string(schema),
-                        plan.string(table),
-                    );
-                    let counters = self.watch(reference, id, pipeline, "TableFetch", None);
-                    let fetch = TableFetch::new(
-                        plan,
-                        &below.schema,
-                        index,
-                        self.catalog.table(&name)?,
-                        columns,
-                        row,
-                    )?
-                    .in_session(self.session);
-                    let schema = fetch.schema().clone();
-                    below.then(Arc::new(Watched::new(fetch, counters)), schema)
-                }
-            } else if let Some(logical::Filter { input, predicate }) =
-                matched_relation.downcast_ref::<logical::Filter>().copied()
-                && (self.pruning_only == Some(reference))
-            {
-                {
-                    self.pruning = brew_logical_planner::optimizer::bounds::of(plan, input, predicate);
-                    self.needles = brew_logical_planner::optimizer::bounds::needles(plan, input, predicate);
-                    let below = self.node(input)?;
-                    self.pruning = Vec::new();
-                    self.needles = Vec::new();
-                    below
-                }
-            } else if let Some(logical::Filter { input, predicate }) =
-                matched_relation.downcast_ref::<logical::Filter>().copied()
-            {
-                {
-                    let marks = self.marking == Some(reference);
-                    self.pruning = brew_logical_planner::optimizer::bounds::of(plan, input, predicate);
-                    self.needles = brew_logical_planner::optimizer::bounds::needles(plan, input, predicate);
-                    // Which filters can go is not decided here, because `EXPLAIN` has to say the same
-                    // thing about the same plan and a second copy of the condition is a second chance
-                    // to answer it differently.
-                    self.pushing =
-                        brew_logical_planner::optimizer::bounds::into_scan(plan, reference).map(|moved| Pushdown {
-                            node: reference,
-                            predicate,
-                            inputs: None,
-                            tests: moved.tests,
-                            whole: moved.whole,
-                            conjuncts: moved.conjuncts,
-                            marks,
-                        });
-                    // Whether there was an offer at all, held here because afterwards the field says
-                    // only whether there is one now. Gone can mean taken or it can mean never made, and
-                    // reading the second as the first is this filter deleting itself.
-                    let offered = self.pushing.is_some();
-                    let below = match count_having_aggregate(plan, input, predicate) {
-                        Some((aggregate, call, minimum)) => {
-                            let Some(logical::Aggregate {
-                                input: under,
-                                index,
-                                groups,
-                                aggregates,
-                            }) = (plan.node(aggregate))
-                                .downcast_ref::<logical::Aggregate>()
-                                .copied()
-                            else {
-                                unreachable!("count_having_aggregate returned another node")
-                            };
-                            self.aggregate(
-                                aggregate,
-                                under,
-                                index,
-                                groups,
-                                aggregates,
-                                AggregateBound {
-                                    max_groups: None,
-                                    top_counts: None,
-                                    having_count: Some((call, minimum)),
-                                    having_total: None,
-                                },
-                            )?
-                        }
-                        None => match total_having_aggregate(plan, input, predicate) {
-                            Some((aggregate, call, minimum)) => {
-                                let Some(logical::Aggregate {
-                                    input: under,
-                                    index,
-                                    groups,
-                                    aggregates,
-                                }) = (plan.node(aggregate))
-                                    .downcast_ref::<logical::Aggregate>()
-                                    .copied()
-                                else {
-                                    unreachable!("total_having_aggregate returned another node")
-                                };
-                                self.aggregate(
-                                    aggregate,
-                                    under,
-                                    index,
-                                    groups,
-                                    aggregates,
-                                    AggregateBound {
-                                        max_groups: None,
-                                        top_counts: None,
-                                        having_count: None,
-                                        having_total: Some((call, minimum)),
-                                    },
-                                )?
-                            }
-                            None => self.node(input)?,
-                        },
-                    };
-                    // Cleared whether or not the scan arm took them, because a filter over anything
-                    // else leaves them sitting there for whatever scan the walk reaches next.
-                    self.pruning = Vec::new();
-                    self.needles = Vec::new();
-                    // And the offer taken back, for the same reason. An offer that was made and is no
-                    // longer there is one the scan below took, which means it is applying this predicate
-                    // itself and there is no operator to build here. Anything else and the filter runs
-                    // where it always did.
-                    let taken = offered && self.pushing.take().is_none();
-                    self.pushing = None;
-                    if taken {
-                        return Ok(below);
-                    }
-                    let schema = below.schema.clone();
-                    let filter = legacy_execution::filter(
-                        plan,
-                        reference,
-                        predicate,
-                        &schema,
-                        self.seams,
-                        self.session,
-                        marks,
-                    )?;
-                    let counters = self.watch(reference, id, pipeline, "Filter", None);
-                    below.then(brew_pipeline::watch_stream(filter, counters), schema)
-                }
-            } else if let Some(logical::Project { input, index, exprs, names }) =
-                matched_relation.downcast_ref::<logical::Project>().copied()
-            {
-                {
-                    let below = self.node(input)?;
-                    let expressions = plan.expr_list(exprs);
-                    let names = plan.name_list(names);
-                    if names.len() != expressions.len() {
-                        return Err(Error::internal("projection name count changed"));
-                    }
-                    let fields = expressions
-                        .iter()
-                        .zip(names)
-                        .map(|(&expr, &name)| {
-                            Field::new(plan.string(name), plan.expr_type(expr).clone())
-                        })
-                        .collect();
-                    let schema = Schema::numbered(fields, index);
-                    let project = legacy_execution::project(
-                        plan,
-                        reference,
-                        &below.schema,
-                        schema.clone(),
-                        self.seams,
-                        self.session,
-                    )?;
-                    let counters = self.watch(reference, id, pipeline, "Project", None);
-                    below.then(brew_pipeline::watch_stream(project, counters), schema)
-                }
-            } else if let Some(logical::Aggregate { input, index, groups, aggregates }) =
-                matched_relation.downcast_ref::<logical::Aggregate>().copied()
-            {
-                {
-                    let top_counts =
-                        self.top_counts.iter().find_map(|&(aggregate, bound, call)| {
-                            (aggregate == reference).then_some((bound, call))
-                        });
-                    self.aggregate(
-                        reference,
-                        input,
-                        index,
-                        groups,
-                        aggregates,
-                        AggregateBound {
-                            max_groups: None,
-                            top_counts,
-                            having_count: None,
-                            having_total: None,
-                        },
-                    )?
-                }
-            } else if let Some(logical::Sort { input, keys }) =
-                matched_relation.downcast_ref::<logical::Sort>().copied()
-            {
-                {
-                    let below = self.node(input)?;
-                    let schema = below.schema.clone();
-                    let (sort, out) = Sort::new(plan, &schema, keys, memory)?;
-                    let sort = sort.in_session(self.session);
-                    let counters = self.watch(reference, id, pipeline, "Sort", None);
-                    let reading = Arc::clone(&counters);
-                    self.close(below, pipeline, Arc::new(Watched::new(sort, counters)));
-                    Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline)
-                }
-            } else if let Some(logical::Limit { input, count, offset }) =
-                matched_relation.downcast_ref::<logical::Limit>().copied()
-            {
-                {
-                    // Only a limit that is a pair of numbers here can cap the grouping below it. One
-                    // that reads its count off the rows does not have the number yet, and the point of
-                    // the cap is to stop the hash table growing before the first row comes out.
-                    let max_groups = count
-                        .rows()
-                        .zip(offset.rows())
-                        .and_then(|(count, offset)| count.checked_add(offset))
-                        .and_then(|count| usize::try_from(count).ok());
-                    let below = {
-                        let matched_relation = (plan.node(input).snapshot(), max_groups);
-
-                        if let (
-                            Some(logical::Aggregate { input: under, index, groups, aggregates }),
-                            Some(max_groups),
-                        ) = (
-                            matched_relation.0.downcast_ref::<logical::Aggregate>().copied(),
-                            matched_relation.1,
-                        ) {
-                            self.aggregate(
-                                input,
-                                under,
-                                index,
-                                groups,
-                                aggregates,
-                                AggregateBound {
-                                    max_groups: Some(max_groups),
-                                    top_counts: None,
-                                    having_count: None,
-                                    having_total: None,
-                                },
-                            )?
-                        } else {
-                            self.node(input)?
-                        }
-                    };
-                    let schema = below.schema.clone();
-                    let limit =
-                        Limit::new(edge(plan, count, &schema)?, edge(plan, offset, &schema)?)
-                            .in_session(self.session);
-                    let counters = self.watch(reference, id, pipeline, "Limit", None);
-                    below.then(Arc::new(Watched::new(limit, counters)), schema)
-                }
-            } else if let Some(logical::LimitTies { input, keys, count, offset }) =
-                matched_relation.downcast_ref::<logical::LimitTies>().copied()
-            {
-                {
-                    let below = self.node(input)?;
-                    let schema = below.schema.clone();
-                    let exprs: Vec<ExprRef> =
-                        plan.sort_key_list(keys).iter().map(|key| key.expr).collect();
-                    let limit =
-                        Limit::new(edge(plan, count, &schema)?, edge(plan, offset, &schema)?)
-                            .with_ties(Prepared::new(plan, &exprs, &schema)?)
-                            .in_session(self.session);
-                    let counters = self.watch(reference, id, pipeline, "Limit", None);
-                    below.then(Arc::new(Watched::new(limit, counters)), schema)
-                }
-            } else if let Some(logical::LimitPercent { input, percent, offset }) =
-                matched_relation.downcast_ref::<logical::LimitPercent>().copied()
-            {
-                {
-                    // A breaker rather than a stream, because a share of the input is not known until
-                    // the input has ended. So the pipeline below this one closes here and the rows come
-                    // back out of the buffer the finish fills.
-                    let below = self.node(input)?;
-                    let schema = below.schema.clone();
-                    let (limit, out) = LimitPercent::new(
-                        portion(plan, percent, &schema)?,
-                        edge(plan, offset, &schema)?,
-                        memory,
-                        self.session,
-                    );
-                    let counters = self.watch(reference, id, pipeline, "LimitPercent", None);
-                    let reading = Arc::clone(&counters);
-                    self.close(below, pipeline, Arc::new(Watched::new(limit, counters)));
-                    Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline)
-                }
-            } else if let Some(logical::TopN { input, keys, count, offset }) =
-                matched_relation.downcast_ref::<logical::TopN>().copied()
-            {
-                {
-                    if let Some((aggregate, call)) = count_top_aggregate(plan, input, keys) {
-                        let bound = count.saturating_add(offset);
-                        if let Ok(bound) = usize::try_from(bound) {
-                            self.top_counts.push((aggregate, bound, call));
-                        }
-                    }
-                    // Made before the input is walked into, because the scan at the bottom of it takes
-                    // a reader on this while it is built and the top N only fills it while the query
-                    // runs. It stays inert unless the arming below finds a scan column the ordering is
-                    // on, which is a scan that reads everything exactly as it did before.
-                    let cutoff = Cutoff::new();
-                    self.cutoff = Some(Arc::clone(&cutoff));
-                    let below = self.node(input)?;
-                    self.cutoff = None;
-                    // Armed afterwards, like the join's own filter and for the same reason: the binding
-                    // the top N knows is the one the projection above the scan hands it, so it has to be
-                    // walked down to the scan's own before the scan can be asked about it.
-                    let _ = cutoff::arm(&cutoff, plan, input, keys);
-                    let schema = below.schema.clone();
-                    let (top, out) = TopN::new(plan, &schema, keys, count, offset, memory)?;
-                    let top = top.telling(cutoff).in_session(self.session);
-                    let counters = self.watch(reference, id, pipeline, "TopN", None);
-                    let reading = Arc::clone(&counters);
-                    self.close(below, pipeline, Arc::new(Watched::new(top, counters)));
-                    Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline)
-                }
-            } else if let Some(logical::Distinct { input, on }) =
-                matched_relation.downcast_ref::<logical::Distinct>().copied()
-            {
-                {
-                    let below = self.node(input)?;
-                    let schema = below.schema.clone();
-                    let (distinct, out) = Distinct::new(plan, &schema, on, memory)?;
-                    let distinct = distinct.in_session(self.session);
-                    let counters = self.watch(reference, id, pipeline, "Distinct", None);
-                    let reading = Arc::clone(&counters);
-                    self.close(below, pipeline, Arc::new(Watched::new(distinct, counters)));
-                    Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline)
-                }
-            } else
-            // One pipeline rather than two, which is the whole of what this node buys. The parent
-            // is not walked into at all: it is read column by column out of the catalog, and what
-            // the child's rows carry away from it is a row id per row and a pointer per column.
-            if let Some(logical::LinkJoin { child, parent, kind, conditions, rid, keyed }) =
-                matched_relation.downcast_ref::<logical::LinkJoin>().copied()
-            {
-                {
-                    let found = self.linked(reference, child, parent, conditions, keyed)?;
-                    let below = self.node(child)?;
-                    // A parent key column is the child's key column over the rows an inner join keeps,
-                    // when both are the same type, so it is taken from the child rather than gathered.
-                    let child_types = below.schema.types();
-                    let parent_types = found.parent_schema.types();
-                    let keys: Vec<(usize, usize)> = found
-                        .keys
-                        .iter()
-                        .filter_map(|&(child_key, parent_key)| {
-                            let at = below.schema.position_of(child_key)?;
-                            let taken = found.parent_schema.position_of(parent_key)?;
-                            (child_types.get(at)? == parent_types.get(taken)?)
-                                .then_some((taken, at))
-                        })
-                        .collect();
-                    let operator = LinkJoin::new(
-                        plan,
-                        kind,
-                        found.by,
-                        found.parent,
-                        found.projected,
-                        rid,
-                        &below.schema,
-                        &found.parent_schema,
-                        self.seams,
-                        memory,
-                        self.cancel.clone(),
-                    )?
-                    .taking_keys(&keys)
-                    .testing(found.tested)
-                    .in_session(self.session);
-                    let schema = operator.schema().clone();
-                    let counters = self.watch(reference, id, pipeline, "LinkJoin", None);
-                    below.then(Arc::new(Watched::new(operator, counters)), schema)
-                }
-            } else if matched_relation.is::<logical::Join>() {
-                self.join(reference)?
-            } else if let Some(logical::CrossProduct { left, right }) =
-                matched_relation.downcast_ref::<logical::CrossProduct>().copied()
-            {
-                {
-                    // The right side runs first and is kept as the chunks it arrived in, because it is
-                    // replayed once per left row. The left side streams, which is the whole point of
-                    // this operator: the product is produced a chunk at a time and never held, so the
-                    // product stays in the pipeline the left rows came from rather than starting one.
-                    let keep_id = self.gathered(reference);
-                    let aside = self.shape.pipeline(right);
-                    let right = self.node(right)?;
-                    let right_schema = right.schema.clone();
-                    let (keep, kept) = Keep::new(memory);
-                    let held = self.watch(reference, keep_id, aside, "Keep", None);
-                    self.close(right, aside, Arc::new(Watched::new(keep, held)));
-                    let mut left = self.node(left)?;
-                    let cross = CrossProduct::new(&left.schema, &right_schema, kept);
-                    let schema = cross.schema().clone();
-                    let counters = self.watch(reference, id, pipeline, "CrossProduct", None);
-                    left.after.push(aside);
-                    left.then(Arc::new(Watched::new(cross, counters)), schema)
-                }
-            } else if let Some(logical::SetOp { left, right, kind, all, index }) =
-                matched_relation.downcast_ref::<logical::SetOp>().copied()
-            {
-                {
-                    // The right side runs first, because nothing can be said about a left row until the
-                    // whole right side has been counted. That is the dependency edge, spelled out.
-                    let gather_id = self.gathered(reference);
-                    let counting = self.shape.pipeline(right);
-                    let right = self.node(right)?;
-                    let (gather, gathered) = Gather::new(memory);
-                    let kept = self.watch(reference, gather_id, counting, "Gather", None);
-                    self.close(right, counting, Arc::new(Watched::new(gather, kept)));
-                    let mut left = self.node(left)?;
-                    let (setop, out) = SetOp::new(&left.schema, gathered, kind, all, index, memory);
-                    let schema = setop.schema().clone();
-                    let counters = self.watch(reference, id, pipeline, "SetOp", None);
-                    let reading = Arc::clone(&counters);
-                    left.after.push(counting);
-                    self.close(left, pipeline, Arc::new(Watched::new(setop, counters)));
-                    Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline)
-                }
-            } else
-            // Unnesting either removes this node or refuses the query, and it runs before every
-            // other pass, so nothing a query can be written as arrives here. What is left is a
-            // pass that built one, which is a bug in that pass rather than a gap anyone wrote.
-            if matched_relation.is::<logical::DependentJoin>() {
-                {
-                    return Err(Error::internal(
-                        "a dependent join reached execution before subquery unnesting",
-                    ));
-                };
-            } else if let Some(logical::Window {
-                input,
-                index,
-                partition,
-                order,
-                frame,
-                expressions,
-            }) = matched_relation.downcast_ref::<logical::Window>().copied()
-            {
-                {
-                    let below = self.node(input)?;
-                    let written = Written { index, partition, order, frame, expressions };
-                    let (window, out) = Window::new(
-                        plan,
-                        &below.schema,
-                        &written,
-                        memory,
-                        self.session.semantics().frame_offsets(),
-                    )?;
-                    let window = window.in_session(self.session);
-                    let schema = window.schema().clone();
-                    let counters = self.watch(reference, id, pipeline, "Window", None);
-                    let reading = Arc::clone(&counters);
-                    self.close(below, pipeline, Arc::new(Watched::new(window, counters)));
-                    Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline)
-                }
-            } else if let Some(logical::MaterializedCte { definition, body, cte, .. }) =
-                matched_relation.downcast_ref::<logical::MaterializedCte>().copied()
-            {
-                {
-                    // The definition runs first and the rows are held, which is what the word
-                    // materialized asked for. This node is the sink of the pipeline that fills them,
-                    // the same way a sort is the sink of the pipeline under it, and the body carries on
-                    // in whatever pipeline the parent was in because it is never held.
-                    //
-                    // The pipeline is closed before the body is walked, so it is on the list ahead of
-                    // everything the body builds and the rows exist by the time anything reads them.
-                    let held = self.node(definition)?;
-                    let (keep, chunks) = Keep::new(memory);
-                    let counters = self.watch(reference, id, pipeline, "MaterializedCTE", None);
-                    self.close(held, pipeline, Arc::new(Watched::new(keep, counters)));
-                    self.held.push(Held { cte, chunks, filling: Some(pipeline) });
-                    let segment = self.node(body);
-                    self.held.pop();
-                    segment?
-                }
-            } else if let Some(logical::RecursiveCte {
-                anchor,
-                recursive,
-                index,
-                cte,
-                all,
-                columns,
-                recurring,
-                key,
-                aggregates,
-                folds,
-                wanted,
-                ..
-            }) = matched_relation.downcast_ref::<logical::RecursiveCte>().copied()
-            {
-                {
-                    // The anchor ends here, and the rounds run in this node's finish, each one a query
-                    // of its own built over the rows the round before made. See `crate::join::recursive`.
-                    // The materialisations the rounds can read are filled before the anchor starts,
-                    // which is the only waiting the rounds need, since they run inside this pipeline.
-                    let mut below = self.node(anchor)?;
-                    below.after.extend(self.held.iter().filter_map(|held| held.filling));
-                    let schema = Schema::numbered(plan.field_list(columns).to_vec(), index);
-                    let recurring = reads_cte(plan, recursive, recurring).then_some(recurring);
-                    let round = Round {
-                        plan,
-                        catalog: self.catalog,
-                        recursive,
-                        cte,
-                        recurring,
-                        once: recurring.is_none() && !reads_cte(plan, recursive, cte),
-                        cancel: self.cancel.clone(),
-                        memory: memory.clone(),
-                        seams: self.seams.clone(),
-                        session: self.session.clone(),
-                        outer: self
-                            .held
-                            .iter()
-                            .map(|held| (held.cte, held.chunks.clone()))
-                            .collect(),
-                    };
-                    let key = plan.position_list(key).iter().map(|&at| at as usize).collect();
-                    let folds: Vec<Fold> = plan
-                        .field_list(aggregates)
-                        .iter()
-                        .zip(plan.position_list(folds).chunks(2))
-                        .map(|(call, into)| Fold {
-                            into: into[0] as usize,
-                            name: call.name.clone(),
-                            returns: call.ty.clone(),
-                            args: into[1] as usize,
-                        })
-                        .collect();
-                    // With `ALL` a round reads the rows made as they came, which are the anchor's
-                    // types where an aggregate's answer is typed otherwise.
-                    let mut working = schema.types();
-                    if all {
-                        let width = working.len();
-                        working.clone_from_slice(&below.schema.types()[..width]);
-                    }
-                    let wanted = wanted.map(|wanted| usize::try_from(wanted).unwrap_or(usize::MAX));
-                    let (fixpoint, out) =
-                        Fixpoint::new(round, schema.clone(), all, key, folds, working, wanted);
-                    let counters = self.watch(reference, id, pipeline, "RecursiveCTE", None);
-                    let reading = Arc::clone(&counters);
-                    self.close(below, pipeline, Arc::new(Watched::new(fixpoint, counters)));
-                    Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline)
-                }
-            } else if let Some(logical::Consistent { index, columns, reducer }) =
-                matched_relation.downcast_ref::<logical::Consistent>().copied()
-            {
-                {
-                    // One pipeline per relation, children of the join tree first, each ending in the
-                    // sink that runs the first sweep over it, and then this node as the source of the
-                    // one row. Each relation's pipeline waits for its children's, because its sink
-                    // reads the keys they kept, or for its parent's where it trails it. See
-                    // `crate::aggregate::consistent`.
-                    let tree = plan.reducer(reducer);
-                    let fields = plan.field_list(columns).to_vec();
-                    let types = fields.iter().map(|field| field.ty.clone()).collect();
-                    let shared = Arc::new(Reduction::new(tree, types, memory)?);
-                    // The keys each relation keeps are also handed to the scans of the relations that
-                    // share a class with it, its parent's among them, which test their rows against
-                    // them before they read the other columns. Made up front because a relation's sink
-                    // fills its edges and the scans that read them may be built later, and those say
-                    // which column each edge is about.
-                    let feeds: Vec<Vec<(usize, u32, Arc<Sideways<'a>>)>> = (0..tree.leaves.len())
-                        .map(|at| {
-                            shared
-                                .readers(at)
-                                .map(|(reader, column)| (reader, column, Sideways::new()))
-                                .collect()
-                        })
-                        .collect();
-                    // The extremes read late, each with the table its relation scans and the column.
-                    let fetches = tree
-                        .extremes
-                        .iter()
-                        .map(|extreme| {
-                            let Some(name) = extreme.fetch else { return Ok(None) };
-                            let input = tree.leaves[extreme.leaf as usize].input;
-                            let lost =
-                                || Error::internal("a consistent node fetches from no table");
-                            let binding =
-                                relation_column(plan, input, extreme.column).ok_or_else(lost)?;
-                            let (table, _) = scanned(plan, self.catalog, input, binding.table)?
-                                .ok_or_else(lost)?;
-                            let column =
-                                table.column_index(plan.string(name)).ok_or_else(|| {
-                                    Error::internal(
-                                        "a consistent node fetches a column its table lacks",
-                                    )
-                                })?;
-                            Ok(Some((table, column)))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let reducing = self.session.rules().enabled(Rule::GraphReduction);
-                    let mut filled: Vec<PipelineRef> = Vec::with_capacity(tree.leaves.len());
-                    for (at, leaf) in tree.leaves.iter().enumerate() {
-                        let own = self.shape.pipeline(leaf.input);
-                        let position = u32::try_from(at).map_err(|_| {
-                            Error::internal("a join tree of more than u32::MAX relations")
-                        })?;
-                        for &(_, column, ref feed) in
-                            feeds.iter().flatten().filter(|(reader, ..)| *reader == at)
-                        {
-                            if let Some(binding) = relation_column(plan, leaf.input, column) {
-                                if reducing
-                                    && let Some(exact) =
-                                        listing(plan, self.catalog, leaf.input, binding)
-                                {
-                                    feed.exactly(exact);
-                                }
-                                feed.about(binding);
-                                self.above.push(Arc::clone(feed));
-                            }
-                        }
-                        let below = self.node(leaf.input);
-                        self.above.clear();
-                        let mut below = below?;
-                        below.after.extend(
-                            tree.children(position)
-                                .filter(|&(child, _)| child < position)
-                                .map(|(child, _)| filled[child as usize]),
-                        );
-                        if let Some(edge) = leaf.parent.filter(|_| tree.trailing(position)) {
-                            below.after.push(filled[edge.leaf as usize]);
-                        }
-                        // A scan also waits for every relation before it that hands it keys, so that
-                        // it reads the whole set and not what was kept by the time it started. The
-                        // planner puts the cheap relations first and the dear ones last for exactly
-                        // this, and a dear scan that set off early would read every row it has.
-                        for (source, edges) in feeds.iter().enumerate().take(at) {
-                            if edges.iter().any(|(reader, ..)| *reader == at)
-                                && !below.after.contains(&filled[source])
-                            {
-                                below.after.push(filled[source]);
-                            }
-                        }
-                        let edges = feeds[at].iter().map(|(_, _, feed)| Arc::clone(feed)).collect();
-                        let collect = Collect::new(Arc::clone(&shared), at, edges, fetches.clone());
-                        self.close(below, own, Arc::new(collect));
-                        filled.push(own);
-                    }
-                    let counters = self.watch(reference, id, pipeline, "Consistent", None);
-                    let answer = Answer::new(shared, Schema::numbered(fields, index), fetches)
-                        .watched(Arc::clone(&counters));
-                    let schema = answer.schema().clone();
-                    Segment {
-                        source: Arc::new(Watched::new(answer, counters)),
-                        streams: Vec::new(),
-                        schema,
-                        after: filled,
-                        reads: false,
-                    }
-                }
-            } else if let Some(logical::CteScan { index, cte, columns, .. }) =
-                matched_relation.downcast_ref::<logical::CteScan>().copied()
-            {
-                {
-                    // A read of the held rows, which is a leaf the same way a scan of a table is. Each
-                    // one takes a reader of its own, because the rows were held so that every read gets
-                    // all of them and a shared cursor would split one pass between the reads instead.
-                    //
-                    // The columns are bound against this node's own index rather than the definition's,
-                    // which is what everything above it was bound against.
-                    let Some(source) = self.held.iter().rev().find(|held| held.cte == cte) else {
-                        return Err(Error::internal(
-                            "a read of a materialisation that is not being filled",
-                        ));
-                    };
-                    let filling = source.filling;
-                    let source = source.chunks.reader();
-                    let schema = Schema::numbered(plan.field_list(columns).to_vec(), index);
-                    let counters = self.watch(reference, id, pipeline, "CteScan", None);
-                    let mut segment = Segment::reading(
-                        Arc::new(Watched::new(source, counters)),
-                        schema,
-                        pipeline,
-                    );
-                    segment.after = filling.into_iter().collect();
-                    segment
-                }
-            } else {
-                return Err(Error::internal(format!(
-                    "unsupported logical operator {}",
-                    matched_relation.keyword()
-                )));
-            }
-        };
-        Ok(segment)
-    }
 }
 
 /// The column at `column` of what `input` produces, named the way the scan at the bottom of it
@@ -4840,7 +3469,7 @@ mod tests {
         else {
             panic!("the root is a Filter")
         };
-        let Expr::Compare { left, right, .. } = *plan.expr(predicate) else {
+        let Expr::Compare { left, right, .. } = plan.expr(predicate) else {
             panic!("the predicate is a comparison")
         };
         let less =

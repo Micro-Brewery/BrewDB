@@ -229,7 +229,7 @@ fn names(plan: &Plan, arguments: &[ExprRef]) -> Result<Vec<String>> {
 /// The value of an argument the binder folded into a constant.
 fn constant(plan: &Plan, argument: ExprRef) -> Result<&Value> {
     match plan.expr(argument) {
-        Expr::Constant(reference) => Ok(plan.value(*reference)),
+        Expr::Constant(reference) => Ok(plan.value(reference)),
         _ => Err(Error::internal("a table function argument that the binder did not fold")),
     }
 }

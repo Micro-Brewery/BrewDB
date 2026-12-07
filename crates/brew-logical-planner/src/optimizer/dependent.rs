@@ -52,7 +52,7 @@ fn rewrite(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     let bases: HashMap<ColumnBinding, usize> = keys
         .iter()
         .enumerate()
-        .filter_map(|(position, &key)| match *plan.expr(key) {
+        .filter_map(|(position, &key)| match plan.expr(key) {
             Expr::Column(binding) => Some((binding, position)),
             _ => None,
         })
@@ -83,7 +83,7 @@ fn rewrite(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
 
     let mut base_outputs = HashMap::new();
     for (output, &key) in kept.iter().enumerate() {
-        if let Expr::Column(binding) = *plan.expr(key) {
+        if let Expr::Column(binding) = plan.expr(key) {
             base_outputs.insert(binding, output);
         }
     }
@@ -122,7 +122,7 @@ fn replay(
     table: u32,
     outputs: &HashMap<ColumnBinding, usize>,
 ) -> ExprRef {
-    if let Expr::Column(binding) = *plan.expr(expr) {
+    if let Expr::Column(binding) = plan.expr(expr) {
         return column(plan, table, outputs[&binding], expr);
     }
     walk::rebuild(plan, expr, &mut |plan, child| replay(plan, child, table, outputs))

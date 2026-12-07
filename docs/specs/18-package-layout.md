@@ -16,7 +16,7 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 `brew-vector` (rank 1), vectors, physical forms, validity, selection vectors, string representation, block compression codecs, and encodings (`encoding/`, `compress/`). This is the widest interface in the system per document 7.1 and the boundary behind which new encodings and codecs land without changing anything above it.
 
-`brew-parser` (rank 1), dialect-neutral SQL AST, spans, `SqlDialect` and `SqlStatement` traits, lexer primitives, and textual round trip. Depends only on `brew-common`.
+`brew-parser` (rank 1), dialect-neutral SQL AST, spans, `SqlDialect`, `SqlStatement`, and `ParsedExpression` traits (with `Expr::Extension(ExtExprRef)`), lexer primitives, and textual round trip. Depends only on `brew-common`.
 
 `brew-pgwire` (rank 1), PostgreSQL wire protocol framing, startup negotiation, SCRAM authentication, and message codecs. Knows nothing about sockets or the query engine.
 
@@ -28,9 +28,9 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 `brew-pgtypes` (rank 2), PostgreSQL OID catalog, binary and text wire codecs, and type metadata.
 
-`brew-expr` (rank 2), bound expression types, expression arena, read access (`ExprAccess`), function identities, descriptors, signatures, scalar/aggregate/window contracts, `DataSource` scan traits, and immutable registration views. Depends only on `brew-common` and `brew-vector`.
+`brew-expr` (rank 2), bound expression types, the `Expression` trait (`ExpressionClass`, typed expression structs, `BoundExpr`, `ExprVisitor`, `ExprRewriter`), heterogeneous contiguous `dyn Expression` arena (`ExprArena` with `TypedPool<T>` storage and `Expr::Extension`), read access (`ExprAccess`), function identities, descriptors, signatures, scalar, aggregate, window, and table-function contracts, `DataSource` scan traits, and lock-free `FunctionView` and `TableFunctionView` registration snapshots. Depends only on `brew-common` and `brew-vector`.
 
-`brew-functions` (rank 3), unified scalar, nested, aggregate, window, regex, kernel, and system metadata function library, organized into `common/`, `scalar/`, `nested/`, `aggregate/`, `window/`, `kernels/`, and `regex/`.
+`brew-functions` (rank 3), unified scalar, nested, aggregate, window, table-function, regex, kernel, and system metadata function library, organized into `common/`, `scalar/`, `nested/`, `aggregate/`, `window/`, `kernels/`, `regex/`, `table_functions.rs`, and `registry.rs`.
 
 `brew-pipeline` (rank 3), pure morsel-driven pipeline execution runtime, `MetaPipeline`, `PipelineExecutor`, worker `Pool`, `Lease`, `Progress`, instrumentation, and operator state contracts, decoupled from concrete relational operators.
 
@@ -46,9 +46,9 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 **Logical and physical planning (Ranks 5 to 12).**
 
-`brew-logical-planner` (rank 5), logical query compilation organized into three explicit responsibility layers: `plan/` (immutable bound logical plan IR, operators, validation, `Shape`, and textual round-trip), `bind/` (SQL name, type, overload, subquery, and statement binding), and `optimizer/` (fixed-sequence logical rewrite passes, cardinality estimation, join ordering, and predicate transfer). Language policy (`Dialect`, `Semantics`) is statically enforced by `cargo xtask layers` to stop at `bind/`.
+`brew-logical-planner` (rank 5), logical query compilation organized into four explicit responsibility areas: `plan/` (immutable bound logical plan IR, `OperatorArena`, `PlanAnnotations` side tables, validation, `Shape`, and textual round-trip), `operators/` (`LogicalOperator` trait and all 26 concrete logical operators in dedicated modules), `bind/` (`BinderHost`, `StatementBinder`, SQL name, type, overload, subquery, and statement binding), and `optimizer/` (unified `Pass` / `OptimizerRule` trait, extensible `OptimizerPipeline`, cardinality estimation, join ordering, and predicate transfer). Language policy (`Dialect`, `Semantics`) is statically enforced by `cargo xtask layers` to stop at `bind/`.
 
-`brew-physical-planner` (rank 12), immutable physical plan IR, executable physical operators, expression compilation, and extensible `PhysicalPlanner` shared by both execution backends, organized into `plan/`, `planner/`, `operators/`, and `expr/`.
+`brew-physical-planner` (rank 12), single immutable `PhysicalPlan` IR, all 26 built-in `PhysicalOperator` implementations, expression compilation with `InputBindings`, and rule-driven `PhysicalPlanner` / `PhysicalPlannerRule` split across per-operator-family `plan_*.rs` modules and shared by both execution backends with zero legacy fallback, organized into `plan/`, `planner/`, `operators/`, and `expr/`.
 
 **Execution backends (Rank 13 equal siblings).**
 
@@ -104,9 +104,9 @@ The claim in document 00 is that the crate structure lets modern work be adopted
 
 **A new encoding.** A module in `brew-encoding`, a row in the candidate table, kernels generated. Nothing above changes. This is the case the tree is most optimized for because it is the case that recurs most often.
 
-**A new operator algorithm** belongs to the corresponding executable physical operator and its planner selection. Unmigrated families remain in brew-exec until their physical migration; extensions implement the common operator and execution roles. A separate vectorized operator tree is not introduced.
+**A new operator algorithm** belongs to a `PhysicalOperator` and its `PhysicalPlannerRule` inside `brew-physical-planner`. Every built-in logical operator lowers through the single `PhysicalPlan` consumed by both `brew-exec-vectorized` and `brew-exec-compiled`; extensions implement the common operator and execution roles. A separate vectorized operator tree is not introduced.
 
-**A new optimizer rewrite.** A pass module in `brew-optimizer` with the uniform interface, automatically getting per-pass disabling and automatic bisection.
+**A new optimizer rewrite.** A pass implementing `Pass` (`OptimizerRule`) in `brew-logical-planner/src/optimizer/` registered in `OptimizerPipeline`, automatically getting per-pass disabling and automatic bisection.
 
 **A new execution model**, which is the hardest case and the one where a clean boundary is worth the most. A GPU backend, a different compilation strategy, a different vectorization width: this consumes a physical plan and produces results, which is why document 13.6 makes the physical plan serializable to Substrait. Sirius is the existence proof that this shape works.
 

@@ -1,9 +1,11 @@
-use crate::{Filter, FilterMode, Project, SourceBinding, SourceId, TableReference};
-use brew_common::{Field, Result};
-use brew_expr::{Expr, ExprAccess};
-use brew_logical_planner::Plan;
-
-use crate::{LegacyReason, PlanAttempt, SourceResolver, plan_physical};
+use crate::{
+    Aggregate, CrossProduct, CteScan, Distinct, Dummy, Filter, FilterMode, Join, Limit,
+    MaterializedCte, Project, SetOp, Sort, SourceBinding, SourceId, SourceResolver, TableReference,
+    TopN, Values, plan_physical,
+};
+use brew_common::{ErrorCode, Field, LogicalType, Result};
+use brew_expr::{ColumnBinding, Expr, ExprAccess};
+use brew_logical_planner::{ExpressionScope, LogicalOperator, NodeRef, Plan};
 
 #[derive(Default)]
 struct Sources {
@@ -21,11 +23,7 @@ fn planned_scan_filter_project_has_one_source_resolution_and_fixed_slots() {
     let plan = Plan::parse("Project #1 [#0.1::INTEGER AS second, #0.0::INTEGER AS first]\n  Filter (#0.0::INTEGER > 0::INTEGER)::BOOLEAN\n    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]").expect("logical plan");
     let before = plan.to_string();
     let mut sources = Sources::default();
-    let PlanAttempt::Planned(physical) =
-        plan_physical(&plan, plan.root(), &mut sources).expect("plan")
-    else {
-        panic!("the initial family must use common physical planning");
-    };
+    let physical = plan_physical(&plan, plan.root(), &mut sources).expect("plan");
     assert_eq!(sources.calls, 1);
     assert_eq!(physical.operators().len(), 3);
     assert_eq!(
@@ -35,8 +33,8 @@ fn planned_scan_filter_project_has_one_source_resolution_and_fixed_slots() {
     let project = physical.operators()[2].node.downcast_ref::<Project>().expect("project");
     let (exprs, inputs) = (&project.exprs, &project.bindings);
     let view = inputs.expressions(&plan);
-    assert_eq!(view.expr(exprs[0]), &Expr::Input(1));
-    assert_eq!(view.expr(exprs[1]), &Expr::Input(0));
+    assert_eq!(view.expr(exprs[0]), Expr::Input(1));
+    assert_eq!(view.expr(exprs[1]), Expr::Input(0));
     assert_eq!(plan.to_string(), before);
     plan.validate().expect("logical arena unchanged");
     assert!(physical.explain().contains("Filter (in Scan)"));
@@ -46,35 +44,226 @@ fn planned_scan_filter_project_has_one_source_resolution_and_fixed_slots() {
 #[test]
 fn a_filter_above_reordered_projection_stays_a_stream() {
     let plan = Plan::parse("Filter (#1.0::INTEGER > 0::INTEGER)::BOOLEAN\n  Project #1 [#0.1::INTEGER AS b, #0.0::INTEGER AS a]\n    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]").expect("logical plan");
-    let PlanAttempt::Planned(physical) =
-        plan_physical(&plan, plan.root(), &mut Sources::default()).expect("plan")
-    else {
-        panic!("physical plan")
-    };
+    let physical = plan_physical(&plan, plan.root(), &mut Sources::default()).expect("plan");
     let filter = physical.operators()[2].node.downcast_ref::<Filter>().expect("filter");
     assert_eq!(filter.mode, FilterMode::Stream);
     let predicate = filter.predicate;
     let view = filter.bindings.expressions(&plan);
-    let Expr::Compare { left, .. } = *view.expr(predicate) else { panic!("comparison") };
-    assert_eq!(view.expr(left), &Expr::Input(0));
+    let Expr::Compare { left, .. } = view.expr(predicate) else { panic!("comparison") };
+    assert_eq!(view.expr(left), Expr::Input(0));
 }
 
 #[test]
-fn unsupported_relation_is_explicit_and_does_not_open_sources() {
-    let plan = Plan::parse("Limit 1 offset 0\n  Get memory.main.t AS t #0 [a::INTEGER]")
+fn all_builtin_logical_operator_families_plan_without_legacy_fallback() {
+    let cases = [
+        ("Dummy", "Dummy", 1usize),
+        ("Values #0 [a::INTEGER] rows=[[1::INTEGER], [2::INTEGER]]", "Values", 1),
+        ("Limit 1 offset 0\n  Get memory.main.t AS t #0 [a::INTEGER]", "Limit", 2),
+        (
+            "TopN 5 offset 1 [#0.0::INTEGER ASC NULLS FIRST]\n  Get memory.main.t AS t #0 [a::INTEGER]",
+            "TopN",
+            2,
+        ),
+        (
+            "Sort [#0.0::INTEGER DESC NULLS LAST]\n  Get memory.main.t AS t #0 [a::INTEGER]",
+            "Sort",
+            2,
+        ),
+        ("Distinct on=[]\n  Get memory.main.t AS t #0 [a::INTEGER]", "Distinct", 2),
+        (
+            "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  Get memory.main.t AS t #0 [a::INTEGER]",
+            "Aggregate",
+            2,
+        ),
+        (
+            "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n  Get memory.main.a AS a #0 [x::INTEGER]\n  Get memory.main.b AS b #1 [x::INTEGER]",
+            "Join",
+            3,
+        ),
+        (
+            "CrossProduct\n  Get memory.main.a AS a #0 [x::INTEGER]\n  Get memory.main.b AS b #1 [y::INTEGER]",
+            "CrossProduct",
+            3,
+        ),
+        (
+            "SetOp UNION ALL #2\n  Get memory.main.a AS a #0 [x::INTEGER]\n  Get memory.main.b AS b #1 [x::INTEGER]",
+            "SetOp",
+            3,
+        ),
+        (
+            "MaterializedCte c @0 [x::INTEGER]\n  Get memory.main.a AS a #1 [x::INTEGER]\n  CteScan c @0 #2 [x::INTEGER]",
+            "MaterializedCte",
+            3,
+        ),
+    ];
+    for (text, root_name, expected_len) in cases {
+        let plan = Plan::parse(text).expect("logical plan");
+        let physical = plan_physical(&plan, plan.root(), &mut Sources::default())
+            .unwrap_or_else(|e| panic!("operator `{root_name}` must plan: {e}\n{text}"));
+        assert_eq!(physical.operators().len(), expected_len, "{text}");
+        assert_eq!(physical.root().node.name(), root_name, "{text}");
+    }
+    let agg_plan = Plan::parse(
+        "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  Get memory.main.t AS t #0 [a::INTEGER]",
+    )
+    .expect("agg");
+    let agg_phys = plan_physical(&agg_plan, agg_plan.root(), &mut Sources::default()).expect("plan");
+    assert!(agg_phys.root().node.downcast_ref::<Aggregate>().is_some());
+
+    let join_plan = Plan::parse(
+        "Join INNER on=[]\n  Get memory.main.a AS a #0 [x::INTEGER]\n  Get memory.main.b AS b #1 [y::INTEGER]",
+    )
+    .expect("join");
+    let join_phys =
+        plan_physical(&join_plan, join_plan.root(), &mut Sources::default()).expect("plan");
+    assert!(join_phys.root().node.downcast_ref::<Join>().is_some());
+
+    let cross_plan = Plan::parse(
+        "CrossProduct\n  Get memory.main.a AS a #0 [x::INTEGER]\n  Get memory.main.b AS b #1 [y::INTEGER]",
+    )
+    .expect("cross");
+    let cross_phys =
+        plan_physical(&cross_plan, cross_plan.root(), &mut Sources::default()).expect("plan");
+    assert!(cross_phys.root().node.downcast_ref::<CrossProduct>().is_some());
+
+    let setop_plan = Plan::parse(
+        "SetOp UNION ALL #2\n  Get memory.main.a AS a #0 [x::INTEGER]\n  Get memory.main.b AS b #1 [x::INTEGER]",
+    )
+    .expect("setop");
+    let setop_phys =
+        plan_physical(&setop_plan, setop_plan.root(), &mut Sources::default()).expect("plan");
+    assert!(setop_phys.root().node.downcast_ref::<SetOp>().is_some());
+
+    let cte_plan = Plan::parse(
+        "MaterializedCte c @0 [x::INTEGER]\n  Get memory.main.a AS a #1 [x::INTEGER]\n  CteScan c @0 #2 [x::INTEGER]",
+    )
+    .expect("cte");
+    let cte_phys = plan_physical(&cte_plan, cte_plan.root(), &mut Sources::default()).expect("plan");
+    assert!(cte_phys.root().node.downcast_ref::<MaterializedCte>().is_some());
+    assert!(cte_phys.operators()[1].node.downcast_ref::<CteScan>().is_some());
+
+    let _ = (
+        std::any::TypeId::of::<Dummy>(),
+        std::any::TypeId::of::<Values>(),
+        std::any::TypeId::of::<Limit>(),
+        std::any::TypeId::of::<Sort>(),
+        std::any::TypeId::of::<TopN>(),
+        std::any::TypeId::of::<Distinct>(),
+    );
+}
+
+#[test]
+fn lambda_expression_inside_project_plans_cleanly_with_captured_input_slot() {
+    let mut plan = Plan::parse("Get memory.main.t AS t #0 [xs::INTEGER[], k::INTEGER]")
         .expect("logical plan");
+    let scan = plan.root();
+    let xs = plan.add_expr(
+        Expr::Column(ColumnBinding::new(0, 0)),
+        LogicalType::List(Box::new(LogicalType::Integer)),
+    );
+    let k = plan.add_expr(Expr::Column(ColumnBinding::new(0, 1)), LogicalType::Integer);
+    let param_binding = ColumnBinding::new(99, 0);
+    let param_x = plan.add_expr(Expr::LambdaParam(param_binding), LogicalType::Integer);
+    let plus = plan.intern("+");
+    let body_args = plan.add_expr_list(&[param_x, k]);
+    let body = plan.add_expr(Expr::Function { name: plus, args: body_args }, LogicalType::Integer);
+    let param_name = plan.intern("x");
+    let params = plan.add_name_list(&[param_name]);
+    let lambda =
+        plan.add_expr(Expr::Lambda { table: 99, params, body }, LogicalType::Integer);
+    let lt = plan.intern("list_transform");
+    let call_args = plan.add_expr_list(&[xs, lambda]);
+    let call = plan.add_expr(
+        Expr::Function { name: lt, args: call_args },
+        LogicalType::List(Box::new(LogicalType::Integer)),
+    );
+    let exprs = plan.add_expr_list(&[call]);
+    let out_name = plan.intern("ys");
+    let names = plan.add_name_list(&[out_name]);
+    let proj =
+        plan.add_node(brew_logical_planner::Project { input: scan, index: 1, exprs, names });
+    plan.set_root(proj);
+
+    let physical = plan_physical(&plan, plan.root(), &mut Sources::default()).expect("lambda plan");
+    let project = physical.root().node.downcast_ref::<Project>().expect("project");
+    let view = project.bindings.expressions(&plan);
+    let Expr::Function { args, .. } = view.expr(project.exprs[0]) else {
+        panic!("list_transform call");
+    };
+    let args_slice = view.expr_list(args);
+    assert_eq!(view.expr(args_slice[0]), Expr::Input(0));
+    let Expr::Lambda { body, .. } = view.expr(args_slice[1]) else {
+        panic!("lambda expression");
+    };
+    let Expr::Function { args: inner_args, .. } = view.expr(body) else {
+        panic!("lambda body");
+    };
+    let inner = view.expr_list(inner_args);
+    assert_eq!(view.expr(inner[0]), Expr::LambdaParam(param_binding));
+    assert_eq!(view.expr(inner[1]), Expr::Input(1));
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnknownOp {
+    input: NodeRef,
+}
+
+impl LogicalOperator for UnknownOp {
+    fn keyword(&self) -> &'static str {
+        "UnknownCustomOp"
+    }
+    fn arity(&self) -> usize {
+        1
+    }
+    fn input(&self, index: usize) -> Option<NodeRef> {
+        (index == 0).then_some(self.input)
+    }
+    fn table_index(&self) -> Option<u32> {
+        None
+    }
+    fn output_columns(&self, plan: &Plan) -> Vec<(ColumnBinding, LogicalType)> {
+        plan.node(self.input).output_columns(plan)
+    }
+    fn equals(&self, other: &dyn LogicalOperator) -> bool {
+        other.downcast_ref::<Self>() == Some(self)
+    }
+    fn replace_inputs(&mut self, inputs: &[NodeRef]) -> Result<()> {
+        self.input = inputs[0];
+        Ok(())
+    }
+    fn validate(&self, _plan: &Plan, _node: NodeRef) -> Result<()> {
+        Ok(())
+    }
+    fn print(&self, _plan: &Plan, out: &mut dyn std::fmt::Write) -> std::fmt::Result {
+        write!(out, "UnknownCustomOp")
+    }
+    fn visit_expressions(&self, _plan: &Plan, _visitor: &mut dyn FnMut(u32, ExpressionScope)) {}
+    fn rewrite_expressions(
+        &mut self,
+        _plan: &mut Plan,
+        _rewriter: &mut dyn for<'a> FnMut(&'a mut Plan, u32) -> u32,
+    ) {
+    }
+}
+
+#[test]
+fn unmapped_extension_operator_returns_not_implemented_before_resolving_sources() {
+    let mut plan = Plan::parse("Get memory.main.t AS t #0 [a::INTEGER]").expect("logical plan");
+    let scan = plan.root();
+    let custom = plan.add_node(UnknownOp { input: scan });
+    plan.set_root(custom);
+
     let mut sources = Sources::default();
-    assert!(matches!(
-        plan_physical(&plan, plan.root(), &mut sources).expect("adapter"),
-        PlanAttempt::Legacy { reason: LegacyReason::Relation, .. }
-    ));
+    let err = plan_physical(&plan, plan.root(), &mut sources).expect_err("unmapped op");
+    assert_eq!(err.code(), ErrorCode::NotImplemented, "{err}");
+    assert!(err.message().contains("UnknownCustomOp"), "{err}");
     assert_eq!(sources.calls, 0);
 }
 
 #[test]
 fn physical_slots_are_rejected_before_logical_optimization_or_source_lookup() {
     let mut plan = Plan::parse("Get memory.main.t AS t #0 [a::INTEGER]").expect("logical plan");
-    plan.add_expr(Expr::Input(0), brew_common::LogicalType::Integer);
+    plan.add_expr(Expr::Input(0), LogicalType::Integer);
     assert!(plan.validate().is_err());
     assert!(brew_logical_planner::optimizer::optimize(&mut plan).is_err());
     let mut sources = Sources::default();
@@ -89,11 +278,7 @@ fn rewriting_a_fused_predicate_invalidates_its_old_pruning_proofs() {
     )
     .expect("logical");
     let replacement = plan.add_constant(brew_common::Value::Boolean(false));
-    let PlanAttempt::Planned(physical) =
-        plan_physical(&plan, plan.root(), &mut Sources::default()).expect("physical")
-    else {
-        panic!("physical")
-    };
+    let physical = plan_physical(&plan, plan.root(), &mut Sources::default()).expect("physical");
     let scan = physical.operators()[0].node.downcast_ref::<crate::Scan>().expect("scan");
     assert!(!scan.pruning.is_empty());
     assert!(scan.predicate.as_ref().expect("predicate").whole);

@@ -2,9 +2,12 @@
 //! expression evaluation shared by both execution backends.
 //!
 //! Organized into four explicit layers:
-//! - [`plan`]: physical plan IR, operator contracts, properties, schemas, and validation.
-//! - [`planner`]: logical-to-physical translation rules and compaction policies.
-//! - [`operators`]: shared physical operator descriptors and runtime states (`Scan`, `Filter`, `Project`).
+//! - [`plan`]: physical plan IR, single canonical [`PhysicalOperator`] contract, properties,
+//!   schemas, and validation.
+//! - [`planner`]: extensible [`PhysicalPlanner`] / [`PhysicalPlannerRule`] covering all 26
+//!   logical operators with zero legacy fallback, plus compaction policies.
+//! - [`operators`]: shared physical operator descriptors and runtime states for all 26 operator
+//!   families plus [`DataSourceScan`].
 //! - [`expr`]: compiled physical expressions, ordering, fusion, and vectorized evaluation.
 
 #![forbid(unsafe_code)]
@@ -25,12 +28,17 @@ pub use expr::{
     InputBindings, InputExpressions, Prepared, Scratch, evaluate, evaluate_all,
     evaluate_all_in_time_zone, written,
 };
-pub use operators::{Filter, FilterState, Filtering, Project, ProjectState, Projecting, Scan, ScanState};
+pub use operators::{
+    Aggregate, Consistent, CrossProduct, CteScan, DataSourceScan, DependentJoin, Distinct, Dummy,
+    Fetch, Filter, FilterState, Filtering, Join, LateralFunction, Limit, LimitPercent, LimitTies,
+    LinkJoin, MaterializedCte, Project, ProjectState, Projecting, RecursiveCte, Scan, ScanState,
+    SetOp, Sort, TableFetch, TableFunction, TopN, Values, Window,
+};
 pub use plan::{
     Boundedness, ExecutionCapabilities, ExpressionBinder, FilterMode, Operator, OperatorContext,
-    OperatorStates, PhysicalOperator, PhysicalPlan, PrepareContext, Properties, ScanCursor,
-    ScanPredicate, Schema, SourceBinding, SourceId, TableReference, tree,
+    OperatorStates, PhysicalOperator, PhysicalPlan, PhysicalRole, PrepareContext, Properties,
+    ScanCursor, ScanPredicate, Schema, SourceBinding, SourceId, TableReference,
 };
 pub use planner::{
-    LegacyReason, PlanAttempt, SourceResolver, later_passes, marking_pays, plan_physical,
+    PhysicalPlanner, PhysicalPlannerRule, SourceResolver, later_passes, marking_pays, plan_physical,
 };

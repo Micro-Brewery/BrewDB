@@ -10,11 +10,36 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
+/// Pipeline-topology classification of a physical plan node, independent of backend runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhysicalRole {
+    /// Leaf scan or table/values generator that starts a pipeline.
+    Source,
+    /// Streaming unary operator (`Filter`, `Project`, `Limit`, `LimitTies`).
+    Streaming,
+    /// Unary pipeline breaker (`Sort`, `TopN`, `Distinct`, `LimitPercent`, `Aggregate`, `Window`).
+    Breaker,
+    /// Multi-input operator (`Join`, `CrossProduct`, `SetOp`, `MaterializedCte`).
+    MultiInput,
+}
+
 /// Common contract for every physical operator, including locally defined extensions.
 ///
 /// Inputs are indices into the containing plan, always preceding their consumer. Expressions
 /// remain in the original owner's pools. Replacements must rebind their operator-scoped slots.
 pub trait PhysicalOperator: Any + Debug + Send + Sync {
+    /// Pipeline-topology classification of this operator.
+    fn role(&self) -> PhysicalRole {
+        match self.inputs().len() {
+            0 => PhysicalRole::Source,
+            1 => PhysicalRole::Streaming,
+            _ => PhysicalRole::MultiInput,
+        }
+    }
+    /// Optional detail string printed on this operator's `EXPLAIN` line.
+    fn explain_detail(&self) -> Option<String> {
+        None
+    }
     /// Declare an executable role before the builder opens any source resources.
     ///
     /// # Errors

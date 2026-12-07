@@ -1,15 +1,41 @@
 //! Physical projection generation for a logical Project.
 
 use crate::Project;
-use crate::{InputBindings, Operator, PhysicalOperator, Schema};
+use crate::{InputBindings, Operator, PhysicalOperator, PhysicalPlannerRule, Schema, SourceResolver};
 use brew_common::{Error, Field, Result};
 use brew_logical_planner as logical;
 use brew_logical_planner::{NodeRef, Plan};
 use std::sync::Arc;
 
+#[derive(Debug)]
+pub(super) struct ProjectRule;
+
+impl PhysicalPlannerRule for ProjectRule {
+    fn name(&self) -> &'static str {
+        "project"
+    }
+
+    fn matches(&self, plan: &Plan, node: NodeRef) -> bool {
+        plan.node(node).is::<logical::Project>()
+    }
+
+    fn plan_node(
+        &self,
+        plan: &Plan,
+        node: NodeRef,
+        inputs: &[usize],
+        operators: &mut Vec<Operator>,
+        _resolver: &mut dyn SourceResolver,
+    ) -> Result<Arc<dyn PhysicalOperator>> {
+        let input = *inputs.first().ok_or_else(|| Error::internal("project missing input"))?;
+        plan_project(plan, node, input, operators)
+    }
+}
+
 pub(super) fn plan_project(
     plan: &Plan,
     reference: NodeRef,
+    input: usize,
     operators: &[Operator],
 ) -> Result<Arc<dyn PhysicalOperator>> {
     let Some(logical::Project { index, exprs, names, .. }) =
@@ -17,10 +43,9 @@ pub(super) fn plan_project(
     else {
         unreachable!("Project generation is dispatched only for a logical Project");
     };
-    let input = operators
-        .len()
-        .checked_sub(1)
-        .ok_or_else(|| Error::internal("physical projection has no input"))?;
+    if input >= operators.len() {
+        return Err(Error::internal("physical projection has no input"));
+    }
     let exprs = plan.expr_list(exprs).to_vec();
     let names = plan.name_list(names);
     if exprs.len() != names.len() {

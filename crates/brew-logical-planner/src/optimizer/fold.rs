@@ -462,9 +462,9 @@ fn shape(plan: &Plan, expr: ExprRef) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     let written = plan.expr(expr);
-    std::mem::discriminant(written).hash(&mut hasher);
+    std::mem::discriminant(&written).hash(&mut hasher);
     plan.expr_type(expr).hash(&mut hasher);
-    match *written {
+    match written {
         Expr::Constant(value) => format!("{:?}", plan.value(value)).hash(&mut hasher),
         Expr::Column(binding) => binding.hash(&mut hasher),
         _ => {}
@@ -474,7 +474,7 @@ fn shape(plan: &Plan, expr: ExprRef) -> u64 {
 
 /// Applies every rule to one expression whose operands are already rewritten.
 fn simplify(plan: &mut Plan, expr: ExprRef) -> ExprRef {
-    if matches!(*plan.expr(expr), Expr::Constant(_)) {
+    if matches!(plan.expr(expr), Expr::Constant(_)) {
         return expr;
     }
     if let Some(value) = fold(plan, expr)
@@ -485,12 +485,12 @@ fn simplify(plan: &mut Plan, expr: ExprRef) -> ExprRef {
     if let Some(widened) = widened_negation(plan, expr) {
         return widened;
     }
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Conjunction { op, children } => conjunction(plan, expr, op, children),
         Expr::Case { arms, otherwise } => case(plan, expr, arms, otherwise),
         Expr::Compare { op, left, right } => {
             if let Some(shifted) = shifted_comparison(plan, expr, op, left, right) {
-                let Expr::Compare { op, left, right } = *plan.expr(shifted) else { return shifted };
+                let Expr::Compare { op, left, right } = plan.expr(shifted) else { return shifted };
                 return narrowed_comparison(plan, shifted, op, left, right).unwrap_or(shifted);
             }
             match narrowed_comparison(plan, expr, op, left, right) {
@@ -536,8 +536,8 @@ fn narrowed_comparison(
     right: ExprRef,
 ) -> Option<ExprRef> {
     let (cast, literal, cast_on_the_left) = match (plan.expr(left), plan.expr(right)) {
-        (&Expr::Cast { input, .. }, Expr::Constant(_)) => (input, right, true),
-        (Expr::Constant(_), &Expr::Cast { input, .. }) => (input, left, false),
+        (Expr::Cast { input, .. }, Expr::Constant(_)) => (input, right, true),
+        (Expr::Constant(_), Expr::Cast { input, .. }) => (input, left, false),
         _ => return None,
     };
     let wide = plan.expr_type(if cast_on_the_left { left } else { right }).clone();
@@ -602,7 +602,7 @@ fn shifted_comparison(
 /// leaves the range, so a rule that answers the sum without computing it has to know it could not
 /// have raised. A bare `INTEGER` count is refused, since its extremes do leave the range.
 pub(crate) fn days_after(plan: &Plan, sum: ExprRef) -> Option<(i32, ExprRef)> {
-    let Expr::Function { name, args } = *plan.expr(sum) else { return None };
+    let Expr::Function { name, args } = plan.expr(sum) else { return None };
     if plan.string(name) != "+" || *plan.expr_type(sum) != LogicalType::Date {
         return None;
     }
@@ -615,7 +615,7 @@ pub(crate) fn days_after(plan: &Plan, sum: ExprRef) -> Option<(i32, ExprRef)> {
     if *plan.expr_type(count) != LogicalType::Integer {
         return None;
     }
-    let held = match *plan.expr(count) {
+    let held = match plan.expr(count) {
         Expr::Cast { input, .. } => plan.expr_type(input).clone(),
         _ => LogicalType::Integer,
     };
@@ -698,7 +698,7 @@ fn integer_of(ty: &LogicalType, value: i128) -> Option<Value> {
 /// plan, and the executor raises the same failure later with the expression to hand. `7 // 0` is
 /// that, and the message a user sees for it comes from the executor and not from here.
 fn fold(plan: &Plan, expr: ExprRef) -> Option<Value> {
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Cast { .. }
         | Expr::Compare { .. }
         | Expr::Conjunction { .. }
@@ -709,7 +709,7 @@ fn fold(plan: &Plan, expr: ExprRef) -> Option<Value> {
 
 /// The value behind an expression, if it is a constant.
 fn constant(plan: &Plan, expr: ExprRef) -> Option<Value> {
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Constant(value) => Some(plan.value(value).clone()),
         _ => None,
     }
@@ -742,7 +742,7 @@ fn constant_of(plan: &mut Plan, expr: ExprRef, value: Value) -> Option<ExprRef> 
 /// not, something upstream of here has already decided the expression is wider than it looks, and
 /// widening it a second time would be two rules deciding one type.
 fn widened_negation(plan: &mut Plan, expr: ExprRef) -> Option<ExprRef> {
-    let Expr::Function { name, args } = *plan.expr(expr) else { return None };
+    let Expr::Function { name, args } = plan.expr(expr) else { return None };
     if plan.string(name) != "-" {
         return None;
     }
@@ -1189,14 +1189,14 @@ mod tests {
             panic!("the root is an aggregate");
         };
         let calls = plan.expr_list(aggregates);
-        let Expr::Aggregate { args: first, .. } = *plan.expr(calls[0]) else {
+        let Expr::Aggregate { args: first, .. } = plan.expr(calls[0]) else {
             panic!("the first expression is an aggregate call");
         };
-        let Expr::Aggregate { args: second, .. } = *plan.expr(calls[1]) else {
+        let Expr::Aggregate { args: second, .. } = plan.expr(calls[1]) else {
             panic!("the second expression is an aggregate call");
         };
         let first = plan.expr_list(first)[0];
-        let Expr::Function { args, .. } = *plan.expr(plan.expr_list(second)[0]) else {
+        let Expr::Function { args, .. } = plan.expr(plan.expr_list(second)[0]) else {
             panic!("the second argument is an addition");
         };
         assert_eq!(first, plan.expr_list(args)[0]);

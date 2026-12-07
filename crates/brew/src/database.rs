@@ -28,6 +28,18 @@ impl Database {
     pub fn functions(&self) -> crate::functions::FunctionView {
         self.engine.functions()
     }
+    /// Register a table function (and its declared aliases) on this database instance.
+    pub fn register_table_function(
+        &self,
+        function: std::sync::Arc<dyn crate::functions::TableFunction>,
+    ) {
+        self.engine.register_table_function(function);
+    }
+    /// An immutable, lock-free snapshot of all registered table functions on this database.
+    #[must_use]
+    pub fn table_functions(&self) -> crate::functions::TableFunctionView {
+        self.engine.table_functions()
+    }
 
     /// Returns a filtered count for the narrow read-only CSV path without building a query
     /// result. The count is derived from a leading zero frequency, the row count, and

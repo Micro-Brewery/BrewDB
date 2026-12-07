@@ -25,9 +25,9 @@ fn binding_views_are_operator_scoped_and_leave_the_logical_arena_intact() {
     let second = layout(&[ColumnBinding::new(7, 0), column]);
     let one = InputBindings::resolve(&arena, &[expr], &first).expect("first layout");
     let two = InputBindings::resolve(&arena, &[expr], &second).expect("second layout");
-    assert_eq!(one.expressions(&arena).expr(expr), &Expr::Input(0));
-    assert_eq!(two.expressions(&arena).expr(expr), &Expr::Input(1));
-    assert_eq!(arena.expr(expr), &Expr::Column(column));
+    assert_eq!(one.expressions(&arena).expr(expr), Expr::Input(0));
+    assert_eq!(two.expressions(&arena).expr(expr), Expr::Input(1));
+    assert_eq!(arena.expr(expr), Expr::Column(column));
     assert!(!arena.has_input_slots());
 }
 
@@ -129,10 +129,10 @@ fn replacing_a_scan_layout_rebinds_downstream_projection_slots() {
         })
         .expect("rewrite");
     let project = rewritten.operators()[1].node.downcast_ref::<Project>().expect("project");
-    assert_eq!(project.bindings.expressions(&arena).expr(expr), &Expr::Input(1));
+    assert_eq!(project.bindings.expressions(&arena).expr(expr), Expr::Input(1));
     let original = plan.operators()[1].node.downcast_ref::<Project>().expect("original");
-    assert_eq!(original.bindings.expressions(&arena).expr(expr), &Expr::Input(0));
-    assert_eq!(arena.expr(expr), &Expr::Column(a));
+    assert_eq!(original.bindings.expressions(&arena).expr(expr), Expr::Input(0));
+    assert_eq!(arena.expr(expr), Expr::Column(a));
 }
 
 #[test]

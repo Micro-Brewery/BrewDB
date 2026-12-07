@@ -125,7 +125,7 @@ impl Tables {
             return known.clone();
         }
         let mut set = TableSet::new();
-        match *plan.expr(expr) {
+        match plan.expr(expr) {
             Expr::Input(_) => {
                 unreachable!("physical input slots cannot enter logical optimization")
             }
@@ -170,6 +170,13 @@ impl Tables {
                 }
                 if let Some(inner) = otherwise {
                     set.extend(&self.of(plan, inner));
+                }
+            }
+            Expr::Extension(_) => {
+                let mut children = Vec::new();
+                plan.for_each_operand(expr, &mut |child| children.push(child));
+                for child in children {
+                    set.extend(&self.of(plan, child));
                 }
             }
         }

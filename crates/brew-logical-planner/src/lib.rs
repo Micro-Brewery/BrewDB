@@ -1,15 +1,17 @@
-//! Bound logical plans, SQL binding, and logical query optimization.
+//! Bound logical plans, logical operators, SQL binding, and logical query optimization.
 //!
 //! Rank 5 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
 //!
-//! This crate separates logical planning into three explicit layers:
-//! - [`plan`]: immutable bound logical plan IR, operators, traits, validation, and textual round-trip.
+//! This crate separates logical planning into four explicit modules:
+//! - [`operators`]: [`LogicalOperator`] trait and all 26 concrete bound logical operators.
+//! - [`plan`]: immutable bound logical plan IR, arena, annotations, validation, and textual round-trip.
 //! - [`bind`]: SQL name, type, overload, and subquery binding from parsed ASTs into bound plans.
 //! - [`optimizer`]: fixed-sequence logical rewrite passes, cardinality estimation, and join ordering.
 
 #![forbid(unsafe_code)]
 
 pub mod bind;
+pub mod operators;
 pub mod optimizer;
 pub mod plan;
 

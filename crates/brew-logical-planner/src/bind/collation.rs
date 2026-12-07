@@ -628,25 +628,25 @@ impl Binder<'_> {
         let string = *ty == LogicalType::Varchar;
         let inputs: Vec<ExprRef> = match plan.expr(expr) {
             Expr::Column(binding) => {
-                let binding = *binding;
+                let binding = binding;
                 let found = self.pin_produced(binding)?;
                 self.pin_collated.derived.insert(expr, found.clone());
                 return Ok(found);
             }
-            Expr::Cast { input, .. } => vec![*input],
-            Expr::Function { name, args } if string || makes_a_list(plan.string(*name)) => {
-                plan.expr_list(*args).to_vec()
+            Expr::Cast { input, .. } => vec![input],
+            Expr::Function { name, args } if string || makes_a_list(plan.string(name)) => {
+                plan.expr_list(args).to_vec()
             }
             Expr::Aggregate { name, args, .. } | Expr::Window { name, args, .. } => {
-                if returns_its_argument(plan.string(*name)) {
-                    plan.expr_list(*args).iter().take(1).copied().collect()
+                if returns_its_argument(plan.string(name)) {
+                    plan.expr_list(args).iter().take(1).copied().collect()
                 } else {
                     Vec::new()
                 }
             }
             Expr::Case { arms, otherwise } => {
-                let arms = plan.arm_list(*arms);
-                arms.iter().map(|arm| arm.then).chain(*otherwise).collect()
+                let arms = plan.arm_list(arms);
+                arms.iter().map(|arm| arm.then).chain(otherwise).collect()
             }
             _ => Vec::new(),
         };

@@ -176,8 +176,8 @@ fn compared(
     condition: ExprRef,
     inside: &[u32],
 ) -> Option<(CompareOp, ColumnBinding, ColumnBinding)> {
-    let Expr::Compare { op, left, right } = *plan.expr(condition) else { return None };
-    let (&Expr::Column(left), &Expr::Column(right)) = (plan.expr(left), plan.expr(right)) else {
+    let Expr::Compare { op, left, right } = plan.expr(condition) else { return None };
+    let (Expr::Column(left), Expr::Column(right)) = (plan.expr(left), plan.expr(right)) else {
         return None;
     };
     match (inside.contains(&left.table), inside.contains(&right.table)) {
@@ -216,7 +216,7 @@ fn filtered(plan: &Plan, at: NodeRef, stats: &Facts) -> Option<f64> {
             matched_relation.downcast_ref::<logical::Filter>().copied()
         {
             {
-                let conjuncts = match *plan.expr(predicate) {
+                let conjuncts = match plan.expr(predicate) {
                     Expr::Conjunction { op: ConjunctionOp::And, children } => {
                         plan.expr_list(children).to_vec()
                     }

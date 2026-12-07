@@ -1625,7 +1625,7 @@ impl Prepared {
             };
             return Ok(self.place(plan, expr, step, ty));
         }
-        let step = match *plan.expr(expr) {
+        let step = match plan.expr(expr) {
             Expr::Input(position) => {
                 let position = position as usize;
                 if position >= schema.width() || schema.fields()[position].ty != ty {
@@ -1665,7 +1665,7 @@ impl Prepared {
                 let Some((lambda, inputs)) = lambda_call(plan, args) else {
                     return Err(Error::internal("a lambda call without a lambda"));
                 };
-                let Expr::Lambda { body, .. } = *plan.expr(lambda) else {
+                let Expr::Lambda { body, .. } = plan.expr(lambda) else {
                     return Err(Error::internal("a lambda call without a lambda"));
                 };
                 let runner = Lambda::new(plan, plan.string(name), lambda, &inputs, schema)?;
@@ -1700,7 +1700,7 @@ impl Prepared {
                 let [only, column] = plan.expr_list(args)[..] else {
                     return Err(Error::internal("a generated column without its operand and name"));
                 };
-                let column = match *plan.expr(column) {
+                let column = match plan.expr(column) {
                     Expr::Constant(column) => plan.value(column).as_str().map(str::to_owned),
                     _ => None,
                 };
@@ -1754,6 +1754,12 @@ impl Prepared {
                 };
                 let blend = blending(&ty, &prepared, otherwise.as_ref());
                 Step::Case { arms: prepared, otherwise, otherwise_reads, blend }
+            }
+            Expr::Extension(reference) => {
+                return Err(Error::not_implemented(format!(
+                    "expression extension `{}` has no built-in physical evaluator",
+                    plan.expression(reference).kind_name()
+                )));
             }
         };
         Ok(self.place(plan, expr, step, ty))
@@ -1825,13 +1831,13 @@ impl Prepared {
         let mut subject: Option<ExprRef> = None;
         let mut values = Vec::with_capacity(children.len());
         for &child in children {
-            let Expr::Compare { op: found, left, right } = *plan.expr(child) else {
+            let Expr::Compare { op: found, left, right } = plan.expr(child) else {
                 return Ok(None);
             };
             if found != wanted || !same(plan, *subject.get_or_insert(left), left) {
                 return Ok(None);
             }
-            let Expr::Constant(reference) = *plan.expr(right) else {
+            let Expr::Constant(reference) = plan.expr(right) else {
                 return Ok(None);
             };
             values.push(plan.value(reference).clone());
@@ -1902,7 +1908,7 @@ impl Prepared {
 /// It runs as one call, [`brew_functions::kernels`]'s `__brew_stamp_seconds`, rather than as a cast to a
 /// double, an interval per row and a shift by it.
 fn stamped_seconds(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(ExprRef, ExprRef)> {
-    let Expr::Function { name, args } = *plan.expr(expr) else { return None };
+    let Expr::Function { name, args } = plan.expr(expr) else { return None };
     if plan.string(name) != "+" || plan.expr_type(expr) != &LogicalType::Timestamp {
         return None;
     }
@@ -1912,9 +1918,9 @@ fn stamped_seconds(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(
     if plan.expr_type(stamp) != &LogicalType::Timestamp {
         return None;
     }
-    let Expr::Function { name, args } = *plan.expr(interval) else { return None };
+    let Expr::Function { name, args } = plan.expr(interval) else { return None };
     let &[cast] = plan.expr_list(args) else { return None };
-    let Expr::Cast { input, try_cast: false } = *plan.expr(cast) else { return None };
+    let Expr::Cast { input, try_cast: false } = plan.expr(cast) else { return None };
     let whole = matches!(
         plan.expr_type(input),
         LogicalType::TinyInt
@@ -1944,7 +1950,7 @@ fn widened(
     plan: &impl brew_expr::ExprAccess,
     expr: ExprRef,
 ) -> Option<(&'static str, ExprRef, ExprRef)> {
-    let Expr::Function { name, args } = *plan.expr(expr) else { return None };
+    let Expr::Function { name, args } = plan.expr(expr) else { return None };
     let call = match plan.string(name) {
         "+" => "__brew_widened_add",
         "-" => "__brew_widened_subtract",
@@ -1957,7 +1963,7 @@ fn widened(
     }
     let &[one, other] = plan.expr_list(args) else { return None };
     let narrow = |side: ExprRef| {
-        let Expr::Cast { input, try_cast: false } = *plan.expr(side) else { return None };
+        let Expr::Cast { input, try_cast: false } = plan.expr(side) else { return None };
         let held = matches!(
             *plan.expr_type(input),
             LogicalType::Decimal { width: under, scale: at } if under <= 18 && at == scale
@@ -1969,7 +1975,7 @@ fn widened(
 
 /// The text and the character count of `substring(text, 1, count)`, when that is what `expr` is.
 fn leading(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(ExprRef, usize)> {
-    let Expr::Function { name, args } = *plan.expr(expr) else { return None };
+    let Expr::Function { name, args } = plan.expr(expr) else { return None };
     let &[text, start, count] = plan.expr_list(args) else { return None };
     if !matches!(plan.string(name), "substring" | "substr")
         || plan.expr_type(text) != &LogicalType::Varchar
@@ -1977,7 +1983,7 @@ fn leading(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(ExprRef,
         return None;
     }
     let whole = |at: ExprRef| match plan.expr(at) {
-        Expr::Constant(value) => match plan.value(*value) {
+        Expr::Constant(value) => match plan.value(value) {
             Value::BigInt(held) => Some(*held),
             Value::Integer(held) => Some(i64::from(*held)),
             _ => None,
@@ -2001,18 +2007,18 @@ fn same(plan: &impl brew_expr::ExprAccess, left: ExprRef, right: ExprRef) -> boo
         (Expr::Column(one), Expr::Column(other)) => one == other,
         (Expr::Input(one), Expr::Input(other)) => one == other,
         (Expr::Constant(one), Expr::Constant(other)) => {
-            plan.value(*one).identical(plan.value(*other))
+            plan.value(one).identical(plan.value(other))
         }
         (
             Expr::Cast { input: one, try_cast: first },
             Expr::Cast { input: other, try_cast: second },
-        ) => first == second && same(plan, *one, *other),
+        ) => first == second && same(plan, one, other),
         (
             Expr::Function { name: one, args: first },
             Expr::Function { name: other, args: second },
         ) => {
-            let (first, second) = (plan.expr_list(*first), plan.expr_list(*second));
-            plan.string(*one) == plan.string(*other)
+            let (first, second) = (plan.expr_list(first), plan.expr_list(second));
+            plan.string(one) == plan.string(other)
                 && first.len() == second.len()
                 && first.iter().zip(second).all(|(&one, &other)| same(plan, one, other))
         }
@@ -2237,7 +2243,7 @@ fn reads(plan: &impl brew_expr::ExprAccess, expr: ExprRef, schema: &Schema) -> V
     // them out would give an arm after the first a null where each element should be.
     plan.read_parameters(expr, &mut |binding| reads.extend(schema.position_of(binding)));
     fn slots(plan: &impl brew_expr::ExprAccess, expr: ExprRef, reads: &mut Vec<usize>) {
-        if let Expr::Input(position) = *plan.expr(expr) {
+        if let Expr::Input(position) = plan.expr(expr) {
             reads.push(position as usize);
         }
         plan.for_each_operand(expr, &mut |child| slots(plan, child, reads));

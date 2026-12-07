@@ -213,7 +213,7 @@ pub(crate) struct Through {
 impl Through {
     /// Prepares `key` against the column `leaf` reads, which is the one column [`rising`] found.
     fn of(plan: &Plan, key: ExprRef, leaf: ExprRef) -> Option<Self> {
-        let Expr::Column(binding) = *plan.expr(leaf) else { return None };
+        let Expr::Column(binding) = plan.expr(leaf) else { return None };
         let column = plan.expr_type(leaf).clone();
         let schema = Schema::new(vec![Field::new("key", column.clone())], vec![binding]).ok()?;
         let key = Prepared::one(plan, key, &schema).ok()?;
@@ -266,12 +266,12 @@ pub(crate) fn arm(cutoff: &Cutoff, plan: &Plan, input: NodeRef, keys: Slice) -> 
         return None;
     }
     let mut through = None;
-    let mut binding = match *plan.expr(expr) {
+    let mut binding = match plan.expr(expr) {
         Expr::Column(binding) => binding,
         _ => {
             let leaf = rising(plan, expr)?;
             through = Some((expr, leaf));
-            let Expr::Column(binding) = *plan.expr(leaf) else { return None };
+            let Expr::Column(binding) = plan.expr(leaf) else { return None };
             binding
         }
     };
@@ -307,12 +307,12 @@ pub(crate) fn arm(cutoff: &Cutoff, plan: &Plan, input: NodeRef, keys: Slice) -> 
                 {
                     if binding.table == index {
                         let expr = *plan.expr_list(exprs).get(binding.column as usize)?;
-                        binding = match *plan.expr(expr) {
+                        binding = match plan.expr(expr) {
                             Expr::Column(inner) => inner,
                             _ if through.is_none() => {
                                 let leaf = rising(plan, expr)?;
                                 through = Some((expr, leaf));
-                                let Expr::Column(inner) = *plan.expr(leaf) else { return None };
+                                let Expr::Column(inner) = plan.expr(leaf) else { return None };
                                 inner
                             }
                             _ => return None,
@@ -350,7 +350,7 @@ pub(crate) fn arm(cutoff: &Cutoff, plan: &Plan, input: NodeRef, keys: Slice) -> 
 /// that comes out null at some value is a key every other row is ordered ahead of, under the
 /// `NULLS LAST` this is armed for, so it bends nothing.
 fn rising(plan: &Plan, expr: ExprRef) -> Option<ExprRef> {
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Column(_) => Some(expr),
         Expr::Cast { input, .. } => {
             let (from, to) = (plan.expr_type(input), plan.expr_type(expr));
@@ -390,7 +390,7 @@ fn moving(plan: &Plan, expr: ExprRef) -> Option<ExprRef> {
     if plan.expr_type(expr) != &LogicalType::Interval {
         return rising(plan, expr);
     }
-    let Expr::Function { name, args } = *plan.expr(expr) else { return None };
+    let Expr::Function { name, args } = plan.expr(expr) else { return None };
     let &[count] = plan.expr_list(args) else { return None };
     matches!(
         plan.string(name),
@@ -408,7 +408,7 @@ fn shifted(ty: &LogicalType) -> bool {
 
 /// Whether `expr` is a constant that is not null.
 fn fixed(plan: &Plan, expr: ExprRef) -> bool {
-    matches!(*plan.expr(expr), Expr::Constant(value) if !plan.value(value).is_null())
+    matches!(plan.expr(expr), Expr::Constant(value) if !plan.value(value).is_null())
 }
 
 /// Whether `bound` would exclude more than `held` already does.

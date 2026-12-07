@@ -145,7 +145,7 @@ pub(crate) fn collapse(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     }
     let mut read = keys.clone();
     for &call in &calls {
-        let Expr::Aggregate { name, args, distinct, filter } = *plan.expr(call) else {
+        let Expr::Aggregate { name, args, distinct, filter } = plan.expr(call) else {
             return None;
         };
         if distinct || filter.is_some() || !ANSWERABLE.contains(&plan.string(name)) {
@@ -210,7 +210,7 @@ fn answers(
         outputs.push(key);
     }
     for &call in calls {
-        let Expr::Aggregate { name, args, .. } = *plan.expr(call) else { return None };
+        let Expr::Aggregate { name, args, .. } = plan.expr(call) else { return None };
         let name = plan.string(name).to_owned();
         let want = plan.expr_type(call).clone();
         let span = plan.expr_span(call);
@@ -258,7 +258,7 @@ fn source_column(plan: &Plan, exprs: &[ExprRef]) -> Option<(ColumnBinding, ExprR
 
 /// Whether the expression is a bare reference to the column the aggregate groups on.
 fn holds(plan: &Plan, expr: ExprRef, source: ColumnBinding) -> bool {
-    matches!(*plan.expr(expr), Expr::Column(binding) if binding == source)
+    matches!(plan.expr(expr), Expr::Column(binding) if binding == source)
 }
 
 /// Whether the expression reads no column at all, and so has one value for the whole query.
@@ -270,7 +270,7 @@ fn reads_nothing(plan: &Plan, expr: ExprRef) -> bool {
 
 /// Whether the call is `COUNT(*)`.
 fn counts_rows(plan: &Plan, call: ExprRef) -> bool {
-    matches!(*plan.expr(call), Expr::Aggregate { name, .. } if plan.string(name) == "count_star")
+    matches!(plan.expr(call), Expr::Aggregate { name, .. } if plan.string(name) == "count_star")
 }
 
 /// `expr` with every reference to `source` replaced by `value`.
@@ -278,7 +278,7 @@ fn counts_rows(plan: &Plan, call: ExprRef) -> bool {
 /// The walk stops at a column rather than going through it, because what goes in its place is
 /// already written against the operator below.
 fn replace(plan: &mut Plan, expr: ExprRef, source: ColumnBinding, value: ExprRef) -> ExprRef {
-    if let Expr::Column(binding) = *plan.expr(expr) {
+    if let Expr::Column(binding) = plan.expr(expr) {
         return if binding == source { value } else { expr };
     }
     walk::rebuild(plan, expr, &mut |plan, inner| replace(plan, inner, source, value))

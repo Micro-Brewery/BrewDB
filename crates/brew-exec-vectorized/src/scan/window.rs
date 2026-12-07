@@ -363,7 +363,7 @@ impl Window {
             else {
                 return Err(Error::internal("a window node listing an expression that is not one"));
             };
-            let arguments = plan.expr_list(*args).to_vec();
+            let arguments = plan.expr_list(args).to_vec();
             let args_at = gathered.len();
             gathered.extend(arguments.iter().copied());
             let filter_at = filter.map(|predicate| {
@@ -373,7 +373,7 @@ impl Window {
             // The keys written inside the brackets are gathered off the row like the arguments are,
             // because that is what they are: they are read per row and sorting the frame by them is
             // a matter of looking at values that are already there.
-            let inner = plan.sort_key_list(*inner).to_vec();
+            let inner = plan.sort_key_list(inner).to_vec();
             let order_at = gathered.len();
             gathered.extend(inner.iter().map(|key| key.expr));
             let leads = !inner.is_empty()
@@ -383,9 +383,9 @@ impl Window {
                         && inside.nulls_first == over.nulls_first
                         && plan.same_expr(inside.expr, over.expr)
                 });
-            let written = plan.string(*name);
+            let written = plan.string(name);
             let reads = Reads::of(written);
-            let mut function = plan.function(*name).cloned();
+            let mut function = plan.function(name).cloned();
             if reads != Reads::Frame {
                 if function.is_none() {
                     let signature = brew_expr::function::Signature {
@@ -418,8 +418,8 @@ impl Window {
                 order_at,
                 order: inner,
                 leads,
-                distinct: *distinct,
-                ignore_nulls: *ignore_nulls,
+                distinct: distinct,
+                ignore_nulls: ignore_nulls,
             });
         }
         let offsets = Offsets {

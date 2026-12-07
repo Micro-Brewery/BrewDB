@@ -1,13 +1,13 @@
 //! The arena a plan lives in, and the invariant that keeps its indices honest.
 
 use crate as logical;
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use brew_common::bounds::{Frequencies, Zones};
 use brew_common::{ColumnFacts, Error, Field, LogicalType, Origin, Result, Span, Stat, Value};
 
+use crate::plan::annotations::PlanAnnotations;
 use crate::plan::reducer::Reducer;
 use crate::plan::{ExprRef, NodeRef, Slice, StrRef, ValueRef};
 use brew_expr::{Arm, ColumnBinding, Expr, SortKey};
@@ -40,110 +40,12 @@ pub struct Plan {
     rows: Vec<Slice>,
     /// Column positions, which is what a recursive definition's key is.
     positions: Vec<u32>,
-    root: NodeRef,
-    /// How many rows the binder measured behind a table index, where it measured anything.
-    ///
-    /// Beside the pools rather than in them because it is not part of what the plan computes. A
-    /// plan prints and parses back without this, two plans that differ only here are the same plan,
-    /// and a pass that drops the node an entry belongs to leaves a stale entry nobody reads. What
-    /// it is for is the one fact that cannot be recovered from the shape of the tree: the binder
-    /// has the Parquet footer open in its hand and the optimizer does not, and by the time anything
-    /// wants the number the file is closed.
-    measured: BTreeMap<u32, Stat<u64>>,
-    /// How many distinct values the binder measured in one column behind a table index.
-    ///
-    /// Here for the same reason as `measured` and out of the same footer read. By column name and
-    /// not by the position the column has in the scan, because column pruning moves the position
-    /// and moves nothing else, and a number keyed to a position a pass has since changed is worse
-    /// than no number.
-    distincts: BTreeMap<u32, BTreeMap<String, Stat<u64>>>,
-    /// What a stored table knows about its columns by name, by table index, as the binder found it
-    /// in the catalog, and whether its ascending columns may be used. Read under `distincts`,
-    /// `ascending` and `widths`, which answer first where a pass wrote a column of its own.
-    facts: BTreeMap<u32, (Arc<ColumnFacts>, bool)>,
-    /// The minimum and the maximum per part of the table bound at an index, where anything kept
-    /// them.
-    ///
-    /// Here for the same reason as `measured`, and behind a trait object rather than as numbers
-    /// because of how many numbers there are. A Parquet file this matters on has a hundred and five
-    /// columns in eight thousand row groups, which is one and a half million pairs, and they are
-    /// already parsed and already in memory on the side that read the footer. What the planner
-    /// wants out of them is one number per filter, so the question goes to the bounds rather than
-    /// the bounds onto the plan.
-    ///
-    /// Shared and never mutated, so cloning a plan shares these rather than copying them, which is
-    /// what makes the optimizer running its passes twice to check they settle cost nothing here.
-    zones: BTreeMap<u32, Arc<dyn Zones>>,
-    /// How many rows hold each value of a column, where the table bound at an index counted.
-    ///
-    /// Here for the reason `zones` is here and behind a trait object for the same reason. A
-    /// synopsis is per column and the planner wants one number out of it per equality, so the
-    /// question goes to the store.
-    frequencies: BTreeMap<u32, Arc<dyn Frequencies>>,
-    /// How many groups the optimizer is willing to say an aggregate will produce, by the table
-    /// index the aggregate binds its output to.
-    ///
-    /// Beside the pools for the reason `measured` is, and the reason is sharper here: this is a
-    /// decision and not a fact, it changes no answer, and a plan that lost it on the way to the
-    /// executor is the same plan run slightly slower. Keyed by the aggregate's own table index
-    /// rather than by a node reference because a node reference is a position in an arena that
-    /// every later pass is allowed to move, and the table index is the one name an aggregate keeps
-    /// from the binder to the executor.
-    presized: BTreeMap<u32, u64>,
-    /// The range an aggregate's single integer grouping key is known to lie inside, by the same
-    /// table index, as the smallest value and how many values the range covers.
-    ///
-    /// Beside `presized` and for the same reasons. This one is also a decision and not a fact: an
-    /// aggregate that never hears it groups the way it always did, and an aggregate that hears it
-    /// keeps the hash table anyway and uses this as a shortcut to the slot. What it is not allowed
-    /// to be is narrower than the column, which is why the pass that writes it takes nothing but an
-    /// exact pair of ends.
-    dense: BTreeMap<u32, (i128, u64)>,
-    /// The ends of the one integer grouping key of an aggregate, in the shape of `dense`, where
-    /// `dense` turned the range down for being sparse but it is still narrow enough for the
-    /// operator to address its values in a map of its own. Also a decision, written by the same
-    /// pass.
-    ends: BTreeMap<u32, (i128, u64)>,
-    /// The columns a table is stored in ascending order of, by table index and name, as the binder
-    /// read them off the store's own summaries. A fact about the file, like `distincts`.
-    ascending: BTreeMap<u32, BTreeSet<String>>,
-    /// How many bytes a value of a string column takes on average, by table index and name, as the
-    /// binder read them off the store's own summaries. A fact about the file, like `distincts`.
-    widths: BTreeMap<u32, BTreeMap<String, u64>>,
-    /// The aggregates whose one grouping key arrives in ascending order, by output index, so that a
-    /// group can be closed as soon as the key moves past it. A decision, like `dense`, written by
-    /// one pass, `brew_optimizer`'s `cluster`.
-    clustered: BTreeSet<u32>,
-    /// The clustered aggregates whose key is grouped rather than ascending: each value's rows are
-    /// one run, in no particular order between runs. Written by the same pass as `clustered`, and a
-    /// subset of it.
-    grouped: BTreeSet<u32>,
-    /// The Parquet files this plan read directly and could have read from a native mirror, each
-    /// with whether its binary columns were read as text and how many rows its footer states.
-    ///
-    /// Beside the pools for the reason `measured` is. The binder cannot build a mirror, since that
-    /// is a whole load into a file of its own, so it binds the file as it always did and leaves the
-    /// wish here for the database to act on before it binds the statement again. Document 33 is
-    /// what a mirror is and when one is trusted.
-    mirrors: Vec<(String, bool, u64)>,
     /// The join trees of the [`crate::plan::Consistent`] nodes, which each point at one by position.
-    ///
-    /// A pool rather than a field of the node, because a node is a fixed size and a join tree over
-    /// seventeen relations is not, and every other variable length thing a node holds is a run in a
-    /// pool for the same reason.
     reducers: Vec<Reducer>,
-    /// Why an aggregate that looked like one a [`crate::plan::Consistent`] could answer was left alone.
-    ///
-    /// Beside the plan rather than in it, because a declined rewrite leaves no node behind to hang
-    /// the reason on, and the reason is the one thing a reader of a slow plan wants: an aggregate
-    /// over a join that ran the join may have missed the rewrite by a single predicate, and which
-    /// predicate is not something the plan itself can say. `EXPLAIN` prints these under the tree.
-    declined: Vec<String>,
-    /// The table column that each column of the result reads with no change, where there is one.
-    ///
-    /// Beside the pools for the reason `measured` is. Only the binder still knows which result
-    /// column is a plain table column, and only a PostgreSQL client asks, after the plan has run.
-    origins: Vec<Option<Origin>>,
+    root: NodeRef,
+    /// Non-semantic statistics, layout hints, mirror requests, decline reasons, and column origins
+    /// kept beside the pure relational IR pools.
+    annotations: PlanAnnotations,
     /// What binding a prepared statement left behind for running the plan again with other values,
     /// while the binder is watching for it. See [`Plan::watch_parameters`].
     watch: Option<Box<Watch>>,
@@ -188,6 +90,17 @@ impl Default for Plan {
 }
 
 impl Plan {
+    /// Direct read-only view of the embedded bound expression arena.
+    #[must_use]
+    pub fn expr_arena(&self) -> &brew_expr::ExprArena {
+        &self.expressions
+    }
+
+    /// Direct mutable access to the embedded bound expression arena for expression rewriters.
+    pub fn expr_arena_mut(&mut self) -> &mut brew_expr::ExprArena {
+        &mut self.expressions
+    }
+
     /// Registry version selected before binding, including calls later folded to constants.
     #[must_use]
     pub fn function_version(&self) -> Option<u64> {
@@ -245,25 +158,22 @@ impl Plan {
             fields: Vec::new(),
             rows: Vec::new(),
             positions: Vec::new(),
-            root: 0,
-            measured: BTreeMap::new(),
-            distincts: BTreeMap::new(),
-            facts: BTreeMap::new(),
-            zones: BTreeMap::new(),
-            frequencies: BTreeMap::new(),
-            presized: BTreeMap::new(),
-            dense: BTreeMap::new(),
-            ends: BTreeMap::new(),
-            ascending: BTreeMap::new(),
-            widths: BTreeMap::new(),
-            clustered: BTreeSet::new(),
-            grouped: BTreeSet::new(),
-            mirrors: Vec::new(),
             reducers: Vec::new(),
-            declined: Vec::new(),
-            origins: Vec::new(),
+            root: 0,
+            annotations: PlanAnnotations::new(),
             watch: None,
         }
+    }
+
+    /// Read-only view of optimizer statistics, layout hints, and metadata annotations.
+    #[must_use]
+    pub fn annotations(&self) -> &PlanAnnotations {
+        &self.annotations
+    }
+
+    /// Mutable access to optimizer statistics, layout hints, and metadata annotations.
+    pub fn annotations_mut(&mut self) -> &mut PlanAnnotations {
+        &mut self.annotations
     }
 
     /// The node the plan is rooted at.
@@ -281,12 +191,12 @@ impl Plan {
     /// Empty when the binder did not record them.
     #[must_use]
     pub fn origins(&self) -> &[Option<Origin>] {
-        &self.origins
+        self.annotations.origins()
     }
 
     /// Records the table column of each column of the result.
     pub fn set_origins(&mut self, origins: Vec<Option<Origin>>) {
-        self.origins = origins;
+        self.annotations.set_origins(origins);
     }
 
     /// Starts noting which constants hold a parameter's value and which stored tables facts are
@@ -340,306 +250,201 @@ impl Plan {
     /// Forgets every fact recorded about the table bound at `index`, so that they can be read again
     /// off a catalog whose rows have changed.
     pub fn forget_facts(&mut self, index: u32) {
-        self.distincts.remove(&index);
-        self.facts.remove(&index);
-        self.zones.remove(&index);
-        self.frequencies.remove(&index);
-        self.ascending.remove(&index);
-        self.widths.remove(&index);
+        self.annotations.forget_facts(index);
     }
 
     /// Records what the binder found out about the table bound at `index`.
-    ///
-    /// Called once per bound table that anybody measured, and never called for one nobody did,
-    /// because a table with no entry reads back as [`Stat::Unknown`] and that is the right answer
-    /// for it. Recording [`Stat::Unknown`] explicitly would say the same thing and is allowed.
     pub fn measure(&mut self, index: u32, rows: Stat<u64>) {
-        self.measured.insert(index, rows);
+        self.annotations.measure(index, rows);
     }
 
     /// What the binder found out about the table bound at `index`, or [`Stat::Unknown`].
     #[must_use]
     pub fn measured(&self, index: u32) -> Stat<u64> {
-        self.measured.get(&index).copied().unwrap_or(Stat::Unknown)
+        self.annotations.measured(index)
     }
 
     /// How many tables anybody measured, which is what a test about this asks.
     #[must_use]
     pub fn measured_count(&self) -> usize {
-        self.measured.len()
+        self.annotations.measured_count()
     }
 
     /// Records how many distinct values the column called `column` of the table bound at `index`
     /// holds.
-    ///
-    /// Called only for the columns somebody counted, which behind a Parquet scan is the columns
-    /// the writer stated a count for and is usually a handful of the low cardinality ones.
-    ///
-    /// A [`Stat`] and not a number, because a Parquet footer counts per row group and the question
-    /// is about the column, so the two are the same number only where the file is one row group.
     pub fn measure_distinct(&mut self, index: u32, column: &str, distinct: Stat<u64>) {
-        self.distincts.entry(index).or_default().insert(column.to_owned(), distinct);
+        self.annotations.measure_distinct(index, column, distinct);
     }
 
-    /// Records what the stored table bound at `index` knows about its columns, which answers every
-    /// column [`Self::measure_distinct`], [`Self::mark_ascending`] and [`Self::measure_width`] were
-    /// not called for. `ascending` says whether its ascending columns count, since not every
-    /// binder wants them.
+    /// Records what the stored table bound at `index` knows about its columns.
     pub fn set_facts(&mut self, index: u32, facts: Arc<ColumnFacts>, ascending: bool) {
-        self.facts.insert(index, (facts, ascending));
+        self.annotations.set_facts(index, facts, ascending);
     }
 
     /// How many distinct values that column holds, where the binder counted.
     #[must_use]
     pub fn distinct_measured(&self, index: u32, column: &str) -> Stat<u64> {
-        self.distincts
-            .get(&index)
-            .and_then(|columns| columns.get(column))
-            .or_else(|| self.facts.get(&index).and_then(|(facts, _)| facts.distincts.get(column)))
-            .copied()
-            .unwrap_or(Stat::Unknown)
+        self.annotations.distinct_measured(index, column)
     }
 
     /// How many columns anybody counted, which is what a test about this asks.
     #[must_use]
     pub fn distinct_count(&self) -> usize {
-        let facts = self.facts.values().map(|(facts, _)| facts.distincts.len());
-        self.distincts.values().map(BTreeMap::len).chain(facts).sum()
+        self.annotations.distinct_count()
     }
 
     /// Records what the table bound at `index` keeps as bounds per part of itself.
-    ///
-    /// Called only for a table something can answer for, which today is a `read_parquet` of a
-    /// single file. A table with no entry answers `None` and the estimate falls back to the guess
-    /// it made before there was anything better, which is the right answer for a store that keeps
-    /// no bounds as well as for one nobody asked.
     pub fn set_zones(&mut self, index: u32, zones: Arc<dyn Zones>) {
-        self.zones.insert(index, zones);
+        self.annotations.set_zones(index, zones);
     }
 
     /// What the table bound at `index` keeps as bounds, where anything does.
     #[must_use]
     pub fn zones(&self, index: u32) -> Option<&Arc<dyn Zones>> {
-        self.zones.get(&index)
+        self.annotations.zones(index)
     }
 
     /// How many tables carry bounds, which is what a test about this asks.
     #[must_use]
     pub fn zones_count(&self) -> usize {
-        self.zones.len()
+        self.annotations.zones_count()
     }
 
     /// The bounds of the one table that has any, where exactly one does.
-    ///
-    /// For a caller that has a column name and no index to look it up by. The binder picking a
-    /// partition width for a load is the one, and it is worth a method rather than a walk of the
-    /// plan because the column bindings it holds point at the projection over the scan rather than
-    /// at the scan, and following them back through a projection is a job for the optimizer.
-    ///
-    /// `None` for a plan with no bounds anywhere and for a plan with two, both of which mean the
-    /// same thing to a caller that only has a name: there is no single store the name belongs to.
-    /// A load reads one table or one file, so the case this answers is the case it is for, and a
-    /// load that reads two gets the answer a load that reads none does.
     #[must_use]
     pub fn sole_zones(&self) -> Option<&Arc<dyn Zones>> {
-        let mut found = self.zones.values();
-        let only = found.next()?;
-        found.next().is_none().then_some(only)
+        self.annotations.sole_zones()
     }
 
     /// Records what the table bound at `index` counted about how common each of its values is.
-    ///
-    /// Called only for a store that keeps a frequency synopsis, which today is a native table. A
-    /// table with no entry answers `None` and the estimate divides by the distinct count as it did
-    /// before, which is the right answer for a store that counted nothing.
     pub fn set_frequencies(&mut self, index: u32, frequencies: Arc<dyn Frequencies>) {
-        self.frequencies.insert(index, frequencies);
+        self.annotations.set_frequencies(index, frequencies);
     }
 
     /// What the table bound at `index` counted per value, where anything did.
     #[must_use]
     pub fn frequencies(&self, index: u32) -> Option<&Arc<dyn Frequencies>> {
-        self.frequencies.get(&index)
+        self.annotations.frequencies(index)
     }
 
     /// Gives the table bound at `fresh` everything the stores said about the one bound at `was`.
-    ///
-    /// For a pass that reads a table again under an index of its own. Every answer here is kept by
-    /// table index, so a copy that is not given them reads back as a table nobody measured, and an
-    /// equality on it falls back from the synopsis to the distinct count. In JOB 33a that turned
-    /// the 84,843 companies with `country_code = '[us]'` into 1,093 and put them first in the order.
     pub fn follow(&mut self, was: u32, fresh: u32) {
-        if let Some(&rows) = self.measured.get(&was) {
-            self.measured.insert(fresh, rows);
-        }
-        if let Some(distincts) = self.distincts.get(&was).cloned() {
-            self.distincts.insert(fresh, distincts);
-        }
-        if let Some(facts) = self.facts.get(&was).cloned() {
-            self.facts.insert(fresh, facts);
-        }
-        if let Some(zones) = self.zones.get(&was).cloned() {
-            self.zones.insert(fresh, zones);
-        }
-        if let Some(frequencies) = self.frequencies.get(&was).cloned() {
-            self.frequencies.insert(fresh, frequencies);
-        }
+        self.annotations.follow(was, fresh);
     }
 
     /// How many tables carry a frequency synopsis, which is what a test about this asks.
     #[must_use]
     pub fn frequencies_count(&self) -> usize {
-        self.frequencies.len()
+        self.annotations.frequencies_count()
     }
 
     /// Throws away everything the stores said about themselves, as if no store had said anything.
-    ///
-    /// This is `statistics = off` from `docs/specs/stats/09-measurement.md` section 9.3, and it is one
-    /// method rather than a flag threaded through every consumer for a reason worth stating. A flag
-    /// per consumer is a list somebody has to keep complete, and the consumer added next year is the
-    /// one that is not on it. Taking the answers away instead means every consumer that exists and
-    /// every consumer anybody writes later reads `None` or `Stat::Unknown` through the same door it
-    /// already reads a real answer through, and takes the path it took before there was a directory
-    /// worth asking. There is nothing to forget to do.
-    ///
-    /// What this does not reach is the row group and stripe skipping the readers do while the query
-    /// runs, which reads a file's bounds rather than the plan's. That skipping cannot change an
-    /// answer, only how long one takes, so the differential half of the ablation does not need it.
-    /// The measurement half does, and it is not here yet.
     pub fn forget_statistics(&mut self) {
-        self.zones.clear();
-        self.frequencies.clear();
-        self.distincts.clear();
-        self.facts.clear();
-        self.ascending.clear();
-        self.widths.clear();
+        self.annotations.forget_statistics();
     }
 
     /// Records how many groups the aggregate binding its output to `index` is expected to produce.
-    ///
-    /// Written by one pass, `brew_optimizer`'s `presize`, and only for an aggregate whose count it got
-    /// from a statistic it is willing to stand behind. An aggregate with no entry reads back `None`
-    /// and its table grows the way it always did, which is the behaviour this whole entry is an
-    /// optimization of.
     pub fn presize(&mut self, index: u32, groups: u64) {
-        self.presized.insert(index, groups);
+        self.annotations.presize(index, groups);
     }
 
     /// How many groups the aggregate binding its output to `index` is expected to produce, where
     /// anybody said.
     #[must_use]
     pub fn presized(&self, index: u32) -> Option<u64> {
-        self.presized.get(&index).copied()
+        self.annotations.presized(index)
     }
 
     /// How many aggregates carry a group count, which is what a test about this asks.
     #[must_use]
     pub fn presized_count(&self) -> usize {
-        self.presized.len()
+        self.annotations.presized_count()
     }
 
     /// Records the range the single integer grouping key of the aggregate at `index` lies inside.
-    ///
-    /// `low` is the smallest value the column can hold and `values` is how many values the range
-    /// covers, so the largest is `low + values - 1`. Written by one pass, `brew_optimizer`'s `dense`, and
-    /// only from a pair of ends a store really looked at.
     pub fn densify(&mut self, index: u32, low: i128, values: u64) {
-        self.dense.insert(index, (low, values));
+        self.annotations.densify(index, low, values);
     }
 
     /// The range that aggregate's grouping key lies inside, where anybody said.
     #[must_use]
     pub fn dense(&self, index: u32) -> Option<(i128, u64)> {
-        self.dense.get(&index).copied()
+        self.annotations.dense(index)
     }
 
-    /// Records the ends of the one integer grouping key of the aggregate at `index`, in the shape
-    /// [`Plan::densify`] takes, for a range too sparse for that but narrow enough to be a map.
+    /// Records the ends of the one integer grouping key of the aggregate at `index`.
     pub fn bound_key(&mut self, index: u32, low: i128, values: u64) {
-        self.ends.insert(index, (low, values));
+        self.annotations.bound_key(index, low, values);
     }
 
     /// The ends that aggregate's grouping key lies inside, where anybody said.
     #[must_use]
     pub fn key_ends(&self, index: u32) -> Option<(i128, u64)> {
-        self.ends.get(&index).copied()
+        self.annotations.key_ends(index)
     }
 
     /// How many aggregates carry a key range, which is what a test about this asks.
     #[must_use]
     pub fn dense_count(&self) -> usize {
-        self.dense.len()
+        self.annotations.dense_count()
     }
 
     /// Records that the table bound to `index` stores its rows in ascending order of `column`,
     /// with no null in it.
     pub fn mark_ascending(&mut self, index: u32, column: &str) {
-        self.ascending.entry(index).or_default().insert(column.to_owned());
+        self.annotations.mark_ascending(index, column);
     }
 
     /// Whether the table bound to `index` stores its rows in ascending order of `column`.
     #[must_use]
     pub fn ascending(&self, index: u32, column: &str) -> bool {
-        self.ascending.get(&index).is_some_and(|columns| columns.contains(column))
-            || self
-                .facts
-                .get(&index)
-                .is_some_and(|(facts, ascending)| *ascending && facts.ascending.contains(column))
+        self.annotations.ascending(index, column)
     }
 
     /// Records that a value of the string column called `column` of the table bound at `index` takes
     /// `bytes` bytes on average, counting only the values that are not null.
     pub fn measure_width(&mut self, index: u32, column: &str, bytes: u64) {
-        self.widths.entry(index).or_default().insert(column.to_owned(), bytes);
+        self.annotations.measure_width(index, column, bytes);
     }
 
     /// How many bytes a value of that column takes on average, where the store said.
     #[must_use]
     pub fn width_measured(&self, index: u32, column: &str) -> Option<u64> {
-        self.widths
-            .get(&index)
-            .and_then(|columns| columns.get(column))
-            .or_else(|| self.facts.get(&index).and_then(|(facts, _)| facts.widths.get(column)))
-            .copied()
+        self.annotations.width_measured(index, column)
     }
 
     /// Records that the aggregate binding its output to `index` sees its one key in ascending order.
     pub fn cluster(&mut self, index: u32) {
-        self.clustered.insert(index);
+        self.annotations.cluster(index);
     }
 
     /// Whether the aggregate binding its output to `index` sees its one key in ascending order.
     #[must_use]
     pub fn clustered(&self, index: u32) -> bool {
-        self.clustered.contains(&index)
+        self.annotations.clustered(index)
     }
 
     /// Records that the aggregate binding its output to `index` sees each value of its one key as
     /// a single run of rows, in whatever order the runs come.
     pub fn cluster_grouped(&mut self, index: u32) {
-        self.clustered.insert(index);
-        self.grouped.insert(index);
+        self.annotations.cluster_grouped(index);
     }
 
-    /// Whether the aggregate's key was clustered as grouped rather than as ascending, which is what
-    /// tells the operator not to expect the key to go up.
+    /// Whether the aggregate's key was clustered as grouped rather than as ascending.
     #[must_use]
     pub fn grouped(&self, index: u32) -> bool {
-        self.grouped.contains(&index)
+        self.annotations.grouped(index)
     }
 
     /// Records that the Parquet file at `path` was read directly and could have been mirrored.
     pub fn want_mirror(&mut self, path: &str, binary_as_string: bool, rows: u64) {
-        let wanted = (path.to_string(), binary_as_string, rows);
-        if !self.mirrors.contains(&wanted) {
-            self.mirrors.push(wanted);
-        }
+        self.annotations.want_mirror(path, binary_as_string, rows);
     }
 
     /// The files [`Plan::want_mirror`] recorded, in the order the binder met them.
     #[must_use]
     pub fn wanted_mirrors(&self) -> &[(String, bool, u64)] {
-        &self.mirrors
+        self.annotations.wanted_mirrors()
     }
 
     /// How many nodes are in the arena, reachable or not.
@@ -691,6 +496,15 @@ impl Plan {
         self.node_spans.pop();
     }
 
+    /// Rebuilds a custom extension expression with rewritten children, preserving its type and span.
+    pub fn rebuild_extension(&mut self, reference: ExprRef, children: &[ExprRef]) -> Option<ExprRef> {
+        let cloned = self.expression(reference).clone_expression();
+        let updated = cloned.with_new_children(&mut self.expressions, children)?;
+        let ty = self.expr_type(reference).clone();
+        let span = self.expr_span(reference);
+        Some(self.add_expression_at(updated, ty, span))
+    }
+
     /// Appends an expression and the type it evaluates to.
     pub fn add_expr(&mut self, expr: Expr, ty: LogicalType) -> ExprRef {
         self.expressions.add_expr(expr, ty)
@@ -699,6 +513,27 @@ impl Plan {
     /// Appends an expression and its type with the source range that produced it.
     pub fn add_expr_at(&mut self, expr: Expr, ty: LogicalType, span: Span) -> ExprRef {
         self.expressions.add_expr_at(expr, ty, span)
+    }
+
+    /// Appends any concrete [`brew_expr::Expression`] (built-in typed struct or custom extension)
+    /// or boxed `Box<dyn brew_expr::Expression>` and its return type.
+    pub fn add_expression(
+        &mut self,
+        expr: impl brew_expr::InsertExpression,
+        ty: LogicalType,
+    ) -> ExprRef {
+        self.expressions.add_expression(expr, ty)
+    }
+
+    /// Appends any concrete [`brew_expr::Expression`] or boxed `Box<dyn brew_expr::Expression>`
+    /// with an explicit source span.
+    pub fn add_expression_at(
+        &mut self,
+        expr: impl brew_expr::InsertExpression,
+        ty: LogicalType,
+        span: Span,
+    ) -> ExprRef {
+        self.expressions.add_expression_at(expr, ty, span)
     }
 
     /// Appends a constant.
@@ -779,13 +614,23 @@ impl Plan {
         &self.nodes[reference as usize]
     }
 
-    /// The expression at `reference`.
+    /// Polymorphic [`brew_expr::Expression`] trait object at `reference`.
     ///
     /// # Panics
     ///
     /// If the reference is not in the arena.
     #[must_use]
-    pub fn expr(&self, reference: ExprRef) -> &Expr {
+    pub fn expression(&self, reference: ExprRef) -> &dyn brew_expr::Expression {
+        self.expressions.expression(reference)
+    }
+
+    /// Lightweight [`Expr`] enum view of the expression at `reference`.
+    ///
+    /// # Panics
+    ///
+    /// If the reference is not in the arena.
+    #[must_use]
+    pub fn expr(&self, reference: ExprRef) -> Expr {
         self.expressions.expr(reference)
     }
 
@@ -1047,15 +892,13 @@ impl Plan {
     /// Once rather than per call, because the passes run twice in a debug build and a note that was
     /// written again on the second run would say the same thing twice.
     pub fn note_declined(&mut self, reason: String) {
-        if !self.declined.contains(&reason) {
-            self.declined.push(reason);
-        }
+        self.annotations.decline(reason);
     }
 
     /// Every reason written down by [`Plan::note_declined`], in the order they were first written.
     #[must_use]
     pub fn declined(&self) -> &[String] {
-        &self.declined
+        self.annotations.declined()
     }
 
     /// The node at `reference`, to be rewritten in place.
@@ -1161,7 +1004,7 @@ impl Plan {
             let aggregate_allowed = scope == crate::plan::ExpressionScope::Aggregate;
             let window_allowed = scope == crate::plan::ExpressionScope::Window;
             self.checked_expr(expr, reference)?;
-            if window_allowed && let Expr::Window { args, filter, order, .. } = *self.expr(expr) {
+            if window_allowed && let Expr::Window { args, filter, order, .. } = self.expr(expr) {
                 let keys: Vec<ExprRef> =
                     self.sort_key_list(order).iter().map(|key| key.expr).collect();
                 let nested =
@@ -1176,7 +1019,7 @@ impl Plan {
             if self.reaches_a_window(expr) {
                 return fail("has a window function outside a window list");
             }
-            if aggregate_allowed && let Expr::Aggregate { args, filter, .. } = *self.expr(expr) {
+            if aggregate_allowed && let Expr::Aggregate { args, filter, .. } = self.expr(expr) {
                 let nested = self
                     .expr_list(args)
                     .iter()
@@ -1213,60 +1056,11 @@ impl Plan {
     /// A plain recursion terminates because operands point backwards, which is checked before this
     /// runs.
     fn reaches_an_aggregate(&self, reference: ExprRef) -> bool {
-        match *self.expr(reference) {
-            Expr::Aggregate { .. } => true,
-            Expr::Window { args, filter, order, .. } => {
-                self.expr_list(args).iter().any(|&child| self.reaches_an_aggregate(child))
-                    || filter.is_some_and(|child| self.reaches_an_aggregate(child))
-                    || self
-                        .sort_key_list(order)
-                        .iter()
-                        .any(|key| self.reaches_an_aggregate(key.expr))
-            }
-            Expr::Column(_) | Expr::Input(_) | Expr::Constant(_) | Expr::LambdaParam(_) => false,
-            Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => {
-                self.reaches_an_aggregate(input)
-            }
-            Expr::Compare { left, right, .. } => {
-                self.reaches_an_aggregate(left) || self.reaches_an_aggregate(right)
-            }
-            Expr::Conjunction { children: list, .. } | Expr::Function { args: list, .. } => {
-                self.expr_list(list).iter().any(|&child| self.reaches_an_aggregate(child))
-            }
-            Expr::Case { arms, otherwise } => {
-                self.arm_list(arms).iter().any(|arm| {
-                    self.reaches_an_aggregate(arm.when) || self.reaches_an_aggregate(arm.then)
-                }) || otherwise.is_some_and(|child| self.reaches_an_aggregate(child))
-            }
-        }
+        self.expression(reference).is_aggregate(self)
     }
 
     fn reaches_a_window(&self, reference: ExprRef) -> bool {
-        match *self.expr(reference) {
-            Expr::Window { .. } => true,
-            Expr::Column(_) | Expr::Input(_) | Expr::Constant(_) | Expr::LambdaParam(_) => false,
-            Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => {
-                self.reaches_a_window(input)
-            }
-            Expr::Compare { left, right, .. } => {
-                self.reaches_a_window(left) || self.reaches_a_window(right)
-            }
-            Expr::Conjunction { children, .. }
-            | Expr::Function { args: children, .. }
-            | Expr::Aggregate { args: children, filter: None, .. } => {
-                self.expr_list(children).iter().any(|&child| self.reaches_a_window(child))
-            }
-            Expr::Aggregate { args, filter: Some(filter), .. } => {
-                self.expr_list(args).iter().any(|&child| self.reaches_a_window(child))
-                    || self.reaches_a_window(filter)
-            }
-            Expr::Case { arms, otherwise } => {
-                self.arm_list(arms)
-                    .iter()
-                    .any(|arm| self.reaches_a_window(arm.when) || self.reaches_a_window(arm.then))
-                    || otherwise.is_some_and(|child| self.reaches_a_window(child))
-            }
-        }
+        self.expression(reference).is_window(self)
     }
 
     // Operators validate their own fields without exposing the owning pools.
@@ -1341,8 +1135,11 @@ fn extend<T>(pool: &mut Vec<T>, items: impl Iterator<Item = T>) -> Slice {
 }
 
 impl brew_expr::ExprAccess for Plan {
-    fn expr(&self, reference: ExprRef) -> &Expr {
-        self.expr(reference)
+    fn expression(&self, reference: ExprRef) -> &dyn brew_expr::Expression {
+        self.expression(reference)
+    }
+    fn as_access(&self) -> &dyn brew_expr::ExprAccess {
+        self
     }
     fn expr_type(&self, reference: ExprRef) -> &LogicalType {
         self.expr_type(reference)

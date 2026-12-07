@@ -254,7 +254,7 @@ fn width(plan: &Plan, node: NodeRef) -> Option<u64> {
             .iter()
             .map(|&expr| {
                 let header = plan.expr_type(expr).physical().size() as u64;
-                match *plan.expr(expr) {
+                match plan.expr(expr) {
                     Expr::Column(binding) => header + spilled(plan, binding),
                     _ => header,
                 }

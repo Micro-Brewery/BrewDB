@@ -42,6 +42,7 @@ use brew_catalog::{Catalog, QualifiedName};
 use brew_common::bounds::Bound;
 use brew_common::{Cancel, LogicalType, Result, Value};
 use brew_logical_planner::{NodeRef, Plan};
+use brew_physical_planner::PhysicalPlan;
 use brew_pipeline::Progress;
 use crate::codegen::{Known, Out, Query};
 use crate::pipe::{Graph, Source, Stage};
@@ -131,6 +132,47 @@ pub fn compile_over(
         ));
     }
     let rel = crate::plan::lower(plan)?;
+    finish_compile(plan, rel, catalog, cancel, options, started)
+}
+
+/// Compiles a pre-planned [`PhysicalPlan`] directly without re-running logical-to-physical
+/// planning, or says why the compiled engine declines it.
+///
+/// # Errors
+///
+/// A refusal from physical operator translation, code generation, or the driver itself.
+pub fn compile_physical(
+    plan: &Plan,
+    physical: &PhysicalPlan,
+    catalog: Option<&Catalog>,
+    host: Option<&dyn CompiledHost>,
+    cancel: &Cancel,
+    options: Options,
+) -> std::result::Result<Compiled, Refusal> {
+    let started = Instant::now();
+    if options.walks
+        && let Some(catalog) = catalog
+        && let Some(host) = host
+        && host.walks_siblings(plan, catalog)
+    {
+        return Err(Refusal::new(
+            "Siblings",
+            "the vectorized engine walks a semi or anti join to each row's siblings through a link, \
+             which compiled code does not do yet",
+        ));
+    }
+    let rel = crate::plan::lower_physical(plan, physical)?;
+    finish_compile(plan, rel, catalog, cancel, options, started)
+}
+
+fn finish_compile(
+    plan: &Plan,
+    rel: crate::plan::Rel,
+    catalog: Option<&Catalog>,
+    cancel: &Cancel,
+    options: Options,
+    started: Instant,
+) -> std::result::Result<Compiled, Refusal> {
     let graph = crate::pipe::split(&rel);
     check(&graph)?;
     let known = catalog.map(|catalog| known(&graph, plan, catalog, options)).unwrap_or_default();

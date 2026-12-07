@@ -108,7 +108,7 @@ impl Call {
 /// in the plan rather than once per row. Hiding that from the lint with the deliberate marker would
 /// be claiming the loop is row at a time, which it is not.
 fn integer_constant(plan: &Plan, expr: ExprRef) -> Option<i64> {
-    let Expr::Constant(value) = *plan.expr(expr) else { return None };
+    let Expr::Constant(value) = plan.expr(expr) else { return None };
     let Value::Integer(offset) = *plan.value(value) else { return None };
     Some(i64::from(offset))
 }
@@ -120,12 +120,12 @@ fn mark_affine_sums(plan: &Plan, calls: &mut [Call]) {
             continue;
         }
         let [argument] = calls[at].args.as_slice() else { continue };
-        let Expr::Function { name, args } = *plan.expr(*argument) else { continue };
+        let Expr::Function { name, args } = plan.expr(*argument) else { continue };
         if plan.string(name) != "+" || plan.expr_type(*argument) != &LogicalType::Integer {
             continue;
         }
         let [left, right] = plan.expr_list(args) else { continue };
-        let Expr::Cast { input: base, try_cast: false } = *plan.expr(*left) else { continue };
+        let Expr::Cast { input: base, try_cast: false } = plan.expr(*left) else { continue };
         if plan.expr_type(base) != &LogicalType::SmallInt {
             continue;
         }
@@ -1527,7 +1527,7 @@ impl<'a> Aggregate<'a> {
         let groups: Vec<ExprRef> = plan.expr_list(groups).to_vec();
         let constants: Vec<Option<Value>> = groups
             .iter()
-            .map(|&group| match *plan.expr(group) {
+            .map(|&group| match plan.expr(group) {
                 Expr::Constant(value) => Some(plan.value(value).clone()),
                 _ => None,
             })
@@ -1539,7 +1539,7 @@ impl<'a> Aggregate<'a> {
             .collect();
         let mut calls = Vec::new();
         for &reference in plan.expr_list(aggregates) {
-            let Expr::Aggregate { name, args, distinct, filter } = *plan.expr(reference) else {
+            let Expr::Aggregate { name, args, distinct, filter } = plan.expr(reference) else {
                 return Err(Error::internal(format!(
                     "expression {reference} is in the aggregate list of an Aggregate and is not an aggregate"
                 )));
@@ -8916,7 +8916,7 @@ fn width_of(size: usize) -> u64 {
 /// positional name, since the projection above an aggregate is what names the query's output and
 /// these names never reach a result set.
 fn group_name(plan: &Plan, group: ExprRef, input: &Schema, at: usize) -> String {
-    if let Expr::Column(binding) = *plan.expr(group)
+    if let Expr::Column(binding) = plan.expr(group)
         && let Some(position) = input.position_of(binding)
     {
         return input.fields()[position].name.clone();

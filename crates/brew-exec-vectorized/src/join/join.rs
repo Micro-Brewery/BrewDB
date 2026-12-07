@@ -1403,7 +1403,7 @@ impl<'a> Probe<'a> {
         let equalities = &self.equalities;
         (0..equalities.null_is_a_value.len())
             .filter(|&at| !equalities.null_is_a_value[at])
-            .filter_map(|at| match *self.plan.expr(*equalities.left.get(at)?) {
+            .filter_map(|at| match self.plan.expr(*equalities.left.get(at)?) {
                 Expr::Column(binding) => Some((at, binding)),
                 _ => None,
             })
@@ -1483,7 +1483,7 @@ impl<'a> Probe<'a> {
 
     /// The column of this side key `at` is, when it is a column and an integer one.
     fn integer_key(&self, keying: Keying<'_>, at: usize) -> Option<usize> {
-        let Expr::Column(binding) = *keying.plan.expr(*keying.exprs.get(at)?) else {
+        let Expr::Column(binding) = keying.plan.expr(*keying.exprs.get(at)?) else {
             return None;
         };
         let column = keying.schema.position_of(binding)?;
@@ -1605,7 +1605,7 @@ impl<'a> Probe<'a> {
         (0..equalities.null_is_a_value.len())
             .filter(|&at| !equalities.null_is_a_value[at])
             .filter_map(|at| {
-                let Expr::Column(binding) = *self.plan.expr(*equalities.left.get(at)?) else {
+                let Expr::Column(binding) = self.plan.expr(*equalities.left.get(at)?) else {
                     return None;
                 };
                 Some((*equalities.right.get(at)?, binding))
@@ -2902,7 +2902,7 @@ fn side_of(plan: &Plan, expr: ExprRef, driving: &Schema, gathered: &Schema) -> O
 
 /// Whether `expr` is a constant, or casts of one, which reads no row and calls nothing.
 fn constant(plan: &Plan, expr: ExprRef) -> bool {
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Constant(_) => true,
         Expr::Cast { input, .. } => constant(plan, input),
         _ => false,
@@ -2917,7 +2917,7 @@ fn constant(plan: &Plan, expr: ExprRef) -> bool {
 /// a match that compiles while quietly missing one would make a join key out of an expression whose
 /// columns nobody looked at.
 pub(crate) fn columns(plan: &Plan, expr: ExprRef, found: &mut impl FnMut(ColumnBinding)) {
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Input(_) => unreachable!("logical join binding received a physical slot"),
         Expr::Column(binding) => found(binding),
         Expr::Constant(_) | Expr::LambdaParam(_) => {}
@@ -2960,6 +2960,9 @@ pub(crate) fn columns(plan: &Plan, expr: ExprRef, found: &mut impl FnMut(ColumnB
                 columns(plan, inner, found);
             }
         }
+        Expr::Extension(_) => {
+            plan.for_each_operand(expr, &mut |child| columns(plan, child, found));
+        }
     }
 }
 
@@ -3001,7 +3004,7 @@ fn equalities(
     };
     for &condition in conditions {
         let Expr::Compare { op: op @ (CompareOp::Equal | CompareOp::NotDistinctFrom), left, right } =
-            *plan.expr(condition)
+            plan.expr(condition)
         else {
             found.residual.push(condition);
             continue;
@@ -3110,7 +3113,7 @@ fn laid_keys(keying: Keying<'_>, rows: &Build) -> Option<Vec<Vector>> {
     keying
         .exprs
         .iter()
-        .map(|&expr| match *keying.plan.expr(expr) {
+        .map(|&expr| match keying.plan.expr(expr) {
             // A constant is kept as one in the side, and the table is built over keys a row each.
             Expr::Column(binding) => match rows.column(keying.schema.position_of(binding)?) {
                 // flatten: the table reads a key per row, so a constant key is laid out a row each.

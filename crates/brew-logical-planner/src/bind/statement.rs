@@ -732,6 +732,18 @@ impl<'a> BindRequest<'a> {
     pub fn parameters(&self) -> &'a Parameters {
         self.parameters.parameters
     }
+
+    /// Returns the immutable function snapshot attached to this binding request.
+    #[must_use]
+    pub fn functions(&self) -> &'a brew_expr::function::FunctionView {
+        &self.parameters.functions
+    }
+
+    /// Returns the immutable table-function snapshot attached to this binding request.
+    #[must_use]
+    pub fn table_functions(&self) -> &'a brew_expr::table_function::TableFunctionView {
+        &self.parameters.table_functions
+    }
 }
 
 impl DispatchContext for BindDispatchContext {
@@ -3142,7 +3154,7 @@ fn create_typed_index(
         }
         types.push(ty);
         let bare = match binder.plan_mut().expr(value) {
-            Expr::Column(binding) => scope.columns.iter().position(|held| held.binding == *binding),
+            Expr::Column(binding) => scope.columns.iter().position(|held| held.binding == binding),
             _ => None,
         };
         if let Some(at) = bare {
@@ -3702,7 +3714,7 @@ fn call(
     for argument in ast.target_list(args) {
         let mut binder = Binder::with_context(catalog, parameters, session);
         let bound = binder.bind_setting_value(ast, argument.expr)?;
-        let value = if let Expr::Constant(value) = *binder.plan().expr(bound) {
+        let value = if let Expr::Constant(value) = binder.plan().expr(bound) {
             binder.plan().value(value).clone()
         } else if let Some(value) = crate::bind::fold::value_with_lambdas(binder.plan(), bound)? {
             value
@@ -3752,7 +3764,7 @@ fn setting(
         }
         // The pin evaluates the value when it binds, so `MAP {'operator_casing': 'upper'}` and
         // `1 + 1` are as good as a literal.
-        if let Expr::Constant(value) = *binder.plan().expr(bound) {
+        if let Expr::Constant(value) = binder.plan().expr(bound) {
             Some(binder.plan().value(value).clone())
         } else if let Some(value) = crate::bind::fold::value_with_lambdas(binder.plan(), bound)? {
             Some(value)
@@ -3777,7 +3789,7 @@ fn attach(
     let mut binder = Binder::with_context(catalog, parameters, session);
     let mut constant = |expr: ast::ExprRef, what: &str| -> Result<Value> {
         let bound = binder.bind_setting_value(ast, expr)?;
-        let Expr::Constant(value) = *binder.plan().expr(bound) else {
+        let Expr::Constant(value) = binder.plan().expr(bound) else {
             return Err(Error::not_implemented(format!("{what} of ATTACH that is not a constant")));
         };
         Ok(binder.plan().value(value).clone())

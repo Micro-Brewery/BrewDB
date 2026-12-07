@@ -1,6 +1,6 @@
 //! Physical scan generation for a logical Get.
 
-use crate::{PhysicalOperator, Schema};
+use crate::{Operator, PhysicalOperator, PhysicalPlannerRule, Schema};
 use crate::{Scan, TableReference};
 use brew_common::Result;
 use brew_logical_planner as logical;
@@ -9,10 +9,34 @@ use std::sync::Arc;
 
 use crate::SourceResolver;
 
+#[derive(Debug)]
+pub(super) struct ScanRule;
+
+impl PhysicalPlannerRule for ScanRule {
+    fn name(&self) -> &'static str {
+        "scan"
+    }
+
+    fn matches(&self, plan: &Plan, node: NodeRef) -> bool {
+        plan.node(node).is::<logical::Get>()
+    }
+
+    fn plan_node(
+        &self,
+        plan: &Plan,
+        node: NodeRef,
+        _inputs: &[usize],
+        _operators: &mut Vec<Operator>,
+        resolver: &mut dyn SourceResolver,
+    ) -> Result<Arc<dyn PhysicalOperator>> {
+        plan_get(plan, node, resolver)
+    }
+}
+
 pub(super) fn plan_get(
     plan: &Plan,
     reference: NodeRef,
-    resolver: &mut impl SourceResolver,
+    resolver: &mut dyn SourceResolver,
 ) -> Result<Arc<dyn PhysicalOperator>> {
     let Some(logical::Get { catalog, schema, table, index, columns, .. }) =
         (plan.node(reference)).downcast_ref::<logical::Get>().copied()

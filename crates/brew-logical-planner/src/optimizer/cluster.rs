@@ -116,7 +116,7 @@ fn cluster(plan: &mut Plan, links: &[Linked], stats: &Facts) {
             continue;
         };
         let &[key] = plan.expr_list(groups) else { continue };
-        let &Expr::Column(binding) = plan.expr(key) else { continue };
+        let Expr::Column(binding) = plan.expr(key) else { continue };
         match sorted(plan, input, binding, links, 16) {
             Some(Run::Ascending) => found.push((index, false)),
             Some(Run::Grouped) => found.push((index, true)),
@@ -166,7 +166,7 @@ fn sorted(
         {
             {
                 let &carried = plan.expr_list(exprs).get(binding.column as usize)?;
-                let &Expr::Column(carried) = plan.expr(carried) else { return None };
+                let Expr::Column(carried) = plan.expr(carried) else { return None };
                 sorted(plan, input, carried, links, depth)
             }
         } else if let Some(logical::Get { index, table, columns, .. }) =
@@ -224,11 +224,11 @@ fn produces(plan: &Plan, at: NodeRef, binding: ColumnBinding) -> bool {
 fn probed(plan: &Plan, conditions: Slice, driving: NodeRef, held: NodeRef) -> bool {
     plan.expr_list(conditions).iter().any(|&condition| {
         let Expr::Compare { op: CompareOp::Equal | CompareOp::NotDistinctFrom, left, right } =
-            *plan.expr(condition)
+            plan.expr(condition)
         else {
             return false;
         };
-        let (&Expr::Column(one), &Expr::Column(other)) = (plan.expr(left), plan.expr(right)) else {
+        let (Expr::Column(one), Expr::Column(other)) = (plan.expr(left), plan.expr(right)) else {
             return false;
         };
         plan.expr_type(left) == plan.expr_type(right)
@@ -258,7 +258,7 @@ fn narrow(plan: &mut Plan, at: NodeRef, links: &[Linked], stats: &Facts) -> Opti
     }
     let bindings = keys
         .iter()
-        .map(|&key| match *plan.expr(key) {
+        .map(|&key| match plan.expr(key) {
             Expr::Column(binding) => Some(binding),
             _ => None,
         })
@@ -359,7 +359,7 @@ impl Fixed {
             {
                 {
                     for (position, &expr) in plan.expr_list(exprs).iter().enumerate() {
-                        if let Expr::Column(inner) = *plan.expr(expr) {
+                        if let Expr::Column(inner) = plan.expr(expr) {
                             let position = u32::try_from(position).unwrap_or(u32::MAX);
                             self.equal.push((ColumnBinding::new(index, position), inner));
                         }
@@ -426,14 +426,14 @@ impl Fixed {
 
     /// Records the column equalities in the `AND` of `predicate`.
     fn equalities(&mut self, plan: &Plan, predicate: ExprRef) {
-        match *plan.expr(predicate) {
+        match plan.expr(predicate) {
             Expr::Conjunction { op: ConjunctionOp::And, children } => {
                 for &child in plan.expr_list(children) {
                     self.equalities(plan, child);
                 }
             }
             Expr::Compare { op: CompareOp::Equal, left, right } => {
-                let (&Expr::Column(one), &Expr::Column(other)) =
+                let (Expr::Column(one), Expr::Column(other)) =
                     (plan.expr(left), plan.expr(right))
                 else {
                     return;

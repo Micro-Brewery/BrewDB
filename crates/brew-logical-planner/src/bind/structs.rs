@@ -63,7 +63,7 @@ impl Binder<'_> {
     /// compare as one value, so `{'a': 1, 'b': 2} <> ANY (SELECT {'a': 1, 'b': NULL})` is true.
     /// Anything other than such a `<>` is given back as it is.
     pub(crate) fn tuple_not_equal(&mut self, condition: ExprRef) -> Result<ExprRef> {
-        let Expr::Compare { op: CompareOp::NotEqual, left, right } = *self.plan().expr(condition)
+        let Expr::Compare { op: CompareOp::NotEqual, left, right } = self.plan().expr(condition)
         else {
             return Ok(condition);
         };
@@ -313,7 +313,7 @@ impl Binder<'_> {
             return Ok(None);
         }
         let mut key = key;
-        if let Expr::Constant(held) = *self.plan().expr(key) {
+        if let Expr::Constant(held) = self.plan().expr(key) {
             let value = self.plan().value(held).clone();
             let index =
                 brew_functions::common::cast::cast_value(&value, &LogicalType::UInteger, true);
@@ -354,7 +354,7 @@ impl Binder<'_> {
             return Ok(None);
         }
         let mut key = key;
-        if let Expr::Constant(held) = *self.plan().expr(key) {
+        if let Expr::Constant(held) = self.plan().expr(key) {
             let value = self.plan().value(held).clone();
             if let (false, Some(index)) = (matches!(value, Value::Varchar(_)), value.as_i64()) {
                 if index == 0 {

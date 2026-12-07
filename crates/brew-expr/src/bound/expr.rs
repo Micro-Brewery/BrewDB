@@ -39,7 +39,7 @@ impl ColumnBinding {
 /// the rare ones.
 ///
 /// [`LogicalType`]: brew_common::LogicalType
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expr {
     /// A reference to a column of some operator's output.
     Column(ColumnBinding),
@@ -162,6 +162,13 @@ pub enum Expr {
     /// one apart from a column without knowing which lambda it is inside, and a variant of its own
     /// is what lets it.
     LambdaParam(ColumnBinding),
+    /// A custom expression stored in the arena's polymorphic [`Expression`](super::Expression)
+    /// pool rather than one of the built-in variants.
+    ///
+    /// Passes that inspect custom nodes borrow the underlying trait object through
+    /// [`ExprAccess::expression`](super::ExprAccess::expression) and downcast to its concrete
+    /// type.
+    Extension(ExprRef),
 }
 
 /// One `WHEN`/`THEN` pair of a [`Expr::Case`].

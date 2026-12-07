@@ -242,7 +242,7 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
                 let source = below(input);
                 let mut keys = Keys::default();
                 for (position, expr) in plan.expr_list(groups).iter().enumerate() {
-                    let Expr::Column(binding) = *plan.expr(*expr) else { continue };
+                    let Expr::Column(binding) = plan.expr(*expr) else { continue };
                     if source.constants.contains(&binding) {
                         keys.constants.insert(ColumnBinding::new(index, at_most_u32(position)));
                     }
@@ -271,7 +271,7 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
                 let exprs = plan.expr_list(on);
                 let mut columns = Vec::with_capacity(exprs.len());
                 for expr in exprs {
-                    let Expr::Column(binding) = *plan.expr(*expr) else { return keys };
+                    let Expr::Column(binding) = plan.expr(*expr) else { return keys };
                     columns.push(binding);
                 }
                 keys.add(columns);
@@ -369,7 +369,7 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
             {
                 let mut moved = Vec::new();
                 for (position, expr) in plan.expr_list(exprs).iter().enumerate() {
-                    if let Expr::Column(binding) = *plan.expr(*expr) {
+                    if let Expr::Column(binding) = plan.expr(*expr) {
                         moved.push((binding, ColumnBinding::new(index, at_most_u32(position))));
                     }
                 }
@@ -484,11 +484,11 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
 fn equated(plan: &Plan, conditions: Slice) -> Vec<ColumnBinding> {
     let mut found = Vec::new();
     for condition in plan.expr_list(conditions) {
-        let Expr::Compare { op: CompareOp::Equal, left, right } = *plan.expr(*condition) else {
+        let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(*condition) else {
             continue;
         };
         for side in [left, right] {
-            if let Expr::Column(binding) = *plan.expr(side) {
+            if let Expr::Column(binding) = plan.expr(side) {
                 found.push(binding);
             }
         }
@@ -509,7 +509,7 @@ fn fixed(plan: &Plan, predicate: ExprRef) -> Vec<ColumnBinding> {
 
 /// The walk behind [`fixed`].
 fn collect_fixed(plan: &Plan, predicate: ExprRef, found: &mut Vec<ColumnBinding>) {
-    match *plan.expr(predicate) {
+    match plan.expr(predicate) {
         Expr::Conjunction { op: ConjunctionOp::And, children } => {
             for child in plan.expr_list(children) {
                 collect_fixed(plan, *child, found);
@@ -520,7 +520,7 @@ fn collect_fixed(plan: &Plan, predicate: ExprRef, found: &mut Vec<ColumnBinding>
                 if let (Expr::Column(binding), Expr::Constant(_)) =
                     (plan.expr(column), plan.expr(other))
                 {
-                    found.push(*binding);
+                    found.push(binding);
                 }
             }
         }

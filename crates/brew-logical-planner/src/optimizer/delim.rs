@@ -181,7 +181,7 @@ fn matched(plan: &Plan, node: NodeRef) -> Option<Found> {
     }
     let projected = plan.expr_list(exprs).to_vec();
     let (&flag, carried) = projected.split_first()?;
-    let Expr::Constant(value) = *plan.expr(flag) else {
+    let Expr::Constant(value) = plan.expr(flag) else {
         return None;
     };
     if matches!(plan.value(value), Value::Null) {
@@ -209,7 +209,7 @@ fn matched(plan: &Plan, node: NodeRef) -> Option<Found> {
     let mut moved = HashMap::new();
     let mut keyed = Vec::new();
     for (position, &key) in plan.expr_list(keys).iter().enumerate() {
-        let Expr::Column(binding) = *plan.expr(key) else {
+        let Expr::Column(binding) = plan.expr(key) else {
             return None;
         };
         if !outer.contains(binding.table) {
@@ -254,7 +254,7 @@ fn flattened(plan: &Plan, node: NodeRef) -> Option<Found> {
     }
     let projected = plan.expr_list(exprs).to_vec();
     let (&flag, carried) = projected.split_first()?;
-    let Expr::Constant(value) = *plan.expr(flag) else {
+    let Expr::Constant(value) = plan.expr(flag) else {
         return None;
     };
     if matches!(plan.value(value), Value::Null) {
@@ -273,7 +273,7 @@ fn flattened(plan: &Plan, node: NodeRef) -> Option<Found> {
 
     let mut moved = HashMap::new();
     for (position, &group) in grouped.iter().enumerate() {
-        let Expr::Column(binding) = *plan.expr(group) else {
+        let Expr::Column(binding) = plan.expr(group) else {
             return None;
         };
         moved.insert(ColumnBinding::new(marker, at(position + 1)?), binding);
@@ -298,7 +298,7 @@ fn flattened(plan: &Plan, node: NodeRef) -> Option<Found> {
 /// else here is one of these, and in particular `not` over an anti join is not written, because
 /// the rewrite that would produce one does not exist and a double negation folds away before this.
 fn asked(plan: &Plan, predicate: ExprRef) -> Option<(JoinKind, ColumnBinding)> {
-    if let Expr::Function { name, args } = *plan.expr(predicate) {
+    if let Expr::Function { name, args } = plan.expr(predicate) {
         if plan.string(name) != "not" {
             return None;
         }
@@ -310,13 +310,13 @@ fn asked(plan: &Plan, predicate: ExprRef) -> Option<(JoinKind, ColumnBinding)> {
             _ => None,
         };
     }
-    let Expr::Compare { op: CompareOp::DistinctFrom, left, right } = *plan.expr(predicate) else {
+    let Expr::Compare { op: CompareOp::DistinctFrom, left, right } = plan.expr(predicate) else {
         return None;
     };
-    let Expr::Column(binding) = *plan.expr(left) else {
+    let Expr::Column(binding) = plan.expr(left) else {
         return None;
     };
-    let Expr::Constant(value) = *plan.expr(right) else {
+    let Expr::Constant(value) = plan.expr(right) else {
         return None;
     };
     matches!(plan.value(value), Value::Null).then_some((JoinKind::Semi, binding))
@@ -329,7 +329,7 @@ fn asked(plan: &Plan, predicate: ExprRef) -> Option<(JoinKind, ColumnBinding)> {
 /// one of them reorders or drops one.
 fn columns(plan: &Plan, exprs: &[ExprRef], index: u32) -> bool {
     exprs.iter().enumerate().all(|(position, &expr)| {
-        let Expr::Column(binding) = *plan.expr(expr) else {
+        let Expr::Column(binding) = plan.expr(expr) else {
             return false;
         };
         at(position).is_some_and(|column| binding == ColumnBinding::new(index, column))
@@ -347,14 +347,14 @@ fn lines_up(plan: &Plan, conditions: Slice, marker: u32, keyed: &[ColumnBinding]
     }
     let mut seen = vec![false; keyed.len()];
     for &condition in held {
-        let Expr::Compare { op: CompareOp::NotDistinctFrom, left, right } = *plan.expr(condition)
+        let Expr::Compare { op: CompareOp::NotDistinctFrom, left, right } = plan.expr(condition)
         else {
             return false;
         };
-        let Expr::Column(here) = *plan.expr(left) else {
+        let Expr::Column(here) = plan.expr(left) else {
             return false;
         };
-        let Expr::Column(there) = *plan.expr(right) else {
+        let Expr::Column(there) = plan.expr(right) else {
             return false;
         };
         // Whichever way round it was written, one side reads the marker projection and the other
@@ -393,14 +393,14 @@ fn covers(plan: &Plan, conditions: Slice, marker: u32, carried: usize) -> bool {
     let mut seen = vec![false; carried];
     for &condition in held {
         let Expr::Compare { op: CompareOp::Equal | CompareOp::NotDistinctFrom, left, right } =
-            *plan.expr(condition)
+            plan.expr(condition)
         else {
             return false;
         };
-        let Expr::Column(here) = *plan.expr(left) else {
+        let Expr::Column(here) = plan.expr(left) else {
             return false;
         };
-        let Expr::Column(there) = *plan.expr(right) else {
+        let Expr::Column(there) = plan.expr(right) else {
             return false;
         };
         // One side reads the marker projection and the other reads the outer row. Both sides

@@ -162,7 +162,7 @@ fn reachable(plan: &Plan, at: NodeRef, held: bool, found: &mut Vec<NodeRef>) {
 
 /// Whether a total of this call over groups of it is the call over the rows.
 fn additive(plan: &Plan, call: ExprRef) -> bool {
-    let Expr::Aggregate { name, args, distinct, filter } = *plan.expr(call) else { return false };
+    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(call) else { return false };
     if distinct || filter.is_some() || plan.expr_list(args).len() != 1 {
         return false;
     }
@@ -376,7 +376,7 @@ fn rewrite(plan: &mut Plan, found: &Found) {
     let calls = plan.expr_list(total_calls).to_vec();
     let mut built = Vec::with_capacity(calls.len());
     for (&call, &at) in calls.iter().zip(&found.calls) {
-        let Expr::Aggregate { name: called, .. } = *plan.expr(call) else { return };
+        let Expr::Aggregate { name: called, .. } = plan.expr(call) else { return };
         let position = u32::try_from(keys + at).expect("an aggregate this wide cannot bind");
         let ty = fields[keys + at].ty.clone();
         let column = plan.add_expr(Expr::Column(ColumnBinding::new(read, position)), ty);

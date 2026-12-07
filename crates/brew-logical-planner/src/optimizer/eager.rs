@@ -216,7 +216,7 @@ fn split(plan: &mut Plan, at: NodeRef, stats: &Facts, links: &[Linked]) -> Optio
 
 /// Whether a call can be done in two stages and keep its name, its argument and its type.
 fn movable(plan: &Plan, call: ExprRef) -> bool {
-    let Expr::Aggregate { name, args, distinct, filter } = *plan.expr(call) else { return false };
+    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(call) else { return false };
     if distinct || filter.is_some() {
         return false;
     }
@@ -343,7 +343,7 @@ fn covers(
     else {
         return false;
     };
-    let column = |expr: ExprRef| match *plan.expr(expr) {
+    let column = |expr: ExprRef| match plan.expr(expr) {
         Expr::Column(binding) => Some(binding),
         _ => None,
     };
@@ -351,7 +351,7 @@ fn covers(
     let theirs = |binding: ColumnBinding| other.iter().any(|(found, _)| *found == binding);
     let mut met = Vec::new();
     for &condition in plan.expr_list(conditions) {
-        let Expr::Compare { op: CompareOp::Equal, left, right } = *plan.expr(condition) else {
+        let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
             return false;
         };
         let (Some(left), Some(right)) = (column(left), column(right)) else { return false };
@@ -389,12 +389,12 @@ fn keyed(plan: &Plan, join: NodeRef, beside: NodeRef, keys: &[ExprRef], links: &
     let fields = plan.field_list(columns);
     let compared = |binding: ColumnBinding| {
         plan.expr_list(conditions).iter().any(|&condition| {
-            matches!(*plan.expr(condition), Expr::Compare { op: CompareOp::Equal, left, right }
-                if [left, right].iter().any(|&side| *plan.expr(side) == Expr::Column(binding)))
+            matches!(plan.expr(condition), Expr::Compare { op: CompareOp::Equal, left, right }
+                if [left, right].iter().any(|&side| plan.expr(side) == Expr::Column(binding)))
         })
     };
     keys.iter().any(|&key| {
-        let Expr::Column(binding) = *plan.expr(key) else { return false };
+        let Expr::Column(binding) = plan.expr(key) else { return false };
         if binding.table != index {
             return false;
         }
@@ -475,7 +475,7 @@ fn rewrite(
     let outer_keys: Vec<ExprRef> = keys.iter().map(|&key| rebind(plan, key, &moved)).collect();
     let mut outer_calls = Vec::with_capacity(calls.len());
     for (at, &call) in calls.iter().enumerate() {
-        let Expr::Aggregate { name, .. } = *plan.expr(call) else { continue };
+        let Expr::Aggregate { name, .. } = plan.expr(call) else { continue };
         let ty = plan.expr_type(call).clone();
         let span = plan.expr_span(call);
         let mut arg = column(plan, kept.len() + at, ty.clone());
@@ -517,7 +517,7 @@ pub(crate) fn rebind(
     expr: ExprRef,
     moved: &HashMap<ColumnBinding, ColumnBinding>,
 ) -> ExprRef {
-    if let Expr::Column(binding) = *plan.expr(expr) {
+    if let Expr::Column(binding) = plan.expr(expr) {
         return match moved.get(&binding) {
             Some(&to) => {
                 let ty = plan.expr_type(expr).clone();

@@ -97,7 +97,7 @@ fn evaluate(
     semantics: &impl ConstantSemantics,
     lambdas: &mut Lambdas,
 ) -> Result<Option<Value>> {
-    let value = match *plan.expr(expr) {
+    let value = match plan.expr(expr) {
         Expr::Constant(value) => plan.value(value).clone(),
         Expr::LambdaParam(binding) => {
             let found = lambdas.frames.iter().rev().find(|(table, _)| *table == binding.table);
@@ -110,7 +110,8 @@ fn evaluate(
         | Expr::Input(_)
         | Expr::Aggregate { .. }
         | Expr::Window { .. }
-        | Expr::Lambda { .. } => {
+        | Expr::Lambda { .. }
+        | Expr::Extension(_) => {
             return Ok(None);
         }
         Expr::Cast { input, try_cast } => {
@@ -178,7 +179,7 @@ fn evaluate(
             }
             if lambdas.enabled
                 && let [list, lambda] = plan.expr_list(args)
-                && matches!(*plan.expr(*lambda), Expr::Lambda { .. })
+                && matches!(plan.expr(*lambda), Expr::Lambda { .. })
             {
                 return run_lambda(plan, name, expr, *list, *lambda, semantics, lambdas);
             }
@@ -206,7 +207,7 @@ fn run_lambda(
     semantics: &impl ConstantSemantics,
     lambdas: &mut Lambdas,
 ) -> Result<Option<Value>> {
-    let Expr::Lambda { table, body, .. } = *plan.expr(lambda) else { return Ok(None) };
+    let Expr::Lambda { table, body, .. } = plan.expr(lambda) else { return Ok(None) };
     let filter = match name {
         "list_filter" => true,
         "list_transform" => false,
@@ -281,7 +282,7 @@ fn case(
 
 /// Whether any operand calls a non-immutable function. Names are consulted only for legacy calls.
 pub fn volatile(access: &impl ExprAccess, expr: ExprRef, legacy: &impl Fn(&str) -> bool) -> bool {
-    if let Expr::Function { name, .. } = *access.expr(expr) {
+    if let Expr::Function { name, .. } = access.expr(expr) {
         let moving = access.function(name).map_or_else(
             || legacy(access.string(name)),
             |function| {

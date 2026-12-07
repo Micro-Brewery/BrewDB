@@ -41,7 +41,7 @@ pub fn planned(plan: &Plan) -> Result<()> {
             }
         };
         for crate::plan::ExpressionRoot { expression: expr, .. } in plan.top_level_exprs(held) {
-            match *plan.expr(expr) {
+            match plan.expr(expr) {
                 Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
                 Expr::Function { args, .. } if sets.contains(&expr) => {
                     for &arg in plan.expr_list(args) {
@@ -60,7 +60,7 @@ pub fn planned(plan: &Plan) -> Result<()> {
 fn constant_parts(plan: &Plan, expr: ExprRef) -> Result<()> {
     // The value of an `AND`, an `OR` or a `COALESCE` reads every operand, and the operands after
     // the one that decides it are not folded.
-    let stops = match *plan.expr(expr) {
+    let stops = match plan.expr(expr) {
         Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
         Expr::Conjunction { .. } => true,
         Expr::Function { name, .. } => plan.string(name) == "coalesce",
@@ -69,7 +69,7 @@ fn constant_parts(plan: &Plan, expr: ExprRef) -> Result<()> {
     if !stops && planned_value(plan, expr)?.is_some() {
         return Ok(());
     }
-    match *plan.expr(expr) {
+    match plan.expr(expr) {
         Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
         Expr::Column(_) | Expr::Constant(_) | Expr::Lambda { .. } | Expr::LambdaParam(_) => Ok(()),
         Expr::Cast { input, .. } => constant_parts(plan, input),
@@ -124,6 +124,14 @@ fn constant_parts(plan: &Plan, expr: ExprRef) -> Result<()> {
                 }
             }
             otherwise.map_or(Ok(()), |otherwise| constant_parts(plan, otherwise))
+        }
+        Expr::Extension(_) => {
+            let mut children = Vec::new();
+            plan.for_each_operand(expr, &mut |child| children.push(child));
+            for child in children {
+                constant_parts(plan, child)?;
+            }
+            Ok(())
         }
     }
 }

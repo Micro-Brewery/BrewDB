@@ -421,9 +421,9 @@ impl Builder {
         schema: &Schema,
     ) -> Option<usize> {
         let (cap, scale) = narrow(plan.expr_type(expr))?;
-        let kind = match *plan.expr(expr) {
+        let kind = match plan.expr(expr) {
             Expr::Column(_) | Expr::Input(_) => {
-                let position = match *plan.expr(expr) {
+                let position = match plan.expr(expr) {
                     Expr::Column(binding) => schema.position_of(binding)?,
                     Expr::Input(position) => {
                         let position = position as usize;

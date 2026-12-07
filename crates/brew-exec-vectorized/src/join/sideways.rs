@@ -1247,7 +1247,7 @@ pub(crate) fn beneath(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Opt
                     if binding.table == index {
                         let exprs = plan.expr_list(exprs);
                         let at = exprs.get(binding.column as usize)?;
-                        let Expr::Column(inner) = *plan.expr(*at) else { return None };
+                        let Expr::Column(inner) = plan.expr(*at) else { return None };
                         binding = inner;
                     }
                     at = input;

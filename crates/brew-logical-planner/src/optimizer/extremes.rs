@@ -135,7 +135,7 @@ fn answered(plan: &Plan, at: NodeRef) -> Option<(u32, Vec<Field>, Vec<Value>)> {
     let mut fields = Vec::with_capacity(aggregates.len());
     let mut values = Vec::with_capacity(aggregates.len());
     for aggregate in aggregates {
-        let Expr::Aggregate { name, args, filter, .. } = *plan.expr(aggregate) else {
+        let Expr::Aggregate { name, args, filter, .. } = plan.expr(aggregate) else {
             return None;
         };
         // DISTINCT is not consulted. The smallest of a set is the smallest of the list it came
@@ -149,7 +149,7 @@ fn answered(plan: &Plan, at: NodeRef) -> Option<(u32, Vec<Field>, Vec<Value>)> {
             _ => return None,
         };
         let &[arg] = plan.expr_list(args) else { return None };
-        let &Expr::Column(binding) = plan.expr(arg) else { return None };
+        let Expr::Column(binding) = plan.expr(arg) else { return None };
         let ty = plan.expr_type(aggregate).clone();
         let value = extreme(plan, input, binding.table, binding.column as usize, end, &ty)?;
         fields.push(Field::new(plan.string(name), ty));
@@ -234,7 +234,7 @@ pub(crate) fn span(plan: &Plan, binding: ColumnBinding, depth: u32) -> Option<(i
         {
             {
                 let &carried = plan.expr_list(exprs).get(binding.column as usize)?;
-                let &Expr::Column(carried) = plan.expr(carried) else { return None };
+                let Expr::Column(carried) = plan.expr(carried) else { return None };
                 span(plan, carried, depth)
             }
         } else {
@@ -290,18 +290,18 @@ fn scanned(
         {
             {
                 let &carried = plan.expr_list(exprs).get(column)?;
-                let (binding, origin) = match *plan.expr(carried) {
+                let (binding, origin) = match plan.expr(carried) {
                     Expr::Column(binding) => (binding, origin),
                     // A date made from a stored count of days, which is how a Parquet file keeps one
                     // and how the ClickBench view turns it back. Only one, since a second origin on top
                     // of the first is a date plus a date.
                     _ if origin.is_none() => {
                         let (day, count) = days_after(plan, carried)?;
-                        let count = match *plan.expr(count) {
+                        let count = match plan.expr(count) {
                             Expr::Cast { input, .. } => input,
                             _ => count,
                         };
-                        let &Expr::Column(binding) = plan.expr(count) else { return None };
+                        let Expr::Column(binding) = plan.expr(count) else { return None };
                         (binding, Some(day))
                     }
                     _ => return None,

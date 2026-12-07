@@ -36,7 +36,7 @@ impl Lambda {
     ) -> Result<Self> {
         let kind = Kind::of(name)
             .ok_or_else(|| Error::internal(format!("{name} does not take a lambda")))?;
-        let Expr::Lambda { table, params, body } = *plan.expr(lambda) else {
+        let Expr::Lambda { table, params, body } = plan.expr(lambda) else {
             return Err(Error::internal("a lambda call without a lambda"));
         };
         let names = plan.name_list(params);
@@ -65,6 +65,14 @@ impl Lambda {
             if let Some(position) = schema.position_of(binding) {
                 captured[position] = true;
             }
+        });
+        brew_expr::visit_expr(plan, body, &mut |reference| {
+            if let Expr::Input(slot) = plan.expr(reference)
+                && let Some(flag) = captured.get_mut(slot as usize)
+            {
+                *flag = true;
+            }
+            brew_expr::VisitControl::Continue
         });
         plan.read_parameters(body, &mut |binding| {
             if let Some(position) = schema.position_of(binding) {
@@ -99,7 +107,7 @@ fn read_types(
     table: u32,
     types: &mut [LogicalType],
 ) {
-    if let Expr::LambdaParam(binding) = *plan.expr(expr)
+    if let Expr::LambdaParam(binding) = plan.expr(expr)
         && binding.table == table
         && let Some(slot) = types.get_mut(binding.column as usize)
     {

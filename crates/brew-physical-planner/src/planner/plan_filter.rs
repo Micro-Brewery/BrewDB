@@ -1,15 +1,41 @@
 //! Physical filter generation and predicate placement for a logical Filter.
 
 use crate::{Filter, FilterMode, Scan, ScanPredicate};
-use crate::{InputBindings, Operator, PhysicalOperator};
+use crate::{InputBindings, Operator, PhysicalOperator, PhysicalPlannerRule, SourceResolver};
 use brew_common::{Error, Result};
 use brew_logical_planner as logical;
 use brew_logical_planner::{NodeRef, Plan};
 use std::sync::Arc;
 
+#[derive(Debug)]
+pub(super) struct FilterRule;
+
+impl PhysicalPlannerRule for FilterRule {
+    fn name(&self) -> &'static str {
+        "filter"
+    }
+
+    fn matches(&self, plan: &Plan, node: NodeRef) -> bool {
+        plan.node(node).is::<logical::Filter>()
+    }
+
+    fn plan_node(
+        &self,
+        plan: &Plan,
+        node: NodeRef,
+        inputs: &[usize],
+        operators: &mut Vec<Operator>,
+        _resolver: &mut dyn SourceResolver,
+    ) -> Result<Arc<dyn PhysicalOperator>> {
+        let input = *inputs.first().ok_or_else(|| Error::internal("filter missing input"))?;
+        plan_filter(plan, node, input, operators)
+    }
+}
+
 pub(super) fn plan_filter(
     plan: &Plan,
     reference: NodeRef,
+    input: usize,
     operators: &mut [Operator],
 ) -> Result<Arc<dyn PhysicalOperator>> {
     let Some(logical::Filter { input: logical_input, predicate }) =
@@ -17,10 +43,9 @@ pub(super) fn plan_filter(
     else {
         unreachable!("Filter generation is dispatched only for a logical Filter");
     };
-    let input = operators
-        .len()
-        .checked_sub(1)
-        .ok_or_else(|| Error::internal("physical filter has no input"))?;
+    if input >= operators.len() {
+        return Err(Error::internal("physical filter has no input"));
+    }
     let output = operators[input].output().clone();
     let inputs = InputBindings::resolve(plan, &[predicate], &output)?;
     let moved = brew_logical_planner::optimizer::bounds::into_scan(plan, reference);
