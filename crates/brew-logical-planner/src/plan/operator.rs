@@ -102,6 +102,24 @@ pub trait LogicalOperator: Any + Debug + Send + Sync + CloneOperator {
     fn seams(&self) -> &'static [brew_common::seam::SeamId] {
         &[]
     }
+    /// Whether this relation is a leaf source with no relational inputs.
+    fn is_leaf(&self) -> bool {
+        self.arity() == 0
+    }
+    /// Whether this operator preserves the row ordering of its primary input.
+    fn preserves_order(&self) -> bool {
+        false
+    }
+    /// Whether this operator emits exactly one output row per input row (no filtering, expansion,
+    /// or grouping).
+    fn preserves_row_count(&self) -> bool {
+        false
+    }
+    /// Whether predicates above this operator may be considered for filter pushdown through or
+    /// into this operator.
+    fn supports_filter_pushdown(&self) -> bool {
+        false
+    }
 }
 
 impl dyn LogicalOperator + '_ {

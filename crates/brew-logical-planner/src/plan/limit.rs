@@ -101,4 +101,7 @@ impl LogicalOperator for Limit {
         let Limit { input, .. } = *self;
         crate::plan::schema::outputs(plan, input)
     }
+    fn preserves_order(&self) -> bool {
+        true
+    }
 }

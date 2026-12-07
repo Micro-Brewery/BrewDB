@@ -108,4 +108,7 @@ impl LogicalOperator for Get {
         use brew_common::seam::SeamId;
         &[SeamId::VectorForm, SeamId::ScanMaterialisation]
     }
+    fn supports_filter_pushdown(&self) -> bool {
+        true
+    }
 }

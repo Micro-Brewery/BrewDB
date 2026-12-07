@@ -93,4 +93,7 @@ impl LogicalOperator for Sort {
         use brew_common::seam::SeamId;
         &[SeamId::Sort]
     }
+    fn preserves_row_count(&self) -> bool {
+        true
+    }
 }

@@ -56,6 +56,7 @@
 
 
 mod aggregate;
+mod annotations;
 mod arena;
 mod consistent;
 mod cross_product;
@@ -101,6 +102,7 @@ pub use brew_expr::{
     Arm, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, GENERATED, Slice, SortKey, StrRef,
     ValueRef, incorrect_generated,
 };
+pub use annotations::PlanAnnotations;
 pub use plan::{Plan, Watched};
 pub use reducer::{Edge, Extreme, Key, Leaf, Reducer};
 pub use rid::{Carried, rids_of};

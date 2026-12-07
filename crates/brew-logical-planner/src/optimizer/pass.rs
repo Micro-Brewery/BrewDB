@@ -14,7 +14,9 @@
 //! takes every one of them, because turning off a pass that is not there is a request that has
 //! already been granted and refusing it would fail the statement and end the file.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
+use std::fmt::Debug;
+use std::sync::Arc;
 
 use brew_common::{Error, Result};
 use crate::plan::{NodeRef, Plan};
@@ -28,7 +30,7 @@ use crate::plan::{NodeRef, Plan};
 /// toggle, the per pass corpus sweep and the bisector all address it by. `docs/specs/engine/11-optimizer.md`
 /// section 11.9 makes the bisector a binary search over the set of names, which needs the set to be
 /// a value rather than a position in a list.
-pub trait Pass {
+pub trait Pass: Send + Sync {
     /// What this pass is called, in DuckDB's spelling.
     fn name(&self) -> &'static str;
 
@@ -40,6 +42,127 @@ pub trait Pass {
     /// alone and reports success, because "there was nothing to do" and "this query is broken" are
     /// not the same answer.
     fn run(&self, plan: &mut Plan, context: &Context) -> Result<()>;
+}
+
+/// Canonical logical optimizer rule alias unified with [`Pass`].
+pub use Pass as OptimizerRule;
+
+/// Borrowed static-pass wrapper so built-in [`crate::optimizer::PASSES`] participate directly in
+/// an extensible [`OptimizerPipeline`].
+struct StaticPass(&'static (dyn Pass + Sync));
+
+impl Debug for StaticPass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("StaticPass").field(&self.0.name()).finish()
+    }
+}
+
+impl Pass for StaticPass {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn run(&self, plan: &mut Plan, context: &Context) -> Result<()> {
+        self.0.run(plan, context)
+    }
+}
+
+/// Unified, extensible ordered pipeline of logical optimizer rules ([`Pass`] / [`OptimizerRule`]).
+///
+/// [`OptimizerPipeline::default_pipeline`] contains all built-in passes in their canonical order;
+/// callers and extensions can append or insert custom rules without maintaining a second rule trait.
+#[derive(Clone, Default)]
+pub struct OptimizerPipeline {
+    rules: Vec<Arc<dyn Pass>>,
+}
+
+impl Debug for OptimizerPipeline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&'static str> = self.rule_names();
+        f.debug_struct("OptimizerPipeline").field("rules", &names).finish()
+    }
+}
+
+impl OptimizerPipeline {
+    /// Creates an empty optimizer pipeline.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a pipeline pre-populated with all built-in optimizer passes in canonical order.
+    #[must_use]
+    pub fn default_pipeline() -> Self {
+        let rules = crate::optimizer::PASSES
+            .iter()
+            .map(|&pass| Arc::new(StaticPass(pass)) as Arc<dyn Pass>)
+            .collect();
+        Self { rules }
+    }
+
+    /// Appends a rule to the end of the pipeline.
+    pub fn push(&mut self, rule: Arc<dyn Pass>) {
+        self.rules.push(rule);
+    }
+
+    /// Inserts `rule` immediately before the first rule matching `target_name` (case-insensitive).
+    /// Returns `true` if inserted, or `false` if `target_name` was not found.
+    pub fn insert_before(&mut self, target_name: &str, rule: Arc<dyn Pass>) -> bool {
+        if let Some(pos) = self.rules.iter().position(|r| r.name().eq_ignore_ascii_case(target_name)) {
+            self.rules.insert(pos, rule);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Inserts `rule` immediately after the first rule matching `target_name` (case-insensitive).
+    /// Returns `true` if inserted, or `false` if `target_name` was not found.
+    pub fn insert_after(&mut self, target_name: &str, rule: Arc<dyn Pass>) -> bool {
+        if let Some(pos) = self.rules.iter().position(|r| r.name().eq_ignore_ascii_case(target_name)) {
+            self.rules.insert(pos + 1, rule);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the rule names in execution order.
+    #[must_use]
+    pub fn rule_names(&self) -> Vec<&'static str> {
+        self.rules.iter().map(|rule| rule.name()).collect()
+    }
+
+    /// Executes every enabled rule in sequence, enforcing logical expression validation,
+    /// statistics ablation, dependent-join lowering, and output-width preservation.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error raised by a rule or plan validation check.
+    pub fn run(&self, plan: &mut Plan, context: &Context) -> Result<()> {
+        plan.validate_logical_expressions()?;
+        if !context.allows(brew_common::rules::Rule::StatsAll) {
+            plan.forget_statistics();
+        }
+        crate::optimizer::unnest::lower(plan)?;
+        let before = plan.node(plan.root()).output_columns(plan).len();
+        for rule in &self.rules {
+            if context.is_disabled(rule.name()) {
+                continue;
+            }
+            rule.run(plan, context)?;
+        }
+        if cfg!(debug_assertions) {
+            plan.validate()?;
+            let after = plan.node(plan.root()).output_columns(plan).len();
+            if after != before {
+                return Err(Error::internal(format!(
+                    "an optimizer rule turned a query of {before} columns into one of {after}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What the passes are given besides the plan.
@@ -63,10 +186,11 @@ pub trait Pass {
 #[derive(Debug, Clone, Default)]
 pub struct Context {
     disabled: Vec<&'static str>,
-    facts: std::sync::Arc<crate::optimizer::estimate::Facts>,
+    custom_disabled: BTreeSet<String>,
+    facts: Arc<crate::optimizer::estimate::Facts>,
     /// The relationships a link join may be planned over, which is empty for almost every
     /// statement and is the whole of what the graph layer adds to this type.
-    links: std::sync::Arc<Vec<crate::optimizer::link::Linked>>,
+    links: Arc<Vec<crate::optimizer::link::Linked>>,
     /// The two numbers section 6.4 chooses between a link join and a hash join with.
     sizes: crate::optimizer::link::Sizes,
     /// Which of the per rule switches are on.
@@ -181,10 +305,18 @@ impl Context {
         Ok(kept.join(","))
     }
 
+    /// Disables a custom/extension rule registered in an [`OptimizerPipeline`] by name
+    /// (case-insensitive) without checking the DuckDB built-in allowlist.
+    pub fn disable_custom(&mut self, name: impl Into<String>) {
+        self.custom_disabled.insert(name.into().to_ascii_lowercase());
+    }
+
     /// Whether the pass by that name has been turned off.
     #[must_use]
     pub fn is_disabled(&self, name: &str) -> bool {
         self.disabled.contains(&name)
+            || (!self.custom_disabled.is_empty()
+                && self.custom_disabled.contains(&name.to_ascii_lowercase()))
     }
 
     /// Hands the optimizer what is known about how large the tables are.
@@ -197,7 +329,7 @@ impl Context {
     /// It takes the set by handle rather than by value so that the caller can keep the one it built
     /// and hand the same one to the next statement. The set itself is never written to after it is
     /// built, which is what makes sharing it safe to do without a lock.
-    pub fn measure(&mut self, facts: std::sync::Arc<crate::optimizer::estimate::Facts>) {
+    pub fn measure(&mut self, facts: Arc<crate::optimizer::estimate::Facts>) {
         self.facts = facts;
     }
 
@@ -212,7 +344,7 @@ impl Context {
     /// The same seam [`Self::measure`] is, and a fact of the same kind: an entry here says the
     /// link is in the file and was built against the parent this names, which is something only
     /// the layer that can open the file knows. A declaration nobody verified never reaches here.
-    pub fn relate(&mut self, links: std::sync::Arc<Vec<crate::optimizer::link::Linked>>) {
+    pub fn relate(&mut self, links: Arc<Vec<crate::optimizer::link::Linked>>) {
         self.links = links;
     }
 
