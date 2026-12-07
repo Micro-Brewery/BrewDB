@@ -412,6 +412,13 @@ impl Binder<'_> {
             ast::Expr::MultiAssign { source, column, columns } => {
                 self.bind_multi_assign(ast, source, column, columns, scope)
             }
+            ast::Expr::Extension(ext) => {
+                let name = ast.extension_expr(ext).map_or("extension", |node| node.name());
+                Err(Error::not_implemented(format!(
+                    "parsed expression extension `{name}` has no binder rule"
+                ))
+                .with_span(ast.expr_span(expr)))
+            }
         }
     }
 
@@ -5377,6 +5384,7 @@ pub(crate) fn first_aggregate(
         ast::Expr::Subquery { .. } | ast::Expr::Exists { .. } | ast::Expr::MultiAssign { .. } => {
             None
         }
+        ast::Expr::Extension(_) => any(&ast.children(expr)),
     }
 }
 
@@ -5766,6 +5774,7 @@ pub(crate) fn describe(ast: &Ast, expr: ast::ExprRef, semantics: Semantics) -> S
             if negated { format!("(NOT {exists})") } else { exists }
         }
         ast::Expr::MultiAssign { .. } => "subquery".to_string(),
+        ast::Expr::Extension(_) => brew_parser::deparse::expression(ast, expr),
     }
 }
 

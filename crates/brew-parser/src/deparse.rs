@@ -615,6 +615,7 @@ fn expr(ast: &Ast, index: ExprRef) -> String {
             if negated { format!("(NOT {exists})") } else { exists }
         }
         Expr::MultiAssign { source, .. } => expr(ast, source),
+        Expr::Extension(ext) => crate::expression::deparse_extension(ast, index, ext),
     }
 }
 

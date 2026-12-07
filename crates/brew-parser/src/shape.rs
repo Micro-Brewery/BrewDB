@@ -285,6 +285,10 @@ impl Shape<'_> {
             Expr::MultiAssign { source, column, columns } => {
                 format!("multiassign{{{}, {column} of {columns}}}", self.expr(source))
             }
+            Expr::Extension(ext) => {
+                let name = ast.extension_expr(ext).map_or("extension", |n| n.name());
+                format!("extension{{{name}, {}}}", crate::expression::deparse_extension(ast, expr, ext))
+            }
         }
     }
 
