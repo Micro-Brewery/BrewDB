@@ -13,7 +13,7 @@ use brew_pgwire::{
     Backend, Bind, Cancel, Frontend, Oids, PROTOCOL_3_0, PROTOCOL_3_2, Packet, Startup, Target,
     encode_oids, encode_options,
 };
-use brew_server::{Config, Init, Server, Shutdown, init};
+use brew_protocol_pg::{Config, Init, Server, Shutdown, init, start};
 
 /// A data directory and a socket directory of their own for each test, removed at the end.
 struct Dirs {
@@ -222,7 +222,7 @@ fn connect(client: &mut Client, version: u32) -> (i32, Vec<u8>) {
 #[test]
 fn the_startup_has_the_messages_of_the_oracle() {
     let dirs = Dirs::new("startup");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     client.startup(PROTOCOL_3_0, "postgres");
     let messages = client.until_ready();
@@ -264,7 +264,7 @@ fn the_startup_has_the_messages_of_the_oracle() {
 #[test]
 fn the_simple_query_flow() {
     let dirs = Dirs::new("query");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::tcp(&server);
     connect(&mut client, PROTOCOL_3_2);
 
@@ -305,7 +305,7 @@ fn the_simple_query_flow() {
 #[test]
 fn an_error_stops_the_query_and_the_session_goes_on() {
     let dirs = Dirs::new("error");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
 
@@ -343,7 +343,7 @@ fn an_error_stops_the_query_and_the_session_goes_on() {
 #[test]
 fn a_string_literal_in_a_cast_uses_the_input_function_of_the_type() {
     let dirs = Dirs::new("literal");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
 
@@ -385,7 +385,7 @@ fn a_string_literal_in_a_cast_uses_the_input_function_of_the_type() {
 #[test]
 fn a_string_literal_next_to_an_operator_takes_the_type_of_the_other_side() {
     let dirs = Dirs::new("unknown-operand");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The values of the PostgreSQL 19 oracle.
@@ -431,7 +431,7 @@ fn a_string_literal_next_to_an_operator_takes_the_type_of_the_other_side() {
 #[test]
 fn a_cast_of_a_string_uses_the_input_function_of_the_type() {
     let dirs = Dirs::new("string-cast");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let of = |text: &str, ty: &str| format!("select t::{ty} from (values ('{text}')) v(t)");
@@ -482,7 +482,7 @@ fn a_cast_of_a_string_uses_the_input_function_of_the_type() {
 #[test]
 fn a_cast_between_numbers_checks_the_range_as_postgres_does() {
     let dirs = Dirs::new("number-cast");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The values and the errors of the PostgreSQL 19 oracle. A numeric rounds half away from
@@ -537,7 +537,7 @@ fn a_cast_between_numbers_checks_the_range_as_postgres_does() {
 #[test]
 fn a_cast_to_text_uses_the_output_function_of_the_type() {
     let dirs = Dirs::new("text-cast");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     client.query("create table floats (a float8, b int[])");
@@ -582,7 +582,7 @@ fn a_cast_to_text_uses_the_output_function_of_the_type() {
 #[test]
 fn a_string_type_with_a_length_cuts_on_a_cast_and_refuses_a_long_value_on_a_store() {
     let dirs = Dirs::new("length");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
 
@@ -614,7 +614,7 @@ fn a_string_type_with_a_length_cuts_on_a_cast_and_refuses_a_long_value_on_a_stor
 #[test]
 fn an_oid_alias_type_and_a_vector_type_read_and_print_as_in_postgresql() {
     let dirs = Dirs::new("regtype");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
 
@@ -638,7 +638,7 @@ fn an_oid_alias_type_and_a_vector_type_read_and_print_as_in_postgresql() {
 #[test]
 fn format_type_names_a_type_by_its_oid() {
     let dirs = Dirs::new("formattype");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     for (sql, name) in [
@@ -669,7 +669,7 @@ fn format_type_names_a_type_by_its_oid() {
 #[test]
 fn the_jsonb_subscripts_read_as_postgresql_does() {
     let dirs = Dirs::new("jsonb-sub");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     for (sql, value) in [
@@ -713,7 +713,7 @@ fn the_jsonb_subscripts_read_as_postgresql_does() {
 #[test]
 fn the_jsonb_subscripts_take_assignments_as_postgresql_does() {
     let dirs = Dirs::new("jsonb-set");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     for sql in [
@@ -819,7 +819,7 @@ fn data_row(message: &Message) -> Vec<Option<Vec<u8>>> {
 #[test]
 fn the_extended_query_flow() {
     let dirs = Dirs::new("extended");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     client.query("create table t (i integer, s varchar)");
@@ -899,7 +899,7 @@ fn the_extended_query_flow() {
 #[test]
 fn a_portal_is_described_before_it_runs() {
     let dirs = Dirs::new("describe-portal");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The error of the run comes at Execute, after the RowDescription, as in PostgreSQL. A
@@ -926,7 +926,7 @@ fn a_portal_is_described_before_it_runs() {
 #[test]
 fn the_errors_of_the_extended_query_flow() {
     let dirs = Dirs::new("extended-errors");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::tcp(&server);
     connect(&mut client, PROTOCOL_3_2);
     // The error after any ParseComplete.
@@ -1039,7 +1039,7 @@ fn the_errors_of_the_extended_query_flow() {
 #[test]
 fn a_name_that_if_exists_lets_go_gives_a_notice() {
     let dirs = Dirs::new("skipping");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let notices = |messages: &[Message]| -> Vec<(String, String)> {
@@ -1092,7 +1092,7 @@ fn a_name_that_if_exists_lets_go_gives_a_notice() {
 #[test]
 fn a_notice_of_the_parse_comes_before_the_rows_as_postgres_does_it() {
     let dirs = Dirs::new("parse-notices");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let long = "a".repeat(70);
@@ -1145,7 +1145,7 @@ fn a_notice_of_the_parse_comes_before_the_rows_as_postgres_does_it() {
 #[test]
 fn a_parameter_of_no_type_takes_the_type_that_postgres_gives_it() {
     let dirs = Dirs::new("inference");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     client.query("create table t (a int4, c text, h varchar(5), i timestamptz)");
@@ -1190,7 +1190,7 @@ fn a_parameter_of_no_type_takes_the_type_that_postgres_gives_it() {
 #[test]
 fn division_follows_the_rules_of_postgres() {
     let dirs = Dirs::new("division");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let messages = client.query("select 7 / 2, -7 / 2, 7::float8 / 2");
@@ -1217,7 +1217,7 @@ fn division_follows_the_rules_of_postgres() {
 #[test]
 fn any_and_all_compare_against_the_elements_of_an_array() {
     let dirs = Dirs::new("quantified");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let text = |row: Vec<Option<Vec<u8>>>| {
@@ -1268,7 +1268,7 @@ fn any_and_all_compare_against_the_elements_of_an_array() {
 #[test]
 fn a_char_column_pads_on_output_and_ignores_trailing_spaces() {
     let dirs = Dirs::new("bpchar");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let text = |row: Vec<Option<Vec<u8>>>| {
@@ -1327,7 +1327,7 @@ fn a_char_column_pads_on_output_and_ignores_trailing_spaces() {
 #[test]
 fn the_functions_of_postgres_have_its_result_types() {
     let dirs = Dirs::new("pgcalls");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let text = |row: Vec<Option<Vec<u8>>>| {
@@ -1411,7 +1411,7 @@ fn the_functions_of_postgres_have_its_result_types() {
 #[test]
 fn a_window_or_an_aggregate_where_postgres_refuses_one_has_its_error() {
     let dirs = Dirs::new("misplaced");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     client.query("create temp table t (a int)");
@@ -1483,7 +1483,7 @@ fn a_window_or_an_aggregate_where_postgres_refuses_one_has_its_error() {
 #[test]
 fn a_range_frame_with_an_offset_is_the_frame_that_postgres_gives() {
     let dirs = Dirs::new("pgrangeoffset");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The answers are the ones that PostgreSQL 19 gives.
@@ -1560,7 +1560,7 @@ fn a_range_frame_with_an_offset_is_the_frame_that_postgres_gives() {
 #[test]
 fn the_ordered_set_aggregates_of_postgres_give_its_values_and_its_errors() {
     let dirs = Dirs::new("orderedset");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let text = |row: Vec<Option<Vec<u8>>>| {
@@ -1666,7 +1666,7 @@ fn the_ordered_set_aggregates_of_postgres_give_its_values_and_its_errors() {
 #[test]
 fn a_window_or_a_null_treatment_on_the_wrong_function_is_refused_as_postgres_refuses_it() {
     let dirs = Dirs::new("pgovercall");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let messages = client.query(
@@ -1782,7 +1782,7 @@ fn a_window_or_a_null_treatment_on_the_wrong_function_is_refused_as_postgres_ref
 #[test]
 fn the_math_functions_of_postgres_give_its_values_and_its_errors() {
     let dirs = Dirs::new("pgmath");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let text = |row: Vec<Option<Vec<u8>>>| {
@@ -1937,7 +1937,7 @@ fn the_math_functions_of_postgres_give_its_values_and_its_errors() {
 #[test]
 fn a_call_of_the_function_of_an_operator_is_the_operator() {
     let dirs = Dirs::new("pgopfunc");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let text = |row: Vec<Option<Vec<u8>>>| {
@@ -1978,7 +1978,7 @@ fn a_call_of_the_function_of_an_operator_is_the_operator() {
 #[test]
 fn a_recursive_union_of_columns_that_hash_runs() {
     let dirs = Dirs::new("pgrecunion");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // PostgreSQL 19 keeps the rows of a recursive UNION in a hash table, so a column must have a
@@ -2025,7 +2025,7 @@ fn a_recursive_union_of_columns_that_hash_runs() {
 #[test]
 fn an_aggregate_over_the_recursive_side_is_refused() {
     let dirs = Dirs::new("pgrecagg");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     for (sql, at) in [
@@ -2069,7 +2069,7 @@ fn an_aggregate_over_the_recursive_side_is_refused() {
 #[test]
 fn a_long_query_keeps_no_query_of_another_session_waiting() {
     let dirs = Dirs::new("pglong");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut long = Client::unix(&server);
     connect(&mut long, PROTOCOL_3_0);
     let mut other = Client::unix(&server);
@@ -2104,7 +2104,7 @@ fn a_long_query_keeps_no_query_of_another_session_waiting() {
 #[test]
 fn the_temporary_objects_of_a_session_go_when_it_ends() {
     let dirs = Dirs::new("tempclose");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut first = Client::unix(&server);
     connect(&mut first, PROTOCOL_3_0);
     for sql in [
@@ -2144,7 +2144,7 @@ fn the_temporary_objects_of_a_session_go_when_it_ends() {
 #[test]
 fn distinct_on_keeps_the_first_row_in_the_order_of_order_by() {
     let dirs = Dirs::new("pgdistincton");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let messages = client.query(
@@ -2176,7 +2176,7 @@ fn distinct_on_keeps_the_first_row_in_the_order_of_order_by() {
 #[test]
 fn rows_that_tie_are_in_the_order_postgres_sorts_them_into() {
     let dirs = Dirs::new("pgties");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let messages = client.query(
@@ -2213,7 +2213,7 @@ fn rows_that_tie_are_in_the_order_postgres_sorts_them_into() {
 #[test]
 fn the_windows_of_a_query_are_computed_in_the_order_postgres_computes_them_in() {
     let dirs = Dirs::new("pgwindoworder");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let messages = client.query(
@@ -2259,7 +2259,7 @@ fn the_windows_of_a_query_are_computed_in_the_order_postgres_computes_them_in() 
 #[test]
 fn a_zone_abbreviation_or_a_zone_name_in_a_literal_is_read_as_postgres_reads_it() {
     let dirs = Dirs::new("pgzonenames");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     client.query("set timezone = 'UTC'");
@@ -2288,7 +2288,7 @@ fn a_zone_abbreviation_or_a_zone_name_in_a_literal_is_read_as_postgres_reads_it(
 #[test]
 fn extract_and_date_part_give_the_answers_that_postgres_gives() {
     let dirs = Dirs::new("pgextract");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The answers are the ones that PostgreSQL 19 gives.
@@ -2403,7 +2403,7 @@ fn typed_shape(message: &Message) -> Vec<(String, u32, i32)> {
 #[test]
 fn a_list_of_columns_is_set_from_the_row_of_a_query() {
     let dirs = Dirs::new("pgmulti");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let messages = client.query(
@@ -2455,7 +2455,7 @@ fn a_list_of_columns_is_set_from_the_row_of_a_query() {
 #[test]
 fn copy_reads_and_writes_files_and_programs_of_the_server() {
     let dirs = Dirs::new("pgcopyf");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let root = dirs.root.display().to_string();
@@ -2518,7 +2518,7 @@ fn copy_reads_and_writes_files_and_programs_of_the_server() {
 #[test]
 fn a_qualified_star_in_an_expression_is_the_whole_row() {
     let dirs = Dirs::new("pgwhole");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let messages =
@@ -2554,7 +2554,7 @@ fn a_qualified_star_in_an_expression_is_the_whole_row() {
 #[test]
 fn the_json_input_stops_a_value_nested_too_deep() {
     let dirs = Dirs::new("pgjdeep");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let error = |client: &mut Client, sql: &str| {
@@ -2602,7 +2602,7 @@ fn the_json_input_stops_a_value_nested_too_deep() {
 #[test]
 fn ctes_lateral_queries_and_subqueries_keep_the_origins_of_their_columns() {
     let dirs = Dirs::new("pgorigins");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let messages = client
@@ -2665,7 +2665,7 @@ fn ctes_lateral_queries_and_subqueries_keep_the_origins_of_their_columns() {
 #[test]
 fn windows_set_operations_and_subqueries_have_the_types_and_names_of_postgres() {
     let dirs = Dirs::new("pgshapes");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let messages = client.query(
@@ -2729,7 +2729,7 @@ fn windows_set_operations_and_subqueries_have_the_types_and_names_of_postgres() 
 #[test]
 fn vacuum_and_analyze_check_their_options_tables_and_columns() {
     let dirs = Dirs::new("pgvacuum");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let messages = client.query(
@@ -2804,7 +2804,7 @@ fn vacuum_and_analyze_check_their_options_tables_and_columns() {
 #[test]
 fn an_order_by_using_sorts_as_the_operator_family() {
     let dirs = Dirs::new("pgusing");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let messages = client
@@ -2859,7 +2859,7 @@ fn an_order_by_using_sorts_as_the_operator_family() {
 #[test]
 fn a_string_compared_with_a_name_is_a_name() {
     let dirs = Dirs::new("pgnamecmp");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let long = "1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890ABCDEFGHIJKLMNOPQR";
@@ -2885,7 +2885,7 @@ fn a_string_compared_with_a_name_is_a_name() {
 #[test]
 fn a_prefix_operator_is_the_one_postgres_finds() {
     let dirs = Dirs::new("pgprefix");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     for (sql, value) in [
@@ -2916,7 +2916,7 @@ fn a_prefix_operator_is_the_one_postgres_finds() {
 #[test]
 fn an_operator_between_numbers_is_the_operator_postgres_finds() {
     let dirs = Dirs::new("pgnumops");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // PostgreSQL prefers `float8` in the numeric category, so a `real` with another number is a
@@ -2948,7 +2948,7 @@ fn an_operator_between_numbers_is_the_operator_postgres_finds() {
 #[test]
 fn a_key_of_a_type_with_no_equality_or_ordering_is_an_error() {
     let dirs = Dirs::new("pgsortops");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // `json` has no default btree or hash operator class, so it has no equality operator and no
@@ -3021,7 +3021,7 @@ fn a_key_of_a_type_with_no_equality_or_ordering_is_an_error() {
 #[test]
 fn the_string_functions_of_postgres_give_its_values_and_its_errors() {
     let dirs = Dirs::new("pgstring");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // psql writes a null as an empty string, and so does this.
@@ -3368,7 +3368,7 @@ fn the_string_functions_of_postgres_give_its_values_and_its_errors() {
 #[test]
 fn string_to_table_and_normalize_give_the_rows_and_the_values_of_postgres() {
     let dirs = Dirs::new("pgrows");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let text = |row: Vec<Option<Vec<u8>>>| {
@@ -3453,7 +3453,7 @@ fn string_to_table_and_normalize_give_the_rows_and_the_values_of_postgres() {
 #[test]
 fn generate_series_resolves_and_gives_its_rows_as_in_postgres() {
     let dirs = Dirs::new("pgseries");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let text = |row: Vec<Option<Vec<u8>>>| {
@@ -3536,7 +3536,7 @@ fn generate_series_resolves_and_gives_its_rows_as_in_postgres() {
 #[test]
 fn the_whole_row_of_a_relation_is_null_where_an_outer_join_padded_it() {
     let dirs = Dirs::new("pgpadded");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let text = |row: Vec<Option<Vec<u8>>>| {
@@ -3587,7 +3587,7 @@ fn the_whole_row_of_a_relation_is_null_where_an_outer_join_padded_it() {
 #[test]
 fn a_subquery_without_lateral_does_not_see_the_entries_to_its_left() {
     let dirs = Dirs::new("pglateral");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     client.query("create temp table i8 (q1 int8, q2 int8);");
@@ -3676,7 +3676,7 @@ fn a_subquery_without_lateral_does_not_see_the_entries_to_its_left() {
 #[test]
 fn the_array_functions_resolve_their_types_and_give_the_values_of_postgres() {
     let dirs = Dirs::new("pgarrays");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let text = |row: Vec<Option<Vec<u8>>>| {
@@ -3804,7 +3804,7 @@ fn the_array_functions_resolve_their_types_and_give_the_values_of_postgres() {
 #[test]
 fn the_array_operators_resolve_as_postgres_resolves_them() {
     let dirs = Dirs::new("pgarrayops");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let text = |row: Vec<Option<Vec<u8>>>| {
@@ -3899,7 +3899,7 @@ fn the_array_operators_resolve_as_postgres_resolves_them() {
 #[test]
 fn a_collation_is_named_and_checked_as_postgres_does_it() {
     let dirs = Dirs::new("pgcollate");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let text = |row: Vec<Option<Vec<u8>>>| {
@@ -4033,7 +4033,7 @@ fn a_collation_is_named_and_checked_as_postgres_does_it() {
 #[test]
 fn the_case_of_text_follows_its_collation_as_postgres_does_it() {
     let dirs = Dirs::new("pgcase");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let text = |row: Vec<Option<Vec<u8>>>| {
@@ -4196,7 +4196,7 @@ fn the_case_of_text_follows_its_collation_as_postgres_does_it() {
 #[test]
 fn a_column_carries_its_collation_as_an_implicit_one_as_postgres_does_it() {
     let dirs = Dirs::new("pgimplicit");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let text = |row: Vec<Option<Vec<u8>>>| {
@@ -4306,7 +4306,7 @@ fn a_column_carries_its_collation_as_an_implicit_one_as_postgres_does_it() {
 #[test]
 fn a_subscript_of_an_array_is_coerced_and_bounded_as_postgres_does_it() {
     let dirs = Dirs::new("pgsubscripts");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let text = |row: Vec<Option<Vec<u8>>>| {
@@ -4400,7 +4400,7 @@ fn a_subscript_of_an_array_is_coerced_and_bounded_as_postgres_does_it() {
 #[test]
 fn a_parameter_in_a_call_gets_the_type_of_postgres() {
     let dirs = Dirs::new("unknowns");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // Each case has the parameter types and the column types of PostgreSQL.
@@ -4438,7 +4438,7 @@ fn a_parameter_in_a_call_gets_the_type_of_postgres() {
 #[test]
 fn a_numeric_parameter_keeps_its_type_and_all_its_digits() {
     let dirs = Dirs::new("numeric_param");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // A driver such as psycopg sends a decimal as a `numeric` parameter. The statement must give
@@ -4474,7 +4474,7 @@ fn a_numeric_parameter_keeps_its_type_and_all_its_digits() {
 #[test]
 fn a_mean_and_a_sum_of_a_numeric_are_numerics_with_their_digits() {
     let dirs = Dirs::new("numeric_mean");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     client.query("create table t (g int, i int, b bigint, d numeric(10,2), m numeric)");
@@ -4505,7 +4505,7 @@ fn a_mean_and_a_sum_of_a_numeric_are_numerics_with_their_digits() {
 #[test]
 fn a_parameter_alone_in_the_select_list_has_its_declared_type() {
     let dirs = Dirs::new("declared_param");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // `"char"`, `name`, `oid` and `bpchar` have the logical type of another PostgreSQL type, so
@@ -4530,7 +4530,7 @@ fn a_parameter_alone_in_the_select_list_has_its_declared_type() {
 #[test]
 fn a_value_of_no_type_takes_the_type_of_a_bytea_or_of_the_elements_of_an_array() {
     let dirs = Dirs::new("bytea_array");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     client.query("create table t (b bytea, a int4[])");
@@ -4559,7 +4559,7 @@ fn a_value_of_no_type_takes_the_type_of_a_bytea_or_of_the_elements_of_an_array()
 #[test]
 fn the_storage_options_of_a_table_and_a_truncate_of_several_tables_are_those_of_pgbench() {
     let dirs = Dirs::new("pgbench");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // `pgbench -i` makes its tables with a fill factor and empties them with one truncate.
@@ -4598,7 +4598,7 @@ fn the_storage_options_of_a_table_and_a_truncate_of_several_tables_are_those_of_
 #[test]
 fn now_is_the_start_of_the_transaction_and_the_clock_moves() {
     let dirs = Dirs::new("instants");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // A statement of a simple query starts when the server reads the message.
@@ -4628,7 +4628,7 @@ fn now_is_the_start_of_the_transaction_and_the_clock_moves() {
 #[test]
 fn fetch_first_is_a_limit_and_a_negative_count_is_the_error_of_postgres() {
     let dirs = Dirs::new("fetch_first");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // Hibernate and other ORMs write a limit in the words of the SQL standard.
@@ -4667,7 +4667,7 @@ fn fetch_first_is_a_limit_and_a_negative_count_is_the_error_of_postgres() {
 #[test]
 fn the_rows_before_an_error_go_before_the_error() {
     let dirs = Dirs::new("partial");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let sql = "select 10 / g from generate_series(3, -1, -1) g";
@@ -4735,7 +4735,7 @@ fn counted(messages: &[Message]) -> (String, usize, Option<Vec<Option<Vec<u8>>>>
 #[test]
 fn a_large_result_goes_out_while_the_query_runs() {
     let dirs = Dirs::new("stream");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     client.query("create table big as select i, 'row ' || i as t from range(0, 200000) r(i)");
@@ -4797,7 +4797,7 @@ fn a_large_result_goes_out_while_the_query_runs() {
 #[test]
 fn a_call_that_no_function_takes_is_the_error_of_postgres() {
     let dirs = Dirs::new("function");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     for (sql, message, detail) in [
@@ -4876,7 +4876,7 @@ fn a_call_that_no_function_takes_is_the_error_of_postgres() {
 #[test]
 fn a_call_that_names_a_type_is_a_cast_as_postgresql_has_it() {
     let dirs = Dirs::new("function-cast");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let mut result = |sql: &str| {
@@ -4924,7 +4924,7 @@ fn a_call_that_names_a_type_is_a_cast_as_postgresql_has_it() {
 #[test]
 fn named_arguments_defaults_and_variadic_find_the_function_postgresql_finds() {
     let dirs = Dirs::new("function-named");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let mut result = |sql: &str| {
@@ -5064,7 +5064,7 @@ fn named_arguments_defaults_and_variadic_find_the_function_postgresql_finds() {
 #[test]
 fn a_literal_that_a_cast_cannot_read_has_its_place_and_an_overflow_has_none() {
     let dirs = Dirs::new("literal-place");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let overflow =
@@ -5139,7 +5139,7 @@ fn a_literal_that_a_cast_cannot_read_has_its_place_and_an_overflow_has_none() {
 #[test]
 fn create_unlogged_and_a_serial_column() {
     let dirs = Dirs::new("serial");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let messages = client.query("create unlogged table u (a int); insert into u values (1)");
@@ -5153,7 +5153,7 @@ fn create_unlogged_and_a_serial_column() {
     let messages = client.query("insert into s (id) values (null)");
     assert_eq!(messages[0].field(b'C').as_deref(), Some("23502"));
     server.stop().unwrap();
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     client.query("insert into s (b) values ('z')");
@@ -5172,7 +5172,7 @@ fn create_unlogged_and_a_serial_column() {
 #[test]
 fn the_transaction_rules_of_postgres() {
     let dirs = Dirs::new("implicit");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     client.query("create table t (i integer)");
@@ -5294,7 +5294,7 @@ fn the_startup_refusals() {
     let dirs = Dirs::new("refusals");
     let mut config = dirs.config();
     config.set("max_connections", "1").unwrap();
-    let server = Server::start(config).unwrap();
+    let server = start(config).unwrap();
 
     // There is no TLS, so an SSLRequest gets N and the startup goes on in clear text.
     let mut first = Client::unix(&server);
@@ -5342,7 +5342,7 @@ fn the_startup_refusals() {
 #[test]
 fn a_session_that_was_idle_runs_deep_and_long_statements() {
     let dirs = Dirs::new("idle");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::tcp(&server);
     connect(&mut client, PROTOCOL_3_2);
     let deep = format!("select {}1{}", "(".repeat(100), ")".repeat(100));
@@ -5372,7 +5372,7 @@ fn scalar(client: &mut Client, sql: &str) -> String {
 #[test]
 fn the_roles_of_postgres() {
     let dirs = Dirs::new("roles");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut admin = Client::unix(&server);
     connect(&mut admin, PROTOCOL_3_0);
     for sql in [
@@ -5450,7 +5450,7 @@ fn the_roles_of_postgres() {
 #[test]
 fn alter_database_set_and_alter_role_set_keep_values_for_later_sessions() {
     let dirs = Dirs::new("db-role-settings");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut admin = Client::unix(&server);
     connect(&mut admin, PROTOCOL_3_0);
     for (sql, expected) in [
@@ -5566,7 +5566,7 @@ fn alter_database_set_and_alter_role_set_keep_values_for_later_sessions() {
 #[test]
 fn the_databases_of_postgres() {
     let dirs = Dirs::new("databases");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut admin = Client::unix(&server);
     connect(&mut admin, PROTOCOL_3_0);
     let error = |messages: &[Message]| {
@@ -5615,7 +5615,7 @@ fn the_databases_of_postgres() {
     // A database that does not take connections, and the catalog after a restart.
     assert_eq!(tags(&admin.query("alter database src allow_connections false")), "CZ");
     server.stop().unwrap();
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     client.startup(PROTOCOL_3_0, "src");
     let messages = client.rest();
@@ -5632,7 +5632,7 @@ fn the_databases_of_postgres() {
     // With `auto_create_database`, a missing database is a new copy of `template1`.
     let mut config = dirs.config();
     config.set("auto_create_database", "on").unwrap();
-    let server = Server::start(config).unwrap();
+    let server = start(config).unwrap();
     let mut client = Client::unix(&server);
     client.startup(PROTOCOL_3_0, "auto");
     assert_eq!(tags(&client.until_ready()).chars().last(), Some('Z'));
@@ -5660,7 +5660,7 @@ fn the_configuration_files_and_a_reload() {
     );
     let write = |lines: &str| std::fs::write(&file, format!("{sample}{lines}")).unwrap();
     write("work_mem = 8MB\nmy.custom = 'x'\nmax_connections = 50\n");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     assert_eq!(scalar(&mut client, "show work_mem"), "8MB");
@@ -5696,7 +5696,7 @@ fn the_configuration_files_and_a_reload() {
 #[test]
 fn a_cancel_request_stops_the_statement() {
     let dirs = Dirs::new("cancel");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     let (pid, key) = connect(&mut client, PROTOCOL_3_2);
     assert_eq!(key.len(), 32);
@@ -5725,7 +5725,7 @@ fn a_cancel_request_stops_the_statement() {
 #[test]
 fn pg_sleep_waits_and_a_cancel_request_stops_it() {
     let dirs = Dirs::new("pg_sleep");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     let (pid, key) = connect(&mut client, PROTOCOL_3_2);
     let started = std::time::Instant::now();
@@ -5759,7 +5759,7 @@ fn pg_sleep_waits_and_a_cancel_request_stops_it() {
 #[test]
 fn statement_timeout_cancels_a_statement_that_runs_too_long() {
     let dirs = Dirs::new("stmttimeout");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     let (pid, key) = connect(&mut client, PROTOCOL_3_2);
     assert_eq!(tags(&client.query("set statement_timeout = '300ms'")), "CZ");
@@ -5810,11 +5810,11 @@ fn statement_timeout_cancels_a_statement_that_runs_too_long() {
 #[test]
 fn a_stop_ends_each_session_and_removes_the_files() {
     let dirs = Dirs::new("stop");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let socket = server.sockets()[0].clone();
     assert!(socket.exists());
     // A second server cannot use the same data directory.
-    let error = Server::start(dirs.config()).unwrap_err();
+    let error = start(dirs.config()).unwrap_err();
     assert!(error.starts_with("lock file"), "{error}");
 
     let mut idle = Client::unix(&server);
@@ -5840,7 +5840,7 @@ fn a_stop_ends_each_session_and_removes_the_files() {
     assert!(!dirs.root.join("data/brew-server.pid").exists());
 
     // The table is in the file, so a new server sees it.
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let messages = client.query("select i from kept");
@@ -5851,7 +5851,7 @@ fn a_stop_ends_each_session_and_removes_the_files() {
 #[test]
 fn a_smart_shutdown_waits_for_the_sessions() {
     let dirs = Dirs::new("smart");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     assert_eq!(tags(&client.query("begin; create table t (i integer)")), "CCZ");
@@ -5880,7 +5880,7 @@ fn a_smart_shutdown_waits_for_the_sessions() {
     assert!(server.finished());
     server.stop().unwrap();
 
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     assert_eq!(scalar(&mut client, "select count(*) from t"), "1");
@@ -5890,7 +5890,7 @@ fn a_smart_shutdown_waits_for_the_sessions() {
 #[test]
 fn an_immediate_shutdown_warns_and_keeps_the_commits() {
     let dirs = Dirs::new("immediate");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut idle = Client::unix(&server);
     connect(&mut idle, PROTOCOL_3_0);
     assert_eq!(
@@ -5919,7 +5919,7 @@ fn an_immediate_shutdown_warns_and_keeps_the_commits() {
     assert!(!dirs.root.join("data/brew-server.pid").exists());
 
     // The server did not write the file, and the next start reads the journal.
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     assert_eq!(scalar(&mut client, "select string_agg(i::text, ',') from kept"), "7");
@@ -5980,10 +5980,10 @@ fn tls_with_an_ssl_request_and_with_direct_tls() {
     // A key that other users can read stops the start, as in PostgreSQL.
     let key = data.join("server.key");
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let error = Server::start(config.clone()).unwrap_err();
+    let error = start(config.clone()).unwrap_err();
     assert!(error.starts_with("private key file \"server.key\" has group or world access"));
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let server = Server::start(config).unwrap();
+    let server = start(config).unwrap();
 
     // SSLRequest, `S`, the handshake, and then the startup over TLS. A client that sends no ALPN
     // is fine on this path.
@@ -6062,7 +6062,7 @@ fn tls_with_an_ssl_request_and_with_direct_tls() {
 #[test]
 fn advisory_locks_are_held_by_the_session_or_the_transaction() {
     let dirs = Dirs::new("advisory");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut first = Client::unix(&server);
     connect(&mut first, PROTOCOL_3_0);
     let mut second = Client::unix(&server);
@@ -6119,7 +6119,7 @@ fn advisory_locks_are_held_by_the_session_or_the_transaction() {
 #[test]
 fn prepare_and_parse_share_one_namespace() {
     let dirs = Dirs::new("prepare");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let rows = |messages: &[Message]| -> Vec<String> {
@@ -6212,7 +6212,7 @@ fn prepare_and_parse_share_one_namespace() {
 #[test]
 fn a_cursor_moves_and_ends_as_in_postgresql() {
     let dirs = Dirs::new("cursors");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let rows = |messages: &[Message]| -> Vec<String> {
@@ -6285,7 +6285,7 @@ fn a_cursor_moves_and_ends_as_in_postgresql() {
 #[test]
 fn a_condition_must_be_a_boolean_as_in_postgresql() {
     let dirs = Dirs::new("condition");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     client.query("create table t (a int, b text, c bool)");
@@ -6407,7 +6407,7 @@ fn a_condition_must_be_a_boolean_as_in_postgresql() {
 #[test]
 fn the_values_of_a_case_a_coalesce_and_an_array_take_the_common_type_of_postgresql() {
     let dirs = Dirs::new("common-type");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     client.query("create table w (a int, b bigint, d numeric(10,2))");
@@ -6493,7 +6493,7 @@ fn the_values_of_a_case_a_coalesce_and_an_array_take_the_common_type_of_postgres
 #[test]
 fn a_cast_between_timestamptz_and_a_type_without_a_zone_reads_the_time_zone_setting() {
     let dirs = Dirs::new("session-zone");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The values of the PostgreSQL 19 oracle. The zone of the server process is not read, so the
@@ -6531,7 +6531,7 @@ fn a_cast_between_timestamptz_and_a_type_without_a_zone_reads_the_time_zone_sett
 #[test]
 fn to_char_to_timestamp_and_to_date_follow_the_templates_of_postgresql() {
     let dirs = Dirs::new("formatting");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The values of the PostgreSQL 19 oracle.
@@ -6581,7 +6581,7 @@ fn to_char_to_timestamp_and_to_date_follow_the_templates_of_postgresql() {
 #[test]
 fn to_char_of_a_number_and_to_number_follow_the_templates_of_postgresql() {
     let dirs = Dirs::new("numformat");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The values of the PostgreSQL 19 oracle.
@@ -6614,7 +6614,7 @@ fn to_char_of_a_number_and_to_number_follow_the_templates_of_postgresql() {
 #[test]
 fn pg_input_is_valid_and_pg_input_error_info_catch_the_error_of_the_input() {
     let dirs = Dirs::new("pginput");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The values of the PostgreSQL 19 oracle.
@@ -6694,7 +6694,7 @@ fn pg_input_is_valid_and_pg_input_error_info_catch_the_error_of_the_input() {
 #[test]
 fn a_function_in_from_is_a_relation_and_a_row_has_the_fields_f1_to_fn() {
     let dirs = Dirs::new("fromfn");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let mut result = |sql: &str| {
@@ -6758,7 +6758,7 @@ fn a_function_in_from_is_a_relation_and_a_row_has_the_fields_f1_to_fn() {
 #[test]
 fn with_ordinality_numbers_the_rows_of_a_function_in_from() {
     let dirs = Dirs::new("ordinal");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let mut result = |sql: &str| {
@@ -6831,7 +6831,7 @@ fn with_ordinality_numbers_the_rows_of_a_function_in_from() {
 #[test]
 fn rows_from_puts_the_rows_of_its_calls_side_by_side() {
     let dirs = Dirs::new("rowsfrom");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let mut result = |sql: &str| {
@@ -6897,7 +6897,7 @@ fn rows_from_puts_the_rows_of_its_calls_side_by_side() {
 #[test]
 fn a_star_after_a_record_is_a_column_for_each_field() {
     let dirs = Dirs::new("fields");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let mut result = |sql: &str| {
@@ -6957,7 +6957,7 @@ fn a_star_after_a_record_is_a_column_for_each_field() {
 #[test]
 fn the_json_set_functions_give_the_rows_and_columns_of_postgresql() {
     let dirs = Dirs::new("json-sets");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let mut result = |sql: &str| {
@@ -7081,7 +7081,7 @@ fn the_json_set_functions_give_the_rows_and_columns_of_postgresql() {
 #[test]
 fn the_json_operators_read_a_part_of_a_value() {
     let dirs = Dirs::new("json-ops");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let mut value = |sql: &str| {
@@ -7137,7 +7137,7 @@ fn the_json_operators_read_a_part_of_a_value() {
 #[test]
 fn the_jsonb_operators_test_and_change_a_value() {
     let dirs = Dirs::new("jsonb-ops");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let mut value = |sql: &str| {
@@ -7200,7 +7200,7 @@ fn the_jsonb_operators_test_and_change_a_value() {
 #[test]
 fn the_jsonb_values_compare_and_cast_as_postgresql_does() {
     let dirs = Dirs::new("jsonb-cmp");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let mut value = |sql: &str| {
@@ -7243,7 +7243,7 @@ fn the_jsonb_values_compare_and_cast_as_postgresql_does() {
 #[test]
 fn the_regular_expressions_of_postgresql_give_its_matches_and_its_rows() {
     let dirs = Dirs::new("pg-regexp");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let mut result = |sql: &str| {
@@ -7445,7 +7445,7 @@ fn the_regular_expressions_of_postgresql_give_its_matches_and_its_rows() {
 #[test]
 fn substring_from_a_position_keeps_the_part_that_postgresql_keeps() {
     let dirs = Dirs::new("pg-substring");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let mut result = |sql: &str| {
@@ -7522,7 +7522,7 @@ fn substring_from_a_position_keeps_the_part_that_postgresql_keeps() {
 #[test]
 fn array_fill_gives_the_array_and_the_errors_of_postgresql() {
     let dirs = Dirs::new("pg-array-fill");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let mut result = |sql: &str| {
@@ -7604,7 +7604,7 @@ fn array_fill_gives_the_array_and_the_errors_of_postgresql() {
 #[test]
 fn a_table_name_is_the_whole_row_as_postgresql_has_it() {
     let dirs = Dirs::new("pg-whole-row");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let mut result = |sql: &str| {
@@ -7675,7 +7675,7 @@ fn a_table_name_is_the_whole_row_as_postgresql_has_it() {
 #[test]
 fn the_columns_of_values_and_of_a_set_operation_take_the_common_type_of_postgresql() {
     let dirs = Dirs::new("set-op-type");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The values and the errors of the PostgreSQL 19 oracle. A string literal that a `SELECT`
@@ -7765,7 +7765,7 @@ fn the_columns_of_values_and_of_a_set_operation_take_the_common_type_of_postgres
 #[test]
 fn a_name_in_from_is_the_name_of_one_item_only() {
     let dirs = Dirs::new("table-names");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     for sql in ["create temp table t (a int, b text)", "create temp table u (a int, d int)"] {
@@ -7810,7 +7810,7 @@ fn a_name_in_from_is_the_name_of_one_item_only() {
 #[test]
 fn distinct_sorts_on_what_it_selects_and_a_count_is_a_bigint() {
     let dirs = Dirs::new("distinct-order");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     for sql in [
@@ -7898,7 +7898,7 @@ fn distinct_sorts_on_what_it_selects_and_a_count_is_a_bigint() {
 #[test]
 fn a_table_or_a_view_of_a_query_has_no_two_columns_of_one_name() {
     let dirs = Dirs::new("query-columns");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The cases of the PostgreSQL 19 oracle. A column list renames the first columns before the
@@ -7934,7 +7934,7 @@ fn a_table_or_a_view_of_a_query_has_no_two_columns_of_one_name() {
 #[test]
 fn a_written_column_is_placed_at_its_name() {
     let dirs = Dirs::new("column-positions");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     assert!(!tags(&client.query("create temp table t (a int, b text, c numeric)")).contains('E'));
@@ -7997,7 +7997,7 @@ fn a_written_column_is_placed_at_its_name() {
 #[test]
 fn a_do_update_can_hold_a_subquery_as_in_postgres() {
     let dirs = Dirs::new("pgupsub");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     for sql in [
@@ -8038,7 +8038,7 @@ fn a_do_update_can_hold_a_subquery_as_in_postgres() {
 #[test]
 fn on_conflict_reads_its_action_before_it_matches_a_key() {
     let dirs = Dirs::new("conflict-arbiter");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     for sql in [
@@ -8107,7 +8107,7 @@ fn on_conflict_reads_its_action_before_it_matches_a_key() {
 #[test]
 fn an_index_over_the_whole_row_reads_each_column() {
     let dirs = Dirs::new("index-whole-row");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The case of `generated_virtual`. The index reads no column by name, and the database file
@@ -8135,7 +8135,7 @@ fn an_index_over_the_whole_row_reads_each_column() {
 #[test]
 fn an_index_with_no_name_is_named_as_postgres_names_it() {
     let dirs = Dirs::new("index-names");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The cases of the PostgreSQL 19 oracle, and the names that it gives.
@@ -8201,7 +8201,7 @@ fn an_index_with_no_name_is_named_as_postgres_names_it() {
 #[test]
 fn a_select_with_no_targets_gives_rows_with_no_columns() {
     let dirs = Dirs::new("pgnotargets");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let messages = client.query("select from generate_series(1, 3)");
@@ -8241,7 +8241,7 @@ fn a_select_with_no_targets_gives_rows_with_no_columns() {
 #[test]
 fn a_recursive_query_takes_search_and_cycle_clauses() {
     let dirs = Dirs::new("pgsearchcycle");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The values are the ones that PostgreSQL 19 gives.
@@ -8328,7 +8328,7 @@ fn a_recursive_query_takes_search_and_cycle_clauses() {
 #[test]
 fn a_values_row_can_read_a_scalar_query() {
     let dirs = Dirs::new("pgvaluesquery");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The values are the ones that PostgreSQL 19 gives.
@@ -8354,7 +8354,7 @@ fn a_values_row_can_read_a_scalar_query() {
 #[test]
 fn a_scalar_query_nothing_reads_is_not_run() {
     let dirs = Dirs::new("pgunreadquery");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let messages = client.query("create temp table i8(q1 int8, q2 int8)");
@@ -8394,7 +8394,7 @@ fn a_scalar_query_nothing_reads_is_not_run() {
 #[test]
 fn a_join_takes_the_names_postgres_gives_it() {
     let dirs = Dirs::new("pgjoinnames");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     for sql in [
@@ -8469,7 +8469,7 @@ fn a_join_takes_the_names_postgres_gives_it() {
 #[test]
 fn a_row_compares_a_pair_at_a_time_as_postgres() {
     let dirs = Dirs::new("pgrowcompare");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     for sql in [
@@ -8523,7 +8523,7 @@ fn a_row_compares_a_pair_at_a_time_as_postgres() {
 #[test]
 fn fetch_first_with_ties_keeps_the_rows_that_tie_as_postgres() {
     let dirs = Dirs::new("pgwithties");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The answers and the errors are the ones that PostgreSQL 19 gives.
@@ -8579,7 +8579,7 @@ fn fetch_first_with_ties_keeps_the_rows_that_tie_as_postgres() {
 #[test]
 fn the_float8_transition_functions_can_be_called_as_in_postgres() {
     let dirs = Dirs::new("pgf8accum");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The answers and the errors are the ones that PostgreSQL 19 gives.
@@ -8623,7 +8623,7 @@ fn the_float8_transition_functions_can_be_called_as_in_postgres() {
 #[test]
 fn string_agg_reads_a_delimiter_on_each_row_and_joins_bytea_as_postgres() {
     let dirs = Dirs::new("pgstragg");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let rows = "(values ('a', '-'), ('b', null), ('c', '+'), (null, '*'), ('e', '/')) s(a, d)";
@@ -8648,7 +8648,7 @@ fn string_agg_reads_a_delimiter_on_each_row_and_joins_bytea_as_postgres() {
 #[test]
 fn a_limit_in_a_correlated_subquery_reads_the_outer_row_as_postgres() {
     let dirs = Dirs::new("pgcorrlim");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The answers and the errors are the ones that PostgreSQL 19 gives.
@@ -8701,7 +8701,7 @@ fn a_limit_in_a_correlated_subquery_reads_the_outer_row_as_postgres() {
 #[test]
 fn an_aggregate_reads_a_string_literal_as_postgres() {
     let dirs = Dirs::new("pgaggunknown");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The answers are the ones that PostgreSQL 19 gives. A string literal takes the type of the
@@ -8737,7 +8737,7 @@ fn an_aggregate_reads_a_string_literal_as_postgres() {
 #[test]
 fn a_pair_statistic_of_a_constant_column_is_null_as_postgres() {
     let dirs = Dirs::new("pgpairs");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The answers are the ones that PostgreSQL 19 gives. A column that has one value has no
@@ -8769,7 +8769,7 @@ fn a_pair_statistic_of_a_constant_column_is_null_as_postgres() {
 #[test]
 fn a_volatile_target_is_computed_after_the_sort_as_postgres() {
     let dirs = Dirs::new("pgsorttgt");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     // The answers are the ones that PostgreSQL 19 gives. A target that is not sorted on is
@@ -8825,7 +8825,7 @@ fn a_volatile_target_is_computed_after_the_sort_as_postgres() {
 #[test]
 fn a_written_definition_runs_once_and_is_refused_where_postgres_refuses_it() {
     let dirs = Dirs::new("pgwrittencte");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     client.query("create temp table y (a int)");
@@ -8870,7 +8870,7 @@ fn a_written_definition_runs_once_and_is_refused_where_postgres_refuses_it() {
 #[test]
 fn a_write_into_a_missing_table_is_a_missing_relation_at_its_name() {
     let dirs = Dirs::new("pgmissingtarget");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     for (sql, relation, place) in [
@@ -8896,7 +8896,7 @@ fn a_write_into_a_missing_table_is_a_missing_relation_at_its_name() {
 #[test]
 fn a_recursive_with_reads_its_definitions_in_the_order_of_what_they_read() {
     let dirs = Dirs::new("pgwithorder");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let sql = "with recursive x(id) as (select * from y union all select id + 1 from x \
@@ -8948,7 +8948,7 @@ fn a_recursive_with_reads_its_definitions_in_the_order_of_what_they_read() {
 #[test]
 fn a_with_definition_is_read_where_it_is_written() {
     let dirs = Dirs::new("pgwithcolumns");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let sql = "with x(a, b) as (select 1, 2, 3) select x.a + y.b from x, x y";
@@ -8996,7 +8996,7 @@ fn a_with_definition_is_read_where_it_is_written() {
 #[test]
 fn a_recursive_definition_keeps_the_types_of_its_non_recursive_term() {
     let dirs = Dirs::new("pgrecursivetypes");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     let messages = client.query("create temp table held (a numeric(4,1))");
@@ -9050,7 +9050,7 @@ fn a_recursive_definition_keeps_the_types_of_its_non_recursive_term() {
 #[test]
 fn a_comparison_of_two_types_needs_an_operator_for_them() {
     let dirs = Dirs::new("pgcompare");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     for (sql, message, place) in [
@@ -9090,7 +9090,7 @@ fn a_comparison_of_two_types_needs_an_operator_for_them() {
 #[test]
 fn an_array_of_rows_takes_a_row_with_the_concatenation_operator() {
     let dirs = Dirs::new("pgrecordarrays");
-    let server = Server::start(dirs.config()).unwrap();
+    let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     for (sql, expected) in [

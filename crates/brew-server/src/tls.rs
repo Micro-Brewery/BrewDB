@@ -23,14 +23,14 @@ use crate::config::{Config, TlsVersion};
 use crate::crypto::{self, Digest};
 
 /// The ALPN protocol of PostgreSQL, `PG_ALPN_PROTOCOL` in `pqcomm.h`.
-pub(crate) const ALPN: &[u8] = b"postgresql";
+pub const ALPN: &[u8] = b"postgresql";
 
 /// The first byte of a TLS handshake record. No startup packet starts with it, because the length
 /// would be hundreds of megabytes.
-pub(crate) const HANDSHAKE_BYTE: u8 = 0x16;
+pub const HANDSHAKE_BYTE: u8 = 0x16;
 
 /// A TLS connection over TCP.
-pub(crate) type TlsStream = StreamOwned<ServerConnection, TcpStream>;
+pub type TlsStream = StreamOwned<ServerConnection, TcpStream>;
 
 /// The crypto provider of the build: `aws-lc-rs` by default, `ring` with the feature `tls-ring`.
 #[cfg(feature = "tls-aws-lc")]
@@ -53,13 +53,13 @@ fn in_data(config: &Config, file: &Path) -> PathBuf {
 
 /// The TLS configuration of the server.
 #[derive(Debug)]
-pub(crate) struct Tls {
-    pub(crate) config: Arc<ServerConfig>,
+pub struct Tls {
+    pub config: Arc<ServerConfig>,
     /// The hash of the certificate for SCRAM with channel binding.
-    pub(crate) hash: Vec<u8>,
+    pub hash: Vec<u8>,
     /// True when `ssl_ca_file` gave root certificates, so that the server can check a client
     /// certificate.
-    pub(crate) ca: bool,
+    pub ca: bool,
 }
 
 /// The TLS configuration, or `None` when `ssl` is off.
@@ -68,7 +68,7 @@ pub(crate) struct Tls {
 ///
 /// The text of PostgreSQL for a certificate or a key that does not load, a key that other users
 /// can read, a key that is not the key of the certificate, or a version range that is empty.
-pub(crate) fn load(config: &Config) -> Result<Option<Arc<Tls>>, String> {
+pub fn load(config: &Config) -> Result<Option<Arc<Tls>>, String> {
     if !config.ssl {
         return Ok(None);
     }
@@ -210,7 +210,7 @@ fn pem_text(error: &rustls_pki_types::pem::Error) -> String {
 }
 
 /// The text of an I/O error without the number that Rust adds, `No such file or directory`.
-pub(crate) fn os_text(error: &io::Error) -> String {
+pub fn os_text(error: &io::Error) -> String {
     let text = error.to_string();
     match text.rfind(" (os error ") {
         Some(at) => text[..at].to_owned(),
@@ -249,7 +249,7 @@ fn check_key_access(path: &Path, shown: &Path) -> Result<(), String> {
 
 /// Runs the TLS handshake on `socket`. `early` holds the bytes of the handshake that the server
 /// already read, for direct TLS. An error is the text of the log line of PostgreSQL.
-pub(crate) fn accept(
+pub fn accept(
     config: &Arc<ServerConfig>,
     socket: TcpStream,
     mut early: &[u8],

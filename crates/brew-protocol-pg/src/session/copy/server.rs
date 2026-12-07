@@ -15,8 +15,8 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 
 use super::{Endpoint, Failure, failure};
-use crate::roles::Catalog;
-use crate::tls::os_text;
+use brew_server::roles::Catalog;
+use brew_server::tls::os_text;
 
 /// `ROLE_PG_READ_SERVER_FILES`.
 const READ_SERVER_FILES: u32 = 4569;

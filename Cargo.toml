@@ -80,7 +80,7 @@ brew-pgtypes = { version = "=0.10.16", path = "crates/brew-pgtypes" }
 brew-physical-planner = { version = "=0.10.16", path = "crates/brew-physical-planner" }
 brew-pipeline = { version = "=0.10.16", path = "crates/brew-pipeline" }
 brew-protocol-pg = { version = "=0.10.16", path = "crates/brew-protocol-pg" }
-brew-server = { version = "=0.10.16", path = "crates/brew-server" }
+brew-server = { version = "=0.10.16", path = "crates/brew-server", default-features = false }
 brew-storage = { version = "=0.10.16", path = "crates/brew-storage" }
 brew-storage-native = { version = "=0.10.16", path = "crates/brew-storage-native" }
 brew-vector = { version = "=0.10.16", path = "crates/brew-vector" }

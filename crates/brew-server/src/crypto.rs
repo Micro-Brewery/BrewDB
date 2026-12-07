@@ -12,14 +12,14 @@ use brew_pgwire::Crypto;
 
 /// A hash for the end point of a TLS channel binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Digest {
+pub enum Digest {
     Sha256,
     Sha384,
     Sha512,
 }
 
 /// The hash `digest` of `bytes`.
-pub(crate) fn digest(digest: Digest, bytes: &[u8]) -> Vec<u8> {
+pub fn digest(digest: Digest, bytes: &[u8]) -> Vec<u8> {
     let algorithm = match digest {
         Digest::Sha256 => &lib::digest::SHA256,
         Digest::Sha384 => &lib::digest::SHA384,
@@ -30,7 +30,7 @@ pub(crate) fn digest(digest: Digest, bytes: &[u8]) -> Vec<u8> {
 
 /// The [`Crypto`] of the server.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Provider;
+pub struct Provider;
 
 impl Crypto for Provider {
     fn sha256(&self, parts: &[&[u8]]) -> [u8; 32] {

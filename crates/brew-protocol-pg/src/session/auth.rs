@@ -21,13 +21,13 @@ use brew_pgwire::{
 };
 
 use super::{Filled, Input, Start, Wire, terminated};
-use crate::crypto::Provider;
-use crate::hba::{Client, ClientCert, ClientName, HbaLine, Method, system_user_name};
-use crate::poll;
-use crate::roles::Catalog;
-use crate::server::{Shared, log};
-use crate::stream::Stream;
-use crate::tls::os_text;
+use brew_server::crypto::Provider;
+use brew_server::hba::{Client, ClientCert, ClientName, HbaLine, Method, system_user_name};
+use brew_server::poll;
+use brew_server::roles::Catalog;
+use brew_server::server::{Shared, log};
+use brew_server::stream::Stream;
+use brew_server::tls::os_text;
 
 /// The port of the Ident server, RFC 1413.
 const IDENT_PORT: u16 = 113;

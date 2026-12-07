@@ -20,40 +20,40 @@ use brew_pgwire::{SCRAM_SALT_LEN, ScramSecret};
 use crate::crypto::Provider;
 
 /// The OID of the bootstrap superuser, `BOOTSTRAP_SUPERUSERID`.
-pub(crate) const BOOTSTRAP_SUPERUSER: u32 = 10;
+pub const BOOTSTRAP_SUPERUSER: u32 = 10;
 
 /// The first OID of a role that is not made by `init`, `FirstNormalObjectId`.
-pub(crate) const FIRST_NORMAL_OID: u32 = 16384;
+pub const FIRST_NORMAL_OID: u32 = 16384;
 
 /// The file of the roles, relative to the data directory.
-pub(crate) const FILE: &str = "global/roles";
+pub const FILE: &str = "global/roles";
 
 /// The header line of the file.
 const HEADER: &str = "brew roles 1";
 
 /// One row of `pg_authid`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Role {
-    pub(crate) oid: u32,
-    pub(crate) name: String,
-    pub(crate) superuser: bool,
-    pub(crate) inherit: bool,
-    pub(crate) createrole: bool,
-    pub(crate) createdb: bool,
-    pub(crate) login: bool,
-    pub(crate) replication: bool,
-    pub(crate) bypassrls: bool,
+pub struct Role {
+    pub oid: u32,
+    pub name: String,
+    pub superuser: bool,
+    pub inherit: bool,
+    pub createrole: bool,
+    pub createdb: bool,
+    pub login: bool,
+    pub replication: bool,
+    pub bypassrls: bool,
     /// The connection limit, -1 for no limit.
-    pub(crate) connlimit: i32,
+    pub connlimit: i32,
     /// The stored secret: SCRAM, MD5, or `None` for no password.
-    pub(crate) password: Option<String>,
+    pub password: Option<String>,
     /// The end of the password, in microseconds since 2000-01-01 UTC.
-    pub(crate) valid_until: Option<i64>,
+    pub valid_until: Option<i64>,
 }
 
 impl Role {
     /// A role with the defaults of `CREATE ROLE`.
-    pub(crate) fn new(oid: u32, name: &str) -> Role {
+    pub fn new(oid: u32, name: &str) -> Role {
         Role {
             oid,
             name: name.to_owned(),
@@ -73,25 +73,25 @@ impl Role {
 
 /// One row of `pg_auth_members`: `member` is a member of `role`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Member {
-    pub(crate) role: u32,
-    pub(crate) member: u32,
-    pub(crate) grantor: u32,
-    pub(crate) admin: bool,
-    pub(crate) inherit: bool,
-    pub(crate) set: bool,
+pub struct Member {
+    pub role: u32,
+    pub member: u32,
+    pub grantor: u32,
+    pub admin: bool,
+    pub inherit: bool,
+    pub set: bool,
 }
 
 /// All the roles of the cluster.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Catalog {
-    pub(crate) roles: Vec<Role>,
-    pub(crate) members: Vec<Member>,
+pub struct Catalog {
+    pub roles: Vec<Role>,
+    pub members: Vec<Member>,
 }
 
 impl Catalog {
     /// The roles after `init`: the bootstrap superuser alone.
-    pub(crate) fn bootstrap(name: &str, password: Option<String>) -> Catalog {
+    pub fn bootstrap(name: &str, password: Option<String>) -> Catalog {
         let role = Role {
             superuser: true,
             createrole: true,
@@ -105,37 +105,37 @@ impl Catalog {
         Catalog { roles: vec![role], members: Vec::new() }
     }
 
-    pub(crate) fn find(&self, name: &str) -> Option<&Role> {
+    pub fn find(&self, name: &str) -> Option<&Role> {
         self.roles.iter().find(|role| role.name == name)
     }
 
-    pub(crate) fn by_oid(&self, oid: u32) -> Option<&Role> {
+    pub fn by_oid(&self, oid: u32) -> Option<&Role> {
         self.roles.iter().find(|role| role.oid == oid)
     }
 
-    pub(crate) fn by_oid_mut(&mut self, oid: u32) -> Option<&mut Role> {
+    pub fn by_oid_mut(&mut self, oid: u32) -> Option<&mut Role> {
         self.roles.iter_mut().find(|role| role.oid == oid)
     }
 
     /// The OID for a new role.
-    pub(crate) fn next_oid(&self) -> u32 {
+    pub fn next_oid(&self) -> u32 {
         self.roles.iter().map(|role| role.oid + 1).max().unwrap_or(0).max(FIRST_NORMAL_OID)
     }
 
     /// `superuser_arg`.
-    pub(crate) fn superuser(&self, oid: u32) -> bool {
+    pub fn superuser(&self, oid: u32) -> bool {
         self.by_oid(oid).is_some_and(|role| role.superuser)
     }
 
     /// `has_createrole_privilege`: a superuser has it too.
-    pub(crate) fn createrole(&self, oid: u32) -> bool {
+    pub fn createrole(&self, oid: u32) -> bool {
         self.by_oid(oid).is_some_and(|role| role.superuser || role.createrole)
     }
 
     /// `is_admin_of_role`: a superuser is the admin of every role, and no role is the admin of
     /// itself. Otherwise `member`, or a role that `member` is a member of, needs the ADMIN option
     /// on `role`.
-    pub(crate) fn is_admin(&self, member: u32, role: u32) -> bool {
+    pub fn is_admin(&self, member: u32, role: u32) -> bool {
         if self.superuser(member) {
             return true;
         }
@@ -160,7 +160,7 @@ impl Catalog {
 
     /// `member_can_set_role`: a superuser can become any role, and another role can become
     /// itself and the roles that it is a member of with the SET option at each step.
-    pub(crate) fn can_set(&self, member: u32, role: u32) -> bool {
+    pub fn can_set(&self, member: u32, role: u32) -> bool {
         if self.superuser(member) || member == role {
             return true;
         }
@@ -183,7 +183,7 @@ impl Catalog {
     /// `has_privs_of_role`: a superuser has the privileges of every role, and another role has
     /// its own and those of the roles that it is a member of with the INHERIT option at each step.
     /// The owner checks of PostgreSQL use this.
-    pub(crate) fn has_privs(&self, member: u32, role: u32) -> bool {
+    pub fn has_privs(&self, member: u32, role: u32) -> bool {
         if self.superuser(member) || member == role {
             return true;
         }
@@ -206,7 +206,7 @@ impl Catalog {
     /// `is_member_of_role_nosuper`: `member` is `role`, or a member of it through any chain of
     /// grants. The INHERIT and SET options do not count, and a superuser is not a member of every
     /// role.
-    pub(crate) fn member_of(&self, member: u32, role: u32) -> bool {
+    pub fn member_of(&self, member: u32, role: u32) -> bool {
         if member == role {
             return true;
         }
@@ -316,7 +316,7 @@ impl Catalog {
 }
 
 /// A value in the text format of `COPY`.
-pub(crate) fn escape(value: &str) -> String {
+pub fn escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
         match c {
@@ -331,7 +331,7 @@ pub(crate) fn escape(value: &str) -> String {
 }
 
 /// The value of a field in the text format of `COPY`, `None` for `\N`.
-pub(crate) fn unescape(field: &str) -> Option<String> {
+pub fn unescape(field: &str) -> Option<String> {
     if field == "\\N" {
         return None;
     }
@@ -358,7 +358,7 @@ pub(crate) fn unescape(field: &str) -> Option<String> {
 /// # Errors
 ///
 /// The text of the error of the system, as PostgreSQL gives it for a file that it cannot write.
-pub(crate) fn write(data: &Path, catalog: &Catalog) -> Result<(), String> {
+pub fn write(data: &Path, catalog: &Catalog) -> Result<(), String> {
     save(data, FILE, &catalog.text())
 }
 
@@ -368,7 +368,7 @@ pub(crate) fn write(data: &Path, catalog: &Catalog) -> Result<(), String> {
 /// # Errors
 ///
 /// The text of the error of the system, as PostgreSQL gives it for a file that it cannot write.
-pub(crate) fn save(data: &Path, file: &str, text: &str) -> Result<(), String> {
+pub fn save(data: &Path, file: &str, text: &str) -> Result<(), String> {
     let path = data.join(file);
     let dir = path.parent().unwrap_or(data);
     std::fs::create_dir_all(dir)
@@ -407,14 +407,14 @@ pub fn os_user() -> String {
 
 /// A password in clear text as a SCRAM secret with a new random salt, as `pg_be_scram_build_secret`
 /// makes it.
-pub(crate) fn scram(password: &str, iterations: i32) -> String {
+pub fn scram(password: &str, iterations: i32) -> String {
     let salt = crate::poll::random::<SCRAM_SALT_LEN>();
     ScramSecret::build(&Provider, password.as_bytes(), &salt, iterations).to_string()
 }
 
 /// The roles of a running server.
 #[derive(Debug)]
-pub(crate) struct Roles {
+pub struct Roles {
     data: PathBuf,
     catalog: Mutex<Arc<Catalog>>,
 }
@@ -427,7 +427,7 @@ impl Roles {
     /// # Errors
     ///
     /// A file that cannot be read or that is not valid.
-    pub(crate) fn open(data: &Path) -> Result<Roles, String> {
+    pub fn open(data: &Path) -> Result<Roles, String> {
         let path = data.join(FILE);
         let catalog = match std::fs::read_to_string(&path) {
             Ok(text) => Catalog::parse(&text)
@@ -451,14 +451,14 @@ impl Roles {
     }
 
     /// The roles now. A change after this call does not change the copy that it gives.
-    pub(crate) fn snapshot(&self) -> Arc<Catalog> {
+    pub fn snapshot(&self) -> Arc<Catalog> {
         self.catalog.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Runs `change` on a copy of the roles, writes the copy to the file, and makes it the roles
     /// of the server. An error of `change` or of the write leaves the roles as they were. The
     /// lock is held for the whole change, so two changes cannot lose each other.
-    pub(crate) fn change<T, E>(
+    pub fn change<T, E>(
         &self,
         change: impl FnOnce(&mut Catalog) -> Result<T, E>,
         write_failed: impl FnOnce(String) -> E,
