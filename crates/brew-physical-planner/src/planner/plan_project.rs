@@ -1,11 +1,36 @@
 //! Physical projection generation for a logical Project.
 
 use crate::Project;
-use crate::{InputBindings, Operator, PhysicalOperator, Schema};
+use crate::{InputBindings, Operator, PhysicalOperator, PhysicalPlannerRule, Schema, SourceResolver};
 use brew_common::{Error, Field, Result};
 use brew_logical_planner as logical;
 use brew_logical_planner::{NodeRef, Plan};
 use std::sync::Arc;
+
+#[derive(Debug)]
+pub(super) struct ProjectRule;
+
+impl PhysicalPlannerRule for ProjectRule {
+    fn name(&self) -> &'static str {
+        "project"
+    }
+
+    fn matches(&self, plan: &Plan, node: NodeRef) -> bool {
+        plan.node(node).is::<logical::Project>()
+    }
+
+    fn plan_node(
+        &self,
+        plan: &Plan,
+        node: NodeRef,
+        inputs: &[usize],
+        operators: &mut Vec<Operator>,
+        _resolver: &mut dyn SourceResolver,
+    ) -> Result<Arc<dyn PhysicalOperator>> {
+        let input = *inputs.first().ok_or_else(|| Error::internal("project missing input"))?;
+        plan_project(plan, node, input, operators)
+    }
+}
 
 pub(super) fn plan_project(
     plan: &Plan,

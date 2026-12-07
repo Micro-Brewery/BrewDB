@@ -12,7 +12,8 @@ use std::path::Path;
 
 use crate::source::{collect, names, without_comment, without_strings};
 
-const POLICY_FREE_PATHS: [&str; 6] = [
+const POLICY_FREE_PATHS: [&str; 7] = [
+    "brew-logical-planner/src/operators",
     "brew-logical-planner/src/plan",
     "brew-logical-planner/src/optimizer",
     "brew-pipeline/src",
