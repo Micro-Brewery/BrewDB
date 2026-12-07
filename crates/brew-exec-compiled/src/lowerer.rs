@@ -1,19 +1,22 @@
-//! Compiled query execution backend lowering [`PhysicalPlan`] into [`MetaPipeline`].
+//! Compiled query execution facade lowering [`PhysicalPlan`] into compiled queries and
+//! validating pipeline eligibility.
 //!
 //! `brew-exec-compiled` is a sibling of `brew-exec-vectorized` with zero dependency on vectorized
-//! operator implementations. It consumes `brew_physical_planner::PhysicalPlan` directly and produces
-//! compiled stages runnable on `brew_pipeline::PipelineExecutor`, reading base scans through
-//! `brew_expr::datasource::DataSource`. The 9 legacy `brew-qc-*` crates consolidate into internal
-//! submodules (`ir`, `interp`, `clif`, `direct`, `rt`, `gen`) here in Phase 5, retiring
-//! `brew-qc-plan` and `brew-qc-pipe`.
+//! operator implementations. It consumes `brew_physical_planner::PhysicalPlan` directly via
+//! [`CompiledLowerer::compile`] and [`crate::compile_physical`].
 
 #![forbid(unsafe_code)]
 
 use std::fmt;
 use std::sync::Arc;
 
+use brew_catalog::Catalog;
+use brew_common::Cancel;
+use brew_logical_planner::Plan;
 use brew_physical_planner::PhysicalPlan;
 use brew_pipeline::{ExecutableSink, MetaPipeline};
+
+use crate::driver::{Compiled, CompiledHost, Options, Tier, compile_physical};
 
 /// Reason the compiled backend declined a physical plan or sub-pipeline, triggering clean fallback
 /// to `brew-exec-vectorized` without failing the query.
@@ -30,6 +33,12 @@ impl CompileRefusal {
     #[must_use]
     pub fn new(what: impl Into<String>, why: impl Into<String>) -> Self {
         Self { what: what.into(), why: why.into() }
+    }
+}
+
+impl From<crate::Refusal> for CompileRefusal {
+    fn from(refusal: crate::Refusal) -> Self {
+        Self { what: refusal.what, why: refusal.why }
     }
 }
 
@@ -53,7 +62,18 @@ pub enum CompileTier {
     Clif,
 }
 
-/// Compiled execution backend lowering [`PhysicalPlan`] into a [`MetaPipeline`].
+impl From<CompileTier> for Tier {
+    fn from(tier: CompileTier) -> Self {
+        match tier {
+            CompileTier::Auto => Tier::Auto,
+            CompileTier::Interp => Tier::Interp,
+            CompileTier::Direct => Tier::Direct,
+            CompileTier::Clif => Tier::Clif,
+        }
+    }
+}
+
+/// Compiled execution backend lowering [`PhysicalPlan`] into compiled queries.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CompiledLowerer {
     tier: CompileTier,
@@ -72,11 +92,32 @@ impl CompiledLowerer {
         self.tier
     }
 
-    /// Attempts to lower `plan` into compiled [`MetaPipeline`] stages ending at `root_sink`.
+    /// Compiles a validated [`PhysicalPlan`] into a runnable [`Compiled`] query using this
+    /// lowerer's configured tier.
     ///
     /// # Errors
-    /// Returns [`CompileRefusal`] when a physical operator or feature is not yet supported by the
-    /// compiler, signaling the engine to run that pipeline via `brew-exec-vectorized`.
+    /// Returns [`CompileRefusal`] when a physical operator, type, or expression is not supported
+    /// by the compiled backend, signaling clean fallback to `brew-exec-vectorized`.
+    pub fn compile(
+        &self,
+        plan: &Plan,
+        physical: &PhysicalPlan,
+        catalog: Option<&Catalog>,
+        host: Option<&dyn CompiledHost>,
+        cancel: &Cancel,
+    ) -> Result<Compiled, CompileRefusal> {
+        let options = Options { tier: self.tier.into(), ..Options::default() };
+        compile_physical(plan, physical, catalog, host, cancel, options).map_err(Into::into)
+    }
+
+    /// Attempts to lower a standalone [`PhysicalPlan`] into a [`MetaPipeline`] ending at
+    /// `root_sink`.
+    ///
+    /// Standalone `DataSourceScan` plans without a logical expression arena are refused cleanly so
+    /// callers fall back to `brew-exec-vectorized`.
+    ///
+    /// # Errors
+    /// Returns [`CompileRefusal`] naming the declined operator.
     pub fn try_lower(
         &self,
         plan: &PhysicalPlan,
@@ -84,7 +125,7 @@ impl CompiledLowerer {
     ) -> Result<MetaPipeline, CompileRefusal> {
         Err(CompileRefusal::new(
             plan.root().node.name(),
-            "compiled lowering through unified PhysicalPlan is wired in Phase R7",
+            "standalone MetaPipeline lowering without logical expression context declines to vectorized",
         ))
     }
 }
@@ -92,9 +133,13 @@ impl CompiledLowerer {
 #[cfg(test)]
 mod tests {
     use brew_common::{Field, LogicalType, Result};
-    use brew_expr::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
     use brew_expr::ExprArena;
-    use brew_physical_planner::{DataSourceScan, Operator, PhysicalPlan};
+    use brew_expr::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
+    use brew_logical_planner::Plan;
+    use brew_physical_planner::{
+        DataSourceScan, Operator, PhysicalPlan, SourceBinding, SourceId, SourceResolver,
+        TableReference, plan_physical,
+    };
     use brew_pipeline::meta::GlobalSinkState;
     use brew_pipeline::{ExecutionContext, LocalSinkState, SinkStatus};
     use brew_vector::Chunk;
@@ -185,8 +230,15 @@ mod tests {
         }
     }
 
+    struct StubSources;
+    impl SourceResolver for StubSources {
+        fn resolve(&mut self, _: &TableReference, fields: &[Field]) -> Result<SourceBinding> {
+            Ok(SourceBinding { source: SourceId(0), columns: (0..fields.len()).map(Some).collect() })
+        }
+    }
+
     #[test]
-    fn refuses_cleanly_until_phase_5_consolidation() {
+    fn standalone_meta_pipeline_refuses_cleanly_to_vectorized() {
         let source = Arc::new(EmptySource { schema: vec![Field::new("x", LogicalType::BigInt)] });
         let scan = Arc::new(DataSourceScan::new(source, 0).expect("scan"));
         let plan =
@@ -195,5 +247,37 @@ mod tests {
         let lowerer = CompiledLowerer::new(CompileTier::Auto);
         let refusal = lowerer.try_lower(&plan, Arc::new(NullSink)).expect_err("refusal");
         assert_eq!(refusal.what, "DataSourceScan");
+    }
+
+    #[test]
+    fn compiles_validated_physical_plan_directly() {
+        let logical = Plan::parse(
+            "Project #1 [\"+\"(#0.0::INTEGER, 10::INTEGER)::INTEGER AS out]\n  Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n    Values #0 [a::INTEGER] rows=[[1::INTEGER], [2::INTEGER], [3::INTEGER]]",
+        )
+        .expect("logical plan");
+        let physical =
+            plan_physical(&logical, logical.root(), &mut StubSources).expect("physical plan");
+        let cancel = Cancel::new();
+        let lowerer = CompiledLowerer::new(CompileTier::Interp);
+        let compiled =
+            lowerer.compile(&logical, &physical, None, None, &cancel).expect("compiled");
+        let explained = compiled.explain();
+        assert!(explained.contains("pipeline"), "{explained}");
+        assert!(!compiled.query().module.funcs.is_empty());
+    }
+
+    #[test]
+    fn refuses_unsupported_physical_operator_with_structured_refusal() {
+        let logical =
+            Plan::parse("Distinct on=[]\n  Values #0 [a::INTEGER] rows=[[1::INTEGER]]")
+                .expect("logical plan");
+        let physical =
+            plan_physical(&logical, logical.root(), &mut StubSources).expect("physical plan");
+        let cancel = Cancel::new();
+        let lowerer = CompiledLowerer::new(CompileTier::Interp);
+        let refusal = lowerer
+            .compile(&logical, &physical, None, None, &cancel)
+            .expect_err("unsupported operator refused");
+        assert_eq!(refusal.what, "Distinct");
     }
 }
