@@ -188,6 +188,17 @@ impl Default for Plan {
 }
 
 impl Plan {
+    /// Direct read-only view of the embedded bound expression arena.
+    #[must_use]
+    pub fn expr_arena(&self) -> &brew_expr::ExprArena {
+        &self.expressions
+    }
+
+    /// Direct mutable access to the embedded bound expression arena for expression rewriters.
+    pub fn expr_arena_mut(&mut self) -> &mut brew_expr::ExprArena {
+        &mut self.expressions
+    }
+
     /// Registry version selected before binding, including calls later folded to constants.
     #[must_use]
     pub fn function_version(&self) -> Option<u64> {

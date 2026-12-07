@@ -1,0 +1,292 @@
+//! Contract tests for the DuckDB-aligned [`Expression`] trait, typed expression structs,
+//! [`BoundExpr`] view, and custom out-of-crate extension expressions.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use brew_common::{LogicalType, Result, Span, Value};
+use brew_expr::function::{
+    BoundFunction, ErrorBehavior, FunctionDescriptor, FunctionRegistry, NullBehavior,
+    ScalarFunction, ScalarFunctionArgs, Volatility,
+};
+use brew_expr::{
+    AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr,
+    ConjunctionOp, ConstantExpr, Expr, ExprAccess, ExprArena, ExprRef, Expression, ExpressionClass,
+    FunctionExpr, LambdaExpr, LambdaParamExpr, Slice, WindowExpr,
+};
+use brew_vector::Vector;
+
+#[derive(Debug)]
+struct NoopScalar;
+
+impl ScalarFunction for NoopScalar {
+    fn evaluate(&self, _arguments: ScalarFunctionArgs<'_>) -> Result<Vector> {
+        unreachable!("contract test never executes scalar")
+    }
+}
+
+fn make_scalar(
+    name: &str,
+    volatility: Volatility,
+    null_behavior: NullBehavior,
+    errors: ErrorBehavior,
+) -> BoundFunction {
+    let mut desc =
+        FunctionDescriptor::scalar(name, vec![LogicalType::BigInt], LogicalType::BigInt);
+    desc.volatility = volatility;
+    desc.null_behavior = null_behavior;
+    desc.errors = errors;
+    let mut reg = FunctionRegistry::default();
+    reg.register_scalar(desc, Arc::new(NoopScalar)).expect("register scalar");
+    reg.view()
+        .resolve_exact(name, &[LogicalType::BigInt])
+        .expect("resolve")
+        .expect("registered")
+}
+
+#[test]
+fn duckdb_expression_semantics_for_builtin_nodes() -> Result<()> {
+    let mut arena = ExprArena::default();
+
+    let v42 = arena.add_value(Value::BigInt(42));
+    let k42 = arena.add_expression_at(ConstantExpr { value: v42 }, LogicalType::BigInt, Span::new(0, 2));
+    let c0 = arena.add_expression(ColumnExpr { binding: ColumnBinding::new(1, 0) }, LogicalType::BigInt);
+
+    // Constant vs Column
+    let bk42 = arena.bound_expr(k42);
+    assert_eq!(bk42.expression_class(), ExpressionClass::BoundConstant);
+    assert_eq!(bk42.kind_name(), "constant");
+    assert_eq!(bk42.return_type(), &LogicalType::BigInt);
+    assert_eq!(bk42.span(), Span::new(0, 2));
+    assert!(bk42.is_scalar());
+    assert!(bk42.is_foldable());
+    assert!(!bk42.is_volatile());
+    assert!(bk42.is_consistent());
+    assert!(!bk42.requires_rebind());
+    assert!(!bk42.can_throw());
+    assert!(!bk42.propagates_null_values());
+
+    let bc0 = arena.bound_expr(c0);
+    assert_eq!(bc0.expression_class(), ExpressionClass::BoundColumnRef);
+    assert!(!bc0.is_scalar());
+    assert!(!bc0.is_foldable());
+    assert!(!bc0.can_throw());
+
+    // Cast vs TryCast
+    let cast = arena.add_expression(CastExpr { input: c0, try_cast: false }, LogicalType::Varchar);
+    let try_cast = arena.add_expression(CastExpr { input: c0, try_cast: true }, LogicalType::Varchar);
+    assert!(arena.bound_expr(cast).propagates_null_values());
+    assert!(arena.bound_expr(cast).can_throw());
+    assert!(arena.bound_expr(try_cast).propagates_null_values());
+    assert!(!arena.bound_expr(try_cast).can_throw());
+
+    // Compare (`=` propagates NULL, `IS NOT DISTINCT FROM` does not)
+    let eq = arena.add_expression(
+        CompareExpr { op: CompareOp::Equal, left: c0, right: k42 },
+        LogicalType::Boolean,
+    );
+    let not_distinct = arena.add_expression(
+        CompareExpr { op: CompareOp::NotDistinctFrom, left: c0, right: k42 },
+        LogicalType::Boolean,
+    );
+    assert!(arena.bound_expr(eq).propagates_null_values());
+    assert!(!arena.bound_expr(not_distinct).propagates_null_values());
+
+    // Conjunction never propagates NULL in 3-valued logic
+    let children = arena.add_expr_list(&[eq, not_distinct]);
+    let conj = arena.add_expression(
+        ConjunctionExpr { op: ConjunctionOp::And, children },
+        LogicalType::Boolean,
+    );
+    assert!(!arena.bound_expr(conj).propagates_null_values());
+
+    // Functions: Immutable+Strict vs Stable+CalledOnNull vs Volatile
+    let f_pure = arena.bind_function(make_scalar(
+        "abs_test",
+        Volatility::Immutable,
+        NullBehavior::Strict,
+        ErrorBehavior::Foldable,
+    ));
+    let f_stable = arena.bind_function(make_scalar(
+        "clock_test",
+        Volatility::Stable,
+        NullBehavior::CalledOnNull,
+        ErrorBehavior::Foldable,
+    ));
+    let f_volatile = arena.bind_function(make_scalar(
+        "rand_test",
+        Volatility::Volatile,
+        NullBehavior::Strict,
+        ErrorBehavior::ExecutionOnly,
+    ));
+
+    let k_args = arena.add_expr_list(&[k42]);
+    let call_pure =
+        arena.add_expression(FunctionExpr { name: f_pure, args: k_args }, LogicalType::BigInt);
+    let call_stable =
+        arena.add_expression(FunctionExpr { name: f_stable, args: k_args }, LogicalType::BigInt);
+    let call_volatile =
+        arena.add_expression(FunctionExpr { name: f_volatile, args: k_args }, LogicalType::BigInt);
+
+    assert!(arena.bound_expr(call_pure).is_foldable());
+    assert!(arena.bound_expr(call_pure).is_consistent());
+    assert!(!arena.bound_expr(call_pure).is_volatile());
+    assert!(!arena.bound_expr(call_pure).requires_rebind());
+    assert!(arena.bound_expr(call_pure).propagates_null_values());
+
+    assert!(!arena.bound_expr(call_stable).is_foldable());
+    assert!(arena.bound_expr(call_stable).is_consistent());
+    assert!(!arena.bound_expr(call_stable).is_volatile());
+    assert!(arena.bound_expr(call_stable).requires_rebind());
+    assert!(!arena.bound_expr(call_stable).propagates_null_values());
+
+    assert!(!arena.bound_expr(call_volatile).is_foldable());
+    assert!(!arena.bound_expr(call_volatile).is_consistent());
+    assert!(arena.bound_expr(call_volatile).is_volatile());
+    assert!(arena.bound_expr(call_volatile).requires_rebind());
+
+    // Aggregate, Window, Lambda detection
+    let sum_tok = arena.intern("sum");
+    let agg_args = arena.add_expr_list(&[c0]);
+    let agg = arena.add_expression(
+        AggregateExpr { name: sum_tok, args: agg_args, distinct: false, filter: None },
+        LogicalType::BigInt,
+    );
+    assert!(arena.bound_expr(agg).is_aggregate());
+    assert!(!arena.bound_expr(agg).is_scalar());
+
+    let win = arena.add_expression(
+        WindowExpr {
+            name: sum_tok,
+            args: agg_args,
+            distinct: false,
+            filter: None,
+            ignore_nulls: false,
+            order: Slice::EMPTY,
+        },
+        LogicalType::BigInt,
+    );
+    assert!(arena.bound_expr(win).is_window());
+    assert!(!arena.bound_expr(win).is_scalar());
+
+    let p = arena.add_expression(
+        LambdaParamExpr { binding: ColumnBinding::new(9, 0) },
+        LogicalType::BigInt,
+    );
+    let pname = arena.intern("x");
+    let pnames = arena.add_name_list(&[pname]);
+    let lam = arena.add_expression(LambdaExpr { table: 9, params: pnames, body: p }, LogicalType::BigInt);
+    assert!(arena.bound_expr(lam).has_lambda());
+    assert!(!arena.bound_expr(lam).is_scalar());
+
+    arena.validate()?;
+    Ok(())
+}
+
+#[test]
+fn expression_structural_equality_and_hashing_match_across_refs() {
+    let mut arena = ExprArena::default();
+    let a1 = arena.add_expression(ColumnExpr { binding: ColumnBinding::new(3, 1) }, LogicalType::BigInt);
+    let k1 = arena.add_constant(Value::BigInt(10));
+    let cmp1 = arena.add_expression(
+        CompareExpr { op: CompareOp::Greater, left: a1, right: k1 },
+        LogicalType::Boolean,
+    );
+
+    let a2 = arena.add_expression(ColumnExpr { binding: ColumnBinding::new(3, 1) }, LogicalType::BigInt);
+    let k2 = arena.add_constant(Value::BigInt(10));
+    let cmp2 = arena.add_expression(
+        CompareExpr { op: CompareOp::Greater, left: a2, right: k2 },
+        LogicalType::Boolean,
+    );
+
+    let dyn_access: &dyn ExprAccess = &arena;
+    assert!(dyn_access.expression(cmp1).equals(dyn_access.expression(cmp2), dyn_access));
+    assert_eq!(arena.bound_expr(cmp1).hash_expr(), arena.bound_expr(cmp2).hash_expr());
+    assert!(arena.bound_expr(cmp1).equals(arena.bound_expr(cmp2)));
+
+    // Typed wrapper compares equal to the arena's Expr::Compare node via &dyn Expression
+    let typed = CompareExpr { op: CompareOp::Greater, left: a1, right: k1 };
+    let typed_dyn: &dyn Expression = &typed;
+    assert!(typed_dyn.equals(dyn_access.expression(cmp2), dyn_access));
+    assert_eq!(typed_dyn.hash_expr(dyn_access), dyn_access.expression(cmp2).hash_expr(dyn_access));
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CustomBetweenExpr {
+    input: ExprRef,
+    lower: ExprRef,
+    upper: ExprRef,
+}
+
+impl Expression for CustomBetweenExpr {
+    fn expression_class(&self) -> ExpressionClass {
+        ExpressionClass::Extension
+    }
+
+    fn kind_name(&self) -> &'static str {
+        "custom_between"
+    }
+
+    fn for_each_child(&self, _arena: &dyn ExprAccess, visit: &mut dyn FnMut(ExprRef)) {
+        visit(self.input);
+        visit(self.lower);
+        visit(self.upper);
+    }
+
+    fn propagates_null_values(&self, _arena: &dyn ExprAccess) -> bool {
+        true
+    }
+
+    fn equals(&self, other: &dyn Expression, arena: &dyn ExprAccess) -> bool {
+        other.downcast_ref::<Self>().is_some_and(|rhs| {
+            arena.same_expr(self.input, rhs.input)
+                && arena.same_expr(self.lower, rhs.lower)
+                && arena.same_expr(self.upper, rhs.upper)
+        })
+    }
+
+    fn hash_expr(&self, arena: &dyn ExprAccess) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.kind_name().hash(&mut h);
+        arena.expression(self.input).hash_expr(arena).hash(&mut h);
+        arena.expression(self.lower).hash_expr(arena).hash(&mut h);
+        arena.expression(self.upper).hash_expr(arena).hash(&mut h);
+        h.finish()
+    }
+
+    fn validate(&self, _arena: &ExprArena, _reference: ExprRef) -> Result<()> {
+        Ok(())
+    }
+
+    fn clone_expression(&self) -> Box<dyn Expression> {
+        Box::new(self.clone())
+    }
+}
+
+#[test]
+fn custom_extension_expression_works_polymorphically() {
+    let mut arena = ExprArena::default();
+    let lo = arena.add_constant(Value::BigInt(1));
+    let hi = arena.add_constant(Value::BigInt(10));
+    let val = arena.add_constant(Value::BigInt(5));
+    let col = arena.add_expr(Expr::Column(ColumnBinding::new(0, 0)), LogicalType::BigInt);
+
+    let foldable: Box<dyn Expression> =
+        Box::new(CustomBetweenExpr { input: val, lower: lo, upper: hi });
+    let non_foldable: Box<dyn Expression> =
+        Box::new(CustomBetweenExpr { input: col, lower: lo, upper: hi });
+
+    let cloned = foldable.clone();
+    assert!(cloned.is::<CustomBetweenExpr>());
+    assert_eq!(cloned.expression_class(), ExpressionClass::Extension);
+    assert!(cloned.is_foldable(&arena));
+    assert!(cloned.propagates_null_values(&arena));
+    assert!(!cloned.can_throw(&arena));
+    assert!(foldable.equals(&*cloned, &arena));
+    assert_eq!(foldable.hash_expr(&arena), cloned.hash_expr(&arena));
+
+    assert!(!non_foldable.is_foldable(&arena));
+    assert!(!foldable.equals(&*non_foldable, &arena));
+}
