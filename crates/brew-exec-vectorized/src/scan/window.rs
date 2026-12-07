@@ -50,8 +50,8 @@ use brew_functions::window::{
     ordered::{FramePosition, Placement, ShiftTarget},
 };
 use brew_logical_planner::{
-    ColumnBinding, Expr, ExprRef, Plan, Slice, SortKey, WindowBound, WindowExclude, WindowFrame,
-    WindowUnit,
+    ColumnBinding, ExprRef, Plan, Slice, SortKey, WindowBound, WindowExclude, WindowExpr,
+    WindowFrame, WindowUnit,
 };
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
@@ -358,8 +358,8 @@ impl Window {
 
         let mut calls = Vec::new();
         for &expr in plan.expr_list(expressions) {
-            let Expr::Window { name, args, distinct, filter, ignore_nulls, order: inner } =
-                plan.expr(expr)
+            let Some(&WindowExpr { name, args, distinct, filter, ignore_nulls, order: inner }) =
+                plan.expr_as::<WindowExpr>(expr)
             else {
                 return Err(Error::internal("a window node listing an expression that is not one"));
             };

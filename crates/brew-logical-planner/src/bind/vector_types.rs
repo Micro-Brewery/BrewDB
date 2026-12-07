@@ -24,7 +24,7 @@ use brew_parser::ast;
 use brew_parser::{Ast, NONE};
 use brew_parser_duckdb::parse_ast_with_case;
 use crate::plan as logical;
-use crate::plan::{ColumnBinding, Expr, NodeRef};
+use crate::plan::{ColumnBinding, ColumnExpr, NodeRef};
 
 use crate::bind::all_types::all_types_columns;
 use crate::bind::binder::Binder;
@@ -75,7 +75,7 @@ impl Binder<'_> {
         let mut names = Vec::with_capacity(below.len());
         let mut scope = Scope::empty();
         for ((at, column), ty) in below.columns.iter().enumerate().zip(&types) {
-            let read = self.add_expr(Expr::Column(column.binding), column.ty.clone());
+            let read = self.add_expression(ColumnExpr::new(column.binding), column.ty.clone());
             exprs.push(self.cast_to(read, ty));
             names.push(self.plan_mut().intern(&column.name));
             scope.push(Visible {

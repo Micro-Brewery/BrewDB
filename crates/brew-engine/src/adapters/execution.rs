@@ -11,7 +11,7 @@ use brew_common::{DeclaredType, LogicalType, Memory, Origin, Result, Session, Va
 use brew_common::metrics::{Report, Span};
 use brew_parser::ast::{self, Ast};
 use brew_parser::statement::{SelectStatement, SqlStatement};
-use brew_logical_planner::{Expr, NodeRef, Plan};
+use brew_logical_planner::{AggregateExpr, ColumnExpr, NodeRef, Plan};
 use brew_vector::{Chunk, Vector};
 
 use crate::result::QueryResult;
@@ -181,7 +181,7 @@ pub(crate) fn is_native_summary_aggregate(
         || projected.len() != aggregates.len()
         || !plan.expr_list(groups).is_empty()
         || !projected.iter().enumerate().all(|(position, expr)| {
-            matches!(plan.expr(*expr), Expr::Column(column)
+            matches!(plan.expr_as::<ColumnExpr>(*expr), Some(&ColumnExpr { binding: column })
                 if column.table == index && column.column as usize == position)
         })
     {
@@ -214,7 +214,9 @@ pub(crate) fn is_native_summary_aggregate(
         return false;
     };
     let direct_aggregate = |expr, expected, arguments| {
-        let Expr::Aggregate { name, args, distinct: false, filter: None } = plan.expr(expr) else {
+        let Some(&AggregateExpr { name, args, distinct: false, filter: None }) =
+            plan.expr_as::<AggregateExpr>(expr)
+        else {
             return false;
         };
         if plan.string(name) != expected {
@@ -223,7 +225,10 @@ pub(crate) fn is_native_summary_aggregate(
         let args = plan.expr_list(args);
         args.len() == arguments
             && args.iter().all(|arg| {
-                matches!(plan.expr(*arg), Expr::Column(column) if column.table == source_index)
+                matches!(
+                    plan.expr_as::<ColumnExpr>(*arg),
+                    Some(&ColumnExpr { binding: column }) if column.table == source_index
+                )
             })
     };
     let supported = match aggregates {

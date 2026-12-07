@@ -1,6 +1,9 @@
 //! The logical contract must also work for a relation outside the built-in type list.
 use brew_common::{Error, LogicalType, Result, Span, Value};
-use brew_logical_planner::{ColumnBinding, Expr, ExprRef, ExpressionScope, LogicalOperator, NodeRef, Plan};
+use brew_logical_planner::{
+    AggregateExpr, ColumnBinding, ColumnExpr, ExprRef, ExpressionScope, LogicalOperator, NodeRef,
+    Plan,
+};
 use brew_logical_planner::{Dummy, Filter};
 use std::fmt::{self, Write};
 
@@ -62,7 +65,10 @@ impl LogicalOperator for Extension {
 fn extension_participates_in_traversal_rewrites_validation_and_explain() {
     let mut plan = Plan::new();
     let input = plan.root();
-    let read = plan.add_expr(Expr::Column(ColumnBinding::new(0, 3)), LogicalType::Integer);
+    let read = plan.add_expression(
+        ColumnExpr { binding: ColumnBinding::new(0, 3) },
+        LogicalType::Integer,
+    );
     let span = Span::new(7, 19);
     let node = plan.add_node_at(
         Extension { input: vec![input], expression: read, label: "original".into() },
@@ -101,8 +107,8 @@ fn extension_participates_in_traversal_rewrites_validation_and_explain() {
 fn generic_validation_checks_expression_scope_for_extensions() {
     let mut plan = Plan::new();
     let name = plan.intern("count_star");
-    let expression = plan.add_expr(
-        Expr::Aggregate { name, args: brew_logical_planner::Slice::EMPTY, distinct: false, filter: None },
+    let expression = plan.add_expression(
+        AggregateExpr { name, args: brew_logical_planner::Slice::EMPTY, distinct: false, filter: None },
         LogicalType::BigInt,
     );
     let node =

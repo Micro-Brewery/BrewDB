@@ -10,7 +10,7 @@ use brew_functions::TableFunction;
 use brew_functions::kernels::pgjson::JsonSet;
 use brew_parser::{Ast, NONE, ast};
 use crate::plan as logical;
-use crate::plan::{ColumnBinding, Expr, NodeRef};
+use crate::plan::{ColumnBinding, ColumnExpr, NodeRef};
 
 use crate::bind::binder::Binder;
 use crate::bind::ordinality::ORDINALITY;
@@ -174,7 +174,7 @@ impl Binder<'_> {
             (true, None) => Some(self.add_constant(Value::BigInt(1))),
             (true, Some(_)) if unnests.iter().all(|call| call.depth == 1) => {
                 let binding = self.ordinality_column(input)?;
-                Some(self.add_expr(Expr::Column(binding), LogicalType::BigInt))
+                Some(self.add_expression(ColumnExpr::new(binding), LogicalType::BigInt))
             }
             (true, Some(_)) => {
                 return Err(Error::not_implemented(
@@ -208,11 +208,13 @@ impl Binder<'_> {
             reads = held[..values.len()]
                 .iter()
                 .zip(&types)
-                .map(|(&binding, ty)| self.plan_mut().add_expr(Expr::Column(binding), ty.clone()))
+                .map(|(&binding, ty)| {
+                    self.plan_mut().add_expression(ColumnExpr::new(binding), ty.clone())
+                })
                 .collect();
             number = number.map(|_| {
                 let binding = held[values.len()];
-                self.plan_mut().add_expr(Expr::Column(binding), LogicalType::BigInt)
+                self.plan_mut().add_expression(ColumnExpr::new(binding), LogicalType::BigInt)
             });
         }
         let mut exprs = Vec::new();

@@ -16,7 +16,7 @@ use std::path::Path;
 use brew_common::{Error, Result, Value};
 use brew_functions::device_card_fields;
 use brew_io::device::{Card, card};
-use brew_logical_planner::{Expr, Plan, Slice};
+use brew_logical_planner::{ConstantExpr, Plan, Slice};
 
 use crate::system::metadata::{Metadata, text};
 
@@ -36,9 +36,9 @@ pub(crate) fn device_card(
     let values: Vec<&Value> = plan
         .expr_list(args)
         .iter()
-        .map(|argument| match plan.expr(*argument) {
-            Expr::Constant(reference) => Ok(plan.value(reference)),
-            _ => Err(Error::not_implemented(
+        .map(|argument| match plan.expr_as::<ConstantExpr>(*argument) {
+            Some(constant) => Ok(plan.value(constant.value)),
+            None => Err(Error::not_implemented(
                 "brew_device_card() given an argument that is not a constant",
             )),
         })

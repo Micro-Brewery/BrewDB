@@ -24,7 +24,11 @@
 
 use brew_common::LogicalType;
 use crate::plan as logical;
-use crate::plan::{Arm, ColumnBinding, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice, SortKey};
+use crate::plan::{
+    AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr,
+    ConjunctionExpr, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr, JoinKind,
+    LambdaExpr, LambdaParamExpr, NodeRef, Plan, Slice, WindowExpr,
+};
 
 use brew_functions::evaluation::volatile_function;
 
@@ -291,10 +295,7 @@ pub(crate) fn key_origin(
         {
             {
                 let group = *plan.expr_list(groups).get(usize::try_from(key.column).ok()?)?;
-                match plan.expr(group) {
-                    Expr::Column(below) => key_origin(plan, input, below),
-                    _ => None,
-                }
+                plan.expr_as::<ColumnExpr>(group).and_then(|col| key_origin(plan, input, col.binding))
             }
         } else if let Some(logical::Project { input, index, exprs, .. }) =
             matched_relation.downcast_ref::<logical::Project>().copied()
@@ -302,10 +303,8 @@ pub(crate) fn key_origin(
         {
             {
                 let forwarded = *plan.expr_list(exprs).get(usize::try_from(key.column).ok()?)?;
-                match plan.expr(forwarded) {
-                    Expr::Column(below) => key_origin(plan, input, below),
-                    _ => None,
-                }
+                plan.expr_as::<ColumnExpr>(forwarded)
+                    .and_then(|col| key_origin(plan, input, col.binding))
             }
         } else {
             None
@@ -327,115 +326,26 @@ pub(crate) fn rebuild(
     expr: ExprRef,
     child: &mut impl FnMut(&mut Plan, ExprRef) -> ExprRef,
 ) -> ExprRef {
-    let ty = plan.expr_type(expr).clone();
-    let span = plan.expr_span(expr);
-    match plan.expr(expr) {
-        Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
-        Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => expr,
-        Expr::Lambda { table, params, body } => {
-            let rewritten = child(plan, body);
-            if rewritten == body {
-                expr
-            } else {
-                plan.add_expr_at(Expr::Lambda { table, params, body: rewritten }, ty, span)
-            }
-        }
-        Expr::Cast { input, try_cast } => {
-            let rewritten = child(plan, input);
-            if rewritten == input {
-                expr
-            } else {
-                plan.add_expr_at(Expr::Cast { input: rewritten, try_cast }, ty, span)
-            }
-        }
-        Expr::Compare { op, left, right } => {
-            let rewritten_left = child(plan, left);
-            let rewritten_right = child(plan, right);
-            if rewritten_left == left && rewritten_right == right {
-                expr
-            } else {
-                plan.add_expr_at(
-                    Expr::Compare { op, left: rewritten_left, right: rewritten_right },
-                    ty,
-                    span,
-                )
-            }
-        }
-        Expr::Conjunction { op, children } => match list(plan, children, child) {
-            None => expr,
-            Some(children) => plan.add_expr_at(Expr::Conjunction { op, children }, ty, span),
-        },
-        Expr::Function { name, args } => match list(plan, args, child) {
-            None => expr,
-            Some(args) => plan.add_expr_at(Expr::Function { name, args }, ty, span),
-        },
-        Expr::Aggregate { name, args, distinct, filter } => {
-            let rewritten_args = list(plan, args, child);
-            let rewritten_filter = filter.map(|inner| child(plan, inner));
-            if rewritten_args.is_none() && rewritten_filter == filter {
-                expr
-            } else {
-                let args = rewritten_args.unwrap_or(args);
-                plan.add_expr_at(
-                    Expr::Aggregate { name, args, distinct, filter: rewritten_filter },
-                    ty,
-                    span,
-                )
-            }
-        }
-        Expr::Window { name, args, distinct, filter, ignore_nulls, order } => {
-            let rewritten_args = list(plan, args, child);
-            let rewritten_filter = filter.map(|inner| child(plan, inner));
-            let rewritten_order = keys(plan, order, child);
-            if rewritten_args.is_none() && rewritten_filter == filter && rewritten_order.is_none() {
-                expr
-            } else {
-                let args = rewritten_args.unwrap_or(args);
-                let order = rewritten_order.unwrap_or(order);
-                plan.add_expr_at(
-                    Expr::Window {
-                        name,
-                        args,
-                        distinct,
-                        filter: rewritten_filter,
-                        ignore_nulls,
-                        order,
-                    },
-                    ty,
-                    span,
-                )
-            }
-        }
-        Expr::Case { arms, otherwise } => {
-            let held = plan.arm_list(arms).to_vec();
-            let rewritten: Vec<Arm> = held
-                .iter()
-                .map(|arm| Arm { when: child(plan, arm.when), then: child(plan, arm.then) })
-                .collect();
-            let rewritten_otherwise = otherwise.map(|inner| child(plan, inner));
-            if rewritten == held && rewritten_otherwise == otherwise {
-                expr
-            } else {
-                let arms = plan.add_arms(&rewritten);
-                plan.add_expr_at(Expr::Case { arms, otherwise: rewritten_otherwise }, ty, span)
-            }
-        }
-        Expr::Extension(_) => {
-            let mut orig_children = Vec::new();
-            plan.for_each_operand(expr, &mut |operand| orig_children.push(operand));
-            let mut next_children = Vec::with_capacity(orig_children.len());
-            let mut changed = false;
-            for operand in orig_children {
-                let next = child(plan, operand);
-                changed |= next != operand;
-                next_children.push(next);
-            }
-            if !changed {
-                expr
-            } else {
-                plan.rebuild_extension(expr, &next_children).unwrap_or(expr)
-            }
-        }
+    assert!(
+        !plan.is_expr::<InputExpr>(expr),
+        "physical input slots cannot enter logical optimization"
+    );
+    let mut orig_children = Vec::new();
+    plan.for_each_operand(expr, &mut |operand| orig_children.push(operand));
+    if orig_children.is_empty() {
+        return expr;
+    }
+    let mut next_children = Vec::with_capacity(orig_children.len());
+    let mut changed = false;
+    for operand in orig_children {
+        let next = child(plan, operand);
+        changed |= next != operand;
+        next_children.push(next);
+    }
+    if !changed {
+        expr
+    } else {
+        plan.rebuild_extension(expr, &next_children).unwrap_or(expr)
     }
 }
 
@@ -451,21 +361,6 @@ pub(crate) fn list(
     let held = plan.expr_list(slice).to_vec();
     let rewritten: Vec<ExprRef> = held.iter().map(|&expr| child(plan, expr)).collect();
     (rewritten != held).then(|| plan.add_expr_list(&rewritten))
-}
-
-/// The same for a run of sort keys, of which a window call carries one.
-///
-/// Only the expression moves. The direction and the null placement belong to the key and not to
-/// what it sorts on, so a rewrite that replaced a column with another one leaves both alone.
-pub(crate) fn keys(
-    plan: &mut Plan,
-    slice: Slice,
-    child: &mut impl FnMut(&mut Plan, ExprRef) -> ExprRef,
-) -> Option<Slice> {
-    let held = plan.sort_key_list(slice).to_vec();
-    let rewritten: Vec<SortKey> =
-        held.iter().map(|key| SortKey { expr: child(plan, key.expr), ..*key }).collect();
-    (rewritten != held).then(|| plan.add_sort_keys(&rewritten))
 }
 
 /// Calls `found` for every column `expr` reads.
@@ -535,25 +430,59 @@ pub fn volatile(plan: &Plan, expr: ExprRef) -> bool {
 ///
 /// [`crate::plan::Aggregate`]: crate::plan::Aggregate
 pub(crate) fn elementwise(plan: &Plan, expr: ExprRef) -> bool {
-    match plan.expr(expr) {
-        Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
-        Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => true,
-        Expr::Aggregate { .. } | Expr::Window { .. } => false,
-        Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => elementwise(plan, input),
-        Expr::Compare { left, right, .. } => elementwise(plan, left) && elementwise(plan, right),
-        Expr::Conjunction { children, .. } | Expr::Function { args: children, .. } => {
-            all_elementwise(plan, children)
+    struct Visitor<'a> {
+        plan: &'a Plan,
+        result: bool,
+    }
+    impl BoundExprVisitor for Visitor<'_> {
+        fn visit_input(&mut self, _: &InputExpr) {
+            unreachable!("physical input slots cannot enter logical optimization");
         }
-        Expr::Case { arms, otherwise } => {
-            plan.arm_list(arms)
+        fn visit_column(&mut self, _: &ColumnExpr) {
+            self.result = true;
+        }
+        fn visit_constant(&mut self, _: &ConstantExpr) {
+            self.result = true;
+        }
+        fn visit_lambda_param(&mut self, _: &LambdaParamExpr) {
+            self.result = true;
+        }
+        fn visit_aggregate(&mut self, _: &AggregateExpr) {
+            self.result = false;
+        }
+        fn visit_window(&mut self, _: &WindowExpr) {
+            self.result = false;
+        }
+        fn visit_cast(&mut self, expr: &CastExpr) {
+            self.result = elementwise(self.plan, expr.input);
+        }
+        fn visit_lambda(&mut self, expr: &LambdaExpr) {
+            self.result = elementwise(self.plan, expr.body);
+        }
+        fn visit_compare(&mut self, expr: &CompareExpr) {
+            self.result = elementwise(self.plan, expr.left) && elementwise(self.plan, expr.right);
+        }
+        fn visit_conjunction(&mut self, expr: &ConjunctionExpr) {
+            self.result = all_elementwise(self.plan, expr.children);
+        }
+        fn visit_function(&mut self, expr: &FunctionExpr) {
+            self.result = all_elementwise(self.plan, expr.args);
+        }
+        fn visit_case(&mut self, expr: &CaseExpr) {
+            self.result = self
+                .plan
+                .arm_list(expr.arms)
                 .iter()
-                .all(|arm| elementwise(plan, arm.when) && elementwise(plan, arm.then))
-                && otherwise.is_none_or(|inner| elementwise(plan, inner))
+                .all(|arm| elementwise(self.plan, arm.when) && elementwise(self.plan, arm.then))
+                && expr.otherwise.is_none_or(|inner| elementwise(self.plan, inner));
         }
-        Expr::Extension(_) => {
-            !plan.expression(expr).is_aggregate(plan) && !plan.expression(expr).is_window(plan)
+        fn visit_extension(&mut self, expr: &dyn Expression) {
+            self.result = !expr.is_aggregate(self.plan) && !expr.is_window(self.plan);
         }
     }
+    let mut visitor = Visitor { plan, result: false };
+    plan.expression(expr).accept(&mut visitor);
+    visitor.result
 }
 
 /// Whether every expression in the run is elementwise.
@@ -572,29 +501,64 @@ fn all_elementwise(plan: &Plan, slice: Slice) -> bool {
 /// group and not across the input, and the difference between those two is not one this answer can
 /// carry, so it says the safe of the two.
 pub(crate) fn constant(plan: &Plan, expr: ExprRef) -> bool {
-    match plan.expr(expr) {
-        Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
-        Expr::Constant(_) => true,
-        Expr::Column(_) | Expr::Aggregate { .. } | Expr::Window { .. } => false,
+    struct Visitor<'a> {
+        plan: &'a Plan,
+        expr: ExprRef,
+        result: bool,
+    }
+    impl BoundExprVisitor for Visitor<'_> {
+        fn visit_input(&mut self, _: &InputExpr) {
+            unreachable!("physical input slots cannot enter logical optimization");
+        }
+        fn visit_constant(&mut self, _: &ConstantExpr) {
+            self.result = true;
+        }
+        fn visit_column(&mut self, _: &ColumnExpr) {
+            self.result = false;
+        }
+        fn visit_aggregate(&mut self, _: &AggregateExpr) {
+            self.result = false;
+        }
+        fn visit_window(&mut self, _: &WindowExpr) {
+            self.result = false;
+        }
         // A parameter is a value per element, and a lambda is not a value at all. Saying neither is
         // constant keeps a pass from folding one out of the call that gives it a meaning.
-        Expr::Lambda { .. } | Expr::LambdaParam(_) => false,
-        Expr::Cast { input, .. } => constant(plan, input),
-        Expr::Compare { left, right, .. } => constant(plan, left) && constant(plan, right),
-        Expr::Conjunction { children, .. } => all_constant(plan, children),
-        Expr::Function { name, args } => {
-            !plan.function_volatile(name)
-                && !volatile_function(plan.string(name))
-                && all_constant(plan, args)
+        fn visit_lambda(&mut self, _: &LambdaExpr) {
+            self.result = false;
         }
-        Expr::Case { arms, otherwise } => {
-            plan.arm_list(arms)
+        fn visit_lambda_param(&mut self, _: &LambdaParamExpr) {
+            self.result = false;
+        }
+        fn visit_cast(&mut self, expr: &CastExpr) {
+            self.result = constant(self.plan, expr.input);
+        }
+        fn visit_compare(&mut self, expr: &CompareExpr) {
+            self.result = constant(self.plan, expr.left) && constant(self.plan, expr.right);
+        }
+        fn visit_conjunction(&mut self, expr: &ConjunctionExpr) {
+            self.result = all_constant(self.plan, expr.children);
+        }
+        fn visit_function(&mut self, expr: &FunctionExpr) {
+            self.result = !self.plan.function_volatile(expr.name)
+                && !volatile_function(self.plan.string(expr.name))
+                && all_constant(self.plan, expr.args);
+        }
+        fn visit_case(&mut self, expr: &CaseExpr) {
+            self.result = self
+                .plan
+                .arm_list(expr.arms)
                 .iter()
-                .all(|arm| constant(plan, arm.when) && constant(plan, arm.then))
-                && otherwise.is_none_or(|inner| constant(plan, inner))
+                .all(|arm| constant(self.plan, arm.when) && constant(self.plan, arm.then))
+                && expr.otherwise.is_none_or(|inner| constant(self.plan, inner));
         }
-        Expr::Extension(_) => brew_expr::ExprAccess::is_constant(plan, expr),
+        fn visit_extension(&mut self, _: &dyn Expression) {
+            self.result = brew_expr::ExprAccess::is_constant(self.plan, self.expr);
+        }
     }
+    let mut visitor = Visitor { plan, expr, result: false };
+    plan.expression(expr).accept(&mut visitor);
+    visitor.result
 }
 
 /// Whether every expression in the run has the same value for every row.
@@ -639,72 +603,82 @@ fn alike(plan: &Plan, one: ExprRef, other: ExprRef, map: Map<'_>) -> bool {
     if plan.expr_type(one) != plan.expr_type(other) {
         return false;
     }
-    match (plan.expr(one), plan.expr(other)) {
-        (Expr::Column(left), Expr::Column(right)) => match map {
-            None => left == right,
-            Some(map) => map(right) == Some(left),
-        },
-        (Expr::Constant(left), Expr::Constant(right)) => {
-            plan.value(left).identical(plan.value(right))
-        }
-        (
-            Expr::Cast { input: left, try_cast: left_try },
-            Expr::Cast { input: right, try_cast: right_try },
-        ) => left_try == right_try && alike(plan, left, right, map),
-        (
-            Expr::Compare { op: left_op, left: left_one, right: left_other },
-            Expr::Compare { op: right_op, left: right_one, right: right_other },
-        ) => {
-            left_op == right_op
-                && alike(plan, left_one, right_one, map)
-                && alike(plan, left_other, right_other, map)
-        }
-        (
-            Expr::Conjunction { op: left_op, children: left },
-            Expr::Conjunction { op: right_op, children: right },
-        ) => left_op == right_op && same_list(plan, left, right, map),
-        (
-            Expr::Function { name: left_name, args: left },
-            Expr::Function { name: right_name, args: right },
-        ) => {
-            plan.string(left_name) == plan.string(right_name)
-                && same_list(plan, left, right, map)
-        }
-        (
-            Expr::Aggregate {
-                name: left_name,
-                args: left,
-                distinct: left_distinct,
-                filter: left_filter,
-            },
-            Expr::Aggregate {
-                name: right_name,
-                args: right,
-                distinct: right_distinct,
-                filter: right_filter,
-            },
-        ) => {
-            plan.string(left_name) == plan.string(right_name)
-                && left_distinct == right_distinct
-                && same_list(plan, left, right, map)
-                && same_option(plan, left_filter, right_filter, map)
-        }
-        (
-            Expr::Case { arms: left, otherwise: left_otherwise },
-            Expr::Case { arms: right, otherwise: right_otherwise },
-        ) => {
-            let (left, right) = (plan.arm_list(left).to_vec(), plan.arm_list(right).to_vec());
-            left.len() == right.len()
-                && left.iter().zip(&right).all(|(one, other)| {
-                    alike(plan, one.when, other.when, map) && alike(plan, one.then, other.then, map)
-                })
-                && same_option(plan, left_otherwise, right_otherwise, map)
-        }
-        (Expr::Extension(_), Expr::Extension(_)) if map.is_none() => {
-            plan.expression(one).equals(plan.expression(other), plan)
-        }
-        _ => false,
+    struct Visitor<'a> {
+        plan: &'a Plan,
+        other: ExprRef,
+        map: Map<'a>,
+        result: bool,
     }
+    impl BoundExprVisitor for Visitor<'_> {
+        fn visit_column(&mut self, left: &ColumnExpr) {
+            self.result = self.plan.expr_as::<ColumnExpr>(self.other).is_some_and(|right| {
+                match self.map {
+                    None => left.binding == right.binding,
+                    Some(map) => map(right.binding) == Some(left.binding),
+                }
+            });
+        }
+        fn visit_constant(&mut self, left: &ConstantExpr) {
+            self.result = self
+                .plan
+                .expr_as::<ConstantExpr>(self.other)
+                .is_some_and(|right| self.plan.value(left.value).identical(self.plan.value(right.value)));
+        }
+        fn visit_cast(&mut self, left: &CastExpr) {
+            self.result = self.plan.expr_as::<CastExpr>(self.other).is_some_and(|right| {
+                left.try_cast == right.try_cast && alike(self.plan, left.input, right.input, self.map)
+            });
+        }
+        fn visit_compare(&mut self, left: &CompareExpr) {
+            self.result = self.plan.expr_as::<CompareExpr>(self.other).is_some_and(|right| {
+                left.op == right.op
+                    && alike(self.plan, left.left, right.left, self.map)
+                    && alike(self.plan, left.right, right.right, self.map)
+            });
+        }
+        fn visit_conjunction(&mut self, left: &ConjunctionExpr) {
+            self.result = self.plan.expr_as::<ConjunctionExpr>(self.other).is_some_and(|right| {
+                left.op == right.op && same_list(self.plan, left.children, right.children, self.map)
+            });
+        }
+        fn visit_function(&mut self, left: &FunctionExpr) {
+            self.result = self.plan.expr_as::<FunctionExpr>(self.other).is_some_and(|right| {
+                self.plan.string(left.name) == self.plan.string(right.name)
+                    && same_list(self.plan, left.args, right.args, self.map)
+            });
+        }
+        fn visit_aggregate(&mut self, left: &AggregateExpr) {
+            self.result = self.plan.expr_as::<AggregateExpr>(self.other).is_some_and(|right| {
+                self.plan.string(left.name) == self.plan.string(right.name)
+                    && left.distinct == right.distinct
+                    && same_list(self.plan, left.args, right.args, self.map)
+                    && same_option(self.plan, left.filter, right.filter, self.map)
+            });
+        }
+        fn visit_case(&mut self, left: &CaseExpr) {
+            self.result = self.plan.expr_as::<CaseExpr>(self.other).is_some_and(|right| {
+                let (left_arms, right_arms) =
+                    (self.plan.arm_list(left.arms).to_vec(), self.plan.arm_list(right.arms).to_vec());
+                left_arms.len() == right_arms.len()
+                    && left_arms.iter().zip(&right_arms).all(|(l, r)| {
+                        alike(self.plan, l.when, r.when, self.map)
+                            && alike(self.plan, l.then, r.then, self.map)
+                    })
+                    && same_option(self.plan, left.otherwise, right.otherwise, self.map)
+            });
+        }
+        fn visit_input(&mut self, _: &InputExpr) {}
+        fn visit_window(&mut self, _: &WindowExpr) {}
+        fn visit_lambda(&mut self, _: &LambdaExpr) {}
+        fn visit_lambda_param(&mut self, _: &LambdaParamExpr) {}
+        fn visit_extension(&mut self, left: &dyn Expression) {
+            self.result =
+                self.map.is_none() && left.equals(self.plan.expression(self.other), self.plan);
+        }
+    }
+    let mut visitor = Visitor { plan, other, map, result: false };
+    plan.expression(one).accept(&mut visitor);
+    visitor.result
 }
 
 /// Whether two runs of expressions are the same run.
@@ -727,7 +701,7 @@ fn same_option(plan: &Plan, one: Option<ExprRef>, other: Option<ExprRef>, map: M
 mod tests {
     use crate::plan as logical;
 
-    use crate::plan::{Expr, ExprRef, Plan};
+    use crate::plan::{AggregateExpr, ExprRef, Plan};
 
     use super::{constant, elementwise, volatile};
 
@@ -792,7 +766,7 @@ mod tests {
             panic!("the root is not an aggregate");
         };
         let call = plan.expr_list(aggregates)[0];
-        assert!(matches!(plan.expr(call), Expr::Aggregate { .. }));
+        assert!(plan.is_expr::<AggregateExpr>(call));
         assert!(!elementwise(&plan, call));
         assert!(!constant(&plan, call));
     }

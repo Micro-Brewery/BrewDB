@@ -313,7 +313,7 @@ mod tests {
         Bound, BuildSide, JoinKind, SetOpKind, Share, WindowBound, WindowExclude, WindowFrame,
         WindowUnit,
     };
-    use brew_expr::{ColumnBinding, Expr};
+    use brew_expr::{ColumnBinding, ColumnExpr};
 
     /// A scan of two integer columns bound against `index`.
     fn scan(plan: &mut Plan, index: u32) -> u32 {
@@ -334,7 +334,10 @@ mod tests {
 
     /// A column reference of integer type.
     fn column(plan: &mut Plan, table: u32, position: u32) -> u32 {
-        plan.add_expr(Expr::Column(ColumnBinding::new(table, position)), LogicalType::Integer)
+        plan.add_expression(
+            ColumnExpr { binding: ColumnBinding::new(table, position) },
+            LogicalType::Integer,
+        )
     }
 
     /// What the root of a plan carries.

@@ -51,7 +51,7 @@ use crate::plan as logical;
 use std::collections::VecDeque;
 
 use brew_common::Result;
-use crate::plan::{BuildSide, Expr, JoinKind, NodeRef, Plan, Slice};
+use crate::plan::{BuildSide, ColumnExpr, JoinKind, NodeRef, Plan, Slice};
 
 use crate::optimizer::estimate::{self, Facts};
 use crate::optimizer::pass::{Context, Pass, top_down};
@@ -90,7 +90,7 @@ pub fn convert(plan: &mut Plan) {
         else {
             continue;
         };
-        let Expr::Column(tested) = plan.expr(predicate) else {
+        let Some(&ColumnExpr { binding: tested }) = plan.expr_as::<ColumnExpr>(predicate) else {
             continue;
         };
         // The marker is the last column the gathered side produces, which is what the operator
@@ -197,9 +197,9 @@ pub fn narrow(plan: &mut Plan) {
             continue;
         };
         let driving = produced(plan, left);
-        let grouped = plan.expr_list(groups).iter().all(|&group| match plan.expr(group) {
-            Expr::Column(binding) => driving.contains(binding.table),
-            _ => false,
+        let grouped = plan.expr_list(groups).iter().all(|&group| {
+            plan.expr_as::<ColumnExpr>(group)
+                .is_some_and(|col| driving.contains(col.binding.table))
         });
         if !grouped || parents(plan, input) != 1 || read_above(plan, right, node, input) {
             continue;

@@ -26,7 +26,7 @@ use brew_common::{Error, IdentifierCase, LogicalType, Result, Value};
 use brew_parser::ast;
 use brew_parser::{Ast, NONE};
 use brew_parser_duckdb::parse_ast_with_case;
-use crate::plan::{ColumnBinding, Expr, NodeRef};
+use crate::plan::{ColumnBinding, ColumnExpr, NodeRef};
 
 use crate::bind::binder::Binder;
 use crate::bind::scope::{Scope, Visible};
@@ -106,7 +106,7 @@ impl Binder<'_> {
         let mut names = Vec::with_capacity(below.len());
         let mut scope = Scope::empty();
         for (at, column) in below.columns.iter().enumerate() {
-            let read = self.add_expr(Expr::Column(column.binding), column.ty.clone());
+            let read = self.add_expression(ColumnExpr::new(column.binding), column.ty.clone());
             let ty = enums
                 .iter()
                 .find(|(name, _)| *name == column.name)

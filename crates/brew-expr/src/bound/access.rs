@@ -3,7 +3,7 @@
 use brew_common::{LogicalType, Span, Value};
 
 use super::{
-    Arm, BoundExpr, ColumnBinding, ColumnExpr, Expr, ExprRef, Expression, LambdaParamExpr, Slice,
+    Arm, BoundExpr, ColumnBinding, ColumnExpr, ExprRef, Expression, LambdaParamExpr, Slice,
     SortKey, StrRef, ValueRef,
 };
 
@@ -25,17 +25,22 @@ pub trait ExprAccess {
     #[must_use]
     fn as_access(&self) -> &dyn ExprAccess;
 
-    /// Lightweight [`Expr`] enum view of the expression at `reference`.
-    ///
-    /// Built-in nodes project directly to their enum variant; custom extensions project to
-    /// [`Expr::Extension`].
-    ///
-    /// # Panics
-    ///
-    /// If the reference is not in the arena.
+    /// Downcasts the expression at `reference` to concrete type `T`.
     #[must_use]
-    fn expr(&self, reference: ExprRef) -> Expr {
-        self.expression(reference).to_builtin().unwrap_or(Expr::Extension(reference))
+    fn expr_as<T: Expression>(&self, reference: ExprRef) -> Option<&T>
+    where
+        Self: Sized,
+    {
+        self.expression(reference).downcast_ref::<T>()
+    }
+
+    /// Returns whether the expression at `reference` has concrete type `T`.
+    #[must_use]
+    fn is_expr<T: Expression>(&self, reference: ExprRef) -> bool
+    where
+        Self: Sized,
+    {
+        self.expression(reference).is::<T>()
     }
 
     /// The type the expression at `reference` evaluates to.
@@ -146,10 +151,6 @@ pub trait ExprAccess {
 
     /// Calls `found` for every column one expression reads, with the reference that reads it.
     ///
-    /// The reference and not only the binding, because a caller that has to write one of these
-    /// columns down somewhere else needs its type and its span, and the plan records both per
-    /// expression rather than per binding.
-    ///
     /// # Panics
     ///
     /// If the reference is not in the arena.
@@ -166,10 +167,6 @@ pub trait ExprAccess {
 
     /// Calls `found` for every lambda parameter one expression reads.
     ///
-    /// The other half of [`Self::read_columns`], which leaves parameters out because no operator
-    /// has to keep them. Whatever runs a lambda's body does have to, since a body inside another
-    /// body reads the outer one's parameters the way it reads a column.
-    ///
     /// # Panics
     ///
     /// If the reference is not in the arena.
@@ -183,7 +180,7 @@ pub trait ExprAccess {
         self.for_each_operand(reference, &mut |operand| self.read_parameters(operand, found));
     }
 
-    /// Whether `reference` is a direct column reference (`Expr::Column`).
+    /// Whether `reference` is a direct column reference (`ColumnExpr`).
     #[must_use]
     fn is_column(&self, reference: ExprRef) -> bool {
         self.expression(reference).is::<ColumnExpr>()
@@ -228,5 +225,19 @@ pub trait ExprAccess {
             super::VisitControl::Continue
         });
         columns
+    }
+}
+
+impl dyn ExprAccess + '_ {
+    /// Downcasts the expression at `reference` to concrete type `T`.
+    #[must_use]
+    pub fn expr_as<T: Expression>(&self, reference: ExprRef) -> Option<&T> {
+        self.expression(reference).downcast_ref::<T>()
+    }
+
+    /// Returns whether the expression at `reference` has concrete type `T`.
+    #[must_use]
+    pub fn is_expr<T: Expression>(&self, reference: ExprRef) -> bool {
+        self.expression(reference).is::<T>()
     }
 }

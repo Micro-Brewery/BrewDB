@@ -14,7 +14,7 @@ use crate::plan as logical;
 use std::collections::HashMap;
 
 use brew_common::Result;
-use crate::plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan};
+use crate::plan::{ColumnBinding, ColumnExpr, ExprRef, NodeRef, Plan};
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::walk;
@@ -52,15 +52,14 @@ fn rewrite(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     let bases: HashMap<ColumnBinding, usize> = keys
         .iter()
         .enumerate()
-        .filter_map(|(position, &key)| match plan.expr(key) {
-            Expr::Column(binding) => Some((binding, position)),
-            _ => None,
+        .filter_map(|(position, &key)| {
+            plan.expr_as::<ColumnExpr>(key).map(|col| (col.binding, position))
         })
         .collect();
     let dependent: Vec<bool> = keys
         .iter()
         .map(|&key| {
-            if matches!(plan.expr(key), Expr::Column(_)) || walk::volatile(plan, key) {
+            if plan.is_expr::<ColumnExpr>(key) || walk::volatile(plan, key) {
                 return false;
             }
             let mut covered = true;
@@ -83,7 +82,7 @@ fn rewrite(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
 
     let mut base_outputs = HashMap::new();
     for (output, &key) in kept.iter().enumerate() {
-        if let Expr::Column(binding) = plan.expr(key) {
+        if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(key) {
             base_outputs.insert(binding, output);
         }
     }
@@ -113,7 +112,7 @@ fn column(plan: &mut Plan, table: u32, position: usize, source: ExprRef) -> Expr
     let position = u32::try_from(position).expect("an aggregate cannot have this many columns");
     let ty = plan.expr_type(source).clone();
     let span = plan.expr_span(source);
-    plan.add_expr_at(Expr::Column(ColumnBinding::new(table, position)), ty, span)
+    plan.add_expression_at(ColumnExpr::new(ColumnBinding::new(table, position)), ty, span)
 }
 
 fn replay(
@@ -122,7 +121,7 @@ fn replay(
     table: u32,
     outputs: &HashMap<ColumnBinding, usize>,
 ) -> ExprRef {
-    if let Expr::Column(binding) = plan.expr(expr) {
+    if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(expr) {
         return column(plan, table, outputs[&binding], expr);
     }
     walk::rebuild(plan, expr, &mut |plan, child| replay(plan, child, table, outputs))

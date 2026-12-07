@@ -1,13 +1,14 @@
-//! Unified expression traversal and arena-preserving rewriting.
+//! Unified expression traversal and arena-preserving polymorphic rewriting.
 //!
 //! Every compiler layer (binder, optimizer, physical planner) traverses and rewrites bound
-//! expressions over [`ExprAccess`] / [`ExprArena`]. Keeping one exhaustive traversal and one
-//! bottom-up rewriter here ensures new [`Expr`] variants cannot be silently missed in downstream
-//! crates, and guarantees unchanged subtrees perform zero arena allocations.
+//! expressions over [`ExprAccess`] / [`ExprArena`]. Both traversal and bottom-up rewriting are
+//! 100% polymorphic over [`Expression::for_each_child`] and [`Expression::with_new_children`],
+//! covering all built-in structs and custom extensions uniformly with zero enum switches and
+//! zero arena allocations for unchanged subtrees.
 
 use brew_common::Result;
 
-use super::{Arm, Expr, ExprAccess, ExprArena, ExprRef, Slice, SortKey};
+use super::{ExprAccess, ExprArena, ExprRef};
 
 /// Control flow returned by [`ExprVisitor`] hooks and [`visit_expr`] callbacks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +135,7 @@ pub trait ExprRewriter {
 
 /// Rewrites `root` in `arena`, preserving types, source spans, and bound function leases.
 ///
+/// Fully polymorphic over [`Expression::for_each_child`] and [`Expression::with_new_children`].
 /// When neither a descendant nor `rewriter` modifies any node, `root` is returned unchanged and
 /// zero entries are appended to `arena`.
 ///
@@ -153,219 +155,33 @@ pub fn rewrite_expr<R: ExprRewriter + ?Sized>(
         return Ok(replacement);
     }
 
-    let current = arena.expr(root);
-    let rebuilt = match current {
-        Expr::Column(_) | Expr::Input(_) | Expr::Constant(_) | Expr::LambdaParam(_) => root,
-        Expr::Cast { input, try_cast } => {
-            let next_input = rewrite_expr(arena, input, rewriter)?;
-            if next_input == input {
-                root
-            } else {
-                rebuild(arena, root, Expr::Cast { input: next_input, try_cast })
-            }
+    let mut orig_children = Vec::new();
+    arena.visit_operands(root, &mut |child| orig_children.push(child));
+    let rebuilt = if orig_children.is_empty() {
+        root
+    } else {
+        let mut next_children = Vec::with_capacity(orig_children.len());
+        let mut changed = false;
+        for &child in &orig_children {
+            let next = rewrite_expr(arena, child, rewriter)?;
+            changed |= next != child;
+            next_children.push(next);
         }
-        Expr::Lambda { table, params, body } => {
-            let next_body = rewrite_expr(arena, body, rewriter)?;
-            if next_body == body {
-                root
+        if !changed {
+            root
+        } else {
+            let cloned = arena.expression(root).clone_expression();
+            if let Some(updated) = cloned.with_new_children(arena, &next_children) {
+                let ty = arena.expr_type(root).clone();
+                let span = arena.expr_span(root);
+                arena.add_expression_at(updated, ty, span)
             } else {
-                rebuild(arena, root, Expr::Lambda { table, params, body: next_body })
-            }
-        }
-        Expr::Compare { op, left, right } => {
-            let next_left = rewrite_expr(arena, left, rewriter)?;
-            let next_right = rewrite_expr(arena, right, rewriter)?;
-            if next_left == left && next_right == right {
                 root
-            } else {
-                rebuild(arena, root, Expr::Compare { op, left: next_left, right: next_right })
-            }
-        }
-        Expr::Conjunction { op, children } => {
-            let (next_children, changed) = rewrite_expr_list(arena, children, rewriter)?;
-            if !changed {
-                root
-            } else {
-                rebuild(arena, root, Expr::Conjunction { op, children: next_children })
-            }
-        }
-        Expr::Function { name, args } => {
-            let (next_args, changed) = rewrite_expr_list(arena, args, rewriter)?;
-            if !changed {
-                root
-            } else {
-                rebuild(arena, root, Expr::Function { name, args: next_args })
-            }
-        }
-        Expr::Aggregate { name, args, distinct, filter } => {
-            let (next_args, args_changed) = rewrite_expr_list(arena, args, rewriter)?;
-            let next_filter = match filter {
-                Some(inner) => Some(rewrite_expr(arena, inner, rewriter)?),
-                None => None,
-            };
-            if !args_changed && next_filter == filter {
-                root
-            } else {
-                rebuild(
-                    arena,
-                    root,
-                    Expr::Aggregate { name, args: next_args, distinct, filter: next_filter },
-                )
-            }
-        }
-        Expr::Window { name, args, distinct, filter, ignore_nulls, order } => {
-            let (next_args, args_changed) = rewrite_expr_list(arena, args, rewriter)?;
-            let next_filter = match filter {
-                Some(inner) => Some(rewrite_expr(arena, inner, rewriter)?),
-                None => None,
-            };
-            let (next_order, order_changed) = rewrite_sort_key_list(arena, order, rewriter)?;
-            if !args_changed && next_filter == filter && !order_changed {
-                root
-            } else {
-                rebuild(
-                    arena,
-                    root,
-                    Expr::Window {
-                        name,
-                        args: next_args,
-                        distinct,
-                        filter: next_filter,
-                        ignore_nulls,
-                        order: next_order,
-                    },
-                )
-            }
-        }
-        Expr::Case { arms, otherwise } => {
-            let (next_arms, arms_changed) = rewrite_arm_list(arena, arms, rewriter)?;
-            let next_otherwise = match otherwise {
-                Some(inner) => Some(rewrite_expr(arena, inner, rewriter)?),
-                None => None,
-            };
-            if !arms_changed && next_otherwise == otherwise {
-                root
-            } else {
-                rebuild(
-                    arena,
-                    root,
-                    Expr::Case { arms: next_arms, otherwise: next_otherwise },
-                )
-            }
-        }
-        Expr::Extension(_) => {
-            let mut orig_children = Vec::new();
-            arena.visit_operands(root, &mut |child| orig_children.push(child));
-            let mut next_children = Vec::with_capacity(orig_children.len());
-            let mut changed = false;
-            for &child in &orig_children {
-                let next = rewrite_expr(arena, child, rewriter)?;
-                changed |= next != child;
-                next_children.push(next);
-            }
-            if !changed {
-                root
-            } else {
-                let cloned = arena.expression(root).clone_expression();
-                if let Some(updated) = cloned.with_new_children(arena, &next_children) {
-                    let ty = arena.expr_type(root).clone();
-                    let span = arena.expr_span(root);
-                    arena.add_expression_at(updated, ty, span)
-                } else {
-                    root
-                }
             }
         }
     };
 
     rewriter.post_rewrite(arena, rebuilt)
-}
-
-fn rebuild(arena: &mut ExprArena, original: ExprRef, expr: Expr) -> ExprRef {
-    let ty = arena.expr_type(original).clone();
-    let span = arena.expr_span(original);
-    arena.add_expr_at(expr, ty, span)
-}
-
-fn rewrite_expr_list<R: ExprRewriter + ?Sized>(
-    arena: &mut ExprArena,
-    slice: Slice,
-    rewriter: &mut R,
-) -> Result<(Slice, bool)> {
-    let len = slice.len as usize;
-    let mut rewritten: Option<Vec<ExprRef>> = None;
-    for index in 0..len {
-        let orig = arena.expr_list(slice)[index];
-        let next = rewrite_expr(arena, orig, rewriter)?;
-        if let Some(list) = &mut rewritten {
-            list.push(next);
-        } else if next != orig {
-            let mut list = Vec::with_capacity(len);
-            list.extend_from_slice(&arena.expr_list(slice)[..index]);
-            list.push(next);
-            rewritten = Some(list);
-        }
-    }
-    if let Some(list) = rewritten {
-        Ok((arena.add_expr_list(&list), true))
-    } else {
-        Ok((slice, false))
-    }
-}
-
-fn rewrite_sort_key_list<R: ExprRewriter + ?Sized>(
-    arena: &mut ExprArena,
-    slice: Slice,
-    rewriter: &mut R,
-) -> Result<(Slice, bool)> {
-    let len = slice.len as usize;
-    let mut rewritten: Option<Vec<SortKey>> = None;
-    for index in 0..len {
-        let orig = arena.sort_key_list(slice)[index];
-        let next_expr = rewrite_expr(arena, orig.expr, rewriter)?;
-        let next = SortKey { expr: next_expr, ..orig };
-        if let Some(list) = &mut rewritten {
-            list.push(next);
-        } else if next_expr != orig.expr {
-            let mut list = Vec::with_capacity(len);
-            list.extend_from_slice(&arena.sort_key_list(slice)[..index]);
-            list.push(next);
-            rewritten = Some(list);
-        }
-    }
-    if let Some(list) = rewritten {
-        Ok((arena.add_sort_keys(&list), true))
-    } else {
-        Ok((slice, false))
-    }
-}
-
-fn rewrite_arm_list<R: ExprRewriter + ?Sized>(
-    arena: &mut ExprArena,
-    slice: Slice,
-    rewriter: &mut R,
-) -> Result<(Slice, bool)> {
-    let len = slice.len as usize;
-    let mut rewritten: Option<Vec<Arm>> = None;
-    for index in 0..len {
-        let orig = arena.arm_list(slice)[index];
-        let next_when = rewrite_expr(arena, orig.when, rewriter)?;
-        let next_then = rewrite_expr(arena, orig.then, rewriter)?;
-        let next = Arm { when: next_when, then: next_then };
-        if let Some(list) = &mut rewritten {
-            list.push(next);
-        } else if next != orig {
-            let mut list = Vec::with_capacity(len);
-            list.extend_from_slice(&arena.arm_list(slice)[..index]);
-            list.push(next);
-            rewritten = Some(list);
-        }
-    }
-    if let Some(list) = rewritten {
-        Ok((arena.add_arms(&list), true))
-    } else {
-        Ok((slice, false))
-    }
 }
 
 #[cfg(test)]
@@ -376,7 +192,10 @@ mod tests {
     use brew_vector::Vector;
 
     use super::*;
-    use crate::bound::{ColumnBinding, CompareOp, ConjunctionOp};
+    use crate::bound::{
+        ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp,
+        FunctionExpr,
+    };
     use crate::function::{
         BoundFunction, FunctionDescriptor, FunctionRegistry, ScalarFunction, ScalarFunctionArgs,
         Volatility,
@@ -410,16 +229,17 @@ mod tests {
     #[test]
     fn walk_expr_respects_order_skip_and_stop() {
         let mut arena = ExprArena::default();
-        let c0 = arena.add_expr(Expr::Column(ColumnBinding::new(1, 0)), LogicalType::BigInt);
+        let c0 = arena.add_expression(ColumnExpr::new(ColumnBinding::new(1, 0)), LogicalType::BigInt);
         let k1 = arena.add_constant(Value::BigInt(1));
-        let cmp = arena.add_expr(
-            Expr::Compare { op: CompareOp::Equal, left: c0, right: k1 },
+        let cmp = arena.add_expression(
+            CompareExpr { op: CompareOp::Equal, left: c0, right: k1 },
             LogicalType::Boolean,
         );
-        let c1 = arena.add_expr(Expr::Column(ColumnBinding::new(1, 1)), LogicalType::Boolean);
+        let c1 =
+            arena.add_expression(ColumnExpr::new(ColumnBinding::new(1, 1)), LogicalType::Boolean);
         let children = arena.add_expr_list(&[cmp, c1]);
-        let conj = arena.add_expr(
-            Expr::Conjunction { op: ConjunctionOp::And, children },
+        let conj = arena.add_expression(
+            ConjunctionExpr { op: ConjunctionOp::And, children },
             LogicalType::Boolean,
         );
 
@@ -476,21 +296,21 @@ mod tests {
     fn rewrite_expr_is_zero_alloc_when_unchanged_and_preserves_metadata_when_changed() -> Result<()>
     {
         let mut arena = ExprArena::default();
-        let c0 = arena.add_expr_at(
-            Expr::Column(ColumnBinding::new(2, 0)),
+        let c0 = arena.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(2, 0)),
             LogicalType::BigInt,
             Span::new(1, 3),
         );
         let k5 = arena.add_constant(Value::BigInt(5));
         let fn_tok = arena.bind_function(bound_fn("my_fn", Volatility::Immutable, false));
         let args = arena.add_expr_list(&[c0]);
-        let call = arena.add_expr_at(
-            Expr::Function { name: fn_tok, args },
+        let call = arena.add_expression_at(
+            FunctionExpr { name: fn_tok, args },
             LogicalType::BigInt,
             Span::new(0, 10),
         );
-        let cmp = arena.add_expr_at(
-            Expr::Compare { op: CompareOp::Greater, left: call, right: k5 },
+        let cmp = arena.add_expression_at(
+            CompareExpr { op: CompareOp::Greater, left: call, right: k5 },
             LogicalType::Boolean,
             Span::new(0, 14),
         );
@@ -509,10 +329,10 @@ mod tests {
         }
         impl ExprRewriter for ReplaceColumn {
             fn post_rewrite(&mut self, arena: &mut ExprArena, expr: ExprRef) -> Result<ExprRef> {
-                if arena.expr(expr) == Expr::Column(self.from) {
+                if arena.expr_as::<ColumnExpr>(expr) == Some(&ColumnExpr::new(self.from)) {
                     let ty = arena.expr_type(expr).clone();
                     let span = arena.expr_span(expr);
-                    Ok(arena.add_expr_at(Expr::Column(self.to), ty, span))
+                    Ok(arena.add_expression_at(ColumnExpr::new(self.to), ty, span))
                 } else {
                     Ok(expr)
                 }
@@ -525,18 +345,16 @@ mod tests {
         assert_ne!(rewritten, cmp);
         assert_eq!(arena.expr_span(rewritten), Span::new(0, 14));
         assert_eq!(*arena.expr_type(rewritten), LogicalType::Boolean);
-        let Expr::Compare { left: new_call, right: new_right, .. } = arena.expr(rewritten) else {
-            panic!("expected compare");
-        };
+        let &CompareExpr { left: new_call, right: new_right, .. } =
+            arena.expr_as::<CompareExpr>(rewritten).expect("expected compare");
         assert_eq!(new_right, k5);
         assert_eq!(arena.expr_span(new_call), Span::new(0, 10));
-        let Expr::Function { name, args } = arena.expr(new_call) else {
-            panic!("expected function");
-        };
+        let &FunctionExpr { name, args } =
+            arena.expr_as::<FunctionExpr>(new_call).expect("expected function");
         assert_eq!(name, fn_tok);
         assert!(arena.function(name).is_some());
         let new_arg = arena.expr_list(args)[0];
-        assert_eq!(arena.expr(new_arg), Expr::Column(ColumnBinding::new(7, 3)));
+        assert_eq!(arena.expr_as::<ColumnExpr>(new_arg), Some(&ColumnExpr::new(ColumnBinding::new(7, 3))));
         arena.validate()?;
         Ok(())
     }
@@ -545,29 +363,33 @@ mod tests {
     fn access_helpers_detect_columns_constants_and_volatility() {
         let mut arena = ExprArena::default();
         let k1 = arena.add_constant(Value::BigInt(1));
-        let c0 = arena.add_expr(Expr::Column(ColumnBinding::new(1, 0)), LogicalType::BigInt);
-        let c1 = arena.add_expr(Expr::Column(ColumnBinding::new(1, 1)), LogicalType::BigInt);
+        let c0 = arena.add_expression(ColumnExpr::new(ColumnBinding::new(1, 0)), LogicalType::BigInt);
+        let c1 = arena.add_expression(ColumnExpr::new(ColumnBinding::new(1, 1)), LogicalType::BigInt);
 
         let pure_fn = arena.bind_function(bound_fn("pure_f", Volatility::Immutable, false));
         let rand_fn = arena.bind_function(bound_fn("rand_f", Volatility::Volatile, false));
 
         let args_const = arena.add_expr_list(&[k1]);
-        let pure_const =
-            arena.add_expr(Expr::Function { name: pure_fn, args: args_const }, LogicalType::BigInt);
-        let rand_const =
-            arena.add_expr(Expr::Function { name: rand_fn, args: args_const }, LogicalType::BigInt);
+        let pure_const = arena.add_expression(
+            FunctionExpr { name: pure_fn, args: args_const },
+            LogicalType::BigInt,
+        );
+        let rand_const = arena.add_expression(
+            FunctionExpr { name: rand_fn, args: args_const },
+            LogicalType::BigInt,
+        );
 
-        let cmp_cols = arena.add_expr(
-            Expr::Compare { op: CompareOp::Equal, left: c0, right: c1 },
+        let cmp_cols = arena.add_expression(
+            CompareExpr { op: CompareOp::Equal, left: c0, right: c1 },
             LogicalType::Boolean,
         );
-        let cmp_dup = arena.add_expr(
-            Expr::Compare { op: CompareOp::Equal, left: c0, right: c0 },
+        let cmp_dup = arena.add_expression(
+            CompareExpr { op: CompareOp::Equal, left: c0, right: c0 },
             LogicalType::Boolean,
         );
         let children = arena.add_expr_list(&[cmp_cols, cmp_dup]);
-        let conj = arena.add_expr(
-            Expr::Conjunction { op: ConjunctionOp::And, children },
+        let conj = arena.add_expression(
+            ConjunctionExpr { op: ConjunctionOp::And, children },
             LogicalType::Boolean,
         );
 

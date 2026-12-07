@@ -14,9 +14,9 @@ fn a_standalone_scalar_only_registry_keeps_builtin_aggregates() {
     )
     .expect("a partial function registry does not remove builtin aggregates");
     let aggregate = (0..plan.expr_count())
-        .find_map(|reference| match plan.expr(u32::try_from(reference).unwrap()) {
-            brew_logical_planner::Expr::Aggregate { name, .. } => Some(name),
-            _ => None,
+        .find_map(|reference| {
+            plan.expr_as::<brew_logical_planner::AggregateExpr>(u32::try_from(reference).unwrap())
+                .map(|agg| agg.name)
         })
         .expect("sum aggregate");
     assert_eq!(plan.string(aggregate), "sum");
@@ -41,16 +41,16 @@ fn group_and_window_calls_retain_the_selected_aggregate_definition() {
     let mut aggregates = 0;
     let mut windows = 0;
     for reference in 0..plan.expr_count() {
-        let name = match plan.expr(u32::try_from(reference).unwrap()) {
-            brew_logical_planner::Expr::Aggregate { name, .. } => {
-                aggregates += 1;
-                name
-            }
-            brew_logical_planner::Expr::Window { name, .. } => {
-                windows += 1;
-                name
-            }
-            _ => continue,
+        let reference = u32::try_from(reference).unwrap();
+        let name = if let Some(agg) = plan.expr_as::<brew_logical_planner::AggregateExpr>(reference)
+        {
+            aggregates += 1;
+            agg.name
+        } else if let Some(win) = plan.expr_as::<brew_logical_planner::WindowExpr>(reference) {
+            windows += 1;
+            win.name
+        } else {
+            continue;
         };
         let function = plan.function(name).expect("aggregate lease");
         assert_eq!(function.aggregate().unwrap().builtin_lowering(), Some(plan.string(name)));

@@ -21,7 +21,10 @@ use brew_common::Value;
 use crate::plan::plan::Plan;
 use crate::plan::types::{Bound, WindowBound, WindowExclude, WindowFrame, WindowUnit};
 use crate::plan::{ExprRef, NodeRef, Slice};
-use brew_expr::Expr;
+use brew_expr::{
+    AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, ConjunctionExpr,
+    ConstantExpr, Expression, FunctionExpr, InputExpr, LambdaExpr, LambdaParamExpr, WindowExpr,
+};
 
 /// Names that mean something in an expression, which a function of the same name has to be quoted
 /// to get past. The reader looks for these unquoted and only unquoted, so `"cast"(x)` is a call to
@@ -149,125 +152,154 @@ pub(crate) fn write_expr<W: Write + ?Sized>(
 }
 
 fn write_form<W: Write + ?Sized>(plan: &Plan, out: &mut W, expr: ExprRef) -> fmt::Result {
-    match plan.expr(expr) {
-        Expr::Column(binding) => write!(out, "#{}.{}", binding.table, binding.column),
-        Expr::Input(position) => write!(out, "$input.{position}"),
-        Expr::Constant(value) => write_value(out, plan.value(value)),
-        // A parameter is written apart from a column, since the two are bound differently and the
-        // reader has to rebuild the one that was printed.
-        Expr::LambdaParam(binding) => write!(out, "@{}.{}", binding.table, binding.column),
-        Expr::Lambda { table, params, body } => {
-            write!(out, "LAMBDA #{table}(")?;
-            for (position, &name) in plan.name_list(params).iter().enumerate() {
-                if position > 0 {
-                    out.write_str(", ")?;
+    struct FormWriter<'a, W: Write + ?Sized> {
+        plan: &'a Plan,
+        out: &'a mut W,
+        expr: ExprRef,
+        result: fmt::Result,
+    }
+    impl<W: Write + ?Sized> BoundExprVisitor for FormWriter<'_, W> {
+        fn visit_column(&mut self, node: &ColumnExpr) {
+            self.result = write!(self.out, "#{}.{}", node.binding.table, node.binding.column);
+        }
+        fn visit_input(&mut self, node: &InputExpr) {
+            self.result = write!(self.out, "$input.{}", node.index);
+        }
+        fn visit_constant(&mut self, node: &ConstantExpr) {
+            self.result = write_value(self.out, self.plan.value(node.value));
+        }
+        fn visit_cast(&mut self, node: &CastExpr) {
+            self.result = (|| {
+                self.out.write_str(if node.try_cast { "TRY_CAST(" } else { "CAST(" })?;
+                write_expr(self.plan, self.out, node.input)?;
+                self.out.write_char(')')
+            })();
+        }
+        fn visit_compare(&mut self, node: &CompareExpr) {
+            self.result = (|| {
+                self.out.write_char('(')?;
+                write_expr(self.plan, self.out, node.left)?;
+                write!(self.out, " {} ", node.op.symbol())?;
+                write_expr(self.plan, self.out, node.right)?;
+                self.out.write_char(')')
+            })();
+        }
+        fn visit_conjunction(&mut self, node: &ConjunctionExpr) {
+            self.result = (|| {
+                self.out.write_char('(')?;
+                for (position, &child) in self.plan.expr_list(node.children).iter().enumerate() {
+                    if position > 0 {
+                        write!(self.out, " {} ", node.op.keyword())?;
+                    }
+                    write_expr(self.plan, self.out, child)?;
                 }
-                write_identifier(out, plan.string(name))?;
-            }
-            out.write_str("): ")?;
-            write_expr(plan, out, body)
+                self.out.write_char(')')
+            })();
         }
-        Expr::Cast { input, try_cast } => {
-            out.write_str(if try_cast { "TRY_CAST(" } else { "CAST(" })?;
-            write_expr(plan, out, input)?;
-            out.write_char(')')
+        fn visit_function(&mut self, node: &FunctionExpr) {
+            self.result = (|| {
+                write_function_name(self.out, self.plan.function_name(node.name))?;
+                self.out.write_char('(')?;
+                write_arguments_of(self.plan, self.out, node.args)?;
+                self.out.write_char(')')
+            })();
         }
-        Expr::Compare { op, left, right } => {
-            out.write_char('(')?;
-            write_expr(plan, out, left)?;
-            write!(out, " {} ", op.symbol())?;
-            write_expr(plan, out, right)?;
-            out.write_char(')')
-        }
-        Expr::Conjunction { op, children } => {
-            out.write_char('(')?;
-            for (position, &child) in plan.expr_list(children).iter().enumerate() {
-                if position > 0 {
-                    write!(out, " {} ", op.keyword())?;
+        fn visit_aggregate(&mut self, node: &AggregateExpr) {
+            self.result = (|| {
+                write_function_name(self.out, self.plan.function_name(node.name))?;
+                self.out.write_char('(')?;
+                if node.distinct {
+                    self.out.write_str("DISTINCT ")?;
                 }
-                write_expr(plan, out, child)?;
-            }
-            out.write_char(')')
-        }
-        Expr::Function { name, args } => {
-            write_function_name(out, plan.function_name(name))?;
-            out.write_char('(')?;
-            write_arguments_of(plan, out, args)?;
-            out.write_char(')')
-        }
-        Expr::Aggregate { name, args, distinct, filter } => {
-            write_function_name(out, plan.function_name(name))?;
-            out.write_char('(')?;
-            if distinct {
-                out.write_str("DISTINCT ")?;
-            }
-            write_arguments_of(plan, out, args)?;
-            if let Some(filter) = filter {
-                // No leading space when there are no arguments, because `count_star( FILTER x)`
-                // has a space where an argument would go and reads as one that went missing.
-                if !plan.expr_list(args).is_empty() {
-                    out.write_char(' ')?;
+                write_arguments_of(self.plan, self.out, node.args)?;
+                if let Some(filter) = node.filter {
+                    if !self.plan.expr_list(node.args).is_empty() {
+                        self.out.write_char(' ')?;
+                    }
+                    self.out.write_str("FILTER ")?;
+                    write_expr(self.plan, self.out, filter)?;
                 }
-                out.write_str("FILTER ")?;
-                write_expr(plan, out, filter)?;
-            }
-            out.write_char(')')
+                self.out.write_char(')')
+            })();
         }
-        Expr::Window { name, args, distinct, filter, ignore_nulls, order } => {
-            write_function_name(out, plan.function_name(name))?;
-            out.write_char('(')?;
-            if distinct {
-                out.write_str("DISTINCT ")?;
-            }
-            write_arguments_of(plan, out, args)?;
-            // Each of the three modifiers takes a space in front of it only when something was
-            // written before it, so a call with nothing but one of them has no gap after the
-            // bracket. The order they go in is the order the reader below takes them in.
-            let mut written = !plan.expr_list(args).is_empty();
-            if !order.is_empty() {
-                if written {
-                    out.write_char(' ')?;
+        fn visit_window(&mut self, node: &WindowExpr) {
+            self.result = (|| {
+                write_function_name(self.out, self.plan.function_name(node.name))?;
+                self.out.write_char('(')?;
+                if node.distinct {
+                    self.out.write_str("DISTINCT ")?;
                 }
-                out.write_str("ORDER ")?;
-                write_sort_keys(plan, out, order)?;
-                written = true;
-            }
-            if let Some(filter) = filter {
-                if written {
-                    out.write_char(' ')?;
+                write_arguments_of(self.plan, self.out, node.args)?;
+                let mut written = !self.plan.expr_list(node.args).is_empty();
+                if !node.order.is_empty() {
+                    if written {
+                        self.out.write_char(' ')?;
+                    }
+                    self.out.write_str("ORDER ")?;
+                    write_sort_keys(self.plan, self.out, node.order)?;
+                    written = true;
                 }
-                out.write_str("FILTER ")?;
-                write_expr(plan, out, filter)?;
-                written = true;
-            }
-            if ignore_nulls {
-                if written {
-                    out.write_char(' ')?;
+                if let Some(filter) = node.filter {
+                    if written {
+                        self.out.write_char(' ')?;
+                    }
+                    self.out.write_str("FILTER ")?;
+                    write_expr(self.plan, self.out, filter)?;
+                    written = true;
                 }
-                out.write_str("IGNORE NULLS")?;
-            }
-            out.write_char(')')
+                if node.ignore_nulls {
+                    if written {
+                        self.out.write_char(' ')?;
+                    }
+                    self.out.write_str("IGNORE NULLS")?;
+                }
+                self.out.write_char(')')
+            })();
         }
-        Expr::Case { arms, otherwise } => {
-            out.write_str("CASE")?;
-            for arm in plan.arm_list(arms) {
-                out.write_str(" WHEN ")?;
-                write_expr(plan, out, arm.when)?;
-                out.write_str(" THEN ")?;
-                write_expr(plan, out, arm.then)?;
-            }
-            if let Some(otherwise) = otherwise {
-                out.write_str(" ELSE ")?;
-                write_expr(plan, out, otherwise)?;
-            }
-            out.write_str(" END")
+        fn visit_case(&mut self, node: &CaseExpr) {
+            self.result = (|| {
+                self.out.write_str("CASE")?;
+                for arm in self.plan.arm_list(node.arms) {
+                    self.out.write_str(" WHEN ")?;
+                    write_expr(self.plan, self.out, arm.when)?;
+                    self.out.write_str(" THEN ")?;
+                    write_expr(self.plan, self.out, arm.then)?;
+                }
+                if let Some(otherwise) = node.otherwise {
+                    self.out.write_str(" ELSE ")?;
+                    write_expr(self.plan, self.out, otherwise)?;
+                }
+                self.out.write_str(" END")
+            })();
         }
-        Expr::Extension(reference) => {
+        fn visit_lambda(&mut self, node: &LambdaExpr) {
+            self.result = (|| {
+                write!(self.out, "LAMBDA #{}(", node.table)?;
+                for (position, &name) in self.plan.name_list(node.params).iter().enumerate() {
+                    if position > 0 {
+                        self.out.write_str(", ")?;
+                    }
+                    write_identifier(self.out, self.plan.string(name))?;
+                }
+                self.out.write_str("): ")?;
+                write_expr(self.plan, self.out, node.body)
+            })();
+        }
+        fn visit_lambda_param(&mut self, node: &LambdaParamExpr) {
+            // A parameter is written apart from a column, since the two are bound differently and the
+            // reader has to rebuild the one that was printed.
+            self.result = write!(self.out, "@{}.{}", node.binding.table, node.binding.column);
+        }
+        fn visit_extension(&mut self, node: &dyn Expression) {
             let mut formatted = String::new();
-            plan.expression(reference).format_expr(plan, reference, &mut formatted)?;
-            out.write_str(&formatted)
+            self.result = node
+                .format_expr(self.plan, self.expr, &mut formatted)
+                .and_then(|()| self.out.write_str(&formatted));
         }
     }
+    let mut writer = FormWriter { plan, out, expr, result: Ok(()) };
+    plan.expression(expr).accept(&mut writer);
+    writer.result
 }
 
 pub(crate) fn write_window_frame<W: Write + ?Sized>(

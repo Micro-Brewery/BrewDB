@@ -43,7 +43,10 @@
 use brew_common::Result;
 use brew_common::rules::Rule;
 use crate::plan as logical;
-use crate::plan::{ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef, Plan};
+use crate::plan::{
+    ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ExprRef,
+    JoinKind, NodeRef, Plan,
+};
 
 use crate::optimizer::eliminate::indices;
 use crate::optimizer::estimate::{self, CARDINALITY, DISTINCT, Facts, KEPT_BY_A_CONDITION};
@@ -176,8 +179,10 @@ fn compared(
     condition: ExprRef,
     inside: &[u32],
 ) -> Option<(CompareOp, ColumnBinding, ColumnBinding)> {
-    let Expr::Compare { op, left, right } = plan.expr(condition) else { return None };
-    let (Expr::Column(left), Expr::Column(right)) = (plan.expr(left), plan.expr(right)) else {
+    let &CompareExpr { op, left, right } = plan.expr_as::<CompareExpr>(condition)?;
+    let (Some(&ColumnExpr { binding: left }), Some(&ColumnExpr { binding: right })) =
+        (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ColumnExpr>(right))
+    else {
         return None;
     };
     match (inside.contains(&left.table), inside.contains(&right.table)) {
@@ -216,8 +221,8 @@ fn filtered(plan: &Plan, at: NodeRef, stats: &Facts) -> Option<f64> {
             matched_relation.downcast_ref::<logical::Filter>().copied()
         {
             {
-                let conjuncts = match plan.expr(predicate) {
-                    Expr::Conjunction { op: ConjunctionOp::And, children } => {
+                let conjuncts = match plan.expr_as::<ConjunctionExpr>(predicate) {
+                    Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) => {
                         plan.expr_list(children).to_vec()
                     }
                     _ => vec![predicate],

@@ -85,7 +85,10 @@ use crate::plan as logical;
 use std::collections::HashMap;
 
 use brew_common::{LogicalType, Result, Value};
-use crate::plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan};
+use crate::plan::{
+    AggregateExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, FunctionExpr,
+    JoinKind, NodeRef, Plan,
+};
 
 use crate::optimizer::estimate::{self, Facts};
 use crate::optimizer::link::Linked;
@@ -216,7 +219,10 @@ fn split(plan: &mut Plan, at: NodeRef, stats: &Facts, links: &[Linked]) -> Optio
 
 /// Whether a call can be done in two stages and keep its name, its argument and its type.
 fn movable(plan: &Plan, call: ExprRef) -> bool {
-    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(call) else { return false };
+    let Some(&AggregateExpr { name, args, distinct, filter }) = plan.expr_as::<AggregateExpr>(call)
+    else {
+        return false;
+    };
     if distinct || filter.is_some() {
         return false;
     }
@@ -343,15 +349,14 @@ fn covers(
     else {
         return false;
     };
-    let column = |expr: ExprRef| match plan.expr(expr) {
-        Expr::Column(binding) => Some(binding),
-        _ => None,
-    };
+    let column = |expr: ExprRef| plan.expr_as::<ColumnExpr>(expr).map(|col| col.binding);
     let ours = |binding: ColumnBinding| kept.iter().any(|(found, _)| *found == binding);
     let theirs = |binding: ColumnBinding| other.iter().any(|(found, _)| *found == binding);
     let mut met = Vec::new();
     for &condition in plan.expr_list(conditions) {
-        let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
+        let Some(&CompareExpr { op: CompareOp::Equal, left, right }) =
+            plan.expr_as::<CompareExpr>(condition)
+        else {
             return false;
         };
         let (Some(left), Some(right)) = (column(left), column(right)) else { return false };
@@ -389,12 +394,16 @@ fn keyed(plan: &Plan, join: NodeRef, beside: NodeRef, keys: &[ExprRef], links: &
     let fields = plan.field_list(columns);
     let compared = |binding: ColumnBinding| {
         plan.expr_list(conditions).iter().any(|&condition| {
-            matches!(plan.expr(condition), Expr::Compare { op: CompareOp::Equal, left, right }
-                if [left, right].iter().any(|&side| plan.expr(side) == Expr::Column(binding)))
+            plan.expr_as::<CompareExpr>(condition).is_some_and(|cmp| {
+                cmp.op == CompareOp::Equal
+                    && [cmp.left, cmp.right]
+                        .iter()
+                        .any(|&side| plan.expr_as::<ColumnExpr>(side) == Some(&ColumnExpr::new(binding)))
+            })
         })
     };
     keys.iter().any(|&key| {
-        let Expr::Column(binding) = plan.expr(key) else { return false };
+        let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(key) else { return false };
         if binding.table != index {
             return false;
         }
@@ -425,13 +434,13 @@ fn rewrite(
     let staged = walk::fresh_index(plan);
     let column = |plan: &mut Plan, at: usize, ty: LogicalType| {
         let at = u32::try_from(at).expect("an aggregate with this many expressions cannot bind");
-        plan.add_expr(Expr::Column(ColumnBinding::new(staged, at)), ty)
+        plan.add_expression(ColumnExpr::new(ColumnBinding::new(staged, at)), ty)
     };
 
     let mut moved = HashMap::new();
     let mut groups = Vec::with_capacity(kept.len());
     for (at, (binding, ty)) in kept.iter().enumerate() {
-        groups.push(plan.add_expr(Expr::Column(*binding), ty.clone()));
+        groups.push(plan.add_expression(ColumnExpr::new(*binding), ty.clone()));
         moved.insert(*binding, ColumnBinding::new(staged, u32::try_from(at).unwrap_or(u32::MAX)));
     }
     let groups = plan.add_expr_list(&groups);
@@ -475,7 +484,9 @@ fn rewrite(
     let outer_keys: Vec<ExprRef> = keys.iter().map(|&key| rebind(plan, key, &moved)).collect();
     let mut outer_calls = Vec::with_capacity(calls.len());
     for (at, &call) in calls.iter().enumerate() {
-        let Expr::Aggregate { name, .. } = plan.expr(call) else { continue };
+        let Some(&AggregateExpr { name, .. }) = plan.expr_as::<AggregateExpr>(call) else {
+            continue;
+        };
         let ty = plan.expr_type(call).clone();
         let span = plan.expr_span(call);
         let mut arg = column(plan, kept.len() + at, ty.clone());
@@ -487,16 +498,16 @@ fn rewrite(
         if let Some(nothing) = nothing.filter(|_| padded) {
             let nothing = plan.add_constant(Value::BigInt(nothing));
             let args = plan.add_expr_list(&[arg, nothing]);
-            let coalesce = Expr::Function { name: plan.intern("coalesce"), args };
-            arg = plan.add_expr_at(coalesce, ty.clone(), span);
+            let coalesce = FunctionExpr { name: plan.intern("coalesce"), args };
+            arg = plan.add_expression_at(coalesce, ty.clone(), span);
         }
         if alone {
             outer_calls.push(arg);
             continue;
         }
         let args = plan.add_expr_list(&[arg]);
-        let total = Expr::Aggregate { name, args, distinct: false, filter: None };
-        outer_calls.push(plan.add_expr_at(total, ty, span));
+        let total = AggregateExpr { name, args, distinct: false, filter: None };
+        outer_calls.push(plan.add_expression_at(total, ty, span));
     }
     if alone {
         let exprs: Vec<ExprRef> = outer_keys.into_iter().chain(outer_calls).collect();
@@ -517,12 +528,12 @@ pub(crate) fn rebind(
     expr: ExprRef,
     moved: &HashMap<ColumnBinding, ColumnBinding>,
 ) -> ExprRef {
-    if let Expr::Column(binding) = plan.expr(expr) {
+    if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(expr) {
         return match moved.get(&binding) {
             Some(&to) => {
                 let ty = plan.expr_type(expr).clone();
                 let span = plan.expr_span(expr);
-                plan.add_expr_at(Expr::Column(to), ty, span)
+                plan.add_expression_at(ColumnExpr::new(to), ty, span)
             }
             None => expr,
         };

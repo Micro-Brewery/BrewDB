@@ -67,7 +67,9 @@ use std::collections::HashMap;
 use brew_common::rules::Rule;
 use brew_common::{LogicalType, Result};
 use brew_functions::signature;
-use crate::plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan, Slice};
+use crate::plan::{
+    AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, ExprRef, FunctionExpr, NodeRef, Plan, Slice,
+};
 
 use crate::optimizer::eager::rebind;
 use crate::optimizer::estimate::{self, Facts};
@@ -135,7 +137,7 @@ fn split(plan: &mut Plan, at: NodeRef, stats: &Facts, free: bool) -> Option<Node
     }
     let keys = plan.expr_list(groups).to_vec();
     let column = only_column(plan, &keys)?;
-    if keys.iter().all(|&key| plan.expr(key) == Expr::Column(column)) {
+    if keys.iter().all(|&key| plan.expr_as::<ColumnExpr>(key) == Some(&ColumnExpr::new(column))) {
         return None;
     }
     let (_, column_ty) =
@@ -198,7 +200,7 @@ fn partial(
     never_null: &dyn Fn(&Plan, ExprRef) -> bool,
     partials: &mut Vec<ExprRef>,
 ) -> Option<Split> {
-    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(call) else { return None };
+    let &AggregateExpr { name, args, distinct, filter } = plan.expr_as::<AggregateExpr>(call)?;
     if distinct || filter.is_some() {
         return None;
     }
@@ -217,7 +219,11 @@ fn partial(
             partials.push(call);
             Some(Split::Counted(at))
         }
-        ("min" | "max", [arg]) if plan.expr(*arg) == Expr::Column(column) => Some(Split::Key),
+        ("min" | "max", [arg])
+            if plan.expr_as::<ColumnExpr>(*arg) == Some(&ColumnExpr::new(column)) =>
+        {
+            Some(Split::Key)
+        }
         ("min" | "max", [_]) => {
             partials.push(call);
             Some(Split::Again(at))
@@ -237,33 +243,33 @@ fn partial(
             }
             let summed = signature::resolve("sum", std::slice::from_ref(&ty)).ok()?.returns;
             let only = plan.add_expr_list(&[*arg]);
-            let sum = Expr::Aggregate {
+            let sum = AggregateExpr {
                 name: plan.intern("sum"),
                 args: only,
                 distinct: false,
                 filter: None,
             };
-            partials.push(plan.add_expr_at(sum, summed, span));
+            partials.push(plan.add_expression_at(sum, summed, span));
             if never_null(plan, *arg) {
                 let count = rows(plan, partials).unwrap_or_else(|| {
-                    let count = Expr::Aggregate {
+                    let count = AggregateExpr {
                         name: plan.intern("count_star"),
                         args: Slice::EMPTY,
                         distinct: false,
                         filter: None,
                     };
-                    partials.push(plan.add_expr_at(count, LogicalType::BigInt, span));
+                    partials.push(plan.add_expression_at(count, LogicalType::BigInt, span));
                     at + 1
                 });
                 return Some(Split::Mean(at, count));
             }
-            let count = Expr::Aggregate {
+            let count = AggregateExpr {
                 name: plan.intern("count"),
                 args: only,
                 distinct: false,
                 filter: None,
             };
-            partials.push(plan.add_expr_at(count, LogicalType::BigInt, span));
+            partials.push(plan.add_expression_at(count, LogicalType::BigInt, span));
             Some(Split::Mean(at, at + 1))
         }
         _ => None,
@@ -273,8 +279,12 @@ fn partial(
 /// Where a `count(*)` is among the partials, if one is.
 fn rows(plan: &Plan, partials: &[ExprRef]) -> Option<usize> {
     partials.iter().position(|&partial| {
-        matches!(plan.expr(partial), Expr::Aggregate { name, args, distinct: false, filter: None }
-            if plan.string(name) == "count_star" && plan.expr_list(args).is_empty())
+        plan.expr_as::<AggregateExpr>(partial).is_some_and(|agg| {
+            !agg.distinct
+                && agg.filter.is_none()
+                && plan.string(agg.name) == "count_star"
+                && plan.expr_list(agg.args).is_empty()
+        })
     })
 }
 
@@ -292,7 +302,7 @@ fn rewrite(
     splits: &[Split],
 ) -> NodeRef {
     let below = walk::fresh_index(plan);
-    let key = plan.add_expr(Expr::Column(column), column_ty.clone());
+    let key = plan.add_expression(ColumnExpr::new(column), column_ty.clone());
     let groups = plan.add_expr_list(&[key]);
     let aggregates = plan.add_expr_list(partials);
     let inner = plan.add_node(logical::Aggregate { input, index: below, groups, aggregates });
@@ -301,7 +311,7 @@ fn rewrite(
 
     let read = |plan: &mut Plan, at: usize, ty: LogicalType| {
         let at = u32::try_from(at).expect("an aggregate with this many expressions cannot bind");
-        plan.add_expr(Expr::Column(ColumnBinding::new(below, at)), ty)
+        plan.add_expression(ColumnExpr::new(ColumnBinding::new(below, at)), ty)
     };
     let moved = HashMap::from([(column, ColumnBinding::new(below, 0))]);
     let outer_keys: Vec<ExprRef> = keys.iter().map(|&key| rebind(plan, key, &moved)).collect();
@@ -315,13 +325,16 @@ fn rewrite(
     let mut counted: HashMap<usize, usize> = HashMap::new();
     let total = |plan: &mut Plan, name: &str, arg: ExprRef, ty: LogicalType, span| {
         let args = plan.add_expr_list(&[arg]);
-        let call = Expr::Aggregate { name: plan.intern(name), args, distinct: false, filter: None };
-        plan.add_expr_at(call, ty, span)
+        let call =
+            AggregateExpr { name: plan.intern(name), args, distinct: false, filter: None };
+        plan.add_expression_at(call, ty, span)
     };
     for (&call, &split) in calls.iter().zip(splits) {
         let ty = plan.expr_type(call).clone();
         let span = plan.expr_span(call);
-        let Expr::Aggregate { name, .. } = plan.expr(call) else { continue };
+        let Some(&AggregateExpr { name, .. }) = plan.expr_as::<AggregateExpr>(call) else {
+            continue;
+        };
         let name = plan.string(name).to_owned();
         match split {
             Split::Key => {
@@ -372,7 +385,7 @@ fn rewrite(
 
     let out = |plan: &mut Plan, at: usize, ty: LogicalType| {
         let at = u32::try_from(at).expect("an aggregate with this many expressions cannot bind");
-        plan.add_expr(Expr::Column(ColumnBinding::new(above, at)), ty)
+        plan.add_expression(ColumnExpr::new(ColumnBinding::new(above, at)), ty)
     };
     let mut exprs = Vec::with_capacity(keys.len() + calls.len());
     for (at, &key) in keys.iter().enumerate() {
@@ -388,19 +401,19 @@ fn rewrite(
                 let summed = plan.expr_type(outer_calls[sum]).clone();
                 let total = out(plan, keys.len() + sum, summed);
                 let seen = out(plan, keys.len() + count, LogicalType::BigInt);
-                let total = plan.add_expr_at(
-                    Expr::Cast { input: total, try_cast: false },
+                let total = plan.add_expression_at(
+                    CastExpr { input: total, try_cast: false },
                     LogicalType::Double,
                     span,
                 );
-                let seen = plan.add_expr_at(
-                    Expr::Cast { input: seen, try_cast: false },
+                let seen = plan.add_expression_at(
+                    CastExpr { input: seen, try_cast: false },
                     LogicalType::Double,
                     span,
                 );
                 let args = plan.add_expr_list(&[total, seen]);
-                let divided = Expr::Function { name: plan.intern("/"), args };
-                exprs.push(plan.add_expr_at(divided, ty, span));
+                let divided = FunctionExpr { name: plan.intern("/"), args };
+                exprs.push(plan.add_expression_at(divided, ty, span));
             }
         }
     }

@@ -124,7 +124,7 @@
 
 use brew_common::PhysicalType;
 use crate::plan as logical;
-use crate::plan::{BuildSide, ColumnBinding, Expr, JoinKind, NodeRef, Plan};
+use crate::plan::{BuildSide, ColumnBinding, ColumnExpr, JoinKind, NodeRef, Plan};
 
 use brew_common::Result;
 
@@ -254,9 +254,9 @@ fn width(plan: &Plan, node: NodeRef) -> Option<u64> {
             .iter()
             .map(|&expr| {
                 let header = plan.expr_type(expr).physical().size() as u64;
-                match plan.expr(expr) {
-                    Expr::Column(binding) => header + spilled(plan, binding),
-                    _ => header,
+                match plan.expr_as::<ColumnExpr>(expr) {
+                    Some(&ColumnExpr { binding }) => header + spilled(plan, binding),
+                    None => header,
                 }
             })
             .sum()

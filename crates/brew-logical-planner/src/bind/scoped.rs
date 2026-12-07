@@ -1,7 +1,7 @@
 //! Binding adapters hand explicit services to the owning function definition.
 use crate::bind::binder::Binder;
 use brew_common::{Error, LogicalType, Result};
-use crate::plan::{Expr, ExprRef};
+use crate::plan::{ExprRef, FunctionExpr};
 use std::sync::Arc;
 impl Binder<'_> {
     /// Bind the aggregate owner after SQL casts, literal typing and ordering/export decoration.
@@ -81,6 +81,6 @@ impl Binder<'_> {
             .ok_or_else(|| Error::internal(format!("no scoped implementation for {name}")))?;
         let name = self.plan_mut().bind_function(selected);
         let args = self.plan_mut().add_expr_list(arguments);
-        Ok(self.add_expr(Expr::Function { name, args }, returns))
+        Ok(self.add_expression(FunctionExpr { name, args }, returns))
     }
 }

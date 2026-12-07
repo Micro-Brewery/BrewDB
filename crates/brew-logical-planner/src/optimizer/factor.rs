@@ -66,7 +66,9 @@ use std::collections::HashMap;
 
 use brew_common::{LogicalType, Result, Span};
 use brew_functions::signature;
-use crate::plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan};
+use crate::plan::{
+    AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, ExprRef, FunctionExpr, NodeRef, Plan,
+};
 
 use crate::optimizer::eager::rebind;
 use crate::optimizer::estimate::{self, Facts};
@@ -171,7 +173,7 @@ fn split(plan: &mut Plan, at: NodeRef, stats: &Facts) -> Option<NodeRef> {
     let mut keyed = Vec::new();
     let mut groups_below: u64 = 1;
     for &key in &keys {
-        let Expr::Column(binding) = plan.expr(key) else { return None };
+        let binding = plan.expr_as::<ColumnExpr>(key)?.binding;
         let &distinct = estimate::stated(plan, binding, stats).value()?;
         groups_below = groups_below.checked_mul(distinct.max(1))?;
         keyed.push(binding);
@@ -186,9 +188,7 @@ fn split(plan: &mut Plan, at: NodeRef, stats: &Facts) -> Option<NodeRef> {
     let mut sums: Vec<Option<Factors>> = Vec::with_capacity(calls.len());
     for &call in &calls {
         sums.push(None);
-        let Expr::Aggregate { name, args, distinct, filter } = plan.expr(call) else {
-            return None;
-        };
+        let &AggregateExpr { name, args, distinct, filter } = plan.expr_as::<AggregateExpr>(call)?;
         if distinct || filter.is_some() {
             return None;
         }
@@ -257,10 +257,7 @@ fn split(plan: &mut Plan, at: NodeRef, stats: &Facts) -> Option<NodeRef> {
 
 /// The name of the aggregate call `expr` is.
 fn aggregate_name(plan: &Plan, expr: ExprRef) -> Option<&str> {
-    match plan.expr(expr) {
-        Expr::Aggregate { name, .. } => Some(plan.string(name)),
-        _ => None,
-    }
+    plan.expr_as::<AggregateExpr>(expr).map(|agg| plan.string(agg.name))
 }
 
 /// Whether a sum over `ty` adds exactly, which is integers and decimals.
@@ -279,7 +276,7 @@ fn narrow(ty: &LogicalType) -> bool {
 
 /// The factors of a product, a nested `*` taken apart.
 fn flatten(plan: &Plan, expr: ExprRef, into: &mut Vec<ExprRef>) {
-    if let Expr::Function { name, args } = plan.expr(expr)
+    if let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(expr)
         && plan.string(name) == "*"
         && let [left, right] = *plan.expr_list(args)
     {
@@ -294,7 +291,7 @@ fn flatten(plan: &Plan, expr: ExprRef, into: &mut Vec<ExprRef>) {
 /// widened at the same scale. `sum(p)` and `sum(CAST(p AS DECIMAL(18,2)))` are the same total and
 /// the binder writes the second inside a product, so taking the cast off lets the two share one.
 fn uncast(plan: &Plan, mut expr: ExprRef) -> ExprRef {
-    while let Expr::Cast { input, try_cast: false } = plan.expr(expr) {
+    while let Some(&CastExpr { input, try_cast: false }) = plan.expr_as::<CastExpr>(expr) {
         let keeps = match (plan.expr_type(input), plan.expr_type(expr)) {
             (
                 LogicalType::Decimal { width: one, scale: held },
@@ -344,7 +341,9 @@ fn keep(
         None => (Vec::new(), LogicalType::BigInt),
     };
     for (at, &held) in partials.iter().enumerate() {
-        let Expr::Aggregate { name: held_name, args: held_args, .. } = plan.expr(held) else {
+        let Some(&AggregateExpr { name: held_name, args: held_args, .. }) =
+            plan.expr_as::<AggregateExpr>(held)
+        else {
             continue;
         };
         let held_args = plan.expr_list(held_args).to_vec();
@@ -357,8 +356,8 @@ fn keep(
     }
     let list = plan.add_expr_list(&args);
     let call =
-        Expr::Aggregate { name: plan.intern(name), args: list, distinct: false, filter: None };
-    partials.push(plan.add_expr_at(call, ty, span));
+        AggregateExpr { name: plan.intern(name), args: list, distinct: false, filter: None };
+    partials.push(plan.add_expression_at(call, ty, span));
     Some(partials.len() - 1)
 }
 
@@ -389,7 +388,7 @@ fn apply(
     let right = fromkey::cast(plan, right, into_right, span);
     let args = plan.add_expr_list(&[left, right]);
     let name = plan.intern(name);
-    Some(plan.add_expr_at(Expr::Function { name, args }, resolved.returns, span))
+    Some(plan.add_expression_at(FunctionExpr { name, args }, resolved.returns, span))
 }
 
 /// Adds what `call` needs from the grouping below to `partials`, and says how the call is answered
@@ -402,7 +401,7 @@ fn partial(
     factored: &[ColumnBinding],
     partials: &mut Vec<ExprRef>,
 ) -> Option<Split> {
-    let Expr::Aggregate { name, args, .. } = plan.expr(call) else { return None };
+    let &AggregateExpr { name, args, .. } = plan.expr_as::<AggregateExpr>(call)?;
     let args = plan.expr_list(args).to_vec();
     let returns = plan.expr_type(call).clone();
     let span = plan.expr_span(call);
@@ -491,17 +490,17 @@ fn rewrite(
     let mut inner_keys = keys.to_vec();
     for binding in factored {
         let ty = types.get(binding)?.clone();
-        inner_keys.push(plan.add_expr(Expr::Column(*binding), ty));
+        inner_keys.push(plan.add_expression(ColumnExpr::new(*binding), ty));
     }
     let width = inner_keys.len();
     let read = |plan: &mut Plan, at: usize, ty: LogicalType| {
         let at = u32::try_from(at).expect("an aggregate with this many expressions cannot bind");
-        plan.add_expr(Expr::Column(ColumnBinding::new(below, at)), ty)
+        plan.add_expression(ColumnExpr::new(ColumnBinding::new(below, at)), ty)
     };
     // Every column the keys and the small factors read, pointed at where the grouping below puts it.
     let mut moved = HashMap::new();
     for (at, &key) in inner_keys.iter().enumerate() {
-        if let Expr::Column(binding) = plan.expr(key) {
+        if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(key) {
             moved.insert(binding, ColumnBinding::new(below, u32::try_from(at).ok()?));
         }
     }
@@ -516,8 +515,9 @@ fn rewrite(
     let mut outer_calls = Vec::new();
     let total = |plan: &mut Plan, name: &str, arg: ExprRef, ty: LogicalType, span| {
         let args = plan.add_expr_list(&[arg]);
-        let call = Expr::Aggregate { name: plan.intern(name), args, distinct: false, filter: None };
-        plan.add_expr_at(call, ty, span)
+        let call =
+            AggregateExpr { name: plan.intern(name), args, distinct: false, filter: None };
+        plan.add_expression_at(call, ty, span)
     };
     // The argument of the sum above for a total, and the type that sum answers in.
     let summed = |plan: &mut Plan, of: Total, span| -> Option<(ExprRef, LogicalType)> {
@@ -538,7 +538,7 @@ fn rewrite(
     for (&call, &split) in calls.iter().zip(splits) {
         let ty = plan.expr_type(call).clone();
         let span = plan.expr_span(call);
-        let Expr::Aggregate { name, .. } = plan.expr(call) else { return None };
+        let &AggregateExpr { name, .. } = plan.expr_as::<AggregateExpr>(call)?;
         let name = plan.string(name).to_owned();
         match split {
             Split::Sum(of) => {
@@ -586,7 +586,7 @@ fn rewrite(
 
     let out = |plan: &mut Plan, at: usize, ty: LogicalType| {
         let at = u32::try_from(at).expect("an aggregate with this many expressions cannot bind");
-        plan.add_expr(Expr::Column(ColumnBinding::new(above, at)), ty)
+        plan.add_expression(ColumnExpr::new(ColumnBinding::new(above, at)), ty)
     };
     let mut exprs = Vec::with_capacity(keys.len() + calls.len());
     for (at, &key) in keys.iter().enumerate() {
@@ -604,7 +604,7 @@ fn rewrite(
                 let count = out(plan, keys.len() + count, LogicalType::BigInt);
                 let args = plan.add_expr_list(&[total, count]);
                 let name = plan.intern("__brew_mean");
-                exprs.push(plan.add_expr_at(Expr::Function { name, args }, ty, span));
+                exprs.push(plan.add_expression_at(FunctionExpr { name, args }, ty, span));
             }
         }
     }

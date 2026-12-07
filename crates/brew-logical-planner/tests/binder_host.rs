@@ -14,7 +14,7 @@ use brew_expr::datasource::{
 use brew_expr::table_function::{
     TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
 };
-use brew_expr::{ExprAccess, ExprArena, ExprRef, Expression, ExpressionClass};
+use brew_expr::{ExprAccess, ExprArena, ExprRef, Expression};
 use brew_logical_planner::bind::{
     BindDispatchContext, BindRequest, BinderHost, Bound, DefaultBinderHost, ExprBindContext,
     ExprBinderRule, Parameters, StatementBinder, new_expr_dispatcher, new_statement_dispatcher,
@@ -207,10 +207,6 @@ struct CustomBonusBoundExpr {
 }
 
 impl Expression for CustomBonusBoundExpr {
-    fn expression_class(&self) -> ExpressionClass {
-        ExpressionClass::Extension
-    }
-
     fn kind_name(&self) -> &'static str {
         "custom_bonus"
     }

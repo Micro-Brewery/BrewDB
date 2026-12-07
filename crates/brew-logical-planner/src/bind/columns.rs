@@ -14,7 +14,7 @@
 use brew_common::{Error, JoinColumns, LogicalType, Result, Value};
 use brew_parser::ast::{self, Ast};
 use brew_parser::{NONE, deparse};
-use crate::plan::{ConjunctionOp, Expr, ExprRef};
+use crate::plan::{ColumnExpr, ConjunctionExpr, ConjunctionOp, ExprRef};
 use brew_functions::regex::Regex;
 
 use crate::bind::binder::Binder;
@@ -552,8 +552,8 @@ impl Binder<'_> {
         for next in parts {
             let next = self.as_boolean(ast, expr, next, "WHERE")?;
             let children = self.plan_mut().add_expr_list(&[predicate, next]);
-            let conjunction = Expr::Conjunction { op: ConjunctionOp::And, children };
-            predicate = self.add_expr(conjunction, LogicalType::Boolean);
+            let conjunction = ConjunctionExpr { op: ConjunctionOp::And, children };
+            predicate = self.add_expression(conjunction, LogicalType::Boolean);
         }
         Ok(predicate)
     }
@@ -587,7 +587,10 @@ impl Binder<'_> {
                 let mut bound = Vec::new();
                 for picked in self.star_columns(ast, expr, input)? {
                     bound.push(if picked.replacement == NONE {
-                        self.add_expr(Expr::Column(picked.column.binding), picked.column.ty)
+                        self.add_expression(
+                            ColumnExpr::new(picked.column.binding),
+                            picked.column.ty,
+                        )
                     } else {
                         self.bind_expr(ast, picked.replacement, input)?
                     });
@@ -709,7 +712,7 @@ impl Binder<'_> {
                 self.bind_expr(ast, picked.replacement, scope)
             }
             Some(picked) => {
-                Ok(self.add_expr(Expr::Column(picked.column.binding), picked.column.ty))
+                Ok(self.add_expression(ColumnExpr::new(picked.column.binding), picked.column.ty))
             }
             None => Err(Error::binder("STAR expression is not supported here")),
         }

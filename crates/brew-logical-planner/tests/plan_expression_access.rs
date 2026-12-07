@@ -1,7 +1,7 @@
 //! Plan adapters preserve prepared parameter tracking through the shared expression contract.
 
 use brew_common::{LogicalType, Value};
-use brew_expr::{Expr, ExprAccess};
+use brew_expr::{ConstantExpr, ExprAccess};
 use brew_logical_planner::Plan;
 
 #[test]
@@ -9,7 +9,7 @@ fn validation_preserves_rebinding_but_generic_constant_reads_invalidate_it() {
     let mut plan = Plan::new();
     plan.watch_parameters();
     let slot = plan.add_parameter("$1", Value::BigInt(7));
-    let parameter = plan.add_expr(Expr::Constant(slot), LogicalType::BigInt);
+    let parameter = plan.add_expression(ConstantExpr { value: slot }, LogicalType::BigInt);
     let literal = plan.add_constant(Value::BigInt(7));
     plan.validate().unwrap();
     let mut folded = plan.clone();

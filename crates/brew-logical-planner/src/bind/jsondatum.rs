@@ -11,7 +11,7 @@
 
 use brew_common::{Error, LogicalType, Result, SqlState, Value};
 use brew_functions::kernels::pgjsonbuild::{ARRAY, LEAF, RECORD, TIME};
-use crate::plan::{ColumnBinding, Expr, ExprRef};
+use crate::plan::{ColumnBinding, ExprRef, FunctionExpr, LambdaExpr, LambdaParamExpr};
 
 use crate::bind::binder::Binder;
 use crate::bind::pgcalls::exact_oid;
@@ -28,13 +28,19 @@ impl Binder<'_> {
                 let name = self.plan_mut().intern("x");
                 let params = self.plan_mut().add_name_list(&[name]);
                 let element = (**element).clone();
-                let value = self.add_expr(Expr::LambdaParam(ColumnBinding::new(table, 0)), element);
+                let value = self.add_expression(
+                    LambdaParamExpr::new(ColumnBinding::new(table, 0)),
+                    element,
+                );
                 let body = self.json_datum(value)?;
-                let lambda = self.add_expr(Expr::Lambda { table, params, body }, LogicalType::Json);
+                let lambda = self.add_expression(
+                    LambdaExpr { table, params, body },
+                    LogicalType::Json,
+                );
                 let args = self.plan_mut().add_expr_list(&[expr, lambda]);
                 let transform = self.plan_mut().intern(crate::bind::lambda::TRANSFORM);
                 let texts = LogicalType::List(Box::new(LogicalType::Json));
-                let texts = self.add_expr(Expr::Function { name: transform, args }, texts);
+                let texts = self.add_expression(FunctionExpr { name: transform, args }, texts);
                 return Ok(self.json_kernel(ARRAY, &[texts]));
             }
             LogicalType::Struct(fields) => {
@@ -96,6 +102,6 @@ impl Binder<'_> {
     fn json_kernel(&mut self, name: &str, args: &[ExprRef]) -> ExprRef {
         let name = self.plan_mut().intern(name);
         let args = self.plan_mut().add_expr_list(args);
-        self.add_expr(Expr::Function { name, args }, LogicalType::Json)
+        self.add_expression(FunctionExpr { name, args }, LogicalType::Json)
     }
 }

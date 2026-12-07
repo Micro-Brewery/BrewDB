@@ -7,7 +7,7 @@
 //! and as a `BIGINT` position that counts from one.
 //!
 //! The parameters are bound as the columns of a table index of their own, which is what the pin
-//! does too, and a body reads them with [`Expr::LambdaParam`]. Everything else in the body is bound
+//! does too, and a body reads them with [`LambdaParamExpr`]. Everything else in the body is bound
 //! the ordinary way against the scope the call was written in, so an outer column is captured and
 //! is one value per row, while the parameters are one value per element. An aggregate or a window
 //! in the body is computed over the rows, and its arguments are bound with the parameters hidden,
@@ -17,7 +17,7 @@
 use brew_common::{Error, LogicalType, Result};
 use brew_parser::Ast;
 use brew_parser::ast::{self, BinaryOp};
-use crate::plan::{ColumnBinding, Expr, ExprRef};
+use crate::plan::{ColumnBinding, ExprRef, FunctionExpr, LambdaExpr, LambdaParamExpr};
 
 use crate::bind::binder::Binder;
 use crate::bind::scope::Scope;
@@ -115,7 +115,7 @@ impl Binder<'_> {
             let at = frame.names.iter().position(|name| brew_catalog::same_name(name, word))?;
             Some((ColumnBinding::new(frame.table, at as u32), frame.types[at].clone()))
         })?;
-        Some(self.add_expr(Expr::LambdaParam(binding), ty))
+        Some(self.add_expression(LambdaParamExpr::new(binding), ty))
     }
 
     /// Binds a call to `list_transform`, `list_filter`, `list_reduce` or `invoke`, by any of their
@@ -198,13 +198,13 @@ impl Binder<'_> {
             (body, returns, None)
         };
         let body_type = self.plan().expr_type(body).clone();
-        let lambda = self.add_expr(Expr::Lambda { table, params, body }, body_type);
+        let lambda = self.add_expression(LambdaExpr { table, params, body }, body_type);
         let args = match initial {
             Some(initial) => self.plan_mut().add_expr_list(&[list, lambda, initial]),
             None => self.plan_mut().add_expr_list(&[list, lambda]),
         };
         let name = self.plan_mut().intern(recorded);
-        Ok(self.add_expr(Expr::Function { name, args }, returns))
+        Ok(self.add_expression(FunctionExpr { name, args }, returns))
     }
 
     /// Binds a call to `invoke`, which runs its lambda once per row over the arguments after it.
@@ -265,11 +265,11 @@ impl Binder<'_> {
         let body = self.bind_lambda_body(ast, body, scope, table, &names, types)?;
         self.arrow_allowed(arrow)?;
         let returns = self.plan().expr_type(body).clone();
-        let lambda = self.add_expr(Expr::Lambda { table, params, body }, returns.clone());
+        let lambda = self.add_expression(LambdaExpr { table, params, body }, returns.clone());
         args.insert(0, lambda);
         let args = self.plan_mut().add_expr_list(&args);
         let name = self.plan_mut().intern(INVOKE);
-        Ok(self.add_expr(Expr::Function { name, args }, returns))
+        Ok(self.add_expression(FunctionExpr { name, args }, returns))
     }
 
     /// Binds a lambda's body with its parameters in scope as `types`.

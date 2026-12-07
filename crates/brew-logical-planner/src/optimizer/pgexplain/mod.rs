@@ -31,8 +31,10 @@ use brew_pgtypes::keywords::quote_identifier;
 use brew_pgtypes::{OutputSettings, oid, pg_type};
 use crate::plan::explain::{Options, Serialize};
 use crate::plan::{
-    Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef,
-    Plan, SetOpKind, Shape, SortKey, WindowBound, WindowExclude, WindowFrame, WindowUnit,
+    AggregateExpr, Bound, BoundExprVisitor, BuildSide, CaseExpr, CastExpr, ColumnBinding,
+    ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef,
+    Expression, FunctionExpr, InputExpr, JoinKind, LambdaExpr, LambdaParamExpr, NodeRef, Plan,
+    SetOpKind, Shape, SortKey, WindowBound, WindowExclude, WindowExpr, WindowFrame, WindowUnit,
 };
 
 use self::deparse::{Deparse, Names, function_name};
@@ -155,7 +157,7 @@ impl Explain<'_> {
             if options.memory {
                 let used = (self.plan.node_count()
                     * size_of::<Box<dyn crate::plan::LogicalOperator>>()
-                    + self.plan.expr_count() * size_of::<Expr>()) as u64;
+                    + self.plan.expr_count() * size_of::<Box<dyn Expression>>()) as u64;
                 let allocated = used.div_ceil(8192).max(1) * 8192;
                 memory(&mut w, kilobytes(used), kilobytes(allocated));
             }
@@ -703,7 +705,8 @@ impl Builder<'_> {
     /// The sort is stable, so quals of the same cost stay in the order they were written.
     fn qual(&self, prefix: bool, own: Option<u32>, predicate: ExprRef) -> String {
         let deparse = self.deparse(prefix, own);
-        let Expr::Conjunction { op: ConjunctionOp::And, children } = self.plan.expr(predicate)
+        let Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) =
+            self.plan.expr_as::<ConjunctionExpr>(predicate)
         else {
             return deparse.expr(predicate);
         };
@@ -810,7 +813,7 @@ impl Builder<'_> {
             return shown;
         };
         let list = self.plan.expr_list(exprs);
-        let plain = list.iter().all(|&expr| matches!(self.plan.expr(expr), Expr::Column(_)));
+        let plain = list.iter().all(|&expr| self.plan.is_expr::<ColumnExpr>(expr));
         if !shown.projects && !plain {
             shown = self.result_over(shown);
         }
@@ -1416,13 +1419,16 @@ impl Builder<'_> {
     /// The rows of `generate_series(start, stop[, step])` over integer constants.
     #[expect(clippy::cast_precision_loss, reason = "an estimate")]
     fn series(&self, args: &[ExprRef]) -> Option<f64> {
-        let integer = |at: ExprRef| match self.plan.expr(at) {
-            Expr::Constant(value) => self.plan.value(value).as_i64(),
-            Expr::Cast { input, .. } => match self.plan.expr(input) {
-                Expr::Constant(value) => self.plan.value(value).as_i64(),
-                _ => None,
-            },
-            _ => None,
+        let integer = |at: ExprRef| {
+            if let Some(constant) = self.plan.expr_as::<ConstantExpr>(at) {
+                self.plan.value(constant.value).as_i64()
+            } else if let Some(cast) = self.plan.expr_as::<CastExpr>(at) {
+                self.plan
+                    .expr_as::<ConstantExpr>(cast.input)
+                    .and_then(|c| self.plan.value(c.value).as_i64())
+            } else {
+                None
+            }
         };
         let (start, stop, step) = match *args {
             [start, stop] => (integer(start)?, integer(stop)?, 1),
@@ -1607,8 +1613,9 @@ impl Builder<'_> {
         let calls = self.plan.expr_list(expressions);
         let counts = !calls.is_empty()
             && calls.iter().all(|&call| {
-                matches!(self.plan.expr(call), Expr::Window { name, .. }
-                    if counting.contains(&function_name(self.plan.string(name))))
+                self.plan
+                    .expr_as::<WindowExpr>(call)
+                    .is_some_and(|w| counting.contains(&function_name(self.plan.string(w.name))))
             });
         let frame = match counts {
             true => WindowFrame {
@@ -1801,7 +1808,9 @@ impl Builder<'_> {
         outer: &HashSet<u32>,
         inner: &HashSet<u32>,
     ) -> Option<(ExprRef, ExprRef)> {
-        let Expr::Compare { op: CompareOp::Equal, left, right } = self.plan.expr(condition) else {
+        let Some(&CompareExpr { op: CompareOp::Equal, left, right }) =
+            self.plan.expr_as::<CompareExpr>(condition)
+        else {
             return None;
         };
         let reads = |at: ExprRef| {
@@ -1943,26 +1952,27 @@ impl Builder<'_> {
 
     /// The operators an expression runs, each of which costs `cpu_operator_cost` a row.
     fn operators(&self, at: ExprRef) -> f64 {
-        let own = match self.plan.expr(at) {
+        let own = if let Some(cast) = self.plan.expr_as::<CastExpr>(at) {
             // `eval_const_expressions` folds a cast of a constant before anything is costed.
-            Expr::Cast { input, .. } if matches!(self.plan.expr(input), Expr::Constant(_)) => {
+            if self.plan.is_expr::<ConstantExpr>(cast.input) {
                 return 0.0;
             }
+            1.0
+        } else if let Some(&CompareExpr { op, right, .. }) = self.plan.expr_as::<CompareExpr>(at) {
             // `IS NULL` is a `NullTest` and `IS TRUE` a `BooleanTest`, which cost nothing.
-            Expr::Compare {
-                op: CompareOp::DistinctFrom | CompareOp::NotDistinctFrom,
-                right,
-                ..
-            } if matches!(
-                self.plan.expr(right),
-                Expr::Constant(value)
-                    if matches!(self.plan.value(value), Value::Null | Value::Boolean(_))
-            ) =>
+            if matches!(op, CompareOp::DistinctFrom | CompareOp::NotDistinctFrom)
+                && self.plan.expr_as::<ConstantExpr>(right).is_some_and(|c| {
+                    matches!(self.plan.value(c.value), Value::Null | Value::Boolean(_))
+                })
             {
                 0.0
+            } else {
+                1.0
             }
-            Expr::Compare { .. } | Expr::Function { .. } | Expr::Cast { .. } => 1.0,
-            _ => 0.0,
+        } else if self.plan.is_expr::<FunctionExpr>(at) {
+            1.0
+        } else {
+            0.0
         };
         let mut count = own;
         self.plan.for_each_operand(at, &mut |operand| count += self.operators(operand));
@@ -1974,22 +1984,30 @@ impl Builder<'_> {
     fn selectivity(&self, at: ExprRef) -> f64 {
         const DEFAULT_EQ_SEL: f64 = 0.005;
         const DEFAULT_INEQ_SEL: f64 = 1.0 / 3.0;
-        match self.plan.expr(at) {
-            Expr::Conjunction { op: ConjunctionOp::And, children } => self
-                .plan
-                .expr_list(children)
-                .iter()
-                .map(|&child| self.selectivity(child))
-                .product(),
-            Expr::Conjunction { op: ConjunctionOp::Or, children } => {
-                self.plan.expr_list(children).iter().fold(0.0, |kept, &child| {
-                    let more = self.selectivity(child);
-                    kept + more - kept * more
-                })
+        struct Visitor<'a, 'b> {
+            builder: &'a Builder<'b>,
+            result: f64,
+        }
+        impl BoundExprVisitor for Visitor<'_, '_> {
+            fn visit_conjunction(&mut self, expr: &ConjunctionExpr) {
+                let children = self.builder.plan.expr_list(expr.children);
+                self.result = match expr.op {
+                    ConjunctionOp::And => {
+                        children.iter().map(|&child| self.builder.selectivity(child)).product()
+                    }
+                    ConjunctionOp::Or => children.iter().fold(0.0, |kept, &child| {
+                        let more = self.builder.selectivity(child);
+                        kept + more - kept * more
+                    }),
+                };
             }
-            Expr::Compare { op, right, .. } => {
-                let null = matches!(self.plan.expr(right), Expr::Constant(value) if self.plan.value(value).is_null());
-                match op {
+            fn visit_compare(&mut self, expr: &CompareExpr) {
+                let null = self
+                    .builder
+                    .plan
+                    .expr_as::<ConstantExpr>(expr.right)
+                    .is_some_and(|c| self.builder.plan.value(c.value).is_null());
+                self.result = match expr.op {
                     CompareOp::Equal => DEFAULT_EQ_SEL,
                     CompareOp::NotEqual => 1.0 - DEFAULT_EQ_SEL,
                     CompareOp::NotDistinctFrom if null => DEFAULT_EQ_SEL,
@@ -1997,21 +2015,37 @@ impl Builder<'_> {
                     CompareOp::NotDistinctFrom => DEFAULT_EQ_SEL,
                     CompareOp::DistinctFrom => 1.0 - DEFAULT_EQ_SEL,
                     _ => DEFAULT_INEQ_SEL,
+                };
+            }
+            fn visit_function(&mut self, expr: &FunctionExpr) {
+                if self.builder.plan.string(expr.name) == "not" {
+                    self.result = match self.builder.plan.expr_list(expr.args) {
+                        [operand] => 1.0 - self.builder.selectivity(*operand),
+                        _ => DEFAULT_INEQ_SEL,
+                    };
                 }
             }
-            Expr::Function { name, args } if self.plan.string(name) == "not" => {
-                match self.plan.expr_list(args) {
-                    [operand] => 1.0 - self.selectivity(*operand),
-                    _ => DEFAULT_INEQ_SEL,
-                }
+            fn visit_constant(&mut self, expr: &ConstantExpr) {
+                self.result = match self.builder.plan.value(expr.value) {
+                    Value::Boolean(true) => 1.0,
+                    _ => 0.0,
+                };
             }
-            Expr::Constant(value) => match self.plan.value(value) {
-                Value::Boolean(true) => 1.0,
-                _ => 0.0,
-            },
-            Expr::Column(_) => 0.5,
-            _ => DEFAULT_INEQ_SEL,
+            fn visit_column(&mut self, _: &ColumnExpr) {
+                self.result = 0.5;
+            }
+            fn visit_input(&mut self, _: &InputExpr) {}
+            fn visit_cast(&mut self, _: &CastExpr) {}
+            fn visit_aggregate(&mut self, _: &AggregateExpr) {}
+            fn visit_window(&mut self, _: &WindowExpr) {}
+            fn visit_case(&mut self, _: &CaseExpr) {}
+            fn visit_lambda(&mut self, _: &LambdaExpr) {}
+            fn visit_lambda_param(&mut self, _: &LambdaParamExpr) {}
+            fn visit_extension(&mut self, _: &dyn Expression) {}
         }
+        let mut visitor = Visitor { builder: self, result: DEFAULT_INEQ_SEL };
+        self.plan.expression(at).accept(&mut visitor);
+        visitor.result
     }
 
     /// `ExplainNode`, for one node and the nodes under it.

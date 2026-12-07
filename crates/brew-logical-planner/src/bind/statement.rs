@@ -36,7 +36,7 @@ use brew_parser::statement::{
 use brew_parser::{NONE, deparse};
 use brew_parser_duckdb::parse_ast;
 use crate::plan as logical;
-use crate::plan::{Arm, Expr, ExprRef, Plan, SortKey};
+use crate::plan::{Arm, CaseExpr, ColumnExpr, ConstantExpr, ExprRef, FunctionExpr, Plan, SortKey};
 
 use crate::bind::binder::{Binder, missing_relation};
 use crate::bind::parameters::{BindingContext, Parameters, Placeholders};
@@ -645,7 +645,7 @@ pub fn bind_statement(ast: &Ast, catalog: &Catalog) -> Result<Bound> {
 ///
 /// This is the prepared statement path. The statement is parsed once and bound once per set of
 /// values, so a parameter is a constant by the time the plan exists and everything after the binder
-/// sees an ordinary query. That is why there is no parameter in `crate::plan::Expr`.
+/// sees an ordinary query. That is why there is no parameter in `crate::plan::Expression`.
 ///
 /// # Errors
 ///
@@ -3269,9 +3269,11 @@ fn create_typed_index(
             )));
         }
         types.push(ty);
-        let bare = match binder.plan_mut().expr(value) {
-            Expr::Column(binding) => scope.columns.iter().position(|held| held.binding == binding),
-            _ => None,
+        let bare = match binder.plan().expr_as::<ColumnExpr>(value) {
+            Some(&ColumnExpr { binding }) => {
+                scope.columns.iter().position(|held| held.binding == binding)
+            }
+            None => None,
         };
         if let Some(at) = bare {
             columns.push(at);
@@ -3377,7 +3379,7 @@ fn table_rewrite(
         binder.bind_catalog_table(ast, name, name.table.clone(), ast::Slice::default())?;
     let mut out = Vec::with_capacity(scope.columns.len() + 1);
     for column in &scope.columns {
-        let expr = binder.plan_mut().add_expr(Expr::Column(column.binding), column.ty.clone());
+        let expr = binder.plan_mut().add_expression(ColumnExpr::new(column.binding), column.ty.clone());
         out.push((expr, column.name.clone()));
     }
     change(&mut binder, &scope, &mut out)?;
@@ -3832,7 +3834,8 @@ fn call(
     for argument in ast.target_list(args) {
         let mut binder = Binder::with_context(catalog, parameters, session);
         let bound = binder.bind_setting_value(ast, argument.expr)?;
-        let value = if let Expr::Constant(value) = binder.plan().expr(bound) {
+        let value =
+            if let Some(&ConstantExpr { value }) = binder.plan().expr_as::<ConstantExpr>(bound) {
             binder.plan().value(value).clone()
         } else if let Some(value) = crate::bind::fold::value_with_lambdas(binder.plan(), bound)? {
             value
@@ -3882,7 +3885,7 @@ fn setting(
         }
         // The pin evaluates the value when it binds, so `MAP {'operator_casing': 'upper'}` and
         // `1 + 1` are as good as a literal.
-        if let Expr::Constant(value) = binder.plan().expr(bound) {
+        if let Some(&ConstantExpr { value }) = binder.plan().expr_as::<ConstantExpr>(bound) {
             Some(binder.plan().value(value).clone())
         } else if let Some(value) = crate::bind::fold::value_with_lambdas(binder.plan(), bound)? {
             Some(value)
@@ -3907,7 +3910,7 @@ fn attach(
     let mut binder = Binder::with_context(catalog, parameters, session);
     let mut constant = |expr: ast::ExprRef, what: &str| -> Result<Value> {
         let bound = binder.bind_setting_value(ast, expr)?;
-        let Expr::Constant(value) = binder.plan().expr(bound) else {
+        let Some(&ConstantExpr { value }) = binder.plan().expr_as::<ConstantExpr>(bound) else {
             return Err(Error::not_implemented(format!("{what} of ATTACH that is not a constant")));
         };
         Ok(binder.plan().value(value).clone())
@@ -3964,7 +3967,8 @@ fn clustered(
             continue;
         };
         let source = &scope.columns[from];
-        let expr = binder.plan_mut().add_expr(Expr::Column(source.binding), source.ty.clone());
+        let expr =
+            binder.plan_mut().add_expression(ColumnExpr::new(source.binding), source.ty.clone());
         // Cast to the column's own type before bucketing, since the source of a load is a file
         // whose date column can arrive as a timestamp and `date_trunc` gives back the type it was
         // handed. Sorting on a different type than the column stores would still be an order, but
@@ -4062,11 +4066,12 @@ fn bucketed(
         return expr;
     }
     let unit = binder.plan_mut().add_value(Value::Varchar(width.to_string().to_lowercase()));
-    let unit = binder.plan_mut().add_expr(Expr::Constant(unit), LogicalType::Varchar);
+    let unit =
+        binder.plan_mut().add_expression(ConstantExpr::new(unit), LogicalType::Varchar);
     let args = binder.plan_mut().add_expr_list(&[unit, expr]);
     let name = binder.plan_mut().intern("date_trunc");
     let ty = fields[column as usize].ty.clone();
-    binder.plan_mut().add_expr(Expr::Function { name, args }, ty)
+    binder.plan_mut().add_expression(FunctionExpr { name, args }, ty)
 }
 
 /// The table that an `INSERT`, an `UPDATE`, a `DELETE` or a `TRUNCATE` writes. A missing one is
@@ -4272,7 +4277,7 @@ fn insert(
             Some(from) => {
                 let column = &scope.columns[from];
                 let expr =
-                    binder.plan_mut().add_expr(Expr::Column(column.binding), column.ty.clone());
+                    binder.plan_mut().add_expression(ColumnExpr::new(column.binding), column.ty.clone());
                 let expr = binder.checked_cast_to(expr, &field.ty, false)?;
                 binder.stored(expr, target.declared_type(at))?
             }
@@ -4375,7 +4380,7 @@ fn generate(
         let name = binder.add_constant(Value::Varchar(column));
         let args = binder.plan_mut().add_expr_list(&[value, name]);
         let function = binder.plan_mut().intern(crate::plan::GENERATED);
-        let value = binder.add_expr(Expr::Function { name: function, args }, ty);
+        let value = binder.add_expression(FunctionExpr { name: function, args }, ty);
         let mut exprs = Vec::with_capacity(width);
         let mut names = Vec::with_capacity(width);
         for (place, ty) in types.iter().enumerate() {
@@ -4383,7 +4388,7 @@ fn generate(
                 value
             } else {
                 let binding = crate::plan::ColumnBinding::new(index, place as u32);
-                binder.plan_mut().add_expr(Expr::Column(binding), ty.clone())
+                binder.plan_mut().add_expression(ColumnExpr::new(binding), ty.clone())
             });
             let name = fields.get(place).map_or("changed", |field| field.name.as_str());
             names.push(binder.plan_mut().intern(name));
@@ -4447,7 +4452,7 @@ fn regenerate(
             .iter()
             .find(|column| !column.hidden && same_name(&column.name, &field.name))
             .ok_or_else(|| Error::internal("a table column its own scan does not have"))?;
-        exprs.push(binder.plan_mut().add_expr(Expr::Column(column.binding), column.ty.clone()));
+        exprs.push(binder.plan_mut().add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
         names.push(binder.plan_mut().intern(&field.name));
     }
     let exprs = binder.plan_mut().add_expr_list(&exprs);
@@ -4611,7 +4616,7 @@ fn bind_conflict(
                     continue;
                 }
                 let expr =
-                    binder.plan_mut().add_expr(Expr::Column(column.binding), column.ty.clone());
+                    binder.plan_mut().add_expression(ColumnExpr::new(column.binding), column.ty.clone());
                 exprs.push(binder.checked_cast_to(expr, &ty, false)?);
                 names.push(binder.plan_mut().intern(&column.name));
             }
@@ -4843,7 +4848,7 @@ fn change(
     picked_first(&mut binder, root, width, scope.len());
     let column = |binder: &mut Binder<'_>, at: usize| {
         let column = &scope.columns[at];
-        binder.plan_mut().add_expr(Expr::Column(column.binding), column.ty.clone())
+        binder.plan_mut().add_expression(ColumnExpr::new(column.binding), column.ty.clone())
     };
     let hit = column(&mut binder, width);
     let hit = binder.checked_cast_to(hit, &LogicalType::Boolean, false)?;
@@ -4874,7 +4879,9 @@ fn change(
         let arms = binder.plan_mut().add_arms(&[Arm { when: hit, then }]);
         let null = binder.add_constant(Value::Null);
         let otherwise = Some(binder.checked_cast_to(null, &field.ty, false)?);
-        exprs.push(binder.plan_mut().add_expr(Expr::Case { arms, otherwise }, field.ty.clone()));
+        exprs.push(
+            binder.plan_mut().add_expression(CaseExpr { arms, otherwise }, field.ty.clone()),
+        );
         let interned = binder.plan_mut().intern(&field.name);
         names.push(interned);
     }
@@ -4892,7 +4899,7 @@ fn change(
                 let arms = binder.plan_mut().add_arms(&[Arm { when: hit, then }]);
                 binder
                     .plan_mut()
-                    .add_expr(Expr::Case { arms, otherwise: Some(old) }, field.ty.clone())
+                    .add_expression(CaseExpr { arms, otherwise: Some(old) }, field.ty.clone())
             }
             None => old,
         };
@@ -4905,7 +4912,9 @@ fn change(
     let yes = binder.add_constant(Value::Boolean(true));
     let arms = binder.plan_mut().add_arms(&[Arm { when: hit, then: yes }]);
     let otherwise = Some(binder.add_constant(Value::Boolean(false)));
-    exprs.push(binder.plan_mut().add_expr(Expr::Case { arms, otherwise }, LogicalType::Boolean));
+    exprs.push(
+        binder.plan_mut().add_expression(CaseExpr { arms, otherwise }, LogicalType::Boolean),
+    );
     let interned = binder.plan_mut().intern("changed");
     names.push(interned);
     let exprs = binder.plan_mut().add_expr_list(&exprs);
@@ -4946,12 +4955,14 @@ fn picked_first(binder: &mut Binder<'_>, root: crate::plan::NodeRef, width: usiz
     }
     let mut changed = false;
     for value in values.iter_mut().skip(width + 1) {
-        if matches!(binder.plan().expr(*value), Expr::Column(_) | Expr::Constant(_)) {
+        if binder.plan().is_expr::<ColumnExpr>(*value)
+            || binder.plan().is_expr::<ConstantExpr>(*value)
+        {
             continue;
         }
         let ty = binder.plan().expr_type(*value).clone();
         let arms = binder.plan_mut().add_arms(&[Arm { when: hit, then: *value }]);
-        *value = binder.plan_mut().add_expr(Expr::Case { arms, otherwise: None }, ty);
+        *value = binder.plan_mut().add_expression(CaseExpr { arms, otherwise: None }, ty);
         changed = true;
     }
     if changed {

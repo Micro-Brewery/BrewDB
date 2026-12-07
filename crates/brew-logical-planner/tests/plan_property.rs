@@ -20,8 +20,10 @@
 use brew_common::{Field, LogicalType, Value};
 use brew_logical_planner as logical;
 use brew_logical_planner::{
-    Arm, Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind,
-    NodeRef, Plan, SetOpKind, Slice, SortKey, StrRef, WindowBound, WindowExclude, WindowFrame,
+    AggregateExpr, Arm, Bound, BoundExprVisitor, BuildSide, CaseExpr, CastExpr, ColumnBinding,
+    ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef,
+    Expression, FunctionExpr, InputExpr, JoinKind, LambdaExpr, LambdaParamExpr, NodeRef, Plan,
+    SetOpKind, Slice, SortKey, StrRef, WindowBound, WindowExclude, WindowExpr, WindowFrame,
     WindowUnit,
 };
 
@@ -110,7 +112,7 @@ fn the_generator_reaches_every_operator_and_every_expression_form() {
             }
         }
         for expr in 0..plan.expr_count() {
-            let form = form_of(plan.expr(expr as ExprRef));
+            let form = form_of(plan.expression(expr as ExprRef));
             if !forms.contains(&form) {
                 forms.push(form);
             }
@@ -192,22 +194,52 @@ fn has_a_form(ty: &LogicalType) -> bool {
     }
 }
 
-fn form_of(expr: Expr) -> &'static str {
-    match expr {
-        Expr::Column(_) => "Column",
-        Expr::Input(_) => "Input",
-        Expr::Constant(_) => "Constant",
-        Expr::Cast { .. } => "Cast",
-        Expr::Compare { .. } => "Compare",
-        Expr::Conjunction { .. } => "Conjunction",
-        Expr::Function { .. } => "Function",
-        Expr::Aggregate { .. } => "Aggregate",
-        Expr::Window { .. } => "Window",
-        Expr::Case { .. } => "Case",
-        Expr::Lambda { .. } => "Lambda",
-        Expr::LambdaParam(_) => "LambdaParam",
-        Expr::Extension(_) => "Extension",
+fn form_of(expr: &dyn Expression) -> &'static str {
+    struct FormName(&'static str);
+    impl BoundExprVisitor for FormName {
+        fn visit_column(&mut self, _: &ColumnExpr) {
+            self.0 = "Column";
+        }
+        fn visit_input(&mut self, _: &InputExpr) {
+            self.0 = "Input";
+        }
+        fn visit_constant(&mut self, _: &ConstantExpr) {
+            self.0 = "Constant";
+        }
+        fn visit_cast(&mut self, _: &CastExpr) {
+            self.0 = "Cast";
+        }
+        fn visit_compare(&mut self, _: &CompareExpr) {
+            self.0 = "Compare";
+        }
+        fn visit_conjunction(&mut self, _: &ConjunctionExpr) {
+            self.0 = "Conjunction";
+        }
+        fn visit_function(&mut self, _: &FunctionExpr) {
+            self.0 = "Function";
+        }
+        fn visit_aggregate(&mut self, _: &AggregateExpr) {
+            self.0 = "Aggregate";
+        }
+        fn visit_window(&mut self, _: &WindowExpr) {
+            self.0 = "Window";
+        }
+        fn visit_case(&mut self, _: &CaseExpr) {
+            self.0 = "Case";
+        }
+        fn visit_lambda(&mut self, _: &LambdaExpr) {
+            self.0 = "Lambda";
+        }
+        fn visit_lambda_param(&mut self, _: &LambdaParamExpr) {
+            self.0 = "LambdaParam";
+        }
+        fn visit_extension(&mut self, _: &dyn Expression) {
+            self.0 = "Extension";
+        }
     }
+    let mut visitor = FormName("");
+    expr.accept(&mut visitor);
+    visitor.0
 }
 
 /// A xorshift, so a plan is a function of its seed on every host and in every run without the
@@ -465,24 +497,24 @@ impl Generator {
         match self.random.below(arms) {
             0 => {
                 let binding = ColumnBinding::new(self.index(), self.random.below(6) as u32);
-                self.plan.add_expr(Expr::Column(binding), ty.clone())
+                self.plan.add_expression(ColumnExpr { binding }, ty.clone())
             }
             1 => {
                 let value = if self.random.chance(3) { Value::Null } else { self.value_of(ty) };
                 let held = self.plan.add_value(value);
-                self.plan.add_expr(Expr::Constant(held), ty.clone())
+                self.plan.add_expression(ConstantExpr { value: held }, ty.clone())
             }
             2 => {
                 let from = self.ty(1);
                 let input = self.of_type(&from, depth - 1);
                 let try_cast = self.random.chance(2);
-                self.plan.add_expr(Expr::Cast { input, try_cast }, ty.clone())
+                self.plan.add_expression(CastExpr { input, try_cast }, ty.clone())
             }
             3 => {
                 let name = self.plan.intern(self.random.pick(&FUNCTIONS));
                 let count = self.random.below(4);
                 let args = self.exprs(count, depth - 1);
-                self.plan.add_expr(Expr::Function { name, args }, ty.clone())
+                self.plan.add_expression(FunctionExpr { name, args }, ty.clone())
             }
             4 => {
                 let op = self.random.pick(&[
@@ -498,13 +530,13 @@ impl Generator {
                 let operand = self.ty(1);
                 let left = self.of_type(&operand, depth - 1);
                 let right = self.of_type(&operand, depth - 1);
-                self.plan.add_expr(Expr::Compare { op, left, right }, LogicalType::Boolean)
+                self.plan.add_expression(CompareExpr { op, left, right }, LogicalType::Boolean)
             }
             _ => {
                 let op = self.random.pick(&[ConjunctionOp::And, ConjunctionOp::Or]);
                 let count = self.random.count(2, 3);
                 let children = self.booleans(count, depth - 1);
-                self.plan.add_expr(Expr::Conjunction { op, children }, LogicalType::Boolean)
+                self.plan.add_expression(ConjunctionExpr { op, children }, LogicalType::Boolean)
             }
         }
     }
@@ -527,7 +559,7 @@ impl Generator {
             let otherwise =
                 if self.random.chance(2) { Some(self.of_type(&ty, depth - 1)) } else { None };
             let arms = self.plan.add_arms(&arms);
-            return self.plan.add_expr(Expr::Case { arms, otherwise }, ty);
+            return self.plan.add_expression(CaseExpr { arms, otherwise }, ty);
         }
         self.of_type(&ty, depth)
     }
@@ -545,7 +577,7 @@ impl Generator {
             None
         };
         let ty = self.ty(0);
-        self.plan.add_expr(Expr::Aggregate { name, args, distinct, filter }, ty)
+        self.plan.add_expression(AggregateExpr { name, args, distinct, filter }, ty)
     }
 
     fn window(&mut self, depth: usize) -> ExprRef {
@@ -561,7 +593,10 @@ impl Generator {
         let ignore_nulls = self.random.chance(3);
         let ty = self.ty(0);
         let order = Slice::EMPTY;
-        self.plan.add_expr(Expr::Window { name, args, distinct, filter, ignore_nulls, order }, ty)
+        self.plan.add_expression(
+            WindowExpr { name, args, distinct, filter, ignore_nulls, order },
+            ty,
+        )
     }
 
     fn exprs(&mut self, count: usize, depth: usize) -> Slice {
@@ -754,10 +789,13 @@ impl Generator {
                 let input = self.node(depth - 1);
                 let path = self.value_of(&LogicalType::Varchar);
                 let held = self.plan.add_value(path);
-                let arg = self.plan.add_expr(Expr::Constant(held), LogicalType::Varchar);
+                let arg = self.plan.add_expression(
+                    ConstantExpr { value: held },
+                    LogicalType::Varchar,
+                );
                 let args = self.plan.add_expr_list(&[arg]);
                 let binding = ColumnBinding::new(self.index(), self.random.below(6) as u32);
-                let row = self.plan.add_expr(Expr::Column(binding), LogicalType::BigInt);
+                let row = self.plan.add_expression(ColumnExpr { binding }, LogicalType::BigInt);
                 let count = self.random.count(1, 3);
                 let columns = self.fields(count);
                 let index = self.index();
@@ -776,7 +814,7 @@ impl Generator {
                 let schema = self.plan.intern("main");
                 let table = self.plan.intern("t");
                 let binding = ColumnBinding::new(self.index(), self.random.below(6) as u32);
-                let row = self.plan.add_expr(Expr::Column(binding), LogicalType::BigInt);
+                let row = self.plan.add_expression(ColumnExpr { binding }, LogicalType::BigInt);
                 let count = self.random.count(1, 3);
                 let columns = self.fields(count);
                 let index = self.index();

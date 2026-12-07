@@ -10,9 +10,10 @@
 use brew_common::{Field, LogicalType, Value};
 use brew_logical_planner as logical;
 use brew_logical_planner::{
-    Arm, Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind,
-    NodeRef, Plan, SetOpKind, Share, SortKey, StrRef, WindowBound, WindowExclude, WindowFrame,
-    WindowUnit,
+    AggregateExpr, Arm, Bound, BuildSide, CaseExpr, CastExpr, ColumnBinding, ColumnExpr,
+    CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, FunctionExpr,
+    JoinKind, NodeRef, Plan, SetOpKind, Share, SortKey, StrRef, WindowBound, WindowExclude,
+    WindowExpr, WindowFrame, WindowUnit,
 };
 
 /// Print, read, print, and insist the two dumps agree. Returns the dump so a test can also assert
@@ -36,7 +37,7 @@ fn reads_back(text: &str) -> Plan {
 }
 
 fn column(plan: &mut Plan, table: u32, index: u32, ty: LogicalType) -> ExprRef {
-    plan.add_expr(Expr::Column(ColumnBinding::new(table, index)), ty)
+    plan.add_expression(ColumnExpr { binding: ColumnBinding::new(table, index) }, ty)
 }
 
 fn varchar(plan: &mut Plan, text: &str) -> ExprRef {
@@ -69,8 +70,8 @@ fn the_shape_of_a_grouped_top_n_survives_the_round_trip() {
 
     let phrase = column(&mut plan, 0, 0, LogicalType::Varchar);
     let empty = varchar(&mut plan, "");
-    let not_empty = plan.add_expr(
-        Expr::Compare { op: CompareOp::NotEqual, left: phrase, right: empty },
+    let not_empty = plan.add_expression(
+        CompareExpr { op: CompareOp::NotEqual, left: phrase, right: empty },
         LogicalType::Boolean,
     );
     let filter = plan.add_node(logical::Filter { input: scan, predicate: not_empty });
@@ -79,8 +80,8 @@ fn the_shape_of_a_grouped_top_n_survives_the_round_trip() {
     let groups = plan.add_expr_list(&[group]);
     let count_star = plan.intern("count_star");
     let no_args = plan.add_expr_list(&[]);
-    let count = plan.add_expr(
-        Expr::Aggregate { name: count_star, args: no_args, distinct: false, filter: None },
+    let count = plan.add_expression(
+        AggregateExpr { name: count_star, args: no_args, distinct: false, filter: None },
         LogicalType::BigInt,
     );
     let aggregates = plan.add_expr_list(&[count]);
@@ -138,8 +139,8 @@ fn a_complete_window_contract_survives_the_round_trip() {
         exclude: WindowExclude::Ties,
     };
     let positive = plan.add_constant(Value::BigInt(0));
-    let filter = plan.add_expr(
-        Expr::Compare { op: CompareOp::Greater, left: value, right: positive },
+    let filter = plan.add_expression(
+        CompareExpr { op: CompareOp::Greater, left: value, right: positive },
         LogicalType::Boolean,
     );
     let args = plan.add_expr_list(&[value]);
@@ -148,8 +149,8 @@ fn a_complete_window_contract_survives_the_round_trip() {
     // different place, so a reader that mixed the two up would fail here rather than quietly.
     let inside =
         plan.add_sort_keys(&[SortKey { expr: group, descending: false, nulls_first: true }]);
-    let expression = plan.add_expr(
-        Expr::Window {
+    let expression = plan.add_expression(
+        WindowExpr {
             name: sum,
             args,
             distinct: true,
@@ -209,8 +210,8 @@ fn a_three_way_join_survives_the_round_trip() {
 
     let left_key = column(&mut plan, 0, 0, LogicalType::BigInt);
     let right_key = column(&mut plan, 1, 0, LogicalType::BigInt);
-    let on_order = plan.add_expr(
-        Expr::Compare { op: CompareOp::Equal, left: left_key, right: right_key },
+    let on_order = plan.add_expression(
+        CompareExpr { op: CompareOp::Equal, left: left_key, right: right_key },
         LogicalType::Boolean,
     );
     let conditions = plan.add_expr_list(&[on_order]);
@@ -224,8 +225,8 @@ fn a_three_way_join_survives_the_round_trip() {
 
     let cust_key = column(&mut plan, 0, 1, LogicalType::BigInt);
     let other_key = column(&mut plan, 2, 0, LogicalType::BigInt);
-    let on_customer = plan.add_expr(
-        Expr::Compare { op: CompareOp::Equal, left: cust_key, right: other_key },
+    let on_customer = plan.add_expression(
+        CompareExpr { op: CompareOp::Equal, left: cust_key, right: other_key },
         LogicalType::Boolean,
     );
     let conditions = plan.add_expr_list(&[on_customer]);
@@ -242,28 +243,28 @@ fn a_three_way_join_survives_the_round_trip() {
     let price = column(&mut plan, 1, 1, LogicalType::Double);
     let cheap = plan.add_constant(Value::Double(10.0));
     let dear = plan.add_constant(Value::Double(1000.0));
-    let low = plan.add_expr(
-        Expr::Compare { op: CompareOp::Less, left: price, right: cheap },
+    let low = plan.add_expression(
+        CompareExpr { op: CompareOp::Less, left: price, right: cheap },
         LogicalType::Boolean,
     );
-    let high = plan.add_expr(
-        Expr::Compare { op: CompareOp::Greater, left: price, right: dear },
+    let high = plan.add_expression(
+        CompareExpr { op: CompareOp::Greater, left: price, right: dear },
         LogicalType::Boolean,
     );
     let either = plan.add_expr_list(&[low, high]);
-    let extreme = plan.add_expr(
-        Expr::Conjunction { op: ConjunctionOp::Or, children: either },
+    let extreme = plan.add_expression(
+        ConjunctionExpr { op: ConjunctionOp::Or, children: either },
         LogicalType::Boolean,
     );
     let name = column(&mut plan, 2, 1, LogicalType::Varchar);
     let unnamed = varchar(&mut plan, "");
-    let named = plan.add_expr(
-        Expr::Compare { op: CompareOp::DistinctFrom, left: name, right: unnamed },
+    let named = plan.add_expression(
+        CompareExpr { op: CompareOp::DistinctFrom, left: name, right: unnamed },
         LogicalType::Boolean,
     );
     let both = plan.add_expr_list(&[extreme, named]);
-    let predicate = plan.add_expr(
-        Expr::Conjunction { op: ConjunctionOp::And, children: both },
+    let predicate = plan.add_expression(
+        ConjunctionExpr { op: ConjunctionOp::And, children: both },
         LogicalType::Boolean,
     );
     let filter = plan.add_node(logical::Filter { input: outer, predicate });
@@ -308,8 +309,8 @@ fn every_kind_a_link_join_answers_survives_the_round_trip() {
         );
         let child_key = column(&mut plan, 0, 0, LogicalType::BigInt);
         let parent_key = column(&mut plan, 1, 0, LogicalType::BigInt);
-        let on = plan.add_expr(
-            Expr::Compare { op: CompareOp::Equal, left: child_key, right: parent_key },
+        let on = plan.add_expression(
+            CompareExpr { op: CompareOp::Equal, left: child_key, right: parent_key },
             LogicalType::Boolean,
         );
         let conditions = plan.add_expr_list(&[on]);
@@ -360,25 +361,26 @@ fn values_and_case_survive_the_round_trip() {
 
     let n = column(&mut plan, 0, 0, LogicalType::Integer);
     let one = plan.add_constant(Value::Integer(1));
-    let is_one = plan.add_expr(
-        Expr::Compare { op: CompareOp::Equal, left: n, right: one },
+    let is_one = plan.add_expression(
+        CompareExpr { op: CompareOp::Equal, left: n, right: one },
         LogicalType::Boolean,
     );
     let first = varchar(&mut plan, "first");
     let two = plan.add_constant(Value::Integer(2));
-    let is_two = plan.add_expr(
-        Expr::Compare { op: CompareOp::Equal, left: n, right: two },
+    let is_two = plan.add_expression(
+        CompareExpr { op: CompareOp::Equal, left: n, right: two },
         LogicalType::Boolean,
     );
     let second = varchar(&mut plan, "second");
     let arms =
         plan.add_arms(&[Arm { when: is_one, then: first }, Arm { when: is_two, then: second }]);
     let rest = varchar(&mut plan, "later");
-    let case = plan.add_expr(Expr::Case { arms, otherwise: Some(rest) }, LogicalType::Varchar);
+    let case = plan.add_expression(CaseExpr { arms, otherwise: Some(rest) }, LogicalType::Varchar);
 
-    let widened = plan.add_expr(Expr::Cast { input: n, try_cast: false }, LogicalType::BigInt);
+    let widened = plan.add_expression(CastExpr { input: n, try_cast: false }, LogicalType::BigInt);
     let label = column(&mut plan, 0, 1, LogicalType::Varchar);
-    let doubtful = plan.add_expr(Expr::Cast { input: label, try_cast: true }, LogicalType::Integer);
+    let doubtful =
+        plan.add_expression(CastExpr { input: label, try_cast: true }, LogicalType::Integer);
 
     let exprs = plan.add_expr_list(&[widened, case, doubtful]);
     let labels = names(&mut plan, &["n", "ordinal", "maybe"]);
@@ -561,15 +563,15 @@ fn a_distinct_aggregate_with_a_filter_survives_the_round_trip() {
     let refresh = column(&mut plan, 0, 1, LogicalType::Boolean);
     let args = plan.add_expr_list(&[user]);
     let count = plan.intern("count");
-    let distinct_users = plan.add_expr(
-        Expr::Aggregate { name: count, args, distinct: true, filter: Some(refresh) },
+    let distinct_users = plan.add_expression(
+        AggregateExpr { name: count, args, distinct: true, filter: Some(refresh) },
         LogicalType::BigInt,
     );
 
     let count_star = plan.intern("count_star");
     let no_args = plan.add_expr_list(&[]);
-    let filtered_total = plan.add_expr(
-        Expr::Aggregate { name: count_star, args: no_args, distinct: false, filter: Some(refresh) },
+    let filtered_total = plan.add_expression(
+        AggregateExpr { name: count_star, args: no_args, distinct: false, filter: Some(refresh) },
         LogicalType::BigInt,
     );
 
@@ -668,7 +670,7 @@ fn a_constant_of_every_shape_survives_the_round_trip() {
     .enumerate()
     {
         let value = plan.add_value(Value::Null);
-        exprs.push(plan.add_expr(Expr::Constant(value), ty));
+        exprs.push(plan.add_expression(ConstantExpr { value }, ty));
         labels.push(plan.intern(&format!("n{index}")));
     }
 
@@ -798,7 +800,7 @@ Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]
     };
     let counted = in_the_aggregate_list.expr_list(aggregates)[0];
     assert!(
-        matches!(in_the_aggregate_list.expr(counted), Expr::Aggregate { .. }),
+        in_the_aggregate_list.is_expr::<AggregateExpr>(counted),
         "the aggregate list holds an aggregate"
     );
 
@@ -814,10 +816,7 @@ Project #1 [count_star()::BIGINT AS c]
         panic!("the root is a projection");
     };
     let called = in_a_projection.expr_list(exprs)[0];
-    assert!(
-        matches!(in_a_projection.expr(called), Expr::Function { .. }),
-        "a projection holds a function call"
-    );
+    assert!(in_a_projection.is_expr::<FunctionExpr>(called), "a projection holds a function call");
 }
 
 /// The failure modes a person hits when they edit a dump by hand, all of which have to be errors

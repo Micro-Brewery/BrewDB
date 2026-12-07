@@ -1,5 +1,8 @@
 //! Reusable constant evaluation over expression access, independent of a planner or backend.
-use crate::{CompareOp, ConjunctionOp, Expr, ExprAccess, ExprRef, Slice};
+use crate::{
+    BoundExprVisitor, CaseExpr, CastExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp,
+    ConstantExpr, ExprAccess, ExprRef, FunctionExpr, LambdaExpr, LambdaParamExpr, Slice,
+};
 use brew_common::{ErrorCode, LogicalType, Result, Value};
 use brew_vector::Vector;
 
@@ -97,103 +100,152 @@ fn evaluate(
     semantics: &impl ConstantSemantics,
     lambdas: &mut Lambdas,
 ) -> Result<Option<Value>> {
-    let value = match plan.expr(expr) {
-        Expr::Constant(value) => plan.value(value).clone(),
-        Expr::LambdaParam(binding) => {
-            let found = lambdas.frames.iter().rev().find(|(table, _)| *table == binding.table);
-            match found.and_then(|(_, values)| values.get(binding.column as usize)) {
-                Some(value) => value.clone(),
-                None => return Ok(None),
-            }
+    struct EvalVisitor<'a, A: ExprAccess, S: ConstantSemantics> {
+        plan: &'a A,
+        expr: ExprRef,
+        semantics: &'a S,
+        lambdas: &'a mut Lambdas,
+        out: Result<Option<Value>>,
+    }
+
+    impl<A: ExprAccess, S: ConstantSemantics> BoundExprVisitor for EvalVisitor<'_, A, S> {
+        fn visit_column(&mut self, _: &crate::ColumnExpr) {}
+        fn visit_input(&mut self, _: &crate::InputExpr) {}
+        fn visit_constant(&mut self, node: &ConstantExpr) {
+            self.out = Ok(Some(self.plan.value(node.value).clone()));
         }
-        Expr::Column(_)
-        | Expr::Input(_)
-        | Expr::Aggregate { .. }
-        | Expr::Window { .. }
-        | Expr::Lambda { .. }
-        | Expr::Extension(_) => {
+
+        fn visit_cast(&mut self, node: &CastExpr) {
+            let (from, target) = (self.plan.expr_type(node.input), self.plan.expr_type(self.expr));
+            if !self.semantics.cast_is_constant(from, target) {
+                return;
+            }
+            self.out = match evaluate(self.plan, node.input, self.semantics, self.lambdas) {
+                Ok(Some(inner)) => self.semantics.cast(&inner, from, target, node.try_cast).map(Some),
+                Ok(None) => Ok(None),
+                Err(err) => Err(err),
+            };
+        }
+
+        fn visit_compare(&mut self, node: &CompareExpr) {
+            self.out = (|| {
+                let (Some(left), Some(right)) = (
+                    evaluate(self.plan, node.left, self.semantics, self.lambdas)?,
+                    evaluate(self.plan, node.right, self.semantics, self.lambdas)?,
+                ) else {
+                    return Ok(None);
+                };
+                self.semantics.compare(node.op, &left, &right).map(Some)
+            })();
+        }
+
+        fn visit_conjunction(&mut self, node: &ConjunctionExpr) {
+            self.out = (|| {
+                let Some(values) =
+                    values_of(self.plan, node.children, self.semantics, self.lambdas)?
+                else {
+                    return Ok(None);
+                };
+                self.semantics.combine(node.op, &values).map(Some)
+            })();
+        }
+
+        fn visit_function(&mut self, node: &FunctionExpr) {
+            self.out = eval_function(
+                self.plan,
+                self.expr,
+                node,
+                self.semantics,
+                self.lambdas,
+            );
+        }
+
+        fn visit_aggregate(&mut self, _: &crate::AggregateExpr) {}
+        fn visit_window(&mut self, _: &crate::WindowExpr) {}
+
+        fn visit_case(&mut self, node: &CaseExpr) {
+            self.out = case(self.plan, node.arms, node.otherwise, self.semantics, self.lambdas);
+        }
+
+        fn visit_lambda(&mut self, _: &LambdaExpr) {}
+
+        fn visit_lambda_param(&mut self, node: &LambdaParamExpr) {
+            let found =
+                self.lambdas.frames.iter().rev().find(|(table, _)| *table == node.binding.table);
+            self.out = Ok(found
+                .and_then(|(_, values)| values.get(node.binding.column as usize))
+                .cloned());
+        }
+
+        fn visit_extension(&mut self, _: &dyn crate::Expression) {}
+    }
+
+    let mut visitor = EvalVisitor { plan, expr, semantics, lambdas, out: Ok(None) };
+    plan.expression(expr).accept(&mut visitor);
+    visitor.out
+}
+
+fn eval_function(
+    plan: &impl ExprAccess,
+    expr: ExprRef,
+    node: &FunctionExpr,
+    semantics: &impl ConstantSemantics,
+    lambdas: &mut Lambdas,
+) -> Result<Option<Value>> {
+    if let Some(function) = plan.function(node.name) {
+        if !function.descriptor().folds() {
             return Ok(None);
         }
-        Expr::Cast { input, try_cast } => {
-            let (from, target) = (plan.expr_type(input), plan.expr_type(expr));
-            if !semantics.cast_is_constant(from, target) {
-                return Ok(None);
-            }
-            let Some(inner) = evaluate(plan, input, semantics, lambdas)? else { return Ok(None) };
-            return semantics.cast(&inner, from, target, try_cast).map(Some);
-        }
-        Expr::Compare { op, left, right } => {
-            let (Some(left), Some(right)) = (
-                evaluate(plan, left, semantics, lambdas)?,
-                evaluate(plan, right, semantics, lambdas)?,
-            ) else {
-                return Ok(None);
-            };
-            semantics.compare(op, &left, &right)?
-        }
-        Expr::Conjunction { op, children } => {
-            let Some(values) = values_of(plan, children, semantics, lambdas)? else {
-                return Ok(None);
-            };
-            semantics.combine(op, &values)?
-        }
-        Expr::Function { name, args } => {
-            if let Some(function) = plan.function(name) {
-                if !function.descriptor().folds() {
-                    return Ok(None);
-                }
-                let Some(values) = values_of(plan, args, semantics, lambdas)? else {
-                    return Ok(None);
-                };
-                let vectors: Vec<_> = values
-                    .into_iter()
-                    .zip(&function.descriptor().signature.arguments)
-                    .map(|(v, t)| Vector::constant(t.clone(), v, 1))
-                    .collect();
-                let refs: Vec<_> = vectors.iter().collect();
-                return function.evaluate(&refs, 1).map(|v| Some(v.value_at(0)));
-            }
-            let name = plan.string(name);
-            if !semantics.folds(name, plan.expr_list(args).len(), lambdas.planning) {
-                return Ok(None);
-            }
-            // A call on a `TIMESTAMPTZ`, or one that makes one, reads the session zone the same way
-            // a cast does, and `timezone` reads a zone it is given from a plain timestamp too.
-            let zoned = |arg: &ExprRef| plan.expr_type(*arg) == &LogicalType::TimestampTz;
-            if name == "timezone"
-                || plan.expr_type(expr) == &LogicalType::TimestampTz
-                || plan.expr_list(args).iter().any(zoned)
-            {
-                return Ok(None);
-            }
-            // A generated column's value is left to the write, which names the column in an error
-            // its operand raises.
-            if name == crate::GENERATED {
-                return Ok(None);
-            }
-            if let ("try", [only]) = (name, plan.expr_list(args)) {
-                return match evaluate(plan, *only, semantics, lambdas) {
-                    Err(error) if caught(&error) => Ok(Some(Value::Null)),
-                    answer => answer,
-                };
-            }
-            if lambdas.enabled
-                && let [list, lambda] = plan.expr_list(args)
-                && matches!(plan.expr(*lambda), Expr::Lambda { .. })
-            {
-                return run_lambda(plan, name, expr, *list, *lambda, semantics, lambdas);
-            }
-            let Some(values) = values_of(plan, args, semantics, lambdas)? else { return Ok(None) };
-            // The one call the values alone cannot answer, since a value of an enum is its string
-            // and the position is in the type.
-            if let ("enum_code", [only], [arg]) = (name, values.as_slice(), plan.expr_list(args)) {
-                return brew_vector::enum_position(plan.expr_type(*arg), only).map(Some);
-            }
-            return semantics.call(name, &values, plan.expr_list(args), plan.expr_type(expr), plan);
-        }
-        Expr::Case { arms, otherwise } => return case(plan, arms, otherwise, semantics, lambdas),
+        let Some(values) = values_of(plan, node.args, semantics, lambdas)? else {
+            return Ok(None);
+        };
+        let vectors: Vec<_> = values
+            .into_iter()
+            .zip(&function.descriptor().signature.arguments)
+            .map(|(v, t)| Vector::constant(t.clone(), v, 1))
+            .collect();
+        let refs: Vec<_> = vectors.iter().collect();
+        return function.evaluate(&refs, 1).map(|v| Some(v.value_at(0)));
+    }
+    let name = plan.string(node.name);
+    if !semantics.folds(name, plan.expr_list(node.args).len(), lambdas.planning) {
+        return Ok(None);
+    }
+    // A call on a `TIMESTAMPTZ`, or one that makes one, reads the session zone the same way
+    // a cast does, and `timezone` reads a zone it is given from a plain timestamp too.
+    let zoned = |arg: &ExprRef| plan.expr_type(*arg) == &LogicalType::TimestampTz;
+    if name == "timezone"
+        || plan.expr_type(expr) == &LogicalType::TimestampTz
+        || plan.expr_list(node.args).iter().any(zoned)
+    {
+        return Ok(None);
+    }
+    // A generated column's value is left to the write, which names the column in an error
+    // its operand raises.
+    if name == crate::GENERATED {
+        return Ok(None);
+    }
+    if let ("try", [only]) = (name, plan.expr_list(node.args)) {
+        return match evaluate(plan, *only, semantics, lambdas) {
+            Err(error) if caught(&error) => Ok(Some(Value::Null)),
+            answer => answer,
+        };
+    }
+    if lambdas.enabled
+        && let [list, lambda] = plan.expr_list(node.args)
+        && plan.is_expr::<LambdaExpr>(*lambda)
+    {
+        return run_lambda(plan, name, expr, *list, *lambda, semantics, lambdas);
+    }
+    let Some(values) = values_of(plan, node.args, semantics, lambdas)? else {
+        return Ok(None);
     };
-    Ok(Some(value))
+    // The one call the values alone cannot answer, since a value of an enum is its string
+    // and the position is in the type.
+    if let ("enum_code", [only], [arg]) = (name, values.as_slice(), plan.expr_list(node.args)) {
+        return brew_vector::enum_position(plan.expr_type(*arg), only).map(Some);
+    }
+    semantics.call(name, &values, plan.expr_list(node.args), plan.expr_type(expr), plan)
 }
 
 /// A `list_filter` or a `list_transform` over a list that folds, run once per element with the
@@ -207,7 +259,9 @@ fn run_lambda(
     semantics: &impl ConstantSemantics,
     lambdas: &mut Lambdas,
 ) -> Result<Option<Value>> {
-    let Expr::Lambda { table, body, .. } = plan.expr(lambda) else { return Ok(None) };
+    let Some(&LambdaExpr { table, body, .. }) = plan.expr_as::<LambdaExpr>(lambda) else {
+        return Ok(None);
+    };
     let filter = match name {
         "list_filter" => true,
         "list_transform" => false,
@@ -282,7 +336,7 @@ fn case(
 
 /// Whether any operand calls a non-immutable function. Names are consulted only for legacy calls.
 pub fn volatile(access: &impl ExprAccess, expr: ExprRef, legacy: &impl Fn(&str) -> bool) -> bool {
-    if let Expr::Function { name, .. } = access.expr(expr) {
+    if let Some(&FunctionExpr { name, .. }) = access.expr_as::<FunctionExpr>(expr) {
         let moving = access.function(name).map_or_else(
             || legacy(access.string(name)),
             |function| {

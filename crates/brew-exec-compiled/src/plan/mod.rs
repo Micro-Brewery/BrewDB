@@ -17,10 +17,13 @@ use std::fmt;
 pub use brew_logical_planner::BuildSide;
 
 use brew_common::{Field, LogicalType, PhysicalType, Value};
-use brew_expr::ExprAccess;
+use brew_expr::{
+    AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, ConjunctionExpr,
+    ConstantExpr, ExprAccess, Expression, FunctionExpr, InputExpr, LambdaExpr, LambdaParamExpr,
+    WindowExpr,
+};
 use brew_logical_planner::{
-    Bound, ColumnBinding, CompareOp, ConjunctionOp, Expr as PlanExpr, ExprRef, JoinKind, NodeRef,
-    Plan,
+    Bound, ColumnBinding, CompareOp, ConjunctionOp, ExprRef, JoinKind, NodeRef, Plan,
 };
 use brew_physical_planner::{
     self as physical, PhysicalPlan, SourceBinding, SourceId, SourceResolver, TableReference,
@@ -528,9 +531,9 @@ impl Lower<'_> {
             for row in plan.row_list(values.rows) {
                 let mut row_values = Vec::new();
                 for e in plan.expr_list(*row) {
-                    match plan.expr(*e) {
-                        PlanExpr::Constant(v) => row_values.push(plan.value(v).clone()),
-                        _ => {
+                    match plan.expr_as::<ConstantExpr>(*e) {
+                        Some(&ConstantExpr { value: v }) => row_values.push(plan.value(v).clone()),
+                        None => {
                             return Err(Refusal::new(
                                 "Values",
                                 "a row holds an expression rather than a constant",
@@ -678,7 +681,9 @@ impl Lower<'_> {
 
     fn aggregate(&self, at: ExprRef, bindings: &[ColumnBinding]) -> Result<Aggregate> {
         let plan = self.plan;
-        let PlanExpr::Aggregate { name, args, distinct, filter } = plan.expr(at).clone() else {
+        let Some(&AggregateExpr { name, args, distinct, filter }) =
+            plan.expr_as::<AggregateExpr>(at)
+        else {
             return Err(Refusal::new(
                 "Aggregate",
                 "an aggregate list holds something that is not an aggregate",
@@ -725,82 +730,128 @@ impl Lower<'_> {
     ) -> Result<Expr> {
         let ty = view.expr_type(at).clone();
         check_type(&ty)?;
-        let list = |s: brew_logical_planner::Slice| {
-            view.expr_list(s)
-                .iter()
-                .map(|e| self.expr_in(view, *e, bindings))
-                .collect::<Result<Vec<_>>>()
-        };
-        let kind = match view.expr(at).clone() {
-            PlanExpr::Input(slot) => Kind::Column(slot as usize),
-            PlanExpr::Column(b) => match bindings.iter().position(|x| *x == b) {
-                Some(i) => Kind::Column(i),
-                None => {
-                    return Err(Refusal::new(
+        struct LowerExprVisitor<'a> {
+            lowerer: &'a Lower<'a>,
+            view: &'a dyn ExprAccess,
+            bindings: &'a [ColumnBinding],
+            out: Option<Result<Kind>>,
+        }
+        impl LowerExprVisitor<'_> {
+            fn list(&self, s: brew_logical_planner::Slice) -> Result<Vec<Expr>> {
+                self.view
+                    .expr_list(s)
+                    .iter()
+                    .map(|e| self.lowerer.expr_in(self.view, *e, self.bindings))
+                    .collect()
+            }
+        }
+        impl BoundExprVisitor for LowerExprVisitor<'_> {
+            fn visit_input(&mut self, node: &InputExpr) {
+                self.out = Some(Ok(Kind::Column(node.index as usize)));
+            }
+            fn visit_column(&mut self, node: &ColumnExpr) {
+                self.out = Some(match self.bindings.iter().position(|x| *x == node.binding) {
+                    Some(i) => Ok(Kind::Column(i)),
+                    None => Err(Refusal::new(
                         "binding",
-                        format!("#{}.{} is not an output of the input", b.table, b.column),
-                    ));
-                }
-            },
-            PlanExpr::Constant(v) => Kind::Constant(view.value(v).clone()),
-            PlanExpr::Cast { input, try_cast } => {
-                Kind::Cast { input: Box::new(self.expr_in(view, input, bindings)?), try_cast }
+                        format!(
+                            "#{}.{} is not an output of the input",
+                            node.binding.table, node.binding.column
+                        ),
+                    )),
+                });
             }
-            PlanExpr::Compare { op, left, right } => Kind::Compare {
-                op,
-                left: Box::new(self.expr_in(view, left, bindings)?),
-                right: Box::new(self.expr_in(view, right, bindings)?),
-            },
-            PlanExpr::Conjunction { op: ConjunctionOp::And, children } => {
-                Kind::And(list(children)?)
+            fn visit_constant(&mut self, node: &ConstantExpr) {
+                self.out = Some(Ok(Kind::Constant(self.view.value(node.value).clone())));
             }
-            PlanExpr::Conjunction { op: ConjunctionOp::Or, children } => Kind::Or(list(children)?),
-            PlanExpr::Function { name, args } if view.function(name).is_some() => {
-                let function = view.function(name).expect("selected registration").clone();
-                if !function
-                    .scalar()
-                    .map_err(|e| Refusal::new("registered function", e.to_string()))?
-                    .supports_compiled_vcall()
-                {
-                    return Err(Refusal::new(
-                        &function.descriptor().name,
-                        "registered function requires batch execution",
-                    ));
-                }
-                Kind::Registered { function, args: list(args)? }
+            fn visit_cast(&mut self, node: &CastExpr) {
+                self.out = Some(
+                    self.lowerer.expr_in(self.view, node.input, self.bindings).map(|inner| {
+                        Kind::Cast { input: Box::new(inner), try_cast: node.try_cast }
+                    }),
+                );
             }
-            PlanExpr::Function { name, args } => {
-                Kind::Function { name: view.string(name).to_owned(), args: list(args)? }
+            fn visit_compare(&mut self, node: &CompareExpr) {
+                self.out = Some((|| {
+                    Ok(Kind::Compare {
+                        op: node.op,
+                        left: Box::new(self.lowerer.expr_in(self.view, node.left, self.bindings)?),
+                        right: Box::new(self.lowerer.expr_in(
+                            self.view,
+                            node.right,
+                            self.bindings,
+                        )?),
+                    })
+                })());
             }
-            PlanExpr::Case { arms, otherwise } => {
-                let mut out = Vec::new();
-                for arm in view.arm_list(arms) {
-                    out.push((
-                        self.expr_in(view, arm.when, bindings)?,
-                        self.expr_in(view, arm.then, bindings)?,
-                    ));
-                }
-                let otherwise = otherwise
-                    .map(|o| self.expr_in(view, o, bindings))
-                    .transpose()?
-                    .map(Box::new);
-                Kind::Case { arms: out, otherwise }
+            fn visit_conjunction(&mut self, node: &ConjunctionExpr) {
+                self.out = Some(match node.op {
+                    ConjunctionOp::And => self.list(node.children).map(Kind::And),
+                    ConjunctionOp::Or => self.list(node.children).map(Kind::Or),
+                });
             }
-            PlanExpr::Aggregate { .. } => {
-                return Err(Refusal::new("expression", "an aggregate outside an aggregate list"));
+            fn visit_function(&mut self, node: &FunctionExpr) {
+                self.out = Some((|| {
+                    if let Some(function) = self.view.function(node.name) {
+                        let function = function.clone();
+                        if !function
+                            .scalar()
+                            .map_err(|e| Refusal::new("registered function", e.to_string()))?
+                            .supports_compiled_vcall()
+                        {
+                            return Err(Refusal::new(
+                                &function.descriptor().name,
+                                "registered function requires batch execution",
+                            ));
+                        }
+                        return Ok(Kind::Registered { function, args: self.list(node.args)? });
+                    }
+                    Ok(Kind::Function {
+                        name: self.view.string(node.name).to_owned(),
+                        args: self.list(node.args)?,
+                    })
+                })());
             }
-            PlanExpr::Window { .. } => return Err(Refusal::new("expression", "a window function")),
-            PlanExpr::Lambda { .. } | PlanExpr::LambdaParam(_) => {
-                return Err(Refusal::new("expression", "a lambda"));
+            fn visit_aggregate(&mut self, _: &AggregateExpr) {
+                self.out =
+                    Some(Err(Refusal::new("expression", "an aggregate outside an aggregate list")));
             }
-            #[allow(unreachable_patterns)]
-            _ => {
-                return Err(Refusal::new(
+            fn visit_window(&mut self, _: &WindowExpr) {
+                self.out = Some(Err(Refusal::new("expression", "a window function")));
+            }
+            fn visit_case(&mut self, node: &CaseExpr) {
+                self.out = Some((|| {
+                    let mut out = Vec::new();
+                    for arm in self.view.arm_list(node.arms) {
+                        out.push((
+                            self.lowerer.expr_in(self.view, arm.when, self.bindings)?,
+                            self.lowerer.expr_in(self.view, arm.then, self.bindings)?,
+                        ));
+                    }
+                    let otherwise = node
+                        .otherwise
+                        .map(|o| self.lowerer.expr_in(self.view, o, self.bindings))
+                        .transpose()?
+                        .map(Box::new);
+                    Ok(Kind::Case { arms: out, otherwise })
+                })());
+            }
+            fn visit_lambda(&mut self, _: &LambdaExpr) {
+                self.out = Some(Err(Refusal::new("expression", "a lambda")));
+            }
+            fn visit_lambda_param(&mut self, _: &LambdaParamExpr) {
+                self.out = Some(Err(Refusal::new("expression", "a lambda")));
+            }
+            fn visit_extension(&mut self, _: &dyn Expression) {
+                self.out = Some(Err(Refusal::new(
                     "expression",
                     "a kind of expression the generator does not know",
-                ));
+                )));
             }
-        };
+        }
+        let mut visitor = LowerExprVisitor { lowerer: self, view, bindings, out: None };
+        view.expression(at).accept(&mut visitor);
+        let kind = visitor.out.expect("BoundExprVisitor sets out")?;
         Ok(Expr { kind, ty })
     }
 }

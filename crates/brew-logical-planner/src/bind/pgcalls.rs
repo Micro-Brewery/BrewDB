@@ -22,7 +22,7 @@ use brew_parser::ast::{BinaryOp, LiteralKind, UnaryOp};
 use brew_parser::{Ast, ast, deparse};
 use brew_pgtypes::keywords::quote_identifier;
 use crate::plan as logical;
-use crate::plan::{ColumnBinding, Expr, ExprRef, NodeRef, WindowBound};
+use crate::plan::{ColumnBinding, ColumnExpr, ExprRef, FunctionExpr, NodeRef, WindowBound};
 
 use crate::bind::advisory::{no_such_function, spelled_call};
 use crate::bind::binder::Binder;
@@ -913,7 +913,7 @@ impl Binder<'_> {
             None => self.plan_mut().intern(&spelling),
         };
         let args = self.plan_mut().add_expr_list(args);
-        Ok(self.add_expr(Expr::Function { name, args }, returns))
+        Ok(self.add_expression(FunctionExpr { name, args }, returns))
     }
 
     /// The operator `symbol` over `bound` as the operator of `pg_operator` that PostgreSQL finds
@@ -1531,7 +1531,7 @@ impl Binder<'_> {
         let array = self.add_constant(Value::Boolean(array));
         let name = self.plan_mut().intern(pgjsonbsubs::KERNEL);
         let args = self.plan_mut().add_expr_list(&[container, path, value, array]);
-        Ok(self.add_expr(Expr::Function { name, args }, LogicalType::Jsonb))
+        Ok(self.add_expression(FunctionExpr { name, args }, LogicalType::Jsonb))
     }
 
     /// One subscript as an `integer`. A string literal is read by the input function of `integer`,
@@ -1645,7 +1645,7 @@ impl Binder<'_> {
         let name = self.plan_mut().intern(kernel);
         let args = [text, type_name, date_style, interval_style, stack_depth];
         let args = self.plan_mut().add_expr_list(&args);
-        Ok(self.add_expr(Expr::Function { name, args }, returns))
+        Ok(self.add_expression(FunctionExpr { name, args }, returns))
     }
 
     /// A JSON set function, such as `json_each`, as the list of its rows. The unnest around the
@@ -1670,7 +1670,10 @@ impl Binder<'_> {
         let called = self.add_constant(Value::Varchar(set.name().to_owned()));
         let name = self.plan_mut().intern(brew_functions::kernels::pgjson::KERNEL);
         let args = self.plan_mut().add_expr_list(&[document, called]);
-        Ok(self.add_expr(Expr::Function { name, args }, LogicalType::List(Box::new(set.element()))))
+        Ok(self.add_expression(
+            FunctionExpr { name, args },
+            LogicalType::List(Box::new(set.element())),
+        ))
     }
 
     /// `text ~ pattern` of a PostgreSQL session, and `text ~* pattern` when `insensitive`.
@@ -1821,7 +1824,7 @@ impl Binder<'_> {
         }
         let name = self.plan_mut().intern(brew_functions::kernels::PG_SUBSTR);
         let args = self.plan_mut().add_expr_list(&cast);
-        Ok(Some(self.add_expr(Expr::Function { name, args }, returns)))
+        Ok(Some(self.add_expression(FunctionExpr { name, args }, returns)))
     }
 
     /// `concat` or `concat_ws` with its values written by the output functions of their types, or
@@ -1959,7 +1962,7 @@ impl Binder<'_> {
             [pattern, escape].map(|argument| self.cast_to(argument, &LogicalType::Varchar));
         let name = self.plan_mut().intern(pgregexp::SIMILAR_ESCAPE);
         let args = self.plan_mut().add_expr_list(&arguments);
-        self.add_expr(Expr::Function { name, args }, LogicalType::Varchar)
+        self.add_expression(FunctionExpr { name, args }, LogicalType::Varchar)
     }
 
     /// The call of one of the kernels of `pgregexp`, with an argument for each parameter and the
@@ -1980,7 +1983,7 @@ impl Binder<'_> {
         arguments.push(collation);
         let name = self.plan_mut().intern(function.kernel());
         let args = self.plan_mut().add_expr_list(&arguments);
-        Ok(self.add_expr(Expr::Function { name, args }, function.returns()))
+        Ok(self.add_expression(FunctionExpr { name, args }, function.returns()))
     }
 
     /// The error of PostgreSQL for a set-returning function in a place that cannot give rows.
@@ -2069,7 +2072,7 @@ impl Binder<'_> {
         let template = self.cast_to(template, &LogicalType::Varchar);
         let name = self.plan_mut().intern(kernel);
         let args = self.plan_mut().add_expr_list(&[value, template]);
-        Ok(Some(self.add_expr(Expr::Function { name, args }, returns)))
+        Ok(Some(self.add_expression(FunctionExpr { name, args }, returns)))
     }
 
     /// The number of dimensions of the array that `argument` is, from its type.
@@ -2132,7 +2135,9 @@ impl Binder<'_> {
         let mut exprs = Vec::with_capacity(scope.columns.len());
         let mut names = Vec::with_capacity(scope.columns.len());
         for (at, column) in scope.columns.iter().enumerate() {
-            let read = self.plan_mut().add_expr(Expr::Column(column.binding), column.ty.clone());
+            let read = self
+                .plan_mut()
+                .add_expression(ColumnExpr::new(column.binding), column.ty.clone());
             exprs.push(match column.ty {
                 LogicalType::BigInt if at == 0 => self.cast_to(read, &LogicalType::Integer),
                 _ => read,

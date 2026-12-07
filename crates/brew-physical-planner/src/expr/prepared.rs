@@ -3,7 +3,7 @@
 //! `docs/specs/engine/04-expressions.md`. [`evaluate`](crate::evaluate) walks the plan's expression tree
 //! on every chunk, which means it does four things per chunk that depend on nothing about the
 //! chunk: it recurses, it resolves every column reference by a linear search through the schema, it
-//! clones a [`LogicalType`] for every node, and it copies the whole column a [`Expr::Column`] names.
+//! clones a [`LogicalType`] for every node, and it copies the whole column a [`ColumnExpr`] names.
 //! Over `hits` at a hundred thousand chunks that is a hundred thousand schema searches per column
 //! reference and a hundred thousand copies of every column any expression mentions.
 //!
@@ -42,7 +42,11 @@ use brew_functions::common::{
     compare_prepared, in_set, refine_flags, refine_prepared, select_prepared, selection,
 };
 use brew_functions::kernels::Recipe;
-use brew_logical_planner::{CompareOp, ConjunctionOp, Expr, ExprRef};
+use brew_logical_planner::{
+    AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, CompareOp,
+    ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr,
+    LambdaExpr, LambdaParamExpr, WindowExpr,
+};
 use brew_vector::{Assembly, Chunk, Selection, Vector};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -75,7 +79,7 @@ pub struct Prepared {
     steps: Vec<Step>,
     /// The type each step produces, indexed the same way as `steps`.
     ///
-    /// A parallel array rather than a field in the variant, for the reason [`Expr`] gives: a
+    /// A parallel array rather than a field in the variant, for the reason [`Expression`] gives: a
     /// [`LogicalType`] owns a `Vec` for its nested cases and putting one in every variant would make
     /// the common variants several times larger for the benefit of the rare ones.
     types: Vec<LogicalType>,
@@ -1625,143 +1629,230 @@ impl Prepared {
             };
             return Ok(self.place(plan, expr, step, ty));
         }
-        let step = match plan.expr(expr) {
-            Expr::Input(position) => {
-                let position = position as usize;
-                if position >= schema.width() || schema.fields()[position].ty != ty {
-                    return Err(Error::internal("physical input slot does not match its layout"));
-                }
-                Step::Column(position)
+        struct StepBuilder<'a, P> {
+            prepared: &'a mut Prepared,
+            plan: &'a P,
+            expr: ExprRef,
+            schema: &'a Schema,
+            ty: &'a LogicalType,
+            result: Option<Result<Step>>,
+        }
+        impl<P: brew_expr::ExprAccess> BoundExprVisitor for StepBuilder<'_, P> {
+            fn visit_input(&mut self, node: &InputExpr) {
+                let position = node.index as usize;
+                self.result = Some(
+                    if position >= self.schema.width()
+                        || &self.schema.fields()[position].ty != self.ty
+                    {
+                        Err(Error::internal("physical input slot does not match its layout"))
+                    } else {
+                        Ok(Step::Column(position))
+                    },
+                );
             }
-            Expr::Column(binding) => {
-                let position = schema.position_of(binding).ok_or_else(|| {
-                    Error::internal(format!(
-                        "column #{}.{} is not in the schema this operator was given",
-                        binding.table, binding.column
-                    ))
-                })?;
-                Step::Column(position)
+            fn visit_column(&mut self, node: &ColumnExpr) {
+                let binding = node.binding;
+                self.result = Some(
+                    self.schema
+                        .position_of(binding)
+                        .ok_or_else(|| {
+                            Error::internal(format!(
+                                "column #{}.{} is not in the schema this operator was given",
+                                binding.table, binding.column
+                            ))
+                        })
+                        .map(Step::Column),
+                );
             }
-            Expr::Constant(reference) => Step::Constant(plan.value(reference).clone()),
-            Expr::Cast { input, try_cast } => {
-                Step::Cast { input: self.push(plan, input, schema)?, try_cast }
+            fn visit_constant(&mut self, node: &ConstantExpr) {
+                self.result = Some(Ok(Step::Constant(self.plan.value(node.value).clone())));
             }
-            Expr::Compare { op, left, right } => {
-                let left = self.push(plan, left, schema)?;
-                let right = self.push(plan, right, schema)?;
-                Step::Compare { op: comparison(op), left, right, held: self.held(left, right) }
+            fn visit_cast(&mut self, node: &CastExpr) {
+                self.result = Some((|| {
+                    Ok(Step::Cast {
+                        input: self.prepared.push(self.plan, node.input, self.schema)?,
+                        try_cast: node.try_cast,
+                    })
+                })());
             }
-            Expr::Conjunction { op, children } => {
-                let list = plan.expr_list(children).to_vec();
-                match self.membership(plan, connective(op), &list, schema)? {
-                    Some(step) => step,
-                    None => {
-                        let (start, len) = self.push_list(plan, &list, schema)?;
-                        Step::Conjunction { op: connective(op), start, len }
+            fn visit_compare(&mut self, node: &CompareExpr) {
+                self.result = Some((|| {
+                    let left = self.prepared.push(self.plan, node.left, self.schema)?;
+                    let right = self.prepared.push(self.plan, node.right, self.schema)?;
+                    Ok(Step::Compare {
+                        op: comparison(node.op),
+                        left,
+                        right,
+                        held: self.prepared.held(left, right),
+                    })
+                })());
+            }
+            fn visit_conjunction(&mut self, node: &ConjunctionExpr) {
+                self.result = Some((|| {
+                    let list = self.plan.expr_list(node.children).to_vec();
+                    match self.prepared.membership(
+                        self.plan,
+                        connective(node.op),
+                        &list,
+                        self.schema,
+                    )? {
+                        Some(step) => Ok(step),
+                        None => {
+                            let (start, len) =
+                                self.prepared.push_list(self.plan, &list, self.schema)?;
+                            Ok(Step::Conjunction { op: connective(node.op), start, len })
+                        }
                     }
-                }
+                })());
             }
-            Expr::Function { name, args } if lambda_call(plan, args).is_some() => {
-                let Some((lambda, inputs)) = lambda_call(plan, args) else {
-                    return Err(Error::internal("a lambda call without a lambda"));
-                };
-                let Expr::Lambda { body, .. } = plan.expr(lambda) else {
-                    return Err(Error::internal("a lambda call without a lambda"));
-                };
-                let runner = Lambda::new(plan, plan.string(name), lambda, &inputs, schema)?;
-                let body = Self::one(plan, body, runner.schema())?;
-                let mut steps = Vec::with_capacity(inputs.len());
-                for &input in &inputs {
-                    steps.push(self.push(plan, input, schema)?);
-                }
-                Step::Lambda { inputs: steps, runner: Box::new(runner), body: Box::new(body) }
+            fn visit_function(&mut self, node: &FunctionExpr) {
+                let FunctionExpr { name, args } = *node;
+                self.result = Some((|| {
+                    if let Some((lambda, inputs)) = lambda_call(self.plan, args) {
+                        let Some(&LambdaExpr { body, .. }) =
+                            self.plan.expr_as::<LambdaExpr>(lambda)
+                        else {
+                            return Err(Error::internal("a lambda call without a lambda"));
+                        };
+                        let runner = Lambda::new(
+                            self.plan,
+                            self.plan.string(name),
+                            lambda,
+                            &inputs,
+                            self.schema,
+                        )?;
+                        let body = Prepared::one(self.plan, body, runner.schema())?;
+                        let mut steps = Vec::with_capacity(inputs.len());
+                        for &input in &inputs {
+                            steps.push(self.prepared.push(self.plan, input, self.schema)?);
+                        }
+                        return Ok(Step::Lambda {
+                            inputs: steps,
+                            runner: Box::new(runner),
+                            body: Box::new(body),
+                        });
+                    }
+                    if self.plan.string(name) == "try" {
+                        let [only] = self.plan.expr_list(args)[..] else {
+                            return Err(Error::internal("a TRY without exactly one operand"));
+                        };
+                        return Ok(Step::Try {
+                            inner: Box::new(Prepared::one(self.plan, only, self.schema)?),
+                        });
+                    }
+                    if self.plan.string(name) == brew_logical_planner::GENERATED {
+                        let [only, column] = self.plan.expr_list(args)[..] else {
+                            return Err(Error::internal(
+                                "a generated column without its operand and name",
+                            ));
+                        };
+                        let column = self
+                            .plan
+                            .expr_as::<ConstantExpr>(column)
+                            .and_then(|c| self.plan.value(c.value).as_str().map(str::to_owned));
+                        let Some(column) = column else {
+                            return Err(Error::internal("a generated column named by an expression"));
+                        };
+                        return Ok(Step::Generated {
+                            inner: Box::new(Prepared::one(self.plan, only, self.schema)?),
+                            column,
+                        });
+                    }
+                    if let Some(function) = self.plan.function(name) {
+                        let (start, len) = self.prepared.push_list(
+                            self.plan,
+                            self.plan.expr_list(args),
+                            self.schema,
+                        )?;
+                        let function = function.prepared(&self.prepared.literals(start, len))?;
+                        return Ok(Step::Registered {
+                            function,
+                            written: written(self.plan, self.expr, self.schema),
+                            start,
+                            len,
+                        });
+                    }
+                    let (start, len) = self.prepared.push_list(
+                        self.plan,
+                        self.plan.expr_list(args),
+                        self.schema,
+                    )?;
+                    Ok(Step::Function {
+                        recipe: Recipe::new(
+                            self.plan.string(name),
+                            &self.prepared.literals(start, len),
+                        ),
+                        written: written(self.plan, self.expr, self.schema),
+                        start,
+                        len,
+                    })
+                })());
             }
-            Expr::LambdaParam(binding) => {
-                let position = schema.position_of(binding).ok_or_else(|| {
-                    Error::internal(format!(
-                        "lambda parameter @{}.{} is not in the schema its body was given",
-                        binding.table, binding.column
-                    ))
-                })?;
-                Step::Column(position)
+            fn visit_lambda_param(&mut self, node: &LambdaParamExpr) {
+                let binding = node.binding;
+                self.result = Some(
+                    self.schema
+                        .position_of(binding)
+                        .ok_or_else(|| {
+                            Error::internal(format!(
+                                "lambda parameter @{}.{} is not in the schema its body was given",
+                                binding.table, binding.column
+                            ))
+                        })
+                        .map(Step::Column),
+                );
             }
-            Expr::Lambda { .. } => {
-                return Err(Error::internal(
+            fn visit_lambda(&mut self, _node: &LambdaExpr) {
+                self.result = Some(Err(Error::internal(
                     "a lambda was evaluated outside the function that takes it",
-                ));
+                )));
             }
-            Expr::Function { name, args } if plan.string(name) == "try" => {
-                let [only] = plan.expr_list(args)[..] else {
-                    return Err(Error::internal("a TRY without exactly one operand"));
-                };
-                Step::Try { inner: Box::new(Self::one(plan, only, schema)?) }
-            }
-            Expr::Function { name, args } if plan.string(name) == brew_logical_planner::GENERATED => {
-                let [only, column] = plan.expr_list(args)[..] else {
-                    return Err(Error::internal("a generated column without its operand and name"));
-                };
-                let column = match plan.expr(column) {
-                    Expr::Constant(column) => plan.value(column).as_str().map(str::to_owned),
-                    _ => None,
-                };
-                let Some(column) = column else {
-                    return Err(Error::internal("a generated column named by an expression"));
-                };
-                Step::Generated { inner: Box::new(Self::one(plan, only, schema)?), column }
-            }
-            Expr::Function { name, args } if plan.function(name).is_some() => {
-                let function = plan.function(name).expect("registered function");
-                let (start, len) = self.push_list(plan, plan.expr_list(args), schema)?;
-                let function = function.prepared(&self.literals(start, len))?;
-                Step::Registered { function, written: written(plan, expr, schema), start, len }
-            }
-            Expr::Function { name, args } => {
-                let (start, len) = self.push_list(plan, plan.expr_list(args), schema)?;
-                Step::Function {
-                    recipe: Recipe::new(plan.string(name), &self.literals(start, len)),
-                    written: written(plan, expr, schema),
-                    start,
-                    len,
-                }
-            }
-            Expr::Aggregate { name, .. } => {
-                return Err(Error::internal(format!(
+            fn visit_aggregate(&mut self, node: &AggregateExpr) {
+                self.result = Some(Err(Error::internal(format!(
                     "the {} aggregate was evaluated as an ordinary expression",
-                    plan.string(name)
-                )));
+                    self.plan.string(node.name)
+                ))));
             }
-            Expr::Window { name, .. } => {
-                return Err(Error::internal(format!(
+            fn visit_window(&mut self, node: &WindowExpr) {
+                self.result = Some(Err(Error::internal(format!(
                     "the {} window function was evaluated as an ordinary expression",
-                    plan.string(name)
-                )));
+                    self.plan.string(node.name)
+                ))));
             }
-            Expr::Case { arms, otherwise } => {
-                let mut prepared = Vec::new();
-                for &arm in plan.arm_list(arms) {
-                    prepared.push(PreparedArm {
-                        when: Self::one(plan, arm.when, schema)?,
-                        then: Self::one(plan, arm.then, schema)?,
-                        when_reads: reads(plan, arm.when, schema),
-                        then_reads: reads(plan, arm.then, schema),
-                    });
-                }
-                let otherwise_reads =
-                    otherwise.map(|otherwise| reads(plan, otherwise, schema)).unwrap_or_default();
-                let otherwise = match otherwise {
-                    Some(otherwise) => Some(Self::one(plan, otherwise, schema)?),
-                    None => None,
-                };
-                let blend = blending(&ty, &prepared, otherwise.as_ref());
-                Step::Case { arms: prepared, otherwise, otherwise_reads, blend }
+            fn visit_case(&mut self, node: &CaseExpr) {
+                let CaseExpr { arms, otherwise } = *node;
+                self.result = Some((|| {
+                    let mut prepared = Vec::new();
+                    for &arm in self.plan.arm_list(arms) {
+                        prepared.push(PreparedArm {
+                            when: Prepared::one(self.plan, arm.when, self.schema)?,
+                            then: Prepared::one(self.plan, arm.then, self.schema)?,
+                            when_reads: reads(self.plan, arm.when, self.schema),
+                            then_reads: reads(self.plan, arm.then, self.schema),
+                        });
+                    }
+                    let otherwise_reads = otherwise
+                        .map(|otherwise| reads(self.plan, otherwise, self.schema))
+                        .unwrap_or_default();
+                    let otherwise = match otherwise {
+                        Some(otherwise) => Some(Prepared::one(self.plan, otherwise, self.schema)?),
+                        None => None,
+                    };
+                    let blend = blending(self.ty, &prepared, otherwise.as_ref());
+                    Ok(Step::Case { arms: prepared, otherwise, otherwise_reads, blend })
+                })());
             }
-            Expr::Extension(reference) => {
-                return Err(Error::not_implemented(format!(
+            fn visit_extension(&mut self, node: &dyn Expression) {
+                self.result = Some(Err(Error::not_implemented(format!(
                     "expression extension `{}` has no built-in physical evaluator",
-                    plan.expression(reference).kind_name()
-                )));
+                    node.kind_name()
+                ))));
             }
-        };
+        }
+        let mut visitor =
+            StepBuilder { prepared: self, plan, expr, schema, ty: &ty, result: None };
+        plan.expression(expr).accept(&mut visitor);
+        let step = visitor.result.expect("visitor produced a prepared step")?;
         Ok(self.place(plan, expr, step, ty))
     }
 
@@ -1831,16 +1922,17 @@ impl Prepared {
         let mut subject: Option<ExprRef> = None;
         let mut values = Vec::with_capacity(children.len());
         for &child in children {
-            let Expr::Compare { op: found, left, right } = plan.expr(child) else {
+            let Some(&CompareExpr { op: found, left, right }) = plan.expr_as::<CompareExpr>(child)
+            else {
                 return Ok(None);
             };
             if found != wanted || !same(plan, *subject.get_or_insert(left), left) {
                 return Ok(None);
             }
-            let Expr::Constant(reference) = plan.expr(right) else {
+            let Some(constant) = plan.expr_as::<ConstantExpr>(right) else {
                 return Ok(None);
             };
-            values.push(plan.value(reference).clone());
+            values.push(plan.value(constant.value).clone());
         }
         let (Some(subject), Some(mut members)) =
             (subject, Members::of(&values, op == Connective::And))
@@ -1908,7 +2000,9 @@ impl Prepared {
 /// It runs as one call, [`brew_functions::kernels`]'s `__brew_stamp_seconds`, rather than as a cast to a
 /// double, an interval per row and a shift by it.
 fn stamped_seconds(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(ExprRef, ExprRef)> {
-    let Expr::Function { name, args } = plan.expr(expr) else { return None };
+    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(expr) else {
+        return None;
+    };
     if plan.string(name) != "+" || plan.expr_type(expr) != &LogicalType::Timestamp {
         return None;
     }
@@ -1918,9 +2012,13 @@ fn stamped_seconds(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(
     if plan.expr_type(stamp) != &LogicalType::Timestamp {
         return None;
     }
-    let Expr::Function { name, args } = plan.expr(interval) else { return None };
+    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(interval) else {
+        return None;
+    };
     let &[cast] = plan.expr_list(args) else { return None };
-    let Expr::Cast { input, try_cast: false } = plan.expr(cast) else { return None };
+    let Some(&CastExpr { input, try_cast: false }) = plan.expr_as::<CastExpr>(cast) else {
+        return None;
+    };
     let whole = matches!(
         plan.expr_type(input),
         LogicalType::TinyInt
@@ -1950,7 +2048,9 @@ fn widened(
     plan: &impl brew_expr::ExprAccess,
     expr: ExprRef,
 ) -> Option<(&'static str, ExprRef, ExprRef)> {
-    let Expr::Function { name, args } = plan.expr(expr) else { return None };
+    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(expr) else {
+        return None;
+    };
     let call = match plan.string(name) {
         "+" => "__brew_widened_add",
         "-" => "__brew_widened_subtract",
@@ -1963,7 +2063,9 @@ fn widened(
     }
     let &[one, other] = plan.expr_list(args) else { return None };
     let narrow = |side: ExprRef| {
-        let Expr::Cast { input, try_cast: false } = plan.expr(side) else { return None };
+        let Some(&CastExpr { input, try_cast: false }) = plan.expr_as::<CastExpr>(side) else {
+            return None;
+        };
         let held = matches!(
             *plan.expr_type(input),
             LogicalType::Decimal { width: under, scale: at } if under <= 18 && at == scale
@@ -1975,20 +2077,21 @@ fn widened(
 
 /// The text and the character count of `substring(text, 1, count)`, when that is what `expr` is.
 fn leading(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(ExprRef, usize)> {
-    let Expr::Function { name, args } = plan.expr(expr) else { return None };
+    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(expr) else {
+        return None;
+    };
     let &[text, start, count] = plan.expr_list(args) else { return None };
     if !matches!(plan.string(name), "substring" | "substr")
         || plan.expr_type(text) != &LogicalType::Varchar
     {
         return None;
     }
-    let whole = |at: ExprRef| match plan.expr(at) {
-        Expr::Constant(value) => match plan.value(value) {
+    let whole = |at: ExprRef| {
+        plan.expr_as::<ConstantExpr>(at).and_then(|constant| match plan.value(constant.value) {
             Value::BigInt(held) => Some(*held),
             Value::Integer(held) => Some(i64::from(*held)),
             _ => None,
-        },
-        _ => None,
+        })
     };
     if whole(start)? != 1 {
         return None;
@@ -2003,27 +2106,49 @@ fn same(plan: &impl brew_expr::ExprAccess, left: ExprRef, right: ExprRef) -> boo
     if plan.expr_type(left) != plan.expr_type(right) {
         return false;
     }
-    match (plan.expr(left), plan.expr(right)) {
-        (Expr::Column(one), Expr::Column(other)) => one == other,
-        (Expr::Input(one), Expr::Input(other)) => one == other,
-        (Expr::Constant(one), Expr::Constant(other)) => {
-            plan.value(one).identical(plan.value(other))
-        }
-        (
-            Expr::Cast { input: one, try_cast: first },
-            Expr::Cast { input: other, try_cast: second },
-        ) => first == second && same(plan, one, other),
-        (
-            Expr::Function { name: one, args: first },
-            Expr::Function { name: other, args: second },
-        ) => {
-            let (first, second) = (plan.expr_list(first), plan.expr_list(second));
-            plan.string(one) == plan.string(other)
-                && first.len() == second.len()
-                && first.iter().zip(second).all(|(&one, &other)| same(plan, one, other))
-        }
-        _ => false,
+    struct Same<'a, P> {
+        plan: &'a P,
+        right: ExprRef,
+        matched: bool,
     }
+    impl<P: brew_expr::ExprAccess> BoundExprVisitor for Same<'_, P> {
+        fn visit_column(&mut self, one: &ColumnExpr) {
+            self.matched = self.plan.expr_as::<ColumnExpr>(self.right) == Some(one);
+        }
+        fn visit_input(&mut self, one: &InputExpr) {
+            self.matched = self.plan.expr_as::<InputExpr>(self.right) == Some(one);
+        }
+        fn visit_constant(&mut self, one: &ConstantExpr) {
+            self.matched = self.plan.expr_as::<ConstantExpr>(self.right).is_some_and(|other| {
+                self.plan.value(one.value).identical(self.plan.value(other.value))
+            });
+        }
+        fn visit_cast(&mut self, one: &CastExpr) {
+            self.matched = self.plan.expr_as::<CastExpr>(self.right).is_some_and(|other| {
+                one.try_cast == other.try_cast && same(self.plan, one.input, other.input)
+            });
+        }
+        fn visit_function(&mut self, one: &FunctionExpr) {
+            self.matched = self.plan.expr_as::<FunctionExpr>(self.right).is_some_and(|other| {
+                let (first, second) =
+                    (self.plan.expr_list(one.args), self.plan.expr_list(other.args));
+                self.plan.string(one.name) == self.plan.string(other.name)
+                    && first.len() == second.len()
+                    && first.iter().zip(second).all(|(&a, &b)| same(self.plan, a, b))
+            });
+        }
+        fn visit_compare(&mut self, _node: &CompareExpr) {}
+        fn visit_conjunction(&mut self, _node: &ConjunctionExpr) {}
+        fn visit_aggregate(&mut self, _node: &AggregateExpr) {}
+        fn visit_window(&mut self, _node: &WindowExpr) {}
+        fn visit_case(&mut self, _node: &CaseExpr) {}
+        fn visit_lambda(&mut self, _node: &LambdaExpr) {}
+        fn visit_lambda_param(&mut self, _node: &LambdaParamExpr) {}
+        fn visit_extension(&mut self, _node: &dyn Expression) {}
+    }
+    let mut visitor = Same { plan, right, matched: false };
+    plan.expression(left).accept(&mut visitor);
+    visitor.matched
 }
 
 /// What touching a value of this type costs, against a fixed width one as the unit.
@@ -2243,8 +2368,8 @@ fn reads(plan: &impl brew_expr::ExprAccess, expr: ExprRef, schema: &Schema) -> V
     // them out would give an arm after the first a null where each element should be.
     plan.read_parameters(expr, &mut |binding| reads.extend(schema.position_of(binding)));
     fn slots(plan: &impl brew_expr::ExprAccess, expr: ExprRef, reads: &mut Vec<usize>) {
-        if let Expr::Input(position) = plan.expr(expr) {
-            reads.push(position as usize);
+        if let Some(input) = plan.expr_as::<InputExpr>(expr) {
+            reads.push(input.index as usize);
         }
         plan.for_each_operand(expr, &mut |child| slots(plan, child, reads));
     }

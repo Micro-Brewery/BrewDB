@@ -1,5 +1,5 @@
 use brew_common::{Field, LogicalType};
-use brew_expr::{ColumnBinding, Expr, ExprAccess, ExprArena};
+use brew_expr::{ColumnBinding, ColumnExpr, ExprAccess, ExprArena, InputExpr};
 use std::sync::Arc;
 
 use crate::{InputBindings, Operator, Schema};
@@ -20,27 +20,28 @@ fn layout(bindings: &[ColumnBinding]) -> Schema {
 fn binding_views_are_operator_scoped_and_leave_the_logical_arena_intact() {
     let mut arena = ExprArena::default();
     let column = ColumnBinding::new(7, 1);
-    let expr = arena.add_expr(Expr::Column(column), LogicalType::Integer);
+    let expr = arena.add_expression(ColumnExpr::new(column), LogicalType::Integer);
     let first = layout(&[column, ColumnBinding::new(7, 0)]);
     let second = layout(&[ColumnBinding::new(7, 0), column]);
     let one = InputBindings::resolve(&arena, &[expr], &first).expect("first layout");
     let two = InputBindings::resolve(&arena, &[expr], &second).expect("second layout");
-    assert_eq!(one.expressions(&arena).expr(expr), Expr::Input(0));
-    assert_eq!(two.expressions(&arena).expr(expr), Expr::Input(1));
-    assert_eq!(arena.expr(expr), Expr::Column(column));
+    assert_eq!(one.expressions(&arena).expr_as::<InputExpr>(expr), Some(&InputExpr::new(0)));
+    assert_eq!(two.expressions(&arena).expr_as::<InputExpr>(expr), Some(&InputExpr::new(1)));
+    assert_eq!(arena.expr_as::<ColumnExpr>(expr), Some(&ColumnExpr::new(column)));
     assert!(!arena.has_input_slots());
 }
 
 #[test]
 fn wrong_scope_and_wrong_type_are_rejected_before_preparation() {
     let mut arena = ExprArena::default();
-    let column = arena.add_expr(Expr::Column(ColumnBinding::new(3, 0)), LogicalType::Integer);
+    let column =
+        arena.add_expression(ColumnExpr::new(ColumnBinding::new(3, 0)), LogicalType::Integer);
     assert!(
         InputBindings::resolve(&arena, &[column], &layout(&[ColumnBinding::new(4, 0)])).is_err()
     );
     let wrong_type = Schema::numbered(vec![Field::new("c", LogicalType::BigInt)], 3);
     assert!(InputBindings::resolve(&arena, &[column], &wrong_type).is_err());
-    let input = arena.add_expr(Expr::Input(0), LogicalType::Integer);
+    let input = arena.add_expression(InputExpr::new(0), LogicalType::Integer);
     assert!(InputBindings::resolve(&arena, &[input], &wrong_type).is_err());
 }
 
@@ -49,7 +50,7 @@ fn a_layout_rewrite_must_update_its_executable_slots() {
     let mut arena = ExprArena::default();
     let a = ColumnBinding::new(1, 0);
     let b = ColumnBinding::new(1, 1);
-    let expr = arena.add_expr(Expr::Column(a), LogicalType::Integer);
+    let expr = arena.add_expression(ColumnExpr::new(a), LogicalType::Integer);
     let inputs =
         InputBindings::resolve(&arena, &[expr], &layout(&[a, b])).expect("original layout");
     let scan = Operator {
@@ -87,7 +88,7 @@ fn replacing_a_scan_layout_rebinds_downstream_projection_slots() {
     let mut arena = ExprArena::default();
     let a = ColumnBinding::new(1, 0);
     let b = ColumnBinding::new(1, 1);
-    let expr = arena.add_expr(Expr::Column(a), LogicalType::Integer);
+    let expr = arena.add_expression(ColumnExpr::new(a), LogicalType::Integer);
     let scan = Scan {
         output: layout(&[a, b]),
         binding: SourceBinding { source: SourceId(0), columns: vec![Some(0), Some(1)] },
@@ -129,17 +130,23 @@ fn replacing_a_scan_layout_rebinds_downstream_projection_slots() {
         })
         .expect("rewrite");
     let project = rewritten.operators()[1].node.downcast_ref::<Project>().expect("project");
-    assert_eq!(project.bindings.expressions(&arena).expr(expr), Expr::Input(1));
+    assert_eq!(
+        project.bindings.expressions(&arena).expr_as::<InputExpr>(expr),
+        Some(&InputExpr::new(1))
+    );
     let original = plan.operators()[1].node.downcast_ref::<Project>().expect("original");
-    assert_eq!(original.bindings.expressions(&arena).expr(expr), Expr::Input(0));
-    assert_eq!(arena.expr(expr), Expr::Column(a));
+    assert_eq!(
+        original.bindings.expressions(&arena).expr_as::<InputExpr>(expr),
+        Some(&InputExpr::new(0))
+    );
+    assert_eq!(arena.expr_as::<ColumnExpr>(expr), Some(&ColumnExpr::new(a)));
 }
 
 #[test]
 fn forward_inputs_and_unreachable_operators_are_rejected() {
     let mut arena = ExprArena::default();
     let column = ColumnBinding::new(1, 0);
-    let expr = arena.add_expr(Expr::Column(column), LogicalType::Integer);
+    let expr = arena.add_expression(ColumnExpr::new(column), LogicalType::Integer);
     let output = layout(&[column]);
     let scan = Scan {
         output: output.clone(),

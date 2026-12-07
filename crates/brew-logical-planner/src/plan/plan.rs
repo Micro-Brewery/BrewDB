@@ -10,7 +10,7 @@ use brew_common::{ColumnFacts, Error, Field, LogicalType, Origin, Result, Span, 
 use crate::plan::annotations::PlanAnnotations;
 use crate::plan::reducer::Reducer;
 use crate::plan::{ExprRef, NodeRef, Slice, StrRef, ValueRef};
-use brew_expr::{Arm, ColumnBinding, Expr, SortKey};
+use brew_expr::{AggregateExpr, Arm, ColumnBinding, SortKey, WindowExpr};
 
 /// A bound logical plan.
 ///
@@ -505,16 +505,6 @@ impl Plan {
         Some(self.add_expression_at(updated, ty, span))
     }
 
-    /// Appends an expression and the type it evaluates to.
-    pub fn add_expr(&mut self, expr: Expr, ty: LogicalType) -> ExprRef {
-        self.expressions.add_expr(expr, ty)
-    }
-
-    /// Appends an expression and its type with the source range that produced it.
-    pub fn add_expr_at(&mut self, expr: Expr, ty: LogicalType, span: Span) -> ExprRef {
-        self.expressions.add_expr_at(expr, ty, span)
-    }
-
     /// Appends any concrete [`brew_expr::Expression`] (built-in typed struct or custom extension)
     /// or boxed `Box<dyn brew_expr::Expression>` and its return type.
     pub fn add_expression(
@@ -543,9 +533,9 @@ impl Plan {
 
     /// Appends a constant expression, taking its type from the value.
     ///
-    /// The shorthand for the common case. A typed null needs [`Plan::add_expr`] with
-    /// [`Expr::Constant`] instead, since a `NULL` literal knows its type from context and not from
-    /// itself.
+    /// The shorthand for the common case. A typed null needs [`Plan::add_expression`] with
+    /// [`brew_expr::ConstantExpr`] instead, since a `NULL` literal knows its type from context and
+    /// not from itself.
     pub fn add_constant(&mut self, value: Value) -> ExprRef {
         self.expressions.add_constant(value)
     }
@@ -624,14 +614,22 @@ impl Plan {
         self.expressions.expression(reference)
     }
 
-    /// Lightweight [`Expr`] enum view of the expression at `reference`.
-    ///
-    /// # Panics
-    ///
-    /// If the reference is not in the arena.
+    /// Downcasts the expression at `reference` to concrete type `T`.
     #[must_use]
-    pub fn expr(&self, reference: ExprRef) -> Expr {
-        self.expressions.expr(reference)
+    pub fn expr_as<T: brew_expr::Expression + 'static>(&self, reference: ExprRef) -> Option<&T> {
+        self.expressions.expr_as::<T>(reference)
+    }
+
+    /// Returns `true` if the expression at `reference` has concrete type `T`.
+    #[must_use]
+    pub fn is_expr<T: brew_expr::Expression + 'static>(&self, reference: ExprRef) -> bool {
+        self.expressions.is_expr::<T>(reference)
+    }
+
+    /// High-level bound expression view pairing node + arena + return type + span.
+    #[must_use]
+    pub fn bound_expr(&self, reference: ExprRef) -> brew_expr::BoundExpr<'_> {
+        brew_expr::ExprAccess::bound_expr(self, reference)
     }
 
     /// The type the expression at `reference` evaluates to.
@@ -1004,7 +1002,10 @@ impl Plan {
             let aggregate_allowed = scope == crate::plan::ExpressionScope::Aggregate;
             let window_allowed = scope == crate::plan::ExpressionScope::Window;
             self.checked_expr(expr, reference)?;
-            if window_allowed && let Expr::Window { args, filter, order, .. } = self.expr(expr) {
+            if window_allowed
+                && let Some(&WindowExpr { args, filter, order, .. }) =
+                    self.expr_as::<WindowExpr>(expr)
+            {
                 let keys: Vec<ExprRef> =
                     self.sort_key_list(order).iter().map(|key| key.expr).collect();
                 let nested =
@@ -1019,7 +1020,10 @@ impl Plan {
             if self.reaches_a_window(expr) {
                 return fail("has a window function outside a window list");
             }
-            if aggregate_allowed && let Expr::Aggregate { args, filter, .. } = self.expr(expr) {
+            if aggregate_allowed
+                && let Some(&AggregateExpr { args, filter, .. }) =
+                    self.expr_as::<AggregateExpr>(expr)
+            {
                 let nested = self
                     .expr_list(args)
                     .iter()
@@ -1179,7 +1183,7 @@ mod tests {
     use crate::plan::JoinKind;
 
     use super::*;
-    use brew_expr::{ColumnBinding, CompareOp};
+    use brew_expr::{ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConstantExpr};
 
     #[test]
     fn a_fresh_plan_is_a_valid_plan() {
@@ -1191,8 +1195,8 @@ mod tests {
     #[test]
     fn every_node_and_expression_carries_a_span_through_an_in_place_rewrite() {
         let mut plan = Plan::new();
-        let expr = plan.add_expr_at(
-            Expr::Column(ColumnBinding::new(7, 0)),
+        let expr = plan.add_expression_at(
+            ColumnExpr { binding: ColumnBinding::new(7, 0) },
             LogicalType::Integer,
             Span::new(7, 12),
         );
@@ -1236,7 +1240,7 @@ mod tests {
     fn a_typed_null_is_allowed_to_disagree_with_its_value() {
         let mut plan = Plan::new();
         let null = plan.add_value(Value::Null);
-        plan.add_expr(Expr::Constant(null), LogicalType::Varchar);
+        plan.add_expression(ConstantExpr { value: null }, LogicalType::Varchar);
         plan.validate().expect("a typed null is the point of carrying types separately");
     }
 
@@ -1244,7 +1248,7 @@ mod tests {
     fn a_constant_that_disagrees_with_its_value_is_caught() {
         let mut plan = Plan::new();
         let value = plan.add_value(Value::Integer(1));
-        plan.add_expr(Expr::Constant(value), LogicalType::Varchar);
+        plan.add_expression(ConstantExpr { value }, LogicalType::Varchar);
         let message = plan.validate().unwrap_err().to_string();
         assert!(message.contains("disagrees"), "unhelpful message: {message}");
     }
@@ -1295,13 +1299,13 @@ mod tests {
     fn an_aggregate_outside_an_aggregate_list_is_caught() {
         let mut plan = Plan::new();
         let name = plan.intern("count_star");
-        let count = plan.add_expr(
-            Expr::Aggregate { name, args: Slice::EMPTY, distinct: false, filter: None },
+        let count = plan.add_expression(
+            AggregateExpr { name, args: Slice::EMPTY, distinct: false, filter: None },
             LogicalType::BigInt,
         );
         let zero = plan.add_constant(Value::BigInt(0));
-        let compare = plan.add_expr(
-            Expr::Compare { op: CompareOp::Greater, left: count, right: zero },
+        let compare = plan.add_expression(
+            CompareExpr { op: CompareOp::Greater, left: count, right: zero },
             LogicalType::Boolean,
         );
         let filter = plan.add_node(logical::Filter { input: 0, predicate: compare });
@@ -1314,8 +1318,8 @@ mod tests {
     fn an_aggregate_inside_an_aggregate_list_is_fine() {
         let mut plan = Plan::new();
         let name = plan.intern("count_star");
-        let count = plan.add_expr(
-            Expr::Aggregate { name, args: Slice::EMPTY, distinct: false, filter: None },
+        let count = plan.add_expression(
+            AggregateExpr { name, args: Slice::EMPTY, distinct: false, filter: None },
             LogicalType::BigInt,
         );
         let aggregates = plan.add_expr_list(&[count]);
@@ -1333,8 +1337,8 @@ mod tests {
     fn a_window_function_outside_a_window_list_is_caught() {
         let mut plan = Plan::new();
         let name = plan.intern("row_number");
-        let call = plan.add_expr(
-            Expr::Window {
+        let call = plan.add_expression(
+            WindowExpr {
                 name,
                 args: Slice::EMPTY,
                 distinct: false,
@@ -1361,13 +1365,19 @@ mod tests {
     fn a_link_join_is_refused_for_what_a_forward_link_cannot_answer() {
         let refused = |kind, count: usize| {
             let mut plan = Plan::new();
-            let left = plan.add_expr(Expr::Column(ColumnBinding::new(0, 0)), LogicalType::BigInt);
-            let on = plan.add_expr(
-                Expr::Compare { op: CompareOp::Equal, left, right: left },
+            let left = plan.add_expression(
+                ColumnExpr { binding: ColumnBinding::new(0, 0) },
+                LogicalType::BigInt,
+            );
+            let on = plan.add_expression(
+                CompareExpr { op: CompareOp::Equal, left, right: left },
                 LogicalType::Boolean,
             );
             let conditions = plan.add_expr_list(&vec![on; count]);
-            let rid = plan.add_expr(Expr::Column(ColumnBinding::new(0, 1)), LogicalType::BigInt);
+            let rid = plan.add_expression(
+                ColumnExpr { binding: ColumnBinding::new(0, 1) },
+                LogicalType::BigInt,
+            );
             let child = plan.add_node(logical::Dummy);
             let parent = plan.add_node(logical::Dummy);
             let join = plan.add_node(logical::LinkJoin {
@@ -1421,8 +1431,8 @@ mod tests {
         let mut plan = Plan::new();
         let left = plan.add_constant(Value::Integer(1));
         let forward = u32::try_from(plan.expr_count()).unwrap() + 1;
-        plan.add_expr_at(
-            Expr::Compare { op: CompareOp::Equal, left, right: forward },
+        plan.add_expression_at(
+            CompareExpr { op: CompareOp::Equal, left, right: forward },
             LogicalType::Boolean,
             Span::new(0, 0),
         );

@@ -16,7 +16,7 @@ use brew_common::{Error, LogicalType, PaddedRows, Result, SqlState, Value};
 use brew_parser::NONE;
 use brew_parser::ast::{self, Ast};
 use crate::plan as logical;
-use crate::plan::{ColumnBinding, Expr, ExprRef, NodeRef};
+use crate::plan::{ColumnBinding, ColumnExpr, ExprRef, NodeRef};
 
 use crate::bind::binder::{Binder, ROWID};
 use crate::bind::scope::{Scope, Visible};
@@ -55,7 +55,7 @@ impl Binder<'_> {
         let mut exprs = Vec::with_capacity(scope.columns.len() + 1);
         let mut names = Vec::with_capacity(scope.columns.len() + 1);
         for column in &scope.columns {
-            exprs.push(self.add_expr(Expr::Column(column.binding), column.ty.clone()));
+            exprs.push(self.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
             names.push(self.plan_mut().intern(&column.name));
         }
         for (at, column) in scope.columns.iter_mut().enumerate() {
@@ -108,7 +108,7 @@ impl Binder<'_> {
         match scope.markers_of(compare, &table)[..] {
             [(binding, scan)] => {
                 self.number_scan(scan);
-                return Ok(self.add_expr(Expr::Column(binding), LogicalType::BigInt));
+                return Ok(self.add_expression(ColumnExpr::new(binding), LogicalType::BigInt));
             }
             [] => {}
             _ => {
@@ -128,7 +128,7 @@ impl Binder<'_> {
             })
             .collect();
         if let [column] = structs[..] {
-            return Ok(self.add_expr(Expr::Column(column.binding), column.ty.clone()));
+            return Ok(self.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
         }
         // A relation whose marker a join could not carry, which is a full join the binder put
         // together out of other plans. Its rows are counted as rows, which only differs from the

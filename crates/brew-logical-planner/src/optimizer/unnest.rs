@@ -11,8 +11,10 @@ use std::collections::HashMap;
 
 use brew_common::{Error, LogicalType, Result, Value};
 use crate::plan::{
-    Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef,
-    Plan,
+    AggregateExpr, Bound, BoundExprVisitor, BuildSide, CaseExpr, CastExpr, ColumnBinding,
+    ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef,
+    Expression, FunctionExpr, InputExpr, JoinKind, LambdaExpr, LambdaParamExpr, NodeRef, Plan,
+    WindowExpr,
 };
 
 use crate::optimizer::domain;
@@ -150,7 +152,7 @@ fn scalar_correlated_filter(
     let mut projected_names = plan.name_list(names).to_vec();
     let mut outputs = HashMap::new();
     for (position, &expr) in projected.iter().enumerate() {
-        if let Expr::Column(binding) = plan.expr(expr) {
+        if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(expr) {
             outputs.insert(binding, position);
         }
     }
@@ -168,8 +170,8 @@ fn scalar_correlated_filter(
             let position = projected.len();
             let column = find_column_expr(plan, condition, binding)
                 .expect("the condition holds this column");
-            let source = plan.add_expr_at(
-                Expr::Column(binding),
+            let source = plan.add_expression_at(
+                ColumnExpr::new(binding),
                 plan.expr_type(column).clone(),
                 plan.expr_span(column),
             );
@@ -260,8 +262,8 @@ fn scalar_projection_domain(
     let mut projected_names = plan.name_list(names).to_vec();
     for (position, &source) in outer_exprs.iter().enumerate() {
         let output = rewritten.len();
-        rewritten.push(plan.add_expr_at(
-            Expr::Column(ColumnBinding::new(domain_index, u32::try_from(position).ok()?)),
+        rewritten.push(plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(domain_index, u32::try_from(position).ok()?)),
             plan.expr_type(source).clone(),
             plan.expr_span(source),
         ));
@@ -274,13 +276,13 @@ fn scalar_projection_domain(
 
     let mut all = plan.expr_list(conditions).to_vec();
     for (position, &outer_expr) in outer_exprs.iter().enumerate() {
-        let right_expr = plan.add_expr_at(
-            Expr::Column(ColumnBinding::new(index, u32::try_from(visible + position).ok()?)),
+        let right_expr = plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(index, u32::try_from(visible + position).ok()?)),
             plan.expr_type(outer_expr).clone(),
             plan.expr_span(outer_expr),
         );
-        all.push(plan.add_expr_at(
-            Expr::Compare { op: CompareOp::NotDistinctFrom, left: outer_expr, right: right_expr },
+        all.push(plan.add_expression_at(
+            CompareExpr { op: CompareOp::NotDistinctFrom, left: outer_expr, right: right_expr },
             LogicalType::Boolean,
             plan.expr_span(outer_expr),
         ));
@@ -383,8 +385,8 @@ fn exists_domain(
         .iter()
         .enumerate()
         .map(|(position, source)| {
-            plan.add_expr_at(
-                Expr::Column(ColumnBinding::new(domain_index, u32::try_from(position).unwrap())),
+            plan.add_expression_at(
+                ColumnExpr::new(ColumnBinding::new(domain_index, u32::try_from(position).unwrap())),
                 plan.expr_type(*source).clone(),
                 plan.expr_span(*source),
             )
@@ -403,8 +405,8 @@ fn exists_domain(
     let mut projected = vec![marker];
     let mut names = plan.name_list(marker_names).to_vec();
     for (position, &source) in outer_exprs.iter().enumerate() {
-        projected.push(plan.add_expr_at(
-            Expr::Column(ColumnBinding::new(grouped_index, u32::try_from(position).ok()?)),
+        projected.push(plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(grouped_index, u32::try_from(position).ok()?)),
             plan.expr_type(source).clone(),
             plan.expr_span(source),
         ));
@@ -416,13 +418,13 @@ fn exists_domain(
 
     let mut all = plan.expr_list(conditions).to_vec();
     for (position, &outer_expr) in outer_exprs.iter().enumerate() {
-        let right_expr = plan.add_expr_at(
-            Expr::Column(ColumnBinding::new(index, u32::try_from(position + 1).ok()?)),
+        let right_expr = plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(index, u32::try_from(position + 1).ok()?)),
             plan.expr_type(outer_expr).clone(),
             plan.expr_span(outer_expr),
         );
-        all.push(plan.add_expr_at(
-            Expr::Compare { op: CompareOp::NotDistinctFrom, left: outer_expr, right: right_expr },
+        all.push(plan.add_expression_at(
+            CompareExpr { op: CompareOp::NotDistinctFrom, left: outer_expr, right: right_expr },
             LogicalType::Boolean,
             plan.expr_span(outer_expr),
         ));
@@ -555,8 +557,8 @@ fn scalar_aggregate_domain(
     });
     let inner_outputs: HashMap<ColumnBinding, usize> =
         inner_keys.iter().copied().enumerate().map(|(position, key)| (key, position)).collect();
-    let presence = plan.add_expr_at(
-        Expr::Column(ColumnBinding::new(inner_index, u32::try_from(marker_position).ok()?)),
+    let presence = plan.add_expression_at(
+        ColumnExpr::new(ColumnBinding::new(inner_index, u32::try_from(marker_position).ok()?)),
         LogicalType::Boolean,
         predicate.map_or_else(|| plan.expr_span(outer_exprs[0]), |expr| plan.expr_span(expr)),
     );
@@ -594,8 +596,8 @@ fn scalar_aggregate_domain(
         })
         .collect();
     for (position, &source) in outer_exprs.iter().enumerate() {
-        grouped_exprs.push(plan.add_expr_at(
-            Expr::Column(ColumnBinding::new(domain_index, u32::try_from(position).ok()?)),
+        grouped_exprs.push(plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(domain_index, u32::try_from(position).ok()?)),
             plan.expr_type(source).clone(),
             plan.expr_span(source),
         ));
@@ -634,8 +636,8 @@ fn scalar_aggregate_domain(
     let mut projected_names = plan.name_list(names).to_vec();
     for (position, &source) in outer_exprs.iter().enumerate() {
         let output = projected.len();
-        projected.push(plan.add_expr_at(
-            Expr::Column(ColumnBinding::new(
+        projected.push(plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(
                 aggregate_index,
                 u32::try_from(original_groups.len() + position).ok()?,
             )),
@@ -658,16 +660,16 @@ fn scalar_aggregate_domain(
 
     let mut all = plan.expr_list(conditions).to_vec();
     for (position, &outer_expr) in outer_exprs.iter().enumerate() {
-        let right_expr = plan.add_expr_at(
-            Expr::Column(ColumnBinding::new(
+        let right_expr = plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(
                 index,
                 u32::try_from(plan.expr_list(exprs).len() - added + position).ok()?,
             )),
             plan.expr_type(outer_expr).clone(),
             plan.expr_span(outer_expr),
         );
-        all.push(plan.add_expr_at(
-            Expr::Compare { op: CompareOp::NotDistinctFrom, left: outer_expr, right: right_expr },
+        all.push(plan.add_expression_at(
+            CompareExpr { op: CompareOp::NotDistinctFrom, left: outer_expr, right: right_expr },
             LogicalType::Boolean,
             plan.expr_span(outer_expr),
         ));
@@ -717,7 +719,8 @@ fn scalar_count_aggregate(
         return None;
     }
     let counts = plan.expr_list(aggregates).iter().any(|&call| {
-        matches!(plan.expr(call), Expr::Aggregate { name, .. } if matches!(plan.string(name), "count" | "count_star"))
+        plan.expr_as::<AggregateExpr>(call)
+            .is_some_and(|agg| matches!(plan.string(agg.name), "count" | "count_star"))
     });
     let padded =
         plan.expr_list(exprs).iter().any(|&expr| !null_over_nulls(plan, expr, aggregate_index));
@@ -774,14 +777,14 @@ fn scalar_count_aggregate(
     let inner_input = make_filter(plan, input, local);
     let mut domain_conditions = Vec::new();
     for (position, (_, inner_expr, outer_expr)) in keys.iter().enumerate() {
-        let domain_key = plan.add_expr_at(
-            Expr::Column(ColumnBinding::new(domain_index, u32::try_from(position).ok()?)),
+        let domain_key = plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(domain_index, u32::try_from(position).ok()?)),
             plan.expr_type(*outer_expr).clone(),
             plan.expr_span(*outer_expr),
         );
         let span = plan.expr_span(*inner_expr);
-        domain_conditions.push(plan.add_expr_at(
-            Expr::Compare { op: CompareOp::Equal, left: domain_key, right: *inner_expr },
+        domain_conditions.push(plan.add_expression_at(
+            CompareExpr { op: CompareOp::Equal, left: domain_key, right: *inner_expr },
             LogicalType::Boolean,
             span,
         ));
@@ -805,8 +808,8 @@ fn scalar_count_aggregate(
     let original_groups = plan.expr_list(groups).to_vec();
     let mut grouped_exprs = original_groups.clone();
     for (position, (_, _, outer_expr)) in keys.iter().enumerate() {
-        grouped_exprs.push(plan.add_expr_at(
-            Expr::Column(ColumnBinding::new(domain_index, u32::try_from(position).ok()?)),
+        grouped_exprs.push(plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(domain_index, u32::try_from(position).ok()?)),
             plan.expr_type(*outer_expr).clone(),
             plan.expr_span(*outer_expr),
         ));
@@ -824,8 +827,8 @@ fn scalar_count_aggregate(
     let mut outputs = HashMap::new();
     for (position, (binding, _, outer_expr)) in keys.into_iter().enumerate() {
         let output = projected.len();
-        projected.push(plan.add_expr_at(
-            Expr::Column(ColumnBinding::new(
+        projected.push(plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(
                 aggregate_index,
                 u32::try_from(original_groups.len() + position).ok()?,
             )),
@@ -866,11 +869,13 @@ fn scalar_count_aggregate(
 }
 
 fn null_safe_equality(plan: &mut Plan, expr: ExprRef) -> ExprRef {
-    let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(expr) else {
+    let Some(&CompareExpr { op: CompareOp::Equal, left, right }) =
+        plan.expr_as::<CompareExpr>(expr)
+    else {
         return expr;
     };
-    plan.add_expr_at(
-        Expr::Compare { op: CompareOp::NotDistinctFrom, left, right },
+    plan.add_expression_at(
+        CompareExpr { op: CompareOp::NotDistinctFrom, left, right },
         LogicalType::Boolean,
         plan.expr_span(expr),
     )
@@ -883,20 +888,46 @@ fn null_safe_equality(plan: &mut Plan, expr: ExprRef) -> ExprRef {
 /// arithmetic or a comparison with one as an operand do. `coalesce`, a `CASE`, a constant and
 /// anything this does not know are taken not to.
 fn null_over_nulls(plan: &Plan, expr: ExprRef, index: u32) -> bool {
-    match plan.expr(expr) {
-        Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
-        Expr::Column(binding) => binding.table == index,
-        Expr::Cast { input, .. } => null_over_nulls(plan, input, index),
-        Expr::Compare { op, left, right } => {
-            !matches!(op, CompareOp::DistinctFrom | CompareOp::NotDistinctFrom)
-                && (null_over_nulls(plan, left, index) || null_over_nulls(plan, right, index))
-        }
-        Expr::Function { name, args } => {
-            matches!(plan.string(name), "+" | "-" | "*" | "/" | "//" | "%")
-                && plan.expr_list(args).iter().any(|&arg| null_over_nulls(plan, arg, index))
-        }
-        _ => false,
+    struct Visitor<'a> {
+        plan: &'a Plan,
+        index: u32,
+        result: bool,
     }
+    impl BoundExprVisitor for Visitor<'_> {
+        fn visit_input(&mut self, _: &InputExpr) {
+            unreachable!("physical input slots cannot enter logical optimization");
+        }
+        fn visit_column(&mut self, expr: &ColumnExpr) {
+            self.result = expr.binding.table == self.index;
+        }
+        fn visit_cast(&mut self, expr: &CastExpr) {
+            self.result = null_over_nulls(self.plan, expr.input, self.index);
+        }
+        fn visit_compare(&mut self, expr: &CompareExpr) {
+            self.result = !matches!(expr.op, CompareOp::DistinctFrom | CompareOp::NotDistinctFrom)
+                && (null_over_nulls(self.plan, expr.left, self.index)
+                    || null_over_nulls(self.plan, expr.right, self.index));
+        }
+        fn visit_function(&mut self, expr: &FunctionExpr) {
+            self.result = matches!(self.plan.string(expr.name), "+" | "-" | "*" | "/" | "//" | "%")
+                && self
+                    .plan
+                    .expr_list(expr.args)
+                    .iter()
+                    .any(|&arg| null_over_nulls(self.plan, arg, self.index));
+        }
+        fn visit_constant(&mut self, _: &ConstantExpr) {}
+        fn visit_conjunction(&mut self, _: &ConjunctionExpr) {}
+        fn visit_aggregate(&mut self, _: &AggregateExpr) {}
+        fn visit_window(&mut self, _: &WindowExpr) {}
+        fn visit_case(&mut self, _: &CaseExpr) {}
+        fn visit_lambda(&mut self, _: &LambdaExpr) {}
+        fn visit_lambda_param(&mut self, _: &LambdaParamExpr) {}
+        fn visit_extension(&mut self, _: &dyn Expression) {}
+    }
+    let mut visitor = Visitor { plan, index, result: false };
+    plan.expression(expr).accept(&mut visitor);
+    visitor.result
 }
 
 /// An aggregate that skips the padded row a left join from the domain adds for a missing key.
@@ -904,21 +935,22 @@ fn null_over_nulls(plan: &Plan, expr: ExprRef, index: u32) -> bool {
 /// `count(*)` becomes a count of the presence column, and every other call gets a filter that the
 /// presence column is not null, so it answers what it answers over no rows.
 fn with_presence(plan: &mut Plan, call: ExprRef, presence: ExprRef) -> ExprRef {
-    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(call) else {
+    let Some(&AggregateExpr { name, args, distinct, filter }) = plan.expr_as::<AggregateExpr>(call)
+    else {
         return call;
     };
     let span = plan.expr_span(call);
     let null = plan.add_value(Value::Null);
-    let null = plan.add_expr_at(Expr::Constant(null), plan.expr_type(presence).clone(), span);
-    let present = plan.add_expr_at(
-        Expr::Compare { op: CompareOp::DistinctFrom, left: presence, right: null },
+    let null = plan.add_expression_at(ConstantExpr::new(null), plan.expr_type(presence).clone(), span);
+    let present = plan.add_expression_at(
+        CompareExpr { op: CompareOp::DistinctFrom, left: presence, right: null },
         LogicalType::Boolean,
         span,
     );
     let filter = if let Some(filter) = filter {
         let children = plan.add_expr_list(&[filter, present]);
-        Some(plan.add_expr_at(
-            Expr::Conjunction { op: ConjunctionOp::And, children },
+        Some(plan.add_expression_at(
+            ConjunctionExpr { op: ConjunctionOp::And, children },
             LogicalType::Boolean,
             span,
         ))
@@ -932,8 +964,8 @@ fn with_presence(plan: &mut Plan, call: ExprRef, presence: ExprRef) -> ExprRef {
     } else {
         (name, args, distinct)
     };
-    plan.add_expr_at(
-        Expr::Aggregate { name, args, distinct, filter },
+    plan.add_expression_at(
+        AggregateExpr { name, args, distinct, filter },
         plan.expr_type(call).clone(),
         span,
     )
@@ -958,7 +990,8 @@ fn scalar_aggregate(
     let logical::Aggregate { input: filtered, index: aggregate_index, groups, aggregates } =
         (plan.node(grouped)).downcast_ref::<logical::Aggregate>().copied()?;
     if plan.expr_list(aggregates).iter().any(|&call| {
-        matches!(plan.expr(call), Expr::Aggregate { name, .. } if matches!(plan.string(name), "count" | "count_star"))
+        plan.expr_as::<AggregateExpr>(call)
+            .is_some_and(|agg| matches!(plan.string(agg.name), "count" | "count_star"))
     }) {
         return None;
     }
@@ -1018,8 +1051,8 @@ fn scalar_aggregate(
     let mut projected = projected;
     for (binding, source, aggregate_output) in inner_keys {
         let output = projected.len();
-        projected.push(plan.add_expr_at(
-            Expr::Column(ColumnBinding::new(
+        projected.push(plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(
                 aggregate_index,
                 u32::try_from(aggregate_output).ok()?,
             )),
@@ -1059,12 +1092,12 @@ fn shift_aggregate_outputs(
     groups: usize,
     added: usize,
 ) -> ExprRef {
-    if let Expr::Column(binding) = plan.expr(expr) {
+    if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(expr) {
         if binding.table == aggregate_index && binding.column as usize >= groups {
             let ty = plan.expr_type(expr).clone();
             let span = plan.expr_span(expr);
-            return plan.add_expr_at(
-                Expr::Column(ColumnBinding::new(
+            return plan.add_expression_at(
+                ColumnExpr::new(ColumnBinding::new(
                     binding.table,
                     binding.column + u32::try_from(added).expect("aggregate width"),
                 )),
@@ -1127,14 +1160,14 @@ fn mark(
     let mut selected_output_names = plan.name_list(selected_names).to_vec();
     let mut outputs = HashMap::new();
     for (position, &expr) in projected[..projected.len() - 1].iter().enumerate() {
-        let Expr::Column(binding) = plan.expr(expr) else {
+        let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(expr) else {
             continue;
         };
         if binding.table != selected_index {
             continue;
         }
         let source = *selected_outputs.get(binding.column as usize)?;
-        if let Expr::Column(source_binding) = plan.expr(source) {
+        if let Some(&ColumnExpr { binding: source_binding }) = plan.expr_as::<ColumnExpr>(source) {
             outputs.insert(source_binding, position);
         }
     }
@@ -1154,8 +1187,8 @@ fn mark(
             selected_outputs.push(source);
             selected_output_names.push(plan.intern(&format!("__correlated_{selected_position}")));
             let projected_position = projected.len();
-            let projected_source = plan.add_expr_at(
-                Expr::Column(ColumnBinding::new(
+            let projected_source = plan.add_expression_at(
+                ColumnExpr::new(ColumnBinding::new(
                     selected_index,
                     u32::try_from(selected_position).ok()?,
                 )),
@@ -1196,9 +1229,9 @@ fn mark(
         let condition = replace_inner(plan, condition, index, &outputs);
         let span = plan.expr_span(condition);
         let value = plan.add_value(Value::Boolean(true));
-        let truth = plan.add_expr_at(Expr::Constant(value), LogicalType::Boolean, span);
-        all.push(plan.add_expr_at(
-            Expr::Compare { op: CompareOp::NotDistinctFrom, left: condition, right: truth },
+        let truth = plan.add_expression_at(ConstantExpr::new(value), LogicalType::Boolean, span);
+        all.push(plan.add_expression_at(
+            CompareExpr { op: CompareOp::NotDistinctFrom, left: condition, right: truth },
             LogicalType::Boolean,
             span,
         ));
@@ -1273,8 +1306,8 @@ fn exists(
     let mut projected = vec![marker];
     let mut names = plan.name_list(marker_names).to_vec();
     for (position, &key) in keys.iter().enumerate() {
-        let source = plan.add_expr_at(
-            Expr::Column(ColumnBinding::new(grouped, u32::try_from(position).ok()?)),
+        let source = plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(grouped, u32::try_from(position).ok()?)),
             plan.expr_type(key).clone(),
             plan.expr_span(key),
         );
@@ -1314,21 +1347,21 @@ fn equality_pair(
     outer: &crate::optimizer::tables::TableSet,
     inner: &crate::optimizer::tables::TableSet,
 ) -> Option<(ColumnBinding, ExprRef, ExprRef)> {
-    let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(expr) else {
+    let &CompareExpr { op: CompareOp::Equal, left, right } = plan.expr_as::<CompareExpr>(expr)?
+    else {
         return None;
     };
-    match (plan.expr(left), plan.expr(right)) {
-        (Expr::Column(inner_column), Expr::Column(outer_column))
-            if inner.contains(inner_column.table) && outer.contains(outer_column.table) =>
-        {
-            Some((inner_column, left, right))
-        }
-        (Expr::Column(outer_column), Expr::Column(inner_column))
-            if outer.contains(outer_column.table) && inner.contains(inner_column.table) =>
-        {
-            Some((inner_column, right, left))
-        }
-        _ => None,
+    let (Some(&ColumnExpr { binding: left_col }), Some(&ColumnExpr { binding: right_col })) =
+        (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ColumnExpr>(right))
+    else {
+        return None;
+    };
+    if inner.contains(left_col.table) && outer.contains(right_col.table) {
+        Some((left_col, left, right))
+    } else if outer.contains(left_col.table) && inner.contains(right_col.table) {
+        Some((right_col, right, left))
+    } else {
+        None
     }
 }
 
@@ -1383,7 +1416,9 @@ fn independent_leaf(plan: &Plan, input: NodeRef, outer: &crate::optimizer::table
 }
 
 fn split(plan: &Plan, expr: ExprRef, found: &mut impl FnMut(ExprRef)) {
-    if let Expr::Conjunction { op: ConjunctionOp::And, children } = plan.expr(expr) {
+    if let Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) =
+        plan.expr_as::<ConjunctionExpr>(expr)
+    {
         for &child in plan.expr_list(children) {
             split(plan, child, found);
         }
@@ -1398,8 +1433,8 @@ fn make_filter(plan: &mut Plan, input: NodeRef, parts: Vec<ExprRef>) -> NodeRef 
         1 => parts[0],
         _ => {
             let children = plan.add_expr_list(&parts);
-            plan.add_expr(
-                Expr::Conjunction { op: ConjunctionOp::And, children },
+            plan.add_expression(
+                ConjunctionExpr { op: ConjunctionOp::And, children },
                 LogicalType::Boolean,
             )
         }
@@ -1413,14 +1448,14 @@ fn replace_inner(
     index: u32,
     outputs: &HashMap<ColumnBinding, usize>,
 ) -> ExprRef {
-    if let Expr::Column(binding) = plan.expr(expr) {
+    if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(expr) {
         let Some(&position) = outputs.get(&binding) else {
             return expr;
         };
         let ty = plan.expr_type(expr).clone();
         let span = plan.expr_span(expr);
-        return plan.add_expr_at(
-            Expr::Column(ColumnBinding::new(
+        return plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(
                 index,
                 u32::try_from(position).expect("projection width"),
             )),
@@ -1432,50 +1467,20 @@ fn replace_inner(
 }
 
 fn find_column_expr(plan: &Plan, expr: ExprRef, wanted: ColumnBinding) -> Option<ExprRef> {
-    if matches!(plan.expr(expr), Expr::Column(binding) if binding == wanted) {
-        return Some(expr);
+    assert!(
+        !plan.is_expr::<InputExpr>(expr),
+        "physical input slots cannot enter logical optimization"
+    );
+    if let Some(column) = plan.expr_as::<ColumnExpr>(expr) {
+        return (column.binding == wanted).then_some(expr);
     }
-    match plan.expr(expr) {
-        Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
-        Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => None,
-        Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => {
-            find_column_expr(plan, input, wanted)
+    let mut found = None;
+    plan.for_each_operand(expr, &mut |child| {
+        if found.is_none() {
+            found = find_column_expr(plan, child, wanted);
         }
-        Expr::Compare { left, right, .. } => {
-            find_column_expr(plan, left, wanted).or_else(|| find_column_expr(plan, right, wanted))
-        }
-        Expr::Conjunction { children, .. } | Expr::Function { args: children, .. } => {
-            plan.expr_list(children).iter().find_map(|&child| find_column_expr(plan, child, wanted))
-        }
-        Expr::Aggregate { args, filter, .. } => plan
-            .expr_list(args)
-            .iter()
-            .chain(filter.iter())
-            .find_map(|&child| find_column_expr(plan, child, wanted)),
-        Expr::Window { args, filter, order, .. } => {
-            let keys: Vec<ExprRef> = plan.sort_key_list(order).iter().map(|key| key.expr).collect();
-            plan.expr_list(args)
-                .iter()
-                .chain(filter.iter())
-                .chain(keys.iter())
-                .find_map(|&child| find_column_expr(plan, child, wanted))
-        }
-        Expr::Case { arms, otherwise } => plan
-            .arm_list(arms)
-            .iter()
-            .flat_map(|arm| [arm.when, arm.then])
-            .chain(otherwise)
-            .find_map(|child| find_column_expr(plan, child, wanted)),
-        Expr::Extension(_) => {
-            let mut found = None;
-            plan.for_each_operand(expr, &mut |child| {
-                if found.is_none() {
-                    found = find_column_expr(plan, child, wanted);
-                }
-            });
-            found
-        }
-    }
+    });
+    found
 }
 
 #[cfg(test)]

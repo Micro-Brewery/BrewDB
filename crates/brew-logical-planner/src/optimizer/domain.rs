@@ -35,8 +35,9 @@ use std::collections::HashMap;
 
 use brew_common::{Field, LogicalType, Span, Value};
 use crate::plan::{
-    Arm, Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind,
-    NodeRef, Plan, Slice, SortKey, WindowBound, WindowExclude, WindowFrame, WindowUnit,
+    AggregateExpr, Arm, Bound, BuildSide, CaseExpr, ColumnBinding, ColumnExpr, CompareExpr,
+    CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, FunctionExpr, JoinKind,
+    NodeRef, Plan, Slice, SortKey, WindowBound, WindowExclude, WindowExpr, WindowFrame, WindowUnit,
 };
 
 use crate::optimizer::tables::{TableSet, produced};
@@ -238,10 +239,10 @@ pub(crate) fn lower(
     for (key, &carried) in keys.iter().zip(&pushed.keys) {
         let ty = plan.expr_type(key.expr).clone();
         let span = plan.expr_span(key.expr);
-        let here = plan.add_expr_at(Expr::Column(key.binding), ty.clone(), span);
-        let there = plan.add_expr_at(Expr::Column(carried), ty, span);
-        all.push(plan.add_expr_at(
-            Expr::Compare { op: CompareOp::NotDistinctFrom, left: here, right: there },
+        let here = plan.add_expression_at(ColumnExpr::new(key.binding), ty.clone(), span);
+        let there = plan.add_expression_at(ColumnExpr::new(carried), ty, span);
+        all.push(plan.add_expression_at(
+            CompareExpr { op: CompareOp::NotDistinctFrom, left: here, right: there },
             LogicalType::Boolean,
             span,
         ));
@@ -397,7 +398,7 @@ fn push(
                 for (position, (key, &binding)) in keys.iter().zip(&below.keys).enumerate() {
                     let ty = plan.expr_type(key.expr).clone();
                     let span = plan.expr_span(key.expr);
-                    projected.push(plan.add_expr_at(Expr::Column(binding), ty, span));
+                    projected.push(plan.add_expression_at(ColumnExpr::new(binding), ty, span));
                     projected_names.push(plan.intern(&format!("__domain_{position}")));
                     carried.push(ColumnBinding::new(
                         at_index,
@@ -441,7 +442,7 @@ fn push(
                     for (key, &binding) in keys.iter().zip(&below.keys) {
                         let ty = plan.expr_type(key.expr).clone();
                         let span = plan.expr_span(key.expr);
-                        kept.push(plan.add_expr_at(Expr::Column(binding), ty, span));
+                        kept.push(plan.add_expression_at(ColumnExpr::new(binding), ty, span));
                     }
                     plan.add_expr_list(&kept)
                 };
@@ -460,7 +461,7 @@ fn push(
                 for (key, &binding) in keys.iter().zip(&below.keys) {
                     let ty = plan.expr_type(key.expr).clone();
                     let span = plan.expr_span(key.expr);
-                    let expr = plan.add_expr_at(Expr::Column(binding), ty, span);
+                    let expr = plan.add_expression_at(ColumnExpr::new(binding), ty, span);
                     ordering.push(SortKey { expr, descending: false, nulls_first: false });
                 }
                 for key in plan.sort_key_list(order).to_vec() {
@@ -798,7 +799,7 @@ fn window(
     for (key, &binding) in keys.iter().zip(&below.keys) {
         let ty = plan.expr_type(key.expr).clone();
         let span = plan.expr_span(key.expr);
-        divided.push(plan.add_expr_at(Expr::Column(binding), ty, span));
+        divided.push(plan.add_expression_at(ColumnExpr::new(binding), ty, span));
     }
     for expr in plan.expr_list(partition).to_vec() {
         divided.push(remap(plan, expr, &map));
@@ -879,7 +880,7 @@ fn branch(
         // grouping shifts its aggregates along its output. Everything else leaves a binding where
         // it was, so the map is empty and the lookup costs nothing.
         let moved = below.moved.get(&binding).copied().unwrap_or(binding);
-        let column = plan.add_expr_at(Expr::Column(moved), ty, span);
+        let column = plan.add_expression_at(ColumnExpr::new(moved), ty, span);
         let name = plan.intern(&format!("__branch_{position}"));
         if position < split {
             projected.push(column);
@@ -890,7 +891,7 @@ fn branch(
     }
     for (position, (key, &binding)) in keys.iter().zip(&below.keys).enumerate() {
         let ty = plan.expr_type(key.expr).clone();
-        projected.push(plan.add_expr_at(Expr::Column(binding), ty, span));
+        projected.push(plan.add_expression_at(ColumnExpr::new(binding), ty, span));
         named.push(plan.intern(&format!("__domain_{position}")));
     }
     for (column, name) in behind {
@@ -947,7 +948,7 @@ fn limited(
     let mut divided = Vec::new();
     for (key, &binding) in keys.iter().zip(&below.keys) {
         let ty = plan.expr_type(key.expr).clone();
-        divided.push(plan.add_expr_at(Expr::Column(binding), ty, span));
+        divided.push(plan.add_expression_at(ColumnExpr::new(binding), ty, span));
     }
     let partition = plan.add_expr_list(&divided);
 
@@ -973,8 +974,8 @@ fn limited(
     for function in if ties { &["row_number", "rank"][..] } else { &["row_number"] } {
         let name = plan.intern(function);
         let args = plan.add_expr_list(&[]);
-        calls.push(plan.add_expr_at(
-            Expr::Window {
+        calls.push(plan.add_expression_at(
+            WindowExpr {
                 name,
                 args,
                 distinct: false,
@@ -997,14 +998,17 @@ fn limited(
         expressions,
     });
 
-    let numbered =
-        plan.add_expr_at(Expr::Column(ColumnBinding::new(at_index, 0)), LogicalType::BigInt, span);
+    let numbered = plan.add_expression_at(
+        ColumnExpr::new(ColumnBinding::new(at_index, 0)),
+        LogicalType::BigInt,
+        span,
+    );
     // With ties the upper bound is on the rank and not the row number. A row past the count ties
     // with the last row the count took exactly when no more rows than the count sort before it.
     // A count of nought takes no row and so leaves none to tie with.
     let ranked = match ties {
-        true => plan.add_expr_at(
-            Expr::Column(ColumnBinding::new(at_index, 1)),
+        true => plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(at_index, 1)),
             LogicalType::BigInt,
             span,
         ),
@@ -1013,8 +1017,8 @@ fn limited(
     let upper = |count: u64| if count == 0 { numbered } else { ranked };
     let mut bounds = Vec::new();
     let mut compare = |plan: &mut Plan, op, left, right| {
-        bounds.push(plan.add_expr_at(
-            Expr::Compare { op, left, right },
+        bounds.push(plan.add_expression_at(
+            CompareExpr { op, left, right },
             LogicalType::Boolean,
             span,
         ));
@@ -1071,8 +1075,8 @@ fn limited(
         1 => bounds[0],
         _ => {
             let children = plan.add_expr_list(&bounds);
-            plan.add_expr_at(
-                Expr::Conjunction { op: ConjunctionOp::And, children },
+            plan.add_expression_at(
+                ConjunctionExpr { op: ConjunctionOp::And, children },
                 LogicalType::Boolean,
                 span,
             )
@@ -1112,14 +1116,14 @@ const OFFSET_ROWS: &str = "__brew_offset_rows";
 /// A number of rows as a `BIGINT` constant.
 fn rows(plan: &mut Plan, rows: u64, span: Span) -> Option<ExprRef> {
     let value = plan.add_value(Value::BigInt(i64::try_from(rows).ok()?));
-    Some(plan.add_expr_at(Expr::Constant(value), LogicalType::BigInt, span))
+    Some(plan.add_expression_at(ConstantExpr::new(value), LogicalType::BigInt, span))
 }
 
 /// A call that answers a `BIGINT`, which every call a limit is written with does.
 fn big_call(plan: &mut Plan, name: &str, args: &[ExprRef], span: Span) -> ExprRef {
     let name = plan.intern(name);
     let args = plan.add_expr_list(args);
-    plan.add_expr_at(Expr::Function { name, args }, LogicalType::BigInt, span)
+    plan.add_expression_at(FunctionExpr { name, args }, LogicalType::BigInt, span)
 }
 
 /// One end of a frame with its expression rewritten, when it has one.
@@ -1183,7 +1187,7 @@ fn values(
         let numbers: Vec<ExprRef> = (0..count)
             .map(|at| {
                 let value = plan.add_value(Value::Integer(at));
-                plan.add_expr_at(Expr::Constant(value), counter.clone(), span)
+                plan.add_expression_at(ConstantExpr::new(value), counter.clone(), span)
             })
             .collect();
         let numbered: Vec<Slice> =
@@ -1194,14 +1198,15 @@ fn values(
         let table = walk::fresh_index(plan);
         let source = plan.add_node(logical::Values { index: table, columns: named, rows: counted });
         let input = plan.add_node(logical::CrossProduct { left: domain, right: source });
-        let which = plan.add_expr_at(Expr::Column(ColumnBinding::new(table, 0)), counter, span);
+        let which =
+            plan.add_expression_at(ColumnExpr::new(ColumnBinding::new(table, 0)), counter, span);
         let mut chosen = Vec::new();
         for (column, field) in fields.iter().enumerate() {
             let (last, rest) = held.split_last().expect("more than one row");
             let mut arms = Vec::new();
             for (at, written) in rest.iter().enumerate() {
-                let when = plan.add_expr_at(
-                    Expr::Compare { op: CompareOp::Equal, left: which, right: numbers[at] },
+                let when = plan.add_expression_at(
+                    CompareExpr { op: CompareOp::Equal, left: which, right: numbers[at] },
                     LogicalType::Boolean,
                     span,
                 );
@@ -1213,8 +1218,8 @@ fn values(
             // others are false and writing it would only give the folder something to remove.
             let otherwise = remap(plan, last[column], &map);
             let arms = plan.add_arms(&arms);
-            chosen.push(plan.add_expr_at(
-                Expr::Case { arms, otherwise: Some(otherwise) },
+            chosen.push(plan.add_expression_at(
+                CaseExpr { arms, otherwise: Some(otherwise) },
                 field.ty.clone(),
                 span,
             ));
@@ -1231,7 +1236,11 @@ fn values(
     for (position, key) in keys.iter().enumerate() {
         let ty = plan.expr_type(key.expr).clone();
         let at = u32::try_from(position).expect("key count");
-        projected.push(plan.add_expr_at(Expr::Column(ColumnBinding::new(index, at)), ty, span));
+        projected.push(plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(index, at)),
+            ty,
+            span,
+        ));
         names.push(plan.intern(&format!("__domain_{position}")));
         carried.push(ColumnBinding::new(at_index, u32::try_from(width + position).expect("width")));
     }
@@ -1336,7 +1345,7 @@ fn aggregate(
     for (position, (key, &binding)) in keys.iter().zip(&below.keys).enumerate() {
         let ty = plan.expr_type(key.expr).clone();
         let span = plan.expr_span(key.expr);
-        grouped.push(plan.add_expr_at(Expr::Column(binding), ty, span));
+        grouped.push(plan.add_expression_at(ColumnExpr::new(binding), ty, span));
         carried.push(ColumnBinding::new(
             at_index,
             u32::try_from(width + position).expect("grouping width"),
@@ -1380,18 +1389,26 @@ fn aggregate(
         let ty = plan.expr_type(key.expr).clone();
         let span = plan.expr_span(key.expr);
         let at = u32::try_from(position).expect("key count");
-        carried_exprs.push(plan.add_expr_at(Expr::Column(ColumnBinding::new(inner, at)), ty, span));
+        carried_exprs.push(plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(inner, at)),
+            ty,
+            span,
+        ));
         carried_names.push(plan.intern(&format!("__domain_{position}")));
     }
     for (position, &call) in calls.iter().enumerate() {
         let ty = plan.expr_type(call).clone();
         let span = plan.expr_span(call);
         let at = u32::try_from(keys.len() + position).expect("aggregate width");
-        carried_exprs.push(plan.add_expr_at(Expr::Column(ColumnBinding::new(inner, at)), ty, span));
+        carried_exprs.push(plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(inner, at)),
+            ty,
+            span,
+        ));
         carried_names.push(plan.intern(&format!("__aggregate_{position}")));
     }
     let present = plan.add_value(Value::Boolean(true));
-    carried_exprs.push(plan.add_expr(Expr::Constant(present), LogicalType::Boolean));
+    carried_exprs.push(plan.add_expression(ConstantExpr::new(present), LogicalType::Boolean));
     carried_names.push(plan.intern("__present"));
     let exprs = plan.add_expr_list(&carried_exprs);
     let names = plan.add_name_list(&carried_names);
@@ -1402,10 +1419,15 @@ fn aggregate(
         let ty = plan.expr_type(key.expr).clone();
         let span = plan.expr_span(key.expr);
         let at = u32::try_from(position).expect("key count");
-        let here = plan.add_expr_at(Expr::Column(ColumnBinding::new(index, at)), ty.clone(), span);
-        let there = plan.add_expr_at(Expr::Column(ColumnBinding::new(marker, at)), ty, span);
-        conditions.push(plan.add_expr_at(
-            Expr::Compare { op: CompareOp::NotDistinctFrom, left: here, right: there },
+        let here = plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(index, at)),
+            ty.clone(),
+            span,
+        );
+        let there =
+            plan.add_expression_at(ColumnExpr::new(ColumnBinding::new(marker, at)), ty, span);
+        conditions.push(plan.add_expression_at(
+            CompareExpr { op: CompareOp::NotDistinctFrom, left: here, right: there },
             LogicalType::Boolean,
             span,
         ));
@@ -1421,8 +1443,8 @@ fn aggregate(
 
     // The aggregates come first and the keys after, which is the output an ungrouped aggregate had,
     // so everything above this reads the column it already read.
-    let present = plan.add_expr(
-        Expr::Column(ColumnBinding::new(
+    let present = plan.add_expression(
+        ColumnExpr::new(ColumnBinding::new(
             marker,
             u32::try_from(keys.len() + calls.len()).expect("projection width"),
         )),
@@ -1434,8 +1456,11 @@ fn aggregate(
         let ty = plan.expr_type(call).clone();
         let span = plan.expr_span(call);
         let at = u32::try_from(keys.len() + position).expect("aggregate width");
-        let column =
-            plan.add_expr_at(Expr::Column(ColumnBinding::new(marker, at)), ty.clone(), span);
+        let column = plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(marker, at)),
+            ty.clone(),
+            span,
+        );
         repaired.push(match empty_answer(plan, call) {
             None => column,
             Some(value) => {
@@ -1443,9 +1468,10 @@ fn aggregate(
                     return None;
                 }
                 let reference = plan.add_value(value);
-                let otherwise = plan.add_expr_at(Expr::Constant(reference), ty.clone(), span);
+                let otherwise =
+                    plan.add_expression_at(ConstantExpr::new(reference), ty.clone(), span);
                 let arms = plan.add_arms(&[Arm { when: present, then: column }]);
-                plan.add_expr_at(Expr::Case { arms, otherwise: Some(otherwise) }, ty, span)
+                plan.add_expression_at(CaseExpr { arms, otherwise: Some(otherwise) }, ty, span)
             }
         });
         repaired_names.push(plan.intern(&format!("__aggregate_{position}")));
@@ -1455,7 +1481,11 @@ fn aggregate(
         let ty = plan.expr_type(key.expr).clone();
         let span = plan.expr_span(key.expr);
         let at = u32::try_from(position).expect("key count");
-        repaired.push(plan.add_expr_at(Expr::Column(ColumnBinding::new(index, at)), ty, span));
+        repaired.push(plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(index, at)),
+            ty,
+            span,
+        ));
         repaired_names.push(plan.intern(&format!("__domain_{position}")));
         repaired_keys.push(ColumnBinding::new(
             at_index,
@@ -1475,10 +1505,8 @@ fn aggregate(
 /// brew. `count(*)` is held as a call to `count_star` with no arguments and `count(x)` as a call to
 /// `count` with one, and both of them answer 0 over no rows.
 fn empty_answer(plan: &Plan, call: ExprRef) -> Option<Value> {
-    let Expr::Aggregate { name, .. } = plan.expr(call) else {
-        return None;
-    };
-    matches!(plan.string(name), "count" | "count_star").then_some(Value::BigInt(0))
+    let agg = plan.expr_as::<AggregateExpr>(call)?;
+    matches!(plan.string(agg.name), "count" | "count_star").then_some(Value::BigInt(0))
 }
 
 /// Pushes the domain into whichever sides of a two input operator have to carry it.
@@ -1554,10 +1582,10 @@ fn sides(
         for (key, (&here, &there)) in keys.iter().zip(one.keys.iter().zip(&other.keys)) {
             let ty = plan.expr_type(key.expr).clone();
             let span = plan.expr_span(key.expr);
-            let mine = plan.add_expr_at(Expr::Column(here), ty.clone(), span);
-            let yours = plan.add_expr_at(Expr::Column(there), ty, span);
-            all.push(plan.add_expr_at(
-                Expr::Compare { op: CompareOp::NotDistinctFrom, left: mine, right: yours },
+            let mine = plan.add_expression_at(ColumnExpr::new(here), ty.clone(), span);
+            let yours = plan.add_expression_at(ColumnExpr::new(there), ty, span);
+            all.push(plan.add_expression_at(
+                CompareExpr { op: CompareOp::NotDistinctFrom, left: mine, right: yours },
                 LogicalType::Boolean,
                 span,
             ));
@@ -1644,10 +1672,10 @@ fn filtering(
         for (key, (&here, &there)) in keys.iter().zip(first.keys.iter().zip(&other.keys)) {
             let ty = plan.expr_type(key.expr).clone();
             let span = plan.expr_span(key.expr);
-            let mine = plan.add_expr_at(Expr::Column(here), ty.clone(), span);
-            let yours = plan.add_expr_at(Expr::Column(there), ty, span);
-            all.push(plan.add_expr_at(
-                Expr::Compare { op: CompareOp::NotDistinctFrom, left: mine, right: yours },
+            let mine = plan.add_expression_at(ColumnExpr::new(here), ty.clone(), span);
+            let yours = plan.add_expression_at(ColumnExpr::new(there), ty, span);
+            all.push(plan.add_expression_at(
+                CompareExpr { op: CompareOp::NotDistinctFrom, left: mine, right: yours },
                 LogicalType::Boolean,
                 span,
             ));
@@ -1730,28 +1758,28 @@ fn either(
         }
         let position = exprs.len();
         relabel.insert(binding, at(at_index, position));
-        exprs.push(plan.add_expr_at(Expr::Column(binding), ty, span));
+        exprs.push(plan.add_expression_at(ColumnExpr::new(binding), ty, span));
         names.push(plan.intern(&format!("__kept_{position}")));
     }
 
     let mut carried = Vec::new();
     for (position, (key, (&here, &there))) in keys.iter().zip(left.iter().zip(right)).enumerate() {
         let ty = plan.expr_type(key.expr).clone();
-        let mine = plan.add_expr_at(Expr::Column(here), ty.clone(), span);
-        let tested = plan.add_expr_at(Expr::Column(here), ty.clone(), span);
-        let yours = plan.add_expr_at(Expr::Column(there), ty.clone(), span);
+        let mine = plan.add_expression_at(ColumnExpr::new(here), ty.clone(), span);
+        let tested = plan.add_expression_at(ColumnExpr::new(here), ty.clone(), span);
+        let yours = plan.add_expression_at(ColumnExpr::new(there), ty.clone(), span);
         let nothing = plan.add_value(Value::Null);
-        let absent = plan.add_expr_at(Expr::Constant(nothing), ty.clone(), span);
+        let absent = plan.add_expression_at(ConstantExpr::new(nothing), ty.clone(), span);
         // `IS DISTINCT FROM NULL` is the null safe way to ask whether a value is there, and the
         // rule already writes that comparison, so this needs no function to be resolved.
-        let filled = plan.add_expr_at(
-            Expr::Compare { op: CompareOp::DistinctFrom, left: tested, right: absent },
+        let filled = plan.add_expression_at(
+            CompareExpr { op: CompareOp::DistinctFrom, left: tested, right: absent },
             LogicalType::Boolean,
             span,
         );
         let arms = plan.add_arms(&[Arm { when: filled, then: mine }]);
         carried.push(at(at_index, exprs.len()));
-        exprs.push(plan.add_expr_at(Expr::Case { arms, otherwise: Some(yours) }, ty, span));
+        exprs.push(plan.add_expression_at(CaseExpr { arms, otherwise: Some(yours) }, ty, span));
         names.push(plan.intern(&format!("__domain_{position}")));
     }
 
@@ -1809,13 +1837,13 @@ pub(crate) fn remap(
     if map.is_empty() {
         return expr;
     }
-    if let Expr::Column(binding) = plan.expr(expr) {
-        let Some(&moved) = map.get(&binding) else {
+    if let Some(column) = plan.expr_as::<ColumnExpr>(expr) {
+        let Some(&moved) = map.get(&column.binding) else {
             return expr;
         };
         let ty = plan.expr_type(expr).clone();
         let span = plan.expr_span(expr);
-        return plan.add_expr_at(Expr::Column(moved), ty, span);
+        return plan.add_expression_at(ColumnExpr::new(moved), ty, span);
     }
     walk::rebuild(plan, expr, &mut |plan, child| remap(plan, child, map))
 }

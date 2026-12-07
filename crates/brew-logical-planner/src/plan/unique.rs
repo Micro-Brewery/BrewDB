@@ -46,7 +46,9 @@ use std::collections::BTreeSet;
 use crate::plan::plan::Plan;
 use crate::plan::types::{Bound, JoinKind};
 use crate::plan::{ExprRef, NodeRef, Slice};
-use brew_expr::{ColumnBinding, CompareOp, ConjunctionOp, Expr};
+use brew_expr::{
+    ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr,
+};
 
 /// What is known about telling one node's rows apart.
 ///
@@ -242,7 +244,9 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
                 let source = below(input);
                 let mut keys = Keys::default();
                 for (position, expr) in plan.expr_list(groups).iter().enumerate() {
-                    let Expr::Column(binding) = plan.expr(*expr) else { continue };
+                    let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(*expr) else {
+                        continue;
+                    };
                     if source.constants.contains(&binding) {
                         keys.constants.insert(ColumnBinding::new(index, at_most_u32(position)));
                     }
@@ -271,7 +275,9 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
                 let exprs = plan.expr_list(on);
                 let mut columns = Vec::with_capacity(exprs.len());
                 for expr in exprs {
-                    let Expr::Column(binding) = plan.expr(*expr) else { return keys };
+                    let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(*expr) else {
+                        return keys;
+                    };
                     columns.push(binding);
                 }
                 keys.add(columns);
@@ -369,7 +375,7 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
             {
                 let mut moved = Vec::new();
                 for (position, expr) in plan.expr_list(exprs).iter().enumerate() {
-                    if let Expr::Column(binding) = plan.expr(*expr) {
+                    if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(*expr) {
                         moved.push((binding, ColumnBinding::new(index, at_most_u32(position))));
                     }
                 }
@@ -484,11 +490,13 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
 fn equated(plan: &Plan, conditions: Slice) -> Vec<ColumnBinding> {
     let mut found = Vec::new();
     for condition in plan.expr_list(conditions) {
-        let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(*condition) else {
+        let Some(&CompareExpr { op: CompareOp::Equal, left, right }) =
+            plan.expr_as::<CompareExpr>(*condition)
+        else {
             continue;
         };
         for side in [left, right] {
-            if let Expr::Column(binding) = plan.expr(side) {
+            if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(side) {
                 found.push(binding);
             }
         }
@@ -509,22 +517,25 @@ fn fixed(plan: &Plan, predicate: ExprRef) -> Vec<ColumnBinding> {
 
 /// The walk behind [`fixed`].
 fn collect_fixed(plan: &Plan, predicate: ExprRef, found: &mut Vec<ColumnBinding>) {
-    match plan.expr(predicate) {
-        Expr::Conjunction { op: ConjunctionOp::And, children } => {
-            for child in plan.expr_list(children) {
-                collect_fixed(plan, *child, found);
+    if let Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) =
+        plan.expr_as::<ConjunctionExpr>(predicate)
+    {
+        for child in plan.expr_list(children) {
+            collect_fixed(plan, *child, found);
+        }
+    } else if let Some(&CompareExpr {
+        op: CompareOp::Equal | CompareOp::NotDistinctFrom,
+        left,
+        right,
+    }) = plan.expr_as::<CompareExpr>(predicate)
+    {
+        for (column, other) in [(left, right), (right, left)] {
+            if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(column)
+                && plan.is_expr::<ConstantExpr>(other)
+            {
+                found.push(binding);
             }
         }
-        Expr::Compare { op: CompareOp::Equal | CompareOp::NotDistinctFrom, left, right } => {
-            for (column, other) in [(left, right), (right, left)] {
-                if let (Expr::Column(binding), Expr::Constant(_)) =
-                    (plan.expr(column), plan.expr(other))
-                {
-                    found.push(binding);
-                }
-            }
-        }
-        _ => {}
     }
 }
 
@@ -546,7 +557,7 @@ mod tests {
     use super::{Keys, keys_of};
     use crate::plan::plan::Plan;
     use crate::plan::types::{Bound, JoinKind};
-    use brew_expr::{ColumnBinding, CompareOp, Expr};
+    use brew_expr::{ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr};
 
     /// A scan of two integer columns bound against `index`.
     fn scan(plan: &mut Plan, index: u32) -> u32 {
@@ -567,7 +578,10 @@ mod tests {
 
     /// A column reference of integer type.
     fn column(plan: &mut Plan, table: u32, position: u32) -> u32 {
-        plan.add_expr(Expr::Column(ColumnBinding::new(table, position)), LogicalType::Integer)
+        plan.add_expression(
+            ColumnExpr { binding: ColumnBinding::new(table, position) },
+            LogicalType::Integer,
+        )
     }
 
     /// What the root of a plan is keyed by.
@@ -625,8 +639,8 @@ mod tests {
         let agg = plan.add_node(logical::Aggregate { input, index: 1, groups, aggregates: empty });
         let left = column(&mut plan, 1, 0);
         let one = plan.add_constant(Value::Integer(1));
-        let predicate = plan.add_expr(
-            Expr::Compare { op: CompareOp::Equal, left, right: one },
+        let predicate = plan.add_expression(
+            CompareExpr { op: CompareOp::Equal, left, right: one },
             LogicalType::Boolean,
         );
         let filter = plan.add_node(logical::Filter { input: agg, predicate });
@@ -652,8 +666,8 @@ mod tests {
         let input = scan(&mut plan, 0);
         let left = column(&mut plan, 0, 0);
         let one = plan.add_constant(Value::Integer(1));
-        let predicate = plan.add_expr(
-            Expr::Compare { op: CompareOp::Equal, left, right: one },
+        let predicate = plan.add_expression(
+            CompareExpr { op: CompareOp::Equal, left, right: one },
             LogicalType::Boolean,
         );
         let filter = plan.add_node(logical::Filter { input, predicate });
@@ -680,8 +694,8 @@ mod tests {
         let agg = plan.add_node(logical::Aggregate { input, index: 1, groups, aggregates: empty });
         let left = column(&mut plan, 1, 0);
         let one = plan.add_constant(Value::Integer(1));
-        let predicate = plan.add_expr(
-            Expr::Compare { op: CompareOp::Equal, left, right: one },
+        let predicate = plan.add_expression(
+            CompareExpr { op: CompareOp::Equal, left, right: one },
             LogicalType::Boolean,
         );
         let filter = plan.add_node(logical::Filter { input: agg, predicate });
@@ -701,14 +715,14 @@ mod tests {
         for value in [1i32, 2] {
             let left = column(&mut plan, 1, 0);
             let literal = plan.add_constant(Value::Integer(value));
-            arms.push(plan.add_expr(
-                Expr::Compare { op: CompareOp::Equal, left, right: literal },
+            arms.push(plan.add_expression(
+                CompareExpr { op: CompareOp::Equal, left, right: literal },
                 LogicalType::Boolean,
             ));
         }
         let children = plan.add_expr_list(&arms);
-        let predicate = plan.add_expr(
-            Expr::Conjunction { op: crate::plan::ConjunctionOp::Or, children },
+        let predicate = plan.add_expression(
+            ConjunctionExpr { op: crate::plan::ConjunctionOp::Or, children },
             LogicalType::Boolean,
         );
         let filter = plan.add_node(logical::Filter { input: agg, predicate });
@@ -769,8 +783,8 @@ mod tests {
         });
         let on_left = column(&mut plan, 1, 0);
         let on_right = column(&mut plan, 3, 0);
-        let condition = plan.add_expr(
-            Expr::Compare { op: CompareOp::Equal, left: on_left, right: on_right },
+        let condition = plan.add_expression(
+            CompareExpr { op: CompareOp::Equal, left: on_left, right: on_right },
             LogicalType::Boolean,
         );
         let conditions = plan.add_expr_list(&[condition]);

@@ -75,7 +75,7 @@ use brew_common::{LogicalType, Result, SessionTimeZone};
 use brew_storage_native::graph_model::link::Form;
 use brew_storage_native::graph_model::{Adjacency, KeyMap, Link, PART_ROWS, Pushed, Rids, Spans};
 use brew_common::metrics::Reduced;
-use brew_logical_planner::{BuildSide, ColumnBinding, Expr, ExprRef, JoinKind, NodeRef, Plan};
+use brew_logical_planner::{BuildSide, ColumnBinding, ColumnExpr, ExprRef, JoinKind, NodeRef, Plan};
 use brew_storage::{Blocked, Range};
 use brew_vector::members::Members;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
@@ -1247,7 +1247,10 @@ pub(crate) fn beneath(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Opt
                     if binding.table == index {
                         let exprs = plan.expr_list(exprs);
                         let at = exprs.get(binding.column as usize)?;
-                        let Expr::Column(inner) = plan.expr(*at) else { return None };
+                        let Some(&ColumnExpr { binding: inner }) = plan.expr_as::<ColumnExpr>(*at)
+                        else {
+                            return None;
+                        };
                         binding = inner;
                     }
                     at = input;
@@ -2193,7 +2196,7 @@ impl Found {
 mod tests {
     use brew_common::bounds::{Bound, Op};
     use brew_common::{Field, LogicalType, SessionTimeZone, Value};
-    use brew_logical_planner::{ColumnBinding, Expr, ExprRef, Plan};
+    use brew_logical_planner::{ColumnBinding, ColumnExpr, ExprRef, Plan};
     use brew_storage::Blocked;
     use brew_vector::{Chunk, Validity, Vector};
 
@@ -2283,7 +2286,8 @@ mod tests {
 
     /// A key that is the only column of the side, which is what a `dim.k` in a join condition is.
     fn key(plan: &mut Plan) -> (ExprRef, Schema) {
-        let expr = plan.add_expr(Expr::Column(ColumnBinding::new(1, 0)), LogicalType::Integer);
+        let expr =
+            plan.add_expression(ColumnExpr::new(ColumnBinding::new(1, 0)), LogicalType::Integer);
         let schema = Schema::numbered(vec![Field::new("k", LogicalType::Integer)], 1);
         (expr, schema)
     }

@@ -2,7 +2,7 @@
 
 use crate::operators::logical_operator::LogicalOperator;
 use crate::plan::print::{write_expr_list, write_sort_keys, write_window_frame};
-use crate::plan::{Expr, NodeRef, Slice, WindowBound, WindowFrame};
+use crate::plan::{NodeRef, Slice, WindowBound, WindowExpr, WindowFrame};
 use brew_common::{Error, Result};
 
 /// Window expressions that share one partition, ordering, and frame.
@@ -18,7 +18,7 @@ pub struct Window {
     pub order: Slice,
     /// The complete frame shared by this compatible expression run.
     pub frame: WindowFrame,
-    /// Direct [`Expr::Window`](crate::plan::Expr::Window) expressions appended to the input columns.
+    /// Direct [`WindowExpr`](crate::plan::WindowExpr) expressions appended to the input columns.
     pub expressions: Slice,
 }
 
@@ -83,7 +83,7 @@ impl LogicalOperator for Window {
             return fail("has no window expressions");
         }
         for &expression in expressions {
-            if !matches!(plan.expr(expression), Expr::Window { .. }) {
+            if !plan.is_expr::<WindowExpr>(expression) {
                 return fail("has something in its expression list that is not a window function");
             }
         }

@@ -57,7 +57,7 @@ use crate::plan as logical;
 use std::collections::HashMap;
 
 use brew_common::{Field, LogicalType, Result};
-use crate::plan::{ColumnBinding, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice};
+use crate::plan::{AggregateExpr, ColumnBinding, ColumnExpr, ExprRef, JoinKind, NodeRef, Plan, Slice};
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::walk;
@@ -162,7 +162,10 @@ fn reachable(plan: &Plan, at: NodeRef, held: bool, found: &mut Vec<NodeRef>) {
 
 /// Whether a total of this call over groups of it is the call over the rows.
 fn additive(plan: &Plan, call: ExprRef) -> bool {
-    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(call) else { return false };
+    let Some(&AggregateExpr { name, args, distinct, filter }) = plan.expr_as::<AggregateExpr>(call)
+    else {
+        return false;
+    };
     if distinct || filter.is_some() || plan.expr_list(args).len() != 1 {
         return false;
     }
@@ -376,15 +379,17 @@ fn rewrite(plan: &mut Plan, found: &Found) {
     let calls = plan.expr_list(total_calls).to_vec();
     let mut built = Vec::with_capacity(calls.len());
     for (&call, &at) in calls.iter().zip(&found.calls) {
-        let Expr::Aggregate { name: called, .. } = plan.expr(call) else { return };
+        let Some(&AggregateExpr { name: called, .. }) = plan.expr_as::<AggregateExpr>(call) else {
+            return;
+        };
         let position = u32::try_from(keys + at).expect("an aggregate this wide cannot bind");
         let ty = fields[keys + at].ty.clone();
-        let column = plan.add_expr(Expr::Column(ColumnBinding::new(read, position)), ty);
+        let column = plan.add_expression(ColumnExpr::new(ColumnBinding::new(read, position)), ty);
         let args = plan.add_expr_list(&[column]);
         let span = plan.expr_span(call);
         let ty = plan.expr_type(call).clone();
-        built.push(plan.add_expr_at(
-            Expr::Aggregate { name: called, args, distinct: false, filter: None },
+        built.push(plan.add_expression_at(
+            AggregateExpr { name: called, args, distinct: false, filter: None },
             ty,
             span,
         ));

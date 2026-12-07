@@ -4,7 +4,10 @@ use crate::{
     TopN, Values, plan_physical,
 };
 use brew_common::{ErrorCode, Field, LogicalType, Result};
-use brew_expr::{ColumnBinding, Expr, ExprAccess};
+use brew_expr::{
+    ColumnBinding, ColumnExpr, CompareExpr, ExprAccess, FunctionExpr, InputExpr, LambdaExpr,
+    LambdaParamExpr,
+};
 use brew_logical_planner::{ExpressionScope, LogicalOperator, NodeRef, Plan};
 
 #[derive(Default)]
@@ -33,8 +36,8 @@ fn planned_scan_filter_project_has_one_source_resolution_and_fixed_slots() {
     let project = physical.operators()[2].node.downcast_ref::<Project>().expect("project");
     let (exprs, inputs) = (&project.exprs, &project.bindings);
     let view = inputs.expressions(&plan);
-    assert_eq!(view.expr(exprs[0]), Expr::Input(1));
-    assert_eq!(view.expr(exprs[1]), Expr::Input(0));
+    assert_eq!(view.expr_as::<InputExpr>(exprs[0]), Some(&InputExpr::new(1)));
+    assert_eq!(view.expr_as::<InputExpr>(exprs[1]), Some(&InputExpr::new(0)));
     assert_eq!(plan.to_string(), before);
     plan.validate().expect("logical arena unchanged");
     assert!(physical.explain().contains("Filter (in Scan)"));
@@ -49,8 +52,10 @@ fn a_filter_above_reordered_projection_stays_a_stream() {
     assert_eq!(filter.mode, FilterMode::Stream);
     let predicate = filter.predicate;
     let view = filter.bindings.expressions(&plan);
-    let Expr::Compare { left, .. } = view.expr(predicate) else { panic!("comparison") };
-    assert_eq!(view.expr(left), Expr::Input(0));
+    let Some(&CompareExpr { left, .. }) = view.expr_as::<CompareExpr>(predicate) else {
+        panic!("comparison")
+    };
+    assert_eq!(view.expr_as::<InputExpr>(left), Some(&InputExpr::new(0)));
 }
 
 #[test]
@@ -157,24 +162,25 @@ fn lambda_expression_inside_project_plans_cleanly_with_captured_input_slot() {
     let mut plan = Plan::parse("Get memory.main.t AS t #0 [xs::INTEGER[], k::INTEGER]")
         .expect("logical plan");
     let scan = plan.root();
-    let xs = plan.add_expr(
-        Expr::Column(ColumnBinding::new(0, 0)),
+    let xs = plan.add_expression(
+        ColumnExpr::new(ColumnBinding::new(0, 0)),
         LogicalType::List(Box::new(LogicalType::Integer)),
     );
-    let k = plan.add_expr(Expr::Column(ColumnBinding::new(0, 1)), LogicalType::Integer);
+    let k = plan.add_expression(ColumnExpr::new(ColumnBinding::new(0, 1)), LogicalType::Integer);
     let param_binding = ColumnBinding::new(99, 0);
-    let param_x = plan.add_expr(Expr::LambdaParam(param_binding), LogicalType::Integer);
+    let param_x = plan.add_expression(LambdaParamExpr::new(param_binding), LogicalType::Integer);
     let plus = plan.intern("+");
     let body_args = plan.add_expr_list(&[param_x, k]);
-    let body = plan.add_expr(Expr::Function { name: plus, args: body_args }, LogicalType::Integer);
+    let body =
+        plan.add_expression(FunctionExpr { name: plus, args: body_args }, LogicalType::Integer);
     let param_name = plan.intern("x");
     let params = plan.add_name_list(&[param_name]);
     let lambda =
-        plan.add_expr(Expr::Lambda { table: 99, params, body }, LogicalType::Integer);
+        plan.add_expression(LambdaExpr { table: 99, params, body }, LogicalType::Integer);
     let lt = plan.intern("list_transform");
     let call_args = plan.add_expr_list(&[xs, lambda]);
-    let call = plan.add_expr(
-        Expr::Function { name: lt, args: call_args },
+    let call = plan.add_expression(
+        FunctionExpr { name: lt, args: call_args },
         LogicalType::List(Box::new(LogicalType::Integer)),
     );
     let exprs = plan.add_expr_list(&[call]);
@@ -187,20 +193,23 @@ fn lambda_expression_inside_project_plans_cleanly_with_captured_input_slot() {
     let physical = plan_physical(&plan, plan.root(), &mut Sources::default()).expect("lambda plan");
     let project = physical.root().node.downcast_ref::<Project>().expect("project");
     let view = project.bindings.expressions(&plan);
-    let Expr::Function { args, .. } = view.expr(project.exprs[0]) else {
+    let Some(&FunctionExpr { args, .. }) = view.expr_as::<FunctionExpr>(project.exprs[0]) else {
         panic!("list_transform call");
     };
     let args_slice = view.expr_list(args);
-    assert_eq!(view.expr(args_slice[0]), Expr::Input(0));
-    let Expr::Lambda { body, .. } = view.expr(args_slice[1]) else {
+    assert_eq!(view.expr_as::<InputExpr>(args_slice[0]), Some(&InputExpr::new(0)));
+    let Some(&LambdaExpr { body, .. }) = view.expr_as::<LambdaExpr>(args_slice[1]) else {
         panic!("lambda expression");
     };
-    let Expr::Function { args: inner_args, .. } = view.expr(body) else {
+    let Some(&FunctionExpr { args: inner_args, .. }) = view.expr_as::<FunctionExpr>(body) else {
         panic!("lambda body");
     };
     let inner = view.expr_list(inner_args);
-    assert_eq!(view.expr(inner[0]), Expr::LambdaParam(param_binding));
-    assert_eq!(view.expr(inner[1]), Expr::Input(1));
+    assert_eq!(
+        view.expr_as::<LambdaParamExpr>(inner[0]),
+        Some(&LambdaParamExpr::new(param_binding))
+    );
+    assert_eq!(view.expr_as::<InputExpr>(inner[1]), Some(&InputExpr::new(1)));
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,7 +272,7 @@ fn unmapped_extension_operator_returns_not_implemented_before_resolving_sources(
 #[test]
 fn physical_slots_are_rejected_before_logical_optimization_or_source_lookup() {
     let mut plan = Plan::parse("Get memory.main.t AS t #0 [a::INTEGER]").expect("logical plan");
-    plan.add_expr(Expr::Input(0), LogicalType::Integer);
+    plan.add_expression(InputExpr::new(0), LogicalType::Integer);
     assert!(plan.validate().is_err());
     assert!(brew_logical_planner::optimizer::optimize(&mut plan).is_err());
     let mut sources = Sources::default();

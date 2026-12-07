@@ -4,7 +4,7 @@ use brew_expr::function::{
     FunctionBindArgs, FunctionDescriptor, FunctionRegistry, Nullability, ResolvedSignature,
     ScalarFunction, ScalarFunctionArgs, ScalarFunctionBinding, ScalarFunctionFactory, Signature,
 };
-use brew_expr::{Expr, ExprArena};
+use brew_expr::{CaseExpr, ExprArena, FunctionExpr};
 use brew_vector::Vector;
 use std::sync::Arc;
 
@@ -144,16 +144,18 @@ fn constant_evaluation_uses_the_arena_and_preserves_case_and_try_errors() {
         .unwrap();
     let mut arena = ExprArena::default();
     let name = arena.bind_function(function);
-    let fails =
-        arena.add_expr(Expr::Function { name, args: brew_expr::Slice::EMPTY }, LogicalType::BigInt);
+    let fails = arena.add_expression(
+        FunctionExpr { name, args: brew_expr::Slice::EMPTY },
+        LogicalType::BigInt,
+    );
     let no = arena.add_constant(Value::Boolean(false));
     let answer = arena.add_constant(Value::BigInt(42));
     let arms = arena.add_arms(&[brew_expr::Arm { when: no, then: fails }]);
-    let case = arena.add_expr(Expr::Case { arms, otherwise: Some(answer) }, LogicalType::BigInt);
+    let case = arena.add_expression(CaseExpr { arms, otherwise: Some(answer) }, LogicalType::BigInt);
     assert_eq!(value_of(&arena, case, &NoLegacy).unwrap(), Some(Value::BigInt(42)));
     assert!(value_of(&arena, fails, &NoLegacy).is_err());
     let name = arena.intern("try");
     let args = arena.add_expr_list(&[fails]);
-    let attempt = arena.add_expr(Expr::Function { name, args }, LogicalType::BigInt);
+    let attempt = arena.add_expression(FunctionExpr { name, args }, LogicalType::BigInt);
     assert_eq!(value_of(&arena, attempt, &NoLegacy).unwrap(), Some(Value::Null));
 }

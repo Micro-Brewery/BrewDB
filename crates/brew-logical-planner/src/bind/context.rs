@@ -39,7 +39,7 @@
 
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_parser::ast::{self, Ast};
-use crate::plan::{Expr, ExprRef};
+use crate::plan::{ConstantExpr, ExprRef};
 
 use crate::bind::binder::Binder;
 
@@ -218,7 +218,8 @@ impl Binder<'_> {
     /// is a null list and anything but a boolean falls through to the table.
     pub(crate) fn current_schemas(&mut self, argument: ExprRef) -> Result<Option<ExprRef>> {
         let list = LogicalType::list(LogicalType::Varchar);
-        let Expr::Constant(held) = self.plan().expr(argument) else {
+        let Some(&ConstantExpr { value: held }) = self.plan().expr_as::<ConstantExpr>(argument)
+        else {
             return Err(Error::binder(
                 "The \"include_implicit\" argument in function \"current_schemas\" must be a \
                  constant expression",
@@ -228,7 +229,7 @@ impl Binder<'_> {
         let implicit = match self.plan().value(held) {
             Value::Null => {
                 let reference = self.plan_mut().add_value(Value::Null);
-                return Ok(Some(self.add_expr(Expr::Constant(reference), list)));
+                return Ok(Some(self.add_expression(ConstantExpr::new(reference), list)));
             }
             Value::Boolean(implicit) => *implicit,
             _ => return Ok(None),

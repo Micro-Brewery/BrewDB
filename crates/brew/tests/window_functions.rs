@@ -18,7 +18,8 @@ fn a_partial_registry_keeps_builtin_windows_and_their_aggregate_neighbors() {
     let mut windows = 0;
     let mut aggregates = 0;
     for reference in 0..plan.expr_count() {
-        let brew_logical_planner::Expr::Window { name, .. } = plan.expr(u32::try_from(reference).unwrap())
+        let Some(&brew_logical_planner::WindowExpr { name, .. }) =
+            plan.expr_as::<brew_logical_planner::WindowExpr>(u32::try_from(reference).unwrap())
         else {
             continue;
         };

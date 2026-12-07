@@ -59,7 +59,10 @@
 
 use brew_common::{Class, LogicalType, Result, Stat, Value};
 use crate::plan as logical;
-use crate::plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice};
+use crate::plan::{
+    AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, JoinKind,
+    NodeRef, Plan, Slice,
+};
 
 use crate::optimizer::columns;
 use crate::optimizer::estimate::{self, Facts, Key};
@@ -140,7 +143,9 @@ fn project(plan: &mut Plan, at: NodeRef, stats: &Facts) -> Option<NodeRef> {
 
 /// Whether `key` is a column under `input` that no two rows hold the same value of.
 fn distinct(plan: &Plan, input: NodeRef, key: ExprRef, stats: &Facts) -> bool {
-    let Expr::Column(outer) = plan.expr(key) else { return false };
+    let Some(&ColumnExpr { binding: outer }) = plan.expr_as::<ColumnExpr>(key) else {
+        return false;
+    };
     unique(plan, input, outer, stats)
 }
 
@@ -173,7 +178,9 @@ fn unique(plan: &Plan, at: NodeRef, binding: ColumnBinding, stats: &Facts) -> bo
                 let Some(&expr) = plan.expr_list(exprs).get(binding.column as usize) else {
                     return false;
                 };
-                let Expr::Column(inner) = plan.expr(expr) else { return false };
+                let Some(&ColumnExpr { binding: inner }) = plan.expr_as::<ColumnExpr>(expr) else {
+                    return false;
+                };
                 unique(plan, input, inner, stats)
             }
         } else if let Some(logical::Aggregate { index, groups, .. }) =
@@ -242,20 +249,22 @@ fn produces(plan: &Plan, at: NodeRef, binding: ColumnBinding) -> bool {
 /// whatever the rest of the condition says, since the rest can only take matches away. An integer
 /// cast over that column is allowed, because one that succeeds maps two values to two values.
 fn once(plan: &Plan, conditions: Slice, other: NodeRef, stats: &Facts) -> bool {
-    let column = |expr: ExprRef| match plan.expr(expr) {
-        Expr::Column(binding) => Some(binding),
-        Expr::Cast { input, try_cast: false }
-            if plan.expr_type(expr).is_integer() && plan.expr_type(input).is_integer() =>
+    let column = |expr: ExprRef| {
+        if let Some(col) = plan.expr_as::<ColumnExpr>(expr) {
+            Some(col.binding)
+        } else if let Some(&CastExpr { input, try_cast: false }) = plan.expr_as::<CastExpr>(expr)
+            && plan.expr_type(expr).is_integer()
+            && plan.expr_type(input).is_integer()
         {
-            match plan.expr(input) {
-                Expr::Column(binding) => Some(binding),
-                _ => None,
-            }
+            plan.expr_as::<ColumnExpr>(input).map(|col| col.binding)
+        } else {
+            None
         }
-        _ => None,
     };
     plan.expr_list(conditions).iter().any(|&condition| {
-        let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
+        let Some(&CompareExpr { op: CompareOp::Equal, left, right }) =
+            plan.expr_as::<CompareExpr>(condition)
+        else {
             return false;
         };
         [left, right]
@@ -267,7 +276,7 @@ fn once(plan: &Plan, conditions: Slice, other: NodeRef, stats: &Facts) -> bool {
 
 /// What `call` comes to over a group of one row, written against the aggregate's input.
 fn one_row(plan: &mut Plan, call: ExprRef) -> Option<ExprRef> {
-    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(call) else { return None };
+    let &AggregateExpr { name, args, distinct, filter } = plan.expr_as::<AggregateExpr>(call)?;
     if distinct || filter.is_some() {
         return None;
     }

@@ -96,7 +96,9 @@
 
 use brew_common::{LogicalType, Provenance, Result, Stat};
 use crate::plan as logical;
-use crate::plan::{BuildSide, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan};
+use crate::plan::{
+    BuildSide, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, JoinKind, NodeRef, Plan,
+};
 
 use crate::optimizer::estimate::{self, Facts};
 use crate::optimizer::pass::{Context, Pass, top_down};
@@ -194,7 +196,9 @@ fn matched(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<Push> {
     let mut aggregate = None;
     let mut pairs = Vec::new();
     for &condition in plan.expr_list(conditions) {
-        let Expr::Compare { op, left: one, right: other } = plan.expr(condition) else {
+        let Some(&CompareExpr { op, left: one, right: other }) =
+            plan.expr_as::<CompareExpr>(condition)
+        else {
             continue;
         };
         if !matches!(op, CompareOp::Equal | CompareOp::NotDistinctFrom) {
@@ -203,10 +207,10 @@ fn matched(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<Push> {
         // The condition is written either way round, and the two sides of a join produce disjoint
         // sets of columns, so trying both orders finds at most one of them.
         for (inner, held) in [(one, other), (other, one)] {
-            let Expr::Column(binding) = plan.expr(inner) else {
+            let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(inner) else {
                 continue;
             };
-            let Expr::Column(read) = plan.expr(held) else {
+            let Some(&ColumnExpr { binding: read }) = plan.expr_as::<ColumnExpr>(held) else {
                 continue;
             };
             if !outer.contains(read.table) {
@@ -226,7 +230,7 @@ fn matched(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<Push> {
             let Some(&group) = plan.expr_list(groups).get(position) else {
                 continue;
             };
-            if !matches!(plan.expr(group), Expr::Column(_))
+            if !plan.is_expr::<ColumnExpr>(group)
                 || plan.expr_type(group) != plan.expr_type(held)
             {
                 continue;
@@ -377,9 +381,7 @@ fn traced(plan: &Plan, at: NodeRef, binding: ColumnBinding) -> Option<(NodeRef, 
             {
                 let position = usize::try_from(binding.column).ok()?;
                 let &expr = plan.expr_list(exprs).get(position)?;
-                let Expr::Column(below) = plan.expr(expr) else {
-                    return None;
-                };
+                let below = plan.expr_as::<ColumnExpr>(expr)?.binding;
                 traced(plan, input, below)
             }
         } else if let Some(logical::Filter { input, .. }) =
@@ -475,8 +477,8 @@ fn written(plan: &mut Plan, push: &Push) -> Option<NodeRef> {
         if against == pair.key {
             return None;
         }
-        let compare = Expr::Compare { op: pair.op, left: pair.group, right: against };
-        conditions.push(plan.add_expr(compare, pair.ty.clone()));
+        let compare = CompareExpr { op: pair.op, left: pair.group, right: against };
+        conditions.push(plan.add_expression(compare, pair.ty.clone()));
     }
     let conditions = plan.add_expr_list(&conditions);
     let filtered = plan.add_node(logical::Join {
@@ -606,14 +608,14 @@ fn carry(plan: &mut Plan, was: u32, fresh: u32) {
 /// Appended rather than edited, because the expression it is written from is still read by the
 /// relation that was copied.
 pub(crate) fn renamed(plan: &mut Plan, expr: ExprRef, renames: &[(u32, u32)]) -> ExprRef {
-    if let Expr::Column(binding) = plan.expr(expr) {
+    if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(expr) {
         let Some(&(_, fresh)) = renames.iter().find(|&&(was, _)| was == binding.table) else {
             return expr;
         };
         let ty = plan.expr_type(expr).clone();
         let span = plan.expr_span(expr);
-        let moved = Expr::Column(ColumnBinding::new(fresh, binding.column));
-        return plan.add_expr_at(moved, ty, span);
+        let moved = ColumnExpr::new(ColumnBinding::new(fresh, binding.column));
+        return plan.add_expression_at(moved, ty, span);
     }
     walk::rebuild(plan, expr, &mut |plan, inner| renamed(plan, inner, renames))
 }

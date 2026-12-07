@@ -16,7 +16,11 @@ use std::collections::{HashMap, HashSet};
 use brew_common::{LogicalType, Value};
 use brew_pgtypes::keywords::quote_identifier;
 use brew_pgtypes::{OutputSettings, format_type_with_typmod, oid, pg_type, text_values};
-use crate::plan::{ColumnBinding, CompareOp, Expr, ExprRef, NodeRef, Plan};
+use crate::plan::{
+    AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr,
+    CompareOp, ConjunctionExpr, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr,
+    LambdaExpr, LambdaParamExpr, NodeRef, Plan, WindowExpr,
+};
 use brew_vector::Vector;
 
 /// The kernels the binder writes for a PostgreSQL operator whose rule differs from DuckDB's, and
@@ -303,51 +307,94 @@ pub(super) struct Deparse<'a> {
 impl Deparse<'_> {
     /// One expression.
     pub(super) fn expr(&self, at: ExprRef) -> String {
-        let plan = self.plan;
-        match plan.expr(at) {
-            Expr::Input(_) => {
-                unreachable!("physical input slots cannot enter logical optimization")
+        struct Visitor<'a, 'b> {
+            deparse: &'a Deparse<'b>,
+            at: ExprRef,
+            out: String,
+        }
+        impl BoundExprVisitor for Visitor<'_, '_> {
+            fn visit_input(&mut self, _: &InputExpr) {
+                unreachable!("physical input slots cannot enter logical optimization");
             }
-            Expr::Column(binding) | Expr::LambdaParam(binding) => self.column(binding),
-            Expr::Constant(value) => self.constant(plan.value(value), plan.expr_type(at)),
-            Expr::Cast { input, .. } => self.cast(input, plan.expr_type(at)),
-            Expr::Compare { op, left, right } => self.compare(op, left, right),
-            Expr::Conjunction { op, children } => {
-                let parts: Vec<String> =
-                    plan.expr_list(children).iter().map(|&child| self.expr(child)).collect();
-                format!("({})", parts.join(&format!(" {} ", op.keyword())))
+            fn visit_column(&mut self, expr: &ColumnExpr) {
+                self.out = self.deparse.column(expr.binding);
             }
-            Expr::Function { name, args } => self.function(at, plan.string(name), args),
-            Expr::Aggregate { name, args, distinct, filter } => {
-                self.aggregate(plan.string(name), args, distinct, filter)
+            fn visit_lambda_param(&mut self, expr: &LambdaParamExpr) {
+                self.out = self.deparse.column(expr.binding);
             }
-            Expr::Window { name, args, distinct, filter, .. } => {
-                let call = self.aggregate(plan.string(name), args, distinct, filter);
-                let window = self.names.windows.get(&at).map_or("w1", String::as_str);
-                format!("{call} OVER {window}")
+            fn visit_constant(&mut self, expr: &ConstantExpr) {
+                let plan = self.deparse.plan;
+                self.out = self.deparse.constant(plan.value(expr.value), plan.expr_type(self.at));
             }
-            Expr::Case { arms, otherwise } => {
+            fn visit_cast(&mut self, expr: &CastExpr) {
+                self.out = self.deparse.cast(expr.input, self.deparse.plan.expr_type(self.at));
+            }
+            fn visit_compare(&mut self, expr: &CompareExpr) {
+                self.out = self.deparse.compare(expr.op, expr.left, expr.right);
+            }
+            fn visit_conjunction(&mut self, expr: &ConjunctionExpr) {
+                let parts: Vec<String> = self
+                    .deparse
+                    .plan
+                    .expr_list(expr.children)
+                    .iter()
+                    .map(|&child| self.deparse.expr(child))
+                    .collect();
+                self.out = format!("({})", parts.join(&format!(" {} ", expr.op.keyword())));
+            }
+            fn visit_function(&mut self, expr: &FunctionExpr) {
+                self.out = self.deparse.function(
+                    self.at,
+                    self.deparse.plan.string(expr.name),
+                    expr.args,
+                );
+            }
+            fn visit_aggregate(&mut self, expr: &AggregateExpr) {
+                self.out = self.deparse.aggregate(
+                    self.deparse.plan.string(expr.name),
+                    expr.args,
+                    expr.distinct,
+                    expr.filter,
+                );
+            }
+            fn visit_window(&mut self, expr: &WindowExpr) {
+                let call = self.deparse.aggregate(
+                    self.deparse.plan.string(expr.name),
+                    expr.args,
+                    expr.distinct,
+                    expr.filter,
+                );
+                let window = self.deparse.names.windows.get(&self.at).map_or("w1", String::as_str);
+                self.out = format!("{call} OVER {window}");
+            }
+            fn visit_case(&mut self, expr: &CaseExpr) {
+                let plan = self.deparse.plan;
                 let mut out = "CASE".to_owned();
-                for arm in plan.arm_list(arms) {
+                for arm in plan.arm_list(expr.arms) {
                     out.push_str(&format!(
                         " WHEN {} THEN {}",
-                        self.expr(arm.when),
-                        self.expr(arm.then)
+                        self.deparse.expr(arm.when),
+                        self.deparse.expr(arm.then)
                     ));
                 }
-                let otherwise = match otherwise {
-                    Some(otherwise) => self.expr(otherwise),
-                    None => self.constant(&Value::Null, plan.expr_type(at)),
+                let otherwise = match expr.otherwise {
+                    Some(otherwise) => self.deparse.expr(otherwise),
+                    None => self.deparse.constant(&Value::Null, plan.expr_type(self.at)),
                 };
-                format!("{out} ELSE {otherwise} END")
+                self.out = format!("{out} ELSE {otherwise} END");
             }
-            Expr::Lambda { body, .. } => self.expr(body),
-            Expr::Extension(reference) => {
+            fn visit_lambda(&mut self, expr: &LambdaExpr) {
+                self.out = self.deparse.expr(expr.body);
+            }
+            fn visit_extension(&mut self, expr: &dyn Expression) {
                 let mut formatted = String::new();
-                let _ = plan.expression(reference).format_expr(plan, reference, &mut formatted);
-                formatted
+                let _ = expr.format_expr(self.deparse.plan, self.at, &mut formatted);
+                self.out = formatted;
             }
         }
+        let mut visitor = Visitor { deparse: self, at, out: String::new() };
+        self.plan.expression(at).accept(&mut visitor);
+        visitor.out
     }
 
     /// A list of expressions, each on its own, as `Output`, `Sort Key` and `Group Key` hold them.
@@ -371,7 +418,7 @@ impl Deparse<'_> {
                     return "?column?".to_owned();
                 };
                 let text = self.expr(expr);
-                let plain = matches!(self.plan.expr(expr), Expr::Column(_));
+                let plain = self.plan.is_expr::<ColumnExpr>(expr);
                 match plain || self.own == Some(binding.table) {
                     true => text,
                     false => format!("({text})"),
@@ -390,7 +437,7 @@ impl Deparse<'_> {
         let operand = self.expr(left);
         if matches!(op, CompareOp::DistinctFrom | CompareOp::NotDistinctFrom) {
             let not = if op == CompareOp::DistinctFrom { "NOT " } else { "" };
-            if let Expr::Constant(value) = self.plan.expr(right) {
+            if let Some(&ConstantExpr { value }) = self.plan.expr_as::<ConstantExpr>(right) {
                 match self.plan.value(value) {
                     Value::Null => return format!("({operand} IS {not}NULL)"),
                     Value::Boolean(true) => return format!("({operand} IS {not}TRUE)"),
@@ -461,7 +508,7 @@ impl Deparse<'_> {
     /// A cast. A constant cast to a type is that type's constant, the way the planner folds it
     /// before `EXPLAIN` sees it.
     fn cast(&self, input: ExprRef, to: &LogicalType) -> String {
-        if let Expr::Constant(value) = self.plan.expr(input) {
+        if let Some(&ConstantExpr { value }) = self.plan.expr_as::<ConstantExpr>(input) {
             let value = self.plan.value(value);
             if value.is_null() {
                 return self.constant(value, to);

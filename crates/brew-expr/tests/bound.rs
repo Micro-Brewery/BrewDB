@@ -1,22 +1,25 @@
 //! Expression consumers need no relational plan and retain arena-local references on clone.
 
 use brew_common::{LogicalType, Span, Value};
-use brew_expr::{ColumnBinding, Expr, ExprAccess, ExprArena, Slice, SortKey};
+use brew_expr::{
+    CastExpr, ColumnBinding, ColumnExpr, ConstantExpr, ExprAccess, ExprArena, LambdaExpr,
+    LambdaParamExpr, Slice, SortKey, WindowExpr,
+};
 
 #[test]
 fn window_traversal_reads_ordering_columns_and_lambda_parameters_without_a_plan() {
     let mut arena = ExprArena::default();
-    let parameter = arena.add_expr_at(
-        Expr::LambdaParam(ColumnBinding::new(8, 0)),
+    let parameter = arena.add_expression_at(
+        LambdaParamExpr { binding: ColumnBinding::new(8, 0) },
         LogicalType::BigInt,
         Span::new(4, 8),
     );
-    let lambda = arena.add_expr(
-        Expr::Lambda { table: 8, params: Slice::EMPTY, body: parameter },
+    let lambda = arena.add_expression(
+        LambdaExpr { table: 8, params: Slice::EMPTY, body: parameter },
         LogicalType::BigInt,
     );
-    let order_column = arena.add_expr_at(
-        Expr::Column(ColumnBinding::new(2, 1)),
+    let order_column = arena.add_expression_at(
+        ColumnExpr { binding: ColumnBinding::new(2, 1) },
         LogicalType::BigInt,
         Span::new(10, 12),
     );
@@ -28,8 +31,8 @@ fn window_traversal_reads_ordering_columns_and_lambda_parameters_without_a_plan(
         nulls_first: false,
     }]);
     let name = arena.intern("window_extension");
-    let window = arena.add_expr(
-        Expr::Window {
+    let window = arena.add_expression(
+        WindowExpr {
             name,
             args,
             distinct: false,
@@ -50,17 +53,17 @@ fn window_traversal_reads_ordering_columns_and_lambda_parameters_without_a_plan(
     let copy = arena.clone();
     assert_eq!(copy.expr_list(args), arena.expr_list(args));
     assert_eq!(copy.sort_key_list(order), arena.sort_key_list(order));
-    assert_eq!(copy.expr(window), arena.expr(window));
+    assert_eq!(copy.expr_as::<WindowExpr>(window), arena.expr_as::<WindowExpr>(window));
 }
 
 #[test]
 fn standalone_arena_rejects_forward_operands_and_keeps_typed_nulls() {
     let mut arena = ExprArena::default();
     let null = arena.add_value(Value::Null);
-    arena.add_expr(Expr::Constant(null), LogicalType::BigInt);
+    arena.add_expression(ConstantExpr { value: null }, LogicalType::BigInt);
     arena.validate().unwrap();
-    arena.add_expr_at(
-        Expr::Cast { input: 1, try_cast: false },
+    arena.add_expression_at(
+        CastExpr { input: 1, try_cast: false },
         LogicalType::BigInt,
         Span::new(0, 0),
     );

@@ -68,7 +68,9 @@ use brew_common::rules::Rule;
 use crate::plan as logical;
 use std::collections::HashMap;
 
-use crate::plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice};
+use crate::plan::{
+    ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, JoinKind, NodeRef, Plan, Slice,
+};
 
 use crate::optimizer::domain::remap;
 use crate::optimizer::link::{Linked, absorbed, consumers};
@@ -335,7 +337,7 @@ fn substituted(plan: &mut Plan, join: NodeRef, parent: NodeRef, conditions: Slic
     let [condition] = plan.expr_list(conditions) else {
         return false;
     };
-    let Expr::Compare { left, right, .. } = plan.expr(*condition) else {
+    let Some(&CompareExpr { left, right, .. }) = plan.expr_as::<CompareExpr>(*condition) else {
         return false;
     };
     if plan.expr_type(left) != plan.expr_type(right) {
@@ -459,12 +461,12 @@ fn path_to(plan: &Plan, at: NodeRef, target: NodeRef, path: &mut Vec<NodeRef>) -
 /// Whether a condition compares a column with itself, which is what an equality between the two
 /// keys turns into and is no condition a join can be run on.
 fn equates_itself(plan: &Plan, expr: ExprRef) -> bool {
-    let Expr::Compare { left, right, .. } = plan.expr(expr) else {
+    let Some(&CompareExpr { left, right, .. }) = plan.expr_as::<CompareExpr>(expr) else {
         return false;
     };
     matches!(
-        (plan.expr(left), plan.expr(right)),
-        (Expr::Column(left), Expr::Column(right)) if left == right
+        (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ColumnExpr>(right)),
+        (Some(left), Some(right)) if left.binding == right.binding
     )
 }
 
@@ -554,11 +556,13 @@ pub(crate) fn equated_pair(plan: &Plan, conditions: Slice) -> Option<[ColumnBind
     let [condition] = plan.expr_list(conditions) else {
         return None;
     };
-    let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(*condition) else {
+    let &CompareExpr { op: CompareOp::Equal, left, right } =
+        plan.expr_as::<CompareExpr>(*condition)?
+    else {
         return None;
     };
-    match (plan.expr(left), plan.expr(right)) {
-        (Expr::Column(left), Expr::Column(right)) => Some([left, right]),
+    match (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ColumnExpr>(right)) {
+        (Some(left), Some(right)) => Some([left.binding, right.binding]),
         _ => None,
     }
 }

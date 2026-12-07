@@ -11,7 +11,9 @@
 
 use brew_common::{Error, Field, LogicalType, PaddedRows, Result, RowFields, SqlState, Value};
 use brew_parser::ast::{self, Ast};
-use crate::plan::{Arm, CompareOp, ConjunctionOp, Expr, ExprRef};
+use crate::plan::{
+    Arm, CaseExpr, ColumnExpr, CompareExpr, CompareOp, ConjunctionOp, ConstantExpr, ExprRef,
+};
 
 use crate::bind::binder::Binder;
 use crate::bind::fold;
@@ -63,7 +65,8 @@ impl Binder<'_> {
     /// compare as one value, so `{'a': 1, 'b': 2} <> ANY (SELECT {'a': 1, 'b': NULL})` is true.
     /// Anything other than such a `<>` is given back as it is.
     pub(crate) fn tuple_not_equal(&mut self, condition: ExprRef) -> Result<ExprRef> {
-        let Expr::Compare { op: CompareOp::NotEqual, left, right } = self.plan().expr(condition)
+        let Some(&CompareExpr { op: CompareOp::NotEqual, left, right }) =
+            self.plan().expr_as::<CompareExpr>(condition)
         else {
             return Ok(condition);
         };
@@ -78,8 +81,8 @@ impl Binder<'_> {
             let place = self.add_constant(Value::BigInt(at as i64 + 1));
             let left = self.selected_call(STRUCT_EXTRACT, &[left, place], field.ty.clone())?;
             let right = self.selected_call(STRUCT_EXTRACT, &[right, place], field.ty.clone())?;
-            let test = self.add_expr(
-                Expr::Compare { op: CompareOp::NotEqual, left, right },
+            let test = self.add_expression(
+                CompareExpr { op: CompareOp::NotEqual, left, right },
                 LogicalType::Boolean,
             );
             tests.push(self.tuple_not_equal(test)?);
@@ -146,7 +149,7 @@ impl Binder<'_> {
         for (name, binding, ty) in found {
             values.push(match outer {
                 Some(at) => self.outer_column(at, binding, ty)?,
-                None => self.add_expr(Expr::Column(binding), ty),
+                None => self.add_expression(ColumnExpr::new(binding), ty),
             });
             names.push(name);
         }
@@ -157,12 +160,12 @@ impl Binder<'_> {
         self.number_scan(scan);
         let marker = match outer {
             Some(at) => self.outer_column(at, binding, LogicalType::BigInt)?,
-            None => self.add_expr(Expr::Column(binding), LogicalType::BigInt),
+            None => self.add_expression(ColumnExpr::new(binding), LogicalType::BigInt),
         };
         let when = self.against_null(CompareOp::DistinctFrom, marker)?;
         let ty = self.plan().expr_type(row).clone();
         let arms = self.plan_mut().add_arms(&[Arm { when, then: row }]);
-        Ok(Some(self.add_expr(Expr::Case { arms, otherwise: None }, ty)))
+        Ok(Some(self.add_expression(CaseExpr { arms, otherwise: None }, ty)))
     }
 
     /// `t.*` in a row or a call, which PostgreSQL reads as the whole row of the relation `t` and
@@ -313,7 +316,7 @@ impl Binder<'_> {
             return Ok(None);
         }
         let mut key = key;
-        if let Expr::Constant(held) = self.plan().expr(key) {
+        if let Some(&ConstantExpr { value: held }) = self.plan().expr_as::<ConstantExpr>(key) {
             let value = self.plan().value(held).clone();
             let index =
                 brew_functions::common::cast::cast_value(&value, &LogicalType::UInteger, true);
@@ -354,7 +357,7 @@ impl Binder<'_> {
             return Ok(None);
         }
         let mut key = key;
-        if let Expr::Constant(held) = self.plan().expr(key) {
+        if let Some(&ConstantExpr { value: held }) = self.plan().expr_as::<ConstantExpr>(key) {
             let value = self.plan().value(held).clone();
             if let (false, Some(index)) = (matches!(value, Value::Varchar(_)), value.as_i64()) {
                 if index == 0 {

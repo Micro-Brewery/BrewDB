@@ -33,7 +33,7 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use brew_common::{LogicalType, Result};
-use brew_logical_planner::{CompareOp, Expr, ExprRef, Plan};
+use brew_logical_planner::{ColumnExpr, CompareExpr, CompareOp, ExprRef, Plan};
 use brew_vector::Vector;
 
 use crate::join::lookup::{Lookup, MISS};
@@ -62,10 +62,11 @@ impl Spread {
         width: usize,
     ) -> Option<Self> {
         let [expr] = residual else { return None };
-        let Expr::Compare { op, left, right } = plan.expr(*expr) else { return None };
-        let place = |expr: ExprRef| match plan.expr(expr) {
-            Expr::Column(binding) => combined.position_of(binding),
-            _ => None,
+        let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(*expr) else {
+            return None;
+        };
+        let place = |expr: ExprRef| {
+            plan.expr_as::<ColumnExpr>(expr).and_then(|column| combined.position_of(column.binding))
         };
         let (left, right) = (place(left)?, place(right)?);
         let types = combined.types();

@@ -16,7 +16,7 @@ use brew_formats::{parquet_bloom_excludes, parquet_footer};
 use brew_functions::{TableFunction, content_fields};
 use brew_functions::common::cast_in_time_zone;
 use brew_formats::parquet::{MetadataTable, RawFooter};
-use brew_logical_planner::{Expr, ExprRef, Plan, Slice};
+use brew_logical_planner::{ConstantExpr, ExprRef, Plan, Slice};
 use brew_vector::Vector;
 
 use crate::system::metadata::{Metadata, text};
@@ -228,8 +228,8 @@ fn names(plan: &Plan, arguments: &[ExprRef]) -> Result<Vec<String>> {
 
 /// The value of an argument the binder folded into a constant.
 fn constant(plan: &Plan, argument: ExprRef) -> Result<&Value> {
-    match plan.expr(argument) {
-        Expr::Constant(reference) => Ok(plan.value(reference)),
-        _ => Err(Error::internal("a table function argument that the binder did not fold")),
+    match plan.expr_as::<ConstantExpr>(argument) {
+        Some(constant) => Ok(plan.value(constant.value)),
+        None => Err(Error::internal("a table function argument that the binder did not fold")),
     }
 }

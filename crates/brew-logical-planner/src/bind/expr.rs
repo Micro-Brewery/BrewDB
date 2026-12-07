@@ -23,7 +23,11 @@ use brew_functions::kernels::pgregexp::Function;
 use brew_parser::ast::{self, BinaryOp, LiteralKind, UnaryOp};
 use brew_parser::{Ast, NONE, ParsedExprVisitor, ParsedExpression};
 use crate::plan as logical;
-use crate::plan::{Arm, CompareOp, ConjunctionOp, Expr, ExprRef, NodeRef, Plan};
+use crate::plan::{
+    AggregateExpr, Arm, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, CompareOp,
+    ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr,
+    LambdaExpr, LambdaParamExpr, NodeRef, Plan, WindowExpr,
+};
 
 use crate::bind::binder::{AliasClause, Binder, PendingSubquery};
 use crate::bind::fold;
@@ -246,7 +250,7 @@ impl Binder<'_> {
             (info.array != 0).then_some(DeclaredType { oid: info.array, ..declared })
         });
         if array {
-            let mut element = self.add_expr(Expr::Column(binding), ty.clone());
+            let mut element = self.add_expression(ColumnExpr::new(binding), ty.clone());
             let resolved = resolve("array_agg", std::slice::from_ref(&ty))?;
             let mut args = vec![element];
             let mut name = resolved.name.to_string();
@@ -270,8 +274,8 @@ impl Binder<'_> {
             ty = resolved.returns;
             let name = self.aggregate_name(&name, &args, &ty)?;
             let args = self.plan_mut().add_expr_list(&args);
-            let gathered = self.add_expr(
-                Expr::Aggregate { name, args, distinct: false, filter: None },
+            let gathered = self.add_expression(
+                AggregateExpr { name, args, distinct: false, filter: None },
                 ty.clone(),
             );
             let aggregates = self.plan_mut().add_expr_list(&[gathered]);
@@ -280,7 +284,7 @@ impl Binder<'_> {
             node = self.add_node(logical::Aggregate { input: node, index, groups, aggregates });
             binding = crate::plan::ColumnBinding::new(index, 0);
         }
-        let expr = self.add_expr(Expr::Column(binding), ty.clone());
+        let expr = self.add_expression(ColumnExpr::new(binding), ty.clone());
         self.scalar_subqueries.push(PendingSubquery {
             node,
             kind: crate::plan::JoinKind::Single,
@@ -344,7 +348,7 @@ impl Binder<'_> {
             }
             let values = scope.columns.iter();
             values
-                .map(|column| self.add_expr(Expr::Column(column.binding), column.ty.clone()))
+                .map(|column| self.add_expression(ColumnExpr::new(column.binding), column.ty.clone()))
                 .collect()
         } else if let Some(&ast::RowExpr { items }) = source_node.downcast_ref::<ast::RowExpr>() {
             let mut values = Vec::new();
@@ -419,7 +423,10 @@ impl Binder<'_> {
         let node = self.add_node(logical::Project { input: node, index, exprs, names });
         let marker = self
             .plan_mut()
-            .add_expr(Expr::Column(crate::plan::ColumnBinding::new(index, 0)), LogicalType::Boolean);
+            .add_expression(
+                ColumnExpr::new(crate::plan::ColumnBinding::new(index, 0)),
+                LogicalType::Boolean,
+            );
         self.scalar_subqueries.push(PendingSubquery {
             node,
             kind: crate::plan::JoinKind::Single,
@@ -538,7 +545,7 @@ impl Binder<'_> {
         let (ty, value) = (value.logical_type(), value.clone());
         let null = value.is_null();
         let reference = self.plan_mut().add_parameter(name, value);
-        let constant = self.add_expr(Expr::Constant(reference), ty);
+        let constant = self.add_expression(ConstantExpr::new(reference), ty);
         // A null has no type, and in PostgreSQL it is a null of the type of its parameter.
         if null
             && self.semantics.unknown_types() == UnknownTypes::Postgres
@@ -583,7 +590,9 @@ impl Binder<'_> {
     fn grouped(&self, binding: crate::plan::ColumnBinding) -> bool {
         self.aggregation.as_ref().is_some_and(|aggregation| {
             aggregation.groups.iter().any(|&group| {
-                matches!(self.plan().expr(group), Expr::Column(column) if column == binding)
+                self.plan()
+                    .expr_as::<ColumnExpr>(group)
+                    .is_some_and(|column| column.binding == binding)
             })
         })
     }
@@ -634,7 +643,7 @@ impl Binder<'_> {
             if let Some(scan) = scope.rowid_scan(found.binding) {
                 self.number_scan(scan);
             }
-            return Ok(self.add_expr(Expr::Column(found.binding), found.ty.clone()));
+            return Ok(self.add_expression(ColumnExpr::new(found.binding), found.ty.clone()));
         }
         if let Some((ast, alias)) = alias {
             return self.bind_alias(ast, parts[0], alias, scope);
@@ -760,7 +769,7 @@ impl Binder<'_> {
         {
             correlations.push(binding);
         }
-        Ok(self.add_expr(Expr::Column(binding), ty))
+        Ok(self.add_expression(ColumnExpr::new(binding), ty))
     }
 
     /// A string literal read by the input function of the PostgreSQL type `oid`, as a PostgreSQL
@@ -810,12 +819,17 @@ impl Binder<'_> {
             let name = self.plan_mut().intern("x");
             let params = self.plan_mut().add_name_list(&[name]);
             let value =
-                self.add_expr(Expr::LambdaParam(crate::plan::ColumnBinding::new(table, 0)), *from);
+                self.add_expression(
+                    LambdaParamExpr::new(crate::plan::ColumnBinding::new(table, 0)),
+                    *from,
+                );
             let body = self.read_string(value, element, to)?;
-            let lambda = self.add_expr(Expr::Lambda { table, params, body }, (**to).clone());
+            let lambda = self.add_expression(LambdaExpr { table, params, body }, (**to).clone());
             let args = self.plan_mut().add_expr_list(&[expr, lambda]);
             let transform = self.plan_mut().intern(crate::bind::lambda::TRANSFORM);
-            return Some(self.add_expr(Expr::Function { name: transform, args }, target.clone()));
+            return Some(
+                self.add_expression(FunctionExpr { name: transform, args }, target.clone()),
+            );
         }
         if self.semantics.cast_input() != CastInput::Postgres
             || *self.plan().expr_type(expr) != LogicalType::Varchar
@@ -832,7 +846,7 @@ impl Binder<'_> {
         }
         let name = self.plan_mut().intern("__brew_pg_input");
         let args = self.plan_mut().add_expr_list(&args);
-        Some(self.add_expr(Expr::Function { name, args }, target.clone()))
+        Some(self.add_expression(FunctionExpr { name, args }, target.clone()))
     }
 
     /// `max_stack_depth` of the session in kilobytes, which limits how deep the input of `json`
@@ -1139,7 +1153,7 @@ impl Binder<'_> {
         let mut exprs = Vec::with_capacity(scope.len());
         let mut names = Vec::with_capacity(scope.len());
         for column in &scope.columns {
-            let mut expr = self.add_expr(Expr::Column(column.binding), column.ty.clone());
+            let mut expr = self.add_expression(ColumnExpr::new(column.binding), column.ty.clone());
             if column.ty == LogicalType::Null {
                 expr = self.cast_to(expr, &LogicalType::Varchar);
             }
@@ -1152,7 +1166,7 @@ impl Binder<'_> {
             .map(|(&expr, at)| {
                 let ty = self.plan().expr_type(expr).clone();
                 let binding = crate::plan::ColumnBinding::new(projected, at);
-                self.add_expr(Expr::Column(binding), ty)
+                self.add_expression(ColumnExpr::new(binding), ty)
             })
             .collect();
         let exprs = self.plan_mut().add_expr_list(&exprs);
@@ -1684,7 +1698,7 @@ impl Binder<'_> {
         let returns = self.plan().expr_type(divisor).clone();
         let args = self.plan_mut().add_expr_list(&[divisor]);
         let name = self.plan_mut().intern("__brew_zero_to_null");
-        self.add_expr(Expr::Function { name, args }, returns)
+        self.add_expression(FunctionExpr { name, args }, returns)
     }
 
     /// Binds one of the regex operators to the ordinary regex function it means.
@@ -2532,7 +2546,7 @@ impl Binder<'_> {
         let fallback =
             fallback.map(|expr| self.checked_cast_to(expr, &result, false)).transpose()?;
         let arms = self.plan_mut().add_arms(&bound);
-        Ok(self.add_expr(Expr::Case { arms, otherwise: fallback }, result))
+        Ok(self.add_expression(CaseExpr { arms, otherwise: fallback }, result))
     }
 
     /// `if(a, b, c)`, which the pin has as the macro `CASE WHEN (a) THEN (b) ELSE c END`.
@@ -2549,7 +2563,7 @@ impl Binder<'_> {
         let then = self.checked_cast_to(then, &result, false)?;
         let otherwise = self.checked_cast_to(otherwise, &result, false)?;
         let arms = self.plan_mut().add_arms(&[Arm { when, then }]);
-        Ok(self.add_expr(Expr::Case { arms, otherwise: Some(otherwise) }, result))
+        Ok(self.add_expression(CaseExpr { arms, otherwise: Some(otherwise) }, result))
     }
 
     pub(crate) fn bind_between(
@@ -2737,7 +2751,7 @@ impl Binder<'_> {
             list = self.call("flatten", vec![list])?;
         }
         let list_type = self.plan().expr_type(list).clone();
-        let constant = matches!(self.plan().expr(list), Expr::Constant(_));
+        let constant = self.plan().is_expr::<ConstantExpr>(list);
         let element = match list_type {
             LogicalType::List(element) | LogicalType::Array(element, _) => *element,
             LogicalType::Null => subject_type.clone(),
@@ -2778,8 +2792,8 @@ impl Binder<'_> {
             for value in values {
                 let value = self.add_constant(value);
                 let value = self.cast_to(value, &common);
-                tests.push(self.add_expr(
-                    Expr::Compare { op: comparison, left: subject, right: value },
+                tests.push(self.add_expression(
+                    CompareExpr { op: comparison, left: subject, right: value },
                     LogicalType::Boolean,
                 ));
             }
@@ -2804,16 +2818,19 @@ impl Binder<'_> {
         let name = self.plan_mut().intern("x");
         let params = self.plan_mut().add_name_list(&[name]);
         let candidate =
-            self.add_expr(Expr::LambdaParam(crate::plan::ColumnBinding::new(table, 0)), element);
-        let body = self.add_expr(
-            Expr::Compare { op: comparison, left: subject, right: candidate },
+            self.add_expression(
+                LambdaParamExpr::new(crate::plan::ColumnBinding::new(table, 0)),
+                element,
+            );
+        let body = self.add_expression(
+            CompareExpr { op: comparison, left: subject, right: candidate },
             LogicalType::Boolean,
         );
-        let lambda = self.add_expr(Expr::Lambda { table, params, body }, LogicalType::Boolean);
+        let lambda = self.add_expression(LambdaExpr { table, params, body }, LogicalType::Boolean);
         let args = self.plan_mut().add_expr_list(&[list, lambda]);
         let transform = self.plan_mut().intern(crate::bind::lambda::TRANSFORM);
-        let answers = self.add_expr(
-            Expr::Function { name: transform, args },
+        let answers = self.add_expression(
+            FunctionExpr { name: transform, args },
             LogicalType::List(Box::new(LogicalType::Boolean)),
         );
         let fold = if all { "pg_quantified_all" } else { "pg_quantified_any" };
@@ -2828,8 +2845,8 @@ impl Binder<'_> {
         if !ast.is_expr::<ast::RowExpr>(operand) {
             return Vec::new();
         }
-        match self.plan().expr(subject) {
-            Expr::Function { name, args }
+        match self.plan().expr_as::<FunctionExpr>(subject) {
+            Some(&FunctionExpr { name, args })
                 if self.plan().function_name(name) == crate::bind::structs::STRUCT_PACK
                     && !self.plan().expr_list(args).is_empty() =>
             {
@@ -2914,7 +2931,7 @@ impl Binder<'_> {
             )));
         }
         let candidate_name = column.name.clone();
-        let source = self.add_expr(Expr::Column(column.binding), candidate_type.clone());
+        let source = self.add_expression(ColumnExpr::new(column.binding), candidate_type.clone());
         let marker_value = self.add_constant(Value::Boolean(true));
         let projected = self.fresh_index();
         let exprs = self.plan_mut().add_expr_list(&[source, marker_value]);
@@ -2924,11 +2941,14 @@ impl Binder<'_> {
         let node = self.add_node(logical::Project { input: node, index: projected, exprs, names });
         let candidate = self
             .plan_mut()
-            .add_expr(Expr::Column(crate::plan::ColumnBinding::new(projected, 0)), candidate_type);
+            .add_expression(
+                ColumnExpr::new(crate::plan::ColumnBinding::new(projected, 0)),
+                candidate_type,
+            );
         let condition = self.compare(comparison, subject, candidate)?;
         let condition = self.tuple_not_equal(condition)?;
-        let marker = self.add_expr(
-            Expr::Column(crate::plan::ColumnBinding::new(projected, 1)),
+        let marker = self.add_expression(
+            ColumnExpr::new(crate::plan::ColumnBinding::new(projected, 1)),
             LogicalType::Boolean,
         );
         self.scalar_subqueries.push(PendingSubquery {
@@ -2962,7 +2982,7 @@ impl Binder<'_> {
         let mut exprs = Vec::with_capacity(row.len() + 1);
         let mut names = Vec::with_capacity(row.len() + 1);
         for column in &inner.columns {
-            exprs.push(self.add_expr(Expr::Column(column.binding), column.ty.clone()));
+            exprs.push(self.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
             names.push(self.plan_mut().intern(&column.name));
         }
         exprs.push(self.add_constant(Value::Boolean(true)));
@@ -2975,7 +2995,7 @@ impl Binder<'_> {
             .map(|at| {
                 let ty = inner.columns[at].ty.clone();
                 let binding = crate::plan::ColumnBinding::new(projected, at as u32);
-                self.plan_mut().add_expr(Expr::Column(binding), ty)
+                self.plan_mut().add_expression(ColumnExpr::new(binding), ty)
             })
             .collect();
         let conditions = match comparison {
@@ -2999,7 +3019,7 @@ impl Binder<'_> {
             }
         };
         let binding = crate::plan::ColumnBinding::new(projected, row.len() as u32);
-        let marker = self.add_expr(Expr::Column(binding), LogicalType::Boolean);
+        let marker = self.add_expression(ColumnExpr::new(binding), LogicalType::Boolean);
         self.scalar_subqueries.push(PendingSubquery {
             node,
             kind: crate::plan::JoinKind::Mark,
@@ -3032,7 +3052,7 @@ impl Binder<'_> {
         let ty = self.plan().expr_type(bound).clone();
         let args = self.plan_mut().add_expr_list(&[bound]);
         let name = self.plan_mut().intern("try");
-        Ok(self.add_expr(Expr::Function { name, args }, ty))
+        Ok(self.add_expression(FunctionExpr { name, args }, ty))
     }
 
     /// The length rule of a PostgreSQL string type, for a value that a cast or a store into a
@@ -3179,9 +3199,9 @@ impl Binder<'_> {
                     }
                     let literals = args
                         .iter()
-                        .map(|&arg| match self.plan().expr(arg) {
-                            Expr::Constant(value) => Some(self.plan().value(value).clone()),
-                            _ => None,
+                        .map(|&arg| match self.plan().expr_as::<ConstantExpr>(arg) {
+                            Some(&ConstantExpr { value }) => Some(self.plan().value(value).clone()),
+                            None => None,
                         })
                         .collect::<Vec<_>>();
                     let nullability = args
@@ -3223,7 +3243,7 @@ impl Binder<'_> {
                     let returns = function.descriptor().signature.returns.clone();
                     let name = self.plan_mut().bind_function(function);
                     let args = self.plan_mut().add_expr_list(&cast);
-                    return Ok(self.add_expr(Expr::Function { name, args }, returns));
+                    return Ok(self.add_expression(FunctionExpr { name, args }, returns));
                 }
             } else if self.functions.as_ref().is_some_and(|f| f.contains(resolved_name))
                 && kind_of(resolved_name).is_none()
@@ -3243,7 +3263,7 @@ impl Binder<'_> {
         };
         if let Some(only) = only {
             for arg in &mut args {
-                if let Expr::Constant(value) = self.plan().expr(*arg)
+                if let Some(&ConstantExpr { value }) = self.plan().expr_as::<ConstantExpr>(*arg)
                     && matches!(self.plan().value(value), Value::Varchar(_))
                 {
                     *arg = self.cast_to(*arg, &only);
@@ -3257,7 +3277,7 @@ impl Binder<'_> {
         if resolved_name == "parse_filename"
             && let [_, trim, separator] = args.as_mut_slice()
             && matches!(self.plan().expr_type(*separator), LogicalType::Varchar | LogicalType::Null)
-            && let Expr::Constant(value) = self.plan().expr(*trim)
+            && let Some(&ConstantExpr { value }) = self.plan().expr_as::<ConstantExpr>(*trim)
             && matches!(self.plan().value(value), Value::Varchar(_))
         {
             *trim = self.checked_cast_to(*trim, &LogicalType::Boolean, false)?;
@@ -3393,7 +3413,7 @@ impl Binder<'_> {
             Some(function) => self.plan_mut().bind_function(function),
             None => self.plan_mut().intern(name),
         };
-        Ok(self.add_expr(Expr::Function { name, args }, returns))
+        Ok(self.add_expression(FunctionExpr { name, args }, returns))
     }
 
     /// The type a `JSON` function answers once its path is known, refusing a path the pin refuses
@@ -3554,7 +3574,7 @@ impl Binder<'_> {
         let returns = brew_vector::enum_code_type(self.plan().expr_type(expr));
         let args = self.plan_mut().add_expr_list(&[expr]);
         let name = self.plan_mut().intern("enum_code");
-        self.add_expr(Expr::Function { name, args }, returns)
+        self.add_expression(FunctionExpr { name, args }, returns)
     }
 
     /// An expression that orders the way this one should, which is itself unless it is an `ENUM`,
@@ -3608,9 +3628,9 @@ impl Binder<'_> {
         bound.push(self.add_constant(types));
         let call = self.call("create_sort_key", bound)?;
         if width.is_some_and(|sum| sum <= 8) {
-            let copy = self.plan().expr(call).clone();
+            let copy = self.plan().expression(call).clone_expression();
             let span = self.plan().expr_span(call);
-            return Ok(self.plan_mut().add_expr_at(copy, LogicalType::BigInt, span));
+            return Ok(self.plan_mut().add_expression_at(copy, LogicalType::BigInt, span));
         }
         Ok(call)
     }
@@ -3644,7 +3664,7 @@ impl Binder<'_> {
             bound.iter().map(|&arg| fold::value_of(self.plan(), arg).ok().flatten()).collect();
         if folded.iter().flatten().any(Value::is_null) {
             let null = self.plan_mut().add_value(Value::Null);
-            return Ok(self.add_expr(Expr::Constant(null), LogicalType::Blob));
+            return Ok(self.add_expression(ConstantExpr::new(null), LogicalType::Blob));
         }
         let constant = |at: usize, name: &str| {
             Error::binder(format!(
@@ -3790,7 +3810,7 @@ impl Binder<'_> {
             self.setval_arguments(bound)?;
         }
         let call = self.call(name, bound.to_vec())?;
-        let Expr::Function { args, .. } = self.plan().expr(call) else {
+        let Some(&FunctionExpr { args, .. }) = self.plan().expr_as::<FunctionExpr>(call) else {
             return Ok(Some(call));
         };
         let mut args = self.plan().expr_list(args).to_vec();
@@ -3798,7 +3818,7 @@ impl Binder<'_> {
             Ok(Some(Value::Varchar(text))) => text,
             Ok(Some(Value::Null)) => {
                 let null = self.plan_mut().add_value(Value::Null);
-                return Ok(Some(self.add_expr(Expr::Constant(null), LogicalType::BigInt)));
+                return Ok(Some(self.add_expression(ConstantExpr::new(null), LogicalType::BigInt)));
             }
             _ => {
                 return Err(Error::binder(format!(
@@ -3828,7 +3848,7 @@ impl Binder<'_> {
     /// overload.
     fn setval_arguments(&self, bound: &[ExprRef]) -> Result<()> {
         let literal = |at: usize| {
-            matches!(self.plan().expr(bound[at]), Expr::Constant(_))
+            self.plan().is_expr::<ConstantExpr>(bound[at])
                 && *self.plan().expr_type(bound[at]) == LogicalType::Varchar
         };
         let fits = |at: usize, wanted: &LogicalType| {
@@ -3886,13 +3906,20 @@ impl Binder<'_> {
         let (argument, missing_ok) = match *bound {
             [argument] => (argument, false),
             [argument, missing] => {
-                let Expr::Constant(held) = self.plan().expr(missing) else { return Ok(None) };
+                let Some(&ConstantExpr { value: held }) =
+                    self.plan().expr_as::<ConstantExpr>(missing)
+                else {
+                    return Ok(None);
+                };
                 let Value::Boolean(missing_ok) = *self.plan().value(held) else { return Ok(None) };
                 (argument, missing_ok)
             }
             _ => return Ok(None),
         };
-        let Expr::Constant(held) = self.plan().expr(argument) else { return Ok(None) };
+        let Some(&ConstantExpr { value: held }) = self.plan().expr_as::<ConstantExpr>(argument)
+        else {
+            return Ok(None);
+        };
         let Value::Varchar(name) = self.plan().value(held) else { return Ok(None) };
         let name = name.clone();
         let session = self.session;
@@ -3914,7 +3941,10 @@ impl Binder<'_> {
     }
 
     fn setting(&mut self, argument: ExprRef) -> Result<Option<ExprRef>> {
-        let Expr::Constant(held) = self.plan().expr(argument) else { return Ok(None) };
+        let Some(&ConstantExpr { value: held }) = self.plan().expr_as::<ConstantExpr>(argument)
+        else {
+            return Ok(None);
+        };
         let Value::Varchar(name) = self.plan().value(held) else { return Ok(None) };
         let name = name.clone();
         // The search path is on the catalog rather than in the session, because the catalog is
@@ -3969,7 +3999,10 @@ impl Binder<'_> {
     ///
     /// `None` for a name that is not a constant, which the table then refuses in the pin's words.
     fn variable(&mut self, argument: ExprRef) -> Option<ExprRef> {
-        let Expr::Constant(held) = self.plan().expr(argument) else { return None };
+        let Some(&ConstantExpr { value: held }) = self.plan().expr_as::<ConstantExpr>(argument)
+        else {
+            return None;
+        };
         let (value, ty) = match self.plan().value(held) {
             Value::Varchar(name) => match self.session.variable(name) {
                 Some(found) => (found.value.clone(), found.ty.clone()),
@@ -3979,7 +4012,7 @@ impl Binder<'_> {
             _ => return None,
         };
         let reference = self.plan_mut().add_value(value);
-        Some(self.add_expr(Expr::Constant(reference), ty))
+        Some(self.add_expression(ConstantExpr::new(reference), ty))
     }
 
     /// `in_search_path(catalog, schema)`, which is whether that schema is one a bare name is
@@ -4008,9 +4041,11 @@ impl Binder<'_> {
             }
             pairs.push(format!("{}\u{1}{name}", database.to_ascii_lowercase()));
         }
-        let constant = |binder: &Self, at: ExprRef| match binder.plan().expr(at) {
-            Expr::Constant(held) => Some(binder.plan().value(held).clone()),
-            _ => None,
+        let constant = |binder: &Self, at: ExprRef| {
+            binder
+                .plan()
+                .expr_as::<ConstantExpr>(at)
+                .map(|c| binder.plan().value(c.value).clone())
         };
         if let (Some(written), Some(named)) = (constant(self, catalog), constant(self, schema)) {
             let answer = match (written, named) {
@@ -4025,7 +4060,9 @@ impl Binder<'_> {
                 _ => Value::Null,
             };
             let reference = self.plan_mut().add_value(answer);
-            return Ok(Some(self.add_expr(Expr::Constant(reference), LogicalType::Boolean)));
+            return Ok(Some(
+                self.add_expression(ConstantExpr::new(reference), LogicalType::Boolean),
+            ));
         }
         let separator = self.add_constant(Value::Varchar("\u{1}".to_string()));
         let catalog = self.call("lower", vec![catalog])?;
@@ -4211,7 +4248,9 @@ impl Binder<'_> {
             return returns;
         }
         let Some(&spec) = args.first() else { return returns };
-        let Expr::Constant(value) = self.plan().expr(spec) else { return returns };
+        let Some(&ConstantExpr { value }) = self.plan().expr_as::<ConstantExpr>(spec) else {
+            return returns;
+        };
         let Value::Varchar(spelling) = self.plan().value(value) else { return returns };
         part_type(spelling)
     }
@@ -4470,7 +4509,9 @@ impl Binder<'_> {
         if !ast.string(text).bytes().all(|byte| byte.is_ascii_digit() || byte == b'_') {
             return None;
         }
-        let Expr::Constant(value) = self.plan().expr(bound) else { return None };
+        let Some(&ConstantExpr { value }) = self.plan().expr_as::<ConstantExpr>(bound) else {
+            return None;
+        };
         match *self.plan().value(value) {
             Value::Integer(value) => Some(value.into()),
             Value::BigInt(value) => Some(value.into()),
@@ -4487,7 +4528,9 @@ impl Binder<'_> {
     /// gives the same answer whenever nothing can fail, so the `CASE` is only used when a later
     /// argument casts text, the one conversion that fails on the data rather than on the types.
     fn lazy_coalesce(&mut self, call: ExprRef) -> Result<ExprRef> {
-        let Expr::Function { args, .. } = self.plan().expr(call) else { return Ok(call) };
+        let Some(&FunctionExpr { args, .. }) = self.plan().expr_as::<FunctionExpr>(call) else {
+            return Ok(call);
+        };
         let args = self.plan().expr_list(args).to_vec();
         if !args[1..].iter().any(|&arg| casts_text(self.plan(), arg)) {
             return Ok(call);
@@ -4500,7 +4543,7 @@ impl Binder<'_> {
             arms.push(Arm { when, then });
         }
         let arms = self.plan_mut().add_arms(&arms);
-        Ok(self.add_expr(Expr::Case { arms, otherwise: Some(otherwise) }, ty))
+        Ok(self.add_expression(CaseExpr { arms, otherwise: Some(otherwise) }, ty))
     }
 
     /// A cast to `ty`, or the expression itself when it is already that type.
@@ -4509,7 +4552,7 @@ impl Binder<'_> {
             return expr;
         }
         self.resolve_placeholder(expr, ty);
-        self.add_expr(Expr::Cast { input: expr, try_cast: false }, ty.clone())
+        self.add_expression(CastExpr { input: expr, try_cast: false }, ty.clone())
     }
 
     /// A cast checked against the session choices that can forbid a conversion.
@@ -4537,7 +4580,7 @@ impl Binder<'_> {
         {
             let name = self.plan_mut().intern("__brew_pg_number");
             let args = self.plan_mut().add_expr_list(&[expr]);
-            return Ok(self.add_expr(Expr::Function { name, args }, ty.clone()));
+            return Ok(self.add_expression(FunctionExpr { name, args }, ty.clone()));
         }
         if !try_cast
             && *ty == LogicalType::Varchar
@@ -4548,7 +4591,7 @@ impl Binder<'_> {
         }
         struct_members_meet(from, ty)?;
         self.resolve_placeholder(expr, ty);
-        Ok(self.add_expr(Expr::Cast { input: expr, try_cast }, ty.clone()))
+        Ok(self.add_expression(CastExpr { input: expr, try_cast }, ty.clone()))
     }
 
     /// `expr` as text by the output function of its PostgreSQL type, as `concat` writes a value.
@@ -4571,14 +4614,19 @@ impl Binder<'_> {
         let name = self.plan_mut().intern("x");
         let params = self.plan_mut().add_name_list(&[name]);
         let value =
-            self.add_expr(Expr::LambdaParam(crate::plan::ColumnBinding::new(table, 0)), *element);
+            self.add_expression(
+                LambdaParamExpr::new(crate::plan::ColumnBinding::new(table, 0)),
+                *element,
+            );
         let body = self.output_texts(value)?;
         let text = self.plan().expr_type(body).clone();
-        let lambda = self.add_expr(Expr::Lambda { table, params, body }, text.clone());
+        let lambda = self.add_expression(LambdaExpr { table, params, body }, text.clone());
         let args = self.plan_mut().add_expr_list(&[expr, lambda]);
         let transform = self.plan_mut().intern(crate::bind::lambda::TRANSFORM);
-        Ok(self
-            .add_expr(Expr::Function { name: transform, args }, LogicalType::List(Box::new(text))))
+        Ok(self.add_expression(
+            FunctionExpr { name: transform, args },
+            LogicalType::List(Box::new(text)),
+        ))
     }
 
     /// The cast of `expr` to text with the output function of the PostgreSQL type `oid`, as
@@ -4594,7 +4642,7 @@ impl Binder<'_> {
         let escape = self.add_constant(Value::Boolean(escape));
         let name = self.plan_mut().intern("__brew_pg_output");
         let args = self.plan_mut().add_expr_list(&[expr, oid, digits, escape]);
-        self.add_expr(Expr::Function { name, args }, LogicalType::Varchar)
+        self.add_expression(FunctionExpr { name, args }, LogicalType::Varchar)
     }
 
     /// Gives the parameter `expr` stands for the type `ty`, when `expr` is the null of a parameter
@@ -4644,51 +4692,41 @@ impl Binder<'_> {
                 continue;
             }
             let plan = self.plan();
-            match plan.expr(expr) {
-                Expr::Cast { input, .. } if casts > 0 => pending.push((input, ty, casts - 1)),
-                Expr::Function { name, args }
-                    if plan.function_name(name) == crate::bind::structs::STRUCT_PACK
-                        && matches!(ty, LogicalType::Struct(_)) =>
-                {
-                    if let LogicalType::Struct(fields) = &ty {
-                        for (&arg, field) in plan.expr_list(args).iter().zip(fields) {
-                            pending.push((arg, field.ty.clone(), casts));
-                        }
-                    }
+            let node = plan.expression(expr);
+            if let Some(&CastExpr { input, .. }) = node.downcast_ref::<CastExpr>()
+                && casts > 0
+            {
+                pending.push((input, ty, casts - 1));
+            } else if let Some(&FunctionExpr { name, args }) = node.downcast_ref::<FunctionExpr>()
+                && plan.function_name(name) == crate::bind::structs::STRUCT_PACK
+                && let LogicalType::Struct(fields) = &ty
+            {
+                for (&arg, field) in plan.expr_list(args).iter().zip(fields) {
+                    pending.push((arg, field.ty.clone(), casts));
                 }
-                Expr::Column(binding) => {
-                    let column = binding.column as usize;
-                    for node in 0..plan.node_count() {
-                        {
-                            let matched_relation = plan.node(node as NodeRef);
+            } else if let Some(&ColumnExpr { binding }) = node.downcast_ref::<ColumnExpr>() {
+                let column = binding.column as usize;
+                for node in 0..plan.node_count() {
+                    let matched_relation = plan.node(node as NodeRef);
 
-                            if let Some(logical::Project { index, exprs, .. }) =
-                                matched_relation.downcast_ref::<logical::Project>()
-                                && (*index == binding.table)
-                            {
-                                {
-                                    if let Some(&made) = plan.expr_list(*exprs).get(column) {
-                                        pending.push((made, ty.clone(), casts));
-                                    }
-                                }
-                            } else if let Some(logical::Values { index, rows, .. }) =
-                                matched_relation.downcast_ref::<logical::Values>()
-                                && (*index == binding.table)
-                            {
-                                {
-                                    for &row in plan.row_list(*rows) {
-                                        if let Some(&made) = plan.expr_list(row).get(column) {
-                                            pending.push((made, ty.clone(), casts));
-                                        }
-                                    }
-                                }
-                            } else {
-                                {}
+                    if let Some(logical::Project { index, exprs, .. }) =
+                        matched_relation.downcast_ref::<logical::Project>()
+                        && (*index == binding.table)
+                    {
+                        if let Some(&made) = plan.expr_list(*exprs).get(column) {
+                            pending.push((made, ty.clone(), casts));
+                        }
+                    } else if let Some(logical::Values { index, rows, .. }) =
+                        matched_relation.downcast_ref::<logical::Values>()
+                        && (*index == binding.table)
+                    {
+                        for &row in plan.row_list(*rows) {
+                            if let Some(&made) = plan.expr_list(row).get(column) {
+                                pending.push((made, ty.clone(), casts));
                             }
                         }
                     }
                 }
-                _ => {}
             }
         }
         found
@@ -4733,18 +4771,20 @@ impl Binder<'_> {
         } else {
             (left, right)
         };
-        Ok(self.add_expr(Expr::Compare { op, left, right }, LogicalType::Boolean))
+        Ok(self.add_expression(CompareExpr { op, left, right }, LogicalType::Boolean))
     }
 
     /// An `AND` or an `OR`, flattened into any child that uses the same connective.
     pub(crate) fn conjunction(&mut self, op: ConjunctionOp, children: Vec<ExprRef>) -> ExprRef {
         let mut flat: Vec<ExprRef> = Vec::with_capacity(children.len());
         for child in children {
-            match self.plan().expr(child).clone() {
-                Expr::Conjunction { op: inner, children } if inner == op => {
-                    flat.extend_from_slice(self.plan().expr_list(children));
-                }
-                _ => flat.push(child),
+            if let Some(&ConjunctionExpr { op: inner, children }) =
+                self.plan().expr_as::<ConjunctionExpr>(child)
+                && inner == op
+            {
+                flat.extend_from_slice(self.plan().expr_list(children));
+            } else {
+                flat.push(child);
             }
         }
         match flat.as_slice() {
@@ -4752,7 +4792,7 @@ impl Binder<'_> {
             [only] => *only,
             _ => {
                 let children = self.plan_mut().add_expr_list(&flat);
-                self.add_expr(Expr::Conjunction { op, children }, LogicalType::Boolean)
+                self.add_expression(ConjunctionExpr { op, children }, LogicalType::Boolean)
             }
         }
     }
@@ -4993,22 +5033,47 @@ enum Literal {
 /// Whether an expression casts text to another type anywhere inside it, which is the conversion
 /// that can fail on one row and not the next.
 fn casts_text(plan: &Plan, expr: ExprRef) -> bool {
-    match plan.expr(expr) {
-        Expr::Cast { input, try_cast } => {
-            (!try_cast && *plan.expr_type(input) == LogicalType::Varchar) || casts_text(plan, input)
-        }
-        Expr::Compare { left, right, .. } => casts_text(plan, left) || casts_text(plan, right),
-        Expr::Conjunction { children: args, .. } | Expr::Function { args, .. } => {
-            plan.expr_list(args).iter().any(|&arg| casts_text(plan, arg))
-        }
-        Expr::Case { arms, otherwise } => {
-            plan.arm_list(arms)
-                .iter()
-                .any(|arm| casts_text(plan, arm.when) || casts_text(plan, arm.then))
-                || otherwise.is_some_and(|otherwise| casts_text(plan, otherwise))
-        }
-        _ => false,
+    struct CastsText<'a> {
+        plan: &'a Plan,
+        found: bool,
     }
+    impl BoundExprVisitor for CastsText<'_> {
+        fn visit_cast(&mut self, expr: &CastExpr) {
+            self.found = (!expr.try_cast
+                && *self.plan.expr_type(expr.input) == LogicalType::Varchar)
+                || casts_text(self.plan, expr.input);
+        }
+        fn visit_compare(&mut self, expr: &CompareExpr) {
+            self.found = casts_text(self.plan, expr.left) || casts_text(self.plan, expr.right);
+        }
+        fn visit_conjunction(&mut self, expr: &ConjunctionExpr) {
+            self.found =
+                self.plan.expr_list(expr.children).iter().any(|&arg| casts_text(self.plan, arg));
+        }
+        fn visit_function(&mut self, expr: &FunctionExpr) {
+            self.found =
+                self.plan.expr_list(expr.args).iter().any(|&arg| casts_text(self.plan, arg));
+        }
+        fn visit_case(&mut self, expr: &CaseExpr) {
+            self.found = self
+                .plan
+                .arm_list(expr.arms)
+                .iter()
+                .any(|arm| casts_text(self.plan, arm.when) || casts_text(self.plan, arm.then))
+                || expr.otherwise.is_some_and(|otherwise| casts_text(self.plan, otherwise));
+        }
+        fn visit_column(&mut self, _expr: &ColumnExpr) {}
+        fn visit_input(&mut self, _expr: &InputExpr) {}
+        fn visit_constant(&mut self, _expr: &ConstantExpr) {}
+        fn visit_aggregate(&mut self, _expr: &AggregateExpr) {}
+        fn visit_window(&mut self, _expr: &WindowExpr) {}
+        fn visit_lambda(&mut self, _expr: &LambdaExpr) {}
+        fn visit_lambda_param(&mut self, _expr: &LambdaParamExpr) {}
+        fn visit_extension(&mut self, _expr: &dyn Expression) {}
+    }
+    let mut visitor = CastsText { plan, found: false };
+    plan.expression(expr).accept(&mut visitor);
+    visitor.found
 }
 
 /// The type two branches of a `CASE` meet at.

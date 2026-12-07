@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use brew_common::{Error, LogicalType, Result, Span, Value};
 use brew_expr::{
-    Arm, Expr, ExprAccess, ExprRef, Expression, InputExpr, Slice, SortKey, StrRef, ValueRef,
+    AggregateExpr, Arm, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr,
+    ConjunctionExpr, ConstantExpr, ExprAccess, ExprRef, Expression, FunctionExpr, InputExpr,
+    LambdaExpr, LambdaParamExpr, Slice, SortKey, StrRef, ValueRef, WindowExpr,
 };
 
 use crate::Schema;
@@ -42,32 +44,56 @@ impl InputBindings {
         if !visited.insert(at) {
             return Ok(());
         }
-        match source.expr(at) {
-            Expr::Column(binding) => {
-                let position = input.position_of(binding).ok_or_else(|| {
-                    Error::internal(format!(
-                        "column #{}.{} is absent from its physical input layout",
-                        binding.table, binding.column
-                    ))
-                })?;
-                if &input.fields()[position].ty != source.expr_type(at) {
-                    return Err(Error::internal("physical input column has a different type"));
-                }
-                let position = u32::try_from(position)
-                    .map_err(|_| Error::internal("physical input has too many columns"))?;
-                self.columns.insert(at, InputExpr { index: position });
-            }
-            Expr::Input(_) => {
-                return Err(Error::internal("physical binding was given an execution slot"));
-            }
-            Expr::Aggregate { .. } | Expr::Window { .. } => {
-                return Err(Error::internal(
-                    "a relational call appeared in a scalar physical node",
-                ));
-            }
-            Expr::Lambda { .. } | Expr::LambdaParam(_) => {}
-            _ => {}
+        struct Binder<'a, S> {
+            bindings: &'a mut InputBindings,
+            source: &'a S,
+            at: ExprRef,
+            input: &'a Schema,
+            result: Result<()>,
         }
+        impl<S: ExprAccess> BoundExprVisitor for Binder<'_, S> {
+            fn visit_column(&mut self, expr: &ColumnExpr) {
+                let binding = expr.binding;
+                self.result = (|| {
+                    let position = self.input.position_of(binding).ok_or_else(|| {
+                        Error::internal(format!(
+                            "column #{}.{} is absent from its physical input layout",
+                            binding.table, binding.column
+                        ))
+                    })?;
+                    if &self.input.fields()[position].ty != self.source.expr_type(self.at) {
+                        return Err(Error::internal("physical input column has a different type"));
+                    }
+                    let position = u32::try_from(position)
+                        .map_err(|_| Error::internal("physical input has too many columns"))?;
+                    self.bindings.columns.insert(self.at, InputExpr { index: position });
+                    Ok(())
+                })();
+            }
+            fn visit_input(&mut self, _expr: &InputExpr) {
+                self.result = Err(Error::internal("physical binding was given an execution slot"));
+            }
+            fn visit_aggregate(&mut self, _expr: &AggregateExpr) {
+                self.result =
+                    Err(Error::internal("a relational call appeared in a scalar physical node"));
+            }
+            fn visit_window(&mut self, _expr: &WindowExpr) {
+                self.result =
+                    Err(Error::internal("a relational call appeared in a scalar physical node"));
+            }
+            fn visit_constant(&mut self, _expr: &ConstantExpr) {}
+            fn visit_cast(&mut self, _expr: &CastExpr) {}
+            fn visit_compare(&mut self, _expr: &CompareExpr) {}
+            fn visit_conjunction(&mut self, _expr: &ConjunctionExpr) {}
+            fn visit_function(&mut self, _expr: &FunctionExpr) {}
+            fn visit_case(&mut self, _expr: &CaseExpr) {}
+            fn visit_lambda(&mut self, _expr: &LambdaExpr) {}
+            fn visit_lambda_param(&mut self, _expr: &LambdaParamExpr) {}
+            fn visit_extension(&mut self, _expr: &dyn Expression) {}
+        }
+        let mut visitor = Binder { bindings: self, source, at, input, result: Ok(()) };
+        source.expression(at).accept(&mut visitor);
+        visitor.result?;
         let mut result = Ok(());
         source.for_each_operand(at, &mut |child| {
             if result.is_ok() {
@@ -175,7 +201,7 @@ fn validate_inputs(
         expected: &impl ExprAccess,
         at: ExprRef,
     ) -> Result<()> {
-        if actual.expr(at) != expected.expr(at) {
+        if !actual.expression(at).equals(expected.expression(at), source.as_access()) {
             return Err(Error::internal(
                 "physical expression binding is stale for its input layout",
             ));

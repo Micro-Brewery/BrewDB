@@ -1,7 +1,8 @@
 //! An extension can use common passes without being added to each pass's type list.
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_logical_planner::{
-    ColumnBinding, CompareOp, Expr, ExprRef, ExpressionScope, LogicalOperator, NodeRef, Plan,
+    ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConstantExpr, ExprRef, ExpressionScope,
+    LogicalOperator, NodeRef, Plan,
 };
 use brew_logical_planner::{Filter, Get};
 use std::fmt::{self, Write};
@@ -72,12 +73,15 @@ fn full_optimization_rewrites_extension_expressions_and_preserves_opaque_boundar
     let input = plan.add_node(Get { catalog, schema, table, alias: table, index: 0, columns });
     let first = plan.add_constant(Value::Integer(1));
     let second = plan.add_constant(Value::Integer(2));
-    let expression = plan.add_expr(
-        Expr::Compare { op: CompareOp::Equal, left: first, right: second },
+    let expression = plan.add_expression(
+        CompareExpr { op: CompareOp::Equal, left: first, right: second },
         LogicalType::Boolean,
     );
     let opaque = plan.add_node(Opaque { input, expression });
-    let predicate = plan.add_expr(Expr::Column(ColumnBinding::new(42, 0)), LogicalType::Boolean);
+    let predicate = plan.add_expression(
+        ColumnExpr { binding: ColumnBinding::new(42, 0) },
+        LogicalType::Boolean,
+    );
     let root = plan.add_node(Filter { input: opaque, predicate });
     plan.set_root(root);
     plan.validate().unwrap();
@@ -92,7 +96,7 @@ fn full_optimization_rewrites_extension_expressions_and_preserves_opaque_boundar
         .node(filter.input)
         .downcast_ref::<Opaque>()
         .expect("the extension remains in the plan");
-    let Expr::Constant(value) = plan.expr(owner.expression) else {
+    let Some(&ConstantExpr { value }) = plan.expr_as::<ConstantExpr>(owner.expression) else {
         panic!("the expression contract participates in constant folding");
     };
     assert_eq!(plan.value(value), &Value::Boolean(false));

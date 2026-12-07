@@ -26,7 +26,7 @@
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_parser::{Ast, ast};
 use crate::plan as logical;
-use crate::plan::{ColumnBinding, Expr, ExprRef, NodeRef};
+use crate::plan::{CastExpr, ColumnBinding, ColumnExpr, ExprRef, FunctionExpr, NodeRef};
 
 use crate::bind::binder::Binder;
 use crate::bind::fold;
@@ -272,7 +272,7 @@ impl Binder<'_> {
         let position = self.unnests.len();
         self.unnests.push(UnnestCall { arg, depth });
         let binding = ColumnBinding::new(index, position as u32);
-        self.add_expr(Expr::Column(binding), produced)
+        self.add_expression(ColumnExpr::new(binding), produced)
     }
 
     /// A set-returning function in the select list of a PostgreSQL session, which makes a row per
@@ -296,7 +296,8 @@ impl Binder<'_> {
             return Ok(column);
         }
         let list = self.unnests[before].arg;
-        let Expr::Function { args: bound, .. } = self.plan().expr(list) else {
+        let Some(&FunctionExpr { args: bound, .. }) = self.plan().expr_as::<FunctionExpr>(list)
+        else {
             return Ok(column);
         };
         let bound = self.plan().expr_list(bound).to_vec();
@@ -336,9 +337,9 @@ impl Binder<'_> {
             let ty = crate::bind::statement::session_type(self.catalog(), self.session, written);
             return ty.is_ok_and(|ty| small_integer(&ty));
         }
-        let value = match self.plan().expr(bound) {
-            Expr::Cast { input, .. } => input,
-            _ => bound,
+        let value = match self.plan().expr_as::<CastExpr>(bound) {
+            Some(&CastExpr { input, .. }) => input,
+            None => bound,
         };
         small_integer(self.plan().expr_type(value))
     }
@@ -360,7 +361,7 @@ impl Binder<'_> {
         for (at, field) in fields.iter().enumerate() {
             let key = self.add_constant(Value::BigInt(at as i64 + 1));
             let args = self.plan_mut().add_expr_list(&[input, key]);
-            let expr = self.add_expr(Expr::Function { name: recorded, args }, field.ty.clone());
+            let expr = self.add_expression(FunctionExpr { name: recorded, args }, field.ty.clone());
             // The fields of an unnamed struct, `row(1, 2)`, are named by their place.
             let own = if field.name.is_empty() {
                 format!("element{}", at + 1)
@@ -427,7 +428,8 @@ impl Binder<'_> {
             }
             for (position, (&which, field)) in taking.iter().zip(&fields).enumerate() {
                 let binding = ColumnBinding::new(at, position as u32);
-                current[which] = Some(self.add_expr(Expr::Column(binding), field.ty.clone()));
+                current[which] =
+                    Some(self.add_expression(ColumnExpr::new(binding), field.ty.clone()));
             }
             let args = self.plan_mut().add_expr_list(&args);
             let columns = self.plan_mut().add_fields(&fields);

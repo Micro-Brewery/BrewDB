@@ -51,7 +51,7 @@
 //! needs and is why it waits for it. A predicate written into an `ON` clause rather than a `WHERE`
 //! is the other one, for the reason in the section above. Both are #215.
 
-use crate::plan::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Plan};
+use crate::plan::{ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, JoinKind, Plan};
 
 use crate::optimizer::filter::kept;
 use crate::optimizer::tables::{TableSet, Tables};
@@ -122,7 +122,9 @@ pub(crate) fn across(
     for (one, other) in pairs {
         for &source in &sources {
             for (from, to) in [(one, other), (other, one)] {
-                let Expr::Column(binding) = plan.expr(to) else { continue };
+                let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(to) else {
+                    continue;
+                };
                 let (allowed, into) = if below.0.contains(binding.table) {
                     (drop.0, &mut to_left)
                 } else if below.1.contains(binding.table) {
@@ -177,10 +179,14 @@ fn droppable(kind: JoinKind) -> (bool, bool) {
 fn equalities(plan: &Plan, parts: &[ExprRef]) -> Vec<(ExprRef, ExprRef)> {
     let mut pairs = Vec::new();
     for &part in parts {
-        let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(part) else {
+        let Some(&CompareExpr { op: CompareOp::Equal, left, right }) =
+            plan.expr_as::<CompareExpr>(part)
+        else {
             continue;
         };
-        let (Expr::Column(one), Expr::Column(other)) = (plan.expr(left), plan.expr(right)) else {
+        let (Some(&ColumnExpr { binding: one }), Some(&ColumnExpr { binding: other })) =
+            (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ColumnExpr>(right))
+        else {
             continue;
         };
         if one != other && plan.expr_type(left) == plan.expr_type(right) {
@@ -200,7 +206,7 @@ fn equalities(plan: &Plan, parts: &[ExprRef]) -> Vec<(ExprRef, ExprRef)> {
 /// arena with nothing pointing at it, which is what this whole pass does to every filter it takes
 /// apart, and the alternative is a second walk that compares without building.
 fn copy(plan: &mut Plan, source: ExprRef, from: ExprRef, to: ExprRef) -> Option<ExprRef> {
-    let Expr::Column(from) = plan.expr(from) else { return None };
+    let from = plan.expr_as::<ColumnExpr>(from)?.binding;
     if !only(plan, source, from) || walk::volatile(plan, source) {
         return None;
     }
@@ -223,7 +229,7 @@ fn only(plan: &Plan, expr: ExprRef, binding: ColumnBinding) -> bool {
 
 /// Rewrites every reference to `from` in `expr` into `to`.
 fn replace(plan: &mut Plan, expr: ExprRef, from: ColumnBinding, to: ExprRef) -> ExprRef {
-    if matches!(plan.expr(expr), Expr::Column(binding) if binding == from) {
+    if plan.expr_as::<ColumnExpr>(expr) == Some(&ColumnExpr::new(from)) {
         return to;
     }
     walk::rebuild(plan, expr, &mut |plan, child| replace(plan, child, from, to))

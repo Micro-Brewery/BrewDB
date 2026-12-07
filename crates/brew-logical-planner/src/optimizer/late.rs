@@ -54,7 +54,7 @@ use brew_functions::FILE_ROW_NUMBER;
 use crate::plan as logical;
 use std::collections::HashMap;
 
-use crate::plan::{ColumnBinding, Expr, NodeRef, Plan, Slice, SortKey};
+use crate::plan::{ColumnBinding, ColumnExpr, ConstantExpr, NodeRef, Plan, Slice, SortKey};
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::walk;
@@ -130,8 +130,8 @@ fn fetch(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     // produce the key columns and the new keys can be written against it without copying a tree.
     let mut wanted = Vec::with_capacity(ordering.len());
     for key in &ordering {
-        match plan.expr(key.expr) {
-            Expr::Column(binding) if binding.table == index => {
+        match plan.expr_as::<ColumnExpr>(key.expr) {
+            Some(&ColumnExpr { binding }) if binding.table == index => {
                 let at = binding.column as usize;
                 wanted.push((*held.get(at)?, *labels.get(at)?));
             }
@@ -165,13 +165,13 @@ fn fetch(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     for &node in chain.iter().rev().skip(1) {
         carried = carry(plan, node, carried);
     }
-    let row = plan.add_expr_at(Expr::Column(carried), LogicalType::BigInt, span);
+    let row = plan.add_expression_at(ColumnExpr::new(carried), LogicalType::BigInt, span);
 
     let narrow = narrow(plan, under, &wanted, row, span);
     let above = top(plan, narrow, &ordering, count, offset, span);
     let deferred = fields(plan, scan, &columns);
-    let ordinal = plan.add_expr_at(
-        Expr::Column(ColumnBinding::new(narrow_index(plan, narrow), wanted.len() as u32)),
+    let ordinal = plan.add_expression_at(
+        ColumnExpr::new(ColumnBinding::new(narrow_index(plan, narrow), wanted.len() as u32)),
         LogicalType::BigInt,
         span,
     );
@@ -330,11 +330,15 @@ fn replay(
 
 /// Copies one expression while changing the table indexes of its column references.
 fn rebase(plan: &mut Plan, expr: u32, tables: &HashMap<u32, u32>) -> u32 {
-    if let Expr::Column(binding) = plan.expr(expr) {
+    if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(expr) {
         let table = tables.get(&binding.table).copied().unwrap_or(binding.table);
         let ty = plan.expr_type(expr).clone();
         let span = plan.expr_span(expr);
-        return plan.add_expr_at(Expr::Column(ColumnBinding::new(table, binding.column)), ty, span);
+        return plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(table, binding.column)),
+            ty,
+            span,
+        );
     }
     walk::rebuild(plan, expr, &mut |plan, child| rebase(plan, child, tables))
 }
@@ -377,7 +381,11 @@ fn top(
         let column = u32::try_from(at).unwrap_or(u32::MAX);
         let ty = plan.expr_type(key.expr).clone();
         let expr_span = plan.expr_span(key.expr);
-        let expr = plan.add_expr_at(Expr::Column(ColumnBinding::new(index, column)), ty, expr_span);
+        let expr = plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(index, column)),
+            ty,
+            expr_span,
+        );
         keys.push(SortKey { expr, descending: key.descending, nulls_first: key.nulls_first });
     }
     let keys = plan.add_sort_keys(&keys);
@@ -481,10 +489,7 @@ fn chain(plan: &Plan, at: NodeRef) -> Option<Vec<NodeRef>> {
 fn file_columns(plan: &Plan, chain: &[NodeRef], exprs: &[u32]) -> Option<Vec<u32>> {
     let mut carried = Vec::with_capacity(exprs.len());
     for &expr in exprs {
-        match plan.expr(expr) {
-            Expr::Column(binding) => carried.push(binding),
-            _ => return None,
-        }
+        carried.push(plan.expr_as::<ColumnExpr>(expr)?.binding);
     }
     for &node in chain {
         {
@@ -500,10 +505,10 @@ fn file_columns(plan: &Plan, chain: &[NodeRef], exprs: &[u32]) -> Option<Vec<u32
                         if binding.table != index {
                             return None;
                         }
-                        match plan.expr(*held.get(binding.column as usize)?) {
-                            Expr::Column(below) => next.push(below),
-                            _ => return None,
-                        }
+                        next.push(
+                            plan.expr_as::<ColumnExpr>(*held.get(binding.column as usize)?)?
+                                .binding,
+                        );
                     }
                     carried = next;
                 }
@@ -592,7 +597,7 @@ fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
     names.push(plan.intern(FILE_ROW_NUMBER));
     let span = plan.node_span(scan);
     let value = plan.add_value(Value::Boolean(true));
-    values.push(plan.add_expr_at(Expr::Constant(value), LogicalType::Boolean, span));
+    values.push(plan.add_expression_at(ConstantExpr::new(value), LogicalType::Boolean, span));
     let named = plan.add_name_list(&names);
     let given = plan.add_expr_list(&values);
 
@@ -623,7 +628,7 @@ fn carry(plan: &mut Plan, node: NodeRef, below: ColumnBinding) -> ColumnBinding 
     let mut labels = plan.name_list(names).to_vec();
     let at = u32::try_from(held.len()).unwrap_or(u32::MAX);
     let span = plan.node_span(node);
-    held.push(plan.add_expr_at(Expr::Column(below), LogicalType::BigInt, span));
+    held.push(plan.add_expression_at(ColumnExpr::new(below), LogicalType::BigInt, span));
     labels.push(plan.intern(FILE_ROW_NUMBER));
     let widened = plan.add_expr_list(&held);
     let renamed = plan.add_name_list(&labels);

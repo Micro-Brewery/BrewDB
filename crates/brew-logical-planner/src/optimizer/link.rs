@@ -74,7 +74,8 @@ use brew_common::{Field, LogicalType, Result};
 use brew_functions::FILE_ROW_NUMBER;
 use crate::plan as logical;
 use crate::plan::{
-    Carried, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice, rids_of,
+    Carried, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, JoinKind,
+    NodeRef, Plan, Slice, rids_of,
 };
 
 use crate::optimizer::estimate;
@@ -598,7 +599,7 @@ fn rewrite(
             let Some(binding) = number(plan, scan) else {
                 return;
             };
-            (plan.add_expr(Expr::Column(binding), LogicalType::BigInt), false)
+            (plan.add_expression(ColumnExpr::new(binding), LogicalType::BigInt), false)
         }
         None => {
             let Some(key) = child_key(plan, taken.parent, conditions) else {
@@ -626,15 +627,17 @@ fn child_key(plan: &mut Plan, parent: NodeRef, conditions: Slice) -> Option<Expr
     let logical::Get { index, .. } =
         (plan.node(stored(plan, parent))).downcast_ref::<logical::Get>().copied()?;
     let &[condition] = plan.expr_list(conditions) else { return None };
-    let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
+    let &CompareExpr { op: CompareOp::Equal, left, right } =
+        plan.expr_as::<CompareExpr>(condition)?
+    else {
         return None;
     };
-    let side = [left, right].into_iter().find(
-        |&side| matches!(plan.expr(side), Expr::Column(binding) if binding.table != index),
-    )?;
-    let Expr::Column(key) = plan.expr(side) else { return None };
+    let side = [left, right].into_iter().find(|&side| {
+        plan.expr_as::<ColumnExpr>(side).is_some_and(|col| col.binding.table != index)
+    })?;
+    let key = plan.expr_as::<ColumnExpr>(side)?.binding;
     let ty = plan.expr_type(side).clone();
-    let column = plan.add_expr(Expr::Column(key), ty.clone());
+    let column = plan.add_expression(ColumnExpr::new(key), ty.clone());
     match ty {
         LogicalType::BigInt => Some(column),
         LogicalType::TinyInt
@@ -642,9 +645,9 @@ fn child_key(plan: &mut Plan, parent: NodeRef, conditions: Slice) -> Option<Expr
         | LogicalType::Integer
         | LogicalType::UTinyInt
         | LogicalType::USmallInt
-        | LogicalType::UInteger => {
-            Some(plan.add_expr(Expr::Cast { input: column, try_cast: false }, LogicalType::BigInt))
-        }
+        | LogicalType::UInteger => Some(
+            plan.add_expression(CastExpr { input: column, try_cast: false }, LogicalType::BigInt),
+        ),
         _ => None,
     }
 }
@@ -1000,10 +1003,13 @@ fn equalities(plan: &Plan, conditions: Slice) -> Option<Vec<[ColumnBinding; 2]>>
     }
     let mut keys = Vec::with_capacity(conditions.len());
     for &condition in conditions {
-        let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
+        let &CompareExpr { op: CompareOp::Equal, left, right } =
+            plan.expr_as::<CompareExpr>(condition)?
+        else {
             return None;
         };
-        let (Expr::Column(left), Expr::Column(right)) = (plan.expr(left), plan.expr(right))
+        let (Some(&ColumnExpr { binding: left }), Some(&ColumnExpr { binding: right })) =
+            (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ColumnExpr>(right))
         else {
             return None;
         };
