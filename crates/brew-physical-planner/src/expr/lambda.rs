@@ -66,6 +66,14 @@ impl Lambda {
                 captured[position] = true;
             }
         });
+        brew_expr::visit_expr(plan, body, &mut |reference| {
+            if let Expr::Input(slot) = *plan.expr(reference)
+                && let Some(flag) = captured.get_mut(slot as usize)
+            {
+                *flag = true;
+            }
+            brew_expr::VisitControl::Continue
+        });
         plan.read_parameters(body, &mut |binding| {
             if let Some(position) = schema.position_of(binding) {
                 captured[position] = true;

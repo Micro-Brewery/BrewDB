@@ -63,9 +63,7 @@ impl InputBindings {
                     "a relational call appeared in a scalar physical node",
                 ));
             }
-            Expr::Lambda { .. } | Expr::LambdaParam(_) => {
-                return Err(Error::not_implemented("physical binding of a lambda scope"));
-            }
+            Expr::Lambda { .. } | Expr::LambdaParam(_) => {}
             _ => {}
         }
         let mut result = Ok(());

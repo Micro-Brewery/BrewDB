@@ -1,11 +1,13 @@
-//! Builds pipelines from executable physical operators; legacy families remain in build.rs.
+//! Builds execution pipelines from executable physical operators produced by
+//! `brew_physical_planner`.
 
 use super::*;
 use brew_catalog::Table;
 use brew_common::Field;
-use brew_physical_planner::{ExecutionCapabilities, OperatorStates, PrepareContext};
-use brew_physical_planner::{PhysicalPlan, SourceBinding, SourceId, TableReference};
-use brew_physical_planner::{PlanAttempt, SourceResolver};
+use brew_physical_planner::{
+    ExecutionCapabilities, OperatorStates, PhysicalPlan, PrepareContext, SourceBinding, SourceId,
+    SourceResolver, TableReference,
+};
 
 struct CatalogSources<'a> {
     catalog: &'a Catalog,
@@ -23,28 +25,33 @@ impl SourceResolver for CatalogSources<'_> {
 }
 
 impl<'a> Building<'a, '_> {
-    pub(super) fn try_prepare_physical(
-        &mut self,
-        reference: NodeRef,
-    ) -> Result<Option<Segment<'a>>> {
-        // Compiled pruning-only handoffs are an explicit R26A adapter: they intentionally do not
-        // apply the predicate. All ordinary stored Scan/Filter/Project plans use this planner.
-        if self.pruning_only.is_some() {
-            return Ok(None);
+    pub(super) fn prepare_root(&mut self, reference: NodeRef) -> Result<Segment<'a>> {
+        // Compiled pruning-only handoffs intentionally skip applying the root predicate, only
+        // forwarding its zone-map bounds and needles to the scan underneath.
+        if self.pruning_only == Some(reference) {
+            let Some(logical::Filter { input, predicate }) =
+                self.plan.node(reference).downcast_ref::<logical::Filter>().copied()
+            else {
+                return Err(Error::internal("a pruned scan whose root is not a filter"));
+            };
+            self.pruning = brew_logical_planner::optimizer::bounds::of(self.plan, input, predicate);
+            self.needles =
+                brew_logical_planner::optimizer::bounds::needles(self.plan, input, predicate);
+            let below = self.prepare_physical(input);
+            self.pruning.clear();
+            self.needles.clear();
+            return below;
         }
+        self.prepare_physical(reference)
+    }
+
+    pub(super) fn prepare_physical(&mut self, reference: NodeRef) -> Result<Segment<'a>> {
         let mut sources = CatalogSources { catalog: self.catalog, tables: Vec::new() };
-        match brew_physical_planner::plan_physical(self.plan, reference, &mut sources)? {
-            PlanAttempt::Planned(physical) => {
-                let segment = self.prepare_plan(&physical, &sources)?;
-                #[cfg(test)]
-                tests::record_prepared_plan(reference);
-                Ok(Some(segment))
-            }
-            PlanAttempt::Legacy { root, reason: _ } => {
-                debug_assert_eq!(root, reference);
-                Ok(None)
-            }
-        }
+        let physical = brew_physical_planner::plan_physical(self.plan, reference, &mut sources)?;
+        let segment = self.prepare_plan(&physical, &sources)?;
+        #[cfg(test)]
+        tests::record_prepared_plan(reference);
+        Ok(segment)
     }
 
     fn prepare_plan(
@@ -109,6 +116,26 @@ impl<'a> Building<'a, '_> {
         let plan = self.plan;
         let memory = self.memory;
 
+        // A runtime filter reaches a scan through a filter, projection, or table function and
+        // through nothing else; a join that passes a driving row through unchanged passes its
+        // inherited filters into `above`.
+        let is_scan_like = operator.node.downcast_ref::<brew_physical_planner::Scan>().is_some()
+            || operator.node.downcast_ref::<brew_physical_planner::Filter>().is_some()
+            || operator.node.downcast_ref::<brew_physical_planner::Project>().is_some();
+        let is_table_fn =
+            operator.node.downcast_ref::<brew_physical_planner::TableFunction>().is_some();
+        if !is_scan_like && !is_table_fn {
+            let inherited = self.sideways.take();
+            if sideways::through(plan.node(reference)).is_some() {
+                self.above.extend(inherited);
+            } else {
+                self.above.clear();
+            }
+        }
+        if !is_scan_like {
+            self.cutoff = None;
+        }
+
         if operator.node.downcast_ref::<brew_physical_planner::Dummy>().is_some() {
             let dummy = Dummy::new();
             let schema = dummy.schema().clone();
@@ -124,8 +151,179 @@ impl<'a> Building<'a, '_> {
             return Ok(Segment::new(Arc::new(Watched::new(values, counters)), schema));
         }
 
+        if is_table_fn {
+            return Ok(self.table_function(reference)?.reads());
+        }
+
+        if let Some(lat_op) =
+            operator.node.downcast_ref::<brew_physical_planner::LateralFunction>()
+        {
+            return self.lower_physical_lateral_function(physical, at, sources, lat_op);
+        }
+
+        if let Some(fetch_op) = operator.node.downcast_ref::<brew_physical_planner::Fetch>() {
+            let below = self.lower_physical_node(physical, fetch_op.input, sources)?;
+            let counters = self.watch(reference, id, pipeline, "Fetch", None);
+            let fetch = Fetch::new(
+                plan,
+                &below.schema,
+                fetch_op.index,
+                fetch_op.args,
+                fetch_op.columns,
+                fetch_op.row,
+            )?
+            .in_session(self.session)
+            .watched(counters.clone());
+            let schema = fetch.schema().clone();
+            return Ok(below.then(Arc::new(Watched::new(fetch, counters)), schema));
+        }
+
+        if let Some(tf_op) = operator.node.downcast_ref::<brew_physical_planner::TableFetch>() {
+            let below = self.lower_physical_node(physical, tf_op.input, sources)?;
+            let name = QualifiedName::new(
+                plan.string(tf_op.catalog),
+                plan.string(tf_op.schema),
+                plan.string(tf_op.table),
+            );
+            let counters = self.watch(reference, id, pipeline, "TableFetch", None);
+            let fetch = TableFetch::new(
+                plan,
+                &below.schema,
+                tf_op.index,
+                self.catalog.table(&name)?,
+                tf_op.columns,
+                tf_op.row,
+            )?
+            .in_session(self.session);
+            let schema = fetch.schema().clone();
+            return Ok(below.then(Arc::new(Watched::new(fetch, counters)), schema));
+        }
+
+        if let Some(filter_op) = operator.node.downcast_ref::<brew_physical_planner::Filter>()
+            && filter_op.mode == brew_physical_planner::FilterMode::Stream
+        {
+            let input_idx = filter_op.input;
+            let input_logical = physical.operators()[input_idx].logical;
+            let logical_predicate =
+                plan.node(reference).downcast_ref::<logical::Filter>().map(|f| f.predicate);
+            if let Some(pred) = logical_predicate {
+                self.pruning = brew_logical_planner::optimizer::bounds::of(plan, input_logical, pred);
+                self.needles =
+                    brew_logical_planner::optimizer::bounds::needles(plan, input_logical, pred);
+            }
+            let below = if let Some(pred) = logical_predicate
+                && let Some((agg_logical, call, minimum)) =
+                    count_having_aggregate(plan, input_logical, pred)
+                && physical.operators()[input_idx]
+                    .node
+                    .downcast_ref::<brew_physical_planner::Aggregate>()
+                    .is_some()
+            {
+                debug_assert_eq!(agg_logical, input_logical);
+                self.lower_physical_aggregate(
+                    physical,
+                    input_idx,
+                    sources,
+                    AggregateBound {
+                        max_groups: None,
+                        top_counts: None,
+                        having_count: Some((call, minimum)),
+                        having_total: None,
+                    },
+                )?
+            } else if let Some(pred) = logical_predicate
+                && let Some((agg_logical, call, minimum)) =
+                    total_having_aggregate(plan, input_logical, pred)
+                && physical.operators()[input_idx]
+                    .node
+                    .downcast_ref::<brew_physical_planner::Aggregate>()
+                    .is_some()
+            {
+                debug_assert_eq!(agg_logical, input_logical);
+                self.lower_physical_aggregate(
+                    physical,
+                    input_idx,
+                    sources,
+                    AggregateBound {
+                        max_groups: None,
+                        top_counts: None,
+                        having_count: None,
+                        having_total: Some((call, minimum)),
+                    },
+                )?
+            } else {
+                self.lower_physical_node(physical, input_idx, sources)?
+            };
+            self.pruning.clear();
+            self.needles.clear();
+            let counters = self.watch_doing(
+                reference,
+                None,
+                id,
+                pipeline,
+                operator.node.name(),
+                operator.node.source_name(),
+            );
+            let schema = below.schema.clone();
+            let context = PrepareContext {
+                plan: self.plan,
+                logical: reference,
+                input: Some(&schema),
+                seams: self.seams,
+                session: self.session,
+                marking: self.marking == Some(reference),
+            };
+            let role = operator.node.clone().create_state(&context)?;
+            let OperatorStates { stream: Some(stream), .. } = role else {
+                return Err(Error::internal("physical filter prepared a different execution role"));
+            };
+            return Ok(below.then(brew_pipeline::watch_stream(stream, counters), schema));
+        }
+
+        if operator.node.downcast_ref::<brew_physical_planner::Aggregate>().is_some() {
+            let top_counts = self.top_counts.iter().find_map(|&(aggregate, bound, call)| {
+                (aggregate == reference).then_some((bound, call))
+            });
+            return self.lower_physical_aggregate(
+                physical,
+                at,
+                sources,
+                AggregateBound {
+                    max_groups: None,
+                    top_counts,
+                    having_count: None,
+                    having_total: None,
+                },
+            );
+        }
+
         if let Some(limit_op) = operator.node.downcast_ref::<brew_physical_planner::Limit>() {
-            let below = self.lower_physical_node(physical, limit_op.input, sources)?;
+            let max_groups = limit_op
+                .count
+                .rows()
+                .zip(limit_op.offset.rows())
+                .and_then(|(count, offset)| count.checked_add(offset))
+                .and_then(|count| usize::try_from(count).ok());
+            let below = if let Some(max_groups) = max_groups
+                && physical.operators()[limit_op.input]
+                    .node
+                    .downcast_ref::<brew_physical_planner::Aggregate>()
+                    .is_some()
+            {
+                self.lower_physical_aggregate(
+                    physical,
+                    limit_op.input,
+                    sources,
+                    AggregateBound {
+                        max_groups: Some(max_groups),
+                        top_counts: None,
+                        having_count: None,
+                        having_total: None,
+                    },
+                )?
+            } else {
+                self.lower_physical_node(physical, limit_op.input, sources)?
+            };
             let schema = below.schema.clone();
             let limit = Limit::new(
                 edge(plan, limit_op.count, &schema)?,
@@ -179,10 +377,16 @@ impl<'a> Building<'a, '_> {
 
         if let Some(top_op) = operator.node.downcast_ref::<brew_physical_planner::TopN>() {
             let input_logical = physical.operators()[top_op.input].logical;
+            if let Some((aggregate, call)) = count_top_aggregate(plan, input_logical, top_op.keys) {
+                let bound = top_op.count.saturating_add(top_op.offset);
+                if let Ok(bound) = usize::try_from(bound) {
+                    self.top_counts.push((aggregate, bound, call));
+                }
+            }
             let cutoff = Cutoff::new();
-            let prev_cutoff = self.cutoff.replace(Arc::clone(&cutoff));
+            self.cutoff = Some(Arc::clone(&cutoff));
             let below = self.lower_physical_node(physical, top_op.input, sources)?;
-            self.cutoff = prev_cutoff;
+            self.cutoff = None;
             let _ = cutoff::arm(&cutoff, plan, input_logical, top_op.keys);
             let schema = below.schema.clone();
             let (top, out) =
@@ -205,7 +409,125 @@ impl<'a> Building<'a, '_> {
             return Ok(Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline));
         }
 
-        // Scan, Filter, Project, and any custom executable PhysicalOperator.
+        if let Some(link_op) = operator.node.downcast_ref::<brew_physical_planner::LinkJoin>() {
+            return self.lower_physical_link_join(physical, at, sources, link_op);
+        }
+
+        if operator.node.downcast_ref::<brew_physical_planner::Join>().is_some() {
+            return self.lower_physical_join(physical, at, sources);
+        }
+
+        if let Some(cross_op) = operator.node.downcast_ref::<brew_physical_planner::CrossProduct>()
+        {
+            let keep_id = self.gathered(reference);
+            let right_logical = physical.operators()[cross_op.inputs[1]].logical;
+            let aside = self.shape.pipeline(right_logical);
+            let right = self.lower_physical_node(physical, cross_op.inputs[1], sources)?;
+            let right_schema = right.schema.clone();
+            let (keep, kept) = Keep::new(memory);
+            let held = self.watch(reference, keep_id, aside, "Keep", None);
+            self.close(right, aside, Arc::new(Watched::new(keep, held)));
+            let mut left = self.lower_physical_node(physical, cross_op.inputs[0], sources)?;
+            let cross = CrossProduct::new(&left.schema, &right_schema, kept);
+            let schema = cross.schema().clone();
+            let counters = self.watch(reference, id, pipeline, "CrossProduct", None);
+            left.after.push(aside);
+            return Ok(left.then(Arc::new(Watched::new(cross, counters)), schema));
+        }
+
+        if let Some(setop_op) = operator.node.downcast_ref::<brew_physical_planner::SetOp>() {
+            let gather_id = self.gathered(reference);
+            let right_logical = physical.operators()[setop_op.inputs[1]].logical;
+            let counting = self.shape.pipeline(right_logical);
+            let right = self.lower_physical_node(physical, setop_op.inputs[1], sources)?;
+            let (gather, gathered) = Gather::new(memory);
+            let kept = self.watch(reference, gather_id, counting, "Gather", None);
+            self.close(right, counting, Arc::new(Watched::new(gather, kept)));
+            let mut left = self.lower_physical_node(physical, setop_op.inputs[0], sources)?;
+            let (setop, out) = SetOp::new(
+                &left.schema,
+                gathered,
+                setop_op.kind,
+                setop_op.all,
+                setop_op.index,
+                memory,
+            );
+            let schema = setop.schema().clone();
+            let counters = self.watch(reference, id, pipeline, "SetOp", None);
+            let reading = Arc::clone(&counters);
+            left.after.push(counting);
+            self.close(left, pipeline, Arc::new(Watched::new(setop, counters)));
+            return Ok(Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline));
+        }
+
+        if operator.node.downcast_ref::<brew_physical_planner::DependentJoin>().is_some() {
+            return Err(Error::internal(
+                "a dependent join reached execution before subquery unnesting",
+            ));
+        }
+
+        if let Some(win_op) = operator.node.downcast_ref::<brew_physical_planner::Window>() {
+            let below = self.lower_physical_node(physical, win_op.input, sources)?;
+            let written = Written {
+                index: win_op.index,
+                partition: win_op.partition,
+                order: win_op.order,
+                frame: win_op.frame,
+                expressions: win_op.windows,
+            };
+            let (window, out) = Window::new(
+                plan,
+                &below.schema,
+                &written,
+                memory,
+                self.session.semantics().frame_offsets(),
+            )?;
+            let window = window.in_session(self.session);
+            let schema = window.schema().clone();
+            let counters = self.watch(reference, id, pipeline, "Window", None);
+            let reading = Arc::clone(&counters);
+            self.close(below, pipeline, Arc::new(Watched::new(window, counters)));
+            return Ok(Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline));
+        }
+
+        if let Some(mat_op) =
+            operator.node.downcast_ref::<brew_physical_planner::MaterializedCte>()
+        {
+            let held = self.lower_physical_node(physical, mat_op.inputs[0], sources)?;
+            let (keep, chunks) = Keep::new(memory);
+            let counters = self.watch(reference, id, pipeline, "MaterializedCTE", None);
+            self.close(held, pipeline, Arc::new(Watched::new(keep, counters)));
+            self.held.push(Held { cte: mat_op.cte, chunks, filling: Some(pipeline) });
+            let segment = self.lower_physical_node(physical, mat_op.inputs[1], sources);
+            self.held.pop();
+            return segment;
+        }
+
+        if let Some(rec_op) = operator.node.downcast_ref::<brew_physical_planner::RecursiveCte>() {
+            return self.lower_physical_recursive_cte(physical, at, sources, rec_op);
+        }
+
+        if let Some(cons_op) = operator.node.downcast_ref::<brew_physical_planner::Consistent>() {
+            return self.lower_physical_consistent(reference, cons_op);
+        }
+
+        if let Some(cte_op) = operator.node.downcast_ref::<brew_physical_planner::CteScan>() {
+            let Some(source) = self.held.iter().rev().find(|held| held.cte == cte_op.cte) else {
+                return Err(Error::internal(
+                    "a read of a materialisation that is not being filled",
+                ));
+            };
+            let filling = source.filling;
+            let source = source.chunks.reader();
+            let schema = Schema::numbered(plan.field_list(cte_op.columns).to_vec(), cte_op.index);
+            let counters = self.watch(reference, id, pipeline, "CteScan", None);
+            let mut segment =
+                Segment::reading(Arc::new(Watched::new(source, counters)), schema, pipeline);
+            segment.after = filling.into_iter().collect();
+            return Ok(segment);
+        }
+
+        // Scan, fused Filter (FilterMode::Scan), Project, and any custom executable PhysicalOperator.
         let kind = operator.node.execution_capabilities()?;
         let below = match operator.node.inputs() {
             [] => None,
@@ -273,11 +595,656 @@ impl<'a> Building<'a, '_> {
             _ => Err(Error::internal("physical operator prepared a different execution role")),
         }
     }
+
+    fn lower_physical_lateral_function(
+        &mut self,
+        physical: &PhysicalPlan,
+        at: usize,
+        sources: &CatalogSources<'a>,
+        lat_op: &brew_physical_planner::LateralFunction,
+    ) -> Result<Segment<'a>> {
+        let reference = physical.operators()[at].logical;
+        let id = self.shape.operator(reference);
+        let pipeline = self.shape.pipeline(reference);
+        let plan = self.plan;
+        let below = self.lower_physical_node(physical, lat_op.input, sources)?;
+        let name = plan.string(lat_op.function);
+        if TableFunction::lookup(name) == Some(TableFunction::Unnest) {
+            let unnest = LateralUnnest::new(
+                plan,
+                &below.schema,
+                lat_op.index,
+                lat_op.args,
+                lat_op.columns,
+                lat_op.ordinality,
+                self.cancel,
+            )?
+            .in_session(self.session);
+            let schema = unnest.schema().clone();
+            let counters = self.watch(reference, id, pipeline, "Unnest", None);
+            return Ok(below.then(Arc::new(Watched::new(unnest, counters)), schema));
+        }
+        if matches!(
+            TableFunction::lookup(name),
+            Some(TableFunction::JsonEach | TableFunction::JsonTree)
+        ) {
+            let walk = LateralJson::new(
+                plan,
+                &below.schema,
+                lat_op.index,
+                name,
+                lat_op.args,
+                lat_op.columns,
+                lat_op.ordinality,
+                self.cancel,
+            )?
+            .in_session(self.session);
+            let schema = walk.schema().clone();
+            let counters = self.watch(reference, id, pipeline, "JsonWalk", Some(name));
+            return Ok(below.then(Arc::new(Watched::new(walk, counters)), schema));
+        }
+        let lateral = LateralSeries::new(
+            plan,
+            &below.schema,
+            lat_op.index,
+            name,
+            lat_op.args,
+            lat_op.columns,
+            lat_op.ordinality,
+            self.cancel,
+        )?
+        .in_session(self.session);
+        let schema = lateral.schema().clone();
+        let counters = self.watch(reference, id, pipeline, "Series", Some(name));
+        Ok(below.then(Arc::new(Watched::new(lateral, counters)), schema))
+    }
+
+    fn lower_physical_link_join(
+        &mut self,
+        physical: &PhysicalPlan,
+        at: usize,
+        sources: &CatalogSources<'a>,
+        link_op: &brew_physical_planner::LinkJoin,
+    ) -> Result<Segment<'a>> {
+        let reference = physical.operators()[at].logical;
+        let id = self.shape.operator(reference);
+        let pipeline = self.shape.pipeline(reference);
+        let plan = self.plan;
+        let child_logical = physical.operators()[link_op.inputs[0]].logical;
+        let parent_logical = physical.operators()[link_op.inputs[1]].logical;
+        let found =
+            self.linked(reference, child_logical, parent_logical, link_op.conditions, link_op.keyed)?;
+        let below = self.lower_physical_node(physical, link_op.inputs[0], sources)?;
+        let child_types = below.schema.types();
+        let parent_types = found.parent_schema.types();
+        let keys: Vec<(usize, usize)> = found
+            .keys
+            .iter()
+            .filter_map(|&(child_key, parent_key)| {
+                let at = below.schema.position_of(child_key)?;
+                let taken = found.parent_schema.position_of(parent_key)?;
+                (child_types.get(at)? == parent_types.get(taken)?).then_some((taken, at))
+            })
+            .collect();
+        let operator = LinkJoin::new(
+            plan,
+            link_op.kind,
+            found.by,
+            found.parent,
+            found.projected,
+            link_op.rid,
+            &below.schema,
+            &found.parent_schema,
+            self.seams,
+            self.memory,
+            self.cancel.clone(),
+        )?
+        .taking_keys(&keys)
+        .testing(found.tested)
+        .in_session(self.session);
+        let schema = operator.schema().clone();
+        let counters = self.watch(reference, id, pipeline, "LinkJoin", None);
+        Ok(below.then(Arc::new(Watched::new(operator, counters)), schema))
+    }
+
+    fn lower_physical_join(
+        &mut self,
+        physical: &PhysicalPlan,
+        at: usize,
+        sources: &CatalogSources<'a>,
+    ) -> Result<Segment<'a>> {
+        let operator = &physical.operators()[at];
+        let reference = operator.logical;
+        let Some(join_op) = operator.node.downcast_ref::<brew_physical_planner::Join>() else {
+            return Err(Error::internal("a join was built from a node that is not one"));
+        };
+        let plan = self.plan;
+        let memory = self.memory;
+        let id = self.shape.operator(reference);
+        let pipeline = self.shape.pipeline(reference);
+        let left_idx = join_op.inputs[0];
+        let right_idx = join_op.inputs[1];
+        let left_logical = physical.operators()[left_idx].logical;
+        let right_logical = physical.operators()[right_idx].logical;
+        let kind = join_op.kind;
+        let conditions = join_op.conditions;
+        let build = join_op.build;
+
+        if self.session.rules().enabled(Rule::GraphReduction)
+            && let Some(found) = walk(plan, self.catalog, kind, right_logical, conditions)
+        {
+            if let Some(inner_join) =
+                physical.operators()[left_idx].node.downcast_ref::<brew_physical_planner::Join>()
+            {
+                let inner_right = physical.operators()[inner_join.inputs[1]].logical;
+                if let Some(first) =
+                    walk(plan, self.catalog, inner_join.kind, inner_right, inner_join.conditions)
+                    && first.fuses_with(plan, &found)
+                {
+                    let below =
+                        self.lower_physical_node(physical, inner_join.inputs[0], sources)?;
+                    let operator =
+                        Siblings::new(plan, first, &below.schema, self.seams, self.cancel.clone())?
+                            .also(plan, found, &below.schema)?
+                            .in_session(self.session);
+                    let schema = below.schema.clone();
+                    let counters = self.watch(reference, id, pipeline, "Siblings", None);
+                    return Ok(below.then(Arc::new(Watched::new(operator, counters)), schema));
+                }
+            }
+            let below = self.lower_physical_node(physical, left_idx, sources)?;
+            let operator =
+                Siblings::new(plan, found, &below.schema, self.seams, self.cancel.clone())?
+                    .in_session(self.session);
+            let schema = below.schema.clone();
+            let counters = self.watch(reference, id, pipeline, "Siblings", None);
+            return Ok(below.then(Arc::new(Watched::new(operator, counters)), schema));
+        }
+
+        let marker = mark_binding(plan, right_logical, kind);
+        let swapped = build == BuildSide::Left;
+        let (held_idx, driving_idx) = if swapped { (left_idx, right_idx) } else { (right_idx, left_idx) };
+        let (held_logical, driving_logical) =
+            if swapped { (left_logical, right_logical) } else { (right_logical, left_logical) };
+        let marking = swapped && matches!(kind, JoinKind::Semi | JoinKind::Anti);
+        let kind = if swapped && !marking {
+            kind.mirrored().ok_or_else(|| {
+                Error::internal(format!(
+                    "a {} join was given a build side it has no mirror for",
+                    kind.keyword()
+                ))
+            })?
+        } else {
+            kind
+        };
+        let gather_id = self.gathered(reference);
+        let gathering = self.shape.pipeline(held_logical);
+        let parent = held_logical;
+        let above = std::mem::take(&mut self.above);
+        let held = self.lower_physical_node(physical, held_idx, sources)?;
+        self.above = above;
+        let held_schema = held.schema.clone();
+        let sideways = Sideways::new();
+        let ordered = kind == JoinKind::Positional;
+        let (gather, gathered) = Keep::watching(memory, Some(Arc::clone(&sideways)), ordered);
+        let watched = self.watch(reference, gather_id, gathering, "Gather", None);
+        self.close(held, gathering, Arc::new(Watched::new(gather, watched)));
+        self.sideways = Some(Arc::clone(&sideways));
+        let from = self.armed.len();
+        let mut left = self.lower_physical_node(physical, driving_idx, sources)?;
+        self.sideways = None;
+        self.above.clear();
+        let below: Vec<Arc<Sideways<'a>>> = self.armed[from..].to_vec();
+        self.armed.push(Arc::clone(&sideways));
+        let side = Gathered { schema: &held_schema, chunks: gathered, marker, swapped };
+        let zone = self.session.session_time_zone();
+        let (catalog, reducing) =
+            (self.catalog, self.session.rules().enabled(Rule::GraphReduction));
+        let arm = |keyed: Vec<(ExprRef, ColumnBinding)>| {
+            let Some((key, binding)) = keyed.into_iter().find_map(|(key, binding)| {
+                sideways::beneath(plan, driving_logical, binding).map(|binding| (key, binding))
+            }) else {
+                return;
+            };
+            if reducing
+                && let Some(exact) =
+                    exact(plan, catalog, Some((parent, key)), driving_logical, binding)
+            {
+                sideways.exactly(exact);
+            }
+            sideways.keying(Keyed::new(plan, key, held_schema.clone(), zone));
+            sideways.about(binding);
+        };
+        if marking {
+            let made =
+                Marking::new(plan, &left.schema, &side, kind, conditions, self.cancel, memory);
+            let Some((mark, out)) = made else {
+                return Err(Error::internal(format!(
+                    "a {} join was given a build side no lookup can answer it from",
+                    kind.keyword()
+                )));
+            };
+            let mark = mark.in_session(self.session);
+            arm(mark.sideways());
+            let schema = mark.schema().clone();
+            let counters = self.watch(reference, id, pipeline, "Mark", None);
+            let reading = Arc::clone(&counters);
+            let mark = mark.watched(Arc::clone(&counters));
+            left.after.push(gathering);
+            self.close(left, pipeline, Arc::new(Watched::new(mark, counters)));
+            let reader = Arc::new(Watched::new(out, reading));
+            return Ok(Segment::reading(reader, schema, pipeline));
+        }
+        if let Some(pad) =
+            Padding::new(plan, &left.schema, &side, kind, conditions, self.cancel, memory)
+        {
+            let pad = pad.in_session(self.session);
+            arm(pad.sideways());
+            let schema = pad.schema().clone();
+            let counters = self.watch(reference, id, pipeline, "Pad", None);
+            let pad = pad.watched(Arc::clone(&counters));
+            left.after.push(gathering);
+            return Ok(left.then(Arc::new(Watched::new(pad, counters)), schema));
+        }
+        if kind == JoinKind::Single && conditions.is_empty() && !swapped {
+            let broadcast = Broadcast::new(&left.schema, side.schema, side.chunks.clone());
+            let schema = broadcast.schema().clone();
+            let counters = self.watch(reference, id, pipeline, "Broadcast", None);
+            left.after.push(gathering);
+            return Ok(left.then(Arc::new(Watched::new(broadcast, counters)), schema));
+        }
+        if let Some(probe) =
+            Probe::new(plan, &left.schema, &side, kind, conditions, self.cancel, memory)
+        {
+            let probe = probe.in_session(self.session);
+            arm(probe.sideways());
+            let narrowing = probe
+                .driving_columns()
+                .into_iter()
+                .filter_map(|(at, binding)| {
+                    let binding = sideways::beneath(plan, driving_logical, binding)?;
+                    let found = below.iter().find(|below| below.binding() == Some(binding))?;
+                    found.wanted();
+                    Some((at, Arc::clone(found)))
+                })
+                .collect();
+            let probe = probe.narrowed_by(narrowing);
+            let read =
+                brew_logical_planner::optimizer::eliminate::read_above(plan, reference, parent);
+            let probe = match read {
+                Some(read) => {
+                    let flags = held_schema.bindings().iter().map(|at| read.contains(at)).collect();
+                    let probe = probe.read_above(flags);
+                    if read.is_empty() { probe.settled_by(Arc::clone(&sideways)) } else { probe }
+                }
+                None => probe,
+            };
+            let schema = probe.schema().clone();
+            let counters = self.watch(reference, id, pipeline, "Probe", None);
+            let probe = probe.watched(Arc::clone(&counters));
+            left.after.push(gathering);
+            return Ok(left.then(Arc::new(Watched::new(probe, counters)), schema));
+        }
+        let (join, out) =
+            Join::new(plan, &left.schema, side, kind, conditions, self.cancel, memory);
+        let join = join.in_session(self.session);
+        let schema = join.schema().clone();
+        let counters = self.watch(reference, id, pipeline, "Join", None);
+        let reading = Arc::clone(&counters);
+        let join = join.watched(Arc::clone(&counters));
+        left.after.push(gathering);
+        self.close(left, pipeline, Arc::new(Watched::new(join, counters)));
+        Ok(Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline))
+    }
+
+    fn lower_physical_aggregate(
+        &mut self,
+        physical: &PhysicalPlan,
+        at: usize,
+        sources: &CatalogSources<'a>,
+        bound: AggregateBound,
+    ) -> Result<Segment<'a>> {
+        self.sideways = None;
+        self.above.clear();
+        self.cutoff = None;
+        let operator = &physical.operators()[at];
+        let reference = operator.logical;
+        let Some(agg_op) = operator.node.downcast_ref::<brew_physical_planner::Aggregate>() else {
+            return Err(Error::internal("an aggregate was built from a node that is not one"));
+        };
+        let input = physical.operators()[agg_op.input].logical;
+        let index = agg_op.index;
+        let groups = agg_op.groups;
+        let aggregates = agg_op.aggregates;
+        let stored = self.session.rules().enabled(Rule::StoredAnswers);
+        if bound.max_groups.is_none()
+            && bound.having_count.is_none()
+            && let Some((reader, order, covered, group_type)) =
+                covering_grouped_distinct(self.plan, self.catalog, input, groups, aggregates)?
+        {
+            let schema = Schema::numbered(
+                vec![
+                    Field::new("group".to_string(), group_type),
+                    Field::new("count".to_string(), LogicalType::BigInt),
+                ],
+                index,
+            );
+            let source = ProjectionDistinct::new(reader, order, covered, schema.clone());
+            let id = self.shape.operator(reference);
+            let pipeline = self.shape.pipeline(reference);
+            let counters =
+                self.watch(reference, id, pipeline, "Aggregate", Some("covering grouped distinct"));
+            return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
+        }
+        if bound.max_groups.is_none()
+            && bound.having_count.is_none()
+            && let Some(values) =
+                stored_summary(self.plan, self.catalog, input, groups, aggregates)?
+        {
+            let schema = summary_schema(self.plan, index, aggregates)?;
+            let source = Summary::new(&schema, &values)?;
+            let id = self.shape.operator(reference);
+            let pipeline = self.shape.pipeline(reference);
+            let counters = self.watch(reference, id, pipeline, "Aggregate", Some("stored summary"));
+            return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
+        }
+        self.marking = marks_through(self.plan, input, groups, aggregates).then_some(input);
+        let below = self.lower_physical_node(physical, agg_op.input, sources);
+        self.marking = None;
+        let below = below?;
+        let (aggregate, out) =
+            Aggregate::new(self.plan, &below.schema, index, groups, aggregates, self.memory)?;
+        let aggregate = aggregate.in_session(self.session);
+        let aggregate = match bound.max_groups {
+            Some(limit) => aggregate.limit_groups(limit),
+            None => aggregate,
+        };
+        let aggregate = match self.plan.presized(index).filter(|_| !self.plan.clustered(index)) {
+            Some(groups) => aggregate.presize(match bound.max_groups {
+                Some(limit) => groups.min(u64::try_from(limit).unwrap_or(u64::MAX)),
+                None => groups,
+            }),
+            None => aggregate,
+        };
+        let aggregate = match count_scan_bound(self.plan, self.catalog, input)? {
+            Some(rows) => aggregate.counted_input(rows),
+            None => aggregate,
+        };
+        let aggregate = if self.session.rules().enabled(Rule::MemoryReservation) {
+            aggregate.reserved()
+        } else {
+            aggregate
+        };
+        let aggregate = match self.plan.dense(index) {
+            Some((low, values)) => aggregate.over_range(low, values),
+            None => aggregate,
+        };
+        let aggregate = match self.plan.key_ends(index) {
+            Some((low, values)) => aggregate.within(low, values),
+            None => aggregate,
+        };
+        let aggregate = if self.plan.grouped(index) {
+            aggregate.grouped()
+        } else if self.plan.clustered(index) {
+            aggregate.clustered()
+        } else {
+            aggregate
+        };
+        let aggregate = match bound.top_counts {
+            Some((bound, call)) => aggregate.top_counts(bound, call),
+            None => aggregate,
+        };
+        let aggregate = match bound.having_count {
+            Some((call, minimum)) => aggregate.having_count(call, minimum),
+            None => aggregate,
+        };
+        let aggregate = match bound.having_total {
+            Some((call, minimum)) => aggregate.having_total(call, minimum),
+            None => aggregate,
+        };
+        let schema = aggregate.schema().clone();
+        let id = self.shape.operator(reference);
+        let pipeline = self.shape.pipeline(reference);
+        if stored
+            && bound.max_groups.is_none()
+            && let Some(records) = native_host_groups(
+                self.plan,
+                self.catalog,
+                input,
+                groups,
+                aggregates,
+                bound.having_count,
+            )?
+        {
+            let source = Frequencies::records(schema.clone(), records)?;
+            let counters =
+                self.watch(reference, id, pipeline, "Aggregate", Some("native host groups"));
+            return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
+        }
+        if let Some(wanted) = bound.max_groups
+            && bound.top_counts.is_none()
+            && bound.having_count.is_none()
+            && let Some(frequencies) =
+                native_any_groups(self.plan, self.catalog, input, groups, aggregates, wanted)?
+        {
+            let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
+            let counters =
+                self.watch(reference, id, pipeline, "Aggregate", Some("native any groups"));
+            return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
+        }
+        if bound.max_groups.is_none() && bound.having_count.is_none() {
+            let top = bound.top_counts.map(|(bound, _)| bound);
+            if let Some(top) = top
+                && let Some(frequencies) = native_value_frequencies(
+                    self.plan,
+                    self.catalog,
+                    input,
+                    groups,
+                    aggregates,
+                    top,
+                )?
+            {
+                let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
+                let counters = self.watch(
+                    reference,
+                    id,
+                    pipeline,
+                    "Aggregate",
+                    Some("native value frequencies"),
+                );
+                return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
+            }
+            if stored
+                && let Some(top) = top
+                && let Some(frequencies) = native_pair_frequencies(
+                    self.plan,
+                    self.catalog,
+                    input,
+                    groups,
+                    aggregates,
+                    top,
+                )?
+            {
+                let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
+                let counters = self.watch(
+                    reference,
+                    id,
+                    pipeline,
+                    "Aggregate",
+                    Some("native pair frequencies"),
+                );
+                return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
+            }
+            if let Some(top) = top
+                && let Some(frequencies) =
+                    native_coded_counts(self.plan, self.catalog, input, groups, aggregates, top)?
+            {
+                let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
+                let counters =
+                    self.watch(reference, id, pipeline, "Aggregate", Some("native coded counts"));
+                return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
+            }
+        }
+        let counters = self.watch(reference, id, pipeline, "Aggregate", None);
+        let reading = Arc::clone(&counters);
+        self.close(below, pipeline, Arc::new(Watched::new(aggregate, counters)));
+        Ok(Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline))
+    }
+
+    fn lower_physical_recursive_cte(
+        &mut self,
+        physical: &PhysicalPlan,
+        at: usize,
+        sources: &CatalogSources<'a>,
+        rec_op: &brew_physical_planner::RecursiveCte,
+    ) -> Result<Segment<'a>> {
+        let reference = physical.operators()[at].logical;
+        let id = self.shape.operator(reference);
+        let pipeline = self.shape.pipeline(reference);
+        let plan = self.plan;
+        let recursive = physical.operators()[rec_op.inputs[1]].logical;
+        let mut below = self.lower_physical_node(physical, rec_op.inputs[0], sources)?;
+        below.after.extend(self.held.iter().filter_map(|held| held.filling));
+        let schema = Schema::numbered(plan.field_list(rec_op.columns).to_vec(), rec_op.index);
+        let recurring = reads_cte(plan, recursive, rec_op.recurring).then_some(rec_op.recurring);
+        let round = Round {
+            plan,
+            catalog: self.catalog,
+            recursive,
+            cte: rec_op.cte,
+            recurring,
+            once: recurring.is_none() && !reads_cte(plan, recursive, rec_op.cte),
+            cancel: self.cancel.clone(),
+            memory: self.memory.clone(),
+            seams: self.seams.clone(),
+            session: self.session.clone(),
+            outer: self.held.iter().map(|held| (held.cte, held.chunks.clone())).collect(),
+        };
+        let key = plan.position_list(rec_op.key).iter().map(|&at| at as usize).collect();
+        let folds: Vec<Fold> = plan
+            .field_list(rec_op.aggregates)
+            .iter()
+            .zip(plan.position_list(rec_op.folds).chunks(2))
+            .map(|(call, into)| Fold {
+                into: into[0] as usize,
+                name: call.name.clone(),
+                returns: call.ty.clone(),
+                args: into[1] as usize,
+            })
+            .collect();
+        let mut working = schema.types();
+        if rec_op.all {
+            let width = working.len();
+            working.clone_from_slice(&below.schema.types()[..width]);
+        }
+        let wanted = rec_op.wanted.map(|wanted| usize::try_from(wanted).unwrap_or(usize::MAX));
+        let (fixpoint, out) =
+            Fixpoint::new(round, schema.clone(), rec_op.all, key, folds, working, wanted);
+        let counters = self.watch(reference, id, pipeline, "RecursiveCTE", None);
+        let reading = Arc::clone(&counters);
+        self.close(below, pipeline, Arc::new(Watched::new(fixpoint, counters)));
+        Ok(Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline))
+    }
+
+    fn lower_physical_consistent(
+        &mut self,
+        reference: NodeRef,
+        cons_op: &brew_physical_planner::Consistent,
+    ) -> Result<Segment<'a>> {
+        let plan = self.plan;
+        let memory = self.memory;
+        let id = self.shape.operator(reference);
+        let pipeline = self.shape.pipeline(reference);
+        let tree = plan.reducer(cons_op.reducer);
+        let fields = plan.field_list(cons_op.columns).to_vec();
+        let types = fields.iter().map(|field| field.ty.clone()).collect();
+        let shared = Arc::new(Reduction::new(tree, types, memory)?);
+        let feeds: Vec<Vec<(usize, u32, Arc<Sideways<'a>>)>> = (0..tree.leaves.len())
+            .map(|at| {
+                shared
+                    .readers(at)
+                    .map(|(reader, column)| (reader, column, Sideways::new()))
+                    .collect()
+            })
+            .collect();
+        let fetches = tree
+            .extremes
+            .iter()
+            .map(|extreme| {
+                let Some(name) = extreme.fetch else { return Ok(None) };
+                let input = tree.leaves[extreme.leaf as usize].input;
+                let lost = || Error::internal("a consistent node fetches from no table");
+                let binding = relation_column(plan, input, extreme.column).ok_or_else(lost)?;
+                let (table, _) = scanned(plan, self.catalog, input, binding.table)?
+                    .ok_or_else(lost)?;
+                let column = table.column_index(plan.string(name)).ok_or_else(|| {
+                    Error::internal("a consistent node fetches a column its table lacks")
+                })?;
+                Ok(Some((table, column)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let reducing = self.session.rules().enabled(Rule::GraphReduction);
+        let mut filled: Vec<PipelineRef> = Vec::with_capacity(tree.leaves.len());
+        for (at, leaf) in tree.leaves.iter().enumerate() {
+            let own = self.shape.pipeline(leaf.input);
+            let position = u32::try_from(at)
+                .map_err(|_| Error::internal("a join tree of more than u32::MAX relations"))?;
+            for &(_, column, ref feed) in
+                feeds.iter().flatten().filter(|(reader, ..)| *reader == at)
+            {
+                if let Some(binding) = relation_column(plan, leaf.input, column) {
+                    if reducing
+                        && let Some(exact) = listing(plan, self.catalog, leaf.input, binding)
+                    {
+                        feed.exactly(exact);
+                    }
+                    feed.about(binding);
+                    self.above.push(Arc::clone(feed));
+                }
+            }
+            let below = self.prepare_physical(leaf.input);
+            self.above.clear();
+            let mut below = below?;
+            below.after.extend(
+                tree.children(position)
+                    .filter(|&(child, _)| child < position)
+                    .map(|(child, _)| filled[child as usize]),
+            );
+            if let Some(edge) = leaf.parent.filter(|_| tree.trailing(position)) {
+                below.after.push(filled[edge.leaf as usize]);
+            }
+            for (source, edges) in feeds.iter().enumerate().take(at) {
+                if edges.iter().any(|(reader, ..)| *reader == at)
+                    && !below.after.contains(&filled[source])
+                {
+                    below.after.push(filled[source]);
+                }
+            }
+            let edges = feeds[at].iter().map(|(_, _, feed)| Arc::clone(feed)).collect();
+            let collect = Collect::new(Arc::clone(&shared), at, edges, fetches.clone());
+            self.close(below, own, Arc::new(collect));
+            filled.push(own);
+        }
+        let counters = self.watch(reference, id, pipeline, "Consistent", None);
+        let answer = Answer::new(shared, Schema::numbered(fields, cons_op.index), fetches)
+            .watched(Arc::clone(&counters));
+        let schema = answer.schema().clone();
+        Ok(Segment {
+            source: Arc::new(Watched::new(answer, counters)),
+            streams: Vec::new(),
+            schema,
+            after: filled,
+            reads: false,
+        })
+    }
 }
 
 fn builtin_physical_arity(node: &dyn brew_physical_planner::PhysicalOperator) -> Option<usize> {
     if node.downcast_ref::<brew_physical_planner::Dummy>().is_some()
         || node.downcast_ref::<brew_physical_planner::Values>().is_some()
+        || node.downcast_ref::<brew_physical_planner::TableFunction>().is_some()
+        || node.downcast_ref::<brew_physical_planner::CteScan>().is_some()
+        || node.downcast_ref::<brew_physical_planner::Consistent>().is_some()
     {
         return Some(0);
     }
@@ -287,8 +1254,23 @@ fn builtin_physical_arity(node: &dyn brew_physical_planner::PhysicalOperator) ->
         || node.downcast_ref::<brew_physical_planner::Sort>().is_some()
         || node.downcast_ref::<brew_physical_planner::TopN>().is_some()
         || node.downcast_ref::<brew_physical_planner::Distinct>().is_some()
+        || node.downcast_ref::<brew_physical_planner::Aggregate>().is_some()
+        || node.downcast_ref::<brew_physical_planner::Window>().is_some()
+        || node.downcast_ref::<brew_physical_planner::LateralFunction>().is_some()
+        || node.downcast_ref::<brew_physical_planner::Fetch>().is_some()
+        || node.downcast_ref::<brew_physical_planner::TableFetch>().is_some()
     {
         return Some(1);
+    }
+    if node.downcast_ref::<brew_physical_planner::Join>().is_some()
+        || node.downcast_ref::<brew_physical_planner::CrossProduct>().is_some()
+        || node.downcast_ref::<brew_physical_planner::LinkJoin>().is_some()
+        || node.downcast_ref::<brew_physical_planner::DependentJoin>().is_some()
+        || node.downcast_ref::<brew_physical_planner::SetOp>().is_some()
+        || node.downcast_ref::<brew_physical_planner::MaterializedCte>().is_some()
+        || node.downcast_ref::<brew_physical_planner::RecursiveCte>().is_some()
+    {
+        return Some(2);
     }
     None
 }
@@ -297,43 +1279,24 @@ fn builtin_physical_arity(node: &dyn brew_physical_planner::PhysicalOperator) ->
 pub(super) fn record_cursor_open() {
     tests::SCAN_PREPARATIONS.with(|count| count.set(count.get() + 1));
 }
+
 /// Explain the vectorized physical plans using exactly the planner called by lowering.
 ///
 /// # Errors
-/// If a source or executable input layout is invalid; no execution or backend preparation occurs.
+/// If a source, operator, or executable input layout is invalid; no execution or backend
+/// preparation occurs.
 pub fn explain(plan: &Plan, catalog: &Catalog) -> Result<String> {
     plan.validate_logical_expressions()?;
-    fn append(
-        plan: &Plan,
-        at: NodeRef,
-        sources: &mut CatalogSources<'_>,
-        out: &mut String,
-    ) -> Result<()> {
-        use std::fmt::Write as _;
-        match brew_physical_planner::plan_physical(plan, at, sources)? {
-            PlanAttempt::Planned(physical) => out.push_str(&physical.explain()),
-            PlanAttempt::Legacy { root, reason } => {
-                let _ = writeln!(
-                    out,
-                    "Legacy {} [logical={root}, reason={reason:?}]",
-                    plan.node(root).keyword()
-                );
-                for child in plan.node(root).inputs() {
-                    append(plan, child, sources, out)?;
-                }
-            }
-        }
-        Ok(())
-    }
+    let mut sources = CatalogSources { catalog, tables: Vec::new() };
+    let physical = brew_physical_planner::plan_physical(plan, plan.root(), &mut sources)?;
     let mut out = String::from("Vectorized physical plans\n");
-    append(plan, plan.root(), &mut CatalogSources { catalog, tables: Vec::new() }, &mut out)?;
+    out.push_str(&physical.explain());
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use brew_physical_planner::{Operator, PhysicalOperator};
-    use brew_logical_planner as logical;
 
     use std::cell::RefCell;
 
@@ -350,7 +1313,7 @@ mod tests {
     }
 
     #[test]
-    fn execution_prepares_physical_plans_for_each_supported_root_and_join_inputs() {
+    fn execution_prepares_physical_plans_for_every_query_root() {
         let mut catalog = Catalog::new();
         let name = QualifiedName::new("memory", "main", "t");
         catalog
@@ -368,27 +1331,35 @@ mod tests {
             (format!("Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n  {scan}"), 1),
             (format!("Project #1 [#0.0::INTEGER AS x]\n  {scan}"), 2),
             (format!("Join INNER on=[]\n  {scan}\n  Get memory.main.t AS t #1 [x::INTEGER]"), 4),
+            (
+                format!("Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  {scan}"),
+                2,
+            ),
+            (
+                format!("SetOp UNION ALL #2\n  {scan}\n  Get memory.main.t AS t #1 [x::INTEGER]"),
+                4,
+            ),
+            (
+                format!("MaterializedCte c @0 [x::INTEGER]\n  {scan}\n  CteScan c @0 #2 [x::INTEGER]"),
+                2,
+            ),
         ];
         for (text, expected_rows) in cases {
             let plan = Plan::parse(&text).expect("logical plan");
-            let expected_roots = if (plan.node(plan.root())).is::<logical::Join>() {
-                plan.node(plan.root()).inputs().collect::<Vec<_>>()
-            } else {
-                vec![plan.root()]
-            };
+            let expected = vec![plan.root()];
             PREPARED_PLANS.with_borrow_mut(Vec::clear);
             let query = build(&plan, &catalog).expect("execution preparation");
-            let mut actual = PREPARED_PLANS.with_borrow_mut(std::mem::take);
-            let mut expected = expected_roots;
-            actual.sort_unstable();
-            expected.sort_unstable();
+            let actual = PREPARED_PLANS.with_borrow_mut(std::mem::take);
             assert_eq!(actual, expected, "execution must consume physical planning: {text}");
             let chunks = query
                 .collect(&Cancel::new(), &brew_pipeline::Pool::default())
                 .expect("execution");
             assert_eq!(chunks.iter().map(|chunk| chunk.len()).sum::<usize>(), expected_rows);
+            let explained = explain(&plan, &catalog).expect("explain");
+            assert!(!explained.contains("Legacy"), "unexpected Legacy line in explain:\n{explained}");
         }
     }
+
     #[derive(Debug, Clone)]
     struct TakeFirst {
         input: usize,
@@ -522,11 +1493,7 @@ mod tests {
             .append_rows(&[vec![Value::Integer(7)], vec![Value::Integer(9)]])?;
         let mut sources = CatalogSources { catalog: &catalog, tables: vec![] };
         let input = plan.node(plan.root()).inputs().next().expect("limit input");
-        let PlanAttempt::Planned(scan) =
-            brew_physical_planner::plan_physical(&plan, input, &mut sources)?
-        else {
-            panic!("stored scan");
-        };
+        let scan = brew_physical_planner::plan_physical(&plan, input, &mut sources)?;
         let mut operators = scan.operators().to_vec();
         let output = operators[0].output().clone();
         let provided = operators[0].node.properties();
@@ -650,12 +1617,8 @@ mod tests {
             .append_rows(&[vec![Value::Integer(7)], vec![Value::Integer(9)]])
             .expect("rows");
         let mut sources = CatalogSources { catalog: &catalog, tables: vec![] };
-        let PlanAttempt::Planned(physical) =
-            brew_physical_planner::plan_physical(&plan, plan.root(), &mut sources)
-                .expect("physical plan")
-        else {
-            panic!("supported operators");
-        };
+        let physical = brew_physical_planner::plan_physical(&plan, plan.root(), &mut sources)
+            .expect("physical plan");
         assert_eq!(physical.operators().len(), 3);
         assert_eq!(
             physical.operators()[2].node.execution_capabilities().expect("filter role"),
