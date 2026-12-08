@@ -136,8 +136,34 @@ pub trait TableStorage: Debug + Send + Sync {
     /// Storage backend name (for example `"memory"` or `"native"`).
     fn backend_name(&self) -> &'static str;
 
+    /// Owning catalog (database) name, if attached to a catalog.
+    fn catalog_name(&self) -> &str {
+        ""
+    }
+
+    /// Owning schema name, if attached to a catalog.
+    fn schema_name(&self) -> &str {
+        ""
+    }
+
+    /// Unqualified table name, if attached to a catalog.
+    fn table_name(&self) -> &str {
+        ""
+    }
+
     /// Column schema owned by this table storage.
     fn schema(&self) -> &[Field];
+
+    /// Case-insensitive column index lookup by column name.
+    fn column_index(&self, name: &str) -> Option<usize> {
+        self.schema().iter().position(|field| field.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Optional direct access to backing [`crate::rows::Rows`] storage for zero-overhead scans,
+    /// zone-map pruning, link joins, and certified aggregates.
+    fn rows(&self) -> Option<&crate::rows::Rows> {
+        None
+    }
 
     /// Monotonic revision number incremented on committed mutations.
     fn revision(&self) -> u64;

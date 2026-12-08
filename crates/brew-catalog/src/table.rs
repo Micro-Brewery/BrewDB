@@ -2456,6 +2456,98 @@ pub fn row_of(chunk: &Chunk, row: usize) -> Result<Vec<Value>> {
     chunk.columns().iter().map(|column| Ok(column.value_at(row))).collect()
 }
 
+impl brew_storage::datasource::TableStatistics for Table {
+    fn row_count(&self) -> Option<Stat<u64>> {
+        u64::try_from(self.rows.len())
+            .ok()
+            .map(|value| Stat::exact(value, Provenance::RowCount))
+    }
+
+    fn zones(&self) -> Option<Arc<dyn brew_common::bounds::Zones>> {
+        self.rows.zones()
+    }
+
+    fn frequencies(&self) -> Option<Arc<dyn Frequencies>> {
+        self.rows.frequencies()
+    }
+
+    fn column_facts(&self) -> Option<Arc<ColumnFacts>> {
+        self.rows.facts()
+    }
+}
+
+impl TableStorage for Table {
+    fn backend_name(&self) -> &'static str {
+        match &self.rows {
+            Rows::Memory(_) => "memory",
+            Rows::Native(_) | Rows::Grown(_, _) | Rows::Masked(_, _, _) => "native",
+        }
+    }
+
+    fn catalog_name(&self) -> &str {
+        &self.name.catalog
+    }
+
+    fn schema_name(&self) -> &str {
+        &self.name.schema
+    }
+
+    fn table_name(&self) -> &str {
+        &self.name.table
+    }
+
+    fn schema(&self) -> &[Field] {
+        self.columns()
+    }
+
+    fn column_index(&self, name: &str) -> Option<usize> {
+        self.column_index(name)
+    }
+
+    fn rows(&self) -> Option<&Rows> {
+        Some(self.rows())
+    }
+
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn statistics(&self) -> &dyn brew_storage::datasource::TableStatistics {
+        self
+    }
+
+    fn capabilities(&self) -> brew_storage::datasource::ScanCapabilities {
+        self.as_storage().capabilities()
+    }
+
+    fn create_scan(
+        &self,
+        txn: &brew_storage::engine::TxnContext,
+        request: &brew_storage::datasource::ScanRequest,
+    ) -> Result<Arc<dyn brew_storage::datasource::DataSource>> {
+        self.as_storage().create_scan(txn, request)
+    }
+
+    fn create_writer(
+        &self,
+        txn: &brew_storage::engine::TxnContext,
+    ) -> Result<Box<dyn brew_storage::engine::TableWriter>> {
+        self.as_storage().create_writer(txn)
+    }
+
+    fn row_lookup(&self) -> Option<Arc<dyn brew_storage::engine::RowLookup>> {
+        self.as_storage().row_lookup()
+    }
+
+    fn exact_aggregate(&self) -> Option<Arc<dyn brew_storage::engine::ExactAggregate>> {
+        self.as_storage().exact_aggregate()
+    }
+
+    fn key_relation(&self, name: &str) -> Option<Arc<dyn brew_storage::engine::KeyRelation>> {
+        self.as_storage().key_relation(name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use brew_vector::Vector;

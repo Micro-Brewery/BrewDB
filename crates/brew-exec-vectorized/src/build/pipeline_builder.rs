@@ -2,21 +2,20 @@
 //! `brew_physical_planner`.
 
 use super::*;
-use brew_catalog::Table;
 use brew_common::Field;
 use brew_physical_planner::{
     ExecutionCapabilities, OperatorStates, PhysicalOperator, PhysicalOperatorVisitor, PhysicalPlan,
     PrepareContext, SourceBinding, SourceId, SourceResolver, TableReference,
 };
+use brew_storage::engine::TableStorage;
 
-struct CatalogSources<'a> {
-    catalog: &'a Catalog,
-    tables: Vec<&'a Table>,
+struct CatalogSources<'a, 'b> {
+    catalog: &'b dyn TableResolver<'a>,
+    tables: Vec<&'a dyn TableStorage>,
 }
-impl SourceResolver for CatalogSources<'_> {
+impl<'a> SourceResolver for CatalogSources<'a, '_> {
     fn resolve(&mut self, name: &TableReference, fields: &[Field]) -> Result<SourceBinding> {
-        let table =
-            self.catalog.table(&QualifiedName::new(&name.catalog, &name.schema, &name.table))?;
+        let table = self.catalog.resolve_table(&name.catalog, &name.schema, &name.table)?;
         let columns = crate::scan::source::scan_columns(table, fields)?;
         let source = SourceId(self.tables.len());
         self.tables.push(table);
@@ -57,7 +56,7 @@ impl<'a> Building<'a, '_> {
     fn prepare_plan(
         &mut self,
         physical: &PhysicalPlan,
-        sources: &CatalogSources<'a>,
+        sources: &CatalogSources<'a, '_>,
     ) -> Result<Segment<'a>> {
         // Admit the complete graph before a cursor opens or any execution program is prepared.
         let mut consumers = vec![0_usize; physical.operators().len()];
@@ -107,7 +106,7 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        sources: &CatalogSources<'a>,
+        sources: &CatalogSources<'a, '_>,
     ) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
@@ -134,18 +133,18 @@ impl<'a> Building<'a, '_> {
             self.cutoff = None;
         }
 
-        struct LowerVisitor<'b, 'a, 's> {
+        struct LowerVisitor<'b, 'a, 's, 'c> {
             builder: &'b mut Building<'a, 's>,
             physical: &'b PhysicalPlan,
             at: usize,
-            sources: &'b CatalogSources<'a>,
+            sources: &'b CatalogSources<'a, 'c>,
             reference: NodeRef,
             id: u32,
             pipeline: u32,
             out: Option<Result<Segment<'a>>>,
         }
 
-        impl<'a> PhysicalOperatorVisitor for LowerVisitor<'_, 'a, '_> {
+        impl<'a> PhysicalOperatorVisitor for LowerVisitor<'_, 'a, '_, '_> {
             fn visit_dummy(&mut self, _: &brew_physical_planner::Dummy) {
                 let dummy = Dummy::new();
                 let schema = dummy.schema().clone();
@@ -210,11 +209,6 @@ impl<'a> Building<'a, '_> {
                     let below =
                         self.builder.lower_physical_node(self.physical, tf_op.input, self.sources)?;
                     let plan = self.builder.plan;
-                    let name = QualifiedName::new(
-                        plan.string(tf_op.catalog),
-                        plan.string(tf_op.schema),
-                        plan.string(tf_op.table),
-                    );
                     let counters = self.builder.watch(
                         self.reference,
                         self.id,
@@ -226,7 +220,11 @@ impl<'a> Building<'a, '_> {
                         plan,
                         &below.schema,
                         tf_op.index,
-                        self.builder.catalog.table(&name)?,
+                        self.builder.catalog.resolve_table(
+                            plan.string(tf_op.catalog),
+                            plan.string(tf_op.schema),
+                            plan.string(tf_op.table),
+                        )?,
                         tf_op.columns,
                         tf_op.row,
                     )?
@@ -770,7 +768,7 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        sources: &CatalogSources<'a>,
+        sources: &CatalogSources<'a, '_>,
     ) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
@@ -849,7 +847,7 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        sources: &CatalogSources<'a>,
+        sources: &CatalogSources<'a, '_>,
         lat_op: &brew_physical_planner::LateralFunction,
     ) -> Result<Segment<'a>> {
         let reference = physical.operators()[at].logical;
@@ -912,7 +910,7 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        sources: &CatalogSources<'a>,
+        sources: &CatalogSources<'a, '_>,
         link_op: &brew_physical_planner::LinkJoin,
     ) -> Result<Segment<'a>> {
         let reference = physical.operators()[at].logical;
@@ -960,7 +958,7 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        sources: &CatalogSources<'a>,
+        sources: &CatalogSources<'a, '_>,
     ) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
@@ -1150,7 +1148,7 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        sources: &CatalogSources<'a>,
+        sources: &CatalogSources<'a, '_>,
         bound: AggregateBound,
     ) -> Result<Segment<'a>> {
         self.sideways = None;
@@ -1344,7 +1342,7 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        sources: &CatalogSources<'a>,
+        sources: &CatalogSources<'a, '_>,
         rec_op: &brew_physical_planner::RecursiveCte,
     ) -> Result<Segment<'a>> {
         let reference = physical.operators()[at].logical;
@@ -1358,7 +1356,7 @@ impl<'a> Building<'a, '_> {
         let recurring = reads_cte(plan, recursive, rec_op.recurring).then_some(rec_op.recurring);
         let round = Round {
             plan,
-            catalog: self.catalog,
+            catalog: self.catalog.share(),
             recursive,
             cte: rec_op.cte,
             recurring,
@@ -1580,7 +1578,7 @@ pub(super) fn record_cursor_open() {
 /// # Errors
 /// If a source, operator, or executable input layout is invalid; no execution or backend
 /// preparation occurs.
-pub fn explain(plan: &Plan, catalog: &Catalog) -> Result<String> {
+pub fn explain(plan: &Plan, catalog: &dyn TableResolver<'_>) -> Result<String> {
     plan.validate_logical_expressions()?;
     let mut sources = CatalogSources { catalog, tables: Vec::new() };
     let physical = brew_physical_planner::plan_physical(plan, plan.root(), &mut sources)?;
@@ -1591,10 +1589,12 @@ pub fn explain(plan: &Plan, catalog: &Catalog) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use brew_catalog::{Catalog, QualifiedName};
     use brew_physical_planner::{Operator, PhysicalOperator};
 
     use std::cell::RefCell;
 
+    use super::super::TestCatalog;
     use super::*;
 
     // Observe successful lowering, rather than EXPLAIN, so a legacy builder returning the same
@@ -1643,14 +1643,15 @@ mod tests {
             let plan = Plan::parse(&text).expect("logical plan");
             let expected = vec![plan.root()];
             PREPARED_PLANS.with_borrow_mut(Vec::clear);
-            let query = build(&plan, &catalog).expect("execution preparation");
+            let resolver = TestCatalog(&catalog);
+            let query = build(&plan, &resolver).expect("execution preparation");
             let actual = PREPARED_PLANS.with_borrow_mut(std::mem::take);
             assert_eq!(actual, expected, "execution must consume physical planning: {text}");
             let chunks = query
                 .collect(&Cancel::new(), &brew_pipeline::Pool::default())
                 .expect("execution");
             assert_eq!(chunks.iter().map(|chunk| chunk.len()).sum::<usize>(), expected_rows);
-            let explained = explain(&plan, &catalog).expect("explain");
+            let explained = explain(&plan, &resolver).expect("explain");
             assert!(!explained.contains("Legacy"), "unexpected Legacy line in explain:\n{explained}");
         }
     }
@@ -1786,7 +1787,8 @@ mod tests {
             .table_mut(&name)?
             .rows_mut()
             .append_rows(&[vec![Value::Integer(7)], vec![Value::Integer(9)]])?;
-        let mut sources = CatalogSources { catalog: &catalog, tables: vec![] };
+        let resolver = TestCatalog(&catalog);
+        let mut sources = CatalogSources { catalog: &resolver, tables: vec![] };
         let input = plan.node(plan.root()).inputs().next().expect("limit input");
         let scan = brew_physical_planner::plan_physical(&plan, input, &mut sources)?;
         let mut operators = scan.operators().to_vec();
@@ -1801,13 +1803,13 @@ mod tests {
         let physical = physical.rewrite(&plan, &mut |node, context| {
             node.with_new_expressions(node.expressions(), context)
         })?;
-        run_reused_plan(&plan, &catalog, &sources, &physical, concurrent)
+        run_reused_plan(&plan, &resolver, &sources, &physical, concurrent)
     }
 
-    fn run_reused_plan(
-        plan: &Plan,
-        catalog: &Catalog,
-        sources: &CatalogSources<'_>,
+    fn run_reused_plan<'a>(
+        plan: &'a Plan,
+        catalog: &dyn TableResolver<'a>,
+        sources: &CatalogSources<'a, '_>,
         physical: &PhysicalPlan,
         concurrent: bool,
     ) -> Result<Vec<Vec<Value>>> {
@@ -1911,7 +1913,8 @@ mod tests {
             .rows_mut()
             .append_rows(&[vec![Value::Integer(7)], vec![Value::Integer(9)]])
             .expect("rows");
-        let mut sources = CatalogSources { catalog: &catalog, tables: vec![] };
+        let resolver = TestCatalog(&catalog);
+        let mut sources = CatalogSources { catalog: &resolver, tables: vec![] };
         let physical = brew_physical_planner::plan_physical(&plan, plan.root(), &mut sources)
             .expect("physical plan");
         assert_eq!(physical.operators().len(), 3);
@@ -1921,7 +1924,7 @@ mod tests {
         );
         for concurrent in [false, true] {
             assert_eq!(
-                run_reused_plan(&plan, &catalog, &sources, &physical, concurrent)
+                run_reused_plan(&plan, &resolver, &sources, &physical, concurrent)
                     .expect("execution"),
                 vec![vec![Value::Integer(10)], vec![Value::Integer(10)]]
             );

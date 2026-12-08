@@ -14,7 +14,8 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use brew_catalog::Table;
+use brew_storage::Rows;
+use brew_storage::engine::TableStorage;
 use brew_common::stage::{self, Stage};
 use brew_common::{
     Error, Field, LogicalType, PlanErrors, Result, Session, SessionTimeZone, SqlState, Value,
@@ -422,7 +423,7 @@ fn poisoned<T>(_: T) -> Error {
 /// row has to be to still be wanted by the top N above. See [`crate::aggregate::cutoff`].
 #[derive(Debug)]
 pub(crate) struct NativeScanCursor<'a> {
-    table: &'a Table,
+    rows: &'a Rows,
     columns: Vec<Option<usize>>,
     offsets: Vec<i64>,
     probes: Vec<Probe>,
@@ -1478,7 +1479,7 @@ struct ProjectedScan {
     columns: Vec<Option<usize>>,
 }
 
-pub(crate) fn scan_columns(table: &Table, fields: &[Field]) -> Result<Vec<Option<usize>>> {
+pub(crate) fn scan_columns(table: &dyn TableStorage, fields: &[Field]) -> Result<Vec<Option<usize>>> {
     fields
         .iter()
         .map(|field| {
@@ -1488,7 +1489,7 @@ pub(crate) fn scan_columns(table: &Table, fields: &[Field]) -> Result<Vec<Option
             table.column_index(&field.name).map(Some).ok_or_else(|| {
                 Error::catalog(format!(
                     "Table \"{}\" does not have a column named \"{}\"",
-                    table.name().table,
+                    table.table_name(),
                     field.name
                 ))
             })
@@ -1506,7 +1507,7 @@ impl<'a> NativeScanCursor<'a> {
     #[cfg(test)]
     pub(crate) fn new(
         plan: &Plan,
-        table: &'a Table,
+        table: &'a dyn TableStorage,
         index: u32,
         projection: Slice,
         filters: Filters<'a>,
@@ -1528,7 +1529,7 @@ impl<'a> NativeScanCursor<'a> {
     /// Open native cursor state without resolving the selected source or columns again.
     pub(crate) fn physical(
         plan: &Plan,
-        table: &'a Table,
+        table: &'a dyn TableStorage,
         index: u32,
         columns: Vec<Option<usize>>,
         schema: &Schema,
@@ -1548,12 +1549,15 @@ impl<'a> NativeScanCursor<'a> {
 
     fn with_projection(
         plan: &Plan,
-        table: &'a Table,
+        table: &'a dyn TableStorage,
         projection: ProjectedScan,
         filters: Filters<'a>,
         seams: &Settings,
         session: &Session,
     ) -> Result<Self> {
+        let rows = table
+            .rows()
+            .ok_or_else(|| Error::not_implemented("NativeScanCursor requires row-backed TableStorage"))?;
         let ProjectedScan { index, schema, columns } = projection;
         let Filters { pruning, needles, pushed: pushdown, sideways, also, cutoff } = filters;
         let probes = onto(&columns, pruning);
@@ -1561,15 +1565,14 @@ impl<'a> NativeScanCursor<'a> {
             .into_iter()
             .filter_map(|(at, needle)| Some((columns.get(at).copied().flatten()?, needle)))
             .collect();
-        let chunks = Handout::new(table.rows().chunk_count());
+        let chunks = Handout::new(rows.chunk_count());
         let mut next = 0_i64;
-        let mut offsets = Vec::with_capacity(table.rows().chunk_count());
-        for at in 0..table.rows().chunk_count() {
+        let mut offsets = Vec::with_capacity(rows.chunk_count());
+        for at in 0..rows.chunk_count() {
             offsets.push(next);
-            next =
-                next.saturating_add(i64::try_from(table.rows().chunk_len(at)?).unwrap_or(i64::MAX));
+            next = next.saturating_add(i64::try_from(rows.chunk_len(at)?).unwrap_or(i64::MAX));
         }
-        let stripes = table.rows().stripe_parts();
+        let stripes = rows.stripe_parts();
         let mut read = vec![false; columns.len()];
         if let Some(pushdown) = &pushdown {
             crate::join::join::columns(plan, pushdown.predicate, &mut |binding| {
@@ -1596,7 +1599,7 @@ impl<'a> NativeScanCursor<'a> {
             .map(|pushdown| Pushed::new(plan, &schema, &columns, pushdown, seams, session))
             .transpose()?;
         Ok(Self {
-            table,
+            rows,
             columns,
             offsets,
             probes,
@@ -1662,7 +1665,7 @@ impl<'a> NativeScanCursor<'a> {
     ) -> Result<()> {
         let Some(pushed) = self.pushed.as_ref() else { return reduce(reduced, chunk) };
         let whole =
-            pushed.probes.as_deref().is_some_and(|probes| self.table.rows().certain(at, probes));
+            pushed.probes.as_deref().is_some_and(|probes| self.rows.certain(at, probes));
         if whole {
             self.waved.fetch_add(1, Ordering::Relaxed);
             return reduce(reduced, chunk);
@@ -1708,7 +1711,7 @@ impl<'a> NativeScanCursor<'a> {
         let filtering = stage::Timing::start(Stage::Filter);
         let kept = match &pushed.settles {
             Some(settles) => {
-                let rows = self.table.rows();
+                let rows = self.rows;
                 let settled: Vec<bool> = settles
                     .iter()
                     .map(|probes| probes.as_deref().is_some_and(|probes| rows.certain(at, probes)))
@@ -1805,7 +1808,7 @@ impl<'a> NativeScanCursor<'a> {
         let Some((rows, first)) = self.reduced(at).filter(|(rows, _)| !rows.is_full()) else {
             return Ok(false);
         };
-        let len = self.table.rows().chunk_len(at)?;
+        let len = self.rows.chunk_len(at)?;
         // Counted before the offsets are written down, since a part past the line reads whole and
         // would throw them away.
         let bitmap = self.first_bitmap();
@@ -1814,7 +1817,7 @@ impl<'a> NativeScanCursor<'a> {
         }
         let mut positions = rows.offsets_in(first, len);
         if let Some((_, column, domain, paying)) = bitmap {
-            let keys = self.table.rows().read_rows(at, &[column], &positions)?;
+            let keys = self.rows.read_rows(at, &[column], &positions)?;
             let kept = domain.kept(keys.column(0)?, positions.len(), &mut Vec::new());
             paying.saw(positions.len(), kept.count());
             if kept.count() < positions.len() {
@@ -1839,7 +1842,7 @@ impl<'a> NativeScanCursor<'a> {
         let read = if projected.is_empty() {
             Chunk::empty(&[])
         } else {
-            self.table.rows().read_rows(at, &projected, &positions)?
+            self.rows.read_rows(at, &projected, &positions)?
         };
         let kept = positions.len();
         let mut held = Vec::with_capacity(self.columns.len());
@@ -1901,7 +1904,7 @@ impl<'a> NativeScanCursor<'a> {
             let start = timed.then(std::time::Instant::now);
             if !from_link {
                 let column = self.columns[place].expect("a linked key is a stored column");
-                let read = self.table.rows().read_rows(at, &[column], positions)?;
+                let read = self.rows.read_rows(at, &[column], positions)?;
                 if let Some(start) = start {
                     let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                     self.key_order.took(false, positions.len(), nanos);
@@ -1952,7 +1955,7 @@ impl<'a> NativeScanCursor<'a> {
         let Some(pushed) = self.pushed.as_ref() else { return Ok(false) };
         if self.passed.loose()
             || self.deferrable.is_empty()
-            || pushed.probes.as_deref().is_some_and(|probes| self.table.rows().certain(at, probes))
+            || pushed.probes.as_deref().is_some_and(|probes| self.rows.certain(at, probes))
         {
             return Ok(false);
         }
@@ -1963,7 +1966,7 @@ impl<'a> NativeScanCursor<'a> {
         if first.is_empty() {
             return Ok(false);
         }
-        let read = self.table.rows().read_rows(at, &first, positions)?;
+        let read = self.rows.read_rows(at, &first, positions)?;
         let types = self.schema.types();
         let mut held = Vec::with_capacity(self.columns.len());
         let mut real = 0;
@@ -2070,7 +2073,7 @@ impl<'a> NativeScanCursor<'a> {
             self.sift_tests(out, tests)?;
             return self.sift_hashed(out);
         };
-        if pushed.probes.as_deref().is_some_and(|probes| self.table.rows().certain(at, probes)) {
+        if pushed.probes.as_deref().is_some_and(|probes| self.rows.certain(at, probes)) {
             self.waved.fetch_add(1, Ordering::Relaxed);
             self.sift_tests(out, tests)?;
             return self.sift_hashed(out);
@@ -2149,7 +2152,7 @@ impl<'a> NativeScanCursor<'a> {
             }
         }
         let Some(column) = self.columns[stored.input] else { return Ok(false) };
-        let rows = self.table.rows();
+        let rows = self.rows;
         // A LIKE answered on the pages is string work, and it is the whole of the filter here.
         let searching = stage::Timing::start(Stage::Strings);
         let holding = if stored.equals.is_empty() {
@@ -2222,7 +2225,7 @@ impl<'a> NativeScanCursor<'a> {
         }
         let Some(primary) = self.columns[late.input] else { return Ok(false) };
         let Some(secondary) = self.columns[1 - late.input] else { return Ok(false) };
-        let read = self.table.rows().read(at, &[primary])?;
+        let read = self.rows.read(at, &[primary])?;
         let len = read.len();
         let mut columns = self
             .schema
@@ -2253,7 +2256,7 @@ impl<'a> NativeScanCursor<'a> {
             *out = Chunk::empty(&self.schema.types());
             return Ok(true);
         }
-        let fetched = self.table.rows().read_selected(at, &[secondary], selected.indices())?;
+        let fetched = self.rows.read_selected(at, &[secondary], selected.indices())?;
         let first = read.column(0)?.gather(selected.indices())?;
         let second = fetched.column(0)?.clone();
         let columns = if late.input == 0 { vec![first, second] } else { vec![second, first] };
@@ -2353,7 +2356,7 @@ impl<'a> NativeScanCursor<'a> {
             return Ok(false);
         }
         let start = timed.then(std::time::Instant::now);
-        let read = self.table.rows().read(at, &first)?;
+        let read = self.rows.read(at, &first)?;
         let len = read.len();
         let types = self.schema.types();
         let mut held = Vec::with_capacity(self.columns.len() + 1);
@@ -2392,7 +2395,7 @@ impl<'a> NativeScanCursor<'a> {
             // to gather afterwards.
             let wanted: Vec<usize> = deferred.iter().filter_map(|&at| self.columns[at]).collect();
             let fetched = if kept == len {
-                self.table.rows().read(at, &wanted)?
+                self.rows.read(at, &wanted)?
             } else {
                 let mut block = Vec::new();
                 if !numbers.signed_block(&mut block) || block.len() < kept {
@@ -2406,7 +2409,7 @@ impl<'a> NativeScanCursor<'a> {
                     .map(|&number| u32::try_from(number))
                     .collect::<std::result::Result<Vec<u32>, _>>()
                     .map_err(|_| Error::internal("a row number is not a row"))?;
-                self.table.rows().read_rows(at, &wanted, &positions)?
+                self.rows.read_rows(at, &wanted, &positions)?
             };
             for (from, &place) in deferred.iter().enumerate() {
                 columns[place] = fetched.column(from)?.clone();
@@ -2637,7 +2640,7 @@ impl<'a> NativeScanCursor<'a> {
         cutoff: &[Probe],
         through: Option<&(usize, Op, Bound, &Through)>,
     ) -> bool {
-        let rows = self.table.rows();
+        let rows = self.rows;
         (!probes.is_empty() && rows.skips(at, probes))
             || (!cutoff.is_empty() && rows.skips(at, cutoff))
             || through.is_some_and(|(column, op, worst, through)| {
@@ -2651,7 +2654,7 @@ impl<'a> NativeScanCursor<'a> {
     /// Whether part `at` holds none of the text a `LIKE` above needs.
     fn lacking(&self, at: usize) -> bool {
         !self.needles.is_empty()
-            && self.table.rows().lacks(at, &self.needles, self.threads.load(Ordering::Relaxed))
+            && self.rows.lacks(at, &self.needles, self.threads.load(Ordering::Relaxed))
     }
 
     /// The key lists the joins above handed down, each with the table column it is about.
@@ -2666,7 +2669,7 @@ impl<'a> NativeScanCursor<'a> {
     /// Whether a join above holds no key inside part `at`, so the part is never read. See [`Keys`]
     /// and [`Domain::misses`](crate::join::sideways::Domain::misses).
     fn keyed_away(&self, at: usize) -> bool {
-        let rows = self.table.rows();
+        let rows = self.rows;
         if self.keyed().any(|(column, keys)| rows.ruled_by(at, column, &|range| keys.misses(range)))
         {
             return true;
@@ -2716,7 +2719,7 @@ impl<'a> NativeScanCursor<'a> {
         // Rows few enough to read one at a time are narrowed by any keys that reach fewer, whatever
         // their share of the table, see `listed_keys`. Those rows can be a join's own lists, so the
         // keys refused against the rows handed are asked again against the fewest the lists reach.
-        let total = u64::try_from(self.table.rows().len()).unwrap_or(u64::MAX);
+        let total = u64::try_from(self.rows.len()).unwrap_or(u64::MAX);
         let sparse = |rows: u64| rows.saturating_mul(SPARSE_READ as u64) <= total;
         let threads = self.threads.load(Ordering::Relaxed);
         let mut within = held.as_ref().map(Rids::len).filter(|&rows| sparse(rows));
@@ -2771,7 +2774,7 @@ impl<'a> NativeScanCursor<'a> {
     /// that keep at most one row in [`SPARSE_READ`], which is where reading at the rows pays.
     fn valued_rows(&self) -> Vec<Rids> {
         let Some(pushed) = &self.pushed else { return Vec::new() };
-        let Some(reader) = self.table.rows().stored() else { return Vec::new() };
+        let Some(reader) = self.rows.stored() else { return Vec::new() };
         let types = self.schema.types();
         let threads = self.threads.load(Ordering::Relaxed);
         let mut out = Vec::new();
@@ -2794,7 +2797,7 @@ impl<'a> NativeScanCursor<'a> {
     fn reduced_away(&self, at: usize) -> bool {
         let Some((rows, first)) = self.reduced(at) else { return false };
         let Some(len) =
-            self.table.rows().chunk_len(at).ok().and_then(|len| u64::try_from(len).ok())
+            self.rows.chunk_len(at).ok().and_then(|len| u64::try_from(len).ok())
         else {
             return false;
         };
@@ -2837,12 +2840,12 @@ impl<'a> NativeScanCursor<'a> {
         let mut sifted = 0;
         for stripe in &mut live {
             stripe.parts.retain(|&at| {
-                !(sifting && self.table.rows().skips(at, probes))
+                !(sifting && self.rows.skips(at, probes))
                     && !self.keyed_away(at)
                     && !self.lacking(at)
             });
             stripe.rows =
-                stripe.parts.iter().map(|&at| self.table.rows().chunk_len(at).unwrap_or(0)).sum();
+                stripe.parts.iter().map(|&at| self.rows.chunk_len(at).unwrap_or(0)).sum();
             sifted += stripe.rows;
         }
         (live, sifted)
@@ -2864,16 +2867,16 @@ impl<'a> NativeScanCursor<'a> {
         for (stripe, parts) in self.stripes.iter().enumerate() {
             let keyed_away = || {
                 self.keyed().any(|(column, keys)| {
-                    self.table.rows().stripe_ruled_by(stripe, column, &|range| keys.misses(range))
+                    self.rows.stripe_ruled_by(stripe, column, &|range| keys.misses(range))
                 })
             };
-            if (!probes.is_empty() && self.table.rows().stripe_skips(stripe, probes))
+            if (!probes.is_empty() && self.rows.stripe_skips(stripe, probes))
                 || keyed_away()
             {
                 live.push(Live::default());
                 continue;
             }
-            let held = self.table.rows().stripe_rows(stripe);
+            let held = self.rows.stripe_rows(stripe);
             rows += held;
             live.push(Live { parts: parts.clone().collect(), rows: held });
         }
@@ -2894,7 +2897,7 @@ impl<'a> NativeScanCursor<'a> {
     fn unreached(&self, runs: &[Range<usize>]) {
         let Some(counters) = self.counters.as_ref() else { return };
         let covered: usize = runs.iter().map(|run| run.end.saturating_sub(run.start)).sum();
-        for _ in 0..self.table.rows().chunk_count().saturating_sub(covered) {
+        for _ in 0..self.rows.chunk_count().saturating_sub(covered) {
             counters.part_pruned();
         }
     }
@@ -3169,12 +3172,12 @@ impl ScanCursor for NativeScanCursor<'_> {
             // entered their stripe first, which is the worker still in it. Room for the stripe
             // each worker has moved on to as well as the one it is in is what stops a straggler
             // reading its own page again, and it costs a page per worker per column.
-            self.table.rows().keep_stripes(instances.saturating_mul(2));
-            let runs = runs_of(&live, instances, |at| self.table.rows().chunk_len(at).unwrap_or(0));
+            self.rows.keep_stripes(instances.saturating_mul(2));
+            let runs = runs_of(&live, instances, |at| self.rows.chunk_len(at).unwrap_or(0));
             self.unreached(&runs);
             let (runs, order) = match self.ordered() {
                 Some((column, descending)) => best_first(runs, instances * 2, descending, |at| {
-                    self.table.rows().range_of(at, column)
+                    self.rows.range_of(at, column)
                 }),
                 None => (runs, Vec::new()),
             };
@@ -3204,7 +3207,7 @@ impl ScanCursor for NativeScanCursor<'_> {
         let through = self.cut_through();
         let at = loop {
             let at = position(morsel);
-            if at >= self.table.rows().chunk_count() || morsel.is_drained() {
+            if at >= self.rows.chunk_count() || morsel.is_drained() {
                 *out = Chunk::empty(&self.schema.types());
                 return Ok(Progress::Done);
             }
@@ -3227,7 +3230,7 @@ impl ScanCursor for NativeScanCursor<'_> {
             return Ok(more(morsel));
         }
         let projected: Vec<usize> = self.columns.iter().flatten().copied().collect();
-        let read = self.table.rows().read(at, &projected)?;
+        let read = self.rows.read(at, &projected)?;
         if !self.deferrable.is_empty() && self.expanding.get().is_none() {
             let real = |place: usize| self.columns[..place].iter().flatten().count();
             let flat = self
@@ -5658,7 +5661,7 @@ mod tests {
         let probes =
             tests.into_iter().map(|(column, op, value)| Probe { column, op, value }).collect();
         NativeScanCursor {
-            table,
+            rows: table.rows(),
             columns: vec![Some(0)],
             offsets: (0..table.rows().chunk_count())
                 .map(|at| i64::try_from(at * VECTOR_SIZE).expect("a small table"))

@@ -1,26 +1,11 @@
 //! Attached catalog manager and virtual system table provider registry.
 
 use std::collections::BTreeMap;
-use std::fmt::Debug;
 use std::sync::{Arc, RwLock};
 
-use brew_storage::table_function::TableFunction;
+pub use brew_storage::system_table::{SystemTableContext, SystemTableProvider};
 
 use crate::entry::CatalogStore;
-
-/// Extension hook allowing subsystems (`brew-catalog`, `brew-functions`, `brew-engine`) to
-/// contribute virtual system tables (`duckdb_*`, `pg_catalog.*`, `information_schema.*`) without
-/// circular dependencies.
-pub trait SystemTableProvider: Debug + Send + Sync {
-    /// Target schema name (for example `"main"`, `"pg_catalog"`, or `"information_schema"`).
-    fn schema_name(&self) -> &str;
-
-    /// Virtual table or table-function name.
-    fn table_name(&self) -> &str;
-
-    /// Table function implementation backing scans of this system table.
-    fn table_function(&self) -> Arc<dyn TableFunction>;
-}
 
 /// Thread-safe manager tracking attached catalogs and registered system table providers.
 #[derive(Debug, Default)]

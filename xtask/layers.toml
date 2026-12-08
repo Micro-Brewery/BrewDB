@@ -118,7 +118,5 @@ brew-protocol-pg = brew-functions
 # Removing a dependency from Cargo.toml requires deleting its entry here in the same PR.
 # Phase 3: logical planner and binder decoupling.
 brew-logical-planner = brew-pgtypes
-# Phase 4: vectorized and compiled execution decoupling.
-brew-exec-vectorized = brew-catalog
 # Phase 6: dialect, server, and protocol decoupling.
 brew-functions = brew-pgtypes

@@ -1,0 +1,57 @@
+//! Independent contract for virtual system metadata tables (`duckdb_*`, `pragma_*`, `brew_links`,
+//! `pg_catalog.*`, `information_schema.*`).
+//!
+//! Subsystems (`brew-catalog`, `brew-engine`, plugins) implement [`SystemTableProvider`] so
+//! planning and execution can query virtual system tables without coupling core execution crates
+//! to `brew-catalog`.
+
+use std::fmt::Debug;
+use std::sync::Arc;
+
+use brew_common::{Field, Memory, Result, Session, Value};
+
+use crate::table_function::TableFunction;
+
+/// Runtime context supplied to [`SystemTableProvider::query_rows`].
+#[derive(Debug, Clone, Copy)]
+pub struct SystemTableContext<'a> {
+    /// Active session state (settings, search path, declared graph links).
+    pub session: &'a Session,
+    /// Active query memory tracker (for diagnostics such as `pragma_database_size`).
+    pub memory: &'a Memory,
+}
+
+/// Pluggable provider for virtual system metadata tables.
+pub trait SystemTableProvider: Debug + Send + Sync {
+    /// Target schema name when registering a single virtual table (default `"main"`).
+    fn schema_name(&self) -> &str {
+        "main"
+    }
+
+    /// Virtual table or table-function name when registering a single virtual table.
+    fn table_name(&self) -> &str {
+        ""
+    }
+
+    /// Optional [`TableFunction`] adapter for planner/binder registration.
+    fn table_function(&self) -> Option<Arc<dyn TableFunction>> {
+        None
+    }
+
+    /// Materializes the schema and rows of system table `name`, with an optional scalar argument
+    /// (for example the table name passed to `pragma_storage_info(name)`).
+    ///
+    /// Returns `Ok(None)` when this provider does not handle `name`.
+    ///
+    /// # Errors
+    /// Returns an error if the target catalog object is missing or metadata reading fails.
+    fn query_rows(
+        &self,
+        name: &str,
+        arg: Option<&str>,
+        context: SystemTableContext<'_>,
+    ) -> Result<Option<(Vec<Field>, Vec<Vec<Value>>)>> {
+        let _ = (name, arg, context);
+        Ok(None)
+    }
+}

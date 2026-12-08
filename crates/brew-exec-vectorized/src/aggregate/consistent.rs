@@ -90,7 +90,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use brew_catalog::Table;
+use brew_storage::engine::TableStorage;
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Value};
 use brew_pipeline::GlobalSourceState;
 use brew_pipeline::legacy::Sink;
@@ -439,7 +439,7 @@ pub(crate) struct Collect<'a> {
     feeds: Vec<Arc<Sideways<'a>>>,
     /// Per extreme, the table and column it is read from when it is read late, for the second
     /// sweep when this relation is the last to finish.
-    fetches: Vec<Option<(&'a Table, usize)>>,
+    fetches: Vec<Option<(&'a dyn TableStorage, usize)>>,
 }
 
 impl<'a> Collect<'a> {
@@ -448,7 +448,7 @@ impl<'a> Collect<'a> {
         shared: Arc<Reduction>,
         at: usize,
         feeds: Vec<Arc<Sideways<'a>>>,
-        fetches: Vec<Option<(&'a Table, usize)>>,
+        fetches: Vec<Option<(&'a dyn TableStorage, usize)>>,
     ) -> Self {
         Self { shared, at, feeds, fetches }
     }
@@ -786,7 +786,7 @@ const FETCHED: usize = brew_vector::VECTOR_SIZE;
 fn fetch(
     extreme: &mut Accumulator,
     fresh: &Accumulator,
-    table: &Table,
+    table: &dyn TableStorage,
     column: usize,
     ty: &LogicalType,
     mut places: Vec<i64>,
@@ -801,8 +801,11 @@ fn fetch(
     let types = std::slice::from_ref(ty);
     let batches: Vec<&[u64]> = places.chunks(FETCHED).collect();
     let widest = lease.map_or(1, Lease::degree).min(batches.len());
+    let Some(rows) = table.rows() else {
+        return Err(Error::not_implemented("Consistent fetch requires row-backed TableStorage"));
+    };
     let built = spread(lease, widest, batches.len(), &|| fresh.clone(), &|folded, at| {
-        let read = table.rows().rows_at(types, &[column], batches[at])?;
+        let read = rows.rows_at(types, &[column], batches[at])?;
         folded.update_run(std::slice::from_ref(read.column(0)?), read.len())
     })?;
     for folded in &built {
@@ -818,7 +821,7 @@ pub(crate) struct Answer<'a> {
     schema: Schema,
     one: Handout,
     /// Per extreme, the table and column it is read from when it is read late.
-    fetches: Vec<Option<(&'a Table, usize)>>,
+    fetches: Vec<Option<(&'a dyn TableStorage, usize)>>,
     /// Where the shape of the key sets is reported, when the plan is watched.
     counters: Option<Arc<Counters>>,
 }
@@ -829,7 +832,7 @@ impl<'a> Answer<'a> {
     pub(crate) fn new(
         shared: Arc<Reduction>,
         schema: Schema,
-        fetches: Vec<Option<(&'a Table, usize)>>,
+        fetches: Vec<Option<(&'a dyn TableStorage, usize)>>,
     ) -> Self {
         Self { shared, schema, one: Handout::new(1), fetches, counters: None }
     }
@@ -890,7 +893,7 @@ impl Sweeping {
         held: &Held,
         permitted: Option<&Keys>,
         trailed: &[&Keys],
-        fetches: &[Option<(&Table, usize)>],
+        fetches: &[Option<(&dyn TableStorage, usize)>],
     ) -> Result<()> {
         let rows = u32::try_from(held.rows).map_err(|_| Error::internal("a huge chunk"))?;
         let mut kept: Vec<u32> = (0..rows).collect();
@@ -1007,7 +1010,7 @@ fn spread<T: Send>(
 /// the machine parked.
 fn sweep(
     shared: &Reduction,
-    fetches: &[Option<(&Table, usize)>],
+    fetches: &[Option<(&dyn TableStorage, usize)>],
     lease: Option<&Lease<'_>>,
 ) -> Result<Option<Vec<Accumulator>>> {
     if shared.empty.load(Ordering::Relaxed) {

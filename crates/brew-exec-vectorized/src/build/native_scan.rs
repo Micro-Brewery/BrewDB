@@ -4,14 +4,14 @@
 //! relation operator, and is called in topology order after the whole plan has been admitted.
 
 use super::*;
-use brew_catalog::Table;
 use brew_physical_planner::TableScan;
 use brew_physical_planner::{Operator, OperatorStates};
+use brew_storage::engine::TableStorage;
 
 pub(super) fn try_prepare<'a>(
     building: &mut Building<'a, '_>,
     operator: &Operator,
-    tables: &[&'a Table],
+    tables: &[&'a dyn TableStorage],
     counters: Option<Arc<Counters>>,
 ) -> Result<Option<OperatorStates<'a>>> {
     let erased: Arc<dyn std::any::Any + Send + Sync> = operator.node.clone();

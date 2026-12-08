@@ -26,7 +26,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use brew_catalog::Rows;
+use brew_storage::Rows;
 use brew_common::{Cancel, Error, Field, LogicalType, Result, Session};
 use brew_pipeline::Progress;
 use brew_pipeline::legacy::Stream;

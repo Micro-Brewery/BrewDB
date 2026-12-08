@@ -21,7 +21,8 @@
 
 use std::sync::Arc;
 
-use brew_catalog::Table;
+use brew_storage::Rows;
+use brew_storage::engine::TableStorage;
 use brew_common::{Error, Field, LogicalType, Result, Session};
 use brew_pipeline::Progress;
 use brew_pipeline::legacy::Stream;
@@ -59,7 +60,7 @@ pub(crate) struct Fetching {
 /// Reads rows back from a catalog table after a top N selected their ordinals.
 #[derive(Debug)]
 pub(crate) struct TableFetch<'a> {
-    table: &'a Table,
+    rows: &'a Rows,
     columns: Vec<usize>,
     types: Vec<LogicalType>,
     row: Prepared,
@@ -78,7 +79,7 @@ impl<'a> TableFetch<'a> {
         plan: &Plan,
         input: &Schema,
         index: u32,
-        table: &'a Table,
+        table: &'a dyn TableStorage,
         columns: Slice,
         row: ExprRef,
     ) -> Result<Self> {
@@ -89,15 +90,18 @@ impl<'a> TableFetch<'a> {
                 table.column_index(&field.name).ok_or_else(|| {
                     Error::catalog(format!(
                         "Table \"{}\" does not have a column named \"{}\"",
-                        table.name().table,
+                        table.table_name(),
                         field.name
                     ))
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let rows = table
+            .rows()
+            .ok_or_else(|| Error::not_implemented("TableFetch requires row-backed TableStorage"))?;
         let types = fields.iter().map(|field| field.ty.clone()).collect();
         Ok(Self {
-            table,
+            rows,
             columns: positions,
             types,
             row: Prepared::one(plan, row, input)?,
@@ -145,7 +149,7 @@ impl Stream for TableFetch<'_> {
             }
             taken[at] = u32::try_from(rows.len() - 1).unwrap_or(u32::MAX);
         }
-        let fetched = self.table.rows().rows_at(&self.types, &self.columns, &rows)?;
+        let fetched = self.rows.rows_at(&self.types, &self.columns, &rows)?;
         let mut columns = Vec::with_capacity(fetched.width());
         for at in 0..fetched.width() {
             columns.push(fetched.column(at)?.gather(&taken)?);

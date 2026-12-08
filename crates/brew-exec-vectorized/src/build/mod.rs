@@ -50,7 +50,8 @@ use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
-use brew_catalog::{Catalog, CodedRows, Parent, QualifiedName, Table};
+use brew_storage::engine::TableStorage;
+use brew_storage::{CodedRows, Parent, Rows, SystemTableContext, SystemTableProvider};
 use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result, Rule, Session, Value};
 use brew_pipeline::{BufferId, PipelineId};
 use brew_pipeline::{GlobalOperatorState, GlobalSinkState, GlobalSourceState};
@@ -73,16 +74,9 @@ use crate::scan::contents::{bloom_probe, contents, parquet_tables};
 use crate::aggregate::cutoff::{self, Cutoff};
 use crate::system::devicecard::device_card;
 use crate::system::enginenames::{
-    database_size, dialects, extensions, grammar_extensions, optimizers, platform, user_agent,
-    version,
-};
-use crate::system::entrynames::{
-    columnnames, constraintnames, databasenames, dependencies, indexnames, schemanames,
-    sequencenames, showdatabases, showtables, showtablesexpanded, tablenames, triggernames,
-    viewnames,
+    dialects, extensions, grammar_extensions, optimizers, platform, user_agent, version,
 };
 use crate::scan::fetch::{Fetch, TableFetch};
-use crate::system::functionnames::functionnames;
 use crate::join::gather::{Gather, Keep};
 use crate::aggregate::group::{Aggregate, Distinct};
 use crate::join::join::{Broadcast, CrossProduct, Gathered, Join, Marking, Padding, Probe};
@@ -91,7 +85,6 @@ use crate::sort::key::{Digest, Key, RowMap};
 use crate::system::keywords::keywords;
 use crate::join::lateral::LateralSeries;
 use crate::join::linkjoin::{LinkJoin, Resolve, Tested};
-use crate::system::links::links;
 use crate::sort::percent::{LimitPercent, Portion};
 use crate::query::Query;
 use crate::join::recursive::{Fixpoint, Fold};
@@ -106,15 +99,58 @@ use crate::scan::source::{
     Dummy, FileScan, Filters, Frequencies, NativeScanCursor, ProjectionDistinct, Pushdown, Series,
     Summary, Values,
 };
-use crate::system::storagenames::storage_info;
+use crate::system::metadata::Metadata;
 use crate::system::strategies::strategies;
 use crate::scan::stream::{Edge, Limit};
 use crate::sort::topn::TopN;
-use crate::system::typenames::typenames;
 use crate::scan::unnest::LateralUnnest;
 use crate::scan::window::{Window, Written};
 use crate::system::writemetrics::{codec_metrics, statement_metrics, write_metrics};
 use brew_physical_planner::{Prepared, Scratch};
+
+/// Execution-time table and virtual system-table lookup supplied by the coordinating engine.
+pub trait TableResolver<'a>: std::fmt::Debug + Send + Sync {
+    /// Resolves a three-part table identifier `(catalog, schema, table)` to its [`TableStorage`].
+    ///
+    /// # Errors
+    /// Returns a catalog error if the database, schema, or table does not exist.
+    fn resolve_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<&'a dyn TableStorage>;
+
+    /// Optional [`SystemTableProvider`] serving catalog-backed virtual metadata tables.
+    fn system_tables(&self) -> Option<&dyn SystemTableProvider> {
+        None
+    }
+
+    /// Clones a shared handle for recursive CTE rounds executed after query construction.
+    fn share(&self) -> Arc<dyn TableResolver<'a> + 'a>;
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TestCatalog<'a>(pub &'a brew_catalog::Catalog);
+
+#[cfg(test)]
+impl<'a> TableResolver<'a> for TestCatalog<'a> {
+    fn resolve_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<&'a dyn TableStorage> {
+        self.0
+            .table(&brew_catalog::QualifiedName::new(catalog, schema, table))
+            .map(|t| t as &'a dyn TableStorage)
+    }
+
+    fn share(&self) -> Arc<dyn TableResolver<'a> + 'a> {
+        Arc::new(*self)
+    }
+}
 
 /// Builds the pipelines for a plan's root, for a query nothing will stop.
 ///
@@ -125,7 +161,7 @@ use brew_physical_planner::{Prepared, Scratch};
 ///
 /// If the plan names a table or a column the catalog does not have, if an expression is malformed
 /// in a way [`Plan::validate`] would have caught, or anything an operator's construction reports.
-pub fn build<'a>(plan: &'a Plan, catalog: &'a Catalog) -> Result<Query<'a>> {
+pub fn build<'a>(plan: &'a Plan, catalog: &dyn TableResolver<'a>) -> Result<Query<'a>> {
     build_with(plan, catalog, &Cancel::new(), &Memory::unlimited(), &Settings::new())
 }
 
@@ -158,7 +194,7 @@ pub fn build<'a>(plan: &'a Plan, catalog: &'a Catalog) -> Result<Query<'a>> {
 /// The same as [`build`].
 pub fn build_with<'a>(
     plan: &'a Plan,
-    catalog: &'a Catalog,
+    catalog: &dyn TableResolver<'a>,
     cancel: &Cancel,
     memory: &Memory,
     seams: &Settings,
@@ -183,7 +219,7 @@ pub fn build_with<'a>(
 /// The same as [`build`].
 pub fn build_measured<'a>(
     plan: &'a Plan,
-    catalog: &'a Catalog,
+    catalog: &dyn TableResolver<'a>,
     cancel: &Cancel,
     memory: &Memory,
     seams: &Settings,
@@ -206,7 +242,7 @@ pub fn build_measured<'a>(
 /// The same errors as [`build_measured`].
 pub fn build_execution<'a>(
     plan: &'a Plan,
-    catalog: &'a Catalog,
+    catalog: &dyn TableResolver<'a>,
     execution: brew_pipeline::Execution<'_>,
     seams: &Settings,
     report: &Report,
@@ -233,7 +269,7 @@ pub fn build_execution<'a>(
 /// The same as [`build_measured`].
 pub fn build_measured_into<'a>(
     plan: &'a Plan,
-    catalog: &'a Catalog,
+    catalog: &dyn TableResolver<'a>,
     cancel: &Cancel,
     memory: &Memory,
     seams: &Settings,
@@ -265,7 +301,7 @@ pub fn build_measured_into<'a>(
 /// The same as [`build_measured`], and a root that is not a filter.
 pub fn build_pruned_into<'a>(
     plan: &'a Plan,
-    catalog: &'a Catalog,
+    catalog: &dyn TableResolver<'a>,
     cancel: &Cancel,
     memory: &Memory,
     seams: &Settings,
@@ -295,7 +331,7 @@ pub fn build_pruned_into<'a>(
 #[allow(clippy::too_many_arguments)]
 pub fn build_cut_into<'a>(
     plan: &'a Plan,
-    catalog: &'a Catalog,
+    catalog: &dyn TableResolver<'a>,
     cancel: &Cancel,
     memory: &Memory,
     seams: &Settings,
@@ -333,7 +369,7 @@ pub fn build_cut_into<'a>(
 #[allow(clippy::too_many_arguments)]
 pub fn build_handed_into<'a>(
     plan: &'a Plan,
-    catalog: &'a Catalog,
+    catalog: &dyn TableResolver<'a>,
     cancel: &Cancel,
     memory: &Memory,
     seams: &Settings,
@@ -375,7 +411,7 @@ impl<'a> Handoff<'a> {
     #[must_use]
     pub fn for_scan(
         plan: &'a Plan,
-        catalog: &'a Catalog,
+        catalog: &dyn TableResolver<'a>,
         session: &Session,
         get: NodeRef,
         column: u32,
@@ -440,7 +476,7 @@ impl<'a> Handoff<'a> {
 /// # Errors
 ///
 /// When the table fails to say what it knows.
-pub fn summarized(plan: &Plan, catalog: &Catalog, node: NodeRef) -> Result<Option<Vec<Value>>> {
+pub fn summarized(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef) -> Result<Option<Vec<Value>>> {
     let Some(logical::Aggregate { input, groups, aggregates, .. }) =
         (plan.node(node)).downcast_ref::<logical::Aggregate>().copied()
     else {
@@ -499,7 +535,7 @@ struct AggregateBound {
 
 fn build_measured_with_sink<'a>(
     plan: &'a Plan,
-    catalog: &'a Catalog,
+    catalog: &dyn TableResolver<'a>,
     under: BuildUnder<'_>,
     sink: Option<Arc<dyn GlobalSinkState + 'a>>,
     pruning_only: Option<NodeRef>,
@@ -528,7 +564,7 @@ pub(crate) fn build_round<'a>(
         cutoff: None,
     };
     let held = held.into_iter().map(|(cte, chunks)| Held { cte, chunks, filling: None }).collect();
-    let (plan, catalog, top) = (round.plan, round.catalog, round.recursive);
+    let (plan, catalog, top) = (round.plan, round.catalog.as_ref(), round.recursive);
     build_from(plan, catalog, under, Some(sink), None, Vec::new(), top, held)
 }
 
@@ -544,7 +580,7 @@ fn reads_cte(plan: &Plan, at: NodeRef, cte: u32) -> bool {
 #[derive(Debug)]
 pub(crate) struct Round<'a> {
     pub(crate) plan: &'a Plan,
-    pub(crate) catalog: &'a Catalog,
+    pub(crate) catalog: Arc<dyn TableResolver<'a> + 'a>,
     /// The side that runs once per round.
     pub(crate) recursive: NodeRef,
     /// The number its reads of the round before go by.
@@ -566,7 +602,7 @@ pub(crate) struct Round<'a> {
 #[allow(clippy::too_many_arguments)]
 fn build_from<'a>(
     plan: &'a Plan,
-    catalog: &'a Catalog,
+    catalog: &dyn TableResolver<'a>,
     under: BuildUnder<'_>,
     sink: Option<Arc<dyn GlobalSinkState + 'a>>,
     pruning_only: Option<NodeRef>,
@@ -882,7 +918,7 @@ struct NativePairFrequencies {
 /// The one anchored host expression and aggregate state certified by a native snapshot.
 fn native_host_groups(
     plan: &Plan,
-    catalog: &Catalog,
+    catalog: &dyn TableResolver<'_>,
     input: NodeRef,
     groups: Slice,
     aggregates: Slice,
@@ -982,10 +1018,10 @@ fn native_host_groups(
     let Some(field) = plan.field_list(columns).get(binding.column as usize) else {
         return Ok(None);
     };
-    let name = QualifiedName::new(plan.string(database), plan.string(schema), plan.string(table));
-    let table = catalog.table(&name)?;
+    let table = catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
     let Some(column) = table.column_index(&field.name) else { return Ok(None) };
-    let Some(entries) = table.rows().host_groups(column, minimum)? else { return Ok(None) };
+    let Some(table_rows) = table.rows() else { return Ok(None) };
+    let Some(entries) = table_rows.host_groups(column, minimum)? else { return Ok(None) };
     let mut records = Vec::with_capacity(entries.len());
     for entry in entries {
         let count = i64::try_from(entry.count)
@@ -1010,7 +1046,7 @@ fn native_host_groups(
 /// above still decides the ties the way it would have over the whole table.
 fn native_value_frequencies(
     plan: &Plan,
-    catalog: &Catalog,
+    catalog: &dyn TableResolver<'_>,
     input: NodeRef,
     groups: Slice,
     aggregates: Slice,
@@ -1042,10 +1078,11 @@ fn native_value_frequencies(
         return Ok(None);
     };
     let Some(column) = table.column_index(&field.name) else { return Ok(None) };
-    if table.columns().get(column).map(|stored| &stored.ty) != Some(plan.expr_type(*group)) {
+    if table.schema().get(column).map(|stored| &stored.ty) != Some(plan.expr_type(*group)) {
         return Ok(None);
     }
-    let Some(prefix) = table.rows().frequency_prefix(column)? else { return Ok(None) };
+    let Some(table_rows) = table.rows() else { return Ok(None) };
+    let Some(prefix) = table_rows.frequency_prefix(column)? else { return Ok(None) };
     let mut counts = prefix.entries.iter().map(|(_, count)| *count).collect::<Vec<_>>();
     if counts.len() < top {
         return Ok(None);
@@ -1067,7 +1104,7 @@ fn native_value_frequencies(
 /// Exact two-key counts over bounded heavy-hitter rows, certified against the omitted maximum.
 fn native_pair_frequencies(
     plan: &Plan,
-    catalog: &Catalog,
+    catalog: &dyn TableResolver<'_>,
     input: NodeRef,
     groups: Slice,
     aggregates: Slice,
@@ -1109,14 +1146,14 @@ fn native_pair_frequencies(
     let fields = plan.field_list(columns);
     let Some(first_field) = fields.get(first.column as usize) else { return Ok(None) };
     let Some(second_field) = fields.get(second.column as usize) else { return Ok(None) };
-    let name = QualifiedName::new(plan.string(database), plan.string(schema), plan.string(table));
-    let table = catalog.table(&name)?;
+    let table = catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
     let Some(first_column) = table.column_index(&first_field.name) else { return Ok(None) };
     let Some(second_column) = table.column_index(&second_field.name) else { return Ok(None) };
-    if let Some(entries) = table.rows().top_pair_frequencies(first_column, second_column, top)? {
+    let Some(table_rows) = table.rows() else { return Ok(None) };
+    if let Some(entries) = table_rows.top_pair_frequencies(first_column, second_column, top)? {
         return Ok(Some(NativePairFrequencies { entries }));
     }
-    let Some(occurrences) = table.rows().frequency_occurrences(first_column)? else {
+    let Some(occurrences) = table_rows.frequency_occurrences(first_column)? else {
         return Ok(None);
     };
     let (anchors, anchor_indices, second_values, dictionary) = if !occurrences
@@ -1125,7 +1162,7 @@ fn native_pair_frequencies(
         && occurrences.anchor_indices.len() == occurrences.ordinals.len()
     {
         let Some((second_values, dictionary)) =
-            table.rows().stable_codes_at(second_column, &occurrences.ordinals)?
+            table_rows.stable_codes_at(second_column, &occurrences.ordinals)?
         else {
             return Ok(None);
         };
@@ -1139,7 +1176,7 @@ fn native_pair_frequencies(
         }
         (occurrences.anchors, occurrences.anchor_indices, second_values, dictionary)
     } else {
-        let Some(rows) = table.rows().stable_pair_codes_at(
+        let Some(rows) = table_rows.stable_pair_codes_at(
             first_column,
             second_column,
             &occurrences.ordinals,
@@ -1220,7 +1257,7 @@ fn native_pair_frequencies(
 /// the table is never read once enough groups are whole.
 fn native_any_groups(
     plan: &Plan,
-    catalog: &Catalog,
+    catalog: &dyn TableResolver<'_>,
     input: NodeRef,
     groups: Slice,
     aggregates: Slice,
@@ -1275,7 +1312,7 @@ const CODED_ROWS: u64 = 32_768;
 /// One key is left to the aggregate, which counts codes as fast as the scan here reads them.
 fn native_coded_counts(
     plan: &Plan,
-    catalog: &Catalog,
+    catalog: &dyn TableResolver<'_>,
     input: NodeRef,
     groups: Slice,
     aggregates: Slice,
@@ -1321,14 +1358,15 @@ fn native_coded_counts(
             && binding.table == index
             && plan.expr_type(key) == &LogicalType::Varchar
             && let Some(&column) = stored.get(binding.column as usize)
-            && let Some(codes) = table.rows().frequency_codes(column)?
+            && let Some(codes) = table.rows().and_then(|r| r.frequency_codes(column).transpose()).transpose()?
         {
             found = Some((binding, column, codes));
             break;
         }
     }
     let Some((binding, column, codes)) = found else { return Ok(None) };
-    let Some(prefix) = table.rows().frequency_prefix(column)? else { return Ok(None) };
+    let Some(table_rows) = table.rows() else { return Ok(None) };
+    let Some(prefix) = table_rows.frequency_prefix(column)? else { return Ok(None) };
     if prefix.entries.len() != codes.entries.len() {
         return Ok(None);
     }
@@ -1423,7 +1461,7 @@ fn native_coded_counts(
         _ => None,
     };
     let Some((other, ty, first)) = signed else { return Ok(None) };
-    let Some(found) = table.rows().coded_rows(column, other, &wanted)? else {
+    let Some(found) = table.rows().and_then(|r| r.coded_rows(column, other, &wanted).transpose()).transpose()? else {
         return Ok(None);
     };
     // The synopsis counts are exact, so any other number of rows means the codes are not the ones
@@ -1501,7 +1539,7 @@ fn signed_value(ty: &LogicalType, value: i128) -> Result<Value> {
 /// A count grouped by keys one of which is a column whose frequency synopsis kept the rows of its
 /// leading values, ready to count the groups over any of those rows.
 struct Anchored<'a> {
-    table: &'a Table,
+    rows: &'a Rows,
     types: Vec<LogicalType>,
     stored: Vec<usize>,
     prepared: Prepared,
@@ -1511,7 +1549,7 @@ struct Anchored<'a> {
 impl<'a> Anchored<'a> {
     fn new(
         plan: &Plan,
-        catalog: &'a Catalog,
+        catalog: &dyn TableResolver<'a>,
         input: NodeRef,
         groups: Slice,
         aggregates: Slice,
@@ -1540,12 +1578,13 @@ impl<'a> Anchored<'a> {
             let Some(column) = table.column_index(&field.name) else { return Ok(None) };
             stored.push(column);
         }
+        let Some(rows) = table.rows() else { return Ok(None) };
         let mut anchored = None;
         for &key in keys {
             if let Some(&ColumnExpr { binding: column }) = plan.expr_as::<ColumnExpr>(key)
                 && column.table == index
                 && let Some(&at) = stored.get(column.column as usize)
-                && let Some(occurrences) = table.rows().frequency_occurrences(at)?
+                && let Some(occurrences) = rows.frequency_occurrences(at)?
             {
                 anchored = Some(occurrences);
                 break;
@@ -1555,7 +1594,7 @@ impl<'a> Anchored<'a> {
         let schema = Schema::numbered(fields.to_vec(), index);
         let Ok(prepared) = Prepared::new(plan, keys, &schema) else { return Ok(None) };
         let types = fields.iter().map(|field| field.ty.clone()).collect();
-        Ok(Some(Self { table, types, stored, prepared, occurrences }))
+        Ok(Some(Self { rows, types, stored, prepared, occurrences }))
     }
 
     /// Adds the rows at `ordinals` to the count of the group each of them falls in.
@@ -1563,7 +1602,7 @@ impl<'a> Anchored<'a> {
         let mut scratch = Scratch::default();
         let mut vectors = Vec::with_capacity(self.stored.len());
         for ordinals in ordinals.chunks(VECTOR_SIZE) {
-            let chunk = self.table.rows().rows_at(&self.types, &self.stored, ordinals)?;
+            let chunk = self.rows.rows_at(&self.types, &self.stored, ordinals)?;
             vectors.clear();
             self.prepared.evaluate(&chunk, &mut scratch, &mut vectors)?;
             for row in 0..ordinals.len() {
@@ -1609,16 +1648,15 @@ fn portion(plan: &Plan, share: brew_logical_planner::Share, input: &Schema) -> R
 /// them says so and the caller goes and reads the rows.
 fn whole_table<'a>(
     plan: &Plan,
-    catalog: &'a Catalog,
+    catalog: &dyn TableResolver<'a>,
     node: NodeRef,
-) -> Result<Option<(&'a Table, u32, Slice)>> {
+) -> Result<Option<(&'a dyn TableStorage, u32, Slice)>> {
     let Some(logical::Get { catalog: database, schema, table, index, columns, .. }) =
         (plan.node(node)).downcast_ref::<logical::Get>().copied()
     else {
         return Ok(None);
     };
-    let name = QualifiedName::new(plan.string(database), plan.string(schema), plan.string(table));
-    let table = catalog.table(&name)?;
+    let table = catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
     Ok(Some((table, index, columns)))
 }
 
@@ -1630,10 +1668,10 @@ fn whole_table<'a>(
 /// named, which is the only thing that says which scan is the one the link is indexed by.
 fn scanned<'a>(
     plan: &Plan,
-    catalog: &'a Catalog,
+    catalog: &dyn TableResolver<'a>,
     node: NodeRef,
     index: u32,
-) -> Result<Option<(&'a Table, Slice)>> {
+) -> Result<Option<(&'a dyn TableStorage, Slice)>> {
     if let Some((table, found, columns)) = whole_table(plan, catalog, node)?
         && found == index
     {
@@ -1666,7 +1704,7 @@ fn scanned<'a>(
 /// error is `None` as well rather than a failed query, because the only thing lost is a faster path.
 fn exact(
     plan: &Plan,
-    catalog: &Catalog,
+    catalog: &dyn TableResolver<'_>,
     parent: Option<(NodeRef, ExprRef)>,
     driving: NodeRef,
     binding: ColumnBinding,
@@ -1685,7 +1723,7 @@ fn exact(
     let keyed = parent.and_then(|(parent, key)| {
         let key = traced(plan, parent, key)?;
         let (parent_table, parent_columns) = scanned(plan, catalog, parent, key.table).ok()??;
-        let parent_rows = parent_table.rows().stored()?;
+        let parent_rows = parent_table.rows()?.stored()?;
         let parent_column = stored_column(plan, parent_table, key.table, parent_columns, key)?;
         parent_rows.holds_key_map(parent_column).then_some((parent_table, parent_column))
     });
@@ -1694,20 +1732,20 @@ fn exact(
     else {
         // A build side that is not a stored parent, joined to the driving table's own unique key,
         // is turned into driving rows by that key's map. See `sideways::owned`.
-        let child_rows = child_table.rows().stored_arc()?;
+        let child_rows = child_table.rows()?.stored_arc()?;
         return (parent.is_some() && child_rows.holds_key_map(child_column))
             .then(|| Exact::own(child_rows, child_column));
     };
-    let parent_rows = parent_table.rows().stored_arc()?;
+    let parent_rows = parent_table.rows()?.stored_arc()?;
     // No link is a join that still has the key map, and the key map alone is enough for an exact
     // test of the driving column's values, see `sideways::Domain`. A link over the budget is not in
     // the file, and neither is one for a child that is not one committed file. Both are read when
     // the build side first asks, see `sideways::Exact`.
-    let child = child_table.rows().stored_arc().map(|child_rows| {
+    let child = child_table.rows().and_then(Rows::stored_arc).map(|child_rows| {
         let edge = brew_storage::graph_model::Edge {
-            child: child_table.name().table.clone(),
+            child: child_table.table_name().to_owned(),
             child_column,
-            parent: parent_table.name().table.clone(),
+            parent: parent_table.table_name().to_owned(),
             parent_column,
         };
         (child_rows, edge)
@@ -1735,17 +1773,14 @@ fn exact(
 /// without it the 2,127 parts the build side holds tested about a million rows of `lineitem` read
 /// for the year, where the adjacency lists the 63,832 rows they reach.
 fn linked_parent<'a>(
-    catalog: &'a Catalog,
-    child: &Table,
+    catalog: &dyn TableResolver<'a>,
+    child: &dyn TableStorage,
     child_column: usize,
-) -> Option<(&'a Table, usize)> {
-    let rows = child.rows().stored()?;
+) -> Option<(&'a dyn TableStorage, usize)> {
+    let rows = child.rows()?.stored()?;
     let (name, column) = rows.link_parent(child_column).or_else(|| rows.adjacency_parent(child_column))?;
-    let owner = child.name();
-    let parent = catalog
-        .table(&QualifiedName::new(owner.catalog.clone(), owner.schema.clone(), name))
-        .ok()?;
-    parent.rows().stored()?.holds_key_map(column).then_some((parent, column))
+    let parent = catalog.resolve_table(child.catalog_name(), child.schema_name(), &name).ok()?;
+    parent.rows()?.stored()?.holds_key_map(column).then_some((parent, column))
 }
 
 /// The most children one parent may have for a join to walk to its siblings.
@@ -1760,8 +1795,8 @@ const MOST_SIBLINGS: u64 = 64;
 /// to its siblings through a link, with `GRAPH_REDUCTION` on. The compiled engine has no walk yet,
 /// and the hash join it would run instead reads the whole child table a second time.
 #[must_use]
-pub fn walks_siblings(plan: &Plan, catalog: &Catalog) -> bool {
-    fn walks(plan: &Plan, catalog: &Catalog, node: NodeRef) -> bool {
+pub fn walks_siblings(plan: &Plan, catalog: &dyn TableResolver<'_>) -> bool {
+    fn walks(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef) -> bool {
         if let Some(logical::Join { right, kind, conditions, .. }) =
             (plan.node(node)).downcast_ref::<logical::Join>().copied()
             && walk(plan, catalog, kind, right, conditions).is_some()
@@ -1781,8 +1816,8 @@ pub fn walks_siblings(plan: &Plan, catalog: &Catalog) -> bool {
 /// the second read, and counted off the plan alone the order key of TPC-H q21 is read three times
 /// when it is read once. See `brew_storage_native::PagePool::rereads`.
 #[must_use]
-pub fn sibling_reads(plan: &Plan, catalog: &Catalog, session: &Session) -> Vec<(u32, Vec<String>)> {
-    fn reads(plan: &Plan, catalog: &Catalog, node: NodeRef, out: &mut Vec<(u32, Vec<String>)>) {
+pub fn sibling_reads(plan: &Plan, catalog: &dyn TableResolver<'_>, session: &Session) -> Vec<(u32, Vec<String>)> {
+    fn reads(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef, out: &mut Vec<(u32, Vec<String>)>) {
         if let Some(logical::Join { right, kind, conditions, .. }) =
             (plan.node(node)).downcast_ref::<logical::Join>().copied()
             && let Some(walk) = walk(plan, catalog, kind, right, conditions)
@@ -1816,7 +1851,7 @@ pub fn sibling_reads(plan: &Plan, catalog: &Catalog, session: &Session) -> Vec<(
 /// same hash join it always was.
 fn walk(
     plan: &Plan,
-    catalog: &Catalog,
+    catalog: &dyn TableResolver<'_>,
     kind: JoinKind,
     right: NodeRef,
     conditions: Slice,
@@ -1848,7 +1883,7 @@ fn walk(
         return None;
     }
     let (table, index, columns) = whole_table(plan, catalog, node).ok()??;
-    let rows = table.rows().stored()?;
+    let rows = table.rows()?.stored()?;
     // The equality the walk follows, which the siblings hold by construction and so is not tested.
     let (at, key, child_column) = conditions.iter().enumerate().find_map(|(at, &condition)| {
         let [first, second] = equated(plan, condition)?;
@@ -1860,11 +1895,11 @@ fn walk(
         Some((at, other, stored_column(plan, table, index, columns, child)?))
     })?;
     let (parent, parent_column) = linked_parent(catalog, table, child_column)?;
-    let parent_rows = parent.rows().stored()?;
+    let parent_rows = parent.rows()?.stored()?;
     let edge = brew_storage::graph_model::Edge {
-        child: table.name().table.clone(),
+        child: table.table_name().to_owned(),
         child_column,
-        parent: parent.name().table.clone(),
+        parent: parent.table_name().to_owned(),
         parent_column,
     };
     let link = rows.shared_link(parent_rows, &edge)?;
@@ -1899,11 +1934,12 @@ fn walk(
             }
         });
     }
+    let walk_rows = table.rows()?.clone();
     stored.then(|| Walk {
         kind,
         keys,
         children,
-        rows: table.rows().clone(),
+        rows: walk_rows,
         index,
         read,
         key,
@@ -1967,7 +2003,7 @@ fn equated(plan: &Plan, condition: ExprRef) -> Option<[ColumnBinding; 2]> {
 /// Which column of the stored table a binding into `index` names, by name rather than by position.
 fn stored_column(
     plan: &Plan,
-    table: &Table,
+    table: &dyn TableStorage,
     index: u32,
     columns: Slice,
     binding: ColumnBinding,
@@ -1986,9 +2022,9 @@ fn stored_column(
 /// is the group, so a binding into it names position zero and nothing else.
 fn grouped_column<'a>(
     plan: &Plan,
-    catalog: &'a Catalog,
+    catalog: &dyn TableResolver<'a>,
     node: NodeRef,
-) -> Result<Option<(&'a Table, u32, usize)>> {
+) -> Result<Option<(&'a dyn TableStorage, u32, usize)>> {
     let Some(logical::Aggregate { input, index: produced, groups, aggregates }) =
         (plan.node(node)).downcast_ref::<logical::Aggregate>().copied()
     else {
@@ -2084,7 +2120,7 @@ impl CertainFilter {
 }
 
 /// The filter above a stored table that [`CertainFilter`] can answer, if this node is one.
-fn certain_filter(plan: &Plan, catalog: &Catalog, node: NodeRef) -> Result<Option<CertainFilter>> {
+fn certain_filter(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef) -> Result<Option<CertainFilter>> {
     let Some(logical::Filter { input, predicate }) =
         (plan.node(node)).downcast_ref::<logical::Filter>().copied()
     else {
@@ -2122,16 +2158,17 @@ fn certain_filter(plan: &Plan, catalog: &Catalog, node: NodeRef) -> Result<Optio
     let Some(column) = stored_column(plan, table, index, columns, binding) else {
         return Ok(None);
     };
-    let Some(prefix) = table.rows().frequency_prefix(column)? else { return Ok(None) };
+    let Some(table_rows) = table.rows() else { return Ok(None) };
+    let Some(prefix) = table_rows.frequency_prefix(column)? else { return Ok(None) };
     let (entries, omitted_max) = (prefix.entries, prefix.omitted_max);
-    let rows = table.rows().len() as u64;
-    let nulls = table.rows().null_count(column)?;
+    let rows = table_rows.len() as u64;
+    let nulls = table_rows.null_count(column)?;
     Ok(Some(CertainFilter { entries, omitted_max, against, differs, rows, nulls }))
 }
 
 /// A catalog ceiling for a scan through operators that can only keep or remove rows. Joins and
 /// expanding operators have no ceiling here, so their counts retain the general spilling table.
-fn count_scan_bound(plan: &Plan, catalog: &Catalog, node: NodeRef) -> Result<Option<u64>> {
+fn count_scan_bound(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef) -> Result<Option<u64>> {
     {
         let matched_relation = plan.node(node);
 
@@ -2168,19 +2205,21 @@ fn count_scan_bound(plan: &Plan, catalog: &Catalog, node: NodeRef) -> Result<Opt
 /// predicate only has to pick which of them count.
 ///
 /// `None` means go and count them.
-fn known_rows(plan: &Plan, catalog: &Catalog, node: NodeRef) -> Result<Option<u64>> {
+fn known_rows(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef) -> Result<Option<u64>> {
     if let Some((table, _, _)) = whole_table(plan, catalog, node)? {
-        return Ok(Some(table.rows().len() as u64));
+        return Ok(table.rows().map(|r| r.len() as u64));
     }
     if let Some(filter) = certain_filter(plan, catalog, node)? {
         return Ok(filter.rows());
     }
     let Some((table, _, column)) = grouped_column(plan, catalog, node)? else { return Ok(None) };
-    let Some(distinct) = table.rows().distinct_values(column)? else { return Ok(None) };
+    let Some(table_rows) = table.rows() else { return Ok(None) };
+    let Some(distinct) = table_rows.distinct_values(column)? else { return Ok(None) };
     // A grouping puts every null in a group of its own and a distinct count does not count it, so a
     // column with a null in it has one group more than it has distinct values. Both numbers are
     // exact, so adding them is exact too, and a file that answers the second answers the first.
-    let Some(nulls) = table.rows().null_count(column)? else { return Ok(None) };
+    let Some(table_rows) = table.rows() else { return Ok(None) };
+    let Some(nulls) = table_rows.null_count(column)? else { return Ok(None) };
     Ok(Some(distinct.saturating_add(u64::from(nulls > 0))))
 }
 
@@ -2204,7 +2243,7 @@ fn known_rows(plan: &Plan, catalog: &Catalog, node: NodeRef) -> Result<Option<u6
 /// and the answer for a column with no rows in it are the operator's rather than a second opinion.
 fn stored_summary(
     plan: &Plan,
-    catalog: &Catalog,
+    catalog: &dyn TableResolver<'_>,
     input: NodeRef,
     groups: Slice,
     aggregates: Slice,
@@ -2239,7 +2278,7 @@ fn stored_summary(
             let Some(column) = stored_column(plan, table, index, columns, binding) else {
                 return Ok(None);
             };
-            let Some(counted) = table.rows().distinct_values(column)? else { return Ok(None) };
+            let Some(counted) = table.rows().and_then(|r| r.distinct_values(column).transpose()).transpose()? else { return Ok(None) };
             values.push(count(counted)?);
             continue;
         }
@@ -2260,7 +2299,7 @@ fn stored_summary(
             && binding.table == produced
             && binding.column == 0
         {
-            let Some(distinct) = table.rows().distinct_values(column)? else {
+            let Some(distinct) = table.rows().and_then(|r| r.distinct_values(column).transpose()).transpose()? else {
                 return Ok(None);
             };
             values.push(count(distinct)?);
@@ -2274,8 +2313,9 @@ fn stored_summary(
             // Counting a column is counting the rows that are not null, and both of those numbers
             // are written down.
             "count" => {
-                let Some(nulls) = table.rows().null_count(column)? else { return Ok(None) };
-                values.push(count(table.rows().len() as u64 - nulls)?);
+                let Some(table_rows) = table.rows() else { return Ok(None) };
+    let Some(nulls) = table_rows.null_count(column)? else { return Ok(None) };
+                values.push(count(table_rows.len() as u64 - nulls)?);
             }
             "min" | "max" => {
                 let Some(value) = extreme(table, column, call == "min")? else { return Ok(None) };
@@ -2285,11 +2325,11 @@ fn stored_summary(
             // went into it is the average. Both finish through the same state the operator would
             // have built, so a file that answers this cannot answer it differently.
             "sum" | "avg" => {
-                let Some(field) = table.columns().get(column) else { return Ok(None) };
+                let Some(field) = table.schema().get(column) else { return Ok(None) };
                 if !field.ty.is_integer() {
                     return Ok(None);
                 }
-                let Some((total, rows)) = table.rows().exact_sum(column)? else { return Ok(None) };
+                let Some((total, rows)) = table.rows().and_then(|r| r.exact_sum(column).transpose()).transpose()? else { return Ok(None) };
                 let returns = plan.expr_type(aggregate);
                 let state = if call == "sum" {
                     Accumulator::exact_sum(total, rows > 0, returns)
@@ -2328,7 +2368,7 @@ fn summary_schema(plan: &Plan, index: u32, aggregates: Slice) -> Result<Schema> 
 /// ordering, and limits do not enter the decision. Unsupported plans keep the regular aggregate.
 fn covering_grouped_distinct<'a>(
     plan: &Plan,
-    catalog: &'a Catalog,
+    catalog: &dyn TableResolver<'a>,
     input: NodeRef,
     groups: Slice,
     aggregates: Slice,
@@ -2363,7 +2403,7 @@ fn covering_grouped_distinct<'a>(
     if !matches!(group_type, LogicalType::TinyInt | LogicalType::SmallInt | LogicalType::Integer) {
         return Ok(None);
     }
-    let Some(reader) = table.rows().stored() else { return Ok(None) };
+    let Some(reader) = table.rows().and_then(Rows::stored) else { return Ok(None) };
     if !reader.has_run_projection(order_column, group_column)? {
         return Ok(None);
     }
@@ -2376,12 +2416,13 @@ fn covering_grouped_distinct<'a>(
 /// two ends of that order are the answer with nothing to walk and nothing to convert. Everything
 /// else comes from the stripe ranges, which are only an answer when every stripe wrote ends it had
 /// really looked at rather than ends it was allowed to widen.
-fn extreme(table: &Table, column: usize, smallest: bool) -> Result<Option<Value>> {
-    if let Some((low, high)) = table.rows().text_extremes(column)? {
+fn extreme(table: &dyn TableStorage, column: usize, smallest: bool) -> Result<Option<Value>> {
+    let Some(table_rows) = table.rows() else { return Ok(None) };
+    if let Some((low, high)) = table_rows.text_extremes(column)? {
         return Ok(Some(if smallest { low } else { high }));
     }
-    let Some((low, high)) = table.rows().exact_extremes(column)? else { return Ok(None) };
-    let Some(field) = table.columns().get(column) else { return Ok(None) };
+    let Some((low, high)) = table_rows.exact_extremes(column)? else { return Ok(None) };
+    let Some(field) = table.schema().get(column) else { return Ok(None) };
     Ok(if smallest { low } else { high }.into_value(&field.ty))
 }
 
@@ -2441,7 +2482,7 @@ impl<'a> Segment<'a> {
 /// What the walk down the plan carries with it.
 struct Building<'a, 'b> {
     plan: &'a Plan,
-    catalog: &'a Catalog,
+    catalog: &'b dyn TableResolver<'a>,
     cancel: &'b Cancel,
     memory: &'b Memory,
     seams: &'b Settings,
@@ -2786,7 +2827,13 @@ impl<'a> Building<'a, '_> {
             }
             Some(TableFunction::PragmaStorageInfo) => {
                 let written = pragma_name(plan, args)?;
-                let table = storage_info(self.catalog, &written, plan, index, columns)?;
+                let table = self.catalog_system_table(
+                    TableFunction::PragmaStorageInfo.name(),
+                    Some(&written),
+                    plan,
+                    index,
+                    columns,
+                )?;
                 let schema = table.schema().clone();
                 let counters = self.watch(
                     reference,
@@ -2891,43 +2938,35 @@ impl<'a> Building<'a, '_> {
                 | TableFunction::PragmaShowTablesExpanded),
             ) => {
                 let table = match function {
-                    TableFunction::BrewLinks => {
-                        links(self.session, self.catalog, plan, index, columns)?
-                    }
+                    TableFunction::BrewLinks
+                    | TableFunction::DuckdbTypes
+                    | TableFunction::DuckdbFunctions
+                    | TableFunction::DuckdbDatabases
+                    | TableFunction::DuckdbSchemas
+                    | TableFunction::DuckdbTables
+                    | TableFunction::DuckdbViews
+                    | TableFunction::DuckdbTriggers
+                    | TableFunction::DuckdbSequences
+                    | TableFunction::DuckdbIndexes
+                    | TableFunction::DuckdbDependencies
+                    | TableFunction::DuckdbConstraints
+                    | TableFunction::DuckdbColumns
+                    | TableFunction::PragmaDatabaseSize
+                    | TableFunction::PragmaShowTables
+                    | TableFunction::PragmaShowDatabases
+                    | TableFunction::PragmaShowTablesExpanded => self.catalog_system_table(
+                        function.name(),
+                        None,
+                        plan,
+                        index,
+                        columns,
+                    )?,
                     TableFunction::BrewWriteMetrics => write_metrics(plan, index, columns)?,
                     TableFunction::BrewCodecMetrics => codec_metrics(plan, index, columns)?,
                     TableFunction::BrewStatementMetrics => statement_metrics(plan, index, columns)?,
                     TableFunction::DuckdbKeywords => keywords(plan, index, columns)?,
-                    TableFunction::DuckdbTypes => typenames(self.catalog, plan, index, columns)?,
-                    TableFunction::DuckdbFunctions => {
-                        functionnames(self.catalog, plan, index, columns)?
-                    }
                     TableFunction::DuckdbSettings => {
                         settingnames(self.session, plan, index, columns)?
-                    }
-                    TableFunction::DuckdbDatabases => {
-                        databasenames(self.catalog, plan, index, columns)?
-                    }
-                    TableFunction::DuckdbSchemas => {
-                        schemanames(self.catalog, plan, index, columns)?
-                    }
-                    TableFunction::DuckdbTables => tablenames(self.catalog, plan, index, columns)?,
-                    TableFunction::DuckdbViews => viewnames(self.catalog, plan, index, columns)?,
-                    TableFunction::DuckdbTriggers => {
-                        triggernames(self.catalog, plan, index, columns)?
-                    }
-                    TableFunction::DuckdbSequences => {
-                        sequencenames(self.catalog, plan, index, columns)?
-                    }
-                    TableFunction::DuckdbIndexes => indexnames(self.catalog, plan, index, columns)?,
-                    TableFunction::DuckdbDependencies => {
-                        dependencies(self.catalog, plan, index, columns)?
-                    }
-                    TableFunction::DuckdbConstraints => {
-                        constraintnames(self.catalog, plan, index, columns)?
-                    }
-                    TableFunction::DuckdbColumns => {
-                        columnnames(self.catalog, plan, index, columns)?
                     }
                     TableFunction::DuckdbExtensions => extensions(plan, index, columns)?,
                     TableFunction::DuckdbOptimizers => optimizers(plan, index, columns)?,
@@ -2944,18 +2983,6 @@ impl<'a> Building<'a, '_> {
                     TableFunction::PragmaVersion => version(plan, index, columns)?,
                     TableFunction::PragmaPlatform => platform(plan, index, columns)?,
                     TableFunction::PragmaUserAgent => user_agent(plan, index, columns)?,
-                    TableFunction::PragmaDatabaseSize => {
-                        database_size(self.catalog, self.memory, plan, index, columns)?
-                    }
-                    TableFunction::PragmaShowTables => {
-                        showtables(self.catalog, plan, index, columns)?
-                    }
-                    TableFunction::PragmaShowDatabases => {
-                        showdatabases(self.catalog, plan, index, columns)?
-                    }
-                    TableFunction::PragmaShowTablesExpanded => {
-                        showtablesexpanded(self.catalog, plan, index, columns)?
-                    }
                     _ => strategies(plan, index, columns)?,
                 };
                 let schema = table.schema().clone();
@@ -3107,7 +3134,7 @@ impl<'a> Building<'a, '_> {
         };
         Ok(Linked {
             by,
-            parent: Arc::new(Parent::new(parent_table.rows().clone(), budget)),
+            parent: Arc::new(Parent::new(parent_table.rows().ok_or_else(|| Error::internal("link join parent has no row store"))?.clone(), budget)),
             projected,
             parent_schema: Schema::numbered(fields, parent_index),
             keys: oriented,
@@ -3115,11 +3142,31 @@ impl<'a> Building<'a, '_> {
         })
     }
 
+    fn catalog_system_table(
+        &self,
+        name: &str,
+        arg: Option<&str>,
+        plan: &Plan,
+        index: u32,
+        columns: Slice,
+    ) -> Result<Metadata> {
+        let provider = self.catalog.system_tables().ok_or_else(|| {
+            Error::not_implemented(format!(
+                "system table \"{name}\" requires a registered SystemTableProvider"
+            ))
+        })?;
+        let context = SystemTableContext { session: self.session, memory: self.memory };
+        let (fields, rows) = provider.query_rows(name, arg, context)?.ok_or_else(|| {
+            Error::not_implemented(format!("system table \"{name}\" is not registered"))
+        })?;
+        Metadata::new(name, &fields, &rows, plan, index, columns)
+    }
+
     /// The identity key map of the parent over the one column the join is on, as the smallest key
     /// and the number of keys after it, for a link join that finds the parent by the child's key.
     fn by_key(
         &self,
-        parent_table: &Table,
+        parent_table: &dyn TableStorage,
         parent_index: u32,
         parent_columns: Slice,
         oriented: &[(ColumnBinding, ColumnBinding)],
@@ -3135,7 +3182,7 @@ impl<'a> Building<'a, '_> {
                 .ok_or_else(|| refuse("a parent key that is not a stored column"))?;
         let rows = parent_table
             .rows()
-            .stored()
+            .and_then(Rows::stored)
             .ok_or_else(|| refuse("a parent not in one file"))?;
         let map = rows
             .shared_key_map(column)
@@ -3155,7 +3202,7 @@ impl<'a> Building<'a, '_> {
     fn by_link(
         &self,
         child: NodeRef,
-        parent_table: &Table,
+        parent_table: &dyn TableStorage,
         parent_index: u32,
         parent_columns: Slice,
         oriented: &[(ColumnBinding, ColumnBinding)],
@@ -3170,8 +3217,10 @@ impl<'a> Building<'a, '_> {
         else {
             return Err(refuse("a child that is not a stored table"));
         };
-        let (Some(child_rows), Some(parent_rows)) =
-            (child_table.rows().stored(), parent_table.rows().stored())
+        let (Some(child_rows), Some(parent_rows)) = (
+            child_table.rows().and_then(Rows::stored),
+            parent_table.rows().and_then(Rows::stored),
+        )
         else {
             return Err(refuse("a table that is not one committed file"));
         };
@@ -3192,9 +3241,9 @@ impl<'a> Building<'a, '_> {
         }
         let edge = |child_at: &[usize], parent_at: &[usize]| {
             Some(brew_storage::graph_model::Edge {
-                child: child_table.name().table.clone(),
+                child: child_table.table_name().to_owned(),
                 child_column: brew_storage::graph_model::key_of(child_at)?,
-                parent: parent_table.name().table.clone(),
+                parent: parent_table.table_name().to_owned(),
                 parent_column: brew_storage::graph_model::key_of(parent_at)?,
             })
         };
@@ -3253,28 +3302,31 @@ fn relation_column(plan: &Plan, input: NodeRef, column: u32) -> Option<ColumnBin
 /// is read this way more often.
 fn listing(
     plan: &Plan,
-    catalog: &Catalog,
+    catalog: &dyn TableResolver<'_>,
     input: NodeRef,
     binding: ColumnBinding,
 ) -> Option<Exact> {
     let (child_table, child_columns) = scanned(plan, catalog, input, binding.table).ok()??;
-    let child_rows = child_table.rows().stored_arc()?;
+    let child_rows = child_table.rows()?.stored_arc()?;
     let child_column = stored_column(plan, child_table, binding.table, child_columns, binding)?;
     if child_rows.holds_key_map(child_column) {
         return Some(Exact::own(child_rows, child_column));
     }
     let (parent, parent_column) = child_rows.adjacency_parent(child_column)?;
     let filtered = filters(plan, input);
-    let mut name = child_table.name().clone();
-    name.table = parent;
-    let parent_rows = catalog.table(&name).ok()?.rows().stored_arc()?;
+    let parent_name = parent;
+    let parent_rows = catalog
+        .resolve_table(child_table.catalog_name(), child_table.schema_name(), &parent_name)
+        .ok()?
+        .rows()?
+        .stored_arc()?;
     if !parent_rows.holds_key_map(parent_column) {
         return None;
     }
     let edge = brew_storage::graph_model::Edge {
-        child: child_table.name().table.clone(),
+        child: child_table.table_name().to_owned(),
         child_column,
-        parent: name.table.clone(),
+        parent: parent_name,
         parent_column,
     };
     let exact = Exact::stored(Stored {
@@ -3326,7 +3378,10 @@ mod tests {
     use brew_logical_planner::{CompareExpr, CompareOp, Plan};
     use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
-    use super::{count_having_aggregate, count_top_aggregate, known_rows, native_pair_frequencies};
+    use super::{
+        TestCatalog, count_having_aggregate, count_top_aggregate, known_rows,
+        native_pair_frequencies,
+    };
 
     fn native_path(label: &str) -> PathBuf {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).expect("time advances").as_nanos();
@@ -3379,7 +3434,7 @@ mod tests {
         else {
             panic!("the root is an aggregate")
         };
-        native_pair_frequencies(plan, catalog, input, groups, aggregates, top)
+        native_pair_frequencies(plan, &TestCatalog(catalog), input, groups, aggregates, top)
             .expect("metadata reads")
     }
 
@@ -3420,7 +3475,7 @@ mod tests {
             "Filter {predicate}\n  Get memory.main.items AS items #0 [id::BIGINT, phrase::VARCHAR]"
         ))
         .expect("a filtered scan");
-        known_rows(&plan, catalog, plan.root()).expect("metadata reads")
+        known_rows(&plan, &TestCatalog(catalog), plan.root()).expect("metadata reads")
     }
 
     #[test]

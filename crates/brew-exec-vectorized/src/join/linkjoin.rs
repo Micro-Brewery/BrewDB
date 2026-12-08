@@ -58,7 +58,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use brew_catalog::Parent;
+use brew_storage::Parent;
 use brew_common::{Cancel, Error, LogicalType, Memory, Reservation, Result, Session, Value};
 use brew_pipeline::legacy::Stream;
 use brew_pipeline::{Compaction, Gauge, narrow};
@@ -525,7 +525,7 @@ impl Stream for LinkJoin {
 mod tests {
     use std::sync::Arc;
 
-    use brew_catalog::{Parent, Rows};
+    use brew_storage::{Parent, Rows};
     use brew_common::{Cancel, Field, LogicalType, Memory, Session, Value};
     use brew_pipeline::legacy::Stream;
     use brew_storage::graph_model::{Link, NO_PARENT};

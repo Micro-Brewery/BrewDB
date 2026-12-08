@@ -18,6 +18,7 @@ use brew_logical_planner::Plan;
 use brew_common::seam::Settings;
 use brew_vector::VECTOR_SIZE;
 
+use crate::build::TestCatalog;
 use crate::{build, build_with};
 
 /// `t` has a repeated value, a null and rows that are not in order, because the interesting cases
@@ -107,7 +108,7 @@ fn run(text: &str) -> Vec<Vec<Value>> {
     let catalog = catalog();
     let plan = Plan::parse(text).expect("a well formed plan");
     plan.validate().expect("the plan holds together");
-    let query = build(&plan, &catalog).expect("the query builds");
+    let query = build(&plan, &TestCatalog(&catalog)).expect("the query builds");
     let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("the query runs");
     rows_of(&chunks)
 }
@@ -116,7 +117,7 @@ fn run(text: &str) -> Vec<Vec<Value>> {
 fn names(text: &str) -> Vec<String> {
     let catalog = catalog();
     let plan = Plan::parse(text).expect("a well formed plan");
-    let query = build(&plan, &catalog).expect("the query builds");
+    let query = build(&plan, &TestCatalog(&catalog)).expect("the query builds");
     query.schema().names()
 }
 
@@ -124,7 +125,7 @@ fn names(text: &str) -> Vec<String> {
 fn failure(text: &str) -> String {
     let catalog = catalog();
     let plan = Plan::parse(text).expect("a well formed plan");
-    let query = build(&plan, &catalog).expect("the query builds");
+    let query = build(&plan, &TestCatalog(&catalog)).expect("the query builds");
     match query.collect(&Cancel::new(), &Pool::default()) {
         Ok(_) => panic!("the query was expected to fail and did not"),
         Err(error) => error.message().to_string(),
@@ -339,9 +340,14 @@ fn a_sort_over_several_chunks_keeps_each_row_together() {
         let plan =
             Plan::parse(&format!("Sort [#0.0::INTEGER {direction} NULLS LAST]\n  {CROWD}\n"))
                 .expect("a well formed plan");
-        let query =
-            build_with(&plan, &catalog, &Cancel::new(), &Memory::unlimited(), &Settings::new())
-                .expect("the query builds");
+        let query = build_with(
+            &plan,
+            &TestCatalog(&catalog),
+            &Cancel::new(),
+            &Memory::unlimited(),
+            &Settings::new(),
+        )
+        .expect("the query builds");
         let chunks = query.collect(&Cancel::new(), &Pool::new(threads)).expect("the sort runs");
         rows_of(&chunks)
     };
@@ -579,7 +585,7 @@ fn a_column_that_is_not_in_the_input_says_which_one() {
     let catalog = catalog();
     let plan = Plan::parse(&format!("Filter (#7.3::INTEGER > 1::INTEGER)::BOOLEAN\n  {SCAN}"))
         .expect("a well formed plan");
-    let error = build(&plan, &catalog).expect_err("there is no table 7");
+    let error = build(&plan, &TestCatalog(&catalog)).expect_err("there is no table 7");
     assert!(error.message().contains("column #7.3"), "{error}");
 }
 
@@ -587,7 +593,7 @@ fn a_column_that_is_not_in_the_input_says_which_one() {
 fn a_table_the_catalog_does_not_have_is_caught_when_the_tree_is_built() {
     let catalog = catalog();
     let plan = Plan::parse("Get memory.main.nope AS nope #0 [x::INTEGER]").expect("well formed");
-    let error = build(&plan, &catalog).expect_err("there is no table called nope");
+    let error = build(&plan, &TestCatalog(&catalog)).expect_err("there is no table called nope");
     assert!(error.message().contains("nope"), "{error}");
 }
 
@@ -595,7 +601,7 @@ fn a_table_the_catalog_does_not_have_is_caught_when_the_tree_is_built() {
 fn pipelines(text: &str) -> usize {
     let catalog = catalog();
     let plan = Plan::parse(text).expect("a well formed plan");
-    build(&plan, &catalog).expect("the query builds").pipelines()
+    build(&plan, &TestCatalog(&catalog)).expect("the query builds").pipelines()
 }
 
 #[test]
@@ -679,8 +685,9 @@ fn a_cancelled_token_stops_the_query_before_it_produces_a_chunk() {
     let catalog = catalog();
     let plan = Plan::parse(SCAN).expect("a well formed plan");
     let cancel = Cancel::new();
-    let query = build_with(&plan, &catalog, &cancel, &Memory::unlimited(), &Settings::new())
-        .expect("the query builds");
+    let query =
+        build_with(&plan, &TestCatalog(&catalog), &cancel, &Memory::unlimited(), &Settings::new())
+            .expect("the query builds");
     cancel.cancel();
     let error = query.run(&cancel, &Pool::default()).expect_err("it was cancelled");
     assert_eq!(error.code().duckdb_name(), "INTERRUPT Error");
@@ -693,9 +700,10 @@ fn a_token_nothing_has_cancelled_leaves_the_answer_alone() {
     let catalog = catalog();
     let plan = Plan::parse(SCAN).expect("a well formed plan");
     let cancel = Cancel::new();
-    let guarded = build_with(&plan, &catalog, &cancel, &Memory::unlimited(), &Settings::new())
-        .expect("the query builds");
-    let plain = build(&plan, &catalog).expect("the query builds");
+    let guarded =
+        build_with(&plan, &TestCatalog(&catalog), &cancel, &Memory::unlimited(), &Settings::new())
+            .expect("the query builds");
+    let plain = build(&plan, &TestCatalog(&catalog)).expect("the query builds");
     let watched = guarded.collect(&cancel, &Pool::default()).expect("runs");
     let unwatched = plain.collect(&Cancel::new(), &Pool::default()).expect("runs");
     assert_eq!(rows_of(&watched), rows_of(&unwatched));
@@ -728,7 +736,7 @@ fn a_group_is_charged_for_the_room_it_takes_and_not_only_for_what_it_holds() {
          Get memory.main.wide AS wide #0 [x::INTEGER]\n",
     )
     .expect("a well formed plan");
-    let query = build_with(&plan, &catalog, &Cancel::new(), &memory, &Settings::new())
+    let query = build_with(&plan, &TestCatalog(&catalog), &Cancel::new(), &memory, &Settings::new())
         .expect("the query builds");
     let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("the aggregate runs");
     let seen: usize = chunks.iter().map(brew_vector::Chunk::len).sum();
@@ -762,7 +770,7 @@ fn a_budget_too_small_for_the_rows_stops_the_operator_that_buffers_them() {
     let plan = Plan::parse(&format!("Sort [#0.0::INTEGER ASC NULLS LAST]\n  {SCAN}"))
         .expect("a well formed plan");
     let memory = Memory::with_limit(1);
-    let query = build_with(&plan, &catalog, &Cancel::new(), &memory, &Settings::new())
+    let query = build_with(&plan, &TestCatalog(&catalog), &Cancel::new(), &memory, &Settings::new())
         .expect("the query builds, because nothing is held yet");
     let error =
         query.run(&Cancel::new(), &Pool::default()).expect_err("one byte is not enough for a row");
@@ -809,7 +817,7 @@ fn crowd(groups: i32) -> Catalog {
 fn under(catalog: &Catalog, text: &str, memory: &Memory) -> Vec<Vec<Value>> {
     let plan = Plan::parse(text).expect("a well formed plan");
     plan.validate().expect("the plan holds together");
-    let query = build_with(&plan, catalog, &Cancel::new(), memory, &Settings::new())
+    let query = build_with(&plan, &TestCatalog(catalog), &Cancel::new(), memory, &Settings::new())
         .expect("the query builds");
     let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("the query runs");
     let mut rows = rows_of(&chunks);
@@ -884,7 +892,7 @@ fn a_budget_too_small_for_one_group_says_so_rather_than_running_forever() {
     )
     .expect("a well formed plan");
     let memory = Memory::with_limit(1);
-    let query = build_with(&plan, &catalog, &Cancel::new(), &memory, &Settings::new())
+    let query = build_with(&plan, &TestCatalog(&catalog), &Cancel::new(), &memory, &Settings::new())
         .expect("the query builds, because nothing is held yet");
     let error = query
         .run(&Cancel::new(), &Pool::default())
@@ -985,132 +993,6 @@ fn the_six_words_in_two_classes_at_once_get_a_row_each() {
 }
 
 #[test]
-fn the_types_table_is_one_row_per_name_and_modifier_signature() {
-    // 99 rows over 79 names, which is the pinned binary's 104 over 83 less the five rows for the
-    // four types brew does not have. Every row that is here matches the pin in every column but the
-    // three sizes and the two catalog oids, which is checked by diffing the two tables rather than
-    // in here, and what this holds is that the operator produces a row per signature rather than a
-    // row per name.
-    // The built in rows are listed once for each attached database, as the pin lists them, and
-    // only the first database has the oids.
-    let rows = run("TableFunction duckdb_types args=[] #0 [type_name::VARCHAR, type_oid::BIGINT]");
-    assert_eq!(rows.len(), 99 * catalog().databases().len());
-    assert!(rows[99..].iter().all(|row| row[1] == Value::Null), "one database has the oids");
-    let rows = &rows[..99];
-    let mut names: Vec<&Value> = rows.iter().map(|row| &row[0]).collect();
-    names.dedup();
-    assert_eq!(names.len(), 79);
-    // 37 oids over 99 rows, because a type has one oid and several names and the pin puts it on the
-    // alphabetically first name's bare row.
-    let carried = rows.iter().filter(|row| row[1] != Value::Null).count();
-    assert_eq!(carried, 37);
-}
-
-#[test]
-fn the_types_table_says_what_this_engine_stores_rather_than_what_the_pin_does() {
-    // `type_size` is the one column that is brew's answer instead of the pin's, so it is checked
-    // against this engine's layout. A decimal has no size until somebody says how wide, which is
-    // null in both engines, and a struct is zero because its bytes are all in its children.
-    let rows =
-        run("TableFunction duckdb_types args=[] #0 [type_name::VARCHAR, type_size::BIGINT, \
-         type_category::VARCHAR]");
-    let rows = &rows[..99];
-    let size = |name: &str| {
-        rows.iter().find(|row| row[0] == text(name)).map(|row| row[1].clone()).expect(name)
-    };
-    assert_eq!(size("bigint"), Value::BigInt(8));
-    assert_eq!(size("varchar"), Value::BigInt(16));
-    assert_eq!(size("decimal"), Value::Null);
-    assert_eq!(size("row"), Value::BigInt(0));
-    // Six types are in no category at all, which is not an oversight here, it is what the pin
-    // says, and the twelve names they go by are these.
-    let mut uncategorised: Vec<String> = rows
-        .iter()
-        .filter(|row| row[2] == Value::Null)
-        .map(|row| match &row[0] {
-            Value::Varchar(name) => name.clone(),
-            other => panic!("a type name, not {other:?}"),
-        })
-        .collect();
-    uncategorised.dedup();
-    assert_eq!(
-        uncategorised,
-        [
-            "bignum",
-            "binary",
-            "bit",
-            "bitstring",
-            "blob",
-            "bytea",
-            "enum",
-            "guid",
-            "null",
-            "uuid",
-            "varbinary",
-            "varint"
-        ]
-    );
-}
-
-#[test]
-fn the_functions_table_is_one_row_per_name_and_argument_count() {
-    // Sorted by name and then by how many arguments the row takes, because a client reading this
-    // table is looking a name up. The pin's own order is its catalog's registration order and is not
-    // reproduced, which is why the two corpus records that read the table both say `order by`.
-    let rows = run("TableFunction duckdb_functions args=[] #0 [function_name::VARCHAR, \
-         function_type::VARCHAR, return_type::VARCHAR]");
-    assert!(rows.len() > 100, "{} rows", rows.len());
-    let name_of = |row: &Vec<Value>| match &row[0] {
-        Value::Varchar(name) => name.clone(),
-        other => panic!("a function name, not {other:?}"),
-    };
-    let names: Vec<String> = rows.iter().map(name_of).collect();
-    let mut sorted = names.clone();
-    sorted.sort();
-    assert_eq!(names, sorted);
-    // A table function has no one return type, because it produces columns rather than a value, and
-    // the pin leaves the column null for the same reason.
-    for row in rows.iter().filter(|row| row[1] == text("table")) {
-        assert_eq!(row[2], Value::Null, "{:?}", row[0]);
-    }
-    // Everything else has one, and nothing here is a macro or a pragma because brew has neither.
-    // The window kind is the ranking family, which is only ever written inside an OVER.
-    let mut kinds: Vec<String> = rows
-        .iter()
-        .map(|row| match &row[1] {
-            Value::Varchar(kind) => kind.clone(),
-            other => panic!("a function kind, not {other:?}"),
-        })
-        .collect();
-    kinds.sort();
-    kinds.dedup();
-    assert_eq!(kinds, ["aggregate", "scalar", "table", "window"]);
-}
-
-#[test]
-fn the_functions_table_declares_a_promoted_argument_with_the_type_variable() {
-    // The one place brew's table is shaped differently from the pin's rather than shorter. `+` is
-    // one entry that says both arguments promote, so it is two rows here, one per arity, where the
-    // pin carries an implementation per pair of numeric types and reports 44.
-    let rows = run("TableFunction duckdb_functions args=[] #0 [function_name::VARCHAR, \
-         parameter_types::VARCHAR[], return_type::VARCHAR, alias_of::VARCHAR]");
-    let plus: Vec<&Vec<Value>> = rows.iter().filter(|row| row[0] == text("+")).collect();
-    assert_eq!(plus.len(), 2);
-    let types = |values: &Value| match values {
-        Value::List { values, .. } => values.clone(),
-        other => panic!("a list of type names, not {other:?}"),
-    };
-    assert_eq!(types(&plus[1][1]), vec![text("T"), text("T")]);
-    // The result is the weaker spelling, because a decimal sum gains a carry digit and so is not the
-    // type the operands met at.
-    assert_eq!(plus[1][2], text("ANY"));
-    // An alias is a row of its own saying what it resolves to, which is what the pin does.
-    let len = rows.iter().find(|row| row[0] == text("len")).expect("the alias for length");
-    assert_eq!(len[3], text("length"));
-    assert_eq!(types(&len[1]), vec![text("VARCHAR")]);
-}
-
-#[test]
 fn the_settings_table_is_the_pins_rows_and_has_no_value_without_a_session() {
     // Built through `run`, which goes through `build` and so has no database behind it. There is
     // nothing to read a value out of there, so both value columns come back null, and that is the
@@ -1144,126 +1026,6 @@ fn the_settings_table_is_the_pins_rows_and_has_no_value_without_a_session() {
 }
 
 #[test]
-fn the_databases_table_is_the_catalogs_the_test_harness_built() {
-    let rows =
-        run("TableFunction duckdb_databases args=[] #0 [database_name::VARCHAR, path::VARCHAR, \
-         type::VARCHAR, readonly::BOOLEAN, internal::BOOLEAN]");
-    // Three, which is what a session starts with: the one a person creates in and the two the
-    // engine owns.
-    assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0][0], text("memory"));
-    // Null rather than a file name, because everything brew attaches is in memory so far.
-    assert_eq!(rows[0][1], Value::Null);
-    assert_eq!(rows[0][2], text("duckdb"));
-    assert_eq!(rows[0][3], Value::Boolean(false));
-    assert_eq!(rows[0][4], Value::Boolean(false));
-    assert_eq!(rows[1][0], text("system"));
-    assert_eq!(rows[1][4], Value::Boolean(true));
-    assert_eq!(rows[2][0], text("temp"));
-    assert_eq!(rows[2][4], Value::Boolean(true));
-}
-
-#[test]
-fn the_schemas_table_carries_the_oid_the_databases_table_gave_its_database() {
-    // The reason these tables report oids at all. A client reads one of them, joins it to the other
-    // on the number, and gets the pair back. That join is what breaks if either side reports null.
-    let databases = run(
-        "TableFunction duckdb_databases args=[] #0 [database_name::VARCHAR, database_oid::BIGINT]",
-    );
-    let schemas =
-        run("TableFunction duckdb_schemas args=[] #0 [oid::BIGINT, database_name::VARCHAR, \
-         database_oid::BIGINT, schema_name::VARCHAR, internal::BOOLEAN]");
-    assert_eq!(schemas.len(), 5);
-    assert_eq!(schemas[0][1], text("memory"));
-    assert_eq!(schemas[0][2], databases[0][1]);
-    assert_eq!(schemas[0][3], text("main"));
-    assert_eq!(schemas[0][4], Value::Boolean(true));
-    // The four the engine owns come after it, and every one of them joins back to its database the
-    // same way.
-    for schema in &schemas[1..] {
-        let database = databases
-            .iter()
-            .find(|row| row[1] == schema[2])
-            .expect("every schema is in a database the other table reports");
-        assert!(schema[1] == database[0], "{:?} against {:?}", schema[1], database[0]);
-    }
-    // And the schema's own oid is its own, not the one its database is carrying.
-    assert_ne!(schemas[0][0], schemas[0][2]);
-}
-
-#[test]
-fn the_tables_table_counts_the_columns_and_the_rows_of_what_was_created() {
-    let rows =
-        run("TableFunction duckdb_tables args=[] #0 [table_name::VARCHAR, column_count::BIGINT, \
-         estimated_size::BIGINT, index_count::BIGINT, sql::VARCHAR]");
-    let t = rows.iter().find(|row| row[0] == text("t")).expect("the table the harness built");
-    assert_eq!(t[1], Value::BigInt(2));
-    assert_eq!(t[2], Value::BigInt(4));
-    assert_eq!(t[3], Value::BigInt(0));
-    // Written back out from the entry rather than stored, which is what the pin does too.
-    assert_eq!(t[4], text("CREATE TABLE t(x INTEGER, s VARCHAR);"));
-    // The empty table is a row here with nothing in it, not an absent row.
-    let empty = rows.iter().find(|row| row[0] == text("empty")).expect("the empty table");
-    assert_eq!(empty[2], Value::BigInt(0));
-}
-
-#[test]
-fn a_view_lists_the_columns_the_binder_last_wrote_down_for_it() {
-    // The rows the pin returns for a view are a table's rows with the view's oid in `table_oid`,
-    // `column_default` null, and `is_nullable` true on every column, including one that reads a
-    // NOT NULL column straight through. All three were measured.
-    let rows =
-        run("TableFunction duckdb_columns args=[] #0 [table_name::VARCHAR, table_oid::BIGINT, \
-         column_name::VARCHAR, column_index::INTEGER, is_nullable::BOOLEAN, data_type::VARCHAR, \
-         column_default::VARCHAR]");
-    let own: Vec<&Vec<Value>> = rows.iter().filter(|row| row[0] == text("v")).collect();
-    assert_eq!(own.len(), 2, "the view has two columns");
-    assert_eq!(own[0][2], text("x"));
-    assert_eq!(own[0][3], Value::Integer(1));
-    assert_eq!(own[0][4], Value::Boolean(true));
-    assert_eq!(own[0][5], text("INTEGER"));
-    assert_eq!(own[0][6], Value::Null);
-    assert_eq!(own[1][2], text("s"));
-    assert_eq!(own[1][3], Value::Integer(2));
-    // The oid is the view's own, so a client that joins this to a table naming views gets the pair.
-    let oid = catalog()
-        .view(&QualifiedName::new("memory", "main", "v"))
-        .expect("the view the harness built")
-        .oid();
-    assert_eq!(own[0][1], Value::BigInt(oid));
-    assert_eq!(own[1][1], Value::BigInt(oid));
-    // And it is not the table's, which is the mistake this would be easy to make.
-    let table = rows.iter().find(|row| row[0] == text("t")).expect("the table");
-    assert_ne!(own[0][1], table[1]);
-}
-
-#[test]
-fn the_columns_table_numbers_from_one_and_reports_bits_as_the_precision() {
-    let rows =
-        run("TableFunction duckdb_columns args=[] #0 [table_name::VARCHAR, column_name::VARCHAR, \
-         column_index::INTEGER, is_nullable::BOOLEAN, data_type::VARCHAR, data_type_id::BIGINT, \
-         numeric_precision::INTEGER, numeric_precision_radix::INTEGER]");
-    let mut own: Vec<&Vec<Value>> = rows.iter().filter(|row| row[0] == text("t")).collect();
-    own.sort_by_key(|row| match row[2] {
-        Value::Integer(at) => at,
-        _ => panic!("a column index"),
-    });
-    assert_eq!(own.len(), 2);
-    assert_eq!(own[0][1], text("x"));
-    assert_eq!(own[0][2], Value::Integer(1));
-    assert_eq!(own[0][3], Value::Boolean(true));
-    assert_eq!(own[0][4], text("INTEGER"));
-    // 13 is INTEGER's LogicalTypeId, which is a number in someone else's public header and so is
-    // worth reproducing where a catalog's allocation counter is not.
-    assert_eq!(own[0][5], Value::BigInt(13));
-    assert_eq!(own[0][6], Value::Integer(32));
-    assert_eq!(own[0][7], Value::Integer(2));
-    assert_eq!(own[1][1], text("s"));
-    assert_eq!(own[1][5], Value::BigInt(25));
-    assert_eq!(own[1][6], Value::Null);
-}
-
-#[test]
 fn a_metadata_table_hands_back_the_columns_it_was_asked_for_in_the_order_asked() {
     // The same requirement as the strategies table and checked on a second one, because the
     // resolution by name now lives in one place and a regression there would be silent: every one of
@@ -1292,7 +1054,7 @@ fn the_ids_the_builder_tags_its_counters_with_are_the_ones_the_plan_says() {
     let catalog = catalog();
     let query = crate::build_measured(
         &plan,
-        &catalog,
+        &TestCatalog(&catalog),
         &Cancel::new(),
         &Memory::unlimited(),
         &Settings::new(),
@@ -1316,12 +1078,13 @@ fn the_ids_the_builder_tags_its_counters_with_are_the_ones_the_plan_says() {
 fn physical_plan_reuses_the_logical_plan_across_runs_and_reordered_inputs() {
     let plan = Plan::parse("Project #2 [#1.1::INTEGER AS n, #1.0::VARCHAR AS s, #1.1::INTEGER AS again]\n  Filter (#1.1::INTEGER > 1::INTEGER)::BOOLEAN\n    Project #1 [#0.1::VARCHAR AS s, #0.0::INTEGER AS n]\n      Get memory.main.t AS t #0 [x::INTEGER, s::VARCHAR]").expect("logical plan");
     let catalog = catalog();
+    let resolver = TestCatalog(&catalog);
     let original = plan.to_string();
-    let explained = crate::physical_explain(&plan, &catalog).expect("physical description");
+    let explained = crate::physical_explain(&plan, &resolver).expect("physical description");
     assert!(!explained.contains("Legacy"), "{explained}");
     assert!(explained.contains("Filter [logical_root=3, physical=2, logical=2"), "{explained}");
     for _ in 0..2 {
-        let query = build(&plan, &catalog).expect("physical preparation");
+        let query = build(&plan, &resolver).expect("physical preparation");
         let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("execution");
         assert_eq!(
             rows_of(&chunks),
@@ -1339,8 +1102,9 @@ fn physical_plan_reuses_the_logical_plan_across_runs_and_reordered_inputs() {
 fn physical_empty_projection_preserves_cardinality_and_source_identity() {
     let plan = Plan::parse("Project #1 []\n  Get memory.main.t AS t #0 []").expect("zero columns");
     let catalog = catalog();
-    assert!(!crate::physical_explain(&plan, &catalog).expect("physical plan").contains("Legacy"));
-    let query = build(&plan, &catalog).expect("physical preparation");
+    let resolver = TestCatalog(&catalog);
+    assert!(!crate::physical_explain(&plan, &resolver).expect("physical plan").contains("Legacy"));
+    let query = build(&plan, &resolver).expect("physical preparation");
     let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("execution");
     assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), 4);
     assert!(chunks.iter().all(|c| c.columns().is_empty()));

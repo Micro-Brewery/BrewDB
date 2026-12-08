@@ -18,9 +18,9 @@
 use brew_catalog::Catalog;
 use brew_common::{LogicalType, Result, Value};
 use brew_functions::{FUNCTION_CATALOG, FUNCTION_SCHEMA, function_entries, function_fields};
-use brew_logical_planner::{Plan, Slice};
 
-use crate::system::metadata::{Metadata, text};
+use brew_common::Field;
+use crate::system::text;
 
 /// Every function and every argument count it takes, in the columns the plan asked for.
 ///
@@ -29,10 +29,7 @@ use crate::system::metadata::{Metadata, text};
 /// If the plan asks for a column this table does not have.
 pub(crate) fn functionnames(
     catalog: &Catalog,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let entries = function_entries();
     let mut rows = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -107,7 +104,7 @@ pub(crate) fn functionnames(
             }
         }
     }
-    Metadata::new("duckdb_functions", &function_fields(), &rows, plan, index, columns)
+    Ok((function_fields(), rows))
 }
 
 /// A `VARCHAR[]` holding these, which is what three of the columns are.
