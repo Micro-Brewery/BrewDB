@@ -1,6 +1,7 @@
 //! Unit tests for `brew-storage-native`.
 
-    use std::fs::{self, OpenOptions};
+#[cfg(test)]
+use std::fs::{self, OpenOptions};
     use std::io::{Seek, SeekFrom, Write};
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
