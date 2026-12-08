@@ -2142,24 +2142,44 @@ pub fn postgres_output(value: &Vector, settings: &[Value]) -> Result<Vector> {
         },
         time_zone: &zone,
     };
-    let texts = brew_pgtypes::text_values(value, oid, &settings).map_err(Error::from)?;
-    let values: Vec<Value> =
-        texts.into_iter().map(|text| text.map_or(Value::Null, Value::Varchar)).collect();
+    let logical = value.logical_type();
+    let mut values = Vec::with_capacity(value.len());
+    for i in 0..value.len() {
+        let formatted =
+            brew_pgtypes::text_value(&value.value_at(i), logical, oid, &settings).map_err(Error::from)?;
+        values.push(formatted.map_or(Value::Null, Value::Varchar));
+    }
     Vector::from_values(LogicalType::Varchar, &values)
 }
 
 /// [`postgres_output`] on one value, which the folding of a constant and a call row by row reach.
 pub fn postgres_output_value(value: &Value, settings: &[Value]) -> Result<Value> {
-    let oid = settings.first().map_or(Ok(0), output_oid)?;
-    // The value has its own type, which a record, with no one brew type, and a `numeric` of a
-    // precision and a scale, a `DECIMAL` and not the `numeric` of the OID, need. Only a null takes
-    // the type of the OID.
+    use brew_pgtypes::{ByteaOutput, DateFormat, FixedZone, IntervalStyle, OutputSettings};
+    let [oid, digits, escape] = settings else {
+        return Err(Error::internal("__brew_pg_output takes the value and three settings"));
+    };
+    let oid = output_oid(oid)?;
     let ty = match value {
         Value::Null => brew_pgtypes::logical_type(oid).unwrap_or(LogicalType::Null),
         value => value.logical_type(),
     };
-    let vector = Vector::from_values(ty, std::slice::from_ref(value))?;
-    Ok(postgres_output(&vector, settings)?.value_at(0))
+    let zone = FixedZone::utc();
+    let output_settings = OutputSettings {
+        date_format: DateFormat::ISO_MDY,
+        interval_style: IntervalStyle::Postgres,
+        extra_float_digits: digits
+            .as_i64()
+            .and_then(|digits| i32::try_from(digits).ok())
+            .unwrap_or(1),
+        bytea_output: match escape {
+            Value::Boolean(true) => ByteaOutput::Escape,
+            _ => ByteaOutput::Hex,
+        },
+        time_zone: &zone,
+    };
+    let formatted =
+        brew_pgtypes::text_value(value, &ty, oid, &output_settings).map_err(Error::from)?;
+    Ok(formatted.map_or(Value::Null, Value::Varchar))
 }
 
 /// The OID argument of `__brew_pg_output`.

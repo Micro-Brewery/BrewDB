@@ -122,4 +122,3 @@ brew-logical-planner = brew-pgtypes
 brew-exec-vectorized = brew-catalog
 # Phase 6: dialect, server, and protocol decoupling.
 brew-functions = brew-pgtypes
-brew-pgtypes = brew-vector

@@ -15,7 +15,7 @@ pub struct TypeError {
 }
 
 impl TypeError {
-    pub(crate) fn new(sqlstate: SqlState, message: String) -> TypeError {
+    pub fn new(sqlstate: SqlState, message: String) -> TypeError {
         TypeError { sqlstate, message, detail: None, hint: None, context: None }
     }
 

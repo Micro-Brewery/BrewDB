@@ -15,13 +15,12 @@ use std::collections::{HashMap, HashSet};
 
 use brew_common::{LogicalType, Value};
 use brew_pgtypes::keywords::quote_identifier;
-use brew_pgtypes::{OutputSettings, format_type_with_typmod, oid, pg_type, text_values};
+use brew_pgtypes::{OutputSettings, format_type_with_typmod, oid, pg_type, text_value};
 use crate::plan::{
     AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr,
     CompareOp, ConjunctionExpr, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr,
     LambdaExpr, LambdaParamExpr, NodeRef, Plan, WindowExpr,
 };
-use brew_vector::Vector;
 
 /// The kernels the binder writes for a PostgreSQL operator whose rule differs from DuckDB's, and
 /// the operator each one is.
@@ -535,10 +534,7 @@ impl Deparse<'_> {
 
     /// The text of a value as its type's output function writes it.
     fn text(&self, value: &Value, ty: &LogicalType) -> Option<String> {
-        let vector = Vector::from_values(ty.clone(), std::slice::from_ref(value)).ok()?;
-        let texts = text_values(&vector, pg_type(ty).oid, self.settings).ok()?;
-        // flatten: one value whose text is `None` when it is `NULL`, not a column.
-        texts.into_iter().next().flatten()
+        text_value(value, ty, pg_type(ty).oid, self.settings).ok()?
     }
 }
 
