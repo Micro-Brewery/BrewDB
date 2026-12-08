@@ -1,4 +1,4 @@
-//! Transitional native_storage implementation; see README.md for removal owners.
+//! Catalog-level persisted storage helpers, maintenance indexing, and streamed load sink.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use brew_storage::persisted::{
 };
 use brew_vector::{Chunk, Data, Form, Selection, Vector};
 
-use crate::adapters::*;
+use super::{dropped, held_rows};
 use crate::database::*;
 
 pub(crate) use brew_storage::persisted::check_block_size;
@@ -324,7 +324,7 @@ pub(crate) fn rebind(
 ///
 /// A table the file holds with rows, which rows were appended to since, is extended rather than
 /// written again: its stripes stay where they are and only the rows since are written after them,
-/// see `brew_storage_native::Writer::extend`. Before this, one row inserted into a table of a hundred
+/// see [`brew_storage::persisted::PersistedDatabaseStore::begin_extend`]. Before this, one row inserted into a table of a hundred
 /// million made the next checkpoint write all hundred million again.
 ///
 /// It cannot when the file is not there, when nothing in the catalog is native yet, or when the two

@@ -1,5 +1,7 @@
 //! A statement parsed once and run many times, with values for its parameters.
 
+mod fast_path;
+
 use std::sync::{Arc, Mutex, PoisonError};
 
 use brew_logical_planner::bind::{Kept, Parameters};
@@ -1194,8 +1196,8 @@ impl Prepared {
     /// Parses `sql` and reads the parameters out of it.
     pub(crate) fn new(shared: Shared, sql: &str, cancel: Cancel) -> Result<Self> {
         let session = shared.session();
-        let statements = crate::adapters::query::parse_client_statements(&session, sql)?;
-        let names = crate::adapters::query::statement_parameters(&statements);
+        let statements = crate::query::parse_client_statements(&session, sql)?;
+        let names = crate::query::statement_parameters(&statements);
         let short = Short::of(&statements, session.semantics().identifier_compare());
         let numbered = numbered_one_to_n(&names);
         let sql = sql.to_string();

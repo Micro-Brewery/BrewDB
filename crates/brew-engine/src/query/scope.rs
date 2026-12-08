@@ -9,7 +9,7 @@ use brew_pipeline::{Budget, Execution};
 use brew_logical_planner::Plan;
 
 use crate::database::Shared;
-use crate::serial::Reads;
+use crate::txn::serial::Reads;
 
 /// No resource ownership lives here. Reads remain the connection's; cancellation retains the
 /// caller's flag. A retry or nested statement borrows this scope rather than resetting either.

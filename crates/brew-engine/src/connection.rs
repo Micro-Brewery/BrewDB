@@ -175,7 +175,7 @@ impl Connection {
     /// failed at its first row, and there is `None` when the statement failed before it ran.
     #[must_use]
     pub fn rows_before_error(&self) -> Option<QueryResult> {
-        crate::adapters::execution::rows_before_error()
+        crate::execution::rows_before_error()
     }
 
     /// Runs one query and returns every row it produced.

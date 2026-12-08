@@ -1,4 +1,4 @@
-//! Transitional transaction implementation; see README.md for removal owners.
+//! Connection transaction coordination: snapshots, conflict checking, commit, and retry.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
@@ -17,7 +17,7 @@ use crate::result::QueryResult;
 use crate::settings::Settings;
 use crate::txn::{self, Open, Registry};
 
-use crate::adapters::*;
+use crate::query::{parse_statements, single_statement};
 use crate::database::*;
 
 impl Shared {
@@ -343,7 +343,7 @@ impl Shared {
         self.conn.private.store(false, Ordering::Release);
         let mut committed = self.committed();
         let wrote = snapshot.written.keys().copied().collect::<Vec<_>>();
-        // A transaction that changed nothing is serializable at its snapshot, see `crate::serial`.
+        // A transaction that changed nothing is serializable at its snapshot, see `crate::txn::serial`.
         let reads = reads.filter(|_| mine.generation() != snapshot.base.generation());
         let merged = if commit {
             let workers = self.inner.pool.threads();
@@ -396,11 +396,11 @@ impl Shared {
 
 impl Shared {
     /// Fails the commit of a serializable transaction that read a row committed since its snapshot,
-    /// see [`crate::serial`]. `reads` is what it read, and nothing for a transaction that is not
+    /// see [`crate::txn::serial`]. `reads` is what it read, and nothing for a transaction that is not
     /// serializable. Called with the committed catalog held, so nothing commits in between.
     pub(crate) fn serialized(
         &self,
-        reads: Option<&[crate::serial::Read]>,
+        reads: Option<&[txn::serial::Read]>,
         snapshot: &txn::Snapshot,
         committed: &Catalog,
     ) -> Result<()> {
@@ -409,7 +409,7 @@ impl Shared {
             return Ok(());
         }
         let registry = self.registry();
-        crate::serial::check(reads, &snapshot.base, committed, |oid| {
+        txn::serial::check(reads, &snapshot.base, committed, |oid| {
             registry.changed_since(oid, snapshot.at)
         })
     }

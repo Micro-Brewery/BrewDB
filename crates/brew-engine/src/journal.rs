@@ -287,7 +287,7 @@ pub(crate) struct Journal {
     /// is. See [`Self::since`].
     window: Option<Window>,
     /// The checkpoint writing the file on a thread of its own, see `database::launch`.
-    pub(crate) flight: Option<crate::adapters::persistence::Flight>,
+    pub(crate) flight: Option<crate::persistence::Flight>,
 }
 
 /// Starts the log writer when it does not run. It syncs the lane every [`WRITER_DELAY`] while a

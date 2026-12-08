@@ -45,6 +45,9 @@ use brew_vector::{Chunk, Selection, Vector};
 
 use crate::journal::Change;
 
+mod coordinator;
+pub(crate) mod serial;
+
 /// A transaction `BEGIN` opened and nothing has closed yet.
 #[derive(Debug)]
 pub(crate) struct Open {

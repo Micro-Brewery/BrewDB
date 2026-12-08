@@ -1,4 +1,4 @@
-//! Transitional command implementation; see README.md for removal owners.
+//! Statement dispatch, DDL/DML execution, COPY, PRAGMA, and script execution.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -22,7 +22,18 @@ use crate::result::{Notice, QueryResult};
 use crate::txn::Open;
 use crate::{foreign, upsert};
 
-use crate::adapters::*;
+use crate::execution::{
+    Asked, Budget, Noted, Planning, Rows, Under, asked_for_mirrors, explained_codegen, explaining,
+    run,
+};
+use crate::persistence::{
+    NativeSink, Upkeep, appendable, attach_database, holds_a_file, index, numbered_rows, persist,
+    persist_main, replayable, seal, sketch, split, stored, vacuum_main, written_database,
+};
+use crate::query::{
+    kept, optimized, parse_client_statements, parse_statements, plain_parameters_for,
+    single_statement, timed,
+};
 use crate::database::*;
 use crate::session::*;
 

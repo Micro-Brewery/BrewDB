@@ -1,26 +1,26 @@
-//! Database instance ownership, sessions and engine coordination.
+//! Database instance ownership, sessions, query execution, transactions, and persistence.
 //!
 //! Database owns one resource set; session owns each connection's mutable state.
-//! Transitional services retain direct calls until their listed follow-up task replaces them.
 #![forbid(unsafe_code)]
 
-mod adapters;
+mod command;
 mod config;
 mod connection;
 mod database;
 mod dialects;
 mod embedding;
+mod execution;
 mod export;
 mod foreign;
 mod functions;
 mod journal;
 mod mirror;
 mod ordered;
+mod persistence;
 mod prepared;
 mod query;
 mod recluster;
 mod result;
-mod serial;
 mod session;
 mod settings;
 mod statements;
@@ -30,7 +30,7 @@ pub mod syntax;
 mod txn;
 mod upsert;
 
-pub use adapters::compiled_host::compiled_host;
+pub use execution::compiled_host::compiled_host;
 pub use brew_exec_compiled::Switches;
 
 /// Registers the process-wide default SQL dialect, external format inspector, and persisted

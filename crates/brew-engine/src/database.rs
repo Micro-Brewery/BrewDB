@@ -16,7 +16,10 @@ use crate::journal::Journal;
 use crate::settings::Settings;
 use crate::txn::Board;
 
-use crate::adapters::*;
+use crate::persistence::{
+    Upkeep, attached_files, persist, persist_main, recover_database, restore_catalog,
+};
+use crate::query::CachedNativeAggregate;
 use crate::session::*;
 
 /// The name that means no file, which is DuckDB's spelling and SQLite's before it.
@@ -619,7 +622,7 @@ mod tests {
     use brew_io::{Crash, Filesystem, Op, OpenMode, SimFilesystem};
 
     use super::Database;
-    use crate::adapters::persistence::publish;
+    use crate::persistence::publish;
 
     #[test]
     fn connection_handles_share_one_instance_without_sharing_new_session_state() {

@@ -154,7 +154,7 @@ fn build(
         ))?;
         database.execute("CHECKPOINT")?;
         drop(database);
-        crate::adapters::persistence::publish(&brew_io::RealFilesystem::new(), &temporary, mirror)
+        crate::persistence::publish(&brew_io::RealFilesystem::new(), &temporary, mirror)
             .map_err(|error| {
                 Error::io(format!("could not publish the mirror {}: {error}", mirror.display()))
             })

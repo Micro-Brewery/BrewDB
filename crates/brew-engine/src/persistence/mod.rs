@@ -1,4 +1,11 @@
-//! Transitional persistence implementation; see README.md for removal owners.
+//! Persisted database recovery, checkpointing, WAL replay, and ATTACH coordination.
+
+pub(crate) mod storage;
+pub(crate) use storage::{
+    NativeSink, appendable, appended, attached_files, check_block_size, holds_a_file, index,
+    marks, numbered_rows, option_flag, outweighs_dropped, rebind, same_views, seal, sketch, split,
+    stored, write_parts,
+};
 
 /// Persisted catalog recovery into the instance's catalog and page cache.
 pub(crate) fn restore_catalog(
@@ -55,7 +62,6 @@ use crate::config::Config;
 use crate::journal::{Change, Journal, Replayed};
 use crate::settings::{Settings, Visibility};
 
-use crate::adapters::*;
 use crate::database::*;
 
 /// Writes the whole catalog as a complete native snapshot and publishes it by rename.

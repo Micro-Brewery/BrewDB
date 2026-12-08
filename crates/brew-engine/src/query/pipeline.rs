@@ -1,4 +1,4 @@
-//! Transitional query implementation; see README.md for removal owners.
+//! Statement execution pipeline: SQL parsing, binding, optimization, caching, and mirroring.
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -16,7 +16,12 @@ use brew_logical_planner::Plan;
 use crate::result::QueryResult;
 use crate::settings::COMPILED_ENGINE;
 
-use crate::adapters::*;
+use crate::command::{mentions_pivot, names_prepared, several, writes_in_with};
+use crate::execution::{
+    Asked, Budget, Codegen, Noted, Planning, Rows, Under, aggregates_a_table, asked_for_mirrors,
+    built, columns_read_twice, compiled_host, explained_codegen, explaining, finish,
+    is_native_summary_aggregate, run, run_compiled, simple_cacheable,
+};
 use crate::database::*;
 use crate::session::*;
 
