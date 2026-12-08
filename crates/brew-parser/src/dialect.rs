@@ -135,6 +135,15 @@ pub trait SqlDialect: Debug + Send + Sync {
         self.parse(sql, mode)
     }
 
+    /// Parses PostgreSQL-dialect SQL through a compatibility fallback parser when a statement is
+    /// not yet directly lowered by `brew-parser-pg`.
+    ///
+    /// # Errors
+    /// Returns a parser error with dialect-appropriate message, SQLSTATE, and span.
+    fn parse_postgres_compat(&self, sql: &str, case: IdentifierCase) -> Result<ParseOutput> {
+        self.parse_with_case(sql, ParseMode::Strict, case)
+    }
+
     /// Parses SQL text into open [`SqlStatement`] trait objects with
     /// [`crate::statement::StatementProperties`].
     ///

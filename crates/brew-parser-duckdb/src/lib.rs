@@ -76,6 +76,11 @@ impl SqlDialect for DuckDbDialect {
         Ok(ParseOutput { ast, notices: Vec::new() })
     }
 
+    fn parse_postgres_compat(&self, sql: &str, case: IdentifierCase) -> Result<ParseOutput> {
+        let ast = parse_ast_postgres(sql, case)?;
+        Ok(ParseOutput { ast, notices: Vec::new() })
+    }
+
     fn split_statements(&self, script: &str) -> Result<Vec<StatementSpan>> {
         let tokens = tokenize(script)?;
         let mut spans = Vec::new();

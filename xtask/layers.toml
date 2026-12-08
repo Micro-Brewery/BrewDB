@@ -123,6 +123,5 @@ brew-exec-vectorized = brew-catalog
 brew-exec-compiled = brew-catalog, brew-logical-planner
 # Phase 6: dialect, server, and protocol decoupling.
 brew-functions = brew-pgtypes
-brew-parser-pg = brew-parser-duckdb
 brew-pgtypes = brew-vector
 brew-server = brew-pgwire
