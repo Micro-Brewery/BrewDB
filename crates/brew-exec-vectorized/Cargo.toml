@@ -22,11 +22,13 @@ brew-expr.workspace = true
 brew-functions.workspace = true
 brew-pipeline.workspace = true
 brew-storage.workspace = true
-brew-storage-native.workspace = true
 brew-formats.workspace = true
 brew-catalog.workspace = true
 brew-logical-planner.workspace = true
 brew-physical-planner.workspace = true
+
+[dev-dependencies]
+brew-storage-native.workspace = true
 
 [lints]
 workspace = true

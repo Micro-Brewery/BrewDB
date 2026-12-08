@@ -119,7 +119,7 @@ brew-protocol-pg = brew-functions
 # Phase 3: logical planner and binder decoupling.
 brew-logical-planner = brew-parser-duckdb, brew-pgtypes, brew-formats
 # Phase 4: vectorized and compiled execution decoupling.
-brew-exec-vectorized = brew-parser, brew-parser-duckdb, brew-storage-native, brew-formats, brew-catalog
+brew-exec-vectorized = brew-parser, brew-parser-duckdb, brew-formats, brew-catalog
 brew-exec-compiled = brew-catalog, brew-logical-planner
 # Phase 5: engine and embedding facade cleanup.
 brew-engine = brew-pgtypes

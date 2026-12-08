@@ -62,7 +62,7 @@ mod anchor;
 mod distinct;
 pub mod engine;
 mod free;
-pub mod graph_model;
+pub use brew_storage::graph_model;
 
 pub use brew_storage::persisted::{
     Constraints, FrequencyCodes, FrequencyOccurrences, FrequencyPrefix, GoneRows,

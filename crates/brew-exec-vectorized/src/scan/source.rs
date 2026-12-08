@@ -30,11 +30,11 @@ use brew_formats::{
 };
 use brew_functions::{FILE_ROW_NUMBER, TableFunction, series_length};
 use brew_functions::common::cast;
-use brew_storage_native::graph_model::{NO_PARENT, Rid, Rids};
+use brew_storage::graph_model::{NO_PARENT, Rid, Rids};
 use brew_functions::kernels::json::scan;
 use brew_functions::kernels::{Stepping, moment_steps, zoned_steps};
 use brew_common::metrics::Counters;
-use brew_storage_native::{Reader as NativeReader, RunProjectionPart, RunProjectionScan};
+use brew_storage::persisted::{PersistedTable, RunProjectionScanner};
 use brew_formats::parquet::{Bound, Op, Reader, Test, skips_with_nan};
 use brew_logical_planner::{
     CastExpr, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr,
@@ -193,19 +193,19 @@ impl GlobalSourceState for Frequencies {
 /// still apply projection, ordering, and limits.
 #[derive(Debug)]
 pub(crate) struct ProjectionDistinct<'a> {
-    reader: &'a NativeReader,
+    reader: &'a dyn PersistedTable,
     order: usize,
     covered: usize,
     schema: Schema,
     handout: Handout,
     partitions: AtomicUsize,
-    scanner: Mutex<Option<Arc<RunProjectionScan<'a>>>>,
+    scanner: Mutex<Option<Arc<dyn RunProjectionScanner>>>,
     output: Mutex<ProjectionOutput>,
 }
 
 #[derive(Debug, Default)]
 struct ProjectionOutput {
-    parts: Vec<Option<RunProjectionPart>>,
+    parts: Vec<Option<Box<dyn std::any::Any + Send>>>,
     finished: usize,
     chunks: Option<Vec<Chunk>>,
     next: usize,
@@ -213,7 +213,7 @@ struct ProjectionOutput {
 
 impl<'a> ProjectionDistinct<'a> {
     pub(crate) fn new(
-        reader: &'a NativeReader,
+        reader: &'a dyn PersistedTable,
         order: usize,
         covered: usize,
         schema: Schema,
@@ -265,7 +265,7 @@ impl GlobalSourceState for ProjectionDistinct<'_> {
     fn morsels(&self, threads: usize, _weight: usize) -> Option<usize> {
         // Smaller projections stay on one worker. Larger ones divide whole pages among the
         // workers already leased by the engine, without a private thread pool.
-        let rows = self.reader.table().rows();
+        let rows = self.reader.row_count();
         // One projection page cannot hold 524,288 covered codes, even at one byte per code.
         // This keeps the requested partition count at or below the stored page count.
         let partitions = threads.clamp(1, 8).min(rows.div_ceil(1 << 19).max(1));
@@ -279,12 +279,7 @@ impl GlobalSourceState for ProjectionDistinct<'_> {
         if held.chunks.is_none() && self.partitions.load(Ordering::Relaxed) == 1 {
             let rows = self
                 .reader
-                .grouped_distinct_run_projection_with_workers(
-                    self.order,
-                    self.covered,
-                    usize::MAX,
-                    1,
-                )?
+                .grouped_distinct_run_projection(self.order, self.covered, usize::MAX, 1)?
                 .ok_or_else(|| Error::internal("a selected covering projection disappeared"))?;
             held.chunks = Some(self.chunks(rows)?);
         }
@@ -296,11 +291,11 @@ impl GlobalSourceState for ProjectionDistinct<'_> {
                     .lock()
                     .map_err(|_| Error::internal("projection scanner lock poisoned"))?;
                 if slot.is_none() {
-                    *slot = Some(Arc::new(
-                        self.reader.run_projection_scan(self.order, self.covered)?.ok_or_else(
+                    *slot = Some(
+                        self.reader.open_run_projection(self.order, self.covered)?.ok_or_else(
                             || Error::internal("a selected covering projection disappeared"),
                         )?,
-                    ));
+                    );
                 }
                 Arc::clone(slot.as_ref().expect("projection scanner initialized"))
             };
@@ -311,7 +306,7 @@ impl GlobalSourceState for ProjectionDistinct<'_> {
                 morsel.advance(1);
                 return Ok(Progress::Done);
             }
-            let scanned = scanner.partition(part, partitions)?;
+            let scanned = scanner.scan_partition(part, partitions)?;
             held = self
                 .output
                 .lock()
@@ -331,7 +326,7 @@ impl GlobalSourceState for ProjectionDistinct<'_> {
                 .iter_mut()
                 .map(|part| part.take().expect("all parts finished"))
                 .collect::<Vec<_>>();
-            let rows = scanner.finish(parts, usize::MAX)?;
+            let rows = scanner.finish_partitions(parts, usize::MAX)?;
             held.chunks = Some(self.chunks(rows)?);
         }
         let chunks = held.chunks.as_ref().expect("projection output was initialized");
@@ -2779,33 +2774,15 @@ impl<'a> NativeScanCursor<'a> {
     /// that keep at most one row in [`SPARSE_READ`], which is where reading at the rows pays.
     fn valued_rows(&self) -> Vec<Rids> {
         let Some(pushed) = &self.pushed else { return Vec::new() };
-        let Some(reader) = self.table.rows().stored().and_then(brew_storage_native::native_reader) else { return Vec::new() };
+        let Some(reader) = self.table.rows().stored() else { return Vec::new() };
         let types = self.schema.types();
+        let threads = self.threads.load(Ordering::Relaxed);
         let mut out = Vec::new();
-        let rows = reader.table().rows();
         for one in &pushed.valued {
             let Some(column) = self.columns[one.input] else { continue };
-            let Ok(Some(dictionary)) = reader.global_dictionary(column) else { continue };
-            // A file written before the builder left these columns out still holds their rows.
-            if dictionary.len().saturating_mul(brew_storage_native::postings::FEWEST_ROWS_PER_VALUE) > rows
-            {
-                continue;
-            }
-            let Some(index) = reader.value_rows(column) else { continue };
-            if dictionary.len() != index.values()
-                || index
-                    .held(&[])
-                    .is_none_or(|whole| whole.saturating_mul(SPARSE_READ as u64) > index.rows())
-            {
-                continue;
-            }
-            let threads = self.threads.load(Ordering::Relaxed);
-            let Some(codes) = one.passing(&types, &dictionary, threads) else { continue };
-            let Some(held) = index.held(&codes) else { continue };
-            if held.saturating_mul(SPARSE_READ as u64) > index.rows() {
-                continue;
-            }
-            if let Ok(rows) = index.rows_of(reader, &codes) {
+            if let Some(rows) = reader.posting_rows_for(column, SPARSE_READ, &|dictionary| {
+                one.passing(&types, dictionary, threads)
+            }) {
                 out.push(rows);
             }
         }
@@ -6194,7 +6171,7 @@ mod tests {
         let kept: Vec<u64> = (2 * size + 5..2 * size + 15).chain([4 * size + 7]).collect();
         let sideways = Sideways::new();
         sideways.about(ColumnBinding::new(0, 0));
-        let rows = brew_storage_native::graph_model::Rids::from_sorted(5 * size, kept).expect("in order");
+        let rows = brew_storage::graph_model::Rids::from_sorted(5 * size, kept).expect("in order");
         sideways.found(Found::exactly(None, rows));
         let mut scan = scanning(&table, Vec::new());
         scan.sideways = Some(sideways);

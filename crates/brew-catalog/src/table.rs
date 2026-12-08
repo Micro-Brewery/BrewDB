@@ -267,6 +267,15 @@ impl Rows {
         }
     }
 
+    /// Returns a cloned handle to the underlying persisted table when this table is backed by one.
+    #[must_use]
+    pub fn stored_arc(&self) -> Option<Arc<dyn PersistedTable>> {
+        match self {
+            Self::Native(reader) => Some(Arc::clone(reader)),
+            Self::Memory(_) | Self::Grown(..) | Self::Masked(..) => None,
+        }
+    }
+
     /// How many stripes the committed file contributes, which the row groups are numbered after.
     ///
     /// The parts have the same split and are counted inline, because the reader is already in hand

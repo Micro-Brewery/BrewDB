@@ -242,44 +242,7 @@ pub(crate) fn each_part(
 ///
 /// A relationship's key is named by a number everywhere it is stored: the id of a key map or a link
 /// section, and the parent column in a link's binding. A key over one column is that column's index
-/// and always was. A key over two is this bit, with the two indexes packed under it, so the files
-/// written before there were two column keys read exactly as they did, and nothing that stores a
-/// key needs a second field for the rare key that has two columns. TPC-H has one of them,
-/// `partsupp(ps_partkey, ps_suppkey)`, which docs/specs/graph/02-the-data-model.md section 2.3 names.
-const PAIR: usize = 1 << 31;
-
-/// How many bits each column index of a [`pair`] gets, which is room for 32,768 columns.
-const PAIR_BITS: u32 = 15;
-
-/// The number that names a key over these columns, or `None` for a list this cannot name.
-///
-/// One column is its own index. Two are a pair. More than two, or an index too large to pack, is a
-/// key nothing is built for, which section 3.1 says is a slower query and never a wrong one.
-#[must_use]
-pub fn key_of(columns: &[usize]) -> Option<usize> {
-    let fits = |column: usize| column < 1 << PAIR_BITS;
-    match *columns {
-        [column] if column < PAIR => Some(column),
-        [first, second] if fits(first) && fits(second) => Some(PAIR | first << PAIR_BITS | second),
-        _ => None,
-    }
-}
-
-/// The two columns of a pair key, first then second.
-#[must_use]
-pub fn pair(first: usize, second: usize) -> Option<usize> {
-    key_of(&[first, second])
-}
-
-/// The columns a key number names, which [`key_of`] made.
-#[must_use]
-pub fn columns_of(key: usize) -> Vec<usize> {
-    if key & PAIR == 0 {
-        return vec![key];
-    }
-    let mask = (1 << PAIR_BITS) - 1;
-    vec![(key >> PAIR_BITS) & mask, key & mask]
-}
+pub use brew_storage::graph_model::{Edge, columns_of, key_of, pair};
 
 /// Two key values as one, with nothing lost.
 ///
@@ -658,23 +621,6 @@ pub fn shared_adjacency(child: &Reader, parent: &Reader, edge: &Edge) -> Option<
     once(&child.graph.adjacencies, binding_of(parent, edge), || {
         stored_adjacency(child, parent, edge)
     })
-}
-
-/// One relationship, with both sides resolved to a table and a column of it.
-///
-/// Names and not [`crate::graph_model::Relationship`], because by the time a build runs the caller has
-/// already turned a declaration's column names into positions against the catalog, and doing it
-/// again here would be a second place for the two to disagree.
-#[derive(Debug, Clone)]
-pub struct Edge {
-    /// The many side, which is where the link is stored.
-    pub child: String,
-    /// Which column of it holds the key.
-    pub child_column: usize,
-    /// The one side, which is where the key map is.
-    pub parent: String,
-    /// Which column of it holds the key.
-    pub parent_column: usize,
 }
 
 /// What building one forward link cost and what it bought.

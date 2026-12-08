@@ -17,6 +17,7 @@ use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Vector};
 
 use crate::engine::TableStorage;
+use crate::graph_model::{self, Adjacency, Degrees, Edge, KeyMap, Link, Rids, Span};
 use crate::zone::{Probe, Range};
 
 /// Section kind tag for sealed key-index runs (`BREWKI1\0`).
@@ -183,6 +184,28 @@ pub struct PatchedRows {
     pub slots: Vec<u32>,
     /// Every column of the new rows, one value for each of `slots` in the same order.
     pub columns: Vec<Vector>,
+}
+
+/// Parallel scanner over a covering run-projection section stored by a persisted table.
+pub trait RunProjectionScanner: Debug + Send + Sync {
+    /// Number of pages in the covering projection.
+    fn pages(&self) -> usize;
+
+    /// Scans one disjoint page partition on a worker thread.
+    ///
+    /// # Errors
+    /// Returns an error if reading or decoding the partition fails.
+    fn scan_partition(&self, part: usize, parts: usize) -> Result<Box<dyn Any + Send>>;
+
+    /// Merges scanned partitions in page order and returns `(group_key, distinct_count)` pairs.
+    ///
+    /// # Errors
+    /// Returns an error if partition verification or aggregation fails.
+    fn finish_partitions(
+        &self,
+        parts: Vec<Box<dyn Any + Send>>,
+        limit: usize,
+    ) -> Result<Vec<(i32, u64)>>;
 }
 
 /// One persisted view definition in storage metadata.
@@ -440,6 +463,143 @@ pub trait PersistedTable: Any + Debug + Send + Sync {
 
     /// Reads the full payload of a usable auxiliary section `(kind, id)`, if present.
     fn usable_section_payload(&self, kind: &[u8; 8], id: u64) -> Option<Vec<u8>>;
+
+    /// Whether a usable key map section exists for `column` (or packed pair).
+    fn holds_key_map(&self, _column: usize) -> bool {
+        false
+    }
+
+    /// Whether a usable identity-form key map section exists for `column`.
+    fn holds_identity_key_map(&self, _column: usize) -> bool {
+        false
+    }
+
+    /// Returns a shared decoded [`KeyMap`] for `column`, if present and usable.
+    fn shared_key_map(&self, _column: usize) -> Option<Arc<KeyMap>> {
+        None
+    }
+
+    /// Reads a freshly decoded [`KeyMap`] for `column`, if present and usable.
+    fn key_map(&self, _column: usize) -> Option<KeyMap> {
+        None
+    }
+
+    /// Returns `(form, bytes)` when a key map build for `column` was refused by budget.
+    fn refused_key_map(&self, _column: usize) -> Option<(graph_model::Form, u64)> {
+        None
+    }
+
+    /// Returns `(parent_table_name, parent_column)` if a stored forward link covers `column`.
+    fn link_parent(&self, _column: usize) -> Option<(String, usize)> {
+        None
+    }
+
+    /// Returns `(parent_table_name, parent_column)` if a stored adjacency section covers `column`.
+    fn adjacency_parent(&self, _column: usize) -> Option<(String, usize)> {
+        None
+    }
+
+    /// Returns stored degree statistics for `column`, if present.
+    fn stored_degrees(&self, _column: usize) -> Option<Degrees> {
+        None
+    }
+
+    /// Returns stored cross-table column spans recorded for `column`.
+    fn stored_spans(&self, _column: usize) -> Vec<Span> {
+        Vec::new()
+    }
+
+    /// Lists `(child_column, parent_table_name, parent_column)` for all stored relationships.
+    fn stored_relationships(&self) -> Vec<(usize, String, usize)> {
+        Vec::new()
+    }
+
+    /// Returns `(form, bytes)` when a link build for `column` was refused by budget.
+    fn refused_link(&self, _column: usize) -> Option<(graph_model::link::Form, u64)> {
+        None
+    }
+
+    /// Returns a shared decoded forward [`Link`] bound to `parent` along `edge`.
+    fn shared_link(&self, _parent: &dyn PersistedTable, _edge: &Edge) -> Option<Arc<Link>> {
+        None
+    }
+
+    /// Reads a decoded forward [`Link`] bound to `parent` along `edge`.
+    fn stored_link(&self, _parent: &dyn PersistedTable, _edge: &Edge) -> Option<Link> {
+        None
+    }
+
+    /// Returns a shared decoded [`Adjacency`] index bound to `parent` along `edge`.
+    fn shared_adjacency(
+        &self,
+        _parent: &dyn PersistedTable,
+        _edge: &Edge,
+    ) -> Option<Arc<Adjacency>> {
+        None
+    }
+
+    /// Returns stored link header counts bound to `parent` along `edge`.
+    fn stored_link_counts(
+        &self,
+        _parent: &dyn PersistedTable,
+        _edge: &Edge,
+    ) -> Option<graph_model::Counts> {
+        None
+    }
+
+    /// Returns measured `(children, matched_children)` counts bound to `parent` along `edge`.
+    fn measured_link_counts(
+        &self,
+        _parent: &dyn PersistedTable,
+        _edge: &Edge,
+    ) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Whether a covering run projection exists for `(order_column, group_column)`.
+    ///
+    /// # Errors
+    /// Returns an error if probing projection metadata fails.
+    fn has_run_projection(&self, _order_column: usize, _group_column: usize) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Evaluates grouped distinct counts from a covering run projection using `workers` threads.
+    ///
+    /// # Errors
+    /// Returns an error if scanning the projection fails.
+    fn grouped_distinct_run_projection(
+        &self,
+        _order_column: usize,
+        _group_column: usize,
+        _limit: usize,
+        _workers: usize,
+    ) -> Result<Option<Vec<(i32, u64)>>> {
+        Ok(None)
+    }
+
+    /// Opens a parallel covering run-projection scanner for `(order_column, group_column)`.
+    ///
+    /// # Errors
+    /// Returns an error if opening the projection fails.
+    fn open_run_projection(
+        &self,
+        _order_column: usize,
+        _group_column: usize,
+    ) -> Result<Option<Arc<dyn RunProjectionScanner>>> {
+        Ok(None)
+    }
+
+    /// Resolves exact matching row IDs from a per-value posting index on `column` when the
+    /// matching rows are sparser than `1 / sparse_ratio`.
+    fn posting_rows_for(
+        &self,
+        _column: usize,
+        _sparse_ratio: usize,
+        _match_codes: &dyn Fn(&Arc<Vector>) -> Option<Vec<u32>>,
+    ) -> Option<Rids> {
+        None
+    }
 }
 
 impl dyn PersistedTable {

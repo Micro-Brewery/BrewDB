@@ -17,6 +17,7 @@ pub mod deletes;
 pub mod engine;
 pub mod freezer;
 pub mod grams;
+pub mod graph_model;
 pub mod graveyard;
 pub mod horizon;
 pub mod hot;
