@@ -1,5 +1,5 @@
 //! Unified external format readers, writers, and interchange types (Parquet, CSV, Arrow)
-//! behind [`brew_expr::table_function::TableFunction`] and [`brew_storage::engine::CopyFormat`].
+//! behind [`brew_storage::table_function::TableFunction`] and [`brew_storage::engine::CopyFormat`].
 
 #![forbid(unsafe_code)]
 

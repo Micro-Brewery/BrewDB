@@ -22,6 +22,7 @@ brew-parser-duckdb.workspace = true
 brew-logical-planner.workspace = true
 brew-exec-compiled.workspace = true
 brew-vector.workspace = true
+brew-storage.workspace = true
 brew-storage-native.workspace = true
 brew-formats.workspace = true
 
@@ -38,7 +39,6 @@ brew-formats.workspace = true
 brew-functions.workspace = true
 brew-storage-native.workspace = true
 brew-io.workspace = true
-brew-storage.workspace = true
 
 [lints]
 workspace = true

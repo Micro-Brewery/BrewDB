@@ -53,7 +53,7 @@ impl Shared {
     pub(crate) fn function_view(&self) -> brew_expr::function::FunctionView {
         self.inner.functions.lock().unwrap_or_else(PoisonError::into_inner).view()
     }
-    pub(crate) fn table_function_view(&self) -> brew_expr::table_function::TableFunctionView {
+    pub(crate) fn table_function_view(&self) -> brew_storage::table_function::TableFunctionView {
         self.inner.table_functions.snapshot()
     }
     pub(crate) fn bind_sql_statement(
@@ -105,7 +105,7 @@ impl Shared {
 #[derive(Debug)]
 pub(crate) struct Inner {
     pub(crate) functions: Mutex<brew_expr::function::FunctionRegistry>,
-    pub(crate) table_functions: brew_expr::table_function::TableFunctionRegistry,
+    pub(crate) table_functions: brew_storage::table_function::TableFunctionRegistry,
     #[allow(dead_code)]
     pub(crate) copy_formats: brew_formats::CopyFormatRegistry,
     /// What every statement reads, under a lock whose readers write no line another thread does,
@@ -270,7 +270,7 @@ impl Database {
     /// Register a table function (including any declared aliases) on this database instance.
     pub fn register_table_function(
         &self,
-        function: Arc<dyn brew_expr::table_function::TableFunction>,
+        function: Arc<dyn brew_storage::table_function::TableFunction>,
     ) {
         self.shared.inner.table_functions.register(function);
         self.shared.inner.settings_revision.fetch_add(1, Ordering::Relaxed);
@@ -278,7 +278,7 @@ impl Database {
 
     /// Capture an immutable, lock-free snapshot of all registered table functions.
     #[must_use]
-    pub fn table_functions(&self) -> brew_expr::table_function::TableFunctionView {
+    pub fn table_functions(&self) -> brew_storage::table_function::TableFunctionView {
         self.shared.table_function_view()
     }
 
@@ -1471,7 +1471,7 @@ mod tests {
     fn catalog_snapshot_manager_exposes_memory_and_native_table_storage() {
         use brew_catalog::entry::EntryKind;
         use brew_common::Value;
-        use brew_expr::datasource::{ScanHints, ScanRequest, SourceStatus};
+        use brew_storage::datasource::{ScanHints, ScanRequest, SourceStatus};
         use brew_storage::engine::{ExactAggregateOp, TxnContext, TxnId};
         use brew_vector::Chunk;
 

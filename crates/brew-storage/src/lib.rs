@@ -1,6 +1,6 @@
 //! Blocks, row groups, column chunks, statistics and the buffer manager.
 //!
-//! Rank 3 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
+//! Rank 2 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
 //!
 //! This crate is allowed `unsafe`, per `docs/specs/16-testing.md` section 16.7. Every block carries
 //! the invariant that makes it sound, and the lint in the workspace manifest is what turns that
@@ -12,6 +12,7 @@
 
 pub mod arena;
 pub mod count;
+pub mod datasource;
 pub mod deletes;
 pub mod engine;
 pub mod freezer;
@@ -30,11 +31,13 @@ pub mod round;
 pub mod sieve;
 pub mod stats;
 pub mod stripes;
+pub mod table_function;
 pub mod tally;
 pub mod temper;
 pub mod txn;
 pub mod undo;
 pub mod zone;
+pub mod zones;
 
 pub use count::{Counting, Counts, Partial};
 pub use deletes::{DeleteVector, Refusal, Write};

@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use brew_common::Result;
 use brew_expr::function::{FunctionRegistry, FunctionView};
-use brew_expr::table_function::{TableFunctionRegistry, TableFunctionView};
+use brew_storage::table_function::{TableFunctionRegistry, TableFunctionView};
 
 use crate::table_functions::{
     DuckdbFunctionsTableFunction, DuckdbKeywordsTableFunction, DuckdbTypesTableFunction,
@@ -51,7 +51,7 @@ pub fn builtin_function_view() -> Result<FunctionView> {
     FunctionView::builtin(&BUILTIN, register_all_functions)
 }
 
-/// Registers all pure in-memory built-in [`brew_expr::table_function::TableFunction`]
+/// Registers all pure in-memory built-in [`brew_storage::table_function::TableFunction`]
 /// implementations (`range`, `generate_series`, `duckdb_keywords`, `duckdb_functions`,
 /// `duckdb_types`) into `registry`.
 ///

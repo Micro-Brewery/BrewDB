@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use brew_common::Stat;
-use brew_expr::datasource::TableStatistics;
+use brew_storage::datasource::TableStatistics;
 
 pub use crate::optimizer::pass::{
     Context as OptimizeContext, OptimizerPipeline, Pass as OptimizerRule,

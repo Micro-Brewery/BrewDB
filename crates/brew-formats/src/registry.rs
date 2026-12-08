@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use brew_common::{Error, Field, LogicalType, Provenance, Result, Stat, Value};
-use brew_expr::datasource::{
+use brew_storage::datasource::{
     DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
     SourceStatus, TableStatistics,
 };
-use brew_expr::table_function::{
+use brew_storage::table_function::{
     TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
 };
 use brew_functions::common::cast::cast_value;

@@ -134,7 +134,7 @@ impl CompiledLowerer {
 mod tests {
     use brew_common::{Field, LogicalType, Result};
     use brew_expr::ExprArena;
-    use brew_expr::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
+    use brew_storage::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
     use brew_logical_planner::Plan;
     use brew_physical_planner::{
         DataSourceScan, Operator, PhysicalPlan, SourceBinding, SourceId, SourceResolver,

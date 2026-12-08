@@ -54,6 +54,7 @@ use brew_common::bounds::{
 use brew_common::stat::{Direction, Provenance};
 use brew_common::{ColumnFacts, LogicalType, Stat, Value};
 use brew_storage::Probe;
+use brew_storage::zones::{SampledZones, VectorPredicate};
 
 use crate::{Bucket, Reader};
 
@@ -63,15 +64,56 @@ use crate::{Bucket, Reader};
 /// cloning one shares the caches it has already filled, where copying the bounds out would be every
 /// stripe of every column of the table per statement bound.
 #[derive(Debug, Clone)]
+struct StripesSampler {
+    reader: Reader,
+}
+
+impl SampledZones for StripesSampler {
+    fn matching_with(
+        &self,
+        column: usize,
+        function: &str,
+        pattern: &str,
+        eval: VectorPredicate<'_>,
+    ) -> Option<f64> {
+        self.reader.matched_with(column, function, pattern, eval)
+    }
+
+    fn counted_with(
+        &self,
+        column: usize,
+        branches: &[(&str, &str)],
+        evals: &[VectorPredicate<'_>],
+    ) -> Option<u64> {
+        self.reader.counted_with(column, branches, evals)
+    }
+
+    fn picked_with(
+        &self,
+        column: usize,
+        function: &str,
+        pattern: &str,
+        key: usize,
+        most: usize,
+        eval: VectorPredicate<'_>,
+    ) -> Option<Vec<Bound>> {
+        let values = self.reader.picked_with(column, function, pattern, key, most, eval)?;
+        values.iter().map(Bound::of_value).collect()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Stripes {
     reader: Reader,
+    sampler: Arc<dyn SampledZones>,
 }
 
 impl Stripes {
     /// The bounds of a table somebody has open.
     #[must_use]
     pub fn new(reader: Reader) -> Self {
-        Self { reader }
+        let sampler: Arc<dyn SampledZones> = Arc::new(StripesSampler { reader: reader.clone() });
+        Self { reader, sampler }
     }
 }
 
@@ -137,24 +179,8 @@ impl Zones for Stripes {
             || crate::graph::adjacency_parent(&self.reader, column).is_some()
     }
 
-    fn matching(&self, column: usize, function: &str, pattern: &str) -> Option<f64> {
-        self.reader.matched(column, function, pattern)
-    }
-
-    fn counted(&self, column: usize, branches: &[(&str, &str)]) -> Option<u64> {
-        self.reader.counted(column, branches)
-    }
-
-    fn picked(
-        &self,
-        column: usize,
-        function: &str,
-        pattern: &str,
-        key: usize,
-        most: usize,
-    ) -> Option<Vec<Bound>> {
-        let values = self.reader.picked(column, function, pattern, key, most)?;
-        values.iter().map(Bound::of_value).collect()
+    fn sampler(&self) -> Option<&dyn std::any::Any> {
+        Some(&self.sampler)
     }
 
     fn holding(&self, column: usize, values: &[Bound]) -> Option<f64> {

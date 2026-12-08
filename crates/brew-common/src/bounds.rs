@@ -515,6 +515,13 @@ pub trait Zones: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /// Optional type-erased sampling hook for callers that supply a vectorized predicate
+    /// evaluator (such as `brew_storage::zones::SampledZones`), decoupling storage implementations
+    /// from SQL function crates.
+    fn sampler(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     /// The share of the column's rows `function` keeps, one of the `LIKE` family by its resolved
     /// name, `=` or one of `<`, `<=`, `>` and `>=`, called with the column and the constant
     /// `pattern`, measured on a sample of the rows.

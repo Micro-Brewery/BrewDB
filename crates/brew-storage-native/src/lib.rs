@@ -48,9 +48,9 @@ use brew_common::{
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::encoding::{bitpack, chooser, integer, string};
 use brew_io::{Filesystem, Mapped, OpenMode, RealFilesystem};
-use brew_functions::kernels::Recipe;
 use brew_common::metrics::{LoadProfile, Stage};
 use brew_storage::sieve::Sieve;
+use brew_storage::zones::VectorPredicate;
 use brew_storage::{Probe, Range};
 use brew_vector::string::StringColumn;
 use brew_vector::validity::{Live, Validity};
@@ -7671,7 +7671,12 @@ fn read_index_span<F: Positional + ?Sized>(
 /// is kept by none of them. The orderings are here because a range over a string is the condition
 /// the bounds cannot read: two strings have no distance between them, so `mi_idx.info > '5.0'` in
 /// JOB was charged the constant fifth until something counted it.
-fn passing(values: &Vector, function: &str, pattern: &str, recipe: &Recipe) -> Option<Vec<bool>> {
+fn passing(
+    values: &Vector,
+    function: &str,
+    pattern: &str,
+    eval: VectorPredicate<'_>,
+) -> Option<Vec<bool>> {
     let wanted = |order: Ordering| match function {
         "=" => Some(order == Ordering::Equal),
         "<" => Some(order == Ordering::Less),
@@ -7690,12 +7695,7 @@ fn passing(values: &Vector, function: &str, pattern: &str, recipe: &Recipe) -> O
                 .collect(),
         );
     }
-    let pattern =
-        Vector::constant(LogicalType::Varchar, Value::Varchar(pattern.into()), values.len());
-    let passed =
-        brew_functions::kernels::call_prepared(recipe, &[values, &pattern], &LogicalType::Boolean, None)
-            .ok()?;
-    Some((0..passed.len()).map(|row| passed.value_at(row) == Value::Boolean(true)).collect())
+    eval(values)
 }
 
 /// How many distinct values of a sample [`passing_coded`] hands the kernel at a time.
@@ -7718,7 +7718,7 @@ fn passing_coded(
     dictionary: &Arc<Vector>,
     function: &str,
     pattern: &str,
-    recipe: &Recipe,
+    eval: VectorPredicate<'_>,
 ) -> Option<usize> {
     let mut held: Vec<u32> = (0..values.len())
         .filter(|&row| !values.is_null_at(row))
@@ -7738,7 +7738,7 @@ fn passing_coded(
     let mut kept = 0;
     for (run, weights) in distinct.chunks(SAMPLE_RUN).zip(weights.chunks(SAMPLE_RUN)) {
         let run = Vector::stable_dictionary(run.to_vec(), Arc::clone(dictionary)).ok()?;
-        let passed = passing(&run, function, pattern, recipe)?;
+        let passed = passing(&run, function, pattern, eval)?;
         kept += passed
             .iter()
             .zip(weights)
@@ -8592,7 +8592,13 @@ impl Reader {
     /// it. Once over all of them decides a block whole the first time a row lands in it, and a
     /// block whose stored signature rules the pattern out is not decoded at all.
     #[must_use]
-    pub fn matched(&self, column: usize, function: &str, pattern: &str) -> Option<f64> {
+    pub fn matched_with(
+        &self,
+        column: usize,
+        function: &str,
+        pattern: &str,
+        eval: VectorPredicate<'_>,
+    ) -> Option<f64> {
         let key = (column, function.to_owned(), pattern.to_owned());
         if let Some(&share) = self.matched.lock().ok()?.get(&key) {
             return Some(share);
@@ -8615,15 +8621,14 @@ impl Reader {
             Some(laid) => slice::from_ref(laid),
             None => pieces.as_slice(),
         };
-        let recipe = Recipe::new(function, &[None, Some(Value::Varchar(pattern.into()))]);
         let (mut rows, mut kept) = (0_usize, 0_usize);
         for piece in runs {
             rows += piece.len();
             kept += match piece.stable_dictionary_parts() {
                 Some((codes, dictionary)) => {
-                    passing_coded(piece, codes, dictionary, function, pattern, &recipe)?
+                    passing_coded(piece, codes, dictionary, function, pattern, eval)?
                 }
-                None => passing(piece, function, pattern, &recipe)?
+                None => passing(piece, function, pattern, eval)?
                     .iter()
                     .filter(|&&passed| passed)
                     .count(),
@@ -8673,7 +8678,12 @@ impl Reader {
     /// a condition over whole. `None` for a larger table and for a column that is not a string.
     /// Kept for as long as the reader is, as [`Self::matched`] keeps its shares.
     #[must_use]
-    pub fn counted(&self, column: usize, branches: &[(&str, &str)]) -> Option<u64> {
+    pub fn counted_with(
+        &self,
+        column: usize,
+        branches: &[(&str, &str)],
+        evals: &[VectorPredicate<'_>],
+    ) -> Option<u64> {
         let key = (column, "every".to_owned(), format!("{branches:?}"));
         if let Some(&count) = self.matched.lock().ok()?.get(&key) {
             #[expect(clippy::cast_possible_truncation, reason = "a count stored as an f64")]
@@ -8681,22 +8691,20 @@ impl Reader {
             return Some(count as u64);
         }
         let field = self.table.fields.get(column)?;
-        if field.ty != LogicalType::Varchar || branches.is_empty() || self.parts() > PICKED_PARTS {
+        if field.ty != LogicalType::Varchar
+            || branches.is_empty()
+            || branches.len() != evals.len()
+            || self.parts() > PICKED_PARTS
+        {
             return None;
         }
-        let recipes: Vec<Recipe> = branches
-            .iter()
-            .map(|&(function, pattern)| {
-                Recipe::new(function, &[None, Some(Value::Varchar(pattern.into()))])
-            })
-            .collect();
         let mut kept = 0_u64;
         for part in 0..self.parts() {
             let chunk = self.read_sparse(part, &[column]).ok()?;
             let values = chunk.column(0).ok()?;
             let mut held = vec![false; values.len()];
-            for (&(function, pattern), recipe) in branches.iter().zip(&recipes) {
-                let passed = passing(values, function, pattern, recipe)?;
+            for (&(function, pattern), &eval) in branches.iter().zip(evals) {
+                let passed = passing(values, function, pattern, eval)?;
                 for (held, passed) in held.iter_mut().zip(passed) {
                     *held |= passed;
                 }
@@ -8708,7 +8716,7 @@ impl Reader {
         Some(kept)
     }
 
-    /// The values of `key` in every row of the table `function` keeps, run as [`Self::matched`]
+    /// The values of `key` in every row of the table `function` keeps, run as [`Self::matched_with`]
     /// runs it, when the table has no more than `PICKED_PARTS` parts and the rows kept are no more
     /// than `most`.
     ///
@@ -8718,13 +8726,14 @@ impl Reader {
     /// per condition per open table. `None` for a larger table, for a condition that keeps more,
     /// and for a column that is not a string.
     #[must_use]
-    pub fn picked(
+    pub fn picked_with(
         &self,
         column: usize,
         function: &str,
         pattern: &str,
         key: usize,
         most: usize,
+        eval: VectorPredicate<'_>,
     ) -> Option<Vec<Value>> {
         let cached = (column, function.to_owned(), pattern.to_owned(), key);
         if let Some(values) = self.picked.lock().ok()?.get(&cached) {
@@ -8737,14 +8746,13 @@ impl Reader {
         {
             return None;
         }
-        let recipe = Recipe::new(function, &[None, Some(Value::Varchar(pattern.into()))]);
         let mut kept = Vec::new();
         let mut whole = true;
         for part in 0..self.parts() {
             let chunk = self.read_sparse(part, &[column, key]).ok()?;
             let values = chunk.column(0).ok()?;
             let keys = chunk.column(1).ok()?;
-            let passed = passing(values, function, pattern, &recipe)?;
+            let passed = passing(values, function, pattern, eval)?;
             kept.extend(
                 passed
                     .iter()
@@ -17529,21 +17537,53 @@ mod tests {
         writer.finish().expect("commit");
         let reader = Reader::open(&path).expect("reopen from disk");
         let stripes = Stripes::new(reader);
+        let sampled =
+            brew_storage::zones::as_sampled(&stripes).expect("native stripes expose sampler");
         let column = stripes.column("w").expect("the file has that column");
-        let share = stripes.matching(column, "~~", "a%").expect("a pattern is sampled");
+        let eval_fn = |function: &str, pattern: &str| {
+            let pat = Value::Varchar(pattern.to_owned());
+            let recipe =
+                brew_functions::kernels::Recipe::new(function, &[None, Some(pat.clone())]);
+            move |values: &Vector| {
+                let pat_vec = Vector::constant(LogicalType::Varchar, pat.clone(), values.len());
+                let passed = brew_functions::kernels::call_prepared(
+                    &recipe,
+                    &[values, &pat_vec],
+                    &LogicalType::Boolean,
+                    None,
+                )
+                .ok()?;
+                Some(
+                    (0..passed.len())
+                        .map(|row| passed.value_at(row) == Value::Boolean(true))
+                        .collect(),
+                )
+            }
+        };
+        let share = sampled
+            .matching_with(column, "~~", "a%", &eval_fn("~~", "a%"))
+            .expect("a pattern is sampled");
         assert!((share - 0.25).abs() < 1e-9, "{share}");
-        let share = stripes.matching(column, "!~~", "a%").expect("so is its negation");
+        let share = sampled
+            .matching_with(column, "!~~", "a%", &eval_fn("!~~", "a%"))
+            .expect("so is its negation");
         assert!((share - 0.75).abs() < 1e-9, "{share}");
-        let share = stripes.matching(column, "=", "k7").expect("an equality is sampled");
+        let share = sampled
+            .matching_with(column, "=", "k7", &eval_fn("=", "k7"))
+            .expect("an equality is sampled");
         assert!((share - 1.0 / 400.0).abs() < 1e-9, "{share}");
         // Nothing matched is half a row of the sample, never nothing.
-        let share = stripes.matching(column, "=", "zz").expect("a miss is still a share");
+        let share = sampled
+            .matching_with(column, "=", "zz", &eval_fn("=", "zz"))
+            .expect("a miss is still a share");
         assert!((share - 0.5 / 400.0).abs() < 1e-9, "{share}");
         // A range over strings is counted the same way, which is `mi_idx.info > '5.0'` in JOB.
         for (function, constant, wanted) in
             [(">=", "b", 0.75), ("<", "b", 0.25), (">", "c", 0.5), ("<=", "a", 0.5 / 400.0)]
         {
-            let share = stripes.matching(column, function, constant).expect("a range is sampled");
+            let share = sampled
+                .matching_with(column, function, constant, &eval_fn(function, constant))
+                .expect("a range is sampled");
             assert!((share - wanted).abs() < 1e-9, "{function} {constant}: {share}");
         }
         fs::remove_file(&path).expect("clean up");

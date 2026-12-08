@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Field, LogicalType, Result, Session, Span, Value};
-use brew_expr::datasource::{
+use brew_storage::datasource::{
     DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
     SourceStatus,
 };
-use brew_expr::table_function::{
+use brew_storage::table_function::{
     TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
 };
 use brew_expr::{ExprAccess, ExprArena, ExprRef, Expression};

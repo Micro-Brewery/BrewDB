@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use brew_common::{Error, Field, LogicalType, Provenance, Result, Stat, Value};
-use brew_expr::datasource::{
+use brew_storage::datasource::{
     DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
     SourceStatus, TableStatistics,
 };
-use brew_expr::table_function::{TableFunction, TableFunctionArgs, TableFunctionBindData};
+use brew_storage::table_function::{TableFunction, TableFunctionArgs, TableFunctionBindData};
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
 use crate::common::series::series_length;

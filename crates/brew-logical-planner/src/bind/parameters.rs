@@ -40,7 +40,7 @@ pub struct Parameters {
 pub(crate) struct BindingContext<'a> {
     pub(crate) parameters: &'a Parameters,
     pub(crate) functions: brew_expr::function::FunctionView,
-    pub(crate) table_functions: brew_expr::table_function::TableFunctionView,
+    pub(crate) table_functions: brew_storage::table_function::TableFunctionView,
     pub(crate) expr_dispatcher: &'a ExprBinderDispatcher,
 }
 impl<'a> BindingContext<'a> {
@@ -58,7 +58,7 @@ impl<'a> BindingContext<'a> {
     pub(crate) fn with_tables(
         parameters: &'a Parameters,
         functions: impl Into<brew_expr::function::FunctionView>,
-        table_functions: brew_expr::table_function::TableFunctionView,
+        table_functions: brew_storage::table_function::TableFunctionView,
     ) -> Self {
         Self {
             parameters,

@@ -21,6 +21,7 @@ brew-parser-duckdb.workspace = true
 brew-pgtypes.workspace = true
 brew-expr.workspace = true
 brew-functions.workspace = true
+brew-storage.workspace = true
 brew-catalog.workspace = true
 brew-formats.workspace = true
 

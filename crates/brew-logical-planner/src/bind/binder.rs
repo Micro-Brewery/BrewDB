@@ -431,7 +431,7 @@ pub(crate) struct Binder<'a> {
     pub(crate) parameters: &'a Parameters,
     pub(crate) functions: Option<brew_expr::function::FunctionView>,
     #[allow(dead_code)]
-    pub(crate) table_functions: brew_expr::table_function::TableFunctionView,
+    pub(crate) table_functions: brew_storage::table_function::TableFunctionView,
     /// Open `TypeId`-indexed dispatcher binding each [`brew_parser::ParsedExpression`].
     pub(crate) expr_dispatcher: &'a crate::bind::expr_dispatcher::ExprBinderDispatcher,
     /// What the settings are now, which is what `current_setting()` folds to.

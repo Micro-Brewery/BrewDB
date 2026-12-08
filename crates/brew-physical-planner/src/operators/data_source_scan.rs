@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
-use brew_expr::datasource::DataSource;
+use brew_storage::datasource::DataSource;
 use brew_expr::{ColumnBinding, ExprRef};
 
 use crate::{Boundedness, OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};

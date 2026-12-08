@@ -1,17 +1,16 @@
 //! DataSource and TableStatistics contracts shared across storage, formats, planning, and execution.
 //!
-//! Living at rank 2 inside `brew-expr` guarantees that `brew-storage`, `brew-storage-native`,
-//! `brew-formats`, `brew-catalog`, `brew-exec`, and `brew-qc` can all speak the exact same
-//! scan and statistics abstractions without circular dependencies.
+//! Living at rank 2 inside `brew-storage` guarantees that `brew-pipeline`, `brew-functions`,
+//! `brew-storage-native`, `brew-formats`, `brew-catalog`, `brew-logical-planner`,
+//! `brew-physical-planner`, and both execution backends all speak the exact same scan and
+//! statistics abstractions without circular dependencies.
 
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use brew_common::bounds::{Frequencies, Zones};
+use brew_common::bounds::{Frequencies, Test, Zones};
 use brew_common::{ColumnFacts, Field, Result, Stat, Value};
 use brew_vector::Chunk;
-
-use crate::ExprRef;
 
 /// Statistics summary for a single column.
 #[derive(Debug, Clone, Default)]
@@ -78,8 +77,8 @@ pub struct ScanCapabilities {
 pub struct ScanRequest {
     /// Projected column positions in output order. Empty means all columns or count-only scan.
     pub columns: Vec<usize>,
-    /// Filter expression roots pushed down into the scan.
-    pub filters: Vec<ExprRef>,
+    /// Storage-level range/equality predicate tests pushed down into the scan for pruning.
+    pub filters: Vec<Test>,
     /// Optional row limit hint.
     pub limit: Option<u64>,
     /// Whether the scan must emit row identifiers for late materialization or DML.

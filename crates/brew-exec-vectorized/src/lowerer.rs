@@ -176,7 +176,7 @@ mod tests {
     use std::sync::Mutex;
 
     use brew_common::{Cancel, Field, LogicalType, Memory, Value};
-    use brew_expr::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
+    use brew_storage::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
     use brew_expr::ExprArena;
     use brew_physical_planner::{DataSourceScan, Operator, PhysicalPlan};
     use brew_pipeline::meta::GlobalSinkState;

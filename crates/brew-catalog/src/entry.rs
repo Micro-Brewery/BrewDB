@@ -730,7 +730,7 @@ impl CatalogStore for CatalogHandle {
 #[cfg(test)]
 mod tests {
     use brew_common::{LogicalType, Value};
-    use brew_expr::datasource::{ScanHints, ScanRequest, SourceStatus};
+    use brew_storage::datasource::{ScanHints, ScanRequest, SourceStatus};
     use brew_storage::engine::TxnId;
     use brew_vector::{Chunk, Vector};
 

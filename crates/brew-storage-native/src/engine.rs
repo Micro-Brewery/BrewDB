@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use brew_common::bounds::{Bound, Frequencies, Zones};
 use brew_common::{Clustering, ColumnFacts, Error, Field, Provenance, Result, Stat, Value};
-use brew_expr::datasource::{
+use brew_storage::datasource::{
     ColumnStatistics, DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints,
     ScanRequest, SourceStatus, TableStatistics,
 };

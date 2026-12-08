@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use brew_catalog::Catalog;
 use brew_common::{Error, Result, Session};
 use brew_expr::function::FunctionView;
-use brew_expr::table_function::TableFunctionView;
+use brew_storage::table_function::TableFunctionView;
 use brew_parser::ast::{self, Ast};
 use brew_parser::dialect::{ParseMode, SqlDialect};
 use brew_parser::statement::{ScopedStatementDispatcher, SqlStatement};

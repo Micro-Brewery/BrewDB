@@ -1,6 +1,6 @@
 [package]
 name = "brew-formats"
-description = "External file formats (Parquet, CSV, Arrow) implementing brew-expr TableFunction and brew-storage CopyFormat contracts."
+description = "External file formats (Parquet, CSV, Arrow) implementing brew-storage TableFunction, DataSource, and CopyFormat contracts."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,7 +16,6 @@ readme.workspace = true
 brew-common.workspace = true
 brew-io.workspace = true
 brew-vector.workspace = true
-brew-expr.workspace = true
 brew-functions.workspace = true
 brew-storage.workspace = true
 

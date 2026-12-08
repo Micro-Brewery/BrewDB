@@ -25,12 +25,13 @@ brew-pgtypes = 2
 brew-parser-duckdb = 2
 brew-parser-pg = 3
 brew-expr = 2
+# Unified storage contracts (DataSource, TableFunction, CopyFormat, StorageEngine), in-memory
+# storage, MVCC WAL, key indexes, and column synopses.
+brew-storage = 2
 # Unified scalar, nested, aggregate, window, regex, and metadata function library.
 brew-functions = 3
 # Pure morsel-driven pipeline execution runtime and state contracts, decoupled from concrete operators.
 brew-pipeline = 3
-# Unified storage contracts, in-memory storage, MVCC WAL, key indexes, and column synopses.
-brew-storage = 3
 
 # Storage implementations, file formats, and catalog.
 brew-storage-native = 4
@@ -100,11 +101,12 @@ surface = core, dialect, storage-impl, format-impl, assembly, protocol
 # Core internal boundary inversions and dead/concrete facade leaks.
 brew-functions = brew-parser
 brew-pipeline = brew-expr
-brew-catalog = brew-functions, brew-parser, brew-pgtypes
-brew-storage-native = brew-functions
-brew-formats = brew-storage
+brew-storage = brew-expr
+brew-catalog = brew-expr, brew-functions, brew-parser, brew-pgtypes
+brew-storage-native = brew-expr, brew-functions
+brew-formats = brew-expr
 brew-pgtypes = brew-vector
-brew-physical-planner = brew-storage, brew-catalog
+brew-physical-planner = brew-catalog
 brew-exec-vectorized = brew-parser, brew-catalog
 brew-exec-compiled = brew-catalog, brew-logical-planner
 brew-engine = brew-pgtypes
@@ -112,12 +114,8 @@ brew = brew-parser, brew-parser-duckdb, brew-storage-native, brew-formats, brew-
 brew-protocol-pg = brew-functions
 
 [allow_legacy]
-# One-way ratchet for pre-existing production violations scheduled for removal in Phases 1-6.
+# One-way ratchet for pre-existing production violations scheduled for removal in Phases 2-6.
 # Removing a dependency from Cargo.toml requires deleting its entry here in the same PR.
-# Phase 1: contract placement and lower-layer inversions.
-brew-pipeline = brew-expr
-brew-storage-native = brew-functions
-brew-formats = brew-storage
 # Phase 3: logical planner and binder decoupling.
 brew-logical-planner = brew-parser-duckdb, brew-pgtypes, brew-formats
 # Phase 4: vectorized and compiled execution decoupling.

@@ -20,6 +20,7 @@ test-counters = []
 brew-common.workspace = true
 brew-expr.workspace = true
 brew-pgtypes.workspace = true
+brew-storage.workspace = true
 brew-vector.workspace = true
 libm.workspace = true
 memchr.workspace = true

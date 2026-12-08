@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::{Arc, RwLock};
 
-use brew_expr::table_function::TableFunction;
+use brew_storage::table_function::TableFunction;
 
 use crate::entry::CatalogStore;
 
