@@ -81,7 +81,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use brew_common::{Error, LogicalType, Result, Spread, Value, serially};
 use brew_vector::{Form, NO_ROW, Validity, Vector, concat, concat_on, picked};
 
-use crate::table::Rows;
+use crate::rows::Rows;
 
 /// How few of a part's rows a chunk has to take for the part to be read at those rows alone rather
 /// than whole: fewer than one in this many.
@@ -849,11 +849,11 @@ mod tests {
     use std::sync::Arc;
 
     use brew_common::{LogicalType, Result, Value};
-    use brew_storage::MemoryTable;
+    use crate::MemoryTable;
     use brew_vector::{Chunk, Form, NO_ROW, Validity, Vector};
 
     use super::{Directory, Parent};
-    use crate::table::Rows;
+    use crate::rows::Rows;
 
     /// The directory names the same part a search over the starts does, for every row id, over
     /// parts of uneven length, empty ones among them, and a short last one.

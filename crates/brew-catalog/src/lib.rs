@@ -17,7 +17,7 @@
 pub mod alter;
 pub mod catalog;
 pub mod entry;
-pub mod gone;
+pub use brew_storage::gone;
 pub mod held;
 pub mod index;
 pub mod keys;
@@ -25,7 +25,7 @@ pub mod macros;
 pub mod manager;
 pub mod mirror;
 pub mod name;
-pub mod parent;
+pub use brew_storage::parent;
 pub mod points;
 pub mod sealed;
 pub mod search;
