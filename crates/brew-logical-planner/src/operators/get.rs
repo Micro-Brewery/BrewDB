@@ -28,6 +28,9 @@ pub struct Get {
 }
 
 impl LogicalOperator for Get {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_get(self);
+    }
     fn keyword(&self) -> &'static str {
         "Get"
     }

@@ -107,151 +107,101 @@ fn postorder(plan: &Plan, at: NodeRef, out: &mut Vec<NodeRef>) {
 
 /// What one node's output carries, given what its inputs carry.
 fn compute(plan: &Plan, at: NodeRef, known: &[Carried]) -> Carried {
-    let below = |node: NodeRef| known[node as usize].clone();
-    {
-        let matched_relation = plan.node(at);
-        // Where every row id in a plan comes from. A scan emits the rows of the table in stored
-        // order, so the nth row it emits is row n, which is the whole of section 2.1's definition.
-
-        // A row read back by its table-wide ordinal is that row, which is what the node is for.
-        if let Some((index,)) = matched_relation
-            .downcast_ref::<logical::Get>()
-            .copied()
-            .map(|logical::Get { index, .. }| (index,))
-            .or_else(|| {
-                matched_relation
-                    .downcast_ref::<logical::TableFetch>()
-                    .copied()
-                    .map(|logical::TableFetch { index, .. }| (index,))
-            })
-        {
-            Carried::of(index)
-        } else
-        // Not the same claim. This one reads an ordinal inside a file, and a file is not a table
-        // in append order: two scans of one Parquet file in one query can disagree about which row
-        // is which, and there is no catalog table for a link to be declared against anyway.
-        if matched_relation.is::<logical::Fetch>() {
-            Carried::none()
-        } else
-        // A prefix of the rows, in the order they arrived.
-
-        // A window appends columns to rows it does not reorder or remove.
-
-        // A projection changes the columns and not the rows. The row id is not one of the columns,
-        // so there is nothing for a projection to drop.
-
-        // A selection is a list of positions, so what comes out of a filter is a subsequence of
-        // what went in and every row of it is still the row it was.
-        if let Some((input,)) = matched_relation
-            .downcast_ref::<logical::Filter>()
-            .copied()
-            .map(|logical::Filter { input, .. }| (input,))
-            .or_else(|| {
-                matched_relation
-                    .downcast_ref::<logical::Project>()
-                    .copied()
-                    .map(|logical::Project { input, .. }| (input,))
-            })
-            .or_else(|| {
-                matched_relation
-                    .downcast_ref::<logical::Window>()
-                    .copied()
-                    .map(|logical::Window { input, .. }| (input,))
-            })
-            .or_else(|| {
-                matched_relation
-                    .downcast_ref::<logical::Limit>()
-                    .copied()
-                    .map(|logical::Limit { input, .. }| (input,))
-            })
-            .or_else(|| {
-                matched_relation
-                    .downcast_ref::<logical::LimitPercent>()
-                    .copied()
-                    .map(|logical::LimitPercent { input, .. }| (input,))
-            })
-            .or_else(|| {
-                matched_relation
-                    .downcast_ref::<logical::LimitTies>()
-                    .copied()
-                    .map(|logical::LimitTies { input, .. }| (input,))
-            })
-        {
-            below(input)
-        } else
-        // A materialisation produces the rows of its body.
-        if let Some(logical::MaterializedCte { body, .. }) =
-            matched_relation.downcast_ref::<logical::MaterializedCte>().copied()
-        {
-            below(body)
-        } else
-        // Has to be unnested before it can run, so nothing downstream of one is real yet.
-
-        // A cross product pairs every row with every row, so one side's rows repeat and the other
-        // side's do too. The streaming side's identity does survive, and this says nothing anyway,
-        // because a cross product has no side to stream written down the way a join does.
-
-        // Rows of several rounds, each of them a query of its own.
-
-        // Set operations renumber everything. Even a `UNION ALL`, which emits the rows of both
-        // sides untouched, emits them with two different tables' rows interleaved under one output
-        // schema, and a rewrite that took the left side's row ids would be reading them for rows
-        // that came from the right.
-
-        // Rows that were written down, rows a function made up, rows read back out of a
-        // materialisation and the one row of extremes a consistent node reads off its relations,
-        // none of which are rows of a base table.
-
-        // An aggregate's rows are groups. A group is not a row of anything.
-
-        // Which row of a duplicate group survived is not defined, so no row of the output is a
-        // particular row of the input.
-
-        // A sort permutes the rows, and each row that comes out is still exactly one row that went
-        // in, so this is a conservative no rather than a true one. Saying yes would require the row
-        // id to travel through the sort as a column, which nothing materialises yet, and a row id
-        // that is asserted rather than carried is the exact bug section 5.1 is about. A top n is a
-        // sort with a limit fused into it and answers the same way.
-        if (matched_relation.is::<logical::Sort>())
-            || (matched_relation.is::<logical::TopN>())
-            || (matched_relation.is::<logical::Distinct>())
-            || (matched_relation.is::<logical::Aggregate>())
-            || (matched_relation.is::<logical::Dummy>())
-            || (matched_relation.is::<logical::Values>())
-            || (matched_relation.is::<logical::TableFunction>())
-            || (matched_relation.is::<logical::LateralFunction>())
-            || (matched_relation.is::<logical::CteScan>())
-            || (matched_relation.is::<logical::Consistent>())
-            || (matched_relation.is::<logical::SetOp>())
-            || (matched_relation.is::<logical::RecursiveCte>())
-            || (matched_relation.is::<logical::CrossProduct>())
-            || (matched_relation.is::<logical::DependentJoin>())
-        {
-            Carried::none()
-        } else if let Some(logical::Join { left, right, kind, build, .. }) =
-            matched_relation.downcast_ref::<logical::Join>().copied()
-        {
-            joined(&below(left), &below(right), kind, build)
-        } else
-        // The child, and only the child. This is the one join in the engine whose streaming side
-        // is not a choice: section 5.2 scans the child and reads the link beside its columns, so
-        // the child's rows arrive in order and a selection is all that happens to them, which is
-        // the same argument the probe side of a hash join gets. The parent's rows are gathered
-        // through the link, and a gathered row carries no row id of its own however the gather
-        // was worked out.
-        //
-        // An inner join drops the child rows whose link is the no parent sentinel and a semi or
-        // anti join tests that sentinel, both of which are selections. A left join keeps them and
-        // gathers null, which pads the parent side rather than the child side, so the child's
-        // row ids survive all four kinds and the padding rule of `joined` never bites.
-        if let Some(logical::LinkJoin { child, .. }) =
-            matched_relation.downcast_ref::<logical::LinkJoin>().copied()
-        {
-            below(child)
-        } else {
-            Carried::none()
+    struct RidVisitor<'a> {
+        known: &'a [Carried],
+        out: Carried,
+    }
+    impl RidVisitor<'_> {
+        fn below(&self, node: NodeRef) -> Carried {
+            self.known[node as usize].clone()
         }
     }
+    impl crate::operators::LogicalOperatorVisitor for RidVisitor<'_> {
+        fn visit_get(&mut self, op: &logical::Get) {
+            self.out = Carried::of(op.index);
+        }
+        fn visit_table_fetch(&mut self, op: &logical::TableFetch) {
+            self.out = Carried::of(op.index);
+        }
+        fn visit_fetch(&mut self, _: &logical::Fetch) {
+            self.out = Carried::none();
+        }
+        fn visit_filter(&mut self, op: &logical::Filter) {
+            self.out = self.below(op.input);
+        }
+        fn visit_project(&mut self, op: &logical::Project) {
+            self.out = self.below(op.input);
+        }
+        fn visit_window(&mut self, op: &logical::Window) {
+            self.out = self.below(op.input);
+        }
+        fn visit_limit(&mut self, op: &logical::Limit) {
+            self.out = self.below(op.input);
+        }
+        fn visit_limit_percent(&mut self, op: &logical::LimitPercent) {
+            self.out = self.below(op.input);
+        }
+        fn visit_limit_ties(&mut self, op: &logical::LimitTies) {
+            self.out = self.below(op.input);
+        }
+        fn visit_materialized_cte(&mut self, op: &logical::MaterializedCte) {
+            self.out = self.below(op.body);
+        }
+        fn visit_join(&mut self, op: &logical::Join) {
+            self.out = joined(&self.below(op.left), &self.below(op.right), op.kind, op.build);
+        }
+        fn visit_link_join(&mut self, op: &logical::LinkJoin) {
+            self.out = self.below(op.child);
+        }
+        fn visit_sort(&mut self, _: &logical::Sort) {
+            self.out = Carried::none();
+        }
+        fn visit_top_n(&mut self, _: &logical::TopN) {
+            self.out = Carried::none();
+        }
+        fn visit_distinct(&mut self, _: &logical::Distinct) {
+            self.out = Carried::none();
+        }
+        fn visit_aggregate(&mut self, _: &logical::Aggregate) {
+            self.out = Carried::none();
+        }
+        fn visit_dummy(&mut self, _: &logical::Dummy) {
+            self.out = Carried::none();
+        }
+        fn visit_values(&mut self, _: &logical::Values) {
+            self.out = Carried::none();
+        }
+        fn visit_table_function(&mut self, _: &logical::TableFunction) {
+            self.out = Carried::none();
+        }
+        fn visit_lateral_function(&mut self, _: &logical::LateralFunction) {
+            self.out = Carried::none();
+        }
+        fn visit_cte_scan(&mut self, _: &logical::CteScan) {
+            self.out = Carried::none();
+        }
+        fn visit_consistent(&mut self, _: &logical::Consistent) {
+            self.out = Carried::none();
+        }
+        fn visit_set_op(&mut self, _: &logical::SetOp) {
+            self.out = Carried::none();
+        }
+        fn visit_recursive_cte(&mut self, _: &logical::RecursiveCte) {
+            self.out = Carried::none();
+        }
+        fn visit_cross_product(&mut self, _: &logical::CrossProduct) {
+            self.out = Carried::none();
+        }
+        fn visit_dependent_join(&mut self, _: &logical::DependentJoin) {
+            self.out = Carried::none();
+        }
+        fn visit_extension(&mut self, _: &dyn crate::LogicalOperator) {
+            self.out = Carried::none();
+        }
+    }
+    let mut visitor = RidVisitor { known, out: Carried::none() };
+    plan.node(at).accept(&mut visitor);
+    visitor.out
 }
 
 /// What a join preserves, which is the side it streams and only where that side is not padded.

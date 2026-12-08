@@ -44,6 +44,9 @@ pub struct TableFunction {
 }
 
 impl LogicalOperator for TableFunction {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_table_function(self);
+    }
     fn keyword(&self) -> &'static str {
         "TableFunction"
     }

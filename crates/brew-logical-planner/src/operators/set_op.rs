@@ -21,6 +21,9 @@ pub struct SetOp {
 }
 
 impl LogicalOperator for SetOp {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_set_op(self);
+    }
     fn keyword(&self) -> &'static str {
         "SetOp"
     }

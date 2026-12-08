@@ -18,6 +18,9 @@ pub struct CrossProduct {
 }
 
 impl LogicalOperator for CrossProduct {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_cross_product(self);
+    }
     fn keyword(&self) -> &'static str {
         "CrossProduct"
     }

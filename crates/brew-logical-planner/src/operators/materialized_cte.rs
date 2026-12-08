@@ -32,6 +32,9 @@ pub struct MaterializedCte {
 }
 
 impl LogicalOperator for MaterializedCte {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_materialized_cte(self);
+    }
     fn keyword(&self) -> &'static str {
         "MaterializedCte"
     }

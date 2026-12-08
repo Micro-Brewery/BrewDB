@@ -21,6 +21,9 @@ pub struct Limit {
 }
 
 impl LogicalOperator for Limit {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_limit(self);
+    }
     fn keyword(&self) -> &'static str {
         "Limit"
     }

@@ -41,6 +41,9 @@ pub struct Fetch {
 }
 
 impl LogicalOperator for Fetch {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_fetch(self);
+    }
     fn keyword(&self) -> &'static str {
         "Fetch"
     }

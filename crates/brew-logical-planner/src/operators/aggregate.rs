@@ -24,6 +24,9 @@ pub struct Aggregate {
 }
 
 impl LogicalOperator for Aggregate {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_aggregate(self);
+    }
     fn keyword(&self) -> &'static str {
         "Aggregate"
     }

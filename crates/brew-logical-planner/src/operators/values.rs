@@ -20,6 +20,9 @@ pub struct Values {
 }
 
 impl LogicalOperator for Values {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_values(self);
+    }
     fn keyword(&self) -> &'static str {
         "Values"
     }

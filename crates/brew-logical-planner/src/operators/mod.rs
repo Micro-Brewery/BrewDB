@@ -32,7 +32,9 @@ mod top_n;
 mod values;
 mod window;
 
-pub use logical_operator::{ExpressionRoot, ExpressionScope, LogicalOperator};
+pub use logical_operator::{
+    ExpressionRoot, ExpressionScope, LogicalOperator, LogicalOperatorVisitor,
+};
 
 pub use aggregate::Aggregate;
 pub use consistent::Consistent;

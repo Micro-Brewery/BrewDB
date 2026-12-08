@@ -43,6 +43,9 @@ pub struct LateralFunction {
 }
 
 impl LogicalOperator for LateralFunction {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_lateral_function(self);
+    }
     fn keyword(&self) -> &'static str {
         "LateralFunction"
     }

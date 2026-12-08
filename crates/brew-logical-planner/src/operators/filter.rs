@@ -18,6 +18,9 @@ pub struct Filter {
 }
 
 impl LogicalOperator for Filter {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_filter(self);
+    }
     fn keyword(&self) -> &'static str {
         "Filter"
     }

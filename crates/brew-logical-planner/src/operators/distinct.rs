@@ -16,6 +16,9 @@ pub struct Distinct {
 }
 
 impl LogicalOperator for Distinct {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_distinct(self);
+    }
     fn keyword(&self) -> &'static str {
         "Distinct"
     }

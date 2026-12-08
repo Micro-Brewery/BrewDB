@@ -102,6 +102,6 @@ pub use arena::InsertOperator;
 pub use crate::operators::{
     Aggregate, Consistent, CrossProduct, CteScan, DependentJoin, Distinct, Dummy, ExpressionRoot,
     ExpressionScope, Fetch, Filter, Get, Join, LateralFunction, Limit, LimitPercent, LimitTies,
-    LinkJoin, LogicalOperator, MaterializedCte, Project, RecursiveCte, SetOp, Sort, TableFetch,
-    TableFunction, TopN, Values, Window,
+    LinkJoin, LogicalOperator, LogicalOperatorVisitor, MaterializedCte, Project, RecursiveCte,
+    SetOp, Sort, TableFetch, TableFunction, TopN, Values, Window,
 };

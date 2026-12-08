@@ -28,6 +28,9 @@ pub struct TopN {
 }
 
 impl LogicalOperator for TopN {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_top_n(self);
+    }
     fn keyword(&self) -> &'static str {
         "TopN"
     }

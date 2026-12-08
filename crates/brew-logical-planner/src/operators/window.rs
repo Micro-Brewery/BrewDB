@@ -23,6 +23,9 @@ pub struct Window {
 }
 
 impl LogicalOperator for Window {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_window(self);
+    }
     fn keyword(&self) -> &'static str {
         "Window"
     }

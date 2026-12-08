@@ -25,11 +25,13 @@ pub struct ExpressionRoot {
     pub scope: ExpressionScope,
 }
 
-/// Clone support for owned snapshots, without making plan arenas allocate per node.
+/// Clone and trait-object coercion support for [`LogicalOperator`], without per-node allocation.
 #[doc(hidden)]
 pub trait CloneOperator {
     /// Clone this concrete value behind an owned trait object.
     fn clone_operator(&self) -> Box<dyn LogicalOperator>;
+    /// Coerce `&self` to `&dyn LogicalOperator` for default visitor dispatch.
+    fn as_operator(&self) -> &dyn LogicalOperator;
     /// Move an owned snapshot into the target plan's typed arena.
     fn insert_owned(self: Box<Self>, plan: &mut Plan, span: Span) -> NodeRef;
 }
@@ -37,13 +39,59 @@ impl<T: LogicalOperator + Clone> CloneOperator for T {
     fn clone_operator(&self) -> Box<dyn LogicalOperator> {
         Box::new(self.clone())
     }
+    fn as_operator(&self) -> &dyn LogicalOperator {
+        self
+    }
     fn insert_owned(self: Box<Self>, plan: &mut Plan, span: Span) -> NodeRef {
         plan.insert_operator(*self, span)
     }
 }
 
+/// Compile-time exhaustive visitor over all 26 built-in [`LogicalOperator`] types plus extensions.
+///
+/// Built-in operators dispatch statically to their typed `visit_*` method via
+/// [`LogicalOperator::accept`] without `Any::downcast_ref` ladders or rule-table scans.
+/// Out-of-crate custom [`LogicalOperator`] implementations automatically route to
+/// [`Self::visit_extension`].
+pub trait LogicalOperatorVisitor {
+    fn visit_get(&mut self, op: &super::Get);
+    fn visit_filter(&mut self, op: &super::Filter);
+    fn visit_project(&mut self, op: &super::Project);
+    fn visit_dummy(&mut self, op: &super::Dummy);
+    fn visit_values(&mut self, op: &super::Values);
+    fn visit_limit(&mut self, op: &super::Limit);
+    fn visit_limit_percent(&mut self, op: &super::LimitPercent);
+    fn visit_limit_ties(&mut self, op: &super::LimitTies);
+    fn visit_sort(&mut self, op: &super::Sort);
+    fn visit_top_n(&mut self, op: &super::TopN);
+    fn visit_distinct(&mut self, op: &super::Distinct);
+    fn visit_aggregate(&mut self, op: &super::Aggregate);
+    fn visit_consistent(&mut self, op: &super::Consistent);
+    fn visit_join(&mut self, op: &super::Join);
+    fn visit_cross_product(&mut self, op: &super::CrossProduct);
+    fn visit_link_join(&mut self, op: &super::LinkJoin);
+    fn visit_dependent_join(&mut self, op: &super::DependentJoin);
+    fn visit_window(&mut self, op: &super::Window);
+    fn visit_set_op(&mut self, op: &super::SetOp);
+    fn visit_table_function(&mut self, op: &super::TableFunction);
+    fn visit_lateral_function(&mut self, op: &super::LateralFunction);
+    fn visit_materialized_cte(&mut self, op: &super::MaterializedCte);
+    fn visit_cte_scan(&mut self, op: &super::CteScan);
+    fn visit_recursive_cte(&mut self, op: &super::RecursiveCte);
+    fn visit_fetch(&mut self, op: &super::Fetch);
+    fn visit_table_fetch(&mut self, op: &super::TableFetch);
+    fn visit_extension(&mut self, op: &dyn LogicalOperator);
+}
+
 /// A bound logical relation; execution belongs to the physical operator layer.
 pub trait LogicalOperator: Any + Debug + Send + Sync + CloneOperator {
+    /// Dispatch this operator to a [`LogicalOperatorVisitor`].
+    ///
+    /// Built-in operators override this to call their typed `visit_*` method; custom out-of-crate
+    /// operators inherit this default and route directly to [`LogicalOperatorVisitor::visit_extension`].
+    fn accept(&self, visitor: &mut dyn LogicalOperatorVisitor) {
+        visitor.visit_extension(self.as_operator());
+    }
     /// Canonical textual name. Type identity, not this name, identifies concrete types.
     fn keyword(&self) -> &'static str;
     /// Number of inputs. There is no fixed limit on a relation's arity.

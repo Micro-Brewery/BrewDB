@@ -270,6 +270,64 @@ fn unmapped_extension_operator_returns_not_implemented_before_resolving_sources(
 }
 
 #[test]
+fn physical_planner_visitor_supports_extension_rules_and_empty_mode() {
+    use std::sync::Arc;
+
+    use crate::{Operator, PhysicalOperator, PhysicalPlanner, PhysicalPlannerRule};
+
+    #[derive(Debug)]
+    struct PassthroughUnknownRule;
+    impl PhysicalPlannerRule for PassthroughUnknownRule {
+        fn name(&self) -> &'static str {
+            "passthrough_unknown"
+        }
+        fn matches(&self, plan: &Plan, node: NodeRef) -> bool {
+            plan.node(node).is::<UnknownOp>()
+        }
+        fn plan_node(
+            &self,
+            _plan: &Plan,
+            _node: NodeRef,
+            inputs: &[usize],
+            operators: &mut Vec<Operator>,
+            _resolver: &mut dyn SourceResolver,
+        ) -> Result<Arc<dyn PhysicalOperator>> {
+            let input = inputs[0];
+            Ok(Arc::new(Distinct {
+                input,
+                on: brew_logical_planner::Slice::EMPTY,
+                exprs: Vec::new(),
+                output: operators[input].output().clone(),
+                provided: operators[input].node.properties(),
+            }))
+        }
+    }
+
+    // Empty planner disables built-in visitor dispatch and resolves zero sources.
+    let get_plan = Plan::parse("Get memory.main.t AS t #0 [a::INTEGER]").expect("logical plan");
+    let mut empty_sources = Sources::default();
+    let err = PhysicalPlanner::empty()
+        .plan(&get_plan, get_plan.root(), &mut empty_sources)
+        .expect_err("empty planner must reject built-in operators");
+    assert_eq!(err.code(), ErrorCode::NotImplemented);
+    assert_eq!(empty_sources.calls, 0);
+
+    // Default planner combines built-in LogicalOperatorVisitor dispatch with custom extension rules.
+    let mut plan = get_plan;
+    let scan = plan.root();
+    let custom = plan.add_node(UnknownOp { input: scan });
+    plan.set_root(custom);
+    let mut planner = PhysicalPlanner::default_planner();
+    planner.push_rule(Box::new(PassthroughUnknownRule));
+    assert_eq!(planner.rule_names(), vec!["passthrough_unknown"]);
+    let mut sources = Sources::default();
+    let physical = planner.plan(&plan, plan.root(), &mut sources).expect("custom rule plans");
+    assert_eq!(sources.calls, 1);
+    assert_eq!(physical.operators().len(), 2);
+    assert!(physical.root().node.downcast_ref::<Distinct>().is_some());
+}
+
+#[test]
 fn physical_slots_are_rejected_before_logical_optimization_or_source_lookup() {
     let mut plan = Plan::parse("Get memory.main.t AS t #0 [a::INTEGER]").expect("logical plan");
     plan.add_expression(InputExpr::new(0), LogicalType::Integer);
