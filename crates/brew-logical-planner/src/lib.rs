@@ -13,6 +13,7 @@
 pub mod bind;
 pub mod operators;
 pub mod optimizer;
+pub mod pgexplain;
 pub mod plan;
 pub mod planner;
 

@@ -123,7 +123,7 @@ fn full_optimization_rewrites_extension_expressions_and_preserves_opaque_boundar
         ..Default::default()
     };
     let facts = brew_logical_planner::optimizer::estimate::Facts::new();
-    let pg = brew_logical_planner::optimizer::pgexplain::Explain {
+    let pg = brew_logical_planner::pgexplain::Explain {
         plan: &plan,
         facts: &facts,
         options: &options,

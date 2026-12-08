@@ -832,12 +832,12 @@ pub(crate) fn explained_postgres(
         let table = run.catalog.table(&name).ok()?;
         Some(table.columns().iter().map(|field| field.ty.clone()).collect())
     };
-    let analyzed = measured.as_ref().map(|(result, execution_ns)| brew_logical_planner::optimizer::pgexplain::Run {
+    let analyzed = measured.as_ref().map(|(result, execution_ns)| brew_logical_planner::pgexplain::Run {
         document: result.metrics().expect("a query that ran reports what it did"),
         execution_ns: *execution_ns,
         output_bytes: sent_bytes(result),
     });
-    let (text, xml_declared) = brew_logical_planner::optimizer::pgexplain::Explain::render_default(
+    let (text, xml_declared) = brew_logical_planner::pgexplain::Explain::render_default(
         plan,
         context.facts(),
         options,
