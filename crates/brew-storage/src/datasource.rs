@@ -55,7 +55,7 @@ pub trait TableStatistics: Debug + Send + Sync {
     }
 }
 
-/// Capabilities declared by a [`DataSource`] or [`TableStorage`] for scan pushdown negotiation.
+/// Capabilities declared by a [`DataSource`] or [`crate::engine::TableStorage`] for scan pushdown negotiation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScanCapabilities {
     /// Supports reading only the requested column indices.

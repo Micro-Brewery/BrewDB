@@ -13,7 +13,7 @@ use crate::plan::{NodeRef, Slice};
 /// [`TableFunctionBindData`].
 ///
 /// Dispatches through [`crate::operators::LogicalOperatorVisitor::visit_extension`] and lowers
-/// directly to [`brew_physical_planner::DataSourceScan`] without requiring hardcoded enum entries.
+/// directly to `brew_physical_planner::DataSourceScan` without requiring hardcoded enum entries.
 #[derive(Debug, Clone)]
 pub struct DataSourceScan {
     /// The table index that this scan's columns bind against.
