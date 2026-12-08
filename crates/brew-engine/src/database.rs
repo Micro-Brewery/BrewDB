@@ -813,9 +813,9 @@ mod tests {
 
     #[test]
     fn a_bare_file_name_lives_in_the_current_directory() {
-        assert_eq!(super::directory_of(Path::new("db")), Path::new("."));
-        assert_eq!(super::directory_of(Path::new("/data/db")), Path::new("/data"));
-        assert_eq!(super::directory_of(Path::new("a/db")), Path::new("a"));
+        assert_eq!(brew_storage::persisted::parent_dir(Path::new("db")), Path::new("."));
+        assert_eq!(brew_storage::persisted::parent_dir(Path::new("/data/db")), Path::new("/data"));
+        assert_eq!(brew_storage::persisted::parent_dir(Path::new("a/db")), Path::new("a"));
     }
 
     #[test]

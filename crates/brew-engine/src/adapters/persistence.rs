@@ -47,7 +47,9 @@ use brew_logical_planner::bind::{Bound, Write};
 use brew_catalog::{Catalog, DEFAULT_CATALOG, QualifiedName, same_name};
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_io::{Filesystem, RealFilesystem};
-use brew_storage_native::LogAnchor;
+use brew_storage::persisted::{
+    Filed, LogAnchor, ViewEntry, atomic_publish, scratch_path,
+};
 use brew_vector::Chunk;
 
 use crate::config::Config;
@@ -798,12 +800,8 @@ pub(crate) fn wasted(path: &Path, catalog: &Catalog, names: &[QualifiedName]) ->
             brew_catalog::Rows::Native(reader) | brew_catalog::Rows::Masked(reader, ..) => reader,
             _ => continue,
         };
-        let Some(reader) = brew_storage_native::native_reader(reader.as_ref()) else { continue };
-        let layout = reader.layout();
-        live = live
-            .saturating_add(layout.columns_total())
-            .saturating_add(layout.indexes)
-            .saturating_add(layout.directory);
+        let (data_and_indexes, directory) = reader.storage_footprint();
+        live = live.saturating_add(data_and_indexes).saturating_add(directory);
     }
     let dead = size.saturating_sub(live);
     Ok(dead > VACUUM_SLACK && dead.saturating_mul(10) > size)
@@ -1008,11 +1006,7 @@ pub(crate) fn restate(
 /// remove, because the name says it was this process's, and a build that refused would be a build
 /// that never checkpoints again after one crash.
 pub(crate) fn scratch(path: &Path) -> Result<PathBuf> {
-    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-    if temporary.exists() {
-        std::fs::remove_file(&temporary).map_err(|error| Error::io(error.to_string()))?;
-    }
-    Ok(temporary)
+    scratch_path(path)
 }
 
 /// Publishes the file that was built beside the database, which is what makes a rewrite atomic.
@@ -1029,17 +1023,7 @@ pub(crate) fn rename(temporary: &Path, path: &Path) -> Result<()> {
 /// file. The data and the slot were synced before the rename, so the new file is intact on disk
 /// with nothing pointing at it, and a load that was acknowledged is gone.
 pub(crate) fn publish(fs: &dyn Filesystem, temporary: &Path, path: &Path) -> Result<()> {
-    fs.rename(temporary, path)?;
-    fs.sync_dir(directory_of(path))
-}
-
-/// The directory a path's name lives in. A bare file name has an empty parent rather than none,
-/// and the directory it means is the current one.
-pub(crate) fn directory_of(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
+    atomic_publish(fs, temporary, path)
 }
 
 /// What the committed file holds, or `None` for a path nothing has been written to yet.
@@ -1085,10 +1069,10 @@ pub(crate) fn stale(
                 | brew_catalog::Rows::Masked(reader, ..) => reader,
                 brew_catalog::Rows::Memory(_) => return false,
             };
-            let Some(reader) = brew_storage_native::native_reader(reader.as_ref()) else {
+            let Some(filed) = reader.filed() else {
                 return false;
             };
-            held.and_then(|held| held.filed.get(&name.table)) != Some(&reader.filed())
+            held.and_then(|held| held.filed.get(&name.table)) != Some(&filed)
         })
         .map(|name| name.table.clone())
         .collect()
@@ -1099,9 +1083,9 @@ pub(crate) struct Held {
     /// The names of its tables, which is all a checkpoint has to know about them.
     pub(crate) tables: BTreeSet<String>,
     /// Where it has each of them, see [`stale`].
-    pub(crate) filed: BTreeMap<String, brew_storage_native::Filed>,
+    pub(crate) filed: BTreeMap<String, Filed>,
     /// Its views, whole, since a view is entirely in the catalog level.
-    pub(crate) views: Vec<brew_storage_native::ViewEntry>,
+    pub(crate) views: Vec<ViewEntry>,
     /// How much of the log it holds.
     pub(crate) anchor: Option<LogAnchor>,
 }
@@ -1137,11 +1121,11 @@ pub(crate) fn dropped<'a>(
 ///
 /// The column list goes in as it stands, cache and all. See
 /// `brew_catalog::Catalog::create_native_view` for why a file carries a cache at all.
-pub(crate) fn views(catalog: &Catalog, database: &str) -> Vec<brew_storage_native::ViewEntry> {
+pub(crate) fn views(catalog: &Catalog, database: &str) -> Vec<ViewEntry> {
     let macros = catalog
         .macros()
         .filter(|made| made.name.catalog.eq_ignore_ascii_case(database))
-        .map(|made| brew_storage_native::ViewEntry {
+        .map(|made| ViewEntry {
             name: format!("{KEPT}{} {}", made.kind(), made.name.table),
             sql: made
                 .overloads
@@ -1159,7 +1143,7 @@ pub(crate) fn views(catalog: &Catalog, database: &str) -> Vec<brew_storage_nativ
     // First, because a macro is bound again as it is read back and a typed parameter can name one.
     let types =
         catalog.types().filter(|held| same_name(&held.name().catalog, database)).map(kept_type);
-    let views = catalog.stored_views_in(database).map(|view| brew_storage_native::ViewEntry {
+    let views = catalog.stored_views_in(database).map(|view| ViewEntry {
         name: view.name().table.clone(),
         sql: view.sql().to_string(),
         statement: view.statement().to_string(),
@@ -1175,13 +1159,13 @@ pub(crate) const SEQUENCE: &str = "sequence ";
 /// A sequence as an entry of a file's list of views. `sql` holds the options and the place the
 /// counter has got to, as numbers with a space between them, and `aliases` holds the table that
 /// owns it. `statement` makes the sequence again and is there for a person who reads the file.
-pub(crate) fn kept_sequence(held: &brew_catalog::Sequence) -> brew_storage_native::ViewEntry {
+pub(crate) fn kept_sequence(held: &brew_catalog::Sequence) -> ViewEntry {
     let brew_common::sequence::Options { increment, min, max, start, cycle } =
         held.counter().options();
     let (counter, uses) = held.counter().snapshot();
     let name = &held.name().table;
     let cycle_word = if cycle { " CYCLE" } else { "" };
-    brew_storage_native::ViewEntry {
+    ViewEntry {
         name: format!("{KEPT}{SEQUENCE}{name}"),
         sql: format!("{increment} {min} {max} {start} {} {counter} {uses}", u8::from(cycle)),
         statement: format!(
@@ -1199,9 +1183,9 @@ pub(crate) const TYPE: &str = "type ";
 
 /// A made type as an entry of a file's list of views. `sql` holds the type it stands for as it is
 /// written, and `aliases` the other made types its definition named, which go in before it.
-pub(crate) fn kept_type(held: &brew_catalog::UserType) -> brew_storage_native::ViewEntry {
+pub(crate) fn kept_type(held: &brew_catalog::UserType) -> ViewEntry {
     let name = &held.name().table;
-    brew_storage_native::ViewEntry {
+    ViewEntry {
         name: format!("{KEPT}{TYPE}{name}"),
         sql: held.ty().to_string(),
         statement: format!("CREATE TYPE {} AS {};", brew_parser::quoted(name), held.ty()),
@@ -1215,7 +1199,7 @@ pub(crate) fn create_kept_type(
     catalog: &mut Catalog,
     database: &str,
     name: &str,
-    kept: &brew_storage_native::ViewEntry,
+    kept: &ViewEntry,
 ) -> Result<()> {
     let ty = LogicalType::parse(&kept.sql)?;
     let held = |table: &str| QualifiedName {
@@ -1232,7 +1216,7 @@ pub(crate) fn create_kept_sequence(
     catalog: &mut Catalog,
     database: &str,
     name: &str,
-    kept: &brew_storage_native::ViewEntry,
+    kept: &ViewEntry,
 ) -> Result<()> {
     let damaged = || Error::invalid_input(format!("the file keeps sequence \"{name}\" damaged"));
     let numbers: Vec<i64> = kept
@@ -1271,7 +1255,7 @@ pub(crate) const KEPT: char = '\0';
 pub(crate) fn create_native_entry(
     catalog: &mut Catalog,
     database: &str,
-    view: &brew_storage_native::ViewEntry,
+    view: &ViewEntry,
 ) -> Result<()> {
     if !view.name.starts_with(KEPT) {
         return catalog.create_native_view_in(database, view);

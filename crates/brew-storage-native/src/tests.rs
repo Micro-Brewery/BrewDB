@@ -1372,7 +1372,7 @@ use std::fs::{self, OpenOptions};
             assert_eq!((kept.as_ref(), held.as_ref()), (card, Some(&anchor)));
         }
         let mut twice = encode_catalog(&[entry()], &[], None, Some(&anchor), &[]).expect("encodes");
-        anchor.encode(&mut twice).expect("encodes");
+        anchor::encode_anchor(&anchor, &mut twice).expect("encodes");
         assert!(decode_catalog(&twice, HEADER + 8).is_err(), "a second anchor");
         let mut after = encode_catalog(&[entry()], &[], None, Some(&anchor), &[]).expect("encodes");
         after.extend_from_slice(DEVICE_CARD);

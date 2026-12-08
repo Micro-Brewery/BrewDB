@@ -119,13 +119,11 @@ pub struct Reader {
     /// Where the directory and the gone rows this reader was opened from sit. See
     /// [`Reader::filed`].
     pub(crate) filed: Filed,
+    /// Backing database file path, when opened from a path on disk.
+    pub(crate) path: Option<Arc<PathBuf>>,
 }
 
-/// Where a table's directory and its record of gone rows sit in a file, which tells one version of
-/// a table in a file from another: a commit that writes the table again or marks more of its rows
-/// gone writes a new one somewhere else, and the old one cannot be written over while a reader of
-/// it is open, see `free`.
-pub type Filed = (u64, Option<u64>);
+pub use brew_storage::persisted::Filed;
 
 /// What [`Reader::open`] read before it returned.
 ///
@@ -2621,6 +2619,7 @@ impl Catalog {
             free::hold(&self.key, self.generation, free::tag(name)),
         )?;
         reader.filed = filed(entry);
+        reader.path = Some(Arc::clone(&self.key));
         if let Some(page) = &entry.gone {
             let mut bytes = vec![0; page.length as usize];
             read_at(&*self.file, page.offset, &mut bytes)?;
@@ -3021,7 +3020,14 @@ impl Reader {
             directory,
             opening,
             filed: (0, None),
+            path: None,
         })
+    }
+
+    /// Backing database file path, if this reader was opened from a path on disk.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref().map(PathBuf::as_path)
     }
 
     /// What this reader has read so far, and what opening it cost.

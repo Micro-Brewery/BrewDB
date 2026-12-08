@@ -3,7 +3,9 @@
 //! [`Reader`].
 
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::ops::Range as StdRange;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -26,7 +28,7 @@ use brew_storage::{Probe, Range};
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Selection, Vector};
 
-use crate::{Catalog, Reader};
+use crate::{Catalog, Reader, Writer};
 
 /// Native columnar table storage backed by a [`Reader`].
 #[derive(Debug)]
@@ -172,8 +174,7 @@ impl RowLookup for NativeRowLookup {
         // Group requested row IDs by part while preserving caller order.
         let mut col_values: Vec<Vec<Value>> =
             (0..columns.len()).map(|_| vec![Value::Null; row_ids.len()]).collect();
-        let mut by_part: std::collections::BTreeMap<usize, Vec<(u32, usize)>> =
-            std::collections::BTreeMap::new();
+        let mut by_part: BTreeMap<usize, Vec<(u32, usize)>> = BTreeMap::new();
         for (out_idx, &rid) in row_ids.iter().enumerate() {
             let (part, pos) = self.locate(rid).ok_or_else(|| {
                 Error::invalid_input(format!("row id {rid} out of range for native table"))
@@ -306,6 +307,131 @@ impl DataSource for NativeDataSource {
     }
 }
 
+/// Transactional incremental [`TableWriter`] backed by native [`Writer::extend`] and
+/// [`Writer::restate_dropping`].
+#[derive(Debug)]
+struct NativeTableWriter {
+    path: PathBuf,
+    reader: Arc<Reader>,
+    appended: Vec<Chunk>,
+    deleted_rows: Vec<u64>,
+}
+
+impl NativeTableWriter {
+    fn new(path: PathBuf, reader: Arc<Reader>) -> Self {
+        Self { path, reader, appended: Vec::new(), deleted_rows: Vec::new() }
+    }
+
+    fn build_gone_rows(&self) -> Result<Option<GoneRows>> {
+        if self.deleted_rows.is_empty() {
+            return Ok(self.reader.gone().cloned());
+        }
+        let mut by_part: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+        if let Some(existing) = self.reader.gone() {
+            for (part, words) in &existing.parts {
+                by_part.insert(*part, words.to_vec());
+            }
+        }
+        let mut part_starts = Vec::with_capacity(self.reader.parts() + 1);
+        let mut offset = 0u64;
+        part_starts.push(0);
+        for part in 0..self.reader.parts() {
+            offset += self.reader.part_rows(part) as u64;
+            part_starts.push(offset);
+        }
+        for &rid in &self.deleted_rows {
+            let part = match part_starts.binary_search(&rid) {
+                Ok(idx) => idx,
+                Err(idx) => idx.saturating_sub(1),
+            };
+            if part >= self.reader.parts() {
+                return Err(Error::invalid_input(format!(
+                    "row id {rid} out of range for table `{}` ({} rows)",
+                    self.reader.table().name(),
+                    self.reader.table().rows()
+                )));
+            }
+            let local = (rid - part_starts[part]) as usize;
+            let part_rows = self.reader.part_rows(part);
+            let words_needed = part_rows.div_ceil(64);
+            let words = by_part.entry(part).or_insert_with(|| vec![0u64; words_needed]);
+            if words.len() < words_needed {
+                words.resize(words_needed, 0);
+            }
+            words[local / 64] |= 1u64 << (local % 64);
+        }
+        let mut total = 0usize;
+        let parts = by_part
+            .into_iter()
+            .map(|(part, words)| {
+                let count: u32 = words.iter().map(|w| w.count_ones()).sum();
+                total = total.saturating_add(count as usize);
+                (part, words.into_boxed_slice())
+            })
+            .collect();
+        let mut gone = self.reader.gone().cloned().unwrap_or_default();
+        gone.parts = parts;
+        gone.total = total;
+        gone.sums.clear();
+        Ok(Some(gone))
+    }
+}
+
+impl TableWriter for NativeTableWriter {
+    fn append(&mut self, chunk: &Chunk) -> Result<u64> {
+        let expected = self.reader.table().fields().len();
+        if chunk.columns().len() != expected {
+            return Err(Error::invalid_input(format!(
+                "column count mismatch: expected {expected}, got {}",
+                chunk.columns().len()
+            )));
+        }
+        let rows = chunk.len() as u64;
+        if rows > 0 {
+            self.appended.push(chunk.clone());
+        }
+        Ok(rows)
+    }
+
+    fn delete_rows(&mut self, row_ids: &[u64]) -> Result<u64> {
+        self.deleted_rows.extend_from_slice(row_ids);
+        Ok(row_ids.len() as u64)
+    }
+
+    fn update_rows(&mut self, _row_ids: &[u64], _chunk: &Chunk) -> Result<u64> {
+        Err(Error::not_implemented("in-place row-id update via NativeTableWriter is not yet implemented"))
+    }
+
+    fn finish(self: Box<Self>) -> Result<()> {
+        let table_name = self.reader.table().name().to_owned();
+        let gone = self.build_gone_rows()?;
+        if !self.appended.is_empty() {
+            let fields = self.reader.table().fields().to_vec();
+            let mut writer = Writer::extend(&self.path, &table_name, fields)?;
+            if let Some(marks) = gone {
+                writer = writer.with_marks(vec![(table_name, marks)]);
+            }
+            for chunk in &self.appended {
+                writer.append(chunk)?;
+            }
+            writer.finish()?;
+            return Ok(());
+        }
+        if !self.deleted_rows.is_empty() {
+            let catalog = Catalog::open(&self.path)?;
+            let views: Vec<_> = catalog.views().cloned().collect();
+            let anchor = catalog.log_anchor().cloned();
+            let marks = gone.map(|g| vec![(table_name, g)]).unwrap_or_default();
+            Writer::restate_dropping(&self.path, &views, anchor.as_ref(), &marks, &[])?;
+        }
+        Ok(())
+    }
+
+    fn abort(self: Box<Self>) -> Result<()> {
+        Ok(())
+    }
+}
+
 impl TableStorage for NativeTableStorage {
     fn backend_name(&self) -> &'static str {
         "native"
@@ -362,8 +488,14 @@ impl TableStorage for NativeTableStorage {
         }))
     }
 
-    fn create_writer(&self, _txn: &TxnContext) -> Result<Box<dyn TableWriter>> {
-        Err(Error::not_implemented("native incremental TableWriter migrates in Phase 3"))
+    fn create_writer(&self, txn: &TxnContext) -> Result<Box<dyn TableWriter>> {
+        if txn.read_only {
+            return Err(Error::invalid_input("cannot create table writer in a read-only transaction"));
+        }
+        let path = self.reader.path().ok_or_else(|| {
+            Error::invalid_input("native table has no backing file path for incremental writes")
+        })?;
+        Ok(Box::new(NativeTableWriter::new(path.to_path_buf(), Arc::clone(&self.reader))))
     }
 
     fn row_lookup(&self) -> Option<Arc<dyn RowLookup>> {
@@ -415,20 +547,52 @@ impl AttachedStorage for NativeAttachedStorage {
 
     fn create_table(
         &self,
-        _txn: &TxnContext,
-        schema_name: &str,
+        txn: &TxnContext,
+        _schema_name: &str,
         table_name: &str,
-        _columns: &[Field],
+        columns: &[Field],
     ) -> Result<Arc<dyn TableStorage>> {
-        Err(Error::not_implemented(format!(
-            "native storage table creation for `{schema_name}.{table_name}` migrates in Phase 3"
-        )))
+        if self.read_only || txn.read_only {
+            return Err(Error::invalid_input(format!(
+                "cannot create table `{table_name}` on read-only native storage"
+            )));
+        }
+        let path = self.location.local_path().ok_or_else(|| {
+            Error::invalid_input(format!(
+                "native storage location `{}` is not a local filesystem path",
+                self.location.as_str()
+            ))
+        })?;
+        let writer = if path.exists() {
+            Writer::open(&path, table_name, columns.to_vec())?
+        } else {
+            Writer::create(&path, table_name, columns.to_vec())?
+        };
+        writer.finish()?;
+        let catalog = Catalog::open(&path)?;
+        let reader = Arc::new(catalog.table(table_name)?);
+        Ok(Arc::new(NativeTableStorage::new(reader)))
     }
 
-    fn drop_table(&self, _txn: &TxnContext, schema_name: &str, table_name: &str) -> Result<()> {
-        Err(Error::not_implemented(format!(
-            "native storage table drop for `{schema_name}.{table_name}` migrates in Phase 3"
-        )))
+    fn drop_table(&self, txn: &TxnContext, _schema_name: &str, table_name: &str) -> Result<()> {
+        if self.read_only || txn.read_only {
+            return Err(Error::invalid_input(format!(
+                "cannot drop table `{table_name}` on read-only native storage"
+            )));
+        }
+        let path = self.location.local_path().ok_or_else(|| {
+            Error::invalid_input(format!(
+                "native storage location `{}` is not a local filesystem path",
+                self.location.as_str()
+            ))
+        })?;
+        if !path.exists() {
+            return Ok(());
+        }
+        let catalog = Catalog::open(&path)?;
+        let views: Vec<_> = catalog.views().cloned().collect();
+        let anchor = catalog.log_anchor().cloned();
+        Writer::restate_dropping(&path, &views, anchor.as_ref(), &[], &[table_name.to_owned()])
     }
 
     fn checkpoint(&self) -> Result<()> {
@@ -809,6 +973,19 @@ impl PersistedTable for Reader {
             .map(|scan| Arc::new(scan) as Arc<dyn brew_storage::persisted::RunProjectionScanner>))
     }
 
+    fn carries_links(&self) -> bool {
+        crate::graph::carries_links(self)
+    }
+
+    fn filed(&self) -> Option<brew_storage::persisted::Filed> {
+        Some(self.filed())
+    }
+
+    fn storage_footprint(&self) -> (u64, u64) {
+        let layout = self.layout();
+        (layout.columns_total().saturating_add(layout.indexes), layout.directory)
+    }
+
     fn posting_rows_for(
         &self,
         column: usize,
@@ -918,6 +1095,64 @@ mod tests {
         assert_eq!(out.value_at(0, 0), Value::BigInt(10));
         assert_eq!(out.value_at(1, 0), Value::BigInt(20));
         assert_eq!(cursor.next_chunk(&mut out).expect("done"), SourceStatus::Finished);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_table_writer_appends_deletes_and_attached_storage_manages_tables() {
+        let dir = std::env::temp_dir().join(format!(
+            "brew-storage-native-writer-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("managed.brew");
+
+        let engine = NativeStorageEngine::new();
+        let attached = engine
+            .open(&StorageOptions {
+                location: Location::new(path.to_string_lossy().into_owned()),
+                read_only: false,
+                memory_limit: None,
+            })
+            .expect("open");
+        let txn = TxnContext::read_write(TxnId(1), 1);
+        let fields = vec![Field::new("id", LogicalType::BigInt)];
+        let table = attached.create_table(&txn, "main", "nums", &fields).expect("create_table");
+
+        let mut writer = table.create_writer(&txn).expect("create_writer");
+        let chunk = Chunk::new(vec![
+            Vector::from_values(
+                LogicalType::BigInt,
+                &[Value::BigInt(1), Value::BigInt(2), Value::BigInt(3)],
+            )
+            .expect("vec"),
+        ])
+        .expect("chunk");
+        assert_eq!(writer.append(&chunk).expect("append"), 3);
+        writer.finish().expect("finish");
+
+        let reopened = Catalog::open(&path).expect("reopen").table("nums").expect("table");
+        assert_eq!(reopened.table().rows(), 3);
+        assert!(reopened.filed() != (0, None));
+        let (data_bytes, dir_bytes) = PersistedTable::storage_footprint(&reopened);
+        assert!(data_bytes > 0 && dir_bytes > 0);
+
+        let storage2 = NativeTableStorage::new(Arc::new(reopened));
+        let mut del_writer = storage2.create_writer(&txn).expect("delete writer");
+        assert_eq!(del_writer.delete_rows(&[1]).expect("delete row 1"), 1);
+        del_writer.finish().expect("finish delete");
+
+        let after_delete = Catalog::open(&path).expect("reopen2").table("nums").expect("table2");
+        assert_eq!(after_delete.gone().map(|g| g.total), Some(1));
+
+        attached.drop_table(&txn, "main", "nums").expect("drop_table");
+        let after_drop = Catalog::open(&path).expect("reopen3");
+        assert!(after_drop.table("nums").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

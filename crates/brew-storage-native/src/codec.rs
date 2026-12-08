@@ -1240,7 +1240,7 @@ pub(crate) fn encode_catalog(
         out.extend_from_slice(&card.bytes);
     }
     if let Some(anchor) = anchor {
-        anchor.encode(&mut out)?;
+        anchor::encode_anchor(anchor, &mut out)?;
     }
     free::encode(free, &mut out)?;
     Ok(out)
@@ -1541,7 +1541,7 @@ pub(crate) fn decode_catalog(bytes: &[u8], size: u64) -> Result<Decoded> {
             }
             card = Some(KeptCard { device, bytes: cur.take(len)?.to_vec() });
         } else if tag == anchor::LOG_ANCHOR && anchor.is_none() && free.is_empty() {
-            anchor = Some(LogAnchor::decode(&mut cur)?);
+            anchor = Some(anchor::decode_anchor(&mut cur)?);
         } else if tag == free::FREE_EXTENTS && free.is_empty() {
             free = free::decode(&mut cur, size)?;
         } else {

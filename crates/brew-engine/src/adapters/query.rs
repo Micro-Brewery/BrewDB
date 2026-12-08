@@ -552,10 +552,7 @@ impl Shared {
         if declared.is_empty()
             && catalog.tables().all(|table| {
                 table.foreign().is_empty()
-                    && match table.rows().stored().and_then(brew_storage_native::native_reader) {
-                        Some(rows) => !brew_storage_native::graph::carries_links(rows),
-                        None => true,
-                    }
+                    && !table.rows().stored().is_some_and(|rows| rows.carries_links())
             })
         {
             return Arc::default();

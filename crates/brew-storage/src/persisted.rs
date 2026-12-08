@@ -8,11 +8,13 @@
 use std::any::Any;
 use std::fmt::Debug;
 use std::ops::Range as StdRange;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use brew_common::bounds::{Bound, Frequencies, Zones};
 use brew_common::stat::Stat;
-use brew_common::{Clustering, ColumnFacts, DeclaredType, Field, Result, Value};
+use brew_common::{Clustering, ColumnFacts, DeclaredType, Error, Field, Result, Value};
+use brew_io::Filesystem;
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Vector};
 
@@ -22,6 +24,107 @@ use crate::zone::{Probe, Range};
 
 /// Section kind tag for sealed key-index runs (`BREWKI1\0`).
 pub const KEY_RUNS_SECTION: &[u8; 8] = b"BREWKI1\0";
+
+/// Where a persisted table's directory and gone-rows record sit inside its backing file.
+///
+/// A commit that rewrites a table or marks additional rows deleted publishes a new offset pair,
+/// allowing readers and checkpoints to tell whether an in-memory handle still matches disk.
+pub type Filed = (u64, Option<u64>);
+
+/// Where WAL replay of one lane starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LaneStart {
+    /// Segment sequence number.
+    pub sequence: u64,
+    /// Byte offset inside that segment.
+    pub offset: u64,
+}
+
+/// Durable WAL anchor recorded inside a persisted database snapshot.
+///
+/// Every commit at or below [`Self::durable`] is already reflected in the persisted snapshot;
+/// replay begins at [`Self::lanes`] and skips commits at or below the durable cut or in
+/// [`Self::voids`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LogAnchor {
+    /// Database identifier matching segment headers in this database's WAL.
+    pub database: u64,
+    /// Durable commit cut already persisted in the snapshot.
+    pub durable: u64,
+    /// Starting segment and offset for each WAL lane.
+    pub lanes: Vec<LaneStart>,
+    /// Sorted timestamps above [`Self::durable`] that were lost and must never be replayed.
+    pub voids: Vec<u64>,
+}
+
+impl LogAnchor {
+    /// Whether a commit at timestamp `ts` should be replayed (above the durable cut and not void).
+    #[must_use]
+    pub fn replays(&self, ts: u64) -> bool {
+        ts > self.durable && self.voids.binary_search(&ts).is_err()
+    }
+}
+
+/// Maximum byte budget a load's global dictionaries may consume before demoting columns.
+#[must_use]
+pub fn dictionary_budget(limit: Option<u64>) -> u64 {
+    limit.map_or(u64::MAX, |limit| limit / 4)
+}
+
+/// Validates a database `BLOCK_SIZE` option (power of two in `[16384, 262144]`).
+///
+/// # Errors
+/// Returns [`Error::invalid_input`] if `size` is out of bounds or not a power of two.
+pub fn check_block_size(size: u64) -> Result<()> {
+    const SMALLEST: u64 = 16_384;
+    const LARGEST: u64 = 262_144;
+    if !size.is_power_of_two() {
+        return Err(Error::invalid_input(format!(
+            "the block size must be a power of two, got {size}"
+        )));
+    }
+    if size < SMALLEST {
+        return Err(Error::invalid_input(format!(
+            "the block size must be greater or equal than the minimum block size of {SMALLEST}, \
+             got {size}"
+        )));
+    }
+    if size > LARGEST {
+        return Err(Error::invalid_input(format!(
+            "the block size must be lesser or equal than the maximum block size of {LARGEST}, \
+             got {size}"
+        )));
+    }
+    Ok(())
+}
+
+/// Creates a unique scratch sibling path beside `path` for atomic snapshot publication, removing
+/// any stale scratch file left behind by an earlier crashed run of this process.
+///
+/// # Errors
+/// Returns an I/O error if removing a stale scratch file fails.
+pub fn scratch_path(path: &Path) -> Result<PathBuf> {
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    if temporary.exists() {
+        brew_io::RealFilesystem::new().remove(&temporary)?;
+    }
+    Ok(temporary)
+}
+
+/// Returns the parent directory of `path`, or `"."` for a bare file name.
+#[must_use]
+pub fn parent_dir(path: &Path) -> &Path {
+    path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Atomically publishes a written temporary file over `path` and fsyncs its parent directory.
+///
+/// # Errors
+/// Returns an I/O error if renaming or directory sync fails.
+pub fn atomic_publish(fs: &dyn Filesystem, temporary: &Path, path: &Path) -> Result<()> {
+    fs.rename(temporary, path)?;
+    fs.sync_dir(parent_dir(path))
+}
 
 /// The values one column's frequency synopsis lists, with a bound on everything it left out.
 #[derive(Debug, Clone)]
@@ -588,6 +691,23 @@ pub trait PersistedTable: Any + Debug + Send + Sync {
         _group_column: usize,
     ) -> Result<Option<Arc<dyn RunProjectionScanner>>> {
         Ok(None)
+    }
+
+    /// Whether this persisted table carries any stored forward-link or adjacency sections.
+    fn carries_links(&self) -> bool {
+        false
+    }
+
+    /// Location pair `(directory_offset, gone_rows_offset)` identifying this table's committed
+    /// version in its backing file, if file-backed.
+    fn filed(&self) -> Option<Filed> {
+        None
+    }
+
+    /// Storage byte footprint `(columns_and_indexes_bytes, directory_bytes)` from the committed
+    /// directory metadata without reading data pages.
+    fn storage_footprint(&self) -> (u64, u64) {
+        (0, 0)
     }
 
     /// Resolves exact matching row IDs from a per-value posting index on `column` when the

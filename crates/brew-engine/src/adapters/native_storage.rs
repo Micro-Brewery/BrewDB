@@ -19,43 +19,7 @@ use brew_vector::{Chunk, Data, Form, Selection, Vector};
 use crate::adapters::*;
 use crate::database::*;
 
-/// What a load's global dictionaries may hold between them before the fastest growing one stops
-/// taking values, which is a quarter of the memory limit.
-///
-/// The cap is there so a load cannot run out of memory on its dictionaries, and a fixed one was
-/// wrong both ways. At 512 MB it demoted `URL` on ten million rows of ClickBench on a machine with
-/// gigabytes to spare, and a demoted column is flattened on every read, which took `GROUP BY URL`
-/// from 0.09 s to 2.2 s and every `URL` filter from about 0.1 s to 0.8 s. A quarter sits next to
-/// the half [`page_budget`] gives the pages, so a tight limit still demotes early. No limit never
-/// demotes for size.
-pub(crate) fn dictionary_budget(limit: Option<u64>) -> u64 {
-    limit.map_or(u64::MAX, |limit| limit / 4)
-}
-
-/// Checks a block size the way the pin does before it makes a file, even though a native file is
-/// not laid out in blocks of that size.
-pub(crate) fn check_block_size(size: u64) -> Result<()> {
-    const SMALLEST: u64 = 16384;
-    const LARGEST: u64 = 262_144;
-    if !size.is_power_of_two() {
-        return Err(Error::invalid_input(format!(
-            "the block size must be a power of two, got {size}"
-        )));
-    }
-    if size < SMALLEST {
-        return Err(Error::invalid_input(format!(
-            "the block size must be greater or equal than the minimum block size of {SMALLEST}, \
-             got {size}"
-        )));
-    }
-    if size > LARGEST {
-        return Err(Error::invalid_input(format!(
-            "the block size must be lesser or equal than the maximum block size of {LARGEST}, \
-             got {size}"
-        )));
-    }
-    Ok(())
-}
+pub(crate) use brew_storage::persisted::{check_block_size, dictionary_budget};
 
 pub(crate) fn option_flag(value: &Value) -> Result<bool> {
     match value {
@@ -638,16 +602,14 @@ pub(crate) fn live_bytes(
             brew_catalog::Rows::Grown(reader, _) if extended.contains_key(&name.table) => reader,
             _ => continue,
         };
-        let Some(reader) = brew_storage_native::native_reader(reader.as_ref()) else { continue };
-        let layout = reader.layout();
-        let mut held = layout.columns_total().saturating_add(layout.indexes);
+        let (mut held, directory) = reader.storage_footprint();
         // Rows gone from a table still take their space, so only the share left counts as live.
         if let Some(gone) = catalog.table(name)?.rows().gone() {
-            let rows = reader.table().rows().max(1) as u128;
+            let rows = reader.row_count().max(1) as u128;
             let left = rows.saturating_sub(gone.total() as u128);
             held = u64::try_from(u128::from(held) * left / rows).unwrap_or(held);
         }
-        live = live.saturating_add(held).saturating_add(layout.directory);
+        live = live.saturating_add(held).saturating_add(directory);
     }
     Ok(live)
 }
