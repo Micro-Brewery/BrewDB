@@ -60,6 +60,9 @@ pub struct LinkJoin {
 }
 
 impl LogicalOperator for LinkJoin {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_link_join(self);
+    }
     fn keyword(&self) -> &'static str {
         "LinkJoin"
     }

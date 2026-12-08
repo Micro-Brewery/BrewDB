@@ -78,8 +78,8 @@ use brew_common::rules::Rule;
 use brew_common::{Field, LogicalType, Result};
 use brew_functions::FILE_ROW_NUMBER;
 use crate::plan::{
-    ColumnBinding, CompareOp, ConjunctionOp, Edge, Expr, ExprRef, Extreme, JoinKind, Key, Leaf,
-    NodeRef, Plan, Reducer,
+    AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr,
+    ConjunctionOp, Edge, ExprRef, Extreme, JoinKind, Key, Leaf, NodeRef, Plan, Reducer,
 };
 
 use crate::optimizer::estimate::{self, Facts};
@@ -261,7 +261,9 @@ fn rewrite(
     // The extremes, each a plain column of one relation with the type the aggregate returns.
     let mut extremes = Vec::new();
     for &aggregate in plan.expr_list(aggregates) {
-        let Expr::Aggregate { name, args, filter, .. } = plan.expr(aggregate) else {
+        let Some(&AggregateExpr { name, args, filter, .. }) =
+            plan.expr_as::<AggregateExpr>(aggregate)
+        else {
             return because("holds something that is not an aggregate call");
         };
         let called = plan.string(name).to_ascii_lowercase();
@@ -825,13 +827,14 @@ fn gather(
 
 /// Splits a predicate into the conjuncts of its top level `AND`.
 fn conjuncts(plan: &Plan, predicate: ExprRef, into: &mut Vec<ExprRef>) {
-    match plan.expr(predicate) {
-        Expr::Conjunction { op: ConjunctionOp::And, children } => {
-            for &child in plan.expr_list(children) {
-                conjuncts(plan, child, into);
-            }
+    if let Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) =
+        plan.expr_as::<ConjunctionExpr>(predicate)
+    {
+        for &child in plan.expr_list(children) {
+            conjuncts(plan, child, into);
         }
-        _ => into.push(predicate),
+    } else {
+        into.push(predicate);
     }
 }
 
@@ -902,10 +905,7 @@ impl Resolver<'_> {
 
     /// The column an expression is, if it is nothing but a column.
     fn plain(&self, plan: &Plan, expr: ExprRef) -> Option<Place> {
-        match plan.expr(expr) {
-            Expr::Column(binding) => self.place(plan, binding),
-            _ => None,
-        }
+        plan.expr_as::<ColumnExpr>(expr).and_then(|col| self.place(plan, col.binding))
     }
 }
 
@@ -921,7 +921,9 @@ fn equality(
     relations: &[Relation],
     condition: ExprRef,
 ) -> Option<(Place, Place)> {
-    let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
+    let &CompareExpr { op: CompareOp::Equal, left, right } =
+        plan.expr_as::<CompareExpr>(condition)?
+    else {
         return None;
     };
     let one = key(plan, find, relations, left)?;
@@ -931,15 +933,14 @@ fn equality(
 
 /// One side of a join equality, as the column it reads.
 fn key(plan: &Plan, find: &Resolver<'_>, relations: &[Relation], side: ExprRef) -> Option<Place> {
-    let place = match plan.expr(side) {
-        Expr::Cast { input, try_cast: false } => {
-            let place = find.plain(plan, input)?;
-            if !widens(&field(plan, relations, place).ty, plan.expr_type(side)) {
-                return None;
-            }
-            place
+    let place = if let Some(&CastExpr { input, try_cast: false }) = plan.expr_as::<CastExpr>(side) {
+        let place = find.plain(plan, input)?;
+        if !widens(&field(plan, relations, place).ty, plan.expr_type(side)) {
+            return None;
         }
-        _ => find.plain(plan, side)?,
+        place
+    } else {
+        find.plain(plan, side)?
     };
     keyed(&field(plan, relations, place).ty).then_some(place)
 }
@@ -2137,8 +2138,8 @@ fn narrow(
         _ => {
             let span = plan.expr_span(relation.local[0]);
             let children = plan.add_expr_list(&predicates);
-            plan.add_expr_at(
-                Expr::Conjunction { op: ConjunctionOp::And, children },
+            plan.add_expression_at(
+                ConjunctionExpr { op: ConjunctionOp::And, children },
                 LogicalType::Boolean,
                 span,
             )
@@ -2155,12 +2156,16 @@ fn rebound(
     moved: &HashMap<u32, u32>,
     find: &Resolver<'_>,
 ) -> ExprRef {
-    if let Expr::Column(binding) = plan.expr(expr) {
+    if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(expr) {
         let (_, column) =
             find.place(plan, binding).expect("the predicate was checked to read this");
         let ty = plan.expr_type(expr).clone();
         let span = plan.expr_span(expr);
-        return plan.add_expr_at(Expr::Column(ColumnBinding::new(fresh, moved[&column])), ty, span);
+        return plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(fresh, moved[&column])),
+            ty,
+            span,
+        );
     }
     walk::rebuild(plan, expr, &mut |plan, child| rebound(plan, child, fresh, moved, find))
 }

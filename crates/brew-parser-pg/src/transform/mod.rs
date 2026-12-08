@@ -28,8 +28,8 @@ use brew_common::session::IdentifierCase;
 use brew_common::{Error, Span};
 use brew_parser::Ast;
 use brew_parser::ast::{
-    Expr, ExprRef, OptionArg, QueryRef, Slice, SourceRef, Statement, StrRef, UtilityOption, Vacuum,
-    VacuumTarget, WindowRef,
+    ExprRef, InsertParsedExpression, OptionArg, QueryRef, Slice, SourceRef, Statement, StrRef,
+    UtilityOption, Vacuum, VacuumTarget, WindowRef,
 };
 use brew_parser::build::Interner;
 
@@ -363,7 +363,7 @@ impl<'a> Transform<'a> {
         self.interned.intern(&mut self.ast, text)
     }
 
-    fn push(&mut self, expr: Expr, location: i32) -> ExprRef {
+    fn push(&mut self, expr: impl InsertParsedExpression, location: i32) -> ExprRef {
         let span = self.at(location);
         self.ast.push_expr(expr, span)
     }

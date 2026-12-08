@@ -1,48 +1,21 @@
-//! Physical projection generation for a logical Project.
+//! Physical projection generation for a logical `Project`.
 
-use crate::Project;
-use crate::{InputBindings, Operator, PhysicalOperator, PhysicalPlannerRule, Schema, SourceResolver};
-use brew_common::{Error, Field, Result};
-use brew_logical_planner as logical;
-use brew_logical_planner::{NodeRef, Plan};
 use std::sync::Arc;
 
-#[derive(Debug)]
-pub(super) struct ProjectRule;
+use brew_common::{Error, Field, Result};
+use brew_logical_planner as logical;
+use brew_logical_planner::Plan;
 
-impl PhysicalPlannerRule for ProjectRule {
-    fn name(&self) -> &'static str {
-        "project"
-    }
-
-    fn matches(&self, plan: &Plan, node: NodeRef) -> bool {
-        plan.node(node).is::<logical::Project>()
-    }
-
-    fn plan_node(
-        &self,
-        plan: &Plan,
-        node: NodeRef,
-        inputs: &[usize],
-        operators: &mut Vec<Operator>,
-        _resolver: &mut dyn SourceResolver,
-    ) -> Result<Arc<dyn PhysicalOperator>> {
-        let input = *inputs.first().ok_or_else(|| Error::internal("project missing input"))?;
-        plan_project(plan, node, input, operators)
-    }
-}
+use crate::{InputBindings, Operator, PhysicalOperator, Project, Schema};
 
 pub(super) fn plan_project(
     plan: &Plan,
-    reference: NodeRef,
-    input: usize,
+    op: &logical::Project,
+    inputs: &[usize],
     operators: &[Operator],
 ) -> Result<Arc<dyn PhysicalOperator>> {
-    let Some(logical::Project { index, exprs, names, .. }) =
-        (plan.node(reference)).downcast_ref::<logical::Project>().copied()
-    else {
-        unreachable!("Project generation is dispatched only for a logical Project");
-    };
+    let input = *inputs.first().ok_or_else(|| Error::internal("project missing input"))?;
+    let logical::Project { index, exprs, names, .. } = *op;
     if input >= operators.len() {
         return Err(Error::internal("physical projection has no input"));
     }
@@ -53,7 +26,7 @@ pub(super) fn plan_project(
             "physical projection has different expression and name counts",
         ));
     }
-    let inputs = InputBindings::resolve(plan, &exprs, operators[input].output())?;
+    let bindings = InputBindings::resolve(plan, &exprs, operators[input].output())?;
     let fields = exprs
         .iter()
         .zip(names)
@@ -62,7 +35,7 @@ pub(super) fn plan_project(
     Ok(Arc::new(Project {
         input,
         exprs,
-        bindings: inputs,
+        bindings,
         output: Schema::numbered(fields, index),
         provided: operators[input].node.properties(),
     }))

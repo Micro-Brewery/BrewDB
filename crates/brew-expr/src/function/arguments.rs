@@ -85,23 +85,50 @@ pub fn expression_nullability(
     access: &impl crate::ExprAccess,
     expr: crate::ExprRef,
 ) -> Nullability {
-    match access.expr(expr) {
-        crate::Expr::Constant(value) => {
-            if access.value(value).is_null() {
+    struct NullabilityVisitor<'a, A: crate::ExprAccess> {
+        access: &'a A,
+        out: Nullability,
+    }
+    impl<A: crate::ExprAccess> crate::BoundExprVisitor for NullabilityVisitor<'_, A> {
+        fn visit_column(&mut self, _: &crate::ColumnExpr) {}
+        fn visit_input(&mut self, _: &crate::InputExpr) {}
+        fn visit_constant(&mut self, node: &crate::ConstantExpr) {
+            self.out = if self.access.value(node.value).is_null() {
                 Nullability::Nullable
             } else {
                 Nullability::Never
-            }
+            };
         }
-        crate::Expr::Cast { input, try_cast: false } => expression_nullability(access, input),
-        crate::Expr::Cast { try_cast: true, .. } => Nullability::Nullable,
-        crate::Expr::Function { name, .. } => access
-            .function(name)
-            .map_or(Nullability::Unknown, |f| f.descriptor().return_nullability),
-        crate::Expr::Compare {
-            op: crate::CompareOp::DistinctFrom | crate::CompareOp::NotDistinctFrom,
-            ..
-        } => Nullability::Never,
-        _ => Nullability::Unknown,
+        fn visit_cast(&mut self, node: &crate::CastExpr) {
+            self.out = if node.try_cast {
+                Nullability::Nullable
+            } else {
+                expression_nullability(self.access, node.input)
+            };
+        }
+        fn visit_compare(&mut self, node: &crate::CompareExpr) {
+            self.out = match node.op {
+                crate::CompareOp::DistinctFrom | crate::CompareOp::NotDistinctFrom => {
+                    Nullability::Never
+                }
+                _ => Nullability::Unknown,
+            };
+        }
+        fn visit_conjunction(&mut self, _: &crate::ConjunctionExpr) {}
+        fn visit_function(&mut self, node: &crate::FunctionExpr) {
+            self.out = self
+                .access
+                .function(node.name)
+                .map_or(Nullability::Unknown, |f| f.descriptor().return_nullability);
+        }
+        fn visit_aggregate(&mut self, _: &crate::AggregateExpr) {}
+        fn visit_window(&mut self, _: &crate::WindowExpr) {}
+        fn visit_case(&mut self, _: &crate::CaseExpr) {}
+        fn visit_lambda(&mut self, _: &crate::LambdaExpr) {}
+        fn visit_lambda_param(&mut self, _: &crate::LambdaParamExpr) {}
+        fn visit_extension(&mut self, _: &dyn crate::Expression) {}
     }
+    let mut visitor = NullabilityVisitor { access, out: Nullability::Unknown };
+    access.expression(expr).accept(&mut visitor);
+    visitor.out
 }

@@ -9,7 +9,7 @@
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_parser::Ast;
 use brew_parser::ast;
-use crate::plan::{Expr, ExprRef};
+use crate::plan::{ConstantExpr, ExprRef};
 
 use crate::bind::binder::Binder;
 use crate::bind::fold;
@@ -152,7 +152,7 @@ impl Binder<'_> {
     /// A `TYPE` constant for `ty`, which holds its canonical text.
     fn type_constant(&mut self, ty: &LogicalType) -> ExprRef {
         let reference = self.plan_mut().add_value(Value::Varchar(ty.to_string()));
-        self.add_expr(Expr::Constant(reference), LogicalType::Type)
+        self.add_expression(ConstantExpr::new(reference), LogicalType::Type)
     }
 }
 

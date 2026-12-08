@@ -56,7 +56,9 @@ use brew_common::bounds::{Bound, End};
 use brew_common::stat::Use;
 use brew_common::{Field, LogicalType, Result, Value};
 use crate::plan as logical;
-use crate::plan::{ColumnBinding, Expr, NodeRef, Plan};
+use crate::plan::{
+    AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, ConstantExpr, NodeRef, Plan,
+};
 
 use crate::optimizer::fold::days_after;
 use crate::optimizer::pass::{Context, Pass, producer};
@@ -98,7 +100,7 @@ pub fn fold(plan: &mut Plan) {
                 .zip(values)
                 .map(|(field, value)| {
                     let value = plan.add_value(value);
-                    plan.add_expr(Expr::Constant(value), field.ty.clone())
+                    plan.add_expression(ConstantExpr::new(value), field.ty.clone())
                 })
                 .collect();
             let columns = plan.add_fields(&fields);
@@ -135,9 +137,7 @@ fn answered(plan: &Plan, at: NodeRef) -> Option<(u32, Vec<Field>, Vec<Value>)> {
     let mut fields = Vec::with_capacity(aggregates.len());
     let mut values = Vec::with_capacity(aggregates.len());
     for aggregate in aggregates {
-        let Expr::Aggregate { name, args, filter, .. } = plan.expr(aggregate) else {
-            return None;
-        };
+        let &AggregateExpr { name, args, filter, .. } = plan.expr_as::<AggregateExpr>(aggregate)?;
         // DISTINCT is not consulted. The smallest of a set is the smallest of the list it came
         // from, which is the one modifier `MIN` and `MAX` do not care about.
         if filter.is_some() {
@@ -149,7 +149,7 @@ fn answered(plan: &Plan, at: NodeRef) -> Option<(u32, Vec<Field>, Vec<Value>)> {
             _ => return None,
         };
         let &[arg] = plan.expr_list(args) else { return None };
-        let Expr::Column(binding) = plan.expr(arg) else { return None };
+        let binding = plan.expr_as::<ColumnExpr>(arg)?.binding;
         let ty = plan.expr_type(aggregate).clone();
         let value = extreme(plan, input, binding.table, binding.column as usize, end, &ty)?;
         fields.push(Field::new(plan.string(name), ty));
@@ -234,7 +234,7 @@ pub(crate) fn span(plan: &Plan, binding: ColumnBinding, depth: u32) -> Option<(i
         {
             {
                 let &carried = plan.expr_list(exprs).get(binding.column as usize)?;
-                let Expr::Column(carried) = plan.expr(carried) else { return None };
+                let carried = plan.expr_as::<ColumnExpr>(carried)?.binding;
                 span(plan, carried, depth)
             }
         } else {
@@ -290,21 +290,18 @@ fn scanned(
         {
             {
                 let &carried = plan.expr_list(exprs).get(column)?;
-                let (binding, origin) = match plan.expr(carried) {
-                    Expr::Column(binding) => (binding, origin),
+                let (binding, origin) = if let Some(col) = plan.expr_as::<ColumnExpr>(carried) {
+                    (col.binding, origin)
+                } else if origin.is_none() {
                     // A date made from a stored count of days, which is how a Parquet file keeps one
                     // and how the ClickBench view turns it back. Only one, since a second origin on top
                     // of the first is a date plus a date.
-                    _ if origin.is_none() => {
-                        let (day, count) = days_after(plan, carried)?;
-                        let count = match plan.expr(count) {
-                            Expr::Cast { input, .. } => input,
-                            _ => count,
-                        };
-                        let Expr::Column(binding) = plan.expr(count) else { return None };
-                        (binding, Some(day))
-                    }
-                    _ => return None,
+                    let (day, count) = days_after(plan, carried)?;
+                    let count = plan.expr_as::<CastExpr>(count).map_or(count, |cast| cast.input);
+                    let binding = plan.expr_as::<ColumnExpr>(count)?.binding;
+                    (binding, Some(day))
+                } else {
+                    return None;
                 };
                 scanned(plan, input, binding.table, binding.column as usize, origin, depth)
             }

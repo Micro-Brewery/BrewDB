@@ -23,7 +23,7 @@
 use brew_common::{Error, Field, LogicalType, Result, SqlState, Value};
 use brew_parser::ast::{self, Ast};
 use crate::plan as logical;
-use crate::plan::{Arm, ColumnBinding, CompareOp, Expr, ExprRef, NodeRef};
+use crate::plan::{Arm, CaseExpr, ColumnBinding, ColumnExpr, CompareOp, ExprRef, NodeRef};
 
 use crate::bind::binder::Binder;
 use crate::bind::fold;
@@ -235,7 +235,7 @@ impl Binder<'_> {
             found.push((read.binding, read.ty.clone(), passing.names[at].clone()));
         }
         for (binding, ty, name) in found {
-            exprs.push(self.add_expr(Expr::Column(binding), ty));
+            exprs.push(self.add_expression(ColumnExpr::new(binding), ty));
             names.push(name);
         }
         Ok(())
@@ -255,7 +255,7 @@ impl Binder<'_> {
     ) -> Result<(NodeRef, Scope)> {
         let column = |this: &mut Self, at: usize| {
             let held = &over.columns[at];
-            this.add_expr(Expr::Column(held.binding), held.ty.clone())
+            this.add_expression(ColumnExpr::new(held.binding), held.ty.clone())
         };
         let read: Option<Vec<ExprRef>> =
             (over.len() > width).then(|| (width..over.len()).map(|at| column(self, at)).collect());
@@ -314,7 +314,9 @@ impl Binder<'_> {
                     let then = constant(self, &mark.value);
                     let arms = self.plan_mut().add_arms(&[Arm { when, then }]);
                     let otherwise = Some(constant(self, &mark.default));
-                    values.push(self.add_expr(Expr::Case { arms, otherwise }, mark.ty.clone()));
+                    values.push(
+                        self.add_expression(CaseExpr { arms, otherwise }, mark.ty.clone()),
+                    );
                     values.push(self.call("list_concat", vec![read[at + 1], path])?);
                 }
             }
@@ -363,7 +365,7 @@ impl Binder<'_> {
         for &at in positions {
             let held = &over.columns[at];
             names.push(held.name.clone());
-            values.push(self.add_expr(Expr::Column(held.binding), held.ty.clone()));
+            values.push(self.add_expression(ColumnExpr::new(held.binding), held.ty.clone()));
         }
         self.pack_row(&names, &values)
     }

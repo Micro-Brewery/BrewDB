@@ -19,7 +19,11 @@ use std::collections::HashMap;
 
 use brew_common::{Error, LogicalType, Result, Span, SqlState, Value};
 use brew_parser::{Ast, ast};
-use crate::plan::{ColumnBinding, Expr, ExprRef};
+use crate::plan::{
+    AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr,
+    ConjunctionExpr, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr, LambdaExpr,
+    LambdaParamExpr, Plan, WindowExpr,
+};
 
 use crate::bind::binder::Binder;
 use crate::bind::expr::{postgres_oid, written_oid};
@@ -145,9 +149,9 @@ impl Binder<'_> {
                 .state(SqlState::DATATYPE_MISMATCH)
                 .with_span(span));
         }
-        let parts: Vec<&str> = match ast.expr(right) {
-            ast::Expr::Column { name } => ast.name(name).collect(),
-            _ => Vec::new(),
+        let parts: Vec<&str> = match ast.expr_as::<ast::ColumnExpr>(right) {
+            Some(&ast::ColumnExpr { name }) => ast.name(name).collect(),
+            None => Vec::new(),
         };
         let Some(found) = self.find_collation(&parts).map_err(|error| error.with_span(span))?
         else {
@@ -422,11 +426,64 @@ impl Binder<'_> {
         if let Some(&derived) = self.collated.derived.get(&expr) {
             return Ok(derived);
         }
-        let plan = self.plan();
-        let inputs: Vec<ExprRef> = match plan.expr(expr) {
-            Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
-            Expr::Column(binding) => {
-                let binding = binding;
+        enum CollationShape {
+            Column(ColumnBinding),
+            Case { whens: Vec<ExprRef>, branches: Vec<ExprRef> },
+            Inputs(Vec<ExprRef>),
+        }
+        struct CollationInputs<'a> {
+            plan: &'a Plan,
+            shape: CollationShape,
+        }
+        impl BoundExprVisitor for CollationInputs<'_> {
+            fn visit_input(&mut self, _expr: &InputExpr) {
+                unreachable!("physical input slots cannot enter binding");
+            }
+            fn visit_column(&mut self, expr: &ColumnExpr) {
+                self.shape = CollationShape::Column(expr.binding);
+            }
+            fn visit_constant(&mut self, _expr: &ConstantExpr) {}
+            fn visit_lambda(&mut self, _expr: &LambdaExpr) {}
+            fn visit_lambda_param(&mut self, _expr: &LambdaParamExpr) {}
+            fn visit_cast(&mut self, expr: &CastExpr) {
+                self.shape = CollationShape::Inputs(vec![expr.input]);
+            }
+            fn visit_compare(&mut self, expr: &CompareExpr) {
+                self.shape = CollationShape::Inputs(vec![expr.left, expr.right]);
+            }
+            fn visit_conjunction(&mut self, expr: &ConjunctionExpr) {
+                self.shape = CollationShape::Inputs(self.plan.expr_list(expr.children).to_vec());
+            }
+            fn visit_function(&mut self, expr: &FunctionExpr) {
+                self.shape = CollationShape::Inputs(self.plan.expr_list(expr.args).to_vec());
+            }
+            fn visit_aggregate(&mut self, expr: &AggregateExpr) {
+                self.shape = CollationShape::Inputs(self.plan.expr_list(expr.args).to_vec());
+            }
+            fn visit_window(&mut self, expr: &WindowExpr) {
+                self.shape = CollationShape::Inputs(self.plan.expr_list(expr.args).to_vec());
+            }
+            fn visit_case(&mut self, expr: &CaseExpr) {
+                let arms = self.plan.arm_list(expr.arms);
+                let whens = arms.iter().map(|arm| arm.when).collect();
+                let branches = arms.iter().map(|arm| arm.then).chain(expr.otherwise).collect();
+                self.shape = CollationShape::Case { whens, branches };
+            }
+            fn visit_extension(&mut self, expr: &dyn Expression) {
+                let mut kids = Vec::new();
+                expr.for_each_child(self.plan, &mut |child| kids.push(child));
+                self.shape = CollationShape::Inputs(kids);
+            }
+        }
+        let shape = {
+            let plan = self.plan();
+            let mut visitor = CollationInputs { plan, shape: CollationShape::Inputs(Vec::new()) };
+            plan.expression(expr).accept(&mut visitor);
+            visitor.shape
+        };
+        let inputs: Vec<ExprRef> = match shape {
+            CollationShape::Column(binding) => {
+                let plan = self.plan();
                 let span = plan.expr_span(expr);
                 let collated = collatable(plan.expr_type(expr));
                 let result = match self.produced(binding)? {
@@ -443,26 +500,13 @@ impl Binder<'_> {
                 self.collated.derived.insert(expr, result);
                 return Ok(result);
             }
-            Expr::Cast { input, .. } => vec![input],
-            Expr::Compare { left, right, .. } => vec![left, right],
-            Expr::Conjunction { children: args, .. }
-            | Expr::Function { args, .. }
-            | Expr::Aggregate { args, .. }
-            | Expr::Window { args, .. } => plan.expr_list(args).to_vec(),
-            Expr::Case { arms, otherwise } => {
-                let arms = plan.arm_list(arms).to_vec();
-                let otherwise = otherwise;
-                for arm in &arms {
-                    self.derive_collation(arm.when)?;
+            CollationShape::Case { whens, branches } => {
+                for when in whens {
+                    self.derive_collation(when)?;
                 }
-                arms.iter().map(|arm| arm.then).chain(otherwise).collect()
+                branches
             }
-            Expr::Constant(_) | Expr::Lambda { .. } | Expr::LambdaParam(_) => Vec::new(),
-            Expr::Extension(_) => {
-                let mut kids = Vec::new();
-                plan.for_each_operand(expr, &mut |child| kids.push(child));
-                kids
-            }
+            CollationShape::Inputs(inputs) => inputs,
         };
         let merged = self.merge_collations(&inputs)?;
         let unresolved = matches!(
@@ -471,13 +515,15 @@ impl Binder<'_> {
         );
         if unresolved {
             let plan = self.plan();
-            let what = match plan.expr(expr) {
-                Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
-                Expr::Compare { left, .. } if collatable(plan.expr_type(left)) => {
-                    Some("string comparison")
-                }
-                Expr::Function { name, .. } => needs_collation(plan.string(name)),
-                _ => None,
+            if plan.is_expr::<InputExpr>(expr) {
+                unreachable!("physical input slots cannot enter binding");
+            }
+            let what = if let Some(&CompareExpr { left, .. }) = plan.expr_as::<CompareExpr>(expr) {
+                collatable(plan.expr_type(left)).then_some("string comparison")
+            } else if let Some(&FunctionExpr { name, .. }) = plan.expr_as::<FunctionExpr>(expr) {
+                needs_collation(plan.string(name))
+            } else {
+                None
             };
             if let Some(what) = what {
                 return Err(indeterminate(what));

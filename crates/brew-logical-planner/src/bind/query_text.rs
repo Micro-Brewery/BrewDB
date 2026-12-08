@@ -50,14 +50,16 @@ impl Binder<'_> {
                 }
             };
             let ty = self.plan().expr_type(bound).clone();
-            spelled.push(match ast.expr(argument.expr) {
-                ast::Expr::Literal { kind: LiteralKind::String, .. } | ast::Expr::Column { .. }
-                    if ty == LogicalType::Varchar =>
-                {
-                    "STRING_LITERAL".to_string()
-                }
-                _ if ty == LogicalType::Null => "\"NULL\"".to_string(),
-                _ => ty.to_string(),
+            let is_string_lit_or_col = matches!(
+                ast.expr_as::<ast::LiteralExpr>(argument.expr),
+                Some(&ast::LiteralExpr { kind: LiteralKind::String, .. })
+            ) || ast.is_expr::<ast::ColumnExpr>(argument.expr);
+            spelled.push(if is_string_lit_or_col && ty == LogicalType::Varchar {
+                "STRING_LITERAL".to_string()
+            } else if ty == LogicalType::Null {
+                "\"NULL\"".to_string()
+            } else {
+                ty.to_string()
             });
             match crate::bind::fold::value_of(self.plan(), bound) {
                 Ok(Some(value)) => values.push((value, ty)),

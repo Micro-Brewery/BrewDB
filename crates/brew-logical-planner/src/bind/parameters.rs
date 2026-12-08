@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use brew_common::{DeclaredType, Error, Field, LogicalType, Origin, Value};
 
+use crate::bind::expr_dispatcher::{ExprBinderDispatcher, default_expr_dispatcher};
 use crate::bind::kept::Kept;
 
 /// What a prepared statement was handed, by identifier.
@@ -40,6 +41,7 @@ pub(crate) struct BindingContext<'a> {
     pub(crate) parameters: &'a Parameters,
     pub(crate) functions: brew_expr::function::FunctionView,
     pub(crate) table_functions: brew_expr::table_function::TableFunctionView,
+    pub(crate) expr_dispatcher: &'a ExprBinderDispatcher,
 }
 impl<'a> BindingContext<'a> {
     pub(crate) fn new(
@@ -50,6 +52,7 @@ impl<'a> BindingContext<'a> {
             parameters,
             functions: functions.into(),
             table_functions: brew_functions::builtin_table_function_view(),
+            expr_dispatcher: default_expr_dispatcher(),
         }
     }
     pub(crate) fn with_tables(
@@ -57,7 +60,19 @@ impl<'a> BindingContext<'a> {
         functions: impl Into<brew_expr::function::FunctionView>,
         table_functions: brew_expr::table_function::TableFunctionView,
     ) -> Self {
-        Self { parameters, functions: functions.into(), table_functions }
+        Self {
+            parameters,
+            functions: functions.into(),
+            table_functions,
+            expr_dispatcher: default_expr_dispatcher(),
+        }
+    }
+    pub(crate) fn with_expr_dispatcher(
+        mut self,
+        expr_dispatcher: &'a ExprBinderDispatcher,
+    ) -> Self {
+        self.expr_dispatcher = expr_dispatcher;
+        self
     }
     pub(crate) fn uncaught(&self) -> Parameters {
         self.parameters.uncaught().with_functions(self.functions.clone())

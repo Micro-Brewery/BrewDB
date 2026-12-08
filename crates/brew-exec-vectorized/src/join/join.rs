@@ -95,7 +95,11 @@ use brew_functions::common::{Connective, combine, is_true};
 use brew_pipeline::legacy::{Sink, Stream};
 use brew_pipeline::{Lease, Progress};
 use brew_common::metrics::{Algorithm, Counters, Declined, Joined};
-use brew_logical_planner::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Plan, Slice};
+use brew_logical_planner::{
+    AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr,
+    CompareOp, ConjunctionExpr, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr,
+    JoinKind, LambdaExpr, LambdaParamExpr, Plan, Slice, WindowExpr,
+};
 use brew_vector::{Chunk, Data, Selection, VECTOR_SIZE, Validity, Vector};
 
 use crate::scan::buffer::Buffered;
@@ -1403,9 +1407,10 @@ impl<'a> Probe<'a> {
         let equalities = &self.equalities;
         (0..equalities.null_is_a_value.len())
             .filter(|&at| !equalities.null_is_a_value[at])
-            .filter_map(|at| match self.plan.expr(*equalities.left.get(at)?) {
-                Expr::Column(binding) => Some((at, binding)),
-                _ => None,
+            .filter_map(|at| {
+                self.plan
+                    .expr_as::<ColumnExpr>(*equalities.left.get(at)?)
+                    .map(|column| (at, column.binding))
             })
             .collect()
     }
@@ -1483,7 +1488,8 @@ impl<'a> Probe<'a> {
 
     /// The column of this side key `at` is, when it is a column and an integer one.
     fn integer_key(&self, keying: Keying<'_>, at: usize) -> Option<usize> {
-        let Expr::Column(binding) = keying.plan.expr(*keying.exprs.get(at)?) else {
+        let Some(&ColumnExpr { binding }) = keying.plan.expr_as::<ColumnExpr>(*keying.exprs.get(at)?)
+        else {
             return None;
         };
         let column = keying.schema.position_of(binding)?;
@@ -1605,7 +1611,9 @@ impl<'a> Probe<'a> {
         (0..equalities.null_is_a_value.len())
             .filter(|&at| !equalities.null_is_a_value[at])
             .filter_map(|at| {
-                let Expr::Column(binding) = self.plan.expr(*equalities.left.get(at)?) else {
+                let Some(&ColumnExpr { binding }) =
+                    self.plan.expr_as::<ColumnExpr>(*equalities.left.get(at)?)
+                else {
                     return None;
                 };
                 Some((*equalities.right.get(at)?, binding))
@@ -2902,68 +2910,117 @@ fn side_of(plan: &Plan, expr: ExprRef, driving: &Schema, gathered: &Schema) -> O
 
 /// Whether `expr` is a constant, or casts of one, which reads no row and calls nothing.
 fn constant(plan: &Plan, expr: ExprRef) -> bool {
-    match plan.expr(expr) {
-        Expr::Constant(_) => true,
-        Expr::Cast { input, .. } => constant(plan, input),
-        _ => false,
+    if plan.is_expr::<ConstantExpr>(expr) {
+        true
+    } else if let Some(&CastExpr { input, .. }) = plan.expr_as::<CastExpr>(expr) {
+        constant(plan, input)
+    } else {
+        false
     }
 }
 
 /// Calls `found` for every column `expr` reads.
 ///
 /// The same walk `brew_logical_planner::optimizer`'s `walk::columns` does, written again here because that one is private
-/// to the optimizer and this crate does not depend on it. Total over [`Expr`] on purpose rather than
+/// to the optimizer and this crate does not depend on it. Total over [`BoundExprVisitor`] on purpose rather than
 /// with a catch-all arm: a variant added later that holds expressions has to be added here too, and
 /// a match that compiles while quietly missing one would make a join key out of an expression whose
 /// columns nobody looked at.
 pub(crate) fn columns(plan: &Plan, expr: ExprRef, found: &mut impl FnMut(ColumnBinding)) {
-    match plan.expr(expr) {
-        Expr::Input(_) => unreachable!("logical join binding received a physical slot"),
-        Expr::Column(binding) => found(binding),
-        Expr::Constant(_) | Expr::LambdaParam(_) => {}
-        Expr::Cast { input, .. } => columns(plan, input, found),
-        Expr::Lambda { body, .. } => columns(plan, body, found),
-        Expr::Compare { left, right, .. } => {
-            columns(plan, left, found);
-            columns(plan, right, found);
-        }
-        Expr::Conjunction { children, .. } | Expr::Function { args: children, .. } => {
-            for &child in plan.expr_list(children) {
-                columns(plan, child, found);
-            }
-        }
-        Expr::Aggregate { args, filter, .. } => {
-            for &arg in plan.expr_list(args) {
-                columns(plan, arg, found);
-            }
-            if let Some(inner) = filter {
-                columns(plan, inner, found);
-            }
-        }
-        Expr::Window { args, filter, order, .. } => {
-            for &arg in plan.expr_list(args) {
-                columns(plan, arg, found);
-            }
-            if let Some(inner) = filter {
-                columns(plan, inner, found);
-            }
-            for key in plan.sort_key_list(order) {
-                columns(plan, key.expr, found);
-            }
-        }
-        Expr::Case { arms, otherwise } => {
-            for arm in plan.arm_list(arms) {
-                columns(plan, arm.when, found);
-                columns(plan, arm.then, found);
-            }
-            if let Some(inner) = otherwise {
-                columns(plan, inner, found);
-            }
-        }
-        Expr::Extension(_) => {
-            plan.for_each_operand(expr, &mut |child| columns(plan, child, found));
+    struct ColumnWalk<'a, F> {
+        plan: &'a Plan,
+        found: &'a mut F,
+    }
+
+    impl<F: FnMut(ColumnBinding)> ColumnWalk<'_, F> {
+        fn walk(&mut self, expr: ExprRef) {
+            let plan = self.plan;
+            plan.expression(expr).accept(self);
         }
     }
+
+    impl<F: FnMut(ColumnBinding)> BoundExprVisitor for ColumnWalk<'_, F> {
+        fn visit_input(&mut self, _expr: &InputExpr) {
+            unreachable!("logical join binding received a physical slot");
+        }
+
+        fn visit_column(&mut self, expr: &ColumnExpr) {
+            (self.found)(expr.binding);
+        }
+
+        fn visit_constant(&mut self, _expr: &ConstantExpr) {}
+
+        fn visit_lambda_param(&mut self, _expr: &LambdaParamExpr) {}
+
+        fn visit_cast(&mut self, expr: &CastExpr) {
+            self.walk(expr.input);
+        }
+
+        fn visit_lambda(&mut self, expr: &LambdaExpr) {
+            self.walk(expr.body);
+        }
+
+        fn visit_compare(&mut self, expr: &CompareExpr) {
+            self.walk(expr.left);
+            self.walk(expr.right);
+        }
+
+        fn visit_conjunction(&mut self, expr: &ConjunctionExpr) {
+            let plan = self.plan;
+            for &child in plan.expr_list(expr.children) {
+                self.walk(child);
+            }
+        }
+
+        fn visit_function(&mut self, expr: &FunctionExpr) {
+            let plan = self.plan;
+            for &arg in plan.expr_list(expr.args) {
+                self.walk(arg);
+            }
+        }
+
+        fn visit_aggregate(&mut self, expr: &AggregateExpr) {
+            let plan = self.plan;
+            for &arg in plan.expr_list(expr.args) {
+                self.walk(arg);
+            }
+            if let Some(inner) = expr.filter {
+                self.walk(inner);
+            }
+        }
+
+        fn visit_window(&mut self, expr: &WindowExpr) {
+            let plan = self.plan;
+            for &arg in plan.expr_list(expr.args) {
+                self.walk(arg);
+            }
+            if let Some(inner) = expr.filter {
+                self.walk(inner);
+            }
+            for key in plan.sort_key_list(expr.order) {
+                self.walk(key.expr);
+            }
+        }
+
+        fn visit_case(&mut self, expr: &CaseExpr) {
+            let plan = self.plan;
+            for arm in plan.arm_list(expr.arms) {
+                self.walk(arm.when);
+                self.walk(arm.then);
+            }
+            if let Some(inner) = expr.otherwise {
+                self.walk(inner);
+            }
+        }
+
+        fn visit_extension(&mut self, expr: &dyn Expression) {
+            let plan = self.plan;
+            expr.for_each_child(plan, &mut |child| self.walk(child));
+        }
+    }
+
+    let mut walk = ColumnWalk { plan, found };
+    walk.walk(expr);
 }
 
 /// The expressions a join's conditions line up, when any of them line two sides up.
@@ -3003,8 +3060,11 @@ fn equalities(
         residual: Vec::new(),
     };
     for &condition in conditions {
-        let Expr::Compare { op: op @ (CompareOp::Equal | CompareOp::NotDistinctFrom), left, right } =
-            plan.expr(condition)
+        let Some(&CompareExpr {
+            op: op @ (CompareOp::Equal | CompareOp::NotDistinctFrom),
+            left,
+            right,
+        }) = plan.expr_as::<CompareExpr>(condition)
         else {
             found.residual.push(condition);
             continue;
@@ -3113,14 +3173,14 @@ fn laid_keys(keying: Keying<'_>, rows: &Build) -> Option<Vec<Vector>> {
     keying
         .exprs
         .iter()
-        .map(|&expr| match keying.plan.expr(expr) {
+        .map(|&expr| match keying.plan.expr_as::<ColumnExpr>(expr) {
             // A constant is kept as one in the side, and the table is built over keys a row each.
-            Expr::Column(binding) => match rows.column(keying.schema.position_of(binding)?) {
+            Some(&ColumnExpr { binding }) => match rows.column(keying.schema.position_of(binding)?) {
                 // flatten: the table reads a key per row, so a constant key is laid out a row each.
                 Some(key) if key.constant_value().is_some() => key.flatten().ok(),
                 key => key.cloned(),
             },
-            _ => None,
+            None => None,
         })
         .collect()
 }
@@ -3267,7 +3327,10 @@ fn widen(left_row: &[Value], left_types: &[LogicalType], right: &Chunk) -> Resul
 #[cfg(test)]
 mod tests {
     use brew_common::{Cancel, Field, LogicalType, Memory, Value};
-    use brew_logical_planner::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Plan, Slice};
+    use brew_logical_planner::{
+        CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, FunctionExpr,
+        JoinKind, Plan, Slice,
+    };
     use brew_vector::{Data, Validity, Vector};
 
     use super::{
@@ -3298,17 +3361,20 @@ mod tests {
 
     /// A reference to the only column of the side numbered `table`.
     fn column(plan: &mut Plan, table: u32, ty: LogicalType) -> ExprRef {
-        plan.add_expr(Expr::Column(ColumnBinding::new(table, 0)), ty)
+        plan.add_expression(ColumnExpr::new(ColumnBinding::new(table, 0)), ty)
     }
 
     /// `left = right`, which is the one condition shape a lookup answers.
     fn equal(plan: &mut Plan, left: ExprRef, right: ExprRef) -> ExprRef {
-        plan.add_expr(Expr::Compare { op: CompareOp::Equal, left, right }, LogicalType::Boolean)
+        plan.add_expression(CompareExpr { op: CompareOp::Equal, left, right }, LogicalType::Boolean)
     }
 
     /// `left > right`, which is a residual wherever it turns up.
     fn greater(plan: &mut Plan, left: ExprRef, right: ExprRef) -> ExprRef {
-        plan.add_expr(Expr::Compare { op: CompareOp::Greater, left, right }, LogicalType::Boolean)
+        plan.add_expression(
+            CompareExpr { op: CompareOp::Greater, left, right },
+            LogicalType::Boolean,
+        )
     }
 
     /// A side of two integer columns, `k` to join on and `g` for the condition beside it.
@@ -3321,7 +3387,7 @@ mod tests {
 
     /// A reference to the column at `position` of the side numbered `table`.
     fn column_at(plan: &mut Plan, table: u32, position: u32, ty: LogicalType) -> ExprRef {
-        plan.add_expr(Expr::Column(ColumnBinding::new(table, position)), ty)
+        plan.add_expression(ColumnExpr::new(ColumnBinding::new(table, position)), ty)
     }
 
     fn pair_chunk(rows: &[(i32, i32)]) -> Chunk {
@@ -3761,7 +3827,7 @@ mod tests {
         let (left, right) = sides();
         let narrow = column(&mut plan, 0, LogicalType::Integer);
         let widened =
-            plan.add_expr(Expr::Cast { input: narrow, try_cast: false }, LogicalType::BigInt);
+            plan.add_expression(CastExpr { input: narrow, try_cast: false }, LogicalType::BigInt);
         let other = column(&mut plan, 1, LogicalType::BigInt);
         let condition = equal(&mut plan, widened, other);
 
@@ -3816,7 +3882,7 @@ mod tests {
         let other = column(&mut plan, 1, LogicalType::Integer);
         let name = plan.intern("+");
         let args = plan.add_expr_list(&[one, other]);
-        let sum = plan.add_expr(Expr::Function { name, args }, LogicalType::Integer);
+        let sum = plan.add_expression(FunctionExpr { name, args }, LogicalType::Integer);
 
         assert_eq!(side_of(&plan, one, &left, &right), Some(Side::Driving));
         assert_eq!(side_of(&plan, other, &left, &right), Some(Side::Gathered));
@@ -4148,8 +4214,8 @@ mod tests {
         let (left, right) = (pair_schema(0), pair_schema(1));
         let one = column_at(&mut plan, 0, 0, LogicalType::Integer);
         let other = column_at(&mut plan, 1, 0, LogicalType::Integer);
-        let condition = plan.add_expr(
-            Expr::Compare { op: CompareOp::NotDistinctFrom, left: one, right: other },
+        let condition = plan.add_expression(
+            CompareExpr { op: CompareOp::NotDistinctFrom, left: one, right: other },
             LogicalType::Boolean,
         );
         let conditions = plan.add_expr_list(&[condition]);
@@ -4165,7 +4231,7 @@ mod tests {
         let (left, right) = sides();
         let narrow = column(&mut plan, 0, LogicalType::Integer);
         let widened =
-            plan.add_expr(Expr::Cast { input: narrow, try_cast: false }, LogicalType::BigInt);
+            plan.add_expression(CastExpr { input: narrow, try_cast: false }, LogicalType::BigInt);
         let other = column(&mut plan, 1, LogicalType::BigInt);
         let condition = equal(&mut plan, widened, other);
         let conditions = plan.add_expr_list(&[condition]);
@@ -4231,7 +4297,7 @@ mod tests {
         let (left, right) = sides();
         let narrow = column(&mut plan, 0, LogicalType::Integer);
         let widened =
-            plan.add_expr(Expr::Cast { input: narrow, try_cast: false }, LogicalType::BigInt);
+            plan.add_expression(CastExpr { input: narrow, try_cast: false }, LogicalType::BigInt);
         let other = column(&mut plan, 1, LogicalType::BigInt);
         let condition = equal(&mut plan, widened, other);
         let conditions = plan.add_expr_list(&[condition]);
@@ -4268,7 +4334,7 @@ mod tests {
             let (left, right) = sides();
             let narrow = column(&mut plan, 0, LogicalType::Integer);
             let widened =
-                plan.add_expr(Expr::Cast { input: narrow, try_cast: false }, LogicalType::BigInt);
+                plan.add_expression(CastExpr { input: narrow, try_cast: false }, LogicalType::BigInt);
             let other = column(&mut plan, 1, LogicalType::BigInt);
             let condition = equal(&mut plan, widened, other);
             let conditions = plan.add_expr_list(&[condition]);
@@ -4312,7 +4378,7 @@ mod tests {
             let (left, right) = sides();
             let narrow = column(&mut plan, 0, LogicalType::Integer);
             let widened =
-                plan.add_expr(Expr::Cast { input: narrow, try_cast: false }, LogicalType::BigInt);
+                plan.add_expression(CastExpr { input: narrow, try_cast: false }, LogicalType::BigInt);
             let other = column(&mut plan, 1, LogicalType::BigInt);
             let condition = equal(&mut plan, widened, other);
             let conditions = plan.add_expr_list(&[condition]);

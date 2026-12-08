@@ -16,7 +16,7 @@ use brew_common::{Error, LogicalType, PaddedRows, Result, SqlState, Value};
 use brew_parser::NONE;
 use brew_parser::ast::{self, Ast};
 use crate::plan as logical;
-use crate::plan::{ColumnBinding, Expr, ExprRef, NodeRef};
+use crate::plan::{ColumnBinding, ColumnExpr, ExprRef, NodeRef};
 
 use crate::bind::binder::{Binder, ROWID};
 use crate::bind::scope::{Scope, Visible};
@@ -31,14 +31,17 @@ impl Binder<'_> {
         {
             return counts;
         }
-        let counts = ast.exprs.iter().any(|expr| match *expr {
-            ast::Expr::Function { name, args, .. } => {
+        let counts = ast.expr_refs().any(|id| {
+            if let Some(&ast::FunctionExpr { name, args, .. }) =
+                ast.expr_as::<ast::FunctionExpr>(id)
+            {
                 let args = ast.expr_list(args);
                 ast.name(name).last().is_some_and(|name| same_name(name, "count"))
                     && args.len() == 1
                     && counted_star(ast, args[0]).is_some()
+            } else {
+                false
             }
-            _ => false,
         }) || (self.semantics.padded_rows() == PaddedRows::Postgres
             && names_a_row(ast));
         self.counted = Some((key, counts));
@@ -52,7 +55,7 @@ impl Binder<'_> {
         let mut exprs = Vec::with_capacity(scope.columns.len() + 1);
         let mut names = Vec::with_capacity(scope.columns.len() + 1);
         for column in &scope.columns {
-            exprs.push(self.add_expr(Expr::Column(column.binding), column.ty.clone()));
+            exprs.push(self.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
             names.push(self.plan_mut().intern(&column.name));
         }
         for (at, column) in scope.columns.iter_mut().enumerate() {
@@ -105,7 +108,7 @@ impl Binder<'_> {
         match scope.markers_of(compare, &table)[..] {
             [(binding, scan)] => {
                 self.number_scan(scan);
-                return Ok(self.add_expr(Expr::Column(binding), LogicalType::BigInt));
+                return Ok(self.add_expression(ColumnExpr::new(binding), LogicalType::BigInt));
             }
             [] => {}
             _ => {
@@ -125,7 +128,7 @@ impl Binder<'_> {
             })
             .collect();
         if let [column] = structs[..] {
-            return Ok(self.add_expr(Expr::Column(column.binding), column.ty.clone()));
+            return Ok(self.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
         }
         // A relation whose marker a join could not carry, which is a full join the binder put
         // together out of other plans. Its rows are counted as rows, which only differs from the
@@ -149,7 +152,10 @@ pub(crate) fn refuse_star(
     args: &[ast::ExprRef],
 ) -> Result<()> {
     for &arg in args {
-        let ast::Expr::Star { qualifier, replacements } = ast.expr(arg) else { continue };
+        let Some(&ast::StarExpr { qualifier, replacements }) = ast.expr_as::<ast::StarExpr>(arg)
+        else {
+            continue;
+        };
         let lists = ast.star_lists(arg);
         let listed = !lists.exclude.is_empty() || !lists.renames.is_empty();
         let counted = same_name(name, "count") && !distinct && args.len() == 1;
@@ -189,19 +195,23 @@ fn names_a_row(ast: &Ast) -> bool {
         })
         .collect();
     !relations.is_empty()
-        && ast.exprs.iter().any(|expr| match *expr {
-            ast::Expr::Column { name } if name.len == 1 => ast
-                .name(name)
-                .next()
-                .is_some_and(|word| relations.iter().any(|relation| same_name(relation, word))),
-            _ => false,
+        && ast.expr_refs().any(|id| {
+            if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(id)
+                && name.len == 1
+            {
+                ast.name(name)
+                    .next()
+                    .is_some_and(|word| relations.iter().any(|relation| same_name(relation, word)))
+            } else {
+                false
+            }
         })
 }
 
 /// The qualifier of `expr` when it is `t.*` with nothing replaced.
 fn counted_star(ast: &Ast, expr: ast::ExprRef) -> Option<ast::Slice> {
-    match ast.expr(expr) {
-        ast::Expr::Star { qualifier, replacements }
+    match ast.expr_as::<ast::StarExpr>(expr) {
+        Some(&ast::StarExpr { qualifier, replacements })
             if !qualifier.is_empty() && replacements.is_empty() =>
         {
             Some(qualifier)

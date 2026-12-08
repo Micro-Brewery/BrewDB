@@ -16,7 +16,11 @@
 use std::fmt::{self, Write};
 
 use brew_common::{Field, LogicalType, Value};
-use brew_logical_planner::{ColumnBinding, Expr, ExprRef};
+use brew_logical_planner::{
+    AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr,
+    ConjunctionExpr, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr, LambdaExpr,
+    LambdaParamExpr, WindowExpr,
+};
 
 use crate::Schema;
 
@@ -37,101 +41,157 @@ fn form<W: Write>(
     expr: ExprRef,
     schema: &Schema,
 ) -> fmt::Result {
-    match plan.expr(expr) {
-        Expr::Input(position) => match schema.fields().get(position as usize) {
-            Some(field) => out.write_str(&field.name),
-            None => write!(out, "$input.{position}"),
-        },
-        Expr::Column(binding) => match schema.position_of(binding) {
-            Some(position) => out.write_str(&schema.fields()[position].name),
-            // Unreachable from a message, since an expression over a column the schema does not
-            // have fails before it computes anything. Written the way the plan dump writes it
-            // rather than panicked on, because no error message is worth a panic.
-            None => write!(out, "#{}.{}", binding.table, binding.column),
-        },
+    struct Formatter<'a, P, W> {
+        plan: &'a P,
+        out: &'a mut W,
+        expr: ExprRef,
+        schema: &'a Schema,
+        result: fmt::Result,
+    }
+    impl<P: brew_expr::ExprAccess, W: Write> BoundExprVisitor for Formatter<'_, P, W> {
+        fn visit_input(&mut self, node: &InputExpr) {
+            self.result = match self.schema.fields().get(node.index as usize) {
+                Some(field) => self.out.write_str(&field.name),
+                None => write!(self.out, "$input.{}", node.index),
+            };
+        }
+        fn visit_column(&mut self, node: &ColumnExpr) {
+            let binding = node.binding;
+            self.result = match self.schema.position_of(binding) {
+                Some(position) => self.out.write_str(&self.schema.fields()[position].name),
+                // Unreachable from a message, since an expression over a column the schema does not
+                // have fails before it computes anything. Written the way the plan dump writes it
+                // rather than panicked on, because no error message is worth a panic.
+                None => write!(self.out, "#{}.{}", binding.table, binding.column),
+            };
+        }
         // An interval is the one constant that is quoted and cast rather than written plain, which
         // is `'1 day'::INTERVAL`. It is also the only constant of its kind that can reach a
         // message at all: every other non numeric type is folded away before the division that
         // would name it, and dividing an interval by zero is the one division of a non number
         // there is. Measured for #393.
-        Expr::Constant(value) => match plan.value(value) {
-            held @ Value::Interval { .. } => write!(out, "'{held}'::INTERVAL"),
-            held => write!(out, "{held}"),
-        },
-        Expr::Cast { input, try_cast } => {
-            out.write_str(if try_cast { "TRY_CAST(" } else { "CAST(" })?;
-            form(plan, out, input, schema)?;
-            write!(out, " AS {})", plan.expr_type(expr))
+        fn visit_constant(&mut self, node: &ConstantExpr) {
+            self.result = match self.plan.value(node.value) {
+                held @ Value::Interval { .. } => write!(self.out, "'{held}'::INTERVAL"),
+                held => write!(self.out, "{held}"),
+            };
         }
-        Expr::Compare { op, left, right } => {
-            out.write_char('(')?;
-            form(plan, out, left, schema)?;
-            write!(out, " {} ", op.symbol())?;
-            form(plan, out, right, schema)?;
-            out.write_char(')')
+        fn visit_cast(&mut self, node: &CastExpr) {
+            self.result = (|| {
+                self.out.write_str(if node.try_cast { "TRY_CAST(" } else { "CAST(" })?;
+                form(self.plan, self.out, node.input, self.schema)?;
+                write!(self.out, " AS {})", self.plan.expr_type(self.expr))
+            })();
         }
-        Expr::Conjunction { op, children } => {
-            out.write_char('(')?;
-            for (position, &child) in plan.expr_list(children).iter().enumerate() {
-                if position > 0 {
-                    write!(out, " {} ", op.keyword())?;
+        fn visit_compare(&mut self, node: &CompareExpr) {
+            self.result = (|| {
+                self.out.write_char('(')?;
+                form(self.plan, self.out, node.left, self.schema)?;
+                write!(self.out, " {} ", node.op.symbol())?;
+                form(self.plan, self.out, node.right, self.schema)?;
+                self.out.write_char(')')
+            })();
+        }
+        fn visit_conjunction(&mut self, node: &ConjunctionExpr) {
+            self.result = (|| {
+                self.out.write_char('(')?;
+                for (position, &child) in self.plan.expr_list(node.children).iter().enumerate() {
+                    if position > 0 {
+                        write!(self.out, " {} ", node.op.keyword())?;
+                    }
+                    form(self.plan, self.out, child, self.schema)?;
                 }
-                form(plan, out, child, schema)?;
-            }
-            out.write_char(')')
+                self.out.write_char(')')
+            })();
         }
-        Expr::Function { name, args }
-        | Expr::Aggregate { name, args, .. }
-        | Expr::Window { name, args, .. } => {
-            call(plan, out, plan.function_name(name), args, schema)
+        fn visit_function(&mut self, node: &FunctionExpr) {
+            self.result = call(
+                self.plan,
+                self.out,
+                self.plan.function_name(node.name),
+                node.args,
+                self.schema,
+            );
         }
-        Expr::Case { arms, otherwise } => {
-            out.write_str("CASE")?;
-            for arm in plan.arm_list(arms) {
-                out.write_str(" WHEN ")?;
-                form(plan, out, arm.when, schema)?;
-                out.write_str(" THEN ")?;
-                form(plan, out, arm.then, schema)?;
-            }
-            if let Some(otherwise) = otherwise {
-                out.write_str(" ELSE ")?;
-                form(plan, out, otherwise, schema)?;
-            }
-            out.write_str(" END")
+        fn visit_aggregate(&mut self, node: &AggregateExpr) {
+            self.result = call(
+                self.plan,
+                self.out,
+                self.plan.function_name(node.name),
+                node.args,
+                self.schema,
+            );
+        }
+        fn visit_window(&mut self, node: &WindowExpr) {
+            self.result = call(
+                self.plan,
+                self.out,
+                self.plan.function_name(node.name),
+                node.args,
+                self.schema,
+            );
+        }
+        fn visit_case(&mut self, node: &CaseExpr) {
+            self.result = (|| {
+                self.out.write_str("CASE")?;
+                for arm in self.plan.arm_list(node.arms) {
+                    self.out.write_str(" WHEN ")?;
+                    form(self.plan, self.out, arm.when, self.schema)?;
+                    self.out.write_str(" THEN ")?;
+                    form(self.plan, self.out, arm.then, self.schema)?;
+                }
+                if let Some(otherwise) = node.otherwise {
+                    self.out.write_str(" ELSE ")?;
+                    form(self.plan, self.out, otherwise, self.schema)?;
+                }
+                self.out.write_str(" END")
+            })();
         }
         // The body is run over the parameters as columns of their own, and when the message comes
         // from inside it the schema it was given has them under their names. From outside, the
         // lambda puts them there itself.
-        Expr::LambdaParam(binding) => match schema.position_of(binding) {
-            Some(position) => out.write_str(&schema.fields()[position].name),
-            None => write!(out, "@{}.{}", binding.table, binding.column),
-        },
-        Expr::Lambda { table, params, body } => {
-            let names = plan.name_list(params);
-            out.write_str("(lambda ")?;
-            let mut fields = Vec::with_capacity(names.len());
-            let mut bindings = Vec::with_capacity(names.len());
-            for (at, &name) in names.iter().enumerate() {
-                if at > 0 {
-                    out.write_str(", ")?;
-                }
-                out.write_str(plan.string(name))?;
-                fields.push(Field::new(plan.string(name), LogicalType::Null));
-                bindings.push(ColumnBinding::new(table, at as u32));
-            }
-            out.write_str(": ")?;
-            match Schema::new(fields, bindings) {
-                Ok(inner) => form(plan, out, body, &Schema::concat(schema, &inner))?,
-                Err(_) => form(plan, out, body, schema)?,
-            }
-            out.write_char(')')
+        fn visit_lambda_param(&mut self, node: &LambdaParamExpr) {
+            let binding = node.binding;
+            self.result = match self.schema.position_of(binding) {
+                Some(position) => self.out.write_str(&self.schema.fields()[position].name),
+                None => write!(self.out, "@{}.{}", binding.table, binding.column),
+            };
         }
-        Expr::Extension(reference) => {
-            let mut formatted = String::new();
-            plan.expression(reference).format_expr(plan.as_access(), reference, &mut formatted)?;
-            out.write_str(&formatted)
+        fn visit_lambda(&mut self, node: &LambdaExpr) {
+            self.result = (|| {
+                let names = self.plan.name_list(node.params);
+                self.out.write_str("(lambda ")?;
+                let mut fields = Vec::with_capacity(names.len());
+                let mut bindings = Vec::with_capacity(names.len());
+                for (at, &name) in names.iter().enumerate() {
+                    if at > 0 {
+                        self.out.write_str(", ")?;
+                    }
+                    self.out.write_str(self.plan.string(name))?;
+                    fields.push(Field::new(self.plan.string(name), LogicalType::Null));
+                    bindings.push(ColumnBinding::new(node.table, at as u32));
+                }
+                self.out.write_str(": ")?;
+                match Schema::new(fields, bindings) {
+                    Ok(inner) => {
+                        form(self.plan, self.out, node.body, &Schema::concat(self.schema, &inner))?
+                    }
+                    Err(_) => form(self.plan, self.out, node.body, self.schema)?,
+                }
+                self.out.write_char(')')
+            })();
+        }
+        fn visit_extension(&mut self, node: &dyn Expression) {
+            self.result = (|| {
+                let mut formatted = String::new();
+                node.format_expr(self.plan.as_access(), self.expr, &mut formatted)?;
+                self.out.write_str(&formatted)
+            })();
         }
     }
+    let mut visitor = Formatter { plan, out, expr, schema, result: Ok(()) };
+    plan.expression(expr).accept(&mut visitor);
+    visitor.result
 }
 
 /// A binary operator goes between its operands and everything else goes in front of them.

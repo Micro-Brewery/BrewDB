@@ -15,6 +15,9 @@ pub struct Sort {
 }
 
 impl LogicalOperator for Sort {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_sort(self);
+    }
     fn keyword(&self) -> &'static str {
         "Sort"
     }

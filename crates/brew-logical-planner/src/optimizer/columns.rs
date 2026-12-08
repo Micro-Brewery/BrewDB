@@ -39,7 +39,9 @@ use crate::plan as logical;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use brew_common::{LogicalType, Result};
-use crate::plan::{Arm, ColumnBinding, Expr, ExprRef, JoinKind, NodeRef, Plan, Slice};
+use crate::plan::{
+    AggregateExpr, ColumnBinding, ColumnExpr, ExprRef, InputExpr, JoinKind, NodeRef, Plan, Slice,
+};
 
 use crate::optimizer::pass::{Context, Pass, top_down};
 
@@ -133,7 +135,7 @@ pub fn prune(plan: &mut Plan) {
             read.entry(binding.table).or_default().insert(binding.column);
         }
         for &expr in &found.order[mark..] {
-            if let Expr::Column(binding) = plan.expr(expr) {
+            if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(expr) {
                 read.entry(binding.table).or_default().insert(binding.column);
             }
         }
@@ -143,7 +145,7 @@ pub fn prune(plan: &mut Plan) {
         return;
     }
     for &expr in &found.order {
-        let Expr::Column(binding) = plan.expr(expr) else { continue };
+        let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(expr) else { continue };
         let Some(positions) = moved.get(&binding.table) else { continue };
         let to = positions[binding.column as usize];
         plan.rebind(expr, ColumnBinding::new(binding.table, to));
@@ -292,8 +294,8 @@ fn narrow(
                 let chosen: Vec<_> = if counted {
                     let name = plan.intern("count_star");
                     let args = plan.add_expr_list(&[]);
-                    let call = Expr::Aggregate { name, args, distinct: false, filter: None };
-                    vec![plan.add_expr(call, LogicalType::BigInt)]
+                    let call = AggregateExpr { name, args, distinct: false, filter: None };
+                    vec![plan.add_expression(call, LogicalType::BigInt)]
                 } else {
                     kept.iter()
                         .filter(|&&at| at >= keys)
@@ -320,11 +322,9 @@ fn narrow(
 
 /// Whether `call` is a plain `count(*)`.
 fn counts(plan: &Plan, call: ExprRef) -> bool {
-    matches!(
-        plan.expr(call),
-        Expr::Aggregate { name, args, filter: None, .. }
-            if plan.string(name) == "count_star" && args.is_empty()
-    )
+    plan.expr_as::<AggregateExpr>(call).is_some_and(|agg| {
+        agg.filter.is_none() && plan.string(agg.name) == "count_star" && agg.args.is_empty()
+    })
 }
 
 /// Takes out every interior projection that only hands columns of its input on.
@@ -395,12 +395,12 @@ pub fn forward(plan: &mut Plan) {
         let bindings: Option<Vec<ColumnBinding>> = plan
             .expr_list(exprs)
             .iter()
-            .map(|&expr| match plan.expr(expr) {
-                Expr::Input(_) => {
-                    unreachable!("physical input slots cannot enter logical optimization")
-                }
-                Expr::Column(binding) => Some(binding),
-                _ => None,
+            .map(|&expr| {
+                assert!(
+                    !plan.is_expr::<InputExpr>(expr),
+                    "physical input slots cannot enter logical optimization"
+                );
+                plan.expr_as::<ColumnExpr>(expr).map(|col| col.binding)
             })
             .collect();
         let Some(bindings) = bindings else { continue };
@@ -416,7 +416,9 @@ pub fn forward(plan: &mut Plan) {
         expressions(plan, node, &mut found);
     }
     for &expr in &found.order {
-        let Expr::Column(mut binding) = plan.expr(expr) else { continue };
+        let Some(&ColumnExpr { mut binding }) = plan.expr_as::<ColumnExpr>(expr) else {
+            continue;
+        };
         let mut moved = false;
         while let Some(to) =
             forwarded.get(&binding.table).and_then(|columns| columns.get(binding.column as usize))
@@ -754,48 +756,14 @@ fn walk(plan: &Plan, expr: ExprRef, found: &mut Found) {
         return;
     }
     found.order.push(expr);
-    match plan.expr(expr) {
-        Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
-        Expr::Column(_) | Expr::Constant(_) | Expr::LambdaParam(_) => {}
-        // A body reads the columns it captures once per element, and they are read all the same.
-        Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => walk(plan, input, found),
-        Expr::Compare { left, right, .. } => {
-            walk(plan, left, found);
-            walk(plan, right, found);
-        }
-        Expr::Conjunction { children, .. } => list(plan, children, found),
-        Expr::Function { args, .. } => list(plan, args, found),
-        Expr::Aggregate { args, filter, .. } => {
-            list(plan, args, found);
-            if let Some(filter) = filter {
-                walk(plan, filter, found);
-            }
-        }
-        Expr::Window { args, filter, order, .. } => {
-            list(plan, args, found);
-            if let Some(filter) = filter {
-                walk(plan, filter, found);
-            }
-            for key in plan.sort_key_list(order).to_vec() {
-                walk(plan, key.expr, found);
-            }
-        }
-        Expr::Case { arms, otherwise } => {
-            for &Arm { when, then } in plan.arm_list(arms) {
-                walk(plan, when, found);
-                walk(plan, then, found);
-            }
-            if let Some(otherwise) = otherwise {
-                walk(plan, otherwise, found);
-            }
-        }
-        Expr::Extension(_) => {
-            let mut children = Vec::new();
-            plan.for_each_operand(expr, &mut |child| children.push(child));
-            for child in children {
-                walk(plan, child, found);
-            }
-        }
+    assert!(
+        !plan.is_expr::<InputExpr>(expr),
+        "physical input slots cannot enter logical optimization"
+    );
+    let mut children = Vec::new();
+    plan.for_each_operand(expr, &mut |child| children.push(child));
+    for child in children {
+        walk(plan, child, found);
     }
 }
 

@@ -75,7 +75,10 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use brew_common::bounds::{Bound, Op};
 use brew_common::{Field, LogicalType};
-use brew_logical_planner::{ColumnBinding, Expr, ExprRef, NodeRef, Plan, Slice, SortKey};
+use brew_logical_planner::{
+    CastExpr, ColumnBinding, ColumnExpr, ConstantExpr, ExprRef, FunctionExpr, NodeRef, Plan, Slice,
+    SortKey,
+};
 use brew_storage::zone::Range;
 use brew_vector::{Chunk, Vector};
 
@@ -213,7 +216,7 @@ pub(crate) struct Through {
 impl Through {
     /// Prepares `key` against the column `leaf` reads, which is the one column [`rising`] found.
     fn of(plan: &Plan, key: ExprRef, leaf: ExprRef) -> Option<Self> {
-        let Expr::Column(binding) = plan.expr(leaf) else { return None };
+        let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(leaf) else { return None };
         let column = plan.expr_type(leaf).clone();
         let schema = Schema::new(vec![Field::new("key", column.clone())], vec![binding]).ok()?;
         let key = Prepared::one(plan, key, &schema).ok()?;
@@ -266,14 +269,13 @@ pub(crate) fn arm(cutoff: &Cutoff, plan: &Plan, input: NodeRef, keys: Slice) -> 
         return None;
     }
     let mut through = None;
-    let mut binding = match plan.expr(expr) {
-        Expr::Column(binding) => binding,
-        _ => {
-            let leaf = rising(plan, expr)?;
-            through = Some((expr, leaf));
-            let Expr::Column(binding) = plan.expr(leaf) else { return None };
-            binding
-        }
+    let mut binding = if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(expr) {
+        binding
+    } else {
+        let leaf = rising(plan, expr)?;
+        through = Some((expr, leaf));
+        let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(leaf) else { return None };
+        binding
     };
     let mut at = input;
     'arm_loop: loop {
@@ -307,15 +309,21 @@ pub(crate) fn arm(cutoff: &Cutoff, plan: &Plan, input: NodeRef, keys: Slice) -> 
                 {
                     if binding.table == index {
                         let expr = *plan.expr_list(exprs).get(binding.column as usize)?;
-                        binding = match plan.expr(expr) {
-                            Expr::Column(inner) => inner,
-                            _ if through.is_none() => {
-                                let leaf = rising(plan, expr)?;
-                                through = Some((expr, leaf));
-                                let Expr::Column(inner) = plan.expr(leaf) else { return None };
-                                inner
-                            }
-                            _ => return None,
+                        binding = if let Some(&ColumnExpr { binding: inner }) =
+                            plan.expr_as::<ColumnExpr>(expr)
+                        {
+                            inner
+                        } else if through.is_none() {
+                            let leaf = rising(plan, expr)?;
+                            through = Some((expr, leaf));
+                            let Some(&ColumnExpr { binding: inner }) =
+                                plan.expr_as::<ColumnExpr>(leaf)
+                            else {
+                                return None;
+                            };
+                            inner
+                        } else {
+                            return None;
                         };
                     }
                     at = input;
@@ -350,35 +358,33 @@ pub(crate) fn arm(cutoff: &Cutoff, plan: &Plan, input: NodeRef, keys: Slice) -> 
 /// that comes out null at some value is a key every other row is ordered ahead of, under the
 /// `NULLS LAST` this is armed for, so it bends nothing.
 fn rising(plan: &Plan, expr: ExprRef) -> Option<ExprRef> {
-    match plan.expr(expr) {
-        Expr::Column(_) => Some(expr),
-        Expr::Cast { input, .. } => {
-            let (from, to) = (plan.expr_type(input), plan.expr_type(expr));
-            let kept = ((from.is_integer() || matches!(from, LogicalType::Decimal { .. }))
-                && to.is_numeric())
-                || matches!(
-                    (from, to),
-                    (LogicalType::Date, LogicalType::Timestamp)
-                        | (LogicalType::Timestamp, LogicalType::Date)
-                );
-            if kept { rising(plan, input) } else { None }
-        }
-        Expr::Function { name, args } => {
-            let ty = plan.expr_type(expr);
-            match (plan.string(name), plan.expr_list(args)) {
-                ("+", &[one, other]) if shifted(ty) => match (fixed(plan, one), fixed(plan, other))
-                {
-                    (true, false) => moving(plan, other),
-                    (false, true) => moving(plan, one),
-                    _ => None,
-                },
-                ("-", &[one, other]) if shifted(ty) && fixed(plan, other) && !fixed(plan, one) => {
-                    moving(plan, one)
-                }
+    if plan.is_expr::<ColumnExpr>(expr) {
+        Some(expr)
+    } else if let Some(&CastExpr { input, .. }) = plan.expr_as::<CastExpr>(expr) {
+        let (from, to) = (plan.expr_type(input), plan.expr_type(expr));
+        let kept = ((from.is_integer() || matches!(from, LogicalType::Decimal { .. }))
+            && to.is_numeric())
+            || matches!(
+                (from, to),
+                (LogicalType::Date, LogicalType::Timestamp)
+                    | (LogicalType::Timestamp, LogicalType::Date)
+            );
+        if kept { rising(plan, input) } else { None }
+    } else if let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(expr) {
+        let ty = plan.expr_type(expr);
+        match (plan.string(name), plan.expr_list(args)) {
+            ("+", &[one, other]) if shifted(ty) => match (fixed(plan, one), fixed(plan, other)) {
+                (true, false) => moving(plan, other),
+                (false, true) => moving(plan, one),
                 _ => None,
+            },
+            ("-", &[one, other]) if shifted(ty) && fixed(plan, other) && !fixed(plan, one) => {
+                moving(plan, one)
             }
+            _ => None,
         }
-        _ => None,
+    } else {
+        None
     }
 }
 
@@ -390,7 +396,9 @@ fn moving(plan: &Plan, expr: ExprRef) -> Option<ExprRef> {
     if plan.expr_type(expr) != &LogicalType::Interval {
         return rising(plan, expr);
     }
-    let Expr::Function { name, args } = plan.expr(expr) else { return None };
+    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(expr) else {
+        return None;
+    };
     let &[count] = plan.expr_list(args) else { return None };
     matches!(
         plan.string(name),
@@ -408,7 +416,7 @@ fn shifted(ty: &LogicalType) -> bool {
 
 /// Whether `expr` is a constant that is not null.
 fn fixed(plan: &Plan, expr: ExprRef) -> bool {
-    matches!(plan.expr(expr), Expr::Constant(value) if !plan.value(value).is_null())
+    plan.expr_as::<ConstantExpr>(expr).is_some_and(|constant| !plan.value(constant.value).is_null())
 }
 
 /// Whether `bound` would exclude more than `held` already does.

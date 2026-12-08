@@ -68,8 +68,8 @@ use brew_common::rules::Rule;
 use brew_common::{LogicalType, Result};
 use crate::plan as logical;
 use crate::plan::{
-    BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef, Plan,
-    Slice,
+    AggregateExpr, BuildSide, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr,
+    ConjunctionOp, ExprRef, JoinKind, NodeRef, Plan, Slice,
 };
 
 use crate::optimizer::estimate::Facts;
@@ -116,7 +116,7 @@ fn cluster(plan: &mut Plan, links: &[Linked], stats: &Facts) {
             continue;
         };
         let &[key] = plan.expr_list(groups) else { continue };
-        let Expr::Column(binding) = plan.expr(key) else { continue };
+        let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(key) else { continue };
         match sorted(plan, input, binding, links, 16) {
             Some(Run::Ascending) => found.push((index, false)),
             Some(Run::Grouped) => found.push((index, true)),
@@ -166,7 +166,7 @@ fn sorted(
         {
             {
                 let &carried = plan.expr_list(exprs).get(binding.column as usize)?;
-                let Expr::Column(carried) = plan.expr(carried) else { return None };
+                let carried = plan.expr_as::<ColumnExpr>(carried)?.binding;
                 sorted(plan, input, carried, links, depth)
             }
         } else if let Some(logical::Get { index, table, columns, .. }) =
@@ -223,12 +223,14 @@ fn produces(plan: &Plan, at: NodeRef, binding: ColumnBinding) -> bool {
 /// probe, so a join this says yes to is always a probe.
 fn probed(plan: &Plan, conditions: Slice, driving: NodeRef, held: NodeRef) -> bool {
     plan.expr_list(conditions).iter().any(|&condition| {
-        let Expr::Compare { op: CompareOp::Equal | CompareOp::NotDistinctFrom, left, right } =
-            plan.expr(condition)
+        let Some(&CompareExpr { op: CompareOp::Equal | CompareOp::NotDistinctFrom, left, right }) =
+            plan.expr_as::<CompareExpr>(condition)
         else {
             return false;
         };
-        let (Expr::Column(one), Expr::Column(other)) = (plan.expr(left), plan.expr(right)) else {
+        let (Some(&ColumnExpr { binding: one }), Some(&ColumnExpr { binding: other })) =
+            (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ColumnExpr>(right))
+        else {
             return false;
         };
         plan.expr_type(left) == plan.expr_type(right)
@@ -253,15 +255,12 @@ fn narrow(plan: &mut Plan, at: NodeRef, links: &[Linked], stats: &Facts) -> Opti
         return None;
     }
     let calls = plan.expr_list(aggregates).to_vec();
-    if calls.iter().any(|&call| matches!(plan.expr(call), Expr::Aggregate { distinct: true, .. })) {
+    if calls.iter().any(|&call| plan.expr_as::<AggregateExpr>(call).is_some_and(|a| a.distinct)) {
         return None;
     }
     let bindings = keys
         .iter()
-        .map(|&key| match plan.expr(key) {
-            Expr::Column(binding) => Some(binding),
-            _ => None,
-        })
+        .map(|&key| plan.expr_as::<ColumnExpr>(key).map(|col| col.binding))
         .collect::<Option<Vec<_>>>()?;
     if keys.iter().any(|&key| plan.expr_type(key).is_nested() || !plan.expr_type(key).is_keyed()) {
         return None;
@@ -280,9 +279,9 @@ fn narrow(plan: &mut Plan, at: NodeRef, links: &[Linked], stats: &Facts) -> Opti
     for (position, &key) in keys.iter().enumerate() {
         if position != lead {
             let args = plan.add_expr_list(&[key]);
-            let call = Expr::Aggregate { name, args, distinct: false, filter: None };
+            let call = AggregateExpr { name, args, distinct: false, filter: None };
             let (ty, span) = (plan.expr_type(key).clone(), plan.expr_span(key));
-            staged_calls.push(plan.add_expr_at(call, ty, span));
+            staged_calls.push(plan.add_expression_at(call, ty, span));
         }
     }
     let kept = plan.add_expr_list(&[keys[lead]]);
@@ -322,7 +321,7 @@ fn column(plan: &mut Plan, table: u32, position: usize, source: ExprRef) -> Expr
     let position = u32::try_from(position).expect("an aggregate cannot have this many columns");
     let ty = plan.expr_type(source).clone();
     let span = plan.expr_span(source);
-    plan.add_expr_at(Expr::Column(ColumnBinding::new(table, position)), ty, span)
+    plan.add_expression_at(ColumnExpr::new(ColumnBinding::new(table, position)), ty, span)
 }
 
 /// What the rows under an aggregate say about which columns fix which.
@@ -359,7 +358,9 @@ impl Fixed {
             {
                 {
                     for (position, &expr) in plan.expr_list(exprs).iter().enumerate() {
-                        if let Expr::Column(inner) = plan.expr(expr) {
+                        if let Some(&ColumnExpr { binding: inner }) =
+                            plan.expr_as::<ColumnExpr>(expr)
+                        {
                             let position = u32::try_from(position).unwrap_or(u32::MAX);
                             self.equal.push((ColumnBinding::new(index, position), inner));
                         }
@@ -426,23 +427,23 @@ impl Fixed {
 
     /// Records the column equalities in the `AND` of `predicate`.
     fn equalities(&mut self, plan: &Plan, predicate: ExprRef) {
-        match plan.expr(predicate) {
-            Expr::Conjunction { op: ConjunctionOp::And, children } => {
-                for &child in plan.expr_list(children) {
-                    self.equalities(plan, child);
-                }
+        if let Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) =
+            plan.expr_as::<ConjunctionExpr>(predicate)
+        {
+            for &child in plan.expr_list(children) {
+                self.equalities(plan, child);
             }
-            Expr::Compare { op: CompareOp::Equal, left, right } => {
-                let (Expr::Column(one), Expr::Column(other)) =
-                    (plan.expr(left), plan.expr(right))
-                else {
-                    return;
-                };
-                if plan.expr_type(left) == plan.expr_type(right) && exact(plan.expr_type(left)) {
-                    self.equal.push((one, other));
-                }
+        } else if let Some(&CompareExpr { op: CompareOp::Equal, left, right }) =
+            plan.expr_as::<CompareExpr>(predicate)
+        {
+            let (Some(&ColumnExpr { binding: one }), Some(&ColumnExpr { binding: other })) =
+                (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ColumnExpr>(right))
+            else {
+                return;
+            };
+            if plan.expr_type(left) == plan.expr_type(right) && exact(plan.expr_type(left)) {
+                self.equal.push((one, other));
             }
-            _ => {}
         }
     }
 

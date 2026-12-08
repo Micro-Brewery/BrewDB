@@ -8,7 +8,7 @@
 
 use brew_common::{Error, LogicalType, Result, StateKey, Value};
 use brew_functions::{FunctionKind, kind_of, resolve};
-use crate::plan::{Expr, ExprRef};
+use crate::plan::{ExprRef, FunctionExpr};
 
 use crate::bind::binder::Binder;
 use crate::bind::fold;
@@ -84,7 +84,7 @@ impl Binder<'_> {
         };
         let args = self.plan_mut().add_expr_list(&bound);
         let recorded = self.plan_mut().intern(&recorded);
-        Ok(Some(self.add_expr(Expr::Function { name: recorded, args }, returns)))
+        Ok(Some(self.add_expression(FunctionExpr { name: recorded, args }, returns)))
     }
 }
 
@@ -169,7 +169,7 @@ impl Binder<'_> {
         );
         let args = self.plan_mut().add_expr_list(&[data]);
         let recorded = self.plan_mut().intern(TO_STATE);
-        Ok(self.add_expr(Expr::Function { name: recorded, args }, ty))
+        Ok(self.add_expression(FunctionExpr { name: recorded, args }, ty))
     }
 
     /// The constants of a `to_aggregate_state`, one per argument and a null for an argument that

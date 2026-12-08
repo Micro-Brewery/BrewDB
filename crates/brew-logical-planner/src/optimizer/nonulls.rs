@@ -67,7 +67,10 @@
 use brew_common::rules::Rule;
 use brew_common::{Result, Value};
 use crate::plan as logical;
-use crate::plan::{ColumnBinding, CompareOp, Expr, ExprRef, NodeRef, Plan, Slice};
+use crate::plan::{
+    AggregateExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConstantExpr, ExprRef,
+    FunctionExpr, NodeRef, Plan, Slice,
+};
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::{columns, eliminate, estimate, fold, link, shared, walk};
@@ -169,7 +172,8 @@ fn settle(plan: &mut Plan) -> bool {
 /// has to run, and pulling an empty result up through the plan above it is a pass of its own that
 /// runs after this one.
 fn certain(plan: &Plan, expr: ExprRef) -> bool {
-    matches!(plan.expr(expr), Expr::Constant(value) if plan.value(value) == &Value::Boolean(true))
+    plan.expr_as::<ConstantExpr>(expr)
+        .is_some_and(|c| plan.value(c.value) == &Value::Boolean(true))
 }
 
 /// The expression with every null test over a column the store proved has no nulls replaced.
@@ -179,7 +183,9 @@ fn certain(plan: &Plan, expr: ExprRef) -> bool {
 /// expression and the comparison the binder built is the authority on its own.
 fn decided(plan: &mut Plan, input: NodeRef, expr: ExprRef) -> ExprRef {
     let rebuilt = walk::rebuild(plan, expr, &mut |plan, child| decided(plan, input, child));
-    let Expr::Compare { op, left, right } = plan.expr(rebuilt) else { return rebuilt };
+    let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(rebuilt) else {
+        return rebuilt;
+    };
     // `IS NULL` binds to `IS NOT DISTINCT FROM NULL` and `IS NOT NULL` to `IS DISTINCT FROM NULL`,
     // which is what makes both of them a comparison here rather than a function.
     let answer = match op {
@@ -194,7 +200,7 @@ fn decided(plan: &mut Plan, input: NodeRef, expr: ExprRef) -> ExprRef {
     let ty = plan.expr_type(rebuilt).clone();
     let span = plan.expr_span(rebuilt);
     let value = plan.add_value(Value::Boolean(answer));
-    plan.add_expr_at(Expr::Constant(value), ty, span)
+    plan.add_expression_at(ConstantExpr::new(value), ty, span)
 }
 
 /// The column a null test is about, where the two operands are a column and a null.
@@ -202,11 +208,10 @@ fn decided(plan: &mut Plan, input: NodeRef, expr: ExprRef) -> ExprRef {
 /// A column on either side, since `NULL IS NOT DISTINCT FROM x` is the same question written the
 /// other way round and nothing obliges the binder to have normalized it.
 fn tested(plan: &Plan, left: ExprRef, right: ExprRef) -> Option<ColumnBinding> {
-    let null = |expr| matches!(plan.expr(expr), Expr::Constant(v) if plan.value(v).is_null());
-    let column = |expr| match plan.expr(expr) {
-        Expr::Column(binding) => Some(binding),
-        _ => None,
+    let null = |expr| {
+        plan.expr_as::<ConstantExpr>(expr).is_some_and(|c| plan.value(c.value).is_null())
     };
+    let column = |expr| plan.expr_as::<ColumnExpr>(expr).map(|col| col.binding);
     column(left).filter(|_| null(right)).or_else(|| column(right).filter(|_| null(left)))
 }
 
@@ -220,7 +225,9 @@ fn counted(plan: &mut Plan, input: NodeRef, aggregates: Slice) -> Option<Slice> 
     let held = plan.expr_list(aggregates).to_vec();
     let mut rewritten = held.clone();
     for slot in &mut rewritten {
-        let Expr::Aggregate { name, args, distinct: false, filter } = plan.expr(*slot) else {
+        let Some(&AggregateExpr { name, args, distinct: false, filter }) =
+            plan.expr_as::<AggregateExpr>(*slot)
+        else {
             continue;
         };
         if plan.string(name) != "count" {
@@ -233,8 +240,8 @@ fn counted(plan: &mut Plan, input: NodeRef, aggregates: Slice) -> Option<Slice> 
         let name = plan.intern("count_star");
         let ty = plan.expr_type(*slot).clone();
         let span = plan.expr_span(*slot);
-        let aggregate = Expr::Aggregate { name, args: Slice::EMPTY, distinct: false, filter };
-        *slot = plan.add_expr_at(aggregate, ty, span);
+        let aggregate = AggregateExpr { name, args: Slice::EMPTY, distinct: false, filter };
+        *slot = plan.add_expression_at(aggregate, ty, span);
     }
     (rewritten != held).then(|| plan.add_expr_list(&rewritten))
 }
@@ -248,14 +255,15 @@ const VALUED: [&str; 5] = ["strlen", "length", "octet_length", "lower", "upper"]
 /// A cast is not one of them, because a cast can be the one that makes a null, as one from JSON
 /// does with a JSON `null`.
 pub(crate) fn never_null(plan: &Plan, input: NodeRef, expr: ExprRef) -> bool {
-    match plan.expr(expr) {
-        Expr::Column(binding) => estimate::never_null(plan, input, binding),
-        Expr::Constant(value) => !plan.value(value).is_null(),
-        Expr::Function { name, args } => {
-            VALUED.contains(&plan.string(name))
-                && plan.expr_list(args).iter().all(|&arg| never_null(plan, input, arg))
-        }
-        _ => false,
+    if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(expr) {
+        estimate::never_null(plan, input, binding)
+    } else if let Some(&ConstantExpr { value }) = plan.expr_as::<ConstantExpr>(expr) {
+        !plan.value(value).is_null()
+    } else if let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(expr) {
+        VALUED.contains(&plan.string(name))
+            && plan.expr_list(args).iter().all(|&arg| never_null(plan, input, arg))
+    } else {
+        false
     }
 }
 

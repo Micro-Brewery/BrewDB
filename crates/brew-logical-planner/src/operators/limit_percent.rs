@@ -36,6 +36,9 @@ pub struct LimitPercent {
 }
 
 impl LogicalOperator for LimitPercent {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_limit_percent(self);
+    }
     fn keyword(&self) -> &'static str {
         "LimitPercent"
     }

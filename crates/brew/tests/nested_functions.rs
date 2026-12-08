@@ -19,7 +19,11 @@ fn specialized_binder_calls_retain_implementations() {
         panic!("project")
     };
     for &expr in plan.expr_list(exprs) {
-        let brew_logical_planner::Expr::Function { name, .. } = plan.expr(expr) else { panic!("function") };
+        let Some(&brew_logical_planner::FunctionExpr { name, .. }) =
+            plan.expr_as::<brew_logical_planner::FunctionExpr>(expr)
+        else {
+            panic!("function")
+        };
         assert!(plan.function(name).is_some(), "{}", plan.function_name(name));
     }
 }

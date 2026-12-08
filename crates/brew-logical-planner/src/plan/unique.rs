@@ -46,7 +46,9 @@ use std::collections::BTreeSet;
 use crate::plan::plan::Plan;
 use crate::plan::types::{Bound, JoinKind};
 use crate::plan::{ExprRef, NodeRef, Slice};
-use brew_expr::{ColumnBinding, CompareOp, ConjunctionOp, Expr};
+use brew_expr::{
+    ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr,
+};
 
 /// What is known about telling one node's rows apart.
 ///
@@ -220,194 +222,127 @@ fn postorder(plan: &Plan, at: NodeRef, out: &mut Vec<NodeRef>) {
 
 /// What one node's output is known to be keyed by, given what its inputs are.
 fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
-    let below = |node: NodeRef| known[node as usize].clone();
-    {
-        let matched_relation = plan.node(at);
-        // One row and no columns, which is the empty key and the reason the empty key exists.
-        if matched_relation.is::<logical::Dummy>() {
-            Keys::single()
-        } else
-        // The group expressions tell the groups apart, because that is what grouping is. An
-        // ungrouped aggregate has none of them and produces exactly one row, so the empty key falls
-        // out of the same rule rather than needing its own.
-        //
-        // A group expression that reads a column the input holds constant is a column with one
-        // value, so it comes out constant too and drops out of the key. That is what makes
-        // `WHERE a = 1 GROUP BY a, b` a group by `b`, and with every group column fixed it is the
-        // empty key and one row.
-        if let Some(logical::Aggregate { input, index, groups, .. }) =
-            matched_relation.downcast_ref::<logical::Aggregate>().copied()
-        {
-            {
-                let source = below(input);
-                let mut keys = Keys::default();
-                for (position, expr) in plan.expr_list(groups).iter().enumerate() {
-                    let Expr::Column(binding) = plan.expr(*expr) else { continue };
-                    if source.constants.contains(&binding) {
-                        keys.constants.insert(ColumnBinding::new(index, at_most_u32(position)));
-                    }
+    struct UniqueVisitor<'a> {
+        plan: &'a Plan,
+        known: &'a [Keys],
+        out: Keys,
+    }
+    impl UniqueVisitor<'_> {
+        fn below(&self, node: NodeRef) -> Keys {
+            self.known[node as usize].clone()
+        }
+    }
+    impl crate::operators::LogicalOperatorVisitor for UniqueVisitor<'_> {
+        fn visit_dummy(&mut self, _: &logical::Dummy) {
+            self.out = Keys::single();
+        }
+        fn visit_aggregate(&mut self, op: &logical::Aggregate) {
+            let source = self.below(op.input);
+            let mut keys = Keys::default();
+            for (position, expr) in self.plan.expr_list(op.groups).iter().enumerate() {
+                let Some(&ColumnExpr { binding }) = self.plan.expr_as::<ColumnExpr>(*expr) else {
+                    continue;
+                };
+                if source.constants.contains(&binding) {
+                    keys.constants.insert(ColumnBinding::new(op.index, at_most_u32(position)));
                 }
-                keys.add(
-                    (0..len(plan, groups))
-                        .map(|position| ColumnBinding::new(index, position))
-                        .collect(),
-                );
-                keys
             }
-        } else
-        // Plain `DISTINCT` keys the whole row. `DISTINCT ON` keys the expressions it was written
-        // with, when they are columns: one row survives per value of them, which is the definition.
-        // An expression that is not a column is one this cannot name in a key, and a key that
-        // mentions a column nobody can read is worse than no key.
-        if let Some(logical::Distinct { input, on }) =
-            matched_relation.downcast_ref::<logical::Distinct>().copied()
-        {
-            {
-                let mut keys = below(input);
-                if on.len == 0 {
-                    keys.row = true;
-                    return keys;
-                }
-                let exprs = plan.expr_list(on);
-                let mut columns = Vec::with_capacity(exprs.len());
-                for expr in exprs {
-                    let Expr::Column(binding) = plan.expr(*expr) else { return keys };
-                    columns.push(binding);
-                }
-                keys.add(columns);
-                keys
+            keys.add(
+                (0..len(self.plan, op.groups))
+                    .map(|position| ColumnBinding::new(op.index, position))
+                    .collect(),
+            );
+            self.out = keys;
+        }
+        fn visit_distinct(&mut self, op: &logical::Distinct) {
+            let mut keys = self.below(op.input);
+            if op.on.len == 0 {
+                keys.row = true;
+                self.out = keys;
+                return;
             }
-        } else
-        // A set operation that is not `ALL` eliminates duplicates over its whole output, and one
-        // that is `ALL` is a concatenation and keeps nothing: the same row may come from both sides.
-        //
-        // A recursive definition without `ALL` adds a row only when it is not already there, which
-        // is the same promise.
-        if let Some((all,)) = matched_relation
-            .downcast_ref::<logical::SetOp>()
-            .copied()
-            .map(|logical::SetOp { all, .. }| (all,))
-            .or_else(|| {
-                matched_relation
-                    .downcast_ref::<logical::RecursiveCte>()
-                    .copied()
-                    .map(|logical::RecursiveCte { all, .. }| (all,))
-            })
-        {
-            if all { Keys::unknown() } else { Keys::whole_row() }
-        } else
-        // A filter drops rows and never adds one, so every key survives. What it adds is the
-        // constants: a column the predicate holds equal to a literal has one value in everything
-        // that gets through, and that is the dependency `WHERE a = 1 GROUP BY a, b` needs.
-        if let Some(logical::Filter { input, predicate }) =
-            matched_relation.downcast_ref::<logical::Filter>().copied()
-        {
-            {
-                let mut keys = below(input);
-                for column in fixed(plan, predicate) {
-                    keys.fix(column);
-                }
-                keys
+            let exprs = self.plan.expr_list(op.on);
+            let mut columns = Vec::with_capacity(exprs.len());
+            for expr in exprs {
+                let Some(&ColumnExpr { binding }) = self.plan.expr_as::<ColumnExpr>(*expr) else {
+                    self.out = keys;
+                    return;
+                };
+                columns.push(binding);
             }
-        } else
-        // Reordering and appending change nothing about which rows there are.
-        if let Some((input,)) = matched_relation
-            .downcast_ref::<logical::Sort>()
-            .copied()
-            .map(|logical::Sort { input, .. }| (input,))
-            .or_else(|| {
-                matched_relation
-                    .downcast_ref::<logical::Window>()
-                    .copied()
-                    .map(|logical::Window { input, .. }| (input,))
-            })
-        {
-            below(input)
-        } else
-        // Taking a prefix keeps every key, and a prefix of one row is the empty key whatever was
-        // underneath. A share of the input is a prefix whose length nothing here knows, so it keeps
-        // the keys and claims nothing about how many rows there are: a percentage that works out at
-        // one row is still one row of something this cannot count.
-        // A count that is read off the rows while the query runs is a number nobody has here, so
-        // it falls in with every other prefix this cannot measure.
-        if let Some(logical::Limit { input, count, .. }) =
-            matched_relation.downcast_ref::<logical::Limit>().copied()
-        {
-            match count {
+            keys.add(columns);
+            self.out = keys;
+        }
+        fn visit_set_op(&mut self, op: &logical::SetOp) {
+            self.out = if op.all { Keys::unknown() } else { Keys::whole_row() };
+        }
+        fn visit_recursive_cte(&mut self, op: &logical::RecursiveCte) {
+            self.out = if op.all { Keys::unknown() } else { Keys::whole_row() };
+        }
+        fn visit_filter(&mut self, op: &logical::Filter) {
+            let mut keys = self.below(op.input);
+            for column in fixed(self.plan, op.predicate) {
+                keys.fix(column);
+            }
+            self.out = keys;
+        }
+        fn visit_sort(&mut self, op: &logical::Sort) {
+            self.out = self.below(op.input);
+        }
+        fn visit_window(&mut self, op: &logical::Window) {
+            self.out = self.below(op.input);
+        }
+        fn visit_limit(&mut self, op: &logical::Limit) {
+            self.out = match op.count {
                 Bound::Rows(0 | 1) => Keys::single(),
-                Bound::All | Bound::Rows(_) | Bound::Read(_) => below(input),
+                Bound::All | Bound::Rows(_) | Bound::Read(_) => self.below(op.input),
+            };
+        }
+        fn visit_limit_percent(&mut self, op: &logical::LimitPercent) {
+            self.out = self.below(op.input);
+        }
+        fn visit_limit_ties(&mut self, op: &logical::LimitTies) {
+            self.out = self.below(op.input);
+        }
+        fn visit_top_n(&mut self, op: &logical::TopN) {
+            self.out = if op.count <= 1 { Keys::single() } else { self.below(op.input) };
+        }
+        fn visit_project(&mut self, op: &logical::Project) {
+            let mut moved = Vec::new();
+            for (position, expr) in self.plan.expr_list(op.exprs).iter().enumerate() {
+                if let Some(&ColumnExpr { binding }) = self.plan.expr_as::<ColumnExpr>(*expr) {
+                    moved.push((binding, ColumnBinding::new(op.index, at_most_u32(position))));
+                }
             }
-        } else
-        // Ties can make any count more rows than it says, so even a count of one keeps only the
-        // keys of the input.
-        if let Some((input,)) = matched_relation
-            .downcast_ref::<logical::LimitPercent>()
-            .copied()
-            .map(|logical::LimitPercent { input, .. }| (input,))
-            .or_else(|| {
-                matched_relation
-                    .downcast_ref::<logical::LimitTies>()
-                    .copied()
-                    .map(|logical::LimitTies { input, .. }| (input,))
-            })
-        {
-            below(input)
-        } else if let Some(logical::TopN { input, count, .. }) =
-            matched_relation.downcast_ref::<logical::TopN>().copied()
-        {
-            if count <= 1 { Keys::single() } else { below(input) }
-        } else
-        // A projection produces its own columns, so a key survives only if every column in it is
-        // passed through, and it comes out renamed to where it was passed through to. The whole row
-        // claim does not survive at all, because proving a projection is a permutation of its input
-        // needs the input's width and this is the one caller that would ever ask for it. A
-        // `SELECT DISTINCT a, b` that projects to `a` is the case that loses, and it loses by
-        // saying nothing rather than by saying something that is false one shape later.
-        if let Some(logical::Project { input, index, exprs, .. }) =
-            matched_relation.downcast_ref::<logical::Project>().copied()
-        {
-            {
-                let mut moved = Vec::new();
-                for (position, expr) in plan.expr_list(exprs).iter().enumerate() {
-                    if let Expr::Column(binding) = plan.expr(*expr) {
-                        moved.push((binding, ColumnBinding::new(index, at_most_u32(position))));
-                    }
+            let source = self.below(op.input);
+            let mut keys = Keys::default();
+            for (from, to) in &moved {
+                if source.constants.contains(from) {
+                    keys.constants.insert(*to);
                 }
-                let source = below(input);
-                let mut keys = Keys::default();
-                for (from, to) in &moved {
-                    if source.constants.contains(from) {
-                        keys.constants.insert(*to);
-                    }
-                }
-                for set in &source.sets {
-                    let mut mapped = Vec::with_capacity(set.len());
-                    for column in set {
-                        let Some((_, to)) = moved.iter().find(|(from, _)| from == column) else {
-                            mapped.clear();
-                            break;
-                        };
-                        mapped.push(*to);
-                    }
-                    if mapped.len() == set.len() {
-                        keys.add(mapped);
-                    }
-                }
-                keys
             }
-        } else
-        // A row of the product is a row of each side, so a key of each side together is a key of
-        // it. An inner join with an equality onto a key of one side keeps the other side's keys on
-        // their own, because each row of that side meets at most one row of this one.
-        if let Some(logical::Join { left, right, kind, conditions, build: _ }) =
-            matched_relation.downcast_ref::<logical::Join>().copied()
-        {
-            match kind {
+            for set in &source.sets {
+                let mut mapped = Vec::with_capacity(set.len());
+                for column in set {
+                    let Some((_, to)) = moved.iter().find(|(from, _)| from == column) else {
+                        mapped.clear();
+                        break;
+                    };
+                    mapped.push(*to);
+                }
+                if mapped.len() == set.len() {
+                    keys.add(mapped);
+                }
+            }
+            self.out = keys;
+        }
+        fn visit_join(&mut self, op: &logical::Join) {
+            self.out = match op.kind {
                 JoinKind::Inner | JoinKind::Positional => {
-                    let (left, right) = (below(left), below(right));
+                    let (left, right) = (self.below(op.left), self.below(op.right));
                     let mut keys = left.product(&right);
                     for (from, onto) in [(&left, &right), (&right, &left)] {
-                        if onto.covers(&equated(plan, conditions)) {
+                        if onto.covers(&equated(self.plan, op.conditions)) {
                             for set in &from.sets {
                                 keys.add(set.clone());
                             }
@@ -415,26 +350,19 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
                     }
                     keys
                 }
-                // These produce the rows of their left side and nothing else, at most once each.
-                JoinKind::Semi | JoinKind::Anti | JoinKind::Mark | JoinKind::Single => below(left),
-                // A padded row holds nulls where the other side's key was, and two padded rows agree
-                // there. Saying nothing is the only sound answer without a null aware key.
+                JoinKind::Semi | JoinKind::Anti | JoinKind::Mark | JoinKind::Single => {
+                    self.below(op.left)
+                }
                 JoinKind::Left | JoinKind::Right | JoinKind::Full => Keys::unknown(),
-            }
-        } else
-        // The same rules as the join above it, over the same two sides, which it has to be: the
-        // rewrite that produced this node is only allowed to produce it where a hash join over
-        // these two inputs would have answered the same rows. A link join's kinds are the four
-        // section 5.2 names, and `Left` is the only one of them that pads.
-        if let Some(logical::LinkJoin { child, parent, kind, conditions, .. }) =
-            matched_relation.downcast_ref::<logical::LinkJoin>().copied()
-        {
-            match kind {
+            };
+        }
+        fn visit_link_join(&mut self, op: &logical::LinkJoin) {
+            self.out = match op.kind {
                 JoinKind::Inner => {
-                    let (child, parent) = (below(child), below(parent));
+                    let (child, parent) = (self.below(op.child), self.below(op.parent));
                     let mut keys = child.product(&parent);
                     for (from, onto) in [(&child, &parent), (&parent, &child)] {
-                        if onto.covers(&equated(plan, conditions)) {
+                        if onto.covers(&equated(self.plan, op.conditions)) {
                             for set in &from.sets {
                                 keys.add(set.clone());
                             }
@@ -442,35 +370,35 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
                     }
                     keys
                 }
-                JoinKind::Semi | JoinKind::Anti => below(child),
-                JoinKind::Left => Keys::unknown(),
-                // Refused by `Plan::check`, so this is unreachable rather than a decision. Saying
-                // nothing is the sound answer for a plan that should not exist.
-                JoinKind::Right
+                JoinKind::Semi | JoinKind::Anti => self.below(op.child),
+                JoinKind::Left
+                | JoinKind::Right
                 | JoinKind::Full
                 | JoinKind::Mark
                 | JoinKind::Single
                 | JoinKind::Positional => Keys::unknown(),
-            }
-        } else if let Some(logical::CrossProduct { left, right }) =
-            matched_relation.downcast_ref::<logical::CrossProduct>().copied()
-        {
-            below(left).product(&below(right))
-        } else
-        // A materialisation produces what the query reading it produces.
-        if let Some(logical::MaterializedCte { body, .. }) =
-            matched_relation.downcast_ref::<logical::MaterializedCte>().copied()
-        {
-            below(body)
-        } else
-        // Nothing is stored that would let a leaf claim a key. `PRIMARY KEY` parses and the catalog
-        // does not keep it, so a scan claiming one would be claiming it from the spelling of the
-        // DDL rather than from anything enforced. This is the first thing P1 should change and the
-        // second checklist item there is what changes it.
-        {
-            Keys::unknown()
+            };
         }
+        fn visit_cross_product(&mut self, op: &logical::CrossProduct) {
+            self.out = self.below(op.left).product(&self.below(op.right));
+        }
+        fn visit_materialized_cte(&mut self, op: &logical::MaterializedCte) {
+            self.out = self.below(op.body);
+        }
+        fn visit_get(&mut self, _: &logical::Get) {}
+        fn visit_values(&mut self, _: &logical::Values) {}
+        fn visit_consistent(&mut self, _: &logical::Consistent) {}
+        fn visit_dependent_join(&mut self, _: &logical::DependentJoin) {}
+        fn visit_table_function(&mut self, _: &logical::TableFunction) {}
+        fn visit_lateral_function(&mut self, _: &logical::LateralFunction) {}
+        fn visit_cte_scan(&mut self, _: &logical::CteScan) {}
+        fn visit_fetch(&mut self, _: &logical::Fetch) {}
+        fn visit_table_fetch(&mut self, _: &logical::TableFetch) {}
+        fn visit_extension(&mut self, _: &dyn crate::LogicalOperator) {}
     }
+    let mut visitor = UniqueVisitor { plan, known, out: Keys::unknown() };
+    plan.node(at).accept(&mut visitor);
+    visitor.out
 }
 
 /// The columns an equality condition holds against the other side.
@@ -484,11 +412,13 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
 fn equated(plan: &Plan, conditions: Slice) -> Vec<ColumnBinding> {
     let mut found = Vec::new();
     for condition in plan.expr_list(conditions) {
-        let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(*condition) else {
+        let Some(&CompareExpr { op: CompareOp::Equal, left, right }) =
+            plan.expr_as::<CompareExpr>(*condition)
+        else {
             continue;
         };
         for side in [left, right] {
-            if let Expr::Column(binding) = plan.expr(side) {
+            if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(side) {
                 found.push(binding);
             }
         }
@@ -509,22 +439,25 @@ fn fixed(plan: &Plan, predicate: ExprRef) -> Vec<ColumnBinding> {
 
 /// The walk behind [`fixed`].
 fn collect_fixed(plan: &Plan, predicate: ExprRef, found: &mut Vec<ColumnBinding>) {
-    match plan.expr(predicate) {
-        Expr::Conjunction { op: ConjunctionOp::And, children } => {
-            for child in plan.expr_list(children) {
-                collect_fixed(plan, *child, found);
+    if let Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) =
+        plan.expr_as::<ConjunctionExpr>(predicate)
+    {
+        for child in plan.expr_list(children) {
+            collect_fixed(plan, *child, found);
+        }
+    } else if let Some(&CompareExpr {
+        op: CompareOp::Equal | CompareOp::NotDistinctFrom,
+        left,
+        right,
+    }) = plan.expr_as::<CompareExpr>(predicate)
+    {
+        for (column, other) in [(left, right), (right, left)] {
+            if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(column)
+                && plan.is_expr::<ConstantExpr>(other)
+            {
+                found.push(binding);
             }
         }
-        Expr::Compare { op: CompareOp::Equal | CompareOp::NotDistinctFrom, left, right } => {
-            for (column, other) in [(left, right), (right, left)] {
-                if let (Expr::Column(binding), Expr::Constant(_)) =
-                    (plan.expr(column), plan.expr(other))
-                {
-                    found.push(binding);
-                }
-            }
-        }
-        _ => {}
     }
 }
 
@@ -546,7 +479,7 @@ mod tests {
     use super::{Keys, keys_of};
     use crate::plan::plan::Plan;
     use crate::plan::types::{Bound, JoinKind};
-    use brew_expr::{ColumnBinding, CompareOp, Expr};
+    use brew_expr::{ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr};
 
     /// A scan of two integer columns bound against `index`.
     fn scan(plan: &mut Plan, index: u32) -> u32 {
@@ -567,7 +500,10 @@ mod tests {
 
     /// A column reference of integer type.
     fn column(plan: &mut Plan, table: u32, position: u32) -> u32 {
-        plan.add_expr(Expr::Column(ColumnBinding::new(table, position)), LogicalType::Integer)
+        plan.add_expression(
+            ColumnExpr { binding: ColumnBinding::new(table, position) },
+            LogicalType::Integer,
+        )
     }
 
     /// What the root of a plan is keyed by.
@@ -625,8 +561,8 @@ mod tests {
         let agg = plan.add_node(logical::Aggregate { input, index: 1, groups, aggregates: empty });
         let left = column(&mut plan, 1, 0);
         let one = plan.add_constant(Value::Integer(1));
-        let predicate = plan.add_expr(
-            Expr::Compare { op: CompareOp::Equal, left, right: one },
+        let predicate = plan.add_expression(
+            CompareExpr { op: CompareOp::Equal, left, right: one },
             LogicalType::Boolean,
         );
         let filter = plan.add_node(logical::Filter { input: agg, predicate });
@@ -652,8 +588,8 @@ mod tests {
         let input = scan(&mut plan, 0);
         let left = column(&mut plan, 0, 0);
         let one = plan.add_constant(Value::Integer(1));
-        let predicate = plan.add_expr(
-            Expr::Compare { op: CompareOp::Equal, left, right: one },
+        let predicate = plan.add_expression(
+            CompareExpr { op: CompareOp::Equal, left, right: one },
             LogicalType::Boolean,
         );
         let filter = plan.add_node(logical::Filter { input, predicate });
@@ -680,8 +616,8 @@ mod tests {
         let agg = plan.add_node(logical::Aggregate { input, index: 1, groups, aggregates: empty });
         let left = column(&mut plan, 1, 0);
         let one = plan.add_constant(Value::Integer(1));
-        let predicate = plan.add_expr(
-            Expr::Compare { op: CompareOp::Equal, left, right: one },
+        let predicate = plan.add_expression(
+            CompareExpr { op: CompareOp::Equal, left, right: one },
             LogicalType::Boolean,
         );
         let filter = plan.add_node(logical::Filter { input: agg, predicate });
@@ -701,14 +637,14 @@ mod tests {
         for value in [1i32, 2] {
             let left = column(&mut plan, 1, 0);
             let literal = plan.add_constant(Value::Integer(value));
-            arms.push(plan.add_expr(
-                Expr::Compare { op: CompareOp::Equal, left, right: literal },
+            arms.push(plan.add_expression(
+                CompareExpr { op: CompareOp::Equal, left, right: literal },
                 LogicalType::Boolean,
             ));
         }
         let children = plan.add_expr_list(&arms);
-        let predicate = plan.add_expr(
-            Expr::Conjunction { op: crate::plan::ConjunctionOp::Or, children },
+        let predicate = plan.add_expression(
+            ConjunctionExpr { op: crate::plan::ConjunctionOp::Or, children },
             LogicalType::Boolean,
         );
         let filter = plan.add_node(logical::Filter { input: agg, predicate });
@@ -769,8 +705,8 @@ mod tests {
         });
         let on_left = column(&mut plan, 1, 0);
         let on_right = column(&mut plan, 3, 0);
-        let condition = plan.add_expr(
-            Expr::Compare { op: CompareOp::Equal, left: on_left, right: on_right },
+        let condition = plan.add_expression(
+            CompareExpr { op: CompareOp::Equal, left: on_left, right: on_right },
             LogicalType::Boolean,
         );
         let conditions = plan.add_expr_list(&[condition]);

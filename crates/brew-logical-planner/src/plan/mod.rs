@@ -72,8 +72,10 @@ mod types;
 mod unique;
 
 pub use brew_expr::{
-    Arm, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, GENERATED, Slice, SortKey, StrRef,
-    ValueRef, incorrect_generated,
+    AggregateExpr, Arm, BoundExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnBinding, ColumnExpr,
+    CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, Expression,
+    FunctionExpr, GENERATED, InputExpr, LambdaExpr, LambdaParamExpr, Slice, SortKey, StrRef,
+    ValueRef, WindowExpr, incorrect_generated,
 };
 pub use annotations::PlanAnnotations;
 pub use plan::{Plan, Watched};
@@ -100,6 +102,6 @@ pub use arena::InsertOperator;
 pub use crate::operators::{
     Aggregate, Consistent, CrossProduct, CteScan, DependentJoin, Distinct, Dummy, ExpressionRoot,
     ExpressionScope, Fetch, Filter, Get, Join, LateralFunction, Limit, LimitPercent, LimitTies,
-    LinkJoin, LogicalOperator, MaterializedCte, Project, RecursiveCte, SetOp, Sort, TableFetch,
-    TableFunction, TopN, Values, Window,
+    LinkJoin, LogicalOperator, LogicalOperatorVisitor, MaterializedCte, Project, RecursiveCte,
+    SetOp, Sort, TableFetch, TableFunction, TopN, Values, Window,
 };

@@ -22,7 +22,11 @@ use crate::plan::types::{
     WindowUnit,
 };
 use crate::plan::{ExprRef, NodeRef, Slice};
-use brew_expr::{Arm, ColumnBinding, CompareOp, ConjunctionOp, Expr, SortKey};
+use brew_expr::{
+    AggregateExpr, Arm, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp,
+    ConjunctionExpr, ConjunctionOp, ConstantExpr, Expression, FunctionExpr, LambdaExpr,
+    LambdaParamExpr, SortKey, WindowExpr,
+};
 
 impl Plan {
     /// Reads a plan back from its textual form.
@@ -768,7 +772,7 @@ fn read_aggregate(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<ExprRef> {
     }
     let args = plan.add_expr_list(&args);
     let ty = read_annotation(c)?;
-    Ok(plan.add_expr(Expr::Aggregate { name, args, distinct, filter }, ty))
+    Ok(plan.add_expression(AggregateExpr { name, args, distinct, filter }, ty))
 }
 
 fn read_window_list(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<Slice> {
@@ -836,7 +840,7 @@ fn read_window(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<ExprRef> {
     }
     let args = plan.add_expr_list(&args);
     let ty = read_annotation(c)?;
-    Ok(plan.add_expr(Expr::Window { name, args, distinct, filter, ignore_nulls, order }, ty))
+    Ok(plan.add_expression(WindowExpr { name, args, distinct, filter, ignore_nulls, order }, ty))
 }
 
 fn read_window_frame(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<WindowFrame> {
@@ -935,23 +939,23 @@ fn read_sort_key(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<SortKey> {
 /// whether `5` is an integer, a day number or the unscaled part of a decimal. Everything else is
 /// finished by the time the type arrives.
 enum Form {
-    Done(Expr),
+    Done(Box<dyn Expression>),
     Constant(Range<usize>),
 }
 
 fn read_expr(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<ExprRef> {
     let form = read_form(plan, c)?;
     let ty = read_annotation(c)?;
-    let expr = match form {
-        Form::Done(expr) => expr,
+    match form {
+        Form::Done(expr) => Ok(plan.add_expression(expr, ty)),
         Form::Constant(span) => {
             let text = &c.text[span];
             let value = read_value(text, &ty)
                 .map_err(|error| c.error(&format!("{text} is not a {ty}: {}", error.message())))?;
-            Expr::Constant(plan.add_value(value))
+            let val = plan.add_value(value);
+            Ok(plan.add_expression(ConstantExpr { value: val }, ty))
         }
-    };
-    Ok(plan.add_expr(expr, ty))
+    }
 }
 
 fn read_annotation(c: &mut Cursor<'_>) -> Result<LogicalType> {
@@ -976,13 +980,15 @@ fn read_form(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<Form> {
         let table = read_number(c)?;
         c.expect(".")?;
         let column = read_number(c)?;
-        return Ok(Form::Done(Expr::Column(ColumnBinding::new(table, column))));
+        return Ok(Form::Done(Box::new(ColumnExpr { binding: ColumnBinding::new(table, column) })));
     }
     if c.eat("@") {
         let table = read_number(c)?;
         c.expect(".")?;
         let column = read_number(c)?;
-        return Ok(Form::Done(Expr::LambdaParam(ColumnBinding::new(table, column))));
+        return Ok(Form::Done(Box::new(LambdaParamExpr {
+            binding: ColumnBinding::new(table, column),
+        })));
     }
     if c.eat("(") {
         return read_bracketed(plan, c).map(Form::Done);
@@ -999,7 +1005,7 @@ fn read_form(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<Form> {
         c.expect(":")?;
         let params = plan.add_name_list(&names);
         let body = read_expr(plan, c)?;
-        return Ok(Form::Done(Expr::Lambda { table, params, body }));
+        return Ok(Form::Done(Box::new(LambdaExpr { table, params, body })));
     }
     if c.eat_word("CASE") {
         return read_case(plan, c).map(Form::Done);
@@ -1009,7 +1015,7 @@ fn read_form(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<Form> {
             c.expect("(")?;
             let input = read_expr(plan, c)?;
             c.expect(")")?;
-            return Ok(Form::Done(Expr::Cast { input, try_cast }));
+            return Ok(Form::Done(Box::new(CastExpr { input, try_cast })));
         }
     }
     if let Some(name) = try_call_name(c) {
@@ -1025,7 +1031,7 @@ fn read_form(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<Form> {
             c.expect(")")?;
         }
         let args = plan.add_expr_list(&args);
-        return Ok(Form::Done(Expr::Function { name, args }));
+        return Ok(Form::Done(Box::new(FunctionExpr { name, args })));
     }
 
     let end = literal_extent(c.text, c.at);
@@ -1042,7 +1048,7 @@ fn read_form(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<Form> {
 /// Which of the two it is only becomes clear after the first operand, since both start the same
 /// way. That is one token of lookahead over an operand that has already been parsed, which is why
 /// there is no backtracking here.
-fn read_bracketed(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<Expr> {
+fn read_bracketed(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<Box<dyn Expression>> {
     let left = read_expr(plan, c)?;
     for op in [ConjunctionOp::And, ConjunctionOp::Or] {
         if c.eat_word(op.keyword()) {
@@ -1055,7 +1061,7 @@ fn read_bracketed(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<Expr> {
             }
             c.expect(")")?;
             let children = plan.add_expr_list(&children);
-            return Ok(Expr::Conjunction { op, children });
+            return Ok(Box::new(ConjunctionExpr { op, children }));
         }
     }
     c.skip_space();
@@ -1065,10 +1071,10 @@ fn read_bracketed(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<Expr> {
     };
     let right = read_expr(plan, c)?;
     c.expect(")")?;
-    Ok(Expr::Compare { op, left, right })
+    Ok(Box::new(CompareExpr { op, left, right }))
 }
 
-fn read_case(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<Expr> {
+fn read_case(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<Box<dyn Expression>> {
     let mut arms = Vec::new();
     while c.eat_word("WHEN") {
         let when = read_expr(plan, c)?;
@@ -1079,7 +1085,7 @@ fn read_case(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<Expr> {
     let otherwise = if c.eat_word("ELSE") { Some(read_expr(plan, c)?) } else { None };
     c.expect_word("END")?;
     let arms = plan.add_arms(&arms);
-    Ok(Expr::Case { arms, otherwise })
+    Ok(Box::new(CaseExpr { arms, otherwise }))
 }
 
 /// A function name followed immediately by its opening parenthesis, or nothing consumed.
@@ -1776,8 +1782,8 @@ mod tests {
         for reserved in RESERVED {
             let text = format!("Project #1 [\"{reserved}\"(1::INTEGER)::INTEGER AS a]\n  Dummy\n");
             let plan = Plan::parse(&text).unwrap_or_else(|e| panic!("{text} does not read: {e}"));
-            assert!(matches!(plan.expr(0), Expr::Constant(_)));
-            assert!(matches!(plan.expr(1), Expr::Function { .. }), "{reserved} became syntax");
+            assert!(plan.is_expr::<ConstantExpr>(0));
+            assert!(plan.is_expr::<FunctionExpr>(1), "{reserved} became syntax");
             assert_eq!(plan.to_string(), text);
         }
     }
@@ -1786,7 +1792,7 @@ mod tests {
     fn an_unquoted_cast_is_syntax_and_not_a_function() {
         let text = "Project #1 [CAST(1::INTEGER)::BIGINT AS a]\n  Dummy\n";
         let plan = Plan::parse(text).expect("a cast reads back");
-        assert!(matches!(plan.expr(1), Expr::Cast { try_cast: false, .. }));
+        assert!(matches!(plan.expr_as::<CastExpr>(1), Some(CastExpr { try_cast: false, .. })));
         assert_eq!(plan.to_string(), text);
     }
 

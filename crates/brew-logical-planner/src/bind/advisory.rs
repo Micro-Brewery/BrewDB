@@ -19,12 +19,12 @@ fn advisory_name(written: &str) -> Option<&'static str> {
 /// Whether a target of the select list is a call of an advisory lock function or of `pg_sleep`
 /// that gives `void`.
 pub(crate) fn gives_void(ast: &Ast, expr: ast::ExprRef) -> bool {
-    match ast.expr(expr) {
-        ast::Expr::Function { name, .. } => ast.name(name).last().is_some_and(|written| {
+    match ast.expr_as::<ast::FunctionExpr>(expr) {
+        Some(&ast::FunctionExpr { name, .. }) => ast.name(name).last().is_some_and(|written| {
             brew_catalog::same_name(written, "pg_sleep")
                 || advisory_name(written).is_some_and(brew_functions::scalar::advisory::gives_void)
         }),
-        _ => false,
+        None => false,
     }
 }
 
@@ -54,8 +54,10 @@ impl Binder<'_> {
             _ => None,
         };
         for &argument in arguments {
-            let literal =
-                matches!(ast.expr(argument), ast::Expr::Literal { kind: LiteralKind::String, .. });
+            let literal = matches!(
+                ast.expr_as::<ast::LiteralExpr>(argument),
+                Some(&ast::LiteralExpr { kind: LiteralKind::String, .. })
+            );
             let read = key.and_then(|oid| self.read_literal(ast, argument, oid));
             bound.push(match read {
                 Some(value) => value?,
@@ -120,8 +122,8 @@ impl Binder<'_> {
                 .iter()
                 .map(|&argument| {
                     matches!(
-                        ast.expr(argument),
-                        ast::Expr::Literal { kind: LiteralKind::String, .. }
+                        ast.expr_as::<ast::LiteralExpr>(argument),
+                        Some(&ast::LiteralExpr { kind: LiteralKind::String, .. })
                     )
                 })
                 .collect();

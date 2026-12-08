@@ -42,7 +42,7 @@
 
 use brew_common::{Field, Result};
 use crate::plan as logical;
-use crate::plan::{Bound, Expr, ExprRef, NodeRef, Plan, Share, Slice};
+use crate::plan::{Bound, ConstantExpr, ExprRef, NodeRef, Plan, Share, Slice};
 
 use crate::optimizer::pass::{Context, Pass};
 
@@ -169,7 +169,7 @@ fn empty(plan: &Plan, at: NodeRef) -> bool {
 /// A null predicate keeps nothing, the same as a false one. That is `WHERE`'s rule rather than
 /// `=`'s, and it is the difference between a `WHERE` and a `CHECK` constraint.
 fn never(plan: &Plan, predicate: ExprRef) -> bool {
-    let Expr::Constant(value) = plan.expr(predicate) else {
+    let Some(&ConstantExpr { value }) = plan.expr_as::<ConstantExpr>(predicate) else {
         return false;
     };
     let value = plan.value(value);

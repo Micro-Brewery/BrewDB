@@ -20,7 +20,11 @@
 //! and every null is the one the unfused path gives, because it is the unfused path that gives it.
 
 use brew_common::{LogicalType, Value};
-use brew_logical_planner::{Expr, ExprRef};
+use brew_logical_planner::{
+    AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, ConjunctionExpr,
+    ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr, LambdaExpr, LambdaParamExpr,
+    WindowExpr,
+};
 use brew_vector::{Chunk, Data, Form, Packed, Vector};
 use std::borrow::Cow;
 
@@ -412,6 +416,16 @@ struct Builder {
 }
 
 impl Builder {
+    fn leaf_index(&mut self, position: usize) -> usize {
+        match self.columns.iter().position(|&at| at == position) {
+            Some(index) => index,
+            None => {
+                self.columns.push(position);
+                self.columns.len() - 1
+            }
+        }
+    }
+
     /// Adds the tree at `expr` and answers the index of its root, or `None` for anything this does
     /// not cover.
     fn node(
@@ -421,71 +435,87 @@ impl Builder {
         schema: &Schema,
     ) -> Option<usize> {
         let (cap, scale) = narrow(plan.expr_type(expr))?;
-        let kind = match plan.expr(expr) {
-            Expr::Column(_) | Expr::Input(_) => {
-                let position = match plan.expr(expr) {
-                    Expr::Column(binding) => schema.position_of(binding)?,
-                    Expr::Input(position) => {
-                        let position = position as usize;
-                        if &schema.fields().get(position)?.ty != plan.expr_type(expr) {
-                            return None;
-                        }
-                        position
-                    }
-                    _ => unreachable!(),
-                };
-                let index = match self.columns.iter().position(|&at| at == position) {
-                    Some(index) => index,
-                    None => {
-                        self.columns.push(position);
-                        self.columns.len() - 1
-                    }
-                };
-                Kind::Leaf(index)
+        struct NodeBuilder<'a, P> {
+            builder: &'a mut Builder,
+            plan: &'a P,
+            expr: ExprRef,
+            schema: &'a Schema,
+            cap: i128,
+            scale: u8,
+            kind: Option<Kind>,
+        }
+        impl<P: brew_expr::ExprAccess> BoundExprVisitor for NodeBuilder<'_, P> {
+            fn visit_column(&mut self, node: &ColumnExpr) {
+                let Some(position) = self.schema.position_of(node.binding) else { return };
+                self.kind = Some(Kind::Leaf(self.builder.leaf_index(position)));
             }
-            Expr::Constant(reference) => match *plan.value(reference) {
-                Value::Decimal { unscaled, scale: written, .. } if written == scale => {
-                    let value = i64::try_from(unscaled).ok()?;
-                    if i128::from(value).abs() >= cap {
-                        return None;
-                    }
-                    Kind::Fixed(value)
+            fn visit_input(&mut self, node: &InputExpr) {
+                let position = node.index as usize;
+                let Some(field) = self.schema.fields().get(position) else { return };
+                if &field.ty != self.plan.expr_type(self.expr) {
+                    return;
                 }
-                _ => return None,
-            },
-            Expr::Cast { input, try_cast: false } => {
-                let input = self.node(plan, input, schema)?;
-                let was = self.scales[input];
-                if was == scale {
-                    Kind::Same(input)
-                } else if was < scale {
-                    Kind::Scale(input, 10_i64.checked_pow(u32::from(scale - was))?)
-                } else {
-                    return None;
+                self.kind = Some(Kind::Leaf(self.builder.leaf_index(position)));
+            }
+            fn visit_constant(&mut self, node: &ConstantExpr) {
+                if let Value::Decimal { unscaled, scale: written, .. } =
+                    *self.plan.value(node.value)
+                    && written == self.scale
+                    && let Ok(value) = i64::try_from(unscaled)
+                    && i128::from(value).abs() < self.cap
+                {
+                    self.kind = Some(Kind::Fixed(value));
                 }
             }
-            Expr::Function { name, args } => {
-                let op = plan.string(name);
-                let &[left, right] = plan.expr_list(args) else {
-                    return None;
+            fn visit_cast(&mut self, node: &CastExpr) {
+                if node.try_cast {
+                    return;
+                }
+                let Some(input) = self.builder.node(self.plan, node.input, self.schema) else {
+                    return;
+                };
+                let was = self.builder.scales[input];
+                if was == self.scale {
+                    self.kind = Some(Kind::Same(input));
+                } else if was < self.scale
+                    && let Some(factor) = 10_i64.checked_pow(u32::from(self.scale - was))
+                {
+                    self.kind = Some(Kind::Scale(input, factor));
+                }
+            }
+            fn visit_function(&mut self, node: &FunctionExpr) {
+                let op = self.plan.string(node.name);
+                let &[left, right] = self.plan.expr_list(node.args) else {
+                    return;
                 };
                 if !matches!(op, "+" | "-" | "*") {
-                    return None;
+                    return;
                 }
-                let left = self.node(plan, left, schema)?;
-                let right = self.node(plan, right, schema)?;
-                let (a, b) = (self.scales[left], self.scales[right]);
-                match op {
-                    "+" if a == scale && b == scale => Kind::Add(left, right),
-                    "-" if a == scale && b == scale => Kind::Subtract(left, right),
-                    "*" if u16::from(a) + u16::from(b) == u16::from(scale) => {
-                        Kind::Multiply(left, right)
+                let Some(left) = self.builder.node(self.plan, left, self.schema) else { return };
+                let Some(right) = self.builder.node(self.plan, right, self.schema) else { return };
+                let (a, b) = (self.builder.scales[left], self.builder.scales[right]);
+                self.kind = match op {
+                    "+" if a == self.scale && b == self.scale => Some(Kind::Add(left, right)),
+                    "-" if a == self.scale && b == self.scale => Some(Kind::Subtract(left, right)),
+                    "*" if u16::from(a) + u16::from(b) == u16::from(self.scale) => {
+                        Some(Kind::Multiply(left, right))
                     }
-                    _ => return None,
-                }
+                    _ => None,
+                };
             }
-            _ => return None,
-        };
+            fn visit_compare(&mut self, _node: &CompareExpr) {}
+            fn visit_conjunction(&mut self, _node: &ConjunctionExpr) {}
+            fn visit_aggregate(&mut self, _node: &AggregateExpr) {}
+            fn visit_window(&mut self, _node: &WindowExpr) {}
+            fn visit_case(&mut self, _node: &CaseExpr) {}
+            fn visit_lambda(&mut self, _node: &LambdaExpr) {}
+            fn visit_lambda_param(&mut self, _node: &LambdaParamExpr) {}
+            fn visit_extension(&mut self, _node: &dyn Expression) {}
+        }
+        let mut visitor =
+            NodeBuilder { builder: self, plan, expr, schema, cap, scale, kind: None };
+        plan.expression(expr).accept(&mut visitor);
+        let kind = visitor.kind?;
         self.nodes.push(Node { kind, cap });
         self.scales.push(scale);
         Some(self.nodes.len() - 1)

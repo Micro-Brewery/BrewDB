@@ -60,7 +60,7 @@
 use brew_common::rules::Rule;
 use brew_common::{PhysicalType, Result};
 use crate::plan as logical;
-use crate::plan::{Expr, Plan};
+use crate::plan::{AggregateExpr, ColumnExpr, Plan};
 
 use crate::optimizer::estimate::{self, DISTINCT, Facts};
 use crate::optimizer::extremes;
@@ -131,10 +131,10 @@ fn densify(plan: &mut Plan, stats: &Facts) {
         };
         // One column and one only, for the reason in the module doc.
         let &[key] = plan.expr_list(groups) else { continue };
-        let Expr::Column(binding) = plan.expr(key) else { continue };
+        let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(key) else { continue };
         let wide_sum = match plan.expr_list(aggregates) {
-            &[call] => match plan.expr(call) {
-                Expr::Aggregate { name, args, distinct: false, filter: None } => {
+            &[call] => match plan.expr_as::<AggregateExpr>(call) {
+                Some(&AggregateExpr { name, args, distinct: false, filter: None }) => {
                     plan.string(name) == "sum"
                         && plan.expr_type(call).physical() == PhysicalType::Int128
                         && matches!(plan.expr_list(args), &[argument] if matches!(plan.expr_type(argument).physical(),

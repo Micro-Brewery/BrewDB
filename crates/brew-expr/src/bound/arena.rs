@@ -8,7 +8,7 @@ use brew_common::{Error, LogicalType, Result, Span, Value};
 
 use super::{
     AggregateExpr, Arm, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr,
-    ConjunctionExpr, ConstantExpr, Expr, ExprAccess, ExprRef, Expression, FunctionExpr, InputExpr,
+    ConjunctionExpr, ConstantExpr, ExprAccess, ExprRef, Expression, FunctionExpr, InputExpr,
     LambdaExpr, LambdaParamExpr, Slice, SortKey, StrRef, ValueRef, WindowExpr,
 };
 
@@ -32,20 +32,28 @@ impl InsertExpression for Box<dyn Expression> {
     }
 }
 
-trait Pool: Debug + Send + Sync {
-    fn clone_pool(&self) -> Box<dyn Pool>;
+const BUILTIN_POOL_COUNT: u16 = 12;
+
+#[derive(Debug, Clone, Copy)]
+struct ExprSlot {
+    pool: u16,
+    at: u32,
+}
+
+trait ExtPool: Debug + Send + Sync {
+    fn clone_pool(&self) -> Box<dyn ExtPool>;
     fn as_any_mut(&mut self) -> &mut dyn Any;
     fn get(&self, at: usize) -> &dyn Expression;
     fn get_mut(&mut self, at: usize) -> &mut dyn Expression;
 }
 
 #[derive(Debug, Clone)]
-struct TypedPool<T> {
+struct TypedExtPool<T> {
     values: Vec<T>,
 }
 
-impl<T: Expression + Clone> Pool for TypedPool<T> {
-    fn clone_pool(&self) -> Box<dyn Pool> {
+impl<T: Expression + Clone> ExtPool for TypedExtPool<T> {
+    fn clone_pool(&self) -> Box<dyn ExtPool> {
         Box::new(self.clone())
     }
 
@@ -62,28 +70,55 @@ impl<T: Expression + Clone> Pool for TypedPool<T> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Position {
-    pool: u32,
-    at: u32,
-}
-
-/// Heterogeneous expressions stored in contiguous pools of concrete values.
 #[derive(Debug, Default)]
-struct ExpressionPool {
-    nodes: Vec<Position>,
-    pools: Vec<Box<dyn Pool>>,
-    types: HashMap<TypeId, usize>,
+struct ExtExprPools {
+    pools: Vec<Box<dyn ExtPool>>,
+    types: HashMap<TypeId, u16>,
 }
 
-impl Clone for ExpressionPool {
+impl Clone for ExtExprPools {
     fn clone(&self) -> Self {
         Self {
-            nodes: self.nodes.clone(),
             pools: self.pools.iter().map(|pool| pool.clone_pool()).collect(),
             types: self.types.clone(),
         }
     }
+}
+
+/// Heterogeneous expressions stored in contiguous pools of concrete values.
+///
+/// The 12 built-in bound expression structs live in direct typed `Vec<T>` fields with zero
+/// `HashMap` lookups and zero per-node heap allocations. Custom extension [`Expression`] types
+/// live in lazily allocated contiguous `TypedExtPool<T>` vectors.
+#[derive(Debug, Clone, Default)]
+struct ExpressionPool {
+    nodes: Vec<ExprSlot>,
+    columns: Vec<ColumnExpr>,
+    inputs: Vec<InputExpr>,
+    constants: Vec<ConstantExpr>,
+    casts: Vec<CastExpr>,
+    compares: Vec<CompareExpr>,
+    conjunctions: Vec<ConjunctionExpr>,
+    functions: Vec<FunctionExpr>,
+    aggregates: Vec<AggregateExpr>,
+    windows: Vec<WindowExpr>,
+    cases: Vec<CaseExpr>,
+    lambdas: Vec<LambdaExpr>,
+    lambda_params: Vec<LambdaParamExpr>,
+    ext: Option<Box<ExtExprPools>>,
+}
+
+macro_rules! push_builtin_expr {
+    ($pool:expr, $val_opt:expr, $tag:expr, $field:ident, $ty:ty) => {
+        if TypeId::of::<T>() == TypeId::of::<$ty>() {
+            let value = $val_opt.take().expect("checked type");
+            let concrete = *(&value as &dyn Any).downcast_ref::<$ty>().expect("checked type");
+            let at = u32::try_from($pool.$field.len())
+                .expect("expression pool length fits u32");
+            $pool.$field.push(concrete);
+            return ExprSlot { pool: $tag, at };
+        }
+    };
 }
 
 impl ExpressionPool {
@@ -91,34 +126,98 @@ impl ExpressionPool {
         self.nodes.len()
     }
 
-    fn push<T: Expression + Clone>(&mut self, value: T) -> ExprRef {
-        let pool = *self.types.entry(TypeId::of::<T>()).or_insert_with(|| {
-            let id = self.pools.len();
-            self.pools.push(Box::new(TypedPool::<T> { values: Vec::new() }));
+    #[inline]
+    fn store<T: Expression + Clone>(&mut self, value: T) -> ExprSlot {
+        let mut slot = Some(value);
+        push_builtin_expr!(self, slot, 0, columns, ColumnExpr);
+        push_builtin_expr!(self, slot, 1, inputs, InputExpr);
+        push_builtin_expr!(self, slot, 2, constants, ConstantExpr);
+        push_builtin_expr!(self, slot, 3, casts, CastExpr);
+        push_builtin_expr!(self, slot, 4, compares, CompareExpr);
+        push_builtin_expr!(self, slot, 5, conjunctions, ConjunctionExpr);
+        push_builtin_expr!(self, slot, 6, functions, FunctionExpr);
+        push_builtin_expr!(self, slot, 7, aggregates, AggregateExpr);
+        push_builtin_expr!(self, slot, 8, windows, WindowExpr);
+        push_builtin_expr!(self, slot, 9, cases, CaseExpr);
+        push_builtin_expr!(self, slot, 10, lambdas, LambdaExpr);
+        push_builtin_expr!(self, slot, 11, lambda_params, LambdaParamExpr);
+        self.store_ext(slot.expect("non-builtin expression"))
+    }
+
+    #[cold]
+    fn store_ext<T: Expression + Clone>(&mut self, value: T) -> ExprSlot {
+        let ext = self.ext.get_or_insert_with(Default::default);
+        let pool = *ext.types.entry(TypeId::of::<T>()).or_insert_with(|| {
+            let id = u16::try_from(BUILTIN_POOL_COUNT as usize + ext.pools.len())
+                .expect("expression pool count fits u16");
+            ext.pools.push(Box::new(TypedExtPool::<T> { values: Vec::new() }));
             id
         });
-        let values = self.pools[pool]
+        let ext_idx = (pool - BUILTIN_POOL_COUNT) as usize;
+        let values = ext.pools[ext_idx]
             .as_any_mut()
-            .downcast_mut::<TypedPool<T>>()
-            .expect("type-indexed expression pool");
-        let at = values.values.len();
+            .downcast_mut::<TypedExtPool<T>>()
+            .expect("type-indexed extension expression pool");
+        let at = u32::try_from(values.values.len()).expect("expression pool length fits u32");
         values.values.push(value);
-        let id = self.nodes.len();
-        self.nodes.push(Position {
-            pool: pool.try_into().expect("expression pool count fits u32"),
-            at: at.try_into().expect("expression pool length fits u32"),
-        });
-        id.try_into().expect("a plan arena cannot hold four billion entries")
+        ExprSlot { pool, at }
     }
 
+    #[inline]
+    fn push<T: Expression + Clone>(&mut self, value: T) -> ExprRef {
+        let slot = self.store(value);
+        let id = u32::try_from(self.nodes.len())
+            .expect("a plan arena cannot hold four billion entries");
+        self.nodes.push(slot);
+        id
+    }
+
+    #[inline]
     fn get(&self, at: usize) -> &dyn Expression {
-        let pos = self.nodes[at];
-        self.pools[pos.pool as usize].get(pos.at as usize)
+        let slot = self.nodes[at];
+        let idx = slot.at as usize;
+        match slot.pool {
+            0 => &self.columns[idx],
+            1 => &self.inputs[idx],
+            2 => &self.constants[idx],
+            3 => &self.casts[idx],
+            4 => &self.compares[idx],
+            5 => &self.conjunctions[idx],
+            6 => &self.functions[idx],
+            7 => &self.aggregates[idx],
+            8 => &self.windows[idx],
+            9 => &self.cases[idx],
+            10 => &self.lambdas[idx],
+            11 => &self.lambda_params[idx],
+            other => {
+                let ext = self.ext.as_deref().expect("extension expression pool present");
+                ext.pools[(other - BUILTIN_POOL_COUNT) as usize].get(idx)
+            }
+        }
     }
 
+    #[inline]
     fn get_mut(&mut self, at: usize) -> &mut dyn Expression {
-        let pos = self.nodes[at];
-        self.pools[pos.pool as usize].get_mut(pos.at as usize)
+        let slot = self.nodes[at];
+        let idx = slot.at as usize;
+        match slot.pool {
+            0 => &mut self.columns[idx],
+            1 => &mut self.inputs[idx],
+            2 => &mut self.constants[idx],
+            3 => &mut self.casts[idx],
+            4 => &mut self.compares[idx],
+            5 => &mut self.conjunctions[idx],
+            6 => &mut self.functions[idx],
+            7 => &mut self.aggregates[idx],
+            8 => &mut self.windows[idx],
+            9 => &mut self.cases[idx],
+            10 => &mut self.lambdas[idx],
+            11 => &mut self.lambda_params[idx],
+            other => {
+                let ext = self.ext.as_deref_mut().expect("extension expression pool present");
+                ext.pools[(other - BUILTIN_POOL_COUNT) as usize].get_mut(idx)
+            }
+        }
     }
 }
 
@@ -201,14 +300,6 @@ impl ExprArena {
         self.exprs.len()
     }
 
-    /// Appends an expression and the type it evaluates to.
-    pub fn add_expr(&mut self, expr: Expr, ty: LogicalType) -> ExprRef {
-        let id = self.add_expr_at(expr, ty, Span::new(0, 0));
-        let span = self.inferred_expr_span(self.expression(id));
-        self.expr_spans[id as usize] = span;
-        id
-    }
-
     /// Appends any concrete [`Expression`] (built-in typed struct or custom extension) or boxed
     /// `Box<dyn Expression>` and its return type, inferring its span from its operands.
     pub fn add_expression(&mut self, expr: impl InsertExpression, ty: LogicalType) -> ExprRef {
@@ -235,58 +326,10 @@ impl ExprArena {
         ty: LogicalType,
         span: Span,
     ) -> ExprRef {
-        if TypeId::of::<T>() == TypeId::of::<Expr>() {
-            let unpacked = *(&expr as &dyn Any).downcast_ref::<Expr>().expect("checked Expr type");
-            return self.add_expr_at(unpacked, ty, span);
-        }
         self.has_input_slots |= TypeId::of::<T>() == TypeId::of::<InputExpr>();
         self.types.push(ty);
         self.expr_spans.push(span);
         self.exprs.push(expr)
-    }
-
-    /// Appends an expression and its type with the source range that produced it.
-    pub fn add_expr_at(&mut self, expr: Expr, ty: LogicalType, span: Span) -> ExprRef {
-        match expr {
-            Expr::Column(binding) => self.insert_expression(ColumnExpr { binding }, ty, span),
-            Expr::Input(index) => self.insert_expression(InputExpr { index }, ty, span),
-            Expr::Constant(value) => self.insert_expression(ConstantExpr { value }, ty, span),
-            Expr::Cast { input, try_cast } => {
-                self.insert_expression(CastExpr { input, try_cast }, ty, span)
-            }
-            Expr::Compare { op, left, right } => {
-                self.insert_expression(CompareExpr { op, left, right }, ty, span)
-            }
-            Expr::Conjunction { op, children } => {
-                self.insert_expression(ConjunctionExpr { op, children }, ty, span)
-            }
-            Expr::Function { name, args } => {
-                self.insert_expression(FunctionExpr { name, args }, ty, span)
-            }
-            Expr::Aggregate { name, args, distinct, filter } => {
-                self.insert_expression(AggregateExpr { name, args, distinct, filter }, ty, span)
-            }
-            Expr::Window { name, args, distinct, filter, ignore_nulls, order } => {
-                self.insert_expression(
-                    WindowExpr { name, args, distinct, filter, ignore_nulls, order },
-                    ty,
-                    span,
-                )
-            }
-            Expr::Case { arms, otherwise } => {
-                self.insert_expression(CaseExpr { arms, otherwise }, ty, span)
-            }
-            Expr::Lambda { table, params, body } => {
-                self.insert_expression(LambdaExpr { table, params, body }, ty, span)
-            }
-            Expr::LambdaParam(binding) => {
-                self.insert_expression(LambdaParamExpr { binding }, ty, span)
-            }
-            Expr::Extension(src) => {
-                let cloned = self.expression(src).clone_expression();
-                self.add_expression_at(cloned, ty, span)
-            }
-        }
     }
 
     fn inferred_expr_span(&self, expr: &dyn Expression) -> Span {
@@ -304,13 +347,13 @@ impl ExprArena {
 
     /// Appends a constant expression, taking its type from the value.
     ///
-    /// The shorthand for the common case. A typed null needs [`Self::add_expr`] with
-    /// [`Expr::Constant`] instead, since a `NULL` literal knows its type from context and not from
+    /// The shorthand for the common case. A typed null needs [`Self::add_expression`] with
+    /// [`ConstantExpr`] instead, since a `NULL` literal knows its type from context and not from
     /// itself.
     pub fn add_constant(&mut self, value: Value) -> ExprRef {
         let ty = value.logical_type();
         let reference = self.add_value(value);
-        self.add_expr(Expr::Constant(reference), ty)
+        self.add_expression(ConstantExpr { value: reference }, ty)
     }
 
     /// Sets the constant at `reference` to `value`, which is how a kept plan is given the values of
@@ -325,15 +368,9 @@ impl ExprArena {
 
     /// Interns a string, returning an existing entry if there is one.
     ///
-    /// A linear scan, because a plan's string table is table names, column names and function
-    /// names and runs to tens of entries. A hash map here would be a second copy of every string
-    /// to save a scan nobody can measure.
-    ///
     /// # Panics
     ///
-    /// If the string table has more than `u32::MAX` entries. Every pool in the arena is indexed by
-    /// a `u32` and the reference type says so, so a plan that large is not a plan this type can
-    /// hold and there is nothing sensible to return instead.
+    /// If the string table has more than `u32::MAX` entries.
     pub fn intern(&mut self, text: &str) -> StrRef {
         if let Some(found) = self.strings.iter().position(|held| held == text) {
             return u32::try_from(found).expect("a string table this large cannot be built");
@@ -371,17 +408,16 @@ impl ExprArena {
         self.exprs.get(reference as usize)
     }
 
-    /// Lightweight [`Expr`] enum view of the expression at `reference`.
-    ///
-    /// Returns [`Expr::Extension`] for custom extension expressions stored outside the built-in
-    /// family.
-    ///
-    /// # Panics
-    ///
-    /// If the reference is not in the arena.
+    /// Downcasts the expression at `reference` to concrete type `T`.
     #[must_use]
-    pub fn expr(&self, reference: ExprRef) -> Expr {
-        self.expression(reference).to_builtin().unwrap_or(Expr::Extension(reference))
+    pub fn expr_as<T: Expression>(&self, reference: ExprRef) -> Option<&T> {
+        self.expression(reference).downcast_ref::<T>()
+    }
+
+    /// Returns whether the expression at `reference` has concrete type `T`.
+    #[must_use]
+    pub fn is_expr<T: Expression>(&self, reference: ExprRef) -> bool {
+        self.expression(reference).is::<T>()
     }
 
     /// The type the expression at `reference` evaluates to.
@@ -473,14 +509,9 @@ impl ExprArena {
 
     /// Points a column reference at a different column.
     ///
-    /// What column pruning does after it narrows a scan, since dropping a column moves every column
-    /// after it up. The type does not change, because it is the same column of the same operator
-    /// read from a different position.
-    ///
     /// # Panics
     ///
-    /// If the reference is not in the arena, or if it is not a column reference, both of which are
-    /// bugs in the pass rather than anything a plan can be.
+    /// If the reference is not in the arena, or if it is not a column reference.
     pub fn rebind(&mut self, reference: ExprRef, binding: ColumnBinding) {
         let node = self.exprs.get_mut(reference as usize);
         if let Some(column) = node.downcast_mut::<ColumnExpr>() {
@@ -548,8 +579,6 @@ impl ExprArena {
     }
 
     /// Checks pool alignment, operand references and expression-local type invariants.
-    ///
-    /// Relational owners separately check column scopes and aggregate/window placement.
     ///
     /// # Errors
     ///
@@ -633,11 +662,6 @@ fn push<T>(pool: &mut Vec<T>, item: T) -> u32 {
     index
 }
 
-/// Appends a run and hands back the slice that names it.
-///
-/// # Panics
-///
-/// As [`push`].
 fn extend<T>(pool: &mut Vec<T>, items: impl Iterator<Item = T>) -> Slice {
     let start = u32::try_from(pool.len()).expect("a plan arena cannot hold four billion entries");
     pool.extend(items);

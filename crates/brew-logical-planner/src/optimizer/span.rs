@@ -41,7 +41,8 @@ use brew_common::bounds::{Bound, Op};
 use brew_common::rules::Rule;
 use brew_common::{Field, LogicalType, Result, Value};
 use crate::plan::{
-    BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef, Plan,
+    BuildSide, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp,
+    ConstantExpr, ExprRef, JoinKind, NodeRef, Plan,
 };
 
 use crate::optimizer::bounds;
@@ -152,12 +153,14 @@ fn derived(plan: &Plan, links: &[Linked]) -> Vec<Derived> {
             _ => continue,
         }
         for &condition in plan.expr_list(conditions) {
-            let Expr::Compare { op: CompareOp::Equal, left: one, right: two } =
-                plan.expr(condition)
+            let Some(&CompareExpr { op: CompareOp::Equal, left: one, right: two }) =
+                plan.expr_as::<CompareExpr>(condition)
             else {
                 continue;
             };
-            let (Expr::Column(one), Expr::Column(two)) = (plan.expr(one), plan.expr(two)) else {
+            let (Some(&ColumnExpr { binding: one }), Some(&ColumnExpr { binding: two })) =
+                (plan.expr_as::<ColumnExpr>(one), plan.expr_as::<ColumnExpr>(two))
+            else {
                 continue;
             };
             let sides =
@@ -463,18 +466,18 @@ fn compare(
     day: Option<i128>,
 ) -> Option<ExprRef> {
     let day = i32::try_from(day?).ok()?;
-    let left = plan.add_expr(Expr::Column(column), LogicalType::Date);
+    let left = plan.add_expression(ColumnExpr::new(column), LogicalType::Date);
     let value = plan.add_value(Value::Date(day));
-    let right = plan.add_expr(Expr::Constant(value), LogicalType::Date);
-    Some(plan.add_expr(Expr::Compare { op, left, right }, LogicalType::Boolean))
+    let right = plan.add_expression(ConstantExpr::new(value), LogicalType::Date);
+    Some(plan.add_expression(CompareExpr { op, left, right }, LogicalType::Boolean))
 }
 
 /// `held AND tests`, flattened into one conjunction.
 fn conjoined(plan: &mut Plan, held: Option<ExprRef>, tests: &[ExprRef]) -> ExprRef {
     let mut all = Vec::with_capacity(tests.len() + 2);
     if let Some(held) = held {
-        match plan.expr(held) {
-            Expr::Conjunction { op: ConjunctionOp::And, children } => {
+        match plan.expr_as::<ConjunctionExpr>(held) {
+            Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) => {
                 all.extend_from_slice(plan.expr_list(children));
             }
             _ => all.push(held),
@@ -485,7 +488,10 @@ fn conjoined(plan: &mut Plan, held: Option<ExprRef>, tests: &[ExprRef]) -> ExprR
         return only;
     }
     let children = plan.add_expr_list(&all);
-    plan.add_expr(Expr::Conjunction { op: ConjunctionOp::And, children }, LogicalType::Boolean)
+    plan.add_expression(
+        ConjunctionExpr { op: ConjunctionOp::And, children },
+        LogicalType::Boolean,
+    )
 }
 
 #[cfg(test)]

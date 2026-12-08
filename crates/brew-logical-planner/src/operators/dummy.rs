@@ -13,6 +13,9 @@ use brew_common::{Error, Result};
 pub struct Dummy;
 
 impl LogicalOperator for Dummy {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_dummy(self);
+    }
     fn keyword(&self) -> &'static str {
         "Dummy"
     }

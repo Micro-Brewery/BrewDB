@@ -60,6 +60,9 @@ pub struct RecursiveCte {
 }
 
 impl LogicalOperator for RecursiveCte {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_recursive_cte(self);
+    }
     fn keyword(&self) -> &'static str {
         "RecursiveCte"
     }

@@ -529,7 +529,7 @@ mod tests {
     use brew_common::{Cancel, Field, LogicalType, Memory, Session, Value};
     use brew_pipeline::legacy::Stream;
     use brew_storage_native::graph_model::{Link, NO_PARENT};
-    use brew_logical_planner::{ColumnBinding, CompareOp, Expr, JoinKind, Plan};
+    use brew_logical_planner::{ColumnBinding, ColumnExpr, CompareExpr, CompareOp, JoinKind, Plan};
     use brew_common::seam::Settings;
     use brew_storage::MemoryTable;
     use brew_vector::{Chunk, Vector};
@@ -597,7 +597,7 @@ mod tests {
     /// the row id or as the key.
     fn operator_by(kind: JoinKind, by: Resolve, rows: i32) -> LinkJoin {
         let mut plan = Plan::new();
-        let rid = plan.add_expr(Expr::Column(ColumnBinding::new(0, 1)), LogicalType::BigInt);
+        let rid = plan.add_expression(ColumnExpr::new(ColumnBinding::new(0, 1)), LogicalType::BigInt);
         let gathers = !matches!(kind, JoinKind::Semi | JoinKind::Anti);
         let projected = if gathers { vec![(0, LogicalType::Integer)] } else { Vec::new() };
         LinkJoin::new(
@@ -620,10 +620,11 @@ mod tests {
     /// The same through the link, over a parent filtered to the rows whose one column is over one.
     fn filtered(kind: JoinKind, parents: &[Option<u64>], rows: i32) -> LinkJoin {
         let mut plan = Plan::new();
-        let column = plan.add_expr(Expr::Column(ColumnBinding::new(1, 0)), LogicalType::Integer);
+        let column =
+            plan.add_expression(ColumnExpr::new(ColumnBinding::new(1, 0)), LogicalType::Integer);
         let one = plan.add_constant(Value::Integer(1));
-        let over = plan.add_expr(
-            Expr::Compare { op: CompareOp::Greater, left: column, right: one },
+        let over = plan.add_expression(
+            CompareExpr { op: CompareOp::Greater, left: column, right: one },
             LogicalType::Boolean,
         );
         let test = Prepared::one(&plan, over, &gathered_schema(true)).expect("a test");

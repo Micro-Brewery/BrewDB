@@ -70,7 +70,9 @@
 
 use brew_common::Result;
 use crate::plan as logical;
-use crate::plan::{BuildSide, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, Plan};
+use crate::plan::{
+    BuildSide, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, JoinKind, NodeRef, Plan,
+};
 
 use crate::optimizer::estimate::{self, Facts};
 use crate::optimizer::keys::{copied, copyable, descent, renamed, scans};
@@ -173,14 +175,17 @@ fn semi_matched(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<Reach> {
     let near = produced(plan, left);
     let far = produced(plan, right);
     for &condition in plan.expr_list(conditions) {
-        let Expr::Compare { op: CompareOp::Equal, left: one, right: other } = plan.expr(condition)
+        let Some(&CompareExpr { op: CompareOp::Equal, left: one, right: other }) =
+            plan.expr_as::<CompareExpr>(condition)
         else {
             continue;
         };
         if plan.expr_type(one) != plan.expr_type(other) {
             continue;
         }
-        let (Expr::Column(a), Expr::Column(b)) = (plan.expr(one), plan.expr(other)) else {
+        let (Some(&ColumnExpr { binding: a }), Some(&ColumnExpr { binding: b })) =
+            (plan.expr_as::<ColumnExpr>(one), plan.expr_as::<ColumnExpr>(other))
+        else {
             continue;
         };
         let (key, column, held) = if far.contains(a.table) && near.contains(b.table) {
@@ -242,7 +247,7 @@ fn subject_scan(plan: &Plan, at: NodeRef, key: ColumnBinding) -> Option<(NodeRef
                     return subject_scan(plan, input, key);
                 }
                 let &expr = plan.expr_list(exprs).get(key.column as usize)?;
-                let Expr::Column(inner) = plan.expr(expr) else { return None };
+                let inner = plan.expr_as::<ColumnExpr>(expr)?.binding;
                 subject_scan(plan, input, inner)
             }
         } else if let Some(logical::Join { left, right, kind: JoinKind::Inner, conditions, .. }) =
@@ -290,11 +295,14 @@ fn matched(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<Reach> {
     };
     let (near, far) = (produced(plan, driving), produced(plan, gathered));
     for &condition in plan.expr_list(conditions) {
-        let Expr::Compare { op: CompareOp::Equal, left: one, right: other } = plan.expr(condition)
+        let Some(&CompareExpr { op: CompareOp::Equal, left: one, right: other }) =
+            plan.expr_as::<CompareExpr>(condition)
         else {
             continue;
         };
-        let (Expr::Column(was), Expr::Column(is)) = (plan.expr(one), plan.expr(other)) else {
+        let (Some(&ColumnExpr { binding: was }), Some(&ColumnExpr { binding: is })) =
+            (plan.expr_as::<ColumnExpr>(one), plan.expr_as::<ColumnExpr>(other))
+        else {
             continue;
         };
         let ((key, keyed), (held, holding)) = if near.contains(was.table) && far.contains(is.table)
@@ -377,7 +385,10 @@ fn reached(plan: &Plan, at: NodeRef, key: ColumnBinding) -> bool {
                         let Some(&expr) = plan.expr_list(exprs).get(key.column as usize) else {
                             return false;
                         };
-                        let Expr::Column(inner) = plan.expr(expr) else { return false };
+                        let Some(&ColumnExpr { binding: inner }) = plan.expr_as::<ColumnExpr>(expr)
+                        else {
+                            return false;
+                        };
                         key = inner;
                     }
                     at = input;
@@ -431,7 +442,7 @@ fn scanned(plan: &Plan, at: NodeRef, key: ColumnBinding) -> Option<(NodeRef, Col
                     return scanned(plan, input, key);
                 }
                 let &expr = plan.expr_list(exprs).get(usize::try_from(key.column).ok()?)?;
-                let Expr::Column(inner) = plan.expr(expr) else { return None };
+                let inner = plan.expr_as::<ColumnExpr>(expr)?.binding;
                 scanned(plan, input, inner)
             }
         } else if let Some(logical::Join { left, right, kind: JoinKind::Inner, .. }) =
@@ -463,9 +474,9 @@ fn written(plan: &mut Plan, reach: &Reach) -> Option<NodeRef> {
         return None;
     }
     let ty = plan.expr_type(against).clone();
-    let key = plan.add_expr(Expr::Column(reach.key), ty);
-    let compare = Expr::Compare { op: CompareOp::Equal, left: key, right: against };
-    let condition = plan.add_expr(compare, plan.expr_type(reach.condition).clone());
+    let key = plan.add_expression(ColumnExpr::new(reach.key), ty);
+    let compare = CompareExpr { op: CompareOp::Equal, left: key, right: against };
+    let condition = plan.add_expression(compare, plan.expr_type(reach.condition).clone());
     let conditions = plan.add_expr_list(&[condition]);
     Some(plan.add_node(logical::Join {
         left: reach.scan,
@@ -648,7 +659,7 @@ mod tests {
     #[test]
     fn a_candidate_subtree_with_an_unrelated_reader_is_left_alone() {
         use brew_common::LogicalType;
-        use crate::plan::{ColumnBinding, Expr};
+        use crate::plan::{ColumnBinding, ColumnExpr};
         for shared_projection in [false, true] {
             let mut plan = Plan::parse(scalar_candidates()).expect("candidate plan");
             let shared = (0..plan.node_count() as u32)
@@ -666,7 +677,7 @@ mod tests {
                 .expect("shared candidate subtree");
             let binding =
                 if shared_projection { ColumnBinding::new(4, 0) } else { ColumnBinding::new(1, 1) };
-            let key = plan.add_expr(Expr::Column(binding), LogicalType::Integer);
+            let key = plan.add_expression(ColumnExpr::new(binding), LogicalType::Integer);
             let exprs = plan.add_expr_list(&[key]);
             let name = plan.intern("k");
             let names = plan.add_name_list(&[name]);

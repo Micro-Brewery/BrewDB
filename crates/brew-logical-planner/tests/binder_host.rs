@@ -1,5 +1,8 @@
 //! Integration tests for [`BinderHost`], [`DefaultBinderHost`], and [`StatementBinder`].
 
+use std::collections::hash_map::DefaultHasher;
+use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use brew_catalog::{Catalog, QualifiedName};
@@ -11,14 +14,17 @@ use brew_expr::datasource::{
 use brew_expr::table_function::{
     TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
 };
+use brew_expr::{ExprAccess, ExprArena, ExprRef, Expression};
 use brew_logical_planner::bind::{
-    BindDispatchContext, BindRequest, BinderHost, Bound, DefaultBinderHost, Parameters,
-    StatementBinder, new_statement_dispatcher,
+    BindDispatchContext, BindRequest, BinderHost, Bound, DefaultBinderHost, ExprBindContext,
+    ExprBinderRule, Parameters, StatementBinder, new_expr_dispatcher, new_statement_dispatcher,
 };
+use brew_parser::ast::{self, Ast};
 use brew_parser::statement::{
     ScopedStatementDispatcher, ScopedStatementHandler, SqlStatement, StatementKind,
     StatementProperties,
 };
+use brew_parser::{ParsedExpression, ast::ExprRef as AstExprRef};
 use brew_vector::Chunk;
 
 #[derive(Debug, Clone)]
@@ -166,5 +172,147 @@ fn custom_binder_host_supplies_custom_dispatcher_and_table_functions() -> Result
         &Parameters::positional(vec![Value::BigInt(1)]),
     )?;
     assert!(matches!(bound, Bound::Checkpoint(Some(ref db)) if db == "main"));
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CustomBonusParsedExpr {
+    child: AstExprRef,
+    bonus: i64,
+}
+
+impl ParsedExpression for CustomBonusParsedExpr {
+    fn name(&self) -> &'static str {
+        "custom_bonus"
+    }
+
+    fn equals(&self, other: &dyn ParsedExpression) -> bool {
+        other.downcast_ref::<Self>() == Some(self)
+    }
+
+    fn deparse(&self, ast: &Ast, _expr: AstExprRef, out: &mut String) -> std::fmt::Result {
+        let child = brew_parser::deparse::expression(ast, self.child);
+        write!(out, "CUSTOM_BONUS({child}, {})", self.bonus)
+    }
+
+    fn visit_children(&self, _ast: &Ast, _expr: AstExprRef, f: &mut dyn FnMut(AstExprRef)) {
+        f(self.child);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CustomBonusBoundExpr {
+    child: ExprRef,
+    bonus: i64,
+}
+
+impl Expression for CustomBonusBoundExpr {
+    fn kind_name(&self) -> &'static str {
+        "custom_bonus"
+    }
+
+    fn for_each_child(&self, _arena: &dyn ExprAccess, f: &mut dyn FnMut(ExprRef)) {
+        f(self.child);
+    }
+
+    fn equals(&self, other: &dyn Expression, _arena: &dyn ExprAccess) -> bool {
+        other.downcast_ref::<Self>() == Some(self)
+    }
+
+    fn hash_expr(&self, _arena: &dyn ExprAccess) -> u64 {
+        let mut h = DefaultHasher::new();
+        "custom_bonus".hash(&mut h);
+        self.child.hash(&mut h);
+        self.bonus.hash(&mut h);
+        h.finish()
+    }
+
+    fn validate(&self, arena: &ExprArena, _expr: ExprRef) -> Result<()> {
+        let _ = arena.expression(self.child);
+        Ok(())
+    }
+
+    fn format_expr(
+        &self,
+        _arena: &dyn ExprAccess,
+        _expr: ExprRef,
+        out: &mut dyn std::fmt::Write,
+    ) -> std::fmt::Result {
+        write!(out, "custom_bonus({}, {})", self.child, self.bonus)
+    }
+}
+
+#[derive(Debug)]
+struct CustomBonusBinder;
+
+impl ExprBinderRule for CustomBonusBinder {
+    fn bind(
+        &self,
+        expr: &dyn ParsedExpression,
+        ctx: &mut ExprBindContext<'_, '_>,
+    ) -> Result<ExprRef> {
+        let parsed = expr.downcast_ref::<CustomBonusParsedExpr>().expect("custom_bonus parsed");
+        let bound_child = ctx.bind_child(parsed.child)?;
+        let ty = ctx.plan().expr_type(bound_child).clone();
+        Ok(ctx.add_expression(CustomBonusBoundExpr { child: bound_child, bonus: parsed.bonus }, ty))
+    }
+}
+
+#[test]
+fn custom_parsed_expression_binds_via_expr_dispatcher_into_custom_bound_expression() -> Result<()> {
+    let mut catalog = Catalog::new();
+    catalog.create_table(
+        QualifiedName::new("memory", "main", "items"),
+        vec![Field::new("price", LogicalType::BigInt)],
+    )?;
+    let session = Session::new();
+    let functions = brew_functions::builtin_function_view()?;
+
+    let mut ast = brew_parser_duckdb::parse_ast("SELECT price FROM items")?;
+    let ast::Statement::Query(query) = ast.statements[0] else {
+        panic!("expected query");
+    };
+    let ast::QueryBody::Select(select) = ast.query(query).body else {
+        panic!("expected select");
+    };
+    let target_slice = ast.select(select).targets;
+    let target_idx = target_slice.start as usize;
+    let child_ref = ast.targets[target_idx].expr;
+    let custom_ref =
+        ast.push_expr(CustomBonusParsedExpr { child: child_ref, bonus: 7 }, Span::new(7, 12));
+    ast.targets[target_idx].expr = custom_ref;
+
+    // Default dispatcher rejects unregistered custom parsed expressions cleanly.
+    let default_host = DefaultBinderHost::new(&catalog, &session).with_functions(functions.clone());
+    let err = StatementBinder::new(&default_host)
+        .bind_query(&ast, &Parameters::new())
+        .expect_err("unregistered custom expression should fail");
+    assert!(err.to_string().contains("custom_bonus"), "{err}");
+
+    // Custom dispatcher binds the custom parsed expression end-to-end into a custom bound Expression.
+    let mut expr_dispatcher = new_expr_dispatcher();
+    assert!(expr_dispatcher.is_empty());
+    expr_dispatcher.register::<CustomBonusParsedExpr>(Arc::new(CustomBonusBinder));
+    assert!(expr_dispatcher.supports::<CustomBonusParsedExpr>());
+
+    let host = DefaultBinderHost::new(&catalog, &session)
+        .with_functions(functions)
+        .with_expr_dispatcher(&expr_dispatcher);
+    let plan = StatementBinder::new(&host).bind_query(&ast, &Parameters::new())?;
+    plan.validate()?;
+
+    let root = plan.root();
+    let project = plan
+        .node(root)
+        .downcast_ref::<brew_logical_planner::Project>()
+        .expect("root should be Project");
+    let out_expr_ref = plan.expr_list(project.exprs)[0];
+    let bound_bonus = plan
+        .expression(out_expr_ref)
+        .downcast_ref::<CustomBonusBoundExpr>()
+        .expect("project expression should be CustomBonusBoundExpr");
+    assert_eq!(bound_bonus.bonus, 7);
+    assert_eq!(plan.expr_type(out_expr_ref), &LogicalType::BigInt);
+    assert_eq!(plan.expr_type(bound_bonus.child), &LogicalType::BigInt);
     Ok(())
 }

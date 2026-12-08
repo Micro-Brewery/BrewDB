@@ -3,7 +3,11 @@ use brew_common::{Result, Value};
 use brew_functions::evaluation::planned_value;
 pub use brew_functions::evaluation::{value_of, value_with_lambdas};
 use crate::plan as logical;
-use crate::plan::{ConjunctionOp, Expr, ExprRef, Plan};
+use crate::plan::{
+    AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, ConjunctionExpr,
+    ConjunctionOp, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr, LambdaExpr,
+    LambdaParamExpr, Plan, WindowExpr,
+};
 
 /// Raises the first error of a part of the plan that PostgreSQL works out when it plans the query.
 ///
@@ -41,14 +45,17 @@ pub fn planned(plan: &Plan) -> Result<()> {
             }
         };
         for crate::plan::ExpressionRoot { expression: expr, .. } in plan.top_level_exprs(held) {
-            match plan.expr(expr) {
-                Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
-                Expr::Function { args, .. } if sets.contains(&expr) => {
-                    for &arg in plan.expr_list(args) {
-                        constant_parts(plan, arg)?;
-                    }
+            if plan.is_expr::<InputExpr>(expr) {
+                unreachable!("physical input slots cannot enter binding");
+            }
+            if sets.contains(&expr)
+                && let Some(&FunctionExpr { args, .. }) = plan.expr_as::<FunctionExpr>(expr)
+            {
+                for &arg in plan.expr_list(args) {
+                    constant_parts(plan, arg)?;
                 }
-                _ => constant_parts(plan, expr)?,
+            } else {
+                constant_parts(plan, expr)?;
             }
         }
         stack.extend(held.inputs());
@@ -60,78 +67,132 @@ pub fn planned(plan: &Plan) -> Result<()> {
 fn constant_parts(plan: &Plan, expr: ExprRef) -> Result<()> {
     // The value of an `AND`, an `OR` or a `COALESCE` reads every operand, and the operands after
     // the one that decides it are not folded.
-    let stops = match plan.expr(expr) {
-        Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
-        Expr::Conjunction { .. } => true,
-        Expr::Function { name, .. } => plan.string(name) == "coalesce",
-        _ => false,
-    };
+    if plan.is_expr::<InputExpr>(expr) {
+        unreachable!("physical input slots cannot enter binding");
+    }
+    let stops = plan.is_expr::<ConjunctionExpr>(expr)
+        || plan
+            .expr_as::<FunctionExpr>(expr)
+            .is_some_and(|func| plan.string(func.name) == "coalesce");
     if !stops && planned_value(plan, expr)?.is_some() {
         return Ok(());
     }
-    match plan.expr(expr) {
-        Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
-        Expr::Column(_) | Expr::Constant(_) | Expr::Lambda { .. } | Expr::LambdaParam(_) => Ok(()),
-        Expr::Cast { input, .. } => constant_parts(plan, input),
-        Expr::Compare { left, right, .. } => {
-            constant_parts(plan, left)?;
-            constant_parts(plan, right)
+    struct ConstantParts<'a> {
+        plan: &'a Plan,
+        result: Result<()>,
+    }
+    impl BoundExprVisitor for ConstantParts<'_> {
+        fn visit_input(&mut self, _expr: &InputExpr) {
+            unreachable!("physical input slots cannot enter binding");
         }
-        Expr::Conjunction { op, children } => {
-            let decides = Value::Boolean(op == ConjunctionOp::Or);
-            for &child in plan.expr_list(children) {
-                constant_parts(plan, child)?;
-                if planned_value(plan, child)? == Some(decides.clone()) {
-                    break;
+        fn visit_column(&mut self, _expr: &ColumnExpr) {}
+        fn visit_constant(&mut self, _expr: &ConstantExpr) {}
+        fn visit_lambda(&mut self, _expr: &LambdaExpr) {}
+        fn visit_lambda_param(&mut self, _expr: &LambdaParamExpr) {}
+        fn visit_cast(&mut self, expr: &CastExpr) {
+            self.result = constant_parts(self.plan, expr.input);
+        }
+        fn visit_compare(&mut self, expr: &CompareExpr) {
+            self.result = constant_parts(self.plan, expr.left)
+                .and_then(|()| constant_parts(self.plan, expr.right));
+        }
+        fn visit_conjunction(&mut self, expr: &ConjunctionExpr) {
+            let decides = Value::Boolean(expr.op == ConjunctionOp::Or);
+            for &child in self.plan.expr_list(expr.children) {
+                if let Err(err) = constant_parts(self.plan, child) {
+                    self.result = Err(err);
+                    return;
                 }
-            }
-            Ok(())
-        }
-        Expr::Function { name, args } => {
-            let coalesce = plan.string(name) == "coalesce";
-            for &arg in plan.expr_list(args) {
-                constant_parts(plan, arg)?;
-                if coalesce && planned_value(plan, arg)?.is_some_and(|value| !value.is_null()) {
-                    break;
-                }
-            }
-            Ok(())
-        }
-        Expr::Aggregate { args, filter, .. } => {
-            for &arg in plan.expr_list(args).iter().chain(filter.iter()) {
-                constant_parts(plan, arg)?;
-            }
-            Ok(())
-        }
-        Expr::Window { args, filter, order, .. } => {
-            for &arg in plan.expr_list(args).iter().chain(filter.iter()) {
-                constant_parts(plan, arg)?;
-            }
-            for key in plan.sort_key_list(order) {
-                constant_parts(plan, key.expr)?;
-            }
-            Ok(())
-        }
-        Expr::Case { arms, otherwise } => {
-            for arm in plan.arm_list(arms) {
-                constant_parts(plan, arm.when)?;
-                match planned_value(plan, arm.when)? {
-                    Some(when) if when.as_bool() == Some(true) => {
-                        return constant_parts(plan, arm.then);
+                match planned_value(self.plan, child) {
+                    Ok(value) if value == Some(decides.clone()) => break,
+                    Ok(_) => {}
+                    Err(err) => {
+                        self.result = Err(err);
+                        return;
                     }
-                    Some(_) => {}
-                    None => constant_parts(plan, arm.then)?,
                 }
             }
-            otherwise.map_or(Ok(()), |otherwise| constant_parts(plan, otherwise))
         }
-        Expr::Extension(_) => {
-            let mut children = Vec::new();
-            plan.for_each_operand(expr, &mut |child| children.push(child));
-            for child in children {
-                constant_parts(plan, child)?;
+        fn visit_function(&mut self, expr: &FunctionExpr) {
+            let coalesce = self.plan.string(expr.name) == "coalesce";
+            for &arg in self.plan.expr_list(expr.args) {
+                if let Err(err) = constant_parts(self.plan, arg) {
+                    self.result = Err(err);
+                    return;
+                }
+                if coalesce {
+                    match planned_value(self.plan, arg) {
+                        Ok(Some(value)) if !value.is_null() => break,
+                        Ok(_) => {}
+                        Err(err) => {
+                            self.result = Err(err);
+                            return;
+                        }
+                    }
+                }
             }
-            Ok(())
+        }
+        fn visit_aggregate(&mut self, expr: &AggregateExpr) {
+            for &arg in self.plan.expr_list(expr.args).iter().chain(expr.filter.iter()) {
+                if let Err(err) = constant_parts(self.plan, arg) {
+                    self.result = Err(err);
+                    return;
+                }
+            }
+        }
+        fn visit_window(&mut self, expr: &WindowExpr) {
+            for &arg in self.plan.expr_list(expr.args).iter().chain(expr.filter.iter()) {
+                if let Err(err) = constant_parts(self.plan, arg) {
+                    self.result = Err(err);
+                    return;
+                }
+            }
+            for key in self.plan.sort_key_list(expr.order) {
+                if let Err(err) = constant_parts(self.plan, key.expr) {
+                    self.result = Err(err);
+                    return;
+                }
+            }
+        }
+        fn visit_case(&mut self, expr: &CaseExpr) {
+            for arm in self.plan.arm_list(expr.arms) {
+                if let Err(err) = constant_parts(self.plan, arm.when) {
+                    self.result = Err(err);
+                    return;
+                }
+                match planned_value(self.plan, arm.when) {
+                    Ok(Some(when)) if when.as_bool() == Some(true) => {
+                        self.result = constant_parts(self.plan, arm.then);
+                        return;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        if let Err(err) = constant_parts(self.plan, arm.then) {
+                            self.result = Err(err);
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        self.result = Err(err);
+                        return;
+                    }
+                }
+            }
+            if let Some(otherwise) = expr.otherwise {
+                self.result = constant_parts(self.plan, otherwise);
+            }
+        }
+        fn visit_extension(&mut self, expr: &dyn Expression) {
+            let plan = self.plan;
+            let result = &mut self.result;
+            expr.for_each_child(plan, &mut |child| {
+                if result.is_ok() {
+                    *result = constant_parts(plan, child);
+                }
+            });
         }
     }
+    let mut visitor = ConstantParts { plan, result: Ok(()) };
+    plan.expression(expr).accept(&mut visitor);
+    visitor.result
 }

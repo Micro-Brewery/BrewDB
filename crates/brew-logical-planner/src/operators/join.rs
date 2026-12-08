@@ -27,6 +27,9 @@ pub struct Join {
 }
 
 impl LogicalOperator for Join {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_join(self);
+    }
     fn keyword(&self) -> &'static str {
         "Join"
     }

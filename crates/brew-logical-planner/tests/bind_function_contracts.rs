@@ -55,7 +55,8 @@ fn sql_binding_passes_literal_facts_and_retains_the_inferred_return_field() {
     let mut found = Vec::new();
     for at in 0..plan.expr_count() {
         let at = at as u32;
-        if let brew_expr::Expr::Function { name, .. } = plan.expr(at)
+        if let Some(&brew_expr::FunctionExpr { name, .. }) =
+            plan.expr_as::<brew_expr::FunctionExpr>(at)
             && plan.function(name).is_some()
         {
             found.push(brew_functions::evaluation::value_of(&plan, at).unwrap().unwrap());

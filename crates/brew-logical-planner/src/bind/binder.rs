@@ -9,7 +9,7 @@
 //! Two things leave here settled that nothing downstream reconsiders. Every column is a table index
 //! and a position rather than a name, so the optimizer never has to ask which `id` a name meant.
 //! And every expression has a type, with the casts that make the types line up already written into
-//! the plan as [`Expr::Cast`] nodes, so an executor never has to decide what a comparison between
+//! the plan as [`CastExpr`] nodes, so an executor never has to decide what a comparison between
 //! an `INTEGER` and a `BIGINT` does.
 
 use crate::plan as logical;
@@ -40,8 +40,10 @@ use brew_parser::ast::{self, Ast, Distinct, LiteralKind, Nulls, Order, Quantifie
 use brew_parser::{NONE, identifier_parts};
 use brew_parser_duckdb::parse_ast_with_case;
 use crate::plan::{
-    Arm, Bound, BuildSide, ColumnBinding, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef, Plan,
-    SetOpKind, Share, SortKey, WindowBound, WindowExclude, WindowFrame, WindowUnit,
+    AggregateExpr, Arm, Bound, BoundExprVisitor, BuildSide, CaseExpr, CastExpr, ColumnBinding,
+    ColumnExpr, CompareExpr, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, Expression,
+    FunctionExpr, InputExpr, JoinKind, LambdaExpr, LambdaParamExpr, NodeRef, Plan, SetOpKind,
+    Share, SortKey, WindowBound, WindowExclude, WindowExpr, WindowFrame, WindowUnit,
 };
 
 use crate::bind::expr::{describe, postgres_oid, written_oid};
@@ -430,6 +432,8 @@ pub(crate) struct Binder<'a> {
     pub(crate) functions: Option<brew_expr::function::FunctionView>,
     #[allow(dead_code)]
     pub(crate) table_functions: brew_expr::table_function::TableFunctionView,
+    /// Open `TypeId`-indexed dispatcher binding each [`brew_parser::ParsedExpression`].
+    pub(crate) expr_dispatcher: &'a crate::bind::expr_dispatcher::ExprBinderDispatcher,
     /// What the settings are now, which is what `current_setting()` folds to.
     pub(crate) session: &'a Session,
     /// Meaning-changing choices copied once and resolved into the plan above execution.
@@ -634,6 +638,7 @@ impl<'a> Binder<'a> {
         let mut binder = Self::with(catalog, context.parameters, session);
         binder.functions = Some(context.functions.clone());
         binder.table_functions = context.table_functions.clone();
+        binder.expr_dispatcher = context.expr_dispatcher;
         binder.plan.set_function_version(context.functions.version());
         binder
     }
@@ -655,6 +660,7 @@ impl<'a> Binder<'a> {
             parameters,
             functions: parameters.functions().cloned(),
             table_functions: brew_functions::builtin_table_function_view(),
+            expr_dispatcher: crate::bind::expr_dispatcher::default_expr_dispatcher(),
             session,
             semantics: session.semantics(),
             plan,
@@ -766,14 +772,18 @@ impl<'a> Binder<'a> {
         &mut self.plan
     }
 
-    pub(crate) fn add_expr(&mut self, expr: Expr, ty: LogicalType) -> ExprRef {
-        self.plan.add_expr_at(expr, ty, self.current_span)
+    pub(crate) fn add_expression(
+        &mut self,
+        expr: impl brew_expr::InsertExpression,
+        ty: LogicalType,
+    ) -> ExprRef {
+        self.plan.add_expression_at(expr, ty, self.current_span)
     }
 
     pub(crate) fn add_constant(&mut self, value: Value) -> ExprRef {
         let ty = value.logical_type();
         let reference = self.plan.add_value(value);
-        self.plan.add_expr_at(Expr::Constant(reference), ty, self.current_span)
+        self.plan.add_expression_at(ConstantExpr::new(reference), ty, self.current_span)
     }
 
     pub(crate) fn add_node(&mut self, node: impl crate::plan::InsertOperator) -> NodeRef {
@@ -798,7 +808,7 @@ impl<'a> Binder<'a> {
     /// A reference to one column of an operator's output.
     pub(crate) fn column(&mut self, index: u32, position: usize, ty: LogicalType) -> ExprRef {
         let binding = ColumnBinding::new(index, position as u32);
-        self.plan.add_expr(Expr::Column(binding), ty)
+        self.plan.add_expression(ColumnExpr::new(binding), ty)
     }
 
     /// Joins scalar query results into the row stream that contains their expressions.
@@ -1009,7 +1019,7 @@ impl<'a> Binder<'a> {
         let mut exprs = Vec::with_capacity(scope.len());
         let mut names = Vec::with_capacity(scope.len());
         for column in &scope.columns {
-            exprs.push(self.plan.add_expr(Expr::Column(column.binding), column.ty.clone()));
+            exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
             names.push(self.plan.intern(&column.name));
         }
         let exprs = self.plan.add_expr_list(&exprs);
@@ -1266,112 +1276,111 @@ impl<'a> Binder<'a> {
         let mut folds: Vec<Fold> = Vec::new();
         for target in ast.target_list(key) {
             let span = ast.expr_span(target.expr);
-            match ast.expr(target.expr) {
-                ast::Expr::Column { .. } if target.alias != NONE => {
+            let node = ast.expression(target.expr);
+            if let Some(&ast::ColumnExpr { name }) = node.downcast_ref::<ast::ColumnExpr>() {
+                if target.alias != NONE {
                     return Err(Error::binder(
                         "In USING KEY, only direct calls to an aggregate function can have an alias.",
                     )
                     .with_span(span));
                 }
-                ast::Expr::Column { name } => {
-                    let written = ast.name(name).last().unwrap_or_default();
-                    let Some(at) = fields.iter().position(|field| same_name(&field.name, written))
-                    else {
-                        let names: Vec<&str> =
-                            fields.iter().map(|field| field.name.as_str()).collect();
-                        return Err(Error::binder(format!(
-                            "Referenced column \"{written}\" not found in FROM clause! Candidate bindings: \"{}\"",
-                            names.join("\", \"")
-                        ))
-                        .with_span(span));
-                    };
-                    let at = at as u32;
-                    if !positions.contains(&at) {
-                        positions.push(at);
-                    }
-                }
-                ast::Expr::Function { name, args, distinct, filter }
-                    if Self::folded(&ast.name(name).collect::<Vec<_>>()) =>
-                {
-                    let refused = if filter != NONE {
-                        Some("FILTER clause is not yet supported for aggregates in USING KEY")
-                    } else if distinct {
-                        Some("DISTINCT is not yet supported for aggregates in USING KEY")
-                    } else if !ast.aggregate_order(target.expr).is_empty() {
-                        Some("ORDER BY clause is not yet supported for aggregates in USING KEY")
-                    } else {
-                        None
-                    };
-                    if let Some(refused) = refused {
-                        return Err(Error::binder(refused).with_span(span));
-                    }
-                    // A lone star is no argument at all to the pin, which finds the column before
-                    // it looks for the function, so `count(*)` needs an alias and `avg(*)` with one
-                    // is `avg()`.
-                    let starred = matches!(ast.expr_list(args), [arg] if matches!(
-                        ast.expr(*arg),
-                        ast::Expr::Star { qualifier, replacements }
-                            if qualifier.is_empty() && replacements.is_empty()
-                    ));
-                    if starred && target.alias == NONE {
-                        return Err(Error::binder(
-                            "In USING KEY, an aggregate must either have a column reference or an alias.",
-                        )
-                        .with_span(span));
-                    }
-                    let written = ast.name(name).last().unwrap_or_default();
-                    if starred && !same_name(written, "count") {
-                        let error = resolve(written, &[]).err().unwrap_or_else(|| {
-                            Error::internal("an aggregate that takes no arguments")
-                        });
-                        return Err(Error::binder(format!(
-                            "No matching aggregate function\n{error}"
-                        ))
-                        .with_span(span));
-                    }
-                    let mut fold = self.fold_call(ast, target.expr, over)?;
-                    let first = ast.expr_list(args).first().map(|&arg| ast.expr(arg));
-                    let written = if target.alias != NONE {
-                        ast.string(target.alias)
-                    } else if let Some(ast::Expr::Column { name }) = first {
-                        ast.name(name).last().unwrap_or_default()
-                    } else {
-                        return Err(Error::binder(
-                            "In USING KEY, an aggregate must either have a column reference or an alias.",
-                        )
-                        .with_span(span));
-                    };
-                    let Some(into) =
-                        fields.iter().position(|field| same_name(&field.name, written))
-                    else {
-                        return Err(Error::binder(format!(
-                            "Could not find column with name '\"{written}\"' to bind aggregate to."
-                        ))
-                        .with_span(span));
-                    };
-                    let into = into as u32;
-                    if positions.contains(&into) {
-                        return Err(Error::binder(format!(
-                            "Column '\"{written}\"' cannot be used as both key and aggregate in USING KEY clause. Try using an alias for the aggregation."
-                        ))
-                        .with_span(span));
-                    }
-                    if folds.iter().any(|fold| fold.into == into) {
-                        return Err(Error::binder(format!(
-                            "Column '\"{written}\"' referenced multiple times in USING KEY clause. Try using an alias for one of the aggregates."
-                        ))
-                        .with_span(span));
-                    }
-                    fold.into = into;
-                    folds.push(fold);
-                }
-                _ => {
+                let written = ast.name(name).last().unwrap_or_default();
+                let Some(at) = fields.iter().position(|field| same_name(&field.name, written))
+                else {
+                    let names: Vec<&str> =
+                        fields.iter().map(|field| field.name.as_str()).collect();
                     return Err(Error::binder(format!(
-                        "'{}' can't be used in the USING KEY clause. It has to be either a column name as a key or a direct call to an aggregate function.",
-                        brew_parser::deparse::expression(ast, target.expr)
+                        "Referenced column \"{written}\" not found in FROM clause! Candidate bindings: \"{}\"",
+                        names.join("\", \"")
+                    ))
+                    .with_span(span));
+                };
+                let at = at as u32;
+                if !positions.contains(&at) {
+                    positions.push(at);
+                }
+            } else if let Some(&ast::FunctionExpr { name, args, distinct, filter }) =
+                node.downcast_ref::<ast::FunctionExpr>()
+                && Self::folded(&ast.name(name).collect::<Vec<_>>())
+            {
+                let refused = if filter != NONE {
+                    Some("FILTER clause is not yet supported for aggregates in USING KEY")
+                } else if distinct {
+                    Some("DISTINCT is not yet supported for aggregates in USING KEY")
+                } else if !ast.aggregate_order(target.expr).is_empty() {
+                    Some("ORDER BY clause is not yet supported for aggregates in USING KEY")
+                } else {
+                    None
+                };
+                if let Some(refused) = refused {
+                    return Err(Error::binder(refused).with_span(span));
+                }
+                // A lone star is no argument at all to the pin, which finds the column before
+                // it looks for the function, so `count(*)` needs an alias and `avg(*)` with one
+                // is `avg()`.
+                let starred = matches!(ast.expr_list(args), [arg] if matches!(
+                    ast.expr_as::<ast::StarExpr>(*arg),
+                    Some(&ast::StarExpr { qualifier, replacements })
+                        if qualifier.is_empty() && replacements.is_empty()
+                ));
+                if starred && target.alias == NONE {
+                    return Err(Error::binder(
+                        "In USING KEY, an aggregate must either have a column reference or an alias.",
+                    )
+                    .with_span(span));
+                }
+                let written = ast.name(name).last().unwrap_or_default();
+                if starred && !same_name(written, "count") {
+                    let error = resolve(written, &[]).err().unwrap_or_else(|| {
+                        Error::internal("an aggregate that takes no arguments")
+                    });
+                    return Err(Error::binder(format!(
+                        "No matching aggregate function\n{error}"
                     ))
                     .with_span(span));
                 }
+                let mut fold = self.fold_call(ast, target.expr, over)?;
+                let first =
+                    ast.expr_list(args).first().and_then(|&arg| ast.expr_as::<ast::ColumnExpr>(arg));
+                let written = if target.alias != NONE {
+                    ast.string(target.alias)
+                } else if let Some(&ast::ColumnExpr { name }) = first {
+                    ast.name(name).last().unwrap_or_default()
+                } else {
+                    return Err(Error::binder(
+                        "In USING KEY, an aggregate must either have a column reference or an alias.",
+                    )
+                    .with_span(span));
+                };
+                let Some(into) =
+                    fields.iter().position(|field| same_name(&field.name, written))
+                else {
+                    return Err(Error::binder(format!(
+                        "Could not find column with name '\"{written}\"' to bind aggregate to."
+                    ))
+                    .with_span(span));
+                };
+                let into = into as u32;
+                if positions.contains(&into) {
+                    return Err(Error::binder(format!(
+                        "Column '\"{written}\"' cannot be used as both key and aggregate in USING KEY clause. Try using an alias for the aggregation."
+                    ))
+                    .with_span(span));
+                }
+                if folds.iter().any(|fold| fold.into == into) {
+                    return Err(Error::binder(format!(
+                        "Column '\"{written}\"' referenced multiple times in USING KEY clause. Try using an alias for one of the aggregates."
+                    ))
+                    .with_span(span));
+                }
+                fold.into = into;
+                folds.push(fold);
+            } else {
+                return Err(Error::binder(format!(
+                    "'{}' can't be used in the USING KEY clause. It has to be either a column name as a key or a direct call to an aggregate function.",
+                    brew_parser::deparse::expression(ast, target.expr)
+                ))
+                .with_span(span));
             }
         }
         if positions.is_empty() && !folds.is_empty() {
@@ -1399,12 +1408,13 @@ impl<'a> Binder<'a> {
         // Drop only this call's qualifier so expression binding cannot turn it into a method
         // call. Calls inside its arguments still use ordinary expression binding.
         let mut direct;
-        let ast = if let ast::Expr::Function { name, args, distinct, filter } = ast.expr(call)
+        let ast = if let Some(&ast::FunctionExpr { name, args, distinct, filter }) =
+            ast.expr_as::<ast::FunctionExpr>(call)
             && name.len > 1
         {
             direct = ast.clone();
             let name = ast::Slice { start: name.start + name.len - 1, len: 1 };
-            direct.exprs[call as usize] = ast::Expr::Function { name, args, distinct, filter };
+            direct.replace_expr(call, ast::FunctionExpr { name, args, distinct, filter });
             &direct
         } else {
             ast
@@ -1418,14 +1428,15 @@ impl<'a> Binder<'a> {
         let aggregation = std::mem::replace(&mut self.aggregation, outer);
         let bound = bound?;
         let aggregates = aggregation.map(|held| held.aggregates).unwrap_or_default();
-        let at = match self.plan.expr(bound) {
-            Expr::Column(binding) if binding.table == index => binding.column as usize,
+        let at = match self.plan.expr_as::<ColumnExpr>(bound) {
+            Some(&ColumnExpr { binding }) if binding.table == index => binding.column as usize,
             _ => return Err(Error::internal("a USING KEY aggregate bound to something else")),
         };
         let Some(&found) = aggregates.get(at) else {
             return Err(Error::internal("a USING KEY aggregate that was not recorded"));
         };
-        let Expr::Aggregate { name, args, .. } = self.plan.expr(found) else {
+        let Some(&AggregateExpr { name, args, .. }) = self.plan.expr_as::<AggregateExpr>(found)
+        else {
             return Err(Error::internal("a USING KEY aggregate that is not an aggregate"));
         };
         Ok(Fold {
@@ -1451,7 +1462,7 @@ impl<'a> Binder<'a> {
         let mut names = Vec::with_capacity(fields.len());
         let mut over = Scope::empty();
         for (at, (column, field)) in scope.columns.iter().zip(fields).enumerate() {
-            let expr = self.plan.add_expr(Expr::Column(column.binding), column.ty.clone());
+            let expr = self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone());
             exprs.push(self.checked_cast_to(expr, &field.ty, false)?);
             names.push(self.plan.intern(&field.name));
             over.push(Visible {
@@ -1485,7 +1496,7 @@ impl<'a> Binder<'a> {
         let mut exprs = Vec::with_capacity(over.len() + args.len());
         let mut names = Vec::with_capacity(over.len() + args.len());
         for column in &over.columns {
-            exprs.push(self.plan.add_expr(Expr::Column(column.binding), column.ty.clone()));
+            exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
             names.push(self.plan.intern(&column.name));
         }
         for (at, &arg) in args.iter().enumerate() {
@@ -1661,7 +1672,7 @@ impl<'a> Binder<'a> {
     pub(crate) fn bind_default(&mut self, text: Option<&str>, ty: &LogicalType) -> Result<ExprRef> {
         let Some(text) = text else {
             let value = self.plan.add_value(Value::Null);
-            return Ok(self.plan.add_expr(Expr::Constant(value), ty.clone()));
+            return Ok(self.plan.add_expression(ConstantExpr::new(value), ty.clone()));
         };
         let ast = brew_parser_duckdb::parse_ast(&format!("SELECT {text}"))?;
         let found = match ast.statements.first() {
@@ -1686,7 +1697,9 @@ impl<'a> Binder<'a> {
     /// is computed is nullable however strict its inputs were, which is both the safe reading and
     /// the one the reference binary gives.
     fn passes_through(&self, expr: ExprRef, input: &Scope) -> bool {
-        let Expr::Column(binding) = self.plan.expr(expr) else { return false };
+        let Some(&ColumnExpr { binding }) = self.plan.expr_as::<ColumnExpr>(expr) else {
+            return false;
+        };
         input.columns.iter().any(|column| column.binding == binding && column.not_null)
     }
 
@@ -1699,14 +1712,18 @@ impl<'a> Binder<'a> {
 
     /// The column a projected expression passes straight through from below, if it is one.
     pub(crate) fn through<'s>(&self, expr: ExprRef, input: &'s Scope) -> Option<&'s Visible> {
-        let Expr::Column(binding) = self.plan.expr(expr) else { return None };
+        let Some(&ColumnExpr { binding }) = self.plan.expr_as::<ColumnExpr>(expr) else {
+            return None;
+        };
         input.columns.iter().find(|column| column.binding == binding)
     }
 
     /// The table column that a target passes straight through, from below or, as PostgreSQL's
     /// `markTargetListOrigins` finds it, from a query around this one.
     fn origin_through(&self, expr: ExprRef, input: &Scope) -> Option<Origin> {
-        let Expr::Column(binding) = self.plan.expr(expr) else { return None };
+        let Some(&ColumnExpr { binding }) = self.plan.expr_as::<ColumnExpr>(expr) else {
+            return None;
+        };
         std::iter::once(input)
             .chain(self.outer_scopes.iter().rev())
             .flat_map(|visible| visible.columns.iter())
@@ -1765,14 +1782,15 @@ impl<'a> Binder<'a> {
             let mut items = Vec::with_capacity(width);
             for (at, &expr) in ast.expr_list(*row).iter().enumerate() {
                 let column = defaults.as_ref().and_then(|defaults| defaults.get(at));
-                items.push(match (ast.expr(expr), column) {
-                    (ast::Expr::Default, Some((ty, default))) => {
-                        self.bind_default(default.as_deref(), ty)?
-                    }
-                    _ => match inputs.get(at).and_then(|&oid| self.read_literal(ast, expr, oid)) {
+                items.push(if ast.is_expr::<ast::DefaultExpr>(expr)
+                    && let Some((ty, default)) = column
+                {
+                    self.bind_default(default.as_deref(), ty)?
+                } else {
+                    match inputs.get(at).and_then(|&oid| self.read_literal(ast, expr, oid)) {
                         Some(value) => value?,
                         None => self.bind_expr(ast, expr, &empty)?,
-                    },
+                    }
                 });
             }
             bound.push(items);
@@ -2144,7 +2162,7 @@ impl<'a> Binder<'a> {
             let expr = match pick(column) {
                 Some(at) => {
                     let held = &scope.columns[at];
-                    self.plan.add_expr(Expr::Column(held.binding), held.ty.clone())
+                    self.plan.add_expression(ColumnExpr::new(held.binding), held.ty.clone())
                 }
                 None => self.plan.add_constant(Value::Null),
             };
@@ -2441,7 +2459,7 @@ impl<'a> Binder<'a> {
         if extra && written.distinct == Distinct::Yes {
             for column in &output.columns[..visible] {
                 let (binding, ty) = (column.binding, column.ty.clone());
-                on.push(self.plan.add_expr(Expr::Column(binding), ty));
+                on.push(self.plan.add_expression(ColumnExpr::new(binding), ty));
             }
         }
 
@@ -2583,7 +2601,7 @@ impl<'a> Binder<'a> {
                         .collect();
                     self.moved(target.expr, &carried)
                 }
-                None => self.plan.add_expr(Expr::Column(binding), ty.clone()),
+                None => self.plan.add_expression(ColumnExpr::new(binding), ty.clone()),
             };
             kept.push(expr);
             kept_names.push(self.plan.intern(name));
@@ -2666,7 +2684,7 @@ impl<'a> Binder<'a> {
                     None => {
                         let ty = self.plan.expr_type(column).clone();
                         let position = exprs.len();
-                        exprs.push(self.plan.add_expr(Expr::Column(binding), ty.clone()));
+                        exprs.push(self.plan.add_expression(ColumnExpr::new(binding), ty.clone()));
                         names.push(String::new());
                         output.push(Visible {
                             table: String::new(),
@@ -2690,7 +2708,7 @@ impl<'a> Binder<'a> {
             }
             let ty = self.plan.expr_type(expr).clone();
             let null = self.plan.add_value(Value::Null);
-            exprs[at] = self.plan.add_expr(Expr::Constant(null), ty);
+            exprs[at] = self.plan.add_expression(ConstantExpr::new(null), ty);
             postponed.push(Postponed { at, expr, reads });
         }
         postponed
@@ -2725,40 +2743,101 @@ impl<'a> Binder<'a> {
 
     /// A copy of `expr` that reads each column of `carried` from the column paired with it.
     fn moved(&mut self, expr: ExprRef, carried: &[(ColumnBinding, ColumnBinding)]) -> ExprRef {
-        let ty = self.plan.expr_type(expr).clone();
-        let span = self.plan.expr_span(expr);
-        let copied = match self.plan.expr(expr) {
-            Expr::Column(binding) => {
-                let found = carried.iter().find(|&&(read, _)| read == binding);
-                Expr::Column(found.map_or(binding, |&(_, held)| held))
+        struct MoveExpr<'a, 'b> {
+            binder: &'a mut Binder<'b>,
+            carried: &'a [(ColumnBinding, ColumnBinding)],
+            ty: LogicalType,
+            span: Span,
+            out: ExprRef,
+        }
+        impl BoundExprVisitor for MoveExpr<'_, '_> {
+            fn visit_column(&mut self, expr: &ColumnExpr) {
+                let found = self.carried.iter().find(|&&(read, _)| read == expr.binding);
+                let moved = ColumnExpr::new(found.map_or(expr.binding, |&(_, held)| held));
+                self.out = self.binder.plan.add_expression_at(moved, self.ty.clone(), self.span);
             }
-            Expr::Cast { input, try_cast } => {
-                Expr::Cast { input: self.moved(input, carried), try_cast }
+            fn visit_cast(&mut self, expr: &CastExpr) {
+                let input = self.binder.moved(expr.input, self.carried);
+                self.out = self.binder.plan.add_expression_at(
+                    CastExpr { input, try_cast: expr.try_cast },
+                    self.ty.clone(),
+                    self.span,
+                );
             }
-            Expr::Compare { op, left, right } => {
-                let left = self.moved(left, carried);
-                Expr::Compare { op, left, right: self.moved(right, carried) }
+            fn visit_compare(&mut self, expr: &CompareExpr) {
+                let left = self.binder.moved(expr.left, self.carried);
+                let right = self.binder.moved(expr.right, self.carried);
+                self.out = self.binder.plan.add_expression_at(
+                    CompareExpr { op: expr.op, left, right },
+                    self.ty.clone(),
+                    self.span,
+                );
             }
-            Expr::Conjunction { op, children } => {
-                let children = self.moved_list(children, carried);
-                Expr::Conjunction { op, children }
+            fn visit_conjunction(&mut self, expr: &ConjunctionExpr) {
+                let children = self.binder.moved_list(expr.children, self.carried);
+                self.out = self.binder.plan.add_expression_at(
+                    ConjunctionExpr { op: expr.op, children },
+                    self.ty.clone(),
+                    self.span,
+                );
             }
-            Expr::Function { name, args } => {
-                Expr::Function { name, args: self.moved_list(args, carried) }
+            fn visit_function(&mut self, expr: &FunctionExpr) {
+                let args = self.binder.moved_list(expr.args, self.carried);
+                self.out = self.binder.plan.add_expression_at(
+                    FunctionExpr { name: expr.name, args },
+                    self.ty.clone(),
+                    self.span,
+                );
             }
-            Expr::Case { arms, otherwise } => {
-                let written = self.plan.arm_list(arms).to_vec();
+            fn visit_case(&mut self, expr: &CaseExpr) {
+                let written = self.binder.plan.arm_list(expr.arms).to_vec();
                 let mut copied = Vec::with_capacity(written.len());
                 for arm in written {
-                    let when = self.moved(arm.when, carried);
-                    copied.push(Arm { when, then: self.moved(arm.then, carried) });
+                    let when = self.binder.moved(arm.when, self.carried);
+                    let then = self.binder.moved(arm.then, self.carried);
+                    copied.push(Arm { when, then });
                 }
-                let otherwise = otherwise.map(|otherwise| self.moved(otherwise, carried));
-                Expr::Case { arms: self.plan.add_arms(&copied), otherwise }
+                let arms = self.binder.plan.add_arms(&copied);
+                let otherwise =
+                    expr.otherwise.map(|otherwise| self.binder.moved(otherwise, self.carried));
+                self.out = self.binder.plan.add_expression_at(
+                    CaseExpr { arms, otherwise },
+                    self.ty.clone(),
+                    self.span,
+                );
             }
-            ref other => other.clone(),
-        };
-        self.plan.add_expr_at(copied, ty, span)
+            fn visit_input(&mut self, expr: &InputExpr) {
+                self.out = self.binder.plan.add_expression_at(*expr, self.ty.clone(), self.span);
+            }
+            fn visit_constant(&mut self, expr: &ConstantExpr) {
+                self.out = self.binder.plan.add_expression_at(*expr, self.ty.clone(), self.span);
+            }
+            fn visit_aggregate(&mut self, expr: &AggregateExpr) {
+                self.out = self.binder.plan.add_expression_at(*expr, self.ty.clone(), self.span);
+            }
+            fn visit_window(&mut self, expr: &WindowExpr) {
+                self.out = self.binder.plan.add_expression_at(*expr, self.ty.clone(), self.span);
+            }
+            fn visit_lambda(&mut self, expr: &LambdaExpr) {
+                self.out = self.binder.plan.add_expression_at(*expr, self.ty.clone(), self.span);
+            }
+            fn visit_lambda_param(&mut self, expr: &LambdaParamExpr) {
+                self.out = self.binder.plan.add_expression_at(*expr, self.ty.clone(), self.span);
+            }
+            fn visit_extension(&mut self, expr: &dyn Expression) {
+                self.out = self.binder.plan.add_expression_at(
+                    expr.clone_expression(),
+                    self.ty.clone(),
+                    self.span,
+                );
+            }
+        }
+        let ty = self.plan.expr_type(expr).clone();
+        let span = self.plan.expr_span(expr);
+        let node = self.plan.expression(expr).clone_expression();
+        let mut visitor = MoveExpr { binder: self, carried, ty, span, out: expr };
+        node.accept(&mut visitor);
+        visitor.out
     }
 
     fn moved_list(
@@ -2885,7 +2964,7 @@ impl<'a> Binder<'a> {
                 aliases.defined = at;
             }
             // `(r).*` is a column for each field of `r`, named by the fields whatever the alias.
-            if let ast::Expr::Fields { record } = ast.expr(target.expr) {
+            if let Some(&ast::FieldsExpr { record }) = ast.expr_as::<ast::FieldsExpr>(target.expr) {
                 let before = self.scalar_subqueries.len();
                 let fields = self.bind_fields(ast, record, input)?;
                 self.lift_over_aggregate(before, above, input)?;
@@ -2916,8 +2995,10 @@ impl<'a> Binder<'a> {
                         let before = self.scalar_subqueries.len();
                         origins.push(picked.column.origin.filter(|_| picked.replacement == NONE));
                         let expr = if picked.replacement == NONE {
-                            self.plan
-                                .add_expr(Expr::Column(picked.column.binding), picked.column.ty)
+                            self.plan.add_expression(
+                                ColumnExpr::new(picked.column.binding),
+                                picked.column.ty,
+                            )
                         } else {
                             self.bind_expr(ast, picked.replacement, input)?
                         };
@@ -2944,7 +3025,7 @@ impl<'a> Binder<'a> {
                     continue;
                 }
                 Some(crate::bind::columns::Found::Unpacked(columns)) => {
-                    if matches!(ast.expr(target.expr), ast::Expr::Columns { .. }) {
+                    if ast.is_expr::<ast::ColumnsExpr>(target.expr) {
                         return Err(Error::binder(
                             "*COLUMNS not allowed at the root level, use COLUMNS instead",
                         ));
@@ -2964,8 +3045,12 @@ impl<'a> Binder<'a> {
                 }
             }
             let before = self.scalar_subqueries.len();
-            self.unnest_root = matches!(ast.expr(target.expr), ast::Expr::Function { name, .. }
-                if name.len == 1 && same_name(ast.name(name).last().unwrap_or_default(), "unnest"));
+            self.unnest_root = matches!(
+                ast.expr_as::<ast::FunctionExpr>(target.expr),
+                Some(&ast::FunctionExpr { name, .. })
+                    if name.len == 1
+                        && same_name(ast.name(name).last().unwrap_or_default(), "unnest")
+            );
             let expr = self.bind_expr(ast, target.expr, input);
             self.unnest_root = false;
             let mut expr = expr?;
@@ -2985,51 +3070,52 @@ impl<'a> Binder<'a> {
             }
             // A cast that changes nothing, such as `b::text` of a `VARCHAR`, binds to the column
             // itself, and PostgreSQL gives it no table column, so the written target decides.
-            let plain = matches!(
-                ast.expr(target.expr),
-                ast::Expr::Column { .. } | ast::Expr::Positional { .. }
-            );
+            let target_node = ast.expression(target.expr);
+            let plain =
+                target_node.is::<ast::ColumnExpr>() || target_node.is::<ast::PositionalExpr>();
             let origin = self.origin_through(expr, input);
-            origins.push(match ast.expr(target.expr) {
+            origins.push(if origin.is_none() && crate::bind::context::gives_name(ast, target.expr) {
                 // A bare `current_user` is a one-part column to the parser, so this comes first.
-                _ if origin.is_none() && crate::bind::context::gives_name(ast, target.expr) => {
-                    Some(Origin::typed(NAME))
-                }
+                Some(Origin::typed(NAME))
+            } else if self.semantics.function_rules() == FunctionRules::Postgres
+                && crate::bind::advisory::gives_void(ast, target.expr)
+            {
                 // An advisory lock function such as `pg_advisory_lock` gives `void`.
-                _ if self.semantics.function_rules() == FunctionRules::Postgres
-                    && crate::bind::advisory::gives_void(ast, target.expr) =>
-                {
-                    Some(Origin::typed(VOID))
-                }
-                _ if plain => origin,
+                Some(Origin::typed(VOID))
+            } else if plain {
+                origin
+            } else if target_node.is::<ast::SubqueryExpr>() {
                 // A scalar query is of the type that its column declares, as `exprTypmod` of a
                 // `SubLink` finds it, and is no table column.
-                ast::Expr::Subquery { .. } => self
-                    .subquery_types
+                self.subquery_types
                     .iter()
                     .find(|(at, _)| *at == expr)
-                    .map(|&(_, declared)| Origin::typed(declared)),
+                    .map(|&(_, declared)| Origin::typed(declared))
+            } else if let Some(&ast::ParameterExpr { name }) =
+                target_node.downcast_ref::<ast::ParameterExpr>()
+            {
                 // A parameter is of the type that the client declared for it, as in PostgreSQL.
-                ast::Expr::Parameter { name } => {
-                    self.parameters.declared_type(ast.string(name)).map(Origin::typed)
-                }
+                self.parameters.declared_type(ast.string(name)).map(Origin::typed)
+            } else if let Some(&ast::CastExpr { ty, .. }) =
+                target_node.downcast_ref::<ast::CastExpr>()
+            {
                 // A cast keeps the type it wrote, with the typmod, and is no table column.
-                ast::Expr::Cast { ty, .. } => {
-                    brew_pgtypes::declared_type(ast.string(ty)).map(Origin::typed)
-                }
+                brew_pgtypes::declared_type(ast.string(ty)).map(Origin::typed)
+            } else if matches!(
+                target_node.downcast_ref::<ast::BinaryExpr>(),
+                Some(ast::BinaryExpr { op: ast::BinaryOp::Collate, .. })
+            ) {
                 // A `COLLATE` keeps the type of what it is written on and is no table column.
-                ast::Expr::Binary { op: ast::BinaryOp::Collate, .. } => {
-                    match ast.expr(crate::bind::expr::uncollated(ast, target.expr)) {
-                        ast::Expr::Cast { ty, .. } => {
-                            brew_pgtypes::declared_type(ast.string(ty)).map(Origin::typed)
-                        }
-                        ast::Expr::Column { .. } => {
-                            origin.and_then(|origin| origin.ty).map(Origin::typed)
-                        }
-                        _ => None,
-                    }
+                let inner = ast.expression(crate::bind::expr::uncollated(ast, target.expr));
+                if let Some(&ast::CastExpr { ty, .. }) = inner.downcast_ref::<ast::CastExpr>() {
+                    brew_pgtypes::declared_type(ast.string(ty)).map(Origin::typed)
+                } else if inner.is::<ast::ColumnExpr>() {
+                    origin.and_then(|origin| origin.ty).map(Origin::typed)
+                } else {
+                    None
                 }
-                _ => None,
+            } else {
+                None
             });
             exprs.push(self.over_aggregate(expr, input)?);
             names.push(if target.alias == NONE {
@@ -3051,7 +3137,7 @@ impl<'a> Binder<'a> {
     /// query used, so `SELECT USERID FROM hits` has a column called `UserID`. Identifiers match
     /// without regard to case and the catalog is the one that holds the case.
     pub(crate) fn output_name(&self, ast: &Ast, target: ast::ExprRef, input: &Scope) -> String {
-        if let ast::Expr::Column { name } = ast.expr(target) {
+        if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(target) {
             let parts: Vec<&str> = ast.name(name).collect();
             let compare = self.semantics.identifier_compare();
             if let Ok(found) = input.resolve(compare, &parts) {
@@ -3068,7 +3154,7 @@ impl<'a> Binder<'a> {
             }
             return brew_parser::quoted(parts.last().copied().unwrap_or_default());
         }
-        if let ast::Expr::Positional { index } = ast.expr(target)
+        if let Some(&ast::PositionalExpr { index }) = ast.expr_as::<ast::PositionalExpr>(target)
             && let Ok(found) = input.positional(index)
         {
             return found.name.clone();
@@ -3109,44 +3195,45 @@ impl<'a> Binder<'a> {
         targets: &[ast::Target],
         clause: &str,
     ) -> Result<Option<ast::ExprRef>> {
-        match ast.expr(item) {
-            ast::Expr::Literal { kind: LiteralKind::Number, text } => {
-                let written = ast.string(text);
-                let position: usize = written.parse().map_err(|_| {
-                    Error::binder(format!("{clause} term {written} is not a column"))
-                })?;
-                if position == 0 || position > targets.len() {
-                    return Err(Error::binder(format!(
-                        "{clause} term out of range - should be between 1 and {}",
-                        targets.len()
-                    ))
-                    .state(SqlState::INVALID_COLUMN_REFERENCE)
-                    .pg(format!("{clause} position {position} is not in select list"))
-                    .with_span(ast.expr_span(item)));
-                }
-                Ok(Some(targets[position - 1].expr))
+        let node = ast.expression(item);
+        if let Some(&ast::LiteralExpr { kind: LiteralKind::Number, text }) =
+            node.downcast_ref::<ast::LiteralExpr>()
+        {
+            let written = ast.string(text);
+            let position: usize = written.parse().map_err(|_| {
+                Error::binder(format!("{clause} term {written} is not a column"))
+            })?;
+            if position == 0 || position > targets.len() {
+                return Err(Error::binder(format!(
+                    "{clause} term out of range - should be between 1 and {}",
+                    targets.len()
+                ))
+                .state(SqlState::INVALID_COLUMN_REFERENCE)
+                .pg(format!("{clause} position {position} is not in select list"))
+                .with_span(ast.expr_span(item)));
             }
-            ast::Expr::Column { name } => {
-                let parts: Vec<&str> = ast.name(name).collect();
-                let [written] = parts.as_slice() else { return Ok(None) };
-                let mut found = None;
-                for target in targets {
-                    if target.alias != NONE
-                        && self
-                            .semantics
-                            .identifier_compare()
-                            .same(ast.string(target.alias), written)
-                    {
-                        if found.is_some() {
-                            return Ok(None);
-                        }
-                        found = Some(target.expr);
-                    }
-                }
-                Ok(found)
-            }
-            _ => Ok(None),
+            return Ok(Some(targets[position - 1].expr));
         }
+        if let Some(&ast::ColumnExpr { name }) = node.downcast_ref::<ast::ColumnExpr>() {
+            let parts: Vec<&str> = ast.name(name).collect();
+            let [written] = parts.as_slice() else { return Ok(None) };
+            let mut found = None;
+            for target in targets {
+                if target.alias != NONE
+                    && self
+                        .semantics
+                        .identifier_compare()
+                        .same(ast.string(target.alias), written)
+                {
+                    if found.is_some() {
+                        return Ok(None);
+                    }
+                    found = Some(target.expr);
+                }
+            }
+            return Ok(found);
+        }
+        Ok(None)
     }
 
     // -------------------------------------------------------------- modifiers
@@ -3247,7 +3334,7 @@ impl<'a> Binder<'a> {
                 Some(position) => {
                     let column = &output.columns[position];
                     let (binding, ty) = (column.binding, column.ty.clone());
-                    self.plan.add_expr(Expr::Column(binding), ty)
+                    self.plan.add_expression(ColumnExpr::new(binding), ty)
                 }
                 None => {
                     let _ = targets;
@@ -3278,7 +3365,7 @@ impl<'a> Binder<'a> {
             output.columns.iter().map(|column| (column.binding, column.ty.clone())).collect();
         let mut keys = Vec::with_capacity(columns.len());
         for (position, (binding, ty)) in columns.into_iter().enumerate() {
-            let expr = self.plan.add_expr(Expr::Column(binding), ty);
+            let expr = self.plan.add_expression(ColumnExpr::new(binding), ty);
             let made = from.and_then(|from| from.get(position).copied()).unwrap_or(expr);
             let expr = self.collate_key(expr, made)?;
             if let Some(item) = written {
@@ -3326,30 +3413,31 @@ impl<'a> Binder<'a> {
         item: ast::ExprRef,
         output: &Scope,
     ) -> Result<Option<usize>> {
-        match ast.expr(item) {
-            ast::Expr::Literal { kind: LiteralKind::Number, text } => {
-                let written = ast.string(text);
-                if written.contains(['.', 'e', 'E']) {
-                    return Ok(None);
-                }
-                let position: usize = written.parse().map_err(|_| {
-                    Error::binder(format!("ORDER BY term {written} is not a column"))
-                })?;
-                Self::output_ordinal(ast, item, position, output).map(Some)
+        let node = ast.expression(item);
+        if let Some(&ast::LiteralExpr { kind: LiteralKind::Number, text }) =
+            node.downcast_ref::<ast::LiteralExpr>()
+        {
+            let written = ast.string(text);
+            if written.contains(['.', 'e', 'E']) {
+                return Ok(None);
             }
-            // `#2` in an `ORDER BY` is the second column of the select list, not of the `FROM`
-            // clause, as the pin's `OrderBinder` reads it.
-            ast::Expr::Positional { index } => {
-                let position = usize::try_from(index).unwrap_or(usize::MAX);
-                Self::output_ordinal(ast, item, position, output).map(Some)
-            }
-            ast::Expr::Column { name } => {
-                let parts: Vec<&str> = ast.name(name).collect();
-                let [written] = parts.as_slice() else { return Ok(None) };
-                Ok(output.position_of(self.semantics.identifier_compare(), None, written))
-            }
-            _ => Ok(None),
+            let position: usize = written.parse().map_err(|_| {
+                Error::binder(format!("ORDER BY term {written} is not a column"))
+            })?;
+            return Self::output_ordinal(ast, item, position, output).map(Some);
         }
+        // `#2` in an `ORDER BY` is the second column of the select list, not of the `FROM`
+        // clause, as the pin's `OrderBinder` reads it.
+        if let Some(&ast::PositionalExpr { index }) = node.downcast_ref::<ast::PositionalExpr>() {
+            let position = usize::try_from(index).unwrap_or(usize::MAX);
+            return Self::output_ordinal(ast, item, position, output).map(Some);
+        }
+        if let Some(&ast::ColumnExpr { name }) = node.downcast_ref::<ast::ColumnExpr>() {
+            let parts: Vec<&str> = ast.name(name).collect();
+            let [written] = parts.as_slice() else { return Ok(None) };
+            return Ok(output.position_of(self.semantics.identifier_compare(), None, written));
+        }
+        Ok(None)
     }
 
     /// The place in `output` of the column at `position`, counted from one.
@@ -3375,8 +3463,8 @@ impl<'a> Binder<'a> {
     fn check_order_literal(&self, ast: &Ast, item: ast::ExprRef) -> Result<()> {
         if !self.semantics.order_by_non_integer_literal()
             && matches!(
-                ast.expr(item),
-                ast::Expr::Literal { kind, text }
+                ast.expr_as::<ast::LiteralExpr>(item),
+                Some(&ast::LiteralExpr { kind, text })
                     if kind != LiteralKind::Number
                         || ast.string(text).contains(['.', 'e', 'E'])
             )
@@ -3572,7 +3660,7 @@ impl<'a> Binder<'a> {
             };
             let column = &output.columns[position];
             let (binding, ty) = (column.binding, column.ty.clone());
-            on.push(self.plan.add_expr(Expr::Column(binding), ty));
+            on.push(self.plan.add_expression(ColumnExpr::new(binding), ty));
         }
         Ok(on)
     }
@@ -3707,7 +3795,7 @@ impl<'a> Binder<'a> {
         let mut exprs = Vec::with_capacity(scope.columns.len());
         let mut names = Vec::with_capacity(scope.columns.len());
         for column in &scope.columns {
-            exprs.push(self.plan.add_expr(Expr::Column(column.binding), column.ty.clone()));
+            exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
             names.push(self.plan.intern(&column.name));
         }
         for (at, column) in scope.columns.iter_mut().enumerate() {
@@ -4437,7 +4525,7 @@ impl<'a> Binder<'a> {
         let width = exprs.len();
         for (binding, scan) in scope.rowids_in(places.clone()) {
             self.number_scan(scan);
-            exprs.push(self.plan.add_expr(Expr::Column(binding), LogicalType::BigInt));
+            exprs.push(self.plan.add_expression(ColumnExpr::new(binding), LogicalType::BigInt));
             names.push(self.plan.intern(ROWID));
         }
         scope.move_rowids(places, index, width);
@@ -4944,7 +5032,7 @@ impl<'a> Binder<'a> {
         let (fields, settled) = scan::bind(&options, paths, &mut load)?;
         let value = Value::Varchar(settled.written());
         let reference = self.plan.add_value(value.clone());
-        let expr = self.plan.add_expr(Expr::Constant(reference), LogicalType::Varchar);
+        let expr = self.plan.add_expression(ConstantExpr::new(reference), LogicalType::Varchar);
         written.push((scan::SETTLED, value, expr));
         Ok(fields)
     }
@@ -4967,7 +5055,7 @@ impl<'a> Binder<'a> {
             into.iter().map(|field| Field::new(field.name.clone(), LogicalType::Varchar)).collect(),
         );
         let reference = self.plan.add_value(value.clone());
-        let expr = self.plan.add_expr(Expr::Constant(reference), ty);
+        let expr = self.plan.add_expression(ConstantExpr::new(reference), ty);
         written.push(("columns", value, expr));
     }
 
@@ -5058,7 +5146,7 @@ impl<'a> Binder<'a> {
         ty: LogicalType,
     ) {
         let reference = self.plan.add_value(value.clone());
-        let expr = self.plan.add_expr(Expr::Constant(reference), ty);
+        let expr = self.plan.add_expression(ConstantExpr::new(reference), ty);
         written.push((parameter, value, expr));
     }
 
@@ -5147,7 +5235,9 @@ impl<'a> Binder<'a> {
     /// `pragma_table_info('t' || 'x')` is the pin's `tx` and is turned away here, which is the same
     /// missing constant folding [`Binder::named_argument`] writes about and closes the same day.
     fn pragma_name(&self, argument: ExprRef, function: TableFunction) -> Result<String> {
-        let Expr::Constant(reference) = self.plan.expr(argument) else {
+        let Some(&ConstantExpr { value: reference }) =
+            self.plan.expr_as::<ConstantExpr>(argument)
+        else {
             return Err(Error::not_implemented(format!(
                 "{}() given a name that is not a constant",
                 function.name()
@@ -5303,7 +5393,7 @@ impl<'a> Binder<'a> {
         if value == Value::Null && *parameter == "comment" && function == TableFunction::ReadCsv {
             let value = Value::Varchar(String::new());
             let at = self.plan.add_value(value.clone());
-            let expr = self.plan.add_expr(Expr::Constant(at), LogicalType::Varchar);
+            let expr = self.plan.add_expression(ConstantExpr::new(at), LogicalType::Varchar);
             return Ok((parameter, value, expr));
         }
         if value == Value::Null {
@@ -5330,7 +5420,8 @@ impl<'a> Binder<'a> {
                 written.map(|(name, ty)| (name, Value::Varchar(ty.to_string()))).collect(),
             );
             let at = self.plan.add_value(value.clone());
-            let expr = self.plan.add_expr(Expr::Constant(at), LogicalType::Struct(fields));
+            let expr =
+                self.plan.add_expression(ConstantExpr::new(at), LogicalType::Struct(fields));
             return Ok((parameter, value, expr));
         }
         if matches!(*parameter, "types" | "dtypes" | "column_types") {
@@ -5356,7 +5447,7 @@ impl<'a> Binder<'a> {
                 ),
             };
             let at = self.plan.add_value(value.clone());
-            let expr = self.plan.add_expr(Expr::Constant(at), ty);
+            let expr = self.plan.add_expression(ConstantExpr::new(at), ty);
             return Ok((parameter, value, expr));
         }
         if *parameter == "auto_type_candidates" {
@@ -5370,7 +5461,7 @@ impl<'a> Binder<'a> {
             };
             let at = self.plan.add_value(value.clone());
             let ty = LogicalType::list(LogicalType::Varchar);
-            let expr = self.plan.add_expr(Expr::Constant(at), ty);
+            let expr = self.plan.add_expression(ConstantExpr::new(at), ty);
             return Ok((parameter, value, expr));
         }
         let given = self.plan.expr_type(expr).clone();
@@ -5390,7 +5481,7 @@ impl<'a> Binder<'a> {
         match brew_functions::common::cast_value(&value, wanted, false) {
             Ok(value) => {
                 let at = self.plan.add_value(value.clone());
-                let cast = self.plan.add_expr(Expr::Constant(at), wanted.clone());
+                let cast = self.plan.add_expression(ConstantExpr::new(at), wanted.clone());
                 Ok((parameter, value, cast))
             }
             Err(_) if self.copy_into.is_some() => Err(Error::invalid_input(format!(
@@ -5434,7 +5525,7 @@ impl<'a> Binder<'a> {
         let ty = LogicalType::Struct(fields.collect());
         let value = Value::Struct(written);
         let at = self.plan.add_value(value.clone());
-        let expr = self.plan.add_expr(Expr::Constant(at), ty);
+        let expr = self.plan.add_expression(ConstantExpr::new(at), ty);
         Ok((parameter, value, expr))
     }
 
@@ -5477,12 +5568,12 @@ impl<'a> Binder<'a> {
         written.retain(|(parameter, _, _)| !matches!(*parameter, "filename" | "hive_partitioning"));
         if let Some(name) = &extras.filename {
             let at = self.plan.add_value(Value::Varchar(name.clone()));
-            let expr = self.plan.add_expr(Expr::Constant(at), LogicalType::Varchar);
+            let expr = self.plan.add_expression(ConstantExpr::new(at), LogicalType::Varchar);
             written.push(("filename", Value::Varchar(name.clone()), expr));
         }
         if !extras.hive.is_empty() {
             let at = self.plan.add_value(Value::Boolean(true));
-            let expr = self.plan.add_expr(Expr::Constant(at), LogicalType::Boolean);
+            let expr = self.plan.add_expression(ConstantExpr::new(at), LogicalType::Boolean);
             written.push(("hive_partitioning", Value::Boolean(true), expr));
         }
         Ok(extras)
@@ -5631,7 +5722,7 @@ impl<'a> Binder<'a> {
             }
             let ty = self.plan.expr_type(expr).clone();
             let value = self.plan.add_value(value);
-            values.push(self.plan.add_expr(Expr::Constant(value), ty));
+            values.push(self.plan.add_expression(ConstantExpr::new(value), ty));
         }
         for path in self.footer_paths(path)? {
             values.push(self.path_constant(&path));
@@ -5642,7 +5733,7 @@ impl<'a> Binder<'a> {
     /// One file name, as a constant expression in the plan.
     fn path_constant(&mut self, path: &str) -> ExprRef {
         let value = self.plan.add_value(Value::Varchar(path.to_string()));
-        self.plan.add_expr(Expr::Constant(value), LogicalType::Varchar)
+        self.plan.add_expression(ConstantExpr::new(value), LogicalType::Varchar)
     }
 
     /// The table function a file with this extension is read by, and `None` for one nothing reads.
@@ -6001,8 +6092,8 @@ impl<'a> Binder<'a> {
         let mut predicate = conditions.next().expect("a join condition was bound");
         for next in conditions {
             let children = self.plan.add_expr_list(&[predicate, next]);
-            let conjunction = Expr::Conjunction { op: ConjunctionOp::And, children };
-            predicate = self.plan.add_expr(conjunction, LogicalType::Boolean);
+            let conjunction = ConjunctionExpr { op: ConjunctionOp::And, children };
+            predicate = self.plan.add_expression(conjunction, LogicalType::Boolean);
         }
         if kind != ast::JoinKind::Inner {
             // The rows of the side a left join keeps whole are the outer rows of a lateral, and the
@@ -6031,14 +6122,14 @@ impl<'a> Binder<'a> {
             let mut exprs = Vec::with_capacity(others.len().max(1));
             let mut names = Vec::with_capacity(others.len().max(1));
             for (at, column) in scope.columns[others.clone()].iter_mut().enumerate() {
-                exprs.push(self.plan.add_expr(Expr::Column(column.binding), column.ty.clone()));
+                exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
                 names.push(self.plan.intern(&column.name));
                 column.binding = ColumnBinding::new(index, at as u32);
             }
             self.carry_rowids(&mut scope, others, index, &mut exprs, &mut names);
             if exprs.is_empty() {
                 let yes = self.plan.add_value(Value::Boolean(true));
-                exprs.push(self.plan.add_expr(Expr::Constant(yes), LogicalType::Boolean));
+                exprs.push(self.plan.add_expression(ConstantExpr::new(yes), LogicalType::Boolean));
                 names.push(self.plan.intern("exists"));
             }
             let exprs = self.plan.add_expr_list(&exprs);
@@ -6088,13 +6179,13 @@ impl<'a> Binder<'a> {
         let mut padded = Vec::with_capacity(matched_scope.len());
         let mut names = Vec::with_capacity(matched_scope.len());
         for (at, column) in matched_scope.columns.iter().enumerate() {
-            kept.push(self.plan.add_expr(Expr::Column(column.binding), column.ty.clone()));
+            kept.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
             padded.push(if at < split {
                 let null = self.plan.add_value(Value::Null);
-                self.plan.add_expr(Expr::Constant(null), column.ty.clone())
+                self.plan.add_expression(ConstantExpr::new(null), column.ty.clone())
             } else {
                 let column = &lone_scope.columns[at - split];
-                self.plan.add_expr(Expr::Column(column.binding), column.ty.clone())
+                self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone())
             });
             names.push(self.plan.intern(&column.name));
         }
@@ -6107,9 +6198,9 @@ impl<'a> Binder<'a> {
         if carried {
             for (binding, scan) in left_rowids {
                 self.number_scan(scan);
-                kept.push(self.plan.add_expr(Expr::Column(binding), LogicalType::BigInt));
+                kept.push(self.plan.add_expression(ColumnExpr::new(binding), LogicalType::BigInt));
                 let null = self.plan.add_value(Value::Null);
-                padded.push(self.plan.add_expr(Expr::Constant(null), LogicalType::BigInt));
+                padded.push(self.plan.add_expression(ConstantExpr::new(null), LogicalType::BigInt));
                 names.push(self.plan.intern(ROWID));
             }
             for ((binding, scan), (lone_binding, lone_scan)) in
@@ -6117,8 +6208,10 @@ impl<'a> Binder<'a> {
             {
                 self.number_scan(scan);
                 self.number_scan(lone_scan);
-                kept.push(self.plan.add_expr(Expr::Column(binding), LogicalType::BigInt));
-                padded.push(self.plan.add_expr(Expr::Column(lone_binding), LogicalType::BigInt));
+                kept.push(self.plan.add_expression(ColumnExpr::new(binding), LogicalType::BigInt));
+                padded.push(
+                    self.plan.add_expression(ColumnExpr::new(lone_binding), LogicalType::BigInt),
+                );
                 names.push(self.plan.intern(ROWID));
             }
         }
@@ -6201,7 +6294,7 @@ impl<'a> Binder<'a> {
                 let mut exprs = Vec::with_capacity(scope.len());
                 let mut names = Vec::with_capacity(scope.len());
                 for column in &scope.columns {
-                    exprs.push(self.plan.add_expr(Expr::Column(column.binding), column.ty.clone()));
+                    exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
                     names.push(self.plan.intern(&column.name));
                 }
                 let index = self.fresh_index();
@@ -6389,8 +6482,8 @@ impl<'a> Binder<'a> {
             let (left_binding, left_type) = (left_column.binding, left_column.ty.clone());
             let right_column = &scope.columns[right_at];
             let (right_binding, right_type) = (right_column.binding, right_column.ty.clone());
-            let left_expr = self.plan.add_expr(Expr::Column(left_binding), left_type);
-            let right_expr = self.plan.add_expr(Expr::Column(right_binding), right_type);
+            let left_expr = self.plan.add_expression(ColumnExpr::new(left_binding), left_type);
+            let right_expr = self.plan.add_expression(ColumnExpr::new(right_binding), right_type);
             conditions.push(self.compare(crate::plan::CompareOp::Equal, left_expr, right_expr)?);
             pairs.push((left_at, right_at));
         }
@@ -6570,7 +6663,7 @@ impl<'a> Binder<'a> {
         let mut exprs = Vec::with_capacity(scope.columns.len() + 1);
         let mut names = Vec::with_capacity(scope.columns.len() + 1);
         for (at, column) in scope.columns.iter_mut().enumerate() {
-            exprs.push(self.plan.add_expr(Expr::Column(column.binding), column.ty.clone()));
+            exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
             names.push(self.plan.intern(&column.name));
             column.binding = ColumnBinding::new(index, at as u32);
         }
@@ -6590,7 +6683,7 @@ impl<'a> Binder<'a> {
             using: None,
         };
         let yes = self.plan.add_value(Value::Boolean(true));
-        exprs.push(self.plan.add_expr(Expr::Constant(yes), LogicalType::Boolean));
+        exprs.push(self.plan.add_expression(ConstantExpr::new(yes), LogicalType::Boolean));
         names.push(self.plan.intern(&marker.name));
         let exprs = self.plan.add_expr_list(&exprs);
         let names = self.plan.add_name_list(&names);
@@ -6618,11 +6711,12 @@ impl<'a> Binder<'a> {
         // Popped in the order they are written, since the group rule reads the last one.
         let mut pending: Vec<ExprRef> = conditions.iter().rev().copied().collect();
         while let Some(at) = pending.pop() {
-            match self.plan.expr(at) {
-                Expr::Conjunction { op: ConjunctionOp::And, children } => {
-                    pending.extend(self.plan.expr_list(children).iter().rev());
-                }
-                _ => conjuncts.push(at),
+            if let Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) =
+                self.plan.expr_as::<ConjunctionExpr>(at)
+            {
+                pending.extend(self.plan.expr_list(children).iter().rev());
+            } else {
+                conjuncts.push(at);
             }
         }
         // Which sides an operand reads, as (left, right).
@@ -6636,7 +6730,9 @@ impl<'a> Binder<'a> {
         };
         let mut comparisons = Vec::with_capacity(conjuncts.len());
         for &conjunct in &conjuncts {
-            let Expr::Compare { op, left, right } = self.plan.expr(conjunct) else {
+            let Some(&CompareExpr { op, left, right }) =
+                self.plan.expr_as::<CompareExpr>(conjunct)
+            else {
                 return Err(unsupported_mark());
             };
             let (a, b) = (sides(left), sides(right));
@@ -6707,8 +6803,10 @@ impl<'a> Binder<'a> {
             let ty = if first { left.ty.promote(&right.ty) } else { None };
             let value = match kind {
                 JoinKind::Full => {
-                    let left = self.plan.add_expr(Expr::Column(left.binding), left.ty.clone());
-                    let right = self.plan.add_expr(Expr::Column(right.binding), right.ty.clone());
+                    let left =
+                        self.plan.add_expression(ColumnExpr::new(left.binding), left.ty.clone());
+                    let right =
+                        self.plan.add_expression(ColumnExpr::new(right.binding), right.ty.clone());
                     Taken::Computed(self.call("coalesce", vec![left, right])?)
                 }
                 JoinKind::Right => Taken::Copy(right_at),
@@ -6717,7 +6815,7 @@ impl<'a> Binder<'a> {
             values.push(match (value, ty) {
                 (Taken::Copy(at), Some(ty)) if scope.columns[at].ty != ty => {
                     let column = &scope.columns[at];
-                    let value = self.plan.add_expr(Expr::Column(column.binding), column.ty.clone());
+                    let value = self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone());
                     Taken::Computed(self.cast_to(value, &ty))
                 }
                 (Taken::Computed(value), Some(ty)) => Taken::Computed(self.cast_to(value, &ty)),
@@ -6731,7 +6829,7 @@ impl<'a> Binder<'a> {
             let mut exprs = Vec::with_capacity(scope.columns.len() + values.len());
             let mut names = Vec::with_capacity(scope.columns.len() + values.len());
             for column in &scope.columns {
-                exprs.push(self.plan.add_expr(Expr::Column(column.binding), column.ty.clone()));
+                exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
                 names.push(self.plan.intern(&column.name));
             }
             let width = scope.columns.len();
@@ -7180,7 +7278,10 @@ impl<'a> Binder<'a> {
     ) -> Result<ExprRef> {
         let name = self.aggregate_name(name, args, &ty)?;
         let args = self.plan.add_expr_list(args);
-        let call = self.plan.add_expr(Expr::Aggregate { name, args, distinct, filter }, ty.clone());
+        let call = self.plan.add_expression(
+            AggregateExpr { name, args, distinct, filter },
+            ty.clone(),
+        );
         let existing = self.aggregation.as_ref().map(|held| held.aggregates.clone());
         let existing = existing.unwrap_or_default();
         let at = match existing.iter().position(|&held| self.same_expr(held, call)) {
@@ -7494,7 +7595,7 @@ impl<'a> Binder<'a> {
         // function in an ordinary call: one counts rows and the other counts the rows where its
         // argument is not null. A star is not an expression and nothing below this binds one.
         let starred = args.iter().any(|&arg| {
-            matches!(ast.expr(arg), ast::Expr::Star { qualifier, replacements }
+            matches!(ast.expr_as::<ast::StarExpr>(arg), Some(&ast::StarExpr { qualifier, replacements })
                 if qualifier.is_empty() && replacements.is_empty())
         });
         let (name, args): (&str, &[ast::ExprRef]) = if starred {
@@ -7661,8 +7762,9 @@ impl<'a> Binder<'a> {
             let columns =
                 [("sum", summed.returns), ("count", LogicalType::BigInt)].map(|(name, ty)| {
                     let name = self.aggregate_name(name, &[argument], &ty)?;
-                    let window = Expr::Window { name, args, distinct, filter, ignore_nulls, order };
-                    let call = self.plan.add_expr(window, ty.clone());
+                    let window =
+                        WindowExpr { name, args, distinct, filter, ignore_nulls, order };
+                    let call = self.plan.add_expression(window, ty.clone());
                     let keys = (parts.partition.clone(), parts.order.clone(), parts.frame);
                     let at = self.window_run(ast, spec, keys, call);
                     let index = self.windows.last().expect("the run was just filed").index;
@@ -7692,8 +7794,8 @@ impl<'a> Binder<'a> {
         };
         let args = self.plan.add_expr_list(&cast);
         let order = self.plan.add_sort_keys(&parts.inner);
-        let call = self.plan.add_expr(
-            Expr::Window { name, args, distinct, filter, ignore_nulls, order },
+        let call = self.plan.add_expression(
+            WindowExpr { name, args, distinct, filter, ignore_nulls, order },
             ty.clone(),
         );
 
@@ -7860,7 +7962,11 @@ impl<'a> Binder<'a> {
     /// carries the sum and not the column.
     fn group_of(&self, read: ColumnBinding) -> Option<usize> {
         self.aggregation.as_ref()?.groups.iter().position(
-            |group| matches!(self.plan.expr(*group), Expr::Column(binding) if binding == read),
+            |group| {
+                self.plan
+                    .expr_as::<ColumnExpr>(*group)
+                    .is_some_and(|column| column.binding == read)
+            },
         )
     }
 
@@ -7935,42 +8041,59 @@ impl<'a> Binder<'a> {
                 return Ok(self.column(index, at, ty));
             }
         }
-        let ty = self.plan.expr_type(expr).clone();
-        match self.plan.expr(expr).clone() {
-            Expr::Input(_) => unreachable!("physical input slots cannot enter binding"),
-            Expr::Column(binding) if binding.table == index => Ok(expr),
-            // A window result is not a column of the input and the grouping rule has nothing to say
-            // about it. It reads the aggregate's output rather than the table's, which is why
-            // `SELECT sum(count(i)) OVER () FROM t GROUP BY j` binds and `sum(i) OVER ()` over the
-            // same block does not.
-            Expr::Column(binding) if self.is_window_output(binding) => Ok(expr),
-            // An unnest runs over the grouping too, and what it takes apart was checked against the
-            // groups when it was bound.
-            Expr::Column(binding) if self.is_unnest_output(binding) => Ok(expr),
-            // The same argument for a query joined in above the grouping. `HAVING sum(x) > (SELECT
-            // ...)` reads one row out of a query that has nothing to do with the groups, and the
-            // join that produces it sits on top of the `Aggregate`, so what it produces is not one
-            // of the grouped table's columns either.
-            Expr::Column(binding) if self.joined_above.contains(&binding.table) => Ok(expr),
-            // A column of an enclosing query is one value for the whole of this one, because this
-            // query is evaluated once per outer row. It is a constant here in the sense the grouping
-            // rule cares about, so it is allowed wherever a grouped column is and needs no group of
-            // its own. The grouping rule is about columns of this query's own `FROM`, and a name
-            // that resolved past it is not one of those. That is #995.
-            Expr::Column(binding) if self.is_correlation(binding) => Ok(expr),
-            // A query this block wrote that is still waiting to be joined in underneath the
-            // grouping lands here as well, and the column the complaint should name is the one that
-            // query correlates to rather than the column the query produces, which belongs to no
-            // table anybody wrote. An uncorrelated query and a correlated one whose correlation is
-            // grouped were both moved over the grouping by [`Self::lift_over_aggregate`] and are
-            // not here, so what is left correlates to something this block neither grouped nor
-            // aggregated, and that is an ordinary missing GROUP BY however far inside a query it
-            // was written. That is #1032.
-            Expr::Column(binding) => {
-                let read = self.ungrouped_correlation(binding).unwrap_or(binding);
-                let name = self.name_of(read, scope);
+        struct OverAggregate<'a, 'b> {
+            binder: &'a mut Binder<'b>,
+            scope: &'a Scope,
+            expr: ExprRef,
+            index: u32,
+            ty: LogicalType,
+            result: Result<ExprRef>,
+        }
+        impl BoundExprVisitor for OverAggregate<'_, '_> {
+            fn visit_input(&mut self, _expr: &InputExpr) {
+                unreachable!("physical input slots cannot enter binding");
+            }
+            fn visit_column(&mut self, expr: &ColumnExpr) {
+                let binding = expr.binding;
+                // A window result is not a column of the input and the grouping rule has nothing to
+                // say about it. It reads the aggregate's output rather than the table's, which is
+                // why `SELECT sum(count(i)) OVER () FROM t GROUP BY j` binds and `sum(i) OVER ()`
+                // over the same block does not.
+                //
+                // An unnest runs over the grouping too, and what it takes apart was checked against
+                // the groups when it was bound.
+                //
+                // The same argument for a query joined in above the grouping. `HAVING sum(x) >
+                // (SELECT ...)` reads one row out of a query that has nothing to do with the
+                // groups, and the join that produces it sits on top of the `Aggregate`, so what it
+                // produces is not one of the grouped table's columns either.
+                //
+                // A column of an enclosing query is one value for the whole of this one, because
+                // this query is evaluated once per outer row. It is a constant here in the sense
+                // the grouping rule cares about, so it is allowed wherever a grouped column is and
+                // needs no group of its own. The grouping rule is about columns of this query's own
+                // `FROM`, and a name that resolved past it is not one of those. That is #995.
+                if binding.table == self.index
+                    || self.binder.is_window_output(binding)
+                    || self.binder.is_unnest_output(binding)
+                    || self.binder.joined_above.contains(&binding.table)
+                    || self.binder.is_correlation(binding)
+                {
+                    self.result = Ok(self.expr);
+                    return;
+                }
+                // A query this block wrote that is still waiting to be joined in underneath the
+                // grouping lands here as well, and the column the complaint should name is the one
+                // that query correlates to rather than the column the query produces, which belongs
+                // to no table anybody wrote. An uncorrelated query and a correlated one whose
+                // correlation is grouped were both moved over the grouping by
+                // [`Self::lift_over_aggregate`] and are not here, so what is left correlates to
+                // something this block neither grouped nor aggregated, and that is an ordinary
+                // missing GROUP BY however far inside a query it was written. That is #1032.
+                let read = self.binder.ungrouped_correlation(binding).unwrap_or(binding);
+                let name = self.binder.name_of(read, self.scope);
                 // The pin words it differently in a `HAVING`, where it gives no hint.
-                let error = if self.clause == "HAVING clause" {
+                let error = if self.binder.clause == "HAVING clause" {
                     Error::binder(format!(
                         "column {name} must appear in the GROUP BY clause or be used in an aggregate function"
                     ))
@@ -7980,84 +8103,133 @@ impl<'a> Binder<'a> {
                     ))
                 };
                 // PostgreSQL names the column with its table, and points at the column.
-                let qualified = self.qualified_name_of(read, scope);
-                Err(error
+                let qualified = self.binder.qualified_name_of(read, self.scope);
+                self.result = Err(error
                     .state(SqlState::GROUPING_ERROR)
                     .pg(format!(
                         "column \"{qualified}\" must appear in the GROUP BY clause or be used in an aggregate function"
                     ))
-                    .with_fallback_span(self.plan.expr_span(expr)))
+                    .with_fallback_span(self.binder.plan.expr_span(self.expr)));
             }
-            Expr::Constant(_)
-            | Expr::Aggregate { .. }
-            | Expr::Window { .. }
-            | Expr::LambdaParam(_) => Ok(expr),
+            fn visit_constant(&mut self, _expr: &ConstantExpr) {
+                self.result = Ok(self.expr);
+            }
+            fn visit_aggregate(&mut self, _expr: &AggregateExpr) {
+                self.result = Ok(self.expr);
+            }
+            fn visit_window(&mut self, _expr: &WindowExpr) {
+                self.result = Ok(self.expr);
+            }
+            fn visit_lambda_param(&mut self, _expr: &LambdaParamExpr) {
+                self.result = Ok(self.expr);
+            }
             // The body is over the elements and the columns it captures, and a captured column is
             // held to the grouping rule like any other, which is the pin's error for
             // `list_transform(l, lambda x: x * k) ... GROUP BY l`.
-            Expr::Lambda { table, params, body } => {
-                let body = self.over_aggregate(body, scope)?;
-                Ok(self.plan.add_expr(Expr::Lambda { table, params, body }, ty))
+            fn visit_lambda(&mut self, expr: &LambdaExpr) {
+                self.result = self.binder.over_aggregate(expr.body, self.scope).map(|body| {
+                    self.binder.plan.add_expression(
+                        LambdaExpr { table: expr.table, params: expr.params, body },
+                        self.ty.clone(),
+                    )
+                });
             }
-            Expr::Cast { input, try_cast } => {
-                let input = self.over_aggregate(input, scope)?;
-                Ok(self.plan.add_expr(Expr::Cast { input, try_cast }, ty))
+            fn visit_cast(&mut self, expr: &CastExpr) {
+                self.result = self.binder.over_aggregate(expr.input, self.scope).map(|input| {
+                    self.binder.plan.add_expression(
+                        CastExpr { input, try_cast: expr.try_cast },
+                        self.ty.clone(),
+                    )
+                });
             }
-            Expr::Compare { op, left, right } => {
-                let left = self.over_aggregate(left, scope)?;
-                let right = self.over_aggregate(right, scope)?;
-                Ok(self.plan.add_expr(Expr::Compare { op, left, right }, ty))
+            fn visit_compare(&mut self, expr: &CompareExpr) {
+                self.result = (|| {
+                    let left = self.binder.over_aggregate(expr.left, self.scope)?;
+                    let right = self.binder.over_aggregate(expr.right, self.scope)?;
+                    Ok(self.binder.plan.add_expression(
+                        CompareExpr { op: expr.op, left, right },
+                        self.ty.clone(),
+                    ))
+                })();
             }
-            Expr::Conjunction { op, children } => {
-                let written = self.plan.expr_list(children).to_vec();
-                let mut rewritten = Vec::with_capacity(written.len());
-                for child in written {
-                    rewritten.push(self.over_aggregate(child, scope)?);
-                }
-                let children = self.plan.add_expr_list(&rewritten);
-                Ok(self.plan.add_expr(Expr::Conjunction { op, children }, ty))
+            fn visit_conjunction(&mut self, expr: &ConjunctionExpr) {
+                self.result = (|| {
+                    let written = self.binder.plan.expr_list(expr.children).to_vec();
+                    let mut rewritten = Vec::with_capacity(written.len());
+                    for child in written {
+                        rewritten.push(self.binder.over_aggregate(child, self.scope)?);
+                    }
+                    let children = self.binder.plan.add_expr_list(&rewritten);
+                    Ok(self.binder.plan.add_expression(
+                        ConjunctionExpr { op: expr.op, children },
+                        self.ty.clone(),
+                    ))
+                })();
             }
-            Expr::Function { name, args } => {
-                let written = self.plan.expr_list(args).to_vec();
-                let mut rewritten = Vec::with_capacity(written.len());
-                for arg in written {
-                    rewritten.push(self.over_aggregate(arg, scope)?);
-                }
-                let args = self.plan.add_expr_list(&rewritten);
-                Ok(self.plan.add_expr(Expr::Function { name, args }, ty))
+            fn visit_function(&mut self, expr: &FunctionExpr) {
+                self.result = (|| {
+                    let written = self.binder.plan.expr_list(expr.args).to_vec();
+                    let mut rewritten = Vec::with_capacity(written.len());
+                    for arg in written {
+                        rewritten.push(self.binder.over_aggregate(arg, self.scope)?);
+                    }
+                    let args = self.binder.plan.add_expr_list(&rewritten);
+                    Ok(self.binder.plan.add_expression(
+                        FunctionExpr { name: expr.name, args },
+                        self.ty.clone(),
+                    ))
+                })();
             }
-            Expr::Case { arms, otherwise } => {
-                let written = self.plan.arm_list(arms).to_vec();
-                let mut rewritten = Vec::with_capacity(written.len());
-                for arm in written {
-                    let when = self.over_aggregate(arm.when, scope)?;
-                    let then = self.over_aggregate(arm.then, scope)?;
-                    rewritten.push(Arm { when, then });
-                }
-                let otherwise = match otherwise {
-                    Some(expr) => Some(self.over_aggregate(expr, scope)?),
-                    None => None,
-                };
-                let arms = self.plan.add_arms(&rewritten);
-                Ok(self.plan.add_expr(Expr::Case { arms, otherwise }, ty))
+            fn visit_case(&mut self, expr: &CaseExpr) {
+                self.result = (|| {
+                    let written = self.binder.plan.arm_list(expr.arms).to_vec();
+                    let mut rewritten = Vec::with_capacity(written.len());
+                    for arm in written {
+                        let when = self.binder.over_aggregate(arm.when, self.scope)?;
+                        let then = self.binder.over_aggregate(arm.then, self.scope)?;
+                        rewritten.push(Arm { when, then });
+                    }
+                    let otherwise = match expr.otherwise {
+                        Some(expr) => Some(self.binder.over_aggregate(expr, self.scope)?),
+                        None => None,
+                    };
+                    let arms = self.binder.plan.add_arms(&rewritten);
+                    Ok(self
+                        .binder
+                        .plan
+                        .add_expression(CaseExpr { arms, otherwise }, self.ty.clone()))
+                })();
             }
-            Expr::Extension(_) => {
-                let mut children = Vec::new();
-                self.plan.for_each_operand(expr, &mut |child| children.push(child));
-                let mut rewritten = Vec::with_capacity(children.len());
-                let mut changed = false;
-                for child in children {
-                    let next = self.over_aggregate(child, scope)?;
-                    changed |= next != child;
-                    rewritten.push(next);
-                }
-                if !changed {
-                    Ok(expr)
-                } else {
-                    Ok(self.plan.rebuild_extension(expr, &rewritten).unwrap_or(expr))
-                }
+            fn visit_extension(&mut self, _expr: &dyn Expression) {
+                self.result = (|| {
+                    let mut children = Vec::new();
+                    self.binder
+                        .plan
+                        .for_each_operand(self.expr, &mut |child| children.push(child));
+                    let mut rewritten = Vec::with_capacity(children.len());
+                    let mut changed = false;
+                    for child in children {
+                        let next = self.binder.over_aggregate(child, self.scope)?;
+                        changed |= next != child;
+                        rewritten.push(next);
+                    }
+                    if !changed {
+                        Ok(self.expr)
+                    } else {
+                        Ok(self
+                            .binder
+                            .plan
+                            .rebuild_extension(self.expr, &rewritten)
+                            .unwrap_or(self.expr))
+                    }
+                })();
             }
         }
+        let ty = self.plan.expr_type(expr).clone();
+        let node = self.plan.expression(expr).clone_expression();
+        let mut visitor = OverAggregate { binder: self, scope, expr, index, ty, result: Ok(expr) };
+        node.accept(&mut visitor);
+        visitor.result
     }
 
     /// Whether two bound expressions are the same expression, by shape rather than by reference.
@@ -8216,19 +8388,44 @@ struct Postponed {
 /// Whether `Binder::moved` can copy an expression, which is one made of calls, casts,
 /// comparisons, conjunctions, cases, columns and constants.
 fn movable(plan: &Plan, expr: ExprRef) -> bool {
-    let here = matches!(
-        plan.expr(expr),
-        Expr::Column(_)
-            | Expr::Constant(_)
-            | Expr::Cast { .. }
-            | Expr::Compare { .. }
-            | Expr::Conjunction { .. }
-            | Expr::Function { .. }
-            | Expr::Case { .. }
-    );
+    struct Movable(bool);
+    impl BoundExprVisitor for Movable {
+        fn visit_column(&mut self, _expr: &ColumnExpr) {
+            self.0 = true;
+        }
+        fn visit_constant(&mut self, _expr: &ConstantExpr) {
+            self.0 = true;
+        }
+        fn visit_cast(&mut self, _expr: &CastExpr) {
+            self.0 = true;
+        }
+        fn visit_compare(&mut self, _expr: &CompareExpr) {
+            self.0 = true;
+        }
+        fn visit_conjunction(&mut self, _expr: &ConjunctionExpr) {
+            self.0 = true;
+        }
+        fn visit_function(&mut self, _expr: &FunctionExpr) {
+            self.0 = true;
+        }
+        fn visit_case(&mut self, _expr: &CaseExpr) {
+            self.0 = true;
+        }
+        fn visit_input(&mut self, _expr: &InputExpr) {}
+        fn visit_aggregate(&mut self, _expr: &AggregateExpr) {}
+        fn visit_window(&mut self, _expr: &WindowExpr) {}
+        fn visit_lambda(&mut self, _expr: &LambdaExpr) {}
+        fn visit_lambda_param(&mut self, _expr: &LambdaParamExpr) {}
+        fn visit_extension(&mut self, _expr: &dyn Expression) {}
+    }
+    let mut visitor = Movable(false);
+    plan.expression(expr).accept(&mut visitor);
+    if !visitor.0 {
+        return false;
+    }
     let mut operands = true;
     plan.for_each_operand(expr, &mut |operand| operands &= movable(plan, operand));
-    here && operands
+    operands
 }
 
 /// A key of the `ORDER BY` of a `SELECT`: the column of the projection that it sorts on, the
@@ -8336,9 +8533,16 @@ fn side_type(
 ) -> (Option<ast::ExprRef>, SideType) {
     let ty = &scope.columns[at].ty;
     let written = written_column(ast, query, at, scope.len());
-    let unknown = match written.map(|expr| ast.expr(expr)) {
-        Some(ast::Expr::Parameter { .. }) => return (written, SideType::Parameter),
-        Some(ast::Expr::Literal { kind: LiteralKind::String, .. }) => true,
+    let unknown = match written.map(|expr| ast.expression(expr)) {
+        Some(node) if node.is::<ast::ParameterExpr>() => return (written, SideType::Parameter),
+        Some(node)
+            if matches!(
+                node.downcast_ref::<ast::LiteralExpr>(),
+                Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+            ) =>
+        {
+            true
+        }
         _ => *ty == LogicalType::Null,
     };
     if unknown {
@@ -8372,7 +8576,7 @@ fn written_column(
     };
     let targets = ast.target_list(ast.select(select).targets);
     let starred =
-        targets.iter().any(|target| matches!(ast.expr(target.expr), ast::Expr::Star { .. }));
+        targets.iter().any(|target| ast.is_expr::<ast::StarExpr>(target.expr));
     if starred || targets.len() != width {
         return None;
     }
@@ -8685,11 +8889,11 @@ fn share(value: &Value) -> Option<f64> {
 fn groups_everything(ast: &Ast, select: &ast::Select) -> Result<bool> {
     let written = ast.expr_list(select.group_by);
     let alone = match *written {
-        [only] => match ast.expr(only) {
-            ast::Expr::Star { replacements, .. } => {
+        [only] => match ast.expr_as::<ast::StarExpr>(only) {
+            Some(&ast::StarExpr { replacements, .. }) => {
                 replacements.is_empty() && ast.star_lists(only) == ast::StarLists::default()
             }
-            _ => false,
+            None => false,
         },
         _ => false,
     };

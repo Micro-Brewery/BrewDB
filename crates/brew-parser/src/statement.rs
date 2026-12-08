@@ -136,8 +136,23 @@ impl StatementProperties {
     }
 }
 
+/// Object-safe coercion to `&dyn SqlStatement`, allowing default trait methods on
+/// [`SqlStatement`] (such as [`SqlStatement::accept`]) to route custom implementations without
+/// boilerplate.
+#[doc(hidden)]
+pub trait AsSqlStatement {
+    /// Borrows this concrete statement as `&dyn SqlStatement`.
+    fn as_sql_statement(&self) -> &dyn SqlStatement;
+}
+
+impl<T: SqlStatement> AsSqlStatement for T {
+    fn as_sql_statement(&self) -> &dyn SqlStatement {
+        self
+    }
+}
+
 /// Open contract implemented by every parsed SQL statement across all dialects and extensions.
-pub trait SqlStatement: Any + Debug + Send + Sync {
+pub trait SqlStatement: Any + Debug + Send + Sync + AsSqlStatement {
     /// Statement category.
     fn kind(&self) -> StatementKind;
 
@@ -168,6 +183,76 @@ pub trait SqlStatement: Any + Debug + Send + Sync {
     fn parameters(&self) -> Vec<&str> {
         self.ast().map_or_else(Vec::new, Ast::parameters)
     }
+
+    /// Dispatches this statement to a [`StatementVisitor`] via static double dispatch.
+    ///
+    /// Built-in SQL statements override this to call their typed `visit_*` method; custom
+    /// out-of-crate statements automatically route to [`StatementVisitor::visit_extension`].
+    fn accept(&self, visitor: &mut dyn StatementVisitor) {
+        visitor.visit_extension(self.as_sql_statement());
+    }
+}
+
+/// Visitor over all built-in [`SqlStatement`] types plus open extension statements.
+///
+/// Gives statement binders, explainers, and command dispatchers compile-time exhaustiveness and
+/// zero-`HashMap` static double dispatch for all 26 built-in SQL statements while keeping an open
+/// [`Self::visit_extension`] hook for dialect and plugin statements.
+pub trait StatementVisitor {
+    /// Visits a `SELECT`, `VALUES`, or set-operation query statement.
+    fn visit_select(&mut self, stmt: &SelectStatement);
+    /// Visits an `INSERT INTO` statement.
+    fn visit_insert(&mut self, stmt: &InsertStatement);
+    /// Visits an `UPDATE` statement.
+    fn visit_update(&mut self, stmt: &UpdateStatement);
+    /// Visits a `DELETE` or `TRUNCATE` statement.
+    fn visit_delete(&mut self, stmt: &DeleteStatement);
+    /// Visits a `CREATE TABLE` statement.
+    fn visit_create_table(&mut self, stmt: &CreateTableStatement);
+    /// Visits a `CREATE VIEW` statement.
+    fn visit_create_view(&mut self, stmt: &CreateViewStatement);
+    /// Visits a `DROP TABLE` or `DROP VIEW` statement.
+    fn visit_drop(&mut self, stmt: &DropStatement);
+    /// Visits a `CREATE SCHEMA` or `DROP SCHEMA` statement.
+    fn visit_schema(&mut self, stmt: &SchemaStatement);
+    /// Visits a `CREATE SEQUENCE` or `DROP SEQUENCE` statement.
+    fn visit_sequence(&mut self, stmt: &SequenceStatement);
+    /// Visits a `CREATE TYPE` or `DROP TYPE` statement.
+    fn visit_type(&mut self, stmt: &TypeStatement);
+    /// Visits a `CREATE TRIGGER` or `DROP TRIGGER` statement.
+    fn visit_trigger(&mut self, stmt: &TriggerStatement);
+    /// Visits a `CREATE/DROP MACRO` or `FUNCTION` statement.
+    fn visit_macro(&mut self, stmt: &MacroStatement);
+    /// Visits an `ALTER TABLE` or `ALTER VIEW` statement.
+    fn visit_alter(&mut self, stmt: &AlterStatement);
+    /// Visits a `CREATE INDEX` or `DROP INDEX` statement.
+    fn visit_index(&mut self, stmt: &IndexStatement);
+    /// Visits a `SET` statement.
+    fn visit_set(&mut self, stmt: &SetStatement);
+    /// Visits a `RESET` statement.
+    fn visit_reset(&mut self, stmt: &ResetStatement);
+    /// Visits a `CHECKPOINT` statement.
+    fn visit_checkpoint(&mut self, stmt: &CheckpointStatement);
+    /// Visits an `ATTACH` statement.
+    fn visit_attach(&mut self, stmt: &AttachStatement);
+    /// Visits a `DETACH` statement.
+    fn visit_detach(&mut self, stmt: &DetachStatement);
+    /// Visits a `BEGIN` / `COMMIT` / `ROLLBACK` transaction statement.
+    fn visit_transaction(&mut self, stmt: &TransactionStatement);
+    /// Visits an `EXPLAIN` statement.
+    fn visit_explain(&mut self, stmt: &ExplainStatement);
+    /// Visits a `COPY ... TO` statement.
+    fn visit_copy(&mut self, stmt: &CopyStatement);
+    /// Visits a `VACUUM` or `ANALYZE` statement.
+    fn visit_vacuum(&mut self, stmt: &VacuumStatement);
+    /// Visits a `PREPARE` statement.
+    fn visit_prepare(&mut self, stmt: &PrepareStatement);
+    /// Visits an `EXECUTE` statement.
+    fn visit_execute(&mut self, stmt: &ExecuteStatement);
+    /// Visits a `DEALLOCATE` statement.
+    fn visit_deallocate(&mut self, stmt: &DeallocateStatement);
+    /// Visits a custom out-of-crate [`SqlStatement`] extension.
+    fn visit_extension(&mut self, stmt: &dyn SqlStatement);
 }
 
 impl dyn SqlStatement {
@@ -303,6 +388,12 @@ impl<C: DispatchContext, Out> ScopedStatementDispatcher<C, Out> {
         self.handlers.insert(TypeId::of::<T>(), handler);
     }
 
+    /// Returns `true` if no custom handlers are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.handlers.is_empty()
+    }
+
     /// Returns `true` if a handler is registered for `stmt`'s concrete type.
     #[must_use]
     pub fn supports(&self, stmt: &dyn SqlStatement) -> bool {
@@ -330,6 +421,7 @@ macro_rules! define_arena_statement {
         $(#[$meta:meta])*
         pub struct $name:ident {
             field: $field:ident : $fty:ty,
+            visit: $visit:ident,
             kind: $kind:expr,
             props: $props:expr,
             span: |$s_self:ident| $span_expr:expr,
@@ -375,12 +467,17 @@ macro_rules! define_arena_statement {
             fn ast(&self) -> Option<&Ast> {
                 Some(&self.ast)
             }
+
+            fn accept(&self, visitor: &mut dyn StatementVisitor) {
+                visitor.$visit(self);
+            }
         }
     };
     (
         $(#[$meta:meta])*
         pub struct $name:ident {
             field: $field:ident : $fty:ty,
+            visit: $visit:ident,
             kind: $kind:expr,
             props_fn: |$p_self:ident| $props_expr:expr,
             span: |$s_self:ident| $span_expr:expr,
@@ -427,6 +524,10 @@ macro_rules! define_arena_statement {
             fn ast(&self) -> Option<&Ast> {
                 Some(&self.ast)
             }
+
+            fn accept(&self, visitor: &mut dyn StatementVisitor) {
+                visitor.$visit(self);
+            }
         }
     };
 }
@@ -440,6 +541,7 @@ define_arena_statement! {
     /// A `SELECT`, `VALUES`, or set-operation query statement.
     pub struct SelectStatement {
         field: query: QueryRef,
+        visit: visit_select,
         kind: StatementKind::Select,
         props: StatementProperties::query(),
         span: |s| s.ast.query_span(s.query),
@@ -451,6 +553,7 @@ define_arena_statement! {
     /// An `INSERT INTO` statement.
     pub struct InsertStatement {
         field: insert: InsertRef,
+        visit: visit_insert,
         kind: StatementKind::Insert,
         props_fn: |s| StatementProperties {
             returns_rows: s.has_returning(),
@@ -465,6 +568,7 @@ define_arena_statement! {
     /// An `UPDATE` statement.
     pub struct UpdateStatement {
         field: update: InsertRef,
+        visit: visit_update,
         kind: StatementKind::Update,
         props_fn: |s| StatementProperties {
             returns_rows: s.has_returning(),
@@ -479,6 +583,7 @@ define_arena_statement! {
     /// A `DELETE` or `TRUNCATE` statement.
     pub struct DeleteStatement {
         field: delete: InsertRef,
+        visit: visit_delete,
         kind: StatementKind::Delete,
         props_fn: |s| StatementProperties {
             returns_rows: s.has_returning(),
@@ -523,6 +628,7 @@ define_arena_statement! {
     /// A `CREATE TABLE` statement.
     pub struct CreateTableStatement {
         field: create_table: CreateTableRef,
+        visit: visit_create_table,
         kind: StatementKind::Create,
         props: StatementProperties::ddl(),
         span: |s| full_source_span(&s.ast),
@@ -534,6 +640,7 @@ define_arena_statement! {
     /// A `CREATE VIEW` statement.
     pub struct CreateViewStatement {
         field: create_view: CreateViewRef,
+        visit: visit_create_view,
         kind: StatementKind::Create,
         props: StatementProperties::ddl(),
         span: |s| full_source_span(&s.ast),
@@ -545,6 +652,7 @@ define_arena_statement! {
     /// A `DROP TABLE` or `DROP VIEW` statement.
     pub struct DropStatement {
         field: drop_table: DropTableRef,
+        visit: visit_drop,
         kind: StatementKind::Drop,
         props: StatementProperties::ddl(),
         span: |s| full_source_span(&s.ast),
@@ -556,6 +664,7 @@ define_arena_statement! {
     /// A `CREATE SCHEMA` or `DROP SCHEMA` statement.
     pub struct SchemaStatement {
         field: schema: SchemaRef,
+        visit: visit_schema,
         kind: StatementKind::Create,
         props: StatementProperties::ddl(),
         span: |s| full_source_span(&s.ast),
@@ -567,6 +676,7 @@ define_arena_statement! {
     /// A `CREATE SEQUENCE` or `DROP SEQUENCE` statement.
     pub struct SequenceStatement {
         field: sequence: SequenceRef,
+        visit: visit_sequence,
         kind: StatementKind::Create,
         props: StatementProperties::ddl(),
         span: |s| full_source_span(&s.ast),
@@ -578,6 +688,7 @@ define_arena_statement! {
     /// A `CREATE TYPE` or `DROP TYPE` statement.
     pub struct TypeStatement {
         field: user_type: TypeRef,
+        visit: visit_type,
         kind: StatementKind::Create,
         props: StatementProperties::ddl(),
         span: |s| full_source_span(&s.ast),
@@ -589,6 +700,7 @@ define_arena_statement! {
     /// A `CREATE TRIGGER` or `DROP TRIGGER` statement.
     pub struct TriggerStatement {
         field: trigger: TriggerRef,
+        visit: visit_trigger,
         kind: StatementKind::Create,
         props: StatementProperties::ddl(),
         span: |s| full_source_span(&s.ast),
@@ -600,6 +712,7 @@ define_arena_statement! {
     /// A `CREATE/DROP MACRO` or `CREATE/DROP FUNCTION` statement.
     pub struct MacroStatement {
         field: macro_def: MacroRef,
+        visit: visit_macro,
         kind: StatementKind::Create,
         props: StatementProperties::ddl(),
         span: |s| full_source_span(&s.ast),
@@ -611,6 +724,7 @@ define_arena_statement! {
     /// An `ALTER TABLE` or `ALTER VIEW` statement.
     pub struct AlterStatement {
         field: alter: AlterRef,
+        visit: visit_alter,
         kind: StatementKind::Alter,
         props: StatementProperties::ddl(),
         span: |s| full_source_span(&s.ast),
@@ -622,6 +736,7 @@ define_arena_statement! {
     /// A `CREATE INDEX` or `DROP INDEX` statement.
     pub struct IndexStatement {
         field: index: IndexRef,
+        visit: visit_index,
         kind: StatementKind::Create,
         props: StatementProperties::ddl(),
         span: |s| full_source_span(&s.ast),
@@ -633,6 +748,7 @@ define_arena_statement! {
     /// A `SET` statement.
     pub struct SetStatement {
         field: setting: SettingRef,
+        visit: visit_set,
         kind: StatementKind::Set,
         props: StatementProperties::session_control(),
         span: |s| full_source_span(&s.ast),
@@ -644,6 +760,7 @@ define_arena_statement! {
     /// A `RESET` statement.
     pub struct ResetStatement {
         field: setting: SettingRef,
+        visit: visit_reset,
         kind: StatementKind::Reset,
         props: StatementProperties::session_control(),
         span: |s| full_source_span(&s.ast),
@@ -655,6 +772,7 @@ define_arena_statement! {
     /// An `ATTACH` statement.
     pub struct AttachStatement {
         field: attach: AttachRef,
+        visit: visit_attach,
         kind: StatementKind::Attach,
         props: StatementProperties::ddl(),
         span: |s| full_source_span(&s.ast),
@@ -666,6 +784,7 @@ define_arena_statement! {
     /// A `COPY ... TO` statement.
     pub struct CopyStatement {
         field: copy_to: CopyToRef,
+        visit: visit_copy,
         kind: StatementKind::Copy,
         props: StatementProperties {
             returns_rows: true,
@@ -683,6 +802,7 @@ define_arena_statement! {
     /// A `VACUUM` or `ANALYZE` maintenance statement.
     pub struct VacuumStatement {
         field: vacuum: VacuumRef,
+        visit: visit_vacuum,
         kind: StatementKind::Vacuum,
         props: StatementProperties::dml(),
         span: |s| full_source_span(&s.ast),
@@ -727,6 +847,10 @@ impl SqlStatement for CheckpointStatement {
     fn ast(&self) -> Option<&Ast> {
         Some(&self.ast)
     }
+
+    fn accept(&self, visitor: &mut dyn StatementVisitor) {
+        visitor.visit_checkpoint(self);
+    }
 }
 
 /// A `DETACH` statement.
@@ -768,6 +892,10 @@ impl SqlStatement for DetachStatement {
     fn ast(&self) -> Option<&Ast> {
         Some(&self.ast)
     }
+
+    fn accept(&self, visitor: &mut dyn StatementVisitor) {
+        visitor.visit_detach(self);
+    }
 }
 
 /// A `BEGIN`, `COMMIT`, or `ROLLBACK` transaction control statement.
@@ -806,6 +934,10 @@ impl SqlStatement for TransactionStatement {
 
     fn ast(&self) -> Option<&Ast> {
         Some(&self.ast)
+    }
+
+    fn accept(&self, visitor: &mut dyn StatementVisitor) {
+        visitor.visit_transaction(self);
     }
 }
 
@@ -860,6 +992,10 @@ impl SqlStatement for ExplainStatement {
     fn ast(&self) -> Option<&Ast> {
         Some(&self.ast)
     }
+
+    fn accept(&self, visitor: &mut dyn StatementVisitor) {
+        visitor.visit_explain(self);
+    }
 }
 
 /// A `PREPARE name AS sql` statement.
@@ -900,6 +1036,10 @@ impl SqlStatement for PrepareStatement {
 
     fn ast(&self) -> Option<&Ast> {
         Some(&self.ast)
+    }
+
+    fn accept(&self, visitor: &mut dyn StatementVisitor) {
+        visitor.visit_prepare(self);
     }
 }
 
@@ -942,6 +1082,10 @@ impl SqlStatement for ExecuteStatement {
     fn ast(&self) -> Option<&Ast> {
         Some(&self.ast)
     }
+
+    fn accept(&self, visitor: &mut dyn StatementVisitor) {
+        visitor.visit_execute(self);
+    }
 }
 
 /// A `DEALLOCATE name` statement.
@@ -980,6 +1124,10 @@ impl SqlStatement for DeallocateStatement {
 
     fn ast(&self) -> Option<&Ast> {
         Some(&self.ast)
+    }
+
+    fn accept(&self, visitor: &mut dyn StatementVisitor) {
+        visitor.visit_deallocate(self);
     }
 }
 

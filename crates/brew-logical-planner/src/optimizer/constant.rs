@@ -19,7 +19,7 @@
 
 use brew_common::Result;
 use crate::plan as logical;
-use crate::plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan, SortKey};
+use crate::plan::{CastExpr, ColumnBinding, ColumnExpr, ConstantExpr, ExprRef, NodeRef, Plan, SortKey};
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::walk;
@@ -67,11 +67,14 @@ fn drop_keys(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
 
 /// Whether `expr`, read over the output of `below`, is the same value on every row.
 fn constant(plan: &Plan, below: NodeRef, expr: ExprRef) -> bool {
-    match plan.expr(expr) {
-        Expr::Constant(_) => true,
-        Expr::Cast { input, .. } => constant(plan, below, input),
-        Expr::Column(binding) => written(plan, below, binding),
-        _ => false,
+    if plan.is_expr::<ConstantExpr>(expr) {
+        true
+    } else if let Some(cast) = plan.expr_as::<CastExpr>(expr) {
+        constant(plan, below, cast.input)
+    } else if let Some(column) = plan.expr_as::<ColumnExpr>(expr) {
+        written(plan, below, column.binding)
+    } else {
+        false
     }
 }
 

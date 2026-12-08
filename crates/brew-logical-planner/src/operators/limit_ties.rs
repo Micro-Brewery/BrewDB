@@ -26,6 +26,9 @@ pub struct LimitTies {
 }
 
 impl LogicalOperator for LimitTies {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_limit_ties(self);
+    }
     fn keyword(&self) -> &'static str {
         "LimitTies"
     }

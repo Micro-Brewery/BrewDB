@@ -1,7 +1,7 @@
 //! `CREATE INDEX`.
 
 use brew_parser::NONE;
-use brew_parser::ast::{Expr, Index, Slice, Statement};
+use brew_parser::ast::{ColumnExpr, Index, Slice, Statement};
 
 use super::{Made, Transform, clause, not_yet};
 use crate::nodes::{IndexStmt, Node};
@@ -54,7 +54,7 @@ impl Transform<'_> {
                     let column = self.intern(column);
                     let at = self.at(element.location);
                     let name = self.ast.placed_part_slice([(column, Some(at))]);
-                    self.push(Expr::Column { name }, element.location)
+                    self.push(ColumnExpr { name }, element.location)
                 }
                 (None, Some(expr)) => self.expr(expr)?,
                 (None, None) => return clause("IndexElem"),

@@ -16,7 +16,11 @@ use std::collections::HashMap;
 use brew_common::{Collations, Error, LogicalType, Result, Session};
 use brew_parser::ast::{self, BinaryOp, LiteralKind};
 use brew_parser::{Ast, NONE};
-use crate::plan::{BuildSide, ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, NodeRef, SetOpKind};
+use crate::plan::{
+    AggregateExpr, BoundExprVisitor, BuildSide, CaseExpr, CastExpr, ColumnBinding, ColumnExpr,
+    CompareExpr, CompareOp, ConjunctionExpr, ConstantExpr, ExprRef, Expression, FunctionExpr,
+    InputExpr, JoinKind, LambdaExpr, LambdaParamExpr, NodeRef, Plan, SetOpKind, WindowExpr,
+};
 
 use crate::bind::binder::Binder;
 use crate::bind::scope::Scope;
@@ -101,13 +105,16 @@ pub(crate) fn collation_functions(name: &str) -> Result<Vec<&'static str>> {
 /// The name written after `COLLATE`, which is an identifier, a dotted name whose parts the pin
 /// joins with dots, or a string.
 pub(crate) fn written_collation(ast: &Ast, right: ast::ExprRef) -> Option<String> {
-    match ast.expr(right) {
-        ast::Expr::Column { name } => Some(ast.name(name).collect::<Vec<_>>().join(".")),
-        ast::Expr::Literal { kind: LiteralKind::String, text } if text != NONE => {
-            Some(ast.string(text).to_string())
-        }
-        _ => None,
+    if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(right) {
+        return Some(ast.name(name).collect::<Vec<_>>().join("."));
     }
+    if let Some(&ast::LiteralExpr { kind: LiteralKind::String, text }) =
+        ast.expr_as::<ast::LiteralExpr>(right)
+        && text != NONE
+    {
+        return Some(ast.string(text).to_string());
+    }
+    None
 }
 
 /// Whether a value of `ty` can be compared under a collation, which a string can and so can a list
@@ -204,9 +211,9 @@ impl Binder<'_> {
             return Err(Error::parser("COLLATE expects a collation name"));
         };
         collation_functions(&name)?;
-        let copy = self.plan().expr(bound).clone();
+        let copy = self.plan().expression(bound).clone_expression();
         let span = self.plan().expr_span(bound);
-        let collated = self.plan_mut().add_expr_at(copy, LogicalType::Varchar, span);
+        let collated = self.plan_mut().add_expression_at(copy, LogicalType::Varchar, span);
         self.pin_collated.written.insert(collated, name);
         Ok(collated)
     }
@@ -318,7 +325,7 @@ impl Binder<'_> {
                 .iter()
                 .map(|column| {
                     let (binding, ty) = (column.binding, column.ty.clone());
-                    self.plan_mut().add_expr(Expr::Column(binding), ty)
+                    self.plan_mut().add_expression(ColumnExpr::new(binding), ty)
                 })
                 .collect(),
             false => on,
@@ -391,17 +398,23 @@ impl Binder<'_> {
                 let mut conditions = Vec::with_capacity(columns.len());
                 for (at, name) in matched.iter().enumerate() {
                     let ty = &columns[at].1;
-                    let mut one =
-                        self.plan_mut().add_expr(Expr::Column(left_columns[at]), ty.clone());
-                    let mut other =
-                        self.plan_mut().add_expr(Expr::Column(right_columns[at]), ty.clone());
+                    let mut one = self
+                        .plan_mut()
+                        .add_expression(ColumnExpr::new(left_columns[at]), ty.clone());
+                    let mut other = self
+                        .plan_mut()
+                        .add_expression(ColumnExpr::new(right_columns[at]), ty.clone());
                     if let Some(name) = name {
                         one = self.apply_collation(one, name)?;
                         other = self.apply_collation(other, name)?;
                     }
-                    let compare =
-                        Expr::Compare { op: CompareOp::NotDistinctFrom, left: one, right: other };
-                    conditions.push(self.plan_mut().add_expr(compare, LogicalType::Boolean));
+                    let compare = CompareExpr {
+                        op: CompareOp::NotDistinctFrom,
+                        left: one,
+                        right: other,
+                    };
+                    conditions
+                        .push(self.plan_mut().add_expression(compare, LogicalType::Boolean));
                 }
                 let conditions = self.plan_mut().add_expr_list(&conditions);
                 let kind = if op == SetOpKind::Except { JoinKind::Anti } else { JoinKind::Semi };
@@ -410,8 +423,10 @@ impl Binder<'_> {
                 let mut exprs = Vec::with_capacity(columns.len());
                 let mut names = Vec::with_capacity(columns.len());
                 for (at, (name, ty)) in columns.iter().enumerate() {
-                    exprs
-                        .push(self.plan_mut().add_expr(Expr::Column(left_columns[at]), ty.clone()));
+                    exprs.push(
+                        self.plan_mut()
+                            .add_expression(ColumnExpr::new(left_columns[at]), ty.clone()),
+                    );
                     names.push(self.plan_mut().intern(name));
                 }
                 let exprs = self.plan_mut().add_expr_list(&exprs);
@@ -425,7 +440,8 @@ impl Binder<'_> {
             if let Some(name) = &made[at] {
                 self.pin_collated.columns.insert(binding, name.clone());
             }
-            let key = self.plan_mut().add_expr(Expr::Column(binding), columns[at].1.clone());
+            let key =
+                self.plan_mut().add_expression(ColumnExpr::new(binding), columns[at].1.clone());
             keys.push(match name {
                 Some(name) => self.apply_collation(key, name)?,
                 None => key,
@@ -457,9 +473,9 @@ impl Binder<'_> {
         }
         let Some(name) = found else { return Ok(()) };
         for at in plain {
-            let copy = self.plan().expr(values[at]).clone();
+            let copy = self.plan().expression(values[at]).clone_expression();
             let span = self.plan().expr_span(values[at]);
-            let collated = self.plan_mut().add_expr_at(copy, LogicalType::Varchar, span);
+            let collated = self.plan_mut().add_expression_at(copy, LogicalType::Varchar, span);
             self.pin_collated.written.insert(collated, name.clone());
             values[at] = collated;
         }
@@ -508,7 +524,8 @@ impl Binder<'_> {
         output: &Scope,
     ) -> (ast::OrderItem, Option<String>) {
         if self.semantics.collations() == Collations::Pin
-            && let ast::Expr::Binary { op: BinaryOp::Collate, left, right } = ast.expr(item.expr)
+            && let Some(&ast::BinaryExpr { op: BinaryOp::Collate, left, right }) =
+                ast.expr_as::<ast::BinaryExpr>(item.expr)
             && self.names_output(ast, left, output)
             && let Some(name) = written_collation(ast, right)
         {
@@ -521,18 +538,20 @@ impl Binder<'_> {
     /// the collation of `from`, the expression it sorts by.
     /// Whether a sort term is a position or the name of a column of `output`.
     fn names_output(&self, ast: &Ast, term: ast::ExprRef, output: &Scope) -> bool {
-        match ast.expr(term) {
-            ast::Expr::Literal { kind: LiteralKind::Number, .. } | ast::Expr::Positional { .. } => {
-                true
-            }
-            ast::Expr::Column { name } => {
-                let parts: Vec<&str> = ast.name(name).collect();
-                let compare = self.semantics.identifier_compare();
-                let [written] = parts.as_slice() else { return false };
-                output.position_of(compare, None, written).is_some()
-            }
-            _ => false,
+        if matches!(
+            ast.expr_as::<ast::LiteralExpr>(term),
+            Some(&ast::LiteralExpr { kind: LiteralKind::Number, .. })
+        ) || ast.is_expr::<ast::PositionalExpr>(term)
+        {
+            return true;
         }
+        if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(term) {
+            let parts: Vec<&str> = ast.name(name).collect();
+            let compare = self.semantics.identifier_compare();
+            let [written] = parts.as_slice() else { return false };
+            return output.position_of(compare, None, written).is_some();
+        }
+        false
     }
 
     pub(crate) fn order_key(
@@ -574,10 +593,10 @@ impl Binder<'_> {
             return Ok(cast);
         }
         let Some(name) = self.derive_pin(target)? else { return Ok(cast) };
-        let copy = self.plan().expr(cast).clone();
+        let copy = self.plan().expression(cast).clone_expression();
         let ty = self.plan().expr_type(cast).clone();
         let span = self.plan().expr_span(cast);
-        let collated = self.plan_mut().add_expr_at(copy, ty, span);
+        let collated = self.plan_mut().add_expression_at(copy, ty, span);
         self.pin_collated.written.insert(collated, name);
         Ok(collated)
     }
@@ -598,14 +617,15 @@ impl Binder<'_> {
             let table = self.fresh_index();
             let parameter = self.plan_mut().intern("x");
             let params = self.plan_mut().add_name_list(&[parameter]);
-            let value = self.add_expr(Expr::LambdaParam(ColumnBinding::new(table, 0)), *element);
+            let value =
+                self.add_expression(LambdaParamExpr::new(ColumnBinding::new(table, 0)), *element);
             let body = self.apply_collation(value, name)?;
             let ty = self.plan().expr_type(body).clone();
-            let lambda = self.add_expr(Expr::Lambda { table, params, body }, ty.clone());
+            let lambda = self.add_expression(LambdaExpr { table, params, body }, ty.clone());
             let args = self.plan_mut().add_expr_list(&[expr, lambda]);
             let transform = self.plan_mut().intern(crate::bind::lambda::TRANSFORM);
-            let function = Expr::Function { name: transform, args };
-            return Ok(self.add_expr(function, LogicalType::List(Box::new(ty))));
+            let function = FunctionExpr { name: transform, args };
+            return Ok(self.add_expression(function, LogicalType::List(Box::new(ty))));
         }
         for function in collation_functions(name)? {
             expr = self.call(function, vec![expr])?;
@@ -620,35 +640,73 @@ impl Binder<'_> {
         if let Some(found) = self.pin_collated.derived.get(&expr) {
             return Ok(found.clone());
         }
-        let plan = self.plan();
-        let ty = plan.expr_type(expr);
-        if !collatable(ty) {
-            return Ok(None);
+        enum PinShape {
+            Column(ColumnBinding),
+            Inputs(Vec<ExprRef>),
         }
-        let string = *ty == LogicalType::Varchar;
-        let inputs: Vec<ExprRef> = match plan.expr(expr) {
-            Expr::Column(binding) => {
-                let binding = binding;
+        struct PinInputs<'a> {
+            plan: &'a Plan,
+            string: bool,
+            shape: PinShape,
+        }
+        impl BoundExprVisitor for PinInputs<'_> {
+            fn visit_column(&mut self, expr: &ColumnExpr) {
+                self.shape = PinShape::Column(expr.binding);
+            }
+            fn visit_cast(&mut self, expr: &CastExpr) {
+                self.shape = PinShape::Inputs(vec![expr.input]);
+            }
+            fn visit_function(&mut self, expr: &FunctionExpr) {
+                if self.string || makes_a_list(self.plan.string(expr.name)) {
+                    self.shape = PinShape::Inputs(self.plan.expr_list(expr.args).to_vec());
+                }
+            }
+            fn visit_aggregate(&mut self, expr: &AggregateExpr) {
+                if returns_its_argument(self.plan.string(expr.name)) {
+                    self.shape = PinShape::Inputs(
+                        self.plan.expr_list(expr.args).iter().take(1).copied().collect(),
+                    );
+                }
+            }
+            fn visit_window(&mut self, expr: &WindowExpr) {
+                if returns_its_argument(self.plan.string(expr.name)) {
+                    self.shape = PinShape::Inputs(
+                        self.plan.expr_list(expr.args).iter().take(1).copied().collect(),
+                    );
+                }
+            }
+            fn visit_case(&mut self, expr: &CaseExpr) {
+                let arms = self.plan.arm_list(expr.arms);
+                self.shape = PinShape::Inputs(
+                    arms.iter().map(|arm| arm.then).chain(expr.otherwise).collect(),
+                );
+            }
+            fn visit_input(&mut self, _expr: &InputExpr) {}
+            fn visit_constant(&mut self, _expr: &ConstantExpr) {}
+            fn visit_compare(&mut self, _expr: &CompareExpr) {}
+            fn visit_conjunction(&mut self, _expr: &ConjunctionExpr) {}
+            fn visit_lambda(&mut self, _expr: &LambdaExpr) {}
+            fn visit_lambda_param(&mut self, _expr: &LambdaParamExpr) {}
+            fn visit_extension(&mut self, _expr: &dyn Expression) {}
+        }
+        let shape = {
+            let plan = self.plan();
+            let ty = plan.expr_type(expr);
+            if !collatable(ty) {
+                return Ok(None);
+            }
+            let string = *ty == LogicalType::Varchar;
+            let mut visitor = PinInputs { plan, string, shape: PinShape::Inputs(Vec::new()) };
+            plan.expression(expr).accept(&mut visitor);
+            visitor.shape
+        };
+        let inputs: Vec<ExprRef> = match shape {
+            PinShape::Column(binding) => {
                 let found = self.pin_produced(binding)?;
                 self.pin_collated.derived.insert(expr, found.clone());
                 return Ok(found);
             }
-            Expr::Cast { input, .. } => vec![input],
-            Expr::Function { name, args } if string || makes_a_list(plan.string(name)) => {
-                plan.expr_list(args).to_vec()
-            }
-            Expr::Aggregate { name, args, .. } | Expr::Window { name, args, .. } => {
-                if returns_its_argument(plan.string(name)) {
-                    plan.expr_list(args).iter().take(1).copied().collect()
-                } else {
-                    Vec::new()
-                }
-            }
-            Expr::Case { arms, otherwise } => {
-                let arms = plan.arm_list(arms);
-                arms.iter().map(|arm| arm.then).chain(otherwise).collect()
-            }
-            _ => Vec::new(),
+            PinShape::Inputs(inputs) => inputs,
         };
         let mut found: Option<String> = None;
         for input in inputs {

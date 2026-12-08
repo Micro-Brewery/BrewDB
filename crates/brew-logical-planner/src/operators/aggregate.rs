@@ -2,7 +2,7 @@
 
 use crate::operators::logical_operator::LogicalOperator;
 use crate::plan::print::write_expr_list;
-use crate::plan::{Expr, NodeRef, Slice};
+use crate::plan::{AggregateExpr, NodeRef, Slice};
 use brew_common::{Error, Result};
 
 /// A grouped or ungrouped aggregation.
@@ -19,11 +19,14 @@ pub struct Aggregate {
     /// The group expressions, into the expression list pool.
     pub groups: Slice,
     /// The aggregate expressions, into the expression list pool. Every element is an
-    /// [`Expr::Aggregate`](crate::plan::Expr::Aggregate) and this is the only place one may appear.
+    /// [`AggregateExpr`](crate::plan::AggregateExpr) and this is the only place one may appear.
     pub aggregates: Slice,
 }
 
 impl LogicalOperator for Aggregate {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_aggregate(self);
+    }
     fn keyword(&self) -> &'static str {
         "Aggregate"
     }
@@ -57,12 +60,12 @@ impl LogicalOperator for Aggregate {
         };
 
         for &group in plan.checked_expr_list(groups, reference)? {
-            if matches!(plan.expr(group), Expr::Aggregate { .. }) {
+            if plan.is_expr::<AggregateExpr>(group) {
                 return fail("groups by an aggregate");
             }
         }
         for &aggregate in plan.checked_expr_list(aggregates, reference)? {
-            if !matches!(plan.expr(aggregate), Expr::Aggregate { .. }) {
+            if !plan.is_expr::<AggregateExpr>(aggregate) {
                 return fail("has something in its aggregate list that is not an aggregate");
             }
         }

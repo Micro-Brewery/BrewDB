@@ -101,7 +101,7 @@
 
 use brew_common::{LogicalType, Result};
 use crate::plan as logical;
-use crate::plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan, Slice};
+use crate::plan::{AggregateExpr, ColumnBinding, ColumnExpr, ExprRef, NodeRef, Plan, Slice};
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::walk;
@@ -170,7 +170,7 @@ fn stage(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
         let ty = plan.expr_type(source).clone();
         let span = plan.expr_span(source);
         let at = u32::try_from(at).expect("an aggregate with this many expressions cannot bind");
-        plan.add_expr_at(Expr::Column(ColumnBinding::new(staged, at)), ty, span)
+        plan.add_expression_at(ColumnExpr::new(ColumnBinding::new(staged, at)), ty, span)
     };
     let outer_keys: Vec<ExprRef> =
         keys.iter().enumerate().map(|(at, &key)| column(plan, at, key)).collect();
@@ -180,13 +180,11 @@ fn stage(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
 
     let mut outer_calls = Vec::with_capacity(calls.len());
     for &call in &calls {
-        let Expr::Aggregate { name, .. } = plan.expr(call) else {
-            return None;
-        };
+        let &AggregateExpr { name, .. } = plan.expr_as::<AggregateExpr>(call)?;
         let ty = plan.expr_type(call).clone();
         let span = plan.expr_span(call);
-        let plain = Expr::Aggregate { name, args: outer_args, distinct: false, filter: None };
-        outer_calls.push(plan.add_expr_at(plain, ty, span));
+        let plain = AggregateExpr { name, args: outer_args, distinct: false, filter: None };
+        outer_calls.push(plan.add_expression_at(plain, ty, span));
     }
     let outer_keys = plan.add_expr_list(&outer_keys);
     let outer_calls = plan.add_expr_list(&outer_calls);
@@ -208,9 +206,8 @@ fn stage(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
 fn shared_arguments(plan: &Plan, calls: &[ExprRef]) -> Option<Vec<ExprRef>> {
     let mut shared: Option<Vec<ExprRef>> = None;
     for &call in calls {
-        let Expr::Aggregate { name, args, distinct, filter } = plan.expr(call) else {
-            return None;
-        };
+        let &AggregateExpr { name, args, distinct, filter } =
+            plan.expr_as::<AggregateExpr>(call)?;
         if !distinct || filter.is_some() || !SET_DETERMINED.contains(&plan.string(name)) {
             return None;
         }
@@ -253,11 +250,9 @@ fn already_cheap(plan: &Plan, args: &[ExprRef]) -> bool {
 /// Whether the original node is one COUNT(DISTINCT ...) call.
 fn one_count_distinct(plan: &Plan, calls: &[ExprRef]) -> bool {
     let [call] = calls else { return false };
-    matches!(
-        plan.expr(*call),
-        Expr::Aggregate { name, distinct: true, filter: None, .. }
-            if plan.string(name) == "count"
-    )
+    plan.expr_as::<AggregateExpr>(*call).is_some_and(|agg| {
+        agg.distinct && agg.filter.is_none() && plan.string(agg.name) == "count"
+    })
 }
 
 /// Turns a plain `DISTINCT` over a projection into a grouping on every column it projects.
@@ -334,9 +329,9 @@ fn grouped(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
         let ty = plan.expr_type(source).clone();
         let span = plan.expr_span(source);
         let at = u32::try_from(at).expect("a projection with this many expressions cannot bind");
-        plan.add_expr_at(Expr::Column(ColumnBinding::new(table, at)), ty, span)
+        plan.add_expression_at(ColumnExpr::new(ColumnBinding::new(table, at)), ty, span)
     };
-    let bare = projected.iter().all(|&expr| matches!(plan.expr(expr), Expr::Column(_)));
+    let bare = projected.iter().all(|&expr| plan.is_expr::<ColumnExpr>(expr));
     let (source, groups) = if bare {
         (below, exprs)
     } else {

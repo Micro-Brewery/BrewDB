@@ -7,7 +7,7 @@
 use brew_common::{Error, Span, SqlState};
 use brew_parser::NONE;
 use brew_parser::ast::{
-    Conflict, ConflictAction, Cte, Expr, ExprRef, Insert, Overriding, QueryRef, Slice, Statement,
+    Conflict, ConflictAction, Cte, ColumnExpr, FieldsExpr, MultiAssignExpr, RowExpr, ExprRef, Insert, Overriding, QueryRef, Slice, Statement,
     StrRef, Truncate,
 };
 use brew_parser::build::{Assignment, Change};
@@ -421,7 +421,7 @@ impl Transform<'_> {
                         alias
                     };
                     let name = self.ast.part_slice([table, column]);
-                    self.push(Expr::Column { name }, target.location)
+                    self.push(ColumnExpr { name }, target.location)
                 }
             };
             let read = self.indirect(base, &target.indirection)?;
@@ -453,7 +453,7 @@ impl Transform<'_> {
     ) -> Vec<ExprRef> {
         let columns = u32::try_from(assign.ncolumns).unwrap_or_default();
         let values = (0..columns)
-            .map(|column| self.push(Expr::MultiAssign { source, column, columns }, location));
+            .map(|column| self.push(MultiAssignExpr { source, column, columns }, location));
         values.collect()
     }
 
@@ -461,9 +461,11 @@ impl Transform<'_> {
         match &assign.source {
             Some(source @ Node::RowExpr(row)) => {
                 let built = self.expr(source)?;
-                let Expr::Row { items } = self.ast.expr(built) else { return clause("RowExpr") };
+                let Some(&RowExpr { items }) = self.ast.expr_as::<RowExpr>(built) else {
+                    return clause("RowExpr");
+                };
                 let values = self.ast.expr_list(items).to_vec();
-                if values.iter().any(|&value| matches!(self.ast.expr(value), Expr::Fields { .. })) {
+                if values.iter().any(|&value| self.ast.is_expr::<FieldsExpr>(value)) {
                     return Ok(self.multi_assign(built, assign, row.location));
                 }
                 if i32::try_from(values.len()).ok() != Some(assign.ncolumns) {

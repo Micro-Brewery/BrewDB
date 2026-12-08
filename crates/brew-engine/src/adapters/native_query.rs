@@ -210,7 +210,10 @@ pub(crate) fn native_simple_group_count_statement(sql: &str) -> Option<(&str, &s
 /// Recognizes the one aggregate whose exact answer is certified by a native frequency synopsis.
 /// Keep this check strict: every clause it does not understand belongs to the regular binder.
 pub(crate) fn native_nonzero_shape(ast: &Ast) -> Option<(&str, &str, &str)> {
-    use ast::{BinaryOp, Distinct, Expr, LiteralKind, QueryBody, Source, Statement};
+    use ast::{
+        BinaryExpr, BinaryOp, ColumnExpr, Distinct, FunctionExpr, LiteralExpr, LiteralKind,
+        QueryBody, Source, StarExpr, Statement,
+    };
     use brew_parser::NONE;
 
     let [Statement::Query(query_ref)] = ast.statements.as_slice() else {
@@ -241,7 +244,9 @@ pub(crate) fn native_nonzero_shape(ast: &Ast) -> Option<(&str, &str, &str)> {
     let [target] = ast.target_list(select.targets) else {
         return None;
     };
-    let Expr::Function { name, args, distinct: false, filter: NONE } = ast.expr(target.expr) else {
+    let Some(&FunctionExpr { name, args, distinct: false, filter: NONE }) =
+        ast.expr_as::<FunctionExpr>(target.expr)
+    else {
         return None;
     };
     if name.len != 1 {
@@ -254,8 +259,10 @@ pub(crate) fn native_nonzero_shape(ast: &Ast) -> Option<(&str, &str, &str)> {
     let [arg] = ast.expr_list(args) else {
         return None;
     };
-    if !matches!(ast.expr(*arg), Expr::Star { qualifier, replacements } if qualifier.len == 0 && replacements.len == 0)
-    {
+    if !matches!(
+        ast.expr_as::<StarExpr>(*arg),
+        Some(&StarExpr { qualifier, replacements }) if qualifier.len == 0 && replacements.len == 0
+    ) {
         return None;
     }
     let [source] = ast.source_list(select.from) else {
@@ -271,13 +278,23 @@ pub(crate) fn native_nonzero_shape(ast: &Ast) -> Option<(&str, &str, &str)> {
         return None;
     }
     let table = ast.name(name).next()?;
-    let Expr::Binary { op: BinaryOp::NotEq, left, right } = ast.expr(select.filter) else {
+    let Some(&BinaryExpr { op: BinaryOp::NotEq, left, right }) =
+        ast.expr_as::<BinaryExpr>(select.filter)
+    else {
         return None;
     };
-    let (column, zero) = match (ast.expr(left), ast.expr(right)) {
-        (Expr::Column { name }, Expr::Literal { kind: LiteralKind::Number, text }) => (name, text),
-        (Expr::Literal { kind: LiteralKind::Number, text }, Expr::Column { name }) => (name, text),
-        _ => return None,
+    let (column, zero) = if let Some(&ColumnExpr { name }) = ast.expr_as::<ColumnExpr>(left)
+        && let Some(&LiteralExpr { kind: LiteralKind::Number, text }) =
+            ast.expr_as::<LiteralExpr>(right)
+    {
+        (name, text)
+    } else if let Some(&LiteralExpr { kind: LiteralKind::Number, text }) =
+        ast.expr_as::<LiteralExpr>(left)
+        && let Some(&ColumnExpr { name }) = ast.expr_as::<ColumnExpr>(right)
+    {
+        (name, text)
+    } else {
+        return None;
     };
     if ast.string(zero) != "0" {
         return None;
@@ -299,19 +316,23 @@ pub(crate) fn native_column_aggregate<'a>(
     function: &str,
 ) -> Option<&'a str> {
     use brew_parser::NONE;
-    let ast::Expr::Function { name, args, distinct: false, filter: NONE } = ast.expr(expr) else {
+    let Some(&ast::FunctionExpr { name, args, distinct: false, filter: NONE }) =
+        ast.expr_as::<ast::FunctionExpr>(expr)
+    else {
         return None;
     };
     if name.len != 1 || !ast.name(name).next()?.eq_ignore_ascii_case(function) {
         return None;
     }
     let [argument] = ast.expr_list(args) else { return None };
-    let ast::Expr::Column { name } = ast.expr(*argument) else { return None };
+    let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(*argument) else {
+        return None;
+    };
     (name.len == 1).then(|| ast.name(name).next()).flatten()
 }
 
 pub(crate) fn native_three_aggregate_shape(ast: &Ast) -> Option<(&str, &str, &str, [String; 3])> {
-    use ast::{Distinct, Expr, QueryBody, Source, Statement};
+    use ast::{Distinct, FunctionExpr, QueryBody, Source, StarExpr, Statement};
     use brew_parser::NONE;
 
     let [Statement::Query(query_ref)] = ast.statements.as_slice() else { return None };
@@ -339,15 +360,19 @@ pub(crate) fn native_three_aggregate_shape(ast: &Ast) -> Option<(&str, &str, &st
     let [sum, count, average] = ast.target_list(select.targets) else { return None };
     let sum_column = native_column_aggregate(ast, sum.expr, "sum")?;
     let average_column = native_column_aggregate(ast, average.expr, "avg")?;
-    let Expr::Function { name, args, distinct: false, filter: NONE } = ast.expr(count.expr) else {
+    let Some(&FunctionExpr { name, args, distinct: false, filter: NONE }) =
+        ast.expr_as::<FunctionExpr>(count.expr)
+    else {
         return None;
     };
     if name.len != 1 || !ast.name(name).next()?.eq_ignore_ascii_case("count") {
         return None;
     }
     let [argument] = ast.expr_list(args) else { return None };
-    if !matches!(ast.expr(*argument), Expr::Star { qualifier, replacements } if qualifier.len == 0 && replacements.len == 0)
-    {
+    if !matches!(
+        ast.expr_as::<StarExpr>(*argument),
+        Some(&StarExpr { qualifier, replacements }) if qualifier.len == 0 && replacements.len == 0
+    ) {
         return None;
     }
     let [source] = ast.source_list(select.from) else { return None };
@@ -411,7 +436,7 @@ pub(crate) fn native_single_average_shape(ast: &Ast) -> Option<(&str, &str, Stri
 }
 
 pub(crate) fn native_single_distinct_shape(ast: &Ast) -> Option<(&str, &str, String)> {
-    use ast::{Distinct, Expr, QueryBody, Source, Statement};
+    use ast::{ColumnExpr, Distinct, FunctionExpr, QueryBody, Source, Statement};
     use brew_parser::NONE;
 
     let [Statement::Query(query_ref)] = ast.statements.as_slice() else { return None };
@@ -437,14 +462,16 @@ pub(crate) fn native_single_distinct_shape(ast: &Ast) -> Option<(&str, &str, Str
         return None;
     }
     let [target] = ast.target_list(select.targets) else { return None };
-    let Expr::Function { name, args, distinct: true, filter: NONE } = ast.expr(target.expr) else {
+    let Some(&FunctionExpr { name, args, distinct: true, filter: NONE }) =
+        ast.expr_as::<FunctionExpr>(target.expr)
+    else {
         return None;
     };
     if name.len != 1 || !ast.name(name).next()?.eq_ignore_ascii_case("count") {
         return None;
     }
     let [argument] = ast.expr_list(args) else { return None };
-    let Expr::Column { name } = ast.expr(*argument) else { return None };
+    let Some(&ColumnExpr { name }) = ast.expr_as::<ColumnExpr>(*argument) else { return None };
     if name.len != 1 {
         return None;
     }

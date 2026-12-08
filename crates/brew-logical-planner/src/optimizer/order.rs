@@ -92,7 +92,8 @@ use std::collections::HashMap;
 
 use brew_common::{LogicalType, Result};
 use crate::plan::{
-    BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef, Plan,
+    BuildSide, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp,
+    ExprRef, JoinKind, NodeRef, Plan,
 };
 
 use crate::optimizer::estimate::{self, Facts, Side};
@@ -212,8 +213,8 @@ fn holds(plan: &Plan, at: NodeRef, held: &mut Vec<Equal>) {
             {
                 let mut ands = vec![predicate];
                 while let Some(expr) = ands.pop() {
-                    match plan.expr(expr) {
-                        Expr::Conjunction { op: ConjunctionOp::And, children } => {
+                    match plan.expr_as::<ConjunctionExpr>(expr) {
+                        Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) => {
                             ands.extend_from_slice(plan.expr_list(children));
                         }
                         _ => held.extend(equated(plan, expr)),
@@ -533,8 +534,10 @@ fn classed(
         .collect();
     let mut searchable = pending.to_vec();
     for (left, right, reads, class) in added {
-        let condition = plan
-            .add_expr(Expr::Compare { op: CompareOp::Equal, left, right }, LogicalType::Boolean);
+        let condition = plan.add_expression(
+            CompareExpr { op: CompareOp::Equal, left, right },
+            LogicalType::Boolean,
+        );
         searchable.push((condition, reads));
         classes.push(Some(class));
     }
@@ -581,10 +584,14 @@ fn multiplies(
 
 /// The two columns a condition says are equal, where it is `=` between two bare columns of one type.
 fn equated(plan: &Plan, condition: ExprRef) -> Option<Equal> {
-    let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
+    let &CompareExpr { op: CompareOp::Equal, left, right } =
+        plan.expr_as::<CompareExpr>(condition)?
+    else {
         return None;
     };
-    let (Expr::Column(one), Expr::Column(other)) = (plan.expr(left), plan.expr(right)) else {
+    let (Some(&ColumnExpr { binding: one }), Some(&ColumnExpr { binding: other })) =
+        (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ColumnExpr>(right))
+    else {
         return None;
     };
     (plan.expr_type(left) == plan.expr_type(right)).then_some(((one, left), (other, right)))

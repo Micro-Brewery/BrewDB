@@ -733,7 +733,7 @@ fn a_selective_conjunct_evaluates_later_like_on_its_survivors() {
 #[test]
 fn registered_builtin_like_reads_only_survivors_and_untagged_calls_stay_opaque() {
     use brew_expr::function::{FunctionDescriptor, FunctionRegistry, ScalarFunction};
-    use brew_logical_planner::{ConjunctionOp, Expr};
+    use brew_logical_planner::{ConjunctionExpr, ConjunctionOp, FunctionExpr};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -768,7 +768,7 @@ fn registered_builtin_like_reads_only_survivors_and_untagged_calls_stay_opaque()
             "(#0.0::INTEGER > 2::INTEGER)::BOOLEAN AS keep, \
              \"~~\"(#0.1::VARCHAR, '%a%'::VARCHAR)::BOOLEAN AS pattern",
         );
-        let Expr::Function { args, .. } = plan.expr(list[1]) else {
+        let Some(&FunctionExpr { args, .. }) = plan.expr_as::<FunctionExpr>(list[1]) else {
             panic!("a LIKE call");
         };
         let rows = Arc::new(AtomicUsize::new(0));
@@ -789,10 +789,12 @@ fn registered_builtin_like_reads_only_survivors_and_untagged_calls_stay_opaque()
             .unwrap()
             .unwrap();
         let name = plan.bind_function(function);
-        let like = plan.add_expr(Expr::Function { name, args }, LogicalType::Boolean);
+        let like = plan.add_expression(FunctionExpr { name, args }, LogicalType::Boolean);
         let children = plan.add_expr_list(&[list[0], like]);
-        let root = plan
-            .add_expr(Expr::Conjunction { op: ConjunctionOp::And, children }, LogicalType::Boolean);
+        let root = plan.add_expression(
+            ConjunctionExpr { op: ConjunctionOp::And, children },
+            LogicalType::Boolean,
+        );
         let prepared = Prepared::one(&plan, root, &schema).unwrap();
         let kept = prepared.evaluate_filter(&chunk, &mut prepared.scratch()).unwrap();
         assert_eq!(kept.indices(), &[0]);

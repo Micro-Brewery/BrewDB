@@ -60,7 +60,8 @@ use brew_functions::aggregate::Accumulator;
 use brew_common::metrics::{Counters, Driver, Report};
 use brew_formats::parquet::{Bound, Op};
 use brew_logical_planner::{
-    BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef,
+    AggregateExpr, BuildSide, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp,
+    ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, FunctionExpr, JoinKind, NodeRef,
     PipelineRef, Plan, ROOT, Shape, Slice, seams_of,
 };
 use brew_common::seam::Settings;
@@ -702,7 +703,9 @@ fn count_top_aggregate(plan: &Plan, input: NodeRef, keys: Slice) -> Option<(Node
     if !key.descending {
         return None;
     }
-    let Expr::Column(ordered) = plan.expr(key.expr) else { return None };
+    let Some(&ColumnExpr { binding: ordered }) = plan.expr_as::<ColumnExpr>(key.expr) else {
+        return None;
+    };
     let mut aggregate = input;
     let mut output = ordered;
     'count_top_aggregate_loop: loop {
@@ -715,7 +718,10 @@ fn count_top_aggregate(plan: &Plan, input: NodeRef, keys: Slice) -> Option<(Node
             {
                 {
                     let projected = *plan.expr_list(exprs).get(output.column as usize)?;
-                    let Expr::Column(next) = plan.expr(projected) else { return None };
+                    let Some(&ColumnExpr { binding: next }) = plan.expr_as::<ColumnExpr>(projected)
+                    else {
+                        return None;
+                    };
                     output = next;
                     aggregate = input;
                 }
@@ -736,7 +742,9 @@ fn count_top_aggregate(plan: &Plan, input: NodeRef, keys: Slice) -> Option<(Node
     }
     let call = (output.column as usize).checked_sub(plan.expr_list(groups).len())?;
     let aggregate_call = *plan.expr_list(aggregates).get(call)?;
-    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(aggregate_call) else {
+    let Some(&AggregateExpr { name, args, distinct, filter }) =
+        plan.expr_as::<AggregateExpr>(aggregate_call)
+    else {
         return None;
     };
     let count_star = plan.string(name) == "count_star"
@@ -761,16 +769,22 @@ fn count_having_aggregate(
 ) -> Option<(NodeRef, usize, i64)> {
     let logical::Aggregate { index, groups, aggregates, .. } =
         (plan.node(input)).downcast_ref::<logical::Aggregate>().copied()?;
-    let Expr::Compare { op, left, right } = plan.expr(predicate) else { return None };
-    let Expr::Column(column) = plan.expr(left) else { return None };
-    let Expr::Constant(value) = plan.expr(right) else { return None };
+    let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(predicate) else {
+        return None;
+    };
+    let Some(&ColumnExpr { binding: column }) = plan.expr_as::<ColumnExpr>(left) else {
+        return None;
+    };
+    let Some(&ConstantExpr { value }) = plan.expr_as::<ConstantExpr>(right) else { return None };
     let Value::BigInt(value) = *plan.value(value) else { return None };
     if column.table != index {
         return None;
     }
     let call = (column.column as usize).checked_sub(plan.expr_list(groups).len())?;
     let aggregate = *plan.expr_list(aggregates).get(call)?;
-    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(aggregate) else {
+    let Some(&AggregateExpr { name, args, distinct, filter }) =
+        plan.expr_as::<AggregateExpr>(aggregate)
+    else {
         return None;
     };
     if plan.string(name) != "count_star"
@@ -802,9 +816,13 @@ fn total_having_aggregate(
 ) -> Option<(NodeRef, usize, i128)> {
     let logical::Aggregate { index, groups, aggregates, .. } =
         (plan.node(input)).downcast_ref::<logical::Aggregate>().copied()?;
-    let Expr::Compare { op, left, right } = plan.expr(predicate) else { return None };
-    let Expr::Column(column) = plan.expr(left) else { return None };
-    let Expr::Constant(value) = plan.expr(right) else { return None };
+    let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(predicate) else {
+        return None;
+    };
+    let Some(&ColumnExpr { binding: column }) = plan.expr_as::<ColumnExpr>(left) else {
+        return None;
+    };
+    let Some(&ConstantExpr { value }) = plan.expr_as::<ConstantExpr>(right) else { return None };
     if column.table != index {
         return None;
     }
@@ -839,7 +857,7 @@ fn mark_binding(plan: &Plan, right: NodeRef, kind: JoinKind) -> Option<usize> {
         .iter()
         .enumerate()
         .filter_map(|(position, &expr)| {
-            let Expr::Constant(value) = plan.expr(expr) else {
+            let Some(&ConstantExpr { value }) = plan.expr_as::<ConstantExpr>(expr) else {
                 return None;
             };
             (*plan.value(value) == Value::Boolean(true)).then_some(position)
@@ -883,17 +901,21 @@ fn native_host_groups(
         return Ok(None);
     };
     let [group] = plan.expr_list(groups) else { return Ok(None) };
-    let Expr::Function { name, args } = plan.expr(*group) else { return Ok(None) };
+    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(*group) else {
+        return Ok(None);
+    };
     if plan.string(name) != "regexp_replace" {
         return Ok(None);
     }
     let [subject, pattern, replacement] = plan.expr_list(args) else { return Ok(None) };
-    let Expr::Column(binding) = plan.expr(*subject) else { return Ok(None) };
+    let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(*subject) else {
+        return Ok(None);
+    };
     if binding.table != index {
         return Ok(None);
     }
-    let (Expr::Constant(pattern), Expr::Constant(replacement)) =
-        (plan.expr(*pattern), plan.expr(*replacement))
+    let (Some(&ConstantExpr { value: pattern }), Some(&ConstantExpr { value: replacement })) =
+        (plan.expr_as::<ConstantExpr>(*pattern), plan.expr_as::<ConstantExpr>(*replacement))
     else {
         return Ok(None);
     };
@@ -902,28 +924,31 @@ fn native_host_groups(
     {
         return Ok(None);
     }
-    let Expr::Compare { op: CompareOp::NotEqual, left, right } = plan.expr(predicate) else {
+    let Some(&CompareExpr { op: CompareOp::NotEqual, left, right }) =
+        plan.expr_as::<CompareExpr>(predicate)
+    else {
         return Ok(None);
     };
-    let filtered = match (plan.expr(left), plan.expr(right)) {
-        (Expr::Column(held), Expr::Constant(value))
-            if plan.value(value) == &Value::Varchar(String::new()) =>
-        {
-            held
-        }
-        (Expr::Constant(value), Expr::Column(held))
-            if plan.value(value) == &Value::Varchar(String::new()) =>
-        {
-            held
-        }
-        _ => return Ok(None),
+    let filtered = if let (Some(col), Some(val)) =
+        (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ConstantExpr>(right))
+        && plan.value(val.value) == &Value::Varchar(String::new())
+    {
+        col.binding
+    } else if let (Some(val), Some(col)) =
+        (plan.expr_as::<ConstantExpr>(left), plan.expr_as::<ColumnExpr>(right))
+        && plan.value(val.value) == &Value::Varchar(String::new())
+    {
+        col.binding
+    } else {
+        return Ok(None);
     };
     if filtered != binding {
         return Ok(None);
     }
     let [average, count, minimum_value] = plan.expr_list(aggregates) else { return Ok(None) };
     let check = |reference: &ExprRef, wanted: &str, argument: Option<ExprRef>| {
-        let Expr::Aggregate { name, args, distinct: false, filter: None } = plan.expr(*reference)
+        let Some(&AggregateExpr { name, args, distinct: false, filter: None }) =
+            plan.expr_as::<AggregateExpr>(*reference)
         else {
             return false;
         };
@@ -936,17 +961,21 @@ fn native_host_groups(
     if !check(count, "count_star", None) || !check(minimum_value, "min", Some(*subject)) {
         return Ok(None);
     }
-    let Expr::Aggregate { name, args, distinct: false, filter: None } = plan.expr(*average) else {
+    let Some(&AggregateExpr { name, args, distinct: false, filter: None }) =
+        plan.expr_as::<AggregateExpr>(*average)
+    else {
         return Ok(None);
     };
     if plan.string(name) != "avg" || plan.expr_list(args).len() != 1 {
         return Ok(None);
     }
     let mut length = plan.expr_list(args)[0];
-    if let Expr::Cast { input, try_cast: false } = plan.expr(length) {
+    if let Some(&CastExpr { input, try_cast: false }) = plan.expr_as::<CastExpr>(length) {
         length = input;
     }
-    let Expr::Function { name, args } = plan.expr(length) else { return Ok(None) };
+    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(length) else {
+        return Ok(None);
+    };
     if plan.string(name) != "strlen" || plan.expr_list(args) != [*subject] {
         return Ok(None);
     }
@@ -991,9 +1020,13 @@ fn native_value_frequencies(
         return Ok(None);
     };
     let [group] = plan.expr_list(groups) else { return Ok(None) };
-    let Expr::Column(binding) = plan.expr(*group) else { return Ok(None) };
+    let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(*group) else {
+        return Ok(None);
+    };
     let [aggregate] = plan.expr_list(aggregates) else { return Ok(None) };
-    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(*aggregate) else {
+    let Some(&AggregateExpr { name, args, distinct, filter }) =
+        plan.expr_as::<AggregateExpr>(*aggregate)
+    else {
         return Ok(None);
     };
     if top == 0
@@ -1046,8 +1079,12 @@ fn native_pair_frequencies(
         return Ok(None);
     };
     let [first_expr, second_expr] = plan.expr_list(groups) else { return Ok(None) };
-    let Expr::Column(first) = plan.expr(*first_expr) else { return Ok(None) };
-    let Expr::Column(second) = plan.expr(*second_expr) else { return Ok(None) };
+    let Some(&ColumnExpr { binding: first }) = plan.expr_as::<ColumnExpr>(*first_expr) else {
+        return Ok(None);
+    };
+    let Some(&ColumnExpr { binding: second }) = plan.expr_as::<ColumnExpr>(*second_expr) else {
+        return Ok(None);
+    };
     if first.table != index
         || second.table != index
         || plan.expr_type(*first_expr) != &LogicalType::BigInt
@@ -1056,7 +1093,9 @@ fn native_pair_frequencies(
         return Ok(None);
     }
     let [aggregate] = plan.expr_list(aggregates) else { return Ok(None) };
-    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(*aggregate) else {
+    let Some(&AggregateExpr { name, args, distinct, filter }) =
+        plan.expr_as::<AggregateExpr>(*aggregate)
+    else {
         return Ok(None);
     };
     if top == 0
@@ -1255,7 +1294,9 @@ fn native_coded_counts(
         return Ok(None);
     };
     let [aggregate] = plan.expr_list(aggregates) else { return Ok(None) };
-    let Expr::Aggregate { name, args, distinct, filter } = plan.expr(*aggregate) else {
+    let Some(&AggregateExpr { name, args, distinct, filter }) =
+        plan.expr_as::<AggregateExpr>(*aggregate)
+    else {
         return Ok(None);
     };
     let keys = plan.expr_list(groups);
@@ -1276,7 +1317,7 @@ fn native_coded_counts(
     }
     let mut found = None;
     for &key in keys {
-        if let Expr::Column(binding) = plan.expr(key)
+        if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(key)
             && binding.table == index
             && plan.expr_type(key) == &LogicalType::Varchar
             && let Some(&column) = stored.get(binding.column as usize)
@@ -1295,25 +1336,32 @@ fn native_coded_counts(
     let mut tests = Vec::new();
     let mut untested = false;
     if let Some(predicate) = predicate {
-        let conjuncts = match plan.expr(predicate) {
-            Expr::Conjunction { op: ConjunctionOp::And, children } => plan.expr_list(children),
+        let conjuncts = match plan.expr_as::<ConjunctionExpr>(predicate) {
+            Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) => plan.expr_list(children),
             _ => std::slice::from_ref(&predicate),
         };
         for &conjunct in conjuncts {
-            let Expr::Compare { op, left, right } = plan.expr(conjunct) else { continue };
+            let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(conjunct)
+            else {
+                continue;
+            };
             let keeps = match op {
                 CompareOp::Equal => true,
                 CompareOp::NotEqual => false,
                 _ => continue,
             };
-            let value = match (plan.expr(left), plan.expr(right)) {
-                (Expr::Column(held), Expr::Constant(value))
-                | (Expr::Constant(value), Expr::Column(held))
-                    if held == binding =>
-                {
-                    plan.value(value)
-                }
-                _ => continue,
+            let value = if let (Some(col), Some(val)) =
+                (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ConstantExpr>(right))
+                && col.binding == binding
+            {
+                plan.value(val.value)
+            } else if let (Some(val), Some(col)) =
+                (plan.expr_as::<ConstantExpr>(left), plan.expr_as::<ColumnExpr>(right))
+                && col.binding == binding
+            {
+                plan.value(val.value)
+            } else {
+                continue;
             };
             // Only a string is compared the way the filter will compare it.
             if !matches!(value, Value::Varchar(_)) {
@@ -1355,8 +1403,8 @@ fn native_coded_counts(
         &[left, right] if !untested => {
             let (other, first) =
                 if is_binding(plan, left, binding) { (right, false) } else { (left, true) };
-            match plan.expr(other) {
-                Expr::Column(beside)
+            match plan.expr_as::<ColumnExpr>(other) {
+                Some(&ColumnExpr { binding: beside })
                     if beside.table == index
                         && beside != binding
                         && matches!(
@@ -1388,7 +1436,7 @@ fn native_coded_counts(
 
 /// Whether `expr` is the column `binding` names.
 fn is_binding(plan: &Plan, expr: ExprRef, binding: ColumnBinding) -> bool {
-    matches!(plan.expr(expr), Expr::Column(held) if held == binding)
+    plan.expr_as::<ColumnExpr>(expr).is_some_and(|held| held.binding == binding)
 }
 
 /// The groups of [`native_coded_counts`] when the other key is a signed integer read beside the
@@ -1472,7 +1520,9 @@ impl<'a> Anchored<'a> {
             return Ok(None);
         };
         let [aggregate] = plan.expr_list(aggregates) else { return Ok(None) };
-        let Expr::Aggregate { name, args, distinct, filter } = plan.expr(*aggregate) else {
+        let Some(&AggregateExpr { name, args, distinct, filter }) =
+            plan.expr_as::<AggregateExpr>(*aggregate)
+        else {
             return Ok(None);
         };
         let keys = plan.expr_list(groups);
@@ -1492,7 +1542,7 @@ impl<'a> Anchored<'a> {
         }
         let mut anchored = None;
         for &key in keys {
-            if let Expr::Column(column) = plan.expr(key)
+            if let Some(&ColumnExpr { binding: column }) = plan.expr_as::<ColumnExpr>(key)
                 && column.table == index
                 && let Some(&at) = stored.get(column.column as usize)
                 && let Some(occurrences) = table.rows().frequency_occurrences(at)?
@@ -1623,7 +1673,9 @@ fn exact(
 ) -> Option<Exact> {
     let parent = match parent {
         Some((parent, key)) => {
-            let Expr::Column(key) = plan.expr(key) else { return None };
+            let Some(&ColumnExpr { binding: key }) = plan.expr_as::<ColumnExpr>(key) else {
+                return None;
+            };
             Some((parent, key))
         }
         None => None,
@@ -1882,7 +1934,10 @@ fn traced(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Option<ColumnBi
             {
                 let binding = if binding.table == index {
                     let at = *plan.expr_list(exprs).get(binding.column as usize)?;
-                    let Expr::Column(inner) = plan.expr(at) else { return None };
+                    let Some(&ColumnExpr { binding: inner }) = plan.expr_as::<ColumnExpr>(at)
+                    else {
+                        return None;
+                    };
                     inner
                 } else {
                     binding
@@ -1900,11 +1955,13 @@ fn traced(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Option<ColumnBi
 /// Anything else is `None`, including one equality between a column and something computed, because
 /// a link is indexed by a column and an expression over one is not that column.
 fn equated(plan: &Plan, condition: ExprRef) -> Option<[ColumnBinding; 2]> {
-    let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
+    let Some(&CompareExpr { op: CompareOp::Equal, left, right }) =
+        plan.expr_as::<CompareExpr>(condition)
+    else {
         return None;
     };
-    match (plan.expr(left), plan.expr(right)) {
-        (Expr::Column(left), Expr::Column(right)) => Some([left, right]),
+    match (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ColumnExpr>(right)) {
+        (Some(left), Some(right)) => Some([left.binding, right.binding]),
         _ => None,
     }
 }
@@ -1943,7 +2000,9 @@ fn grouped_column<'a>(
         return Ok(None);
     }
     let [group] = plan.expr_list(groups) else { return Ok(None) };
-    let Expr::Column(binding) = plan.expr(*group) else { return Ok(None) };
+    let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(*group) else {
+        return Ok(None);
+    };
     let Some((table, index, columns)) = whole_table(plan, catalog, input)? else {
         return Ok(None);
     };
@@ -2036,17 +2095,25 @@ fn certain_filter(plan: &Plan, catalog: &Catalog, node: NodeRef) -> Result<Optio
     let Some((table, index, columns)) = whole_table(plan, catalog, input)? else {
         return Ok(None);
     };
-    let Expr::Compare { op, left, right } = plan.expr(predicate) else { return Ok(None) };
+    let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(predicate) else {
+        return Ok(None);
+    };
     let differs = match op {
         CompareOp::Equal => false,
         CompareOp::NotEqual => true,
         _ => return Ok(None),
     };
     // Written either way round is the same question, since neither side depends on the other.
-    let (binding, constant) = match (plan.expr(left), plan.expr(right)) {
-        (Expr::Column(binding), Expr::Constant(value))
-        | (Expr::Constant(value), Expr::Column(binding)) => (binding, value),
-        _ => return Ok(None),
+    let (binding, constant) = if let (Some(col), Some(val)) =
+        (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ConstantExpr>(right))
+    {
+        (col.binding, val.value)
+    } else if let (Some(val), Some(col)) =
+        (plan.expr_as::<ConstantExpr>(left), plan.expr_as::<ColumnExpr>(right))
+    {
+        (col.binding, val.value)
+    } else {
+        return Ok(None);
     };
     let against = plan.value(constant).clone();
     // A null constant makes the comparison unknown for every row whatever the column holds, so the
@@ -2150,7 +2217,9 @@ fn stored_summary(
     let below = whole_table(plan, catalog, input)?;
     let mut values = Vec::with_capacity(plan.expr_list(aggregates).len());
     for &aggregate in plan.expr_list(aggregates) {
-        let Expr::Aggregate { name, args, distinct, filter: None } = plan.expr(aggregate) else {
+        let Some(&AggregateExpr { name, args, distinct, filter: None }) =
+            plan.expr_as::<AggregateExpr>(aggregate)
+        else {
             return Ok(None);
         };
         let call = plan.string(name);
@@ -2165,7 +2234,9 @@ fn stored_summary(
                 return Ok(None);
             }
             let [only] = args else { return Ok(None) };
-            let Expr::Column(binding) = plan.expr(*only) else { return Ok(None) };
+            let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(*only) else {
+                return Ok(None);
+            };
             let Some((table, index, columns)) = below else { return Ok(None) };
             let Some(column) = stored_column(plan, table, index, columns, binding) else {
                 return Ok(None);
@@ -2180,7 +2251,9 @@ fn stored_summary(
             continue;
         }
         let [only] = args else { return Ok(None) };
-        let Expr::Column(binding) = plan.expr(*only) else { return Ok(None) };
+        let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(*only) else {
+            return Ok(None);
+        };
         // Counting the one column a grouping produced is counting its distinct values, which is the
         // other half of how `COUNT(DISTINCT column)` is planned. The count drops the null group and
         // the distinct count never had it, so the two agree.
@@ -2243,7 +2316,7 @@ fn stored_summary(
 fn summary_schema(plan: &Plan, index: u32, aggregates: Slice) -> Result<Schema> {
     let mut fields = Vec::with_capacity(plan.expr_list(aggregates).len());
     for &reference in plan.expr_list(aggregates) {
-        let Expr::Aggregate { name, .. } = plan.expr(reference) else {
+        let Some(&AggregateExpr { name, .. }) = plan.expr_as::<AggregateExpr>(reference) else {
             return Err(Error::internal("an aggregate list holds something that is not a call"));
         };
         fields.push(Field::new(plan.string(name).to_string(), plan.expr_type(reference).clone()));
@@ -2266,9 +2339,12 @@ fn covering_grouped_distinct<'a>(
         return Ok(None);
     };
     let [group] = plan.expr_list(groups) else { return Ok(None) };
-    let Expr::Column(group_binding) = plan.expr(*group) else { return Ok(None) };
+    let Some(&ColumnExpr { binding: group_binding }) = plan.expr_as::<ColumnExpr>(*group) else {
+        return Ok(None);
+    };
     let [aggregate] = plan.expr_list(aggregates) else { return Ok(None) };
-    let Expr::Aggregate { name, args, distinct: true, filter: None } = plan.expr(*aggregate)
+    let Some(&AggregateExpr { name, args, distinct: true, filter: None }) =
+        plan.expr_as::<AggregateExpr>(*aggregate)
     else {
         return Ok(None);
     };
@@ -2276,7 +2352,9 @@ fn covering_grouped_distinct<'a>(
         return Ok(None);
     }
     let [argument] = plan.expr_list(args) else { return Ok(None) };
-    let Expr::Column(order_binding) = plan.expr(*argument) else { return Ok(None) };
+    let Some(&ColumnExpr { binding: order_binding }) = plan.expr_as::<ColumnExpr>(*argument) else {
+        return Ok(None);
+    };
     let (Some(group_column), Some(order_column)) = (
         stored_column(plan, table, index, columns, group_binding),
         stored_column(plan, table, index, columns, order_binding),
@@ -2498,7 +2576,7 @@ fn pragma_name(plan: &Plan, args: Slice) -> Result<String> {
     let [argument] = plan.expr_list(args) else {
         return Err(Error::internal("a pragma that resolved to more than one name"));
     };
-    let Expr::Constant(reference) = plan.expr(*argument) else {
+    let Some(&ConstantExpr { value: reference }) = plan.expr_as::<ConstantExpr>(*argument) else {
         return Err(Error::not_implemented(
             "pragma_storage_info() given a name that is not a constant",
         ));
@@ -2877,8 +2955,16 @@ impl<'a> Building<'a, '_> {
             _ => {
                 let time_zone = self.session.session_time_zone();
                 let plan_errors = self.session.semantics().plan_errors();
-                let series =
-                    Series::new(plan, index, name, args, time_zone, ordinality, plan_errors)?;
+                let series = Series::new(
+                    plan,
+                    index,
+                    name,
+                    args,
+                    columns,
+                    time_zone,
+                    ordinality,
+                    plan_errors,
+                )?;
                 let schema = series.schema().clone();
                 let counters = self.watch(reference, id, pipeline, "Series", Some(name));
                 Segment::new(Arc::new(Watched::new(series, counters)), schema)
@@ -3209,7 +3295,7 @@ fn marks_through(plan: &Plan, input: NodeRef, groups: Slice, aggregates: Slice) 
     let calls = plan.expr_list(aggregates);
     let plain = calls
         .iter()
-        .all(|&call| matches!(plan.expr(call), Expr::Aggregate { distinct: false, .. }));
+        .all(|&call| plan.expr_as::<AggregateExpr>(call).is_some_and(|agg| !agg.distinct));
     !keys.is_empty()
         && plain
         && !keys.iter().chain(calls).any(|&expr| brew_logical_planner::optimizer::volatile(plan, expr))
@@ -3225,7 +3311,7 @@ mod tests {
 
     use brew_catalog::Catalog;
     use brew_common::{Field, LogicalType, Value};
-    use brew_logical_planner::{CompareOp, Expr, Plan};
+    use brew_logical_planner::{CompareExpr, CompareOp, Plan};
     use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
     use super::{count_having_aggregate, count_top_aggregate, known_rows, native_pair_frequencies};
@@ -3469,11 +3555,13 @@ mod tests {
         else {
             panic!("the root is a Filter")
         };
-        let Expr::Compare { left, right, .. } = plan.expr(predicate) else {
+        let Some(&CompareExpr { left, right, .. }) = plan.expr_as::<CompareExpr>(predicate) else {
             panic!("the predicate is a comparison")
         };
-        let less =
-            plan.add_expr(Expr::Compare { op: CompareOp::Less, left, right }, LogicalType::Boolean);
+        let less = plan.add_expression(
+            CompareExpr { op: CompareOp::Less, left, right },
+            LogicalType::Boolean,
+        );
         assert!(count_having_aggregate(&plan, input, less).is_none());
     }
 }

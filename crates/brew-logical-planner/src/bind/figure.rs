@@ -62,40 +62,53 @@ fn figure(
     // `(x).a[1]` is named for the last field it selects, and a subscript alone for what it
     // subscripts.
     if let Some(field) = ast.indirection(expr) {
-        return match ast.expr(expr) {
-            _ if field != NONE => Some((ast.string(field).to_owned(), 2)),
-            ast::Expr::Function { args, .. } => {
-                figure(ast, ast.expr_list(args).first().copied().unwrap_or(NONE), column)
-            }
-            _ => None,
-        };
+        if field != NONE {
+            return Some((ast.string(field).to_owned(), 2));
+        }
+        if let Some(&ast::FunctionExpr { args, .. }) = ast.expr_as::<ast::FunctionExpr>(expr) {
+            return figure(ast, ast.expr_list(args).first().copied().unwrap_or(NONE), column);
+        }
+        return None;
     }
-    match ast.expr(expr) {
-        ast::Expr::Column { .. } | ast::Expr::Positional { .. } => {
-            column(expr).map(|name| (name, 2))
-        }
-        ast::Expr::Function { name, .. } | ast::Expr::Window { name, .. } => {
-            let last = ast.name(name).last().unwrap_or_default().to_ascii_lowercase();
-            // `TRIM(x)` is a call of `btrim` in PostgreSQL.
-            let last = if last == "trim" { "btrim".to_owned() } else { last };
-            Some((last, 2))
-        }
-        ast::Expr::Cast { operand, ty, .. } => match figure(ast, operand, column) {
+    let node = ast.expression(expr);
+    if node.is::<ast::ColumnExpr>() || node.is::<ast::PositionalExpr>() {
+        column(expr).map(|name| (name, 2))
+    } else if let Some(&ast::FunctionExpr { name, .. }) = node.downcast_ref::<ast::FunctionExpr>() {
+        let last = ast.name(name).last().unwrap_or_default().to_ascii_lowercase();
+        let last = if last == "trim" { "btrim".to_owned() } else { last };
+        Some((last, 2))
+    } else if let Some(&ast::WindowExpr { name, .. }) = node.downcast_ref::<ast::WindowExpr>() {
+        let last = ast.name(name).last().unwrap_or_default().to_ascii_lowercase();
+        let last = if last == "trim" { "btrim".to_owned() } else { last };
+        Some((last, 2))
+    } else if let Some(&ast::CastExpr { operand, ty, .. }) = node.downcast_ref::<ast::CastExpr>() {
+        match figure(ast, operand, column) {
             Some((name, strength)) if strength > 1 => Some((name, strength)),
             _ => Some((type_name(ast.string(ty)), 1)),
-        },
-        ast::Expr::Binary { op: BinaryOp::Collate, left, .. } => figure(ast, left, column),
-        ast::Expr::Case { otherwise, .. } => match figure(ast, otherwise, column) {
+        }
+    } else if let Some(&ast::BinaryExpr { op: BinaryOp::Collate, left, .. }) =
+        node.downcast_ref::<ast::BinaryExpr>()
+    {
+        figure(ast, left, column)
+    } else if let Some(&ast::CaseExpr { otherwise, .. }) = node.downcast_ref::<ast::CaseExpr>() {
+        match figure(ast, otherwise, column) {
             Some((name, strength)) if strength > 1 => Some((name, strength)),
             _ => Some(("case".to_owned(), 1)),
-        },
-        ast::Expr::Exists { .. } => Some(("exists".to_owned(), 2)),
-        ast::Expr::Subquery { array: true, .. } | ast::Expr::List { .. } => {
-            Some(("array".to_owned(), 2))
         }
-        ast::Expr::Subquery { query, array: false } => Some((first_name(ast, query), 2)),
-        ast::Expr::Row { .. } => Some(("row".to_owned(), 2)),
-        _ => None,
+    } else if node.is::<ast::ExistsExpr>() {
+        Some(("exists".to_owned(), 2))
+    } else if node.is::<ast::ListExpr>()
+        || matches!(node.downcast_ref::<ast::SubqueryExpr>(), Some(&ast::SubqueryExpr { array: true, .. }))
+    {
+        Some(("array".to_owned(), 2))
+    } else if let Some(&ast::SubqueryExpr { query, array: false }) =
+        node.downcast_ref::<ast::SubqueryExpr>()
+    {
+        Some((first_name(ast, query), 2))
+    } else if node.is::<ast::RowExpr>() {
+        Some(("row".to_owned(), 2))
+    } else {
+        None
     }
 }
 
@@ -176,9 +189,9 @@ fn first_name(ast: &Ast, query: ast::QueryRef) -> String {
             }
             // The subquery is not bound here, so a column takes the last part of its name as
             // written.
-            let column = |column| match ast.expr(column) {
-                ast::Expr::Column { name } => ast.name(name).last().map(str::to_owned),
-                _ => None,
+            let column = |column| {
+                ast.expr_as::<ast::ColumnExpr>(column)
+                    .and_then(|col| ast.name(col.name).last().map(str::to_owned))
             };
             figure(ast, target.expr, &column).map_or_else(|| NO_NAME.to_owned(), |(name, _)| name)
         }

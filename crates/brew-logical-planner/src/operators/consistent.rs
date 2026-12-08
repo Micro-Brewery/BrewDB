@@ -32,6 +32,9 @@ pub struct Consistent {
 }
 
 impl LogicalOperator for Consistent {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_consistent(self);
+    }
     fn keyword(&self) -> &'static str {
         "Consistent"
     }

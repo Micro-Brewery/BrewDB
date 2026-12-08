@@ -18,6 +18,9 @@ pub struct TableFetch {
 }
 
 impl LogicalOperator for TableFetch {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_table_fetch(self);
+    }
     fn keyword(&self) -> &'static str {
         "TableFetch"
     }

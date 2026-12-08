@@ -61,7 +61,10 @@
 
 use brew_common::{LogicalType, Result, Value};
 use crate::plan as logical;
-use crate::plan::{ColumnBinding, Expr, ExprRef, NodeRef, Plan};
+use crate::plan::{
+    AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, ConstantExpr, ExprRef, FunctionExpr,
+    NodeRef, Plan,
+};
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::{fromkey, walk};
@@ -136,7 +139,7 @@ fn asked_once(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
         plan.add_node(logical::Aggregate { input, index: staged, groups, aggregates: built });
     let column = |plan: &mut Plan, at: usize, ty: LogicalType| {
         let at = u32::try_from(at).expect("an aggregate with this many expressions cannot bind");
-        plan.add_expr(Expr::Column(ColumnBinding::new(staged, at)), ty)
+        plan.add_expression(ColumnExpr::new(ColumnBinding::new(staged, at)), ty)
     };
     let mut projected = Vec::with_capacity(keys.len() + calls.len());
     for (position, &key) in keys.iter().enumerate() {
@@ -156,8 +159,11 @@ fn asked_once(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
 
 /// Whether `call` is an aggregate with no `FILTER` whose arguments are all columns.
 fn columns_only(plan: &Plan, call: ExprRef) -> bool {
-    let Expr::Aggregate { args, filter: None, .. } = plan.expr(call) else { return false };
-    plan.expr_list(args).iter().all(|&arg| matches!(plan.expr(arg), Expr::Column(_)))
+    let Some(&AggregateExpr { args, filter: None, .. }) = plan.expr_as::<AggregateExpr>(call)
+    else {
+        return false;
+    };
+    plan.expr_list(args).iter().all(|&arg| plan.is_expr::<ColumnExpr>(arg))
 }
 
 /// What one of the aggregate's calls becomes.
@@ -247,7 +253,7 @@ fn split(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
 
     let column = |plan: &mut Plan, at: usize, ty: LogicalType| {
         let at = u32::try_from(at).expect("an aggregate with this many expressions cannot bind");
-        plan.add_expr(Expr::Column(ColumnBinding::new(staged, at)), ty)
+        plan.add_expression(ColumnExpr::new(ColumnBinding::new(staged, at)), ty)
     };
     let mut projected = Vec::with_capacity(keys.len() + calls.len());
     for (at, &key) in keys.iter().enumerate() {
@@ -265,14 +271,14 @@ fn split(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
                 let count = column(plan, keys.len() + count, LogicalType::BigInt);
                 let name = plan.intern("__brew_mean");
                 let args = plan.add_expr_list(&[total, count]);
-                plan.add_expr_at(Expr::Function { name, args }, ty, span)
+                plan.add_expression_at(FunctionExpr { name, args }, ty, span)
             }
             Answer::Shifted { total, count, by } => {
                 let total = column(plan, keys.len() + total, LogicalType::HugeInt);
                 let count = column(plan, keys.len() + count, LogicalType::BigInt);
                 let count = fromkey::cast(plan, count, &LogicalType::HugeInt, span);
                 let by = plan.add_value(Value::HugeInt(by));
-                let by = plan.add_expr_at(Expr::Constant(by), LogicalType::HugeInt, span);
+                let by = plan.add_expression_at(ConstantExpr::new(by), LogicalType::HugeInt, span);
                 let moved = fromkey::scalar(plan, "*", &[by, count], span)?;
                 let sum = fromkey::scalar(plan, "+", &[total, moved], span)?;
                 if plan.expr_type(sum) != &ty {
@@ -326,7 +332,7 @@ fn shifted(plan: &Plan, call: ExprRef) -> Option<(ExprRef, i128)> {
         return None;
     }
     let arg = plain(plan, call, "sum")?;
-    let Expr::Function { name, args } = plan.expr(arg) else { return None };
+    let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(arg)?;
     let [left, right] = *plan.expr_list(args) else { return None };
     let (base, by) = match (plan.string(name), constant(plan, left), constant(plan, right)) {
         ("+", None, Some(by)) => (left, by),
@@ -341,13 +347,13 @@ fn shifted(plan: &Plan, call: ExprRef) -> Option<(ExprRef, i128)> {
 
 /// The value of an integer constant that is not null.
 fn constant(plan: &Plan, expr: ExprRef) -> Option<i128> {
-    let Expr::Constant(value) = plan.expr(expr) else { return None };
+    let &ConstantExpr { value } = plan.expr_as::<ConstantExpr>(expr)?;
     plan.value(value).as_i64().map(i128::from)
 }
 
 /// `expr` with every cast that takes a signed integer to a wider one taken off the top of it.
 fn widened(plan: &Plan, mut expr: ExprRef) -> ExprRef {
-    while let Expr::Cast { input, try_cast: false } = plan.expr(expr) {
+    while let Some(&CastExpr { input, try_cast: false }) = plan.expr_as::<CastExpr>(expr) {
         match (rank(plan.expr_type(input)), rank(plan.expr_type(expr))) {
             (Some(from), Some(to)) if from <= to => expr = input,
             _ => break,
@@ -400,9 +406,8 @@ fn summed(plan: &Plan, call: ExprRef, arg: ExprRef) -> bool {
 
 /// The one argument of a call to `name` with no `DISTINCT` and no `FILTER`.
 fn plain(plan: &Plan, call: ExprRef, name: &str) -> Option<ExprRef> {
-    let Expr::Aggregate { name: called, args, distinct, filter } = plan.expr(call) else {
-        return None;
-    };
+    let &AggregateExpr { name: called, args, distinct, filter } =
+        plan.expr_as::<AggregateExpr>(call)?;
     let [arg] = plan.expr_list(args) else { return None };
     (!distinct && filter.is_none() && plan.string(called) == name).then_some(*arg)
 }
@@ -411,7 +416,7 @@ fn plain(plan: &Plan, call: ExprRef, name: &str) -> Option<ExprRef> {
 fn aggregate(plan: &mut Plan, name: &str, arg: ExprRef, ty: LogicalType) -> ExprRef {
     let name = plan.intern(name);
     let args = plan.add_expr_list(&[arg]);
-    plan.add_expr(Expr::Aggregate { name, args, distinct: false, filter: None }, ty)
+    plan.add_expression(AggregateExpr { name, args, distinct: false, filter: None }, ty)
 }
 
 #[cfg(test)]

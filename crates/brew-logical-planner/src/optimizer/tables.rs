@@ -16,7 +16,7 @@
 use crate::plan as logical;
 use std::collections::HashMap;
 
-use crate::plan::{Expr, ExprRef, NodeRef, Plan};
+use crate::plan::{ColumnExpr, ExprRef, InputExpr, NodeRef, Plan};
 
 /// A set of table indices.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -124,60 +124,20 @@ impl Tables {
         if let Some(known) = self.known.get(&expr) {
             return known.clone();
         }
+        assert!(
+            !plan.is_expr::<InputExpr>(expr),
+            "physical input slots cannot enter logical optimization"
+        );
         let mut set = TableSet::new();
-        match plan.expr(expr) {
-            Expr::Input(_) => {
-                unreachable!("physical input slots cannot enter logical optimization")
-            }
-            Expr::Column(binding) => set.insert(binding.table),
-            // A parameter's table is the lambda's and no operator produces it.
-            Expr::Constant(_) | Expr::LambdaParam(_) => {}
-            Expr::Cast { input, .. } | Expr::Lambda { body: input, .. } => {
-                set.extend(&self.of(plan, input));
-            }
-            Expr::Compare { left, right, .. } => {
-                set.extend(&self.of(plan, left));
-                set.extend(&self.of(plan, right));
-            }
-            Expr::Conjunction { children, .. } | Expr::Function { args: children, .. } => {
-                for child in plan.expr_list(children).to_vec() {
-                    set.extend(&self.of(plan, child));
-                }
-            }
-            Expr::Aggregate { args, filter, .. } => {
-                for arg in plan.expr_list(args).to_vec() {
-                    set.extend(&self.of(plan, arg));
-                }
-                if let Some(inner) = filter {
-                    set.extend(&self.of(plan, inner));
-                }
-            }
-            Expr::Window { args, filter, order, .. } => {
-                for arg in plan.expr_list(args).to_vec() {
-                    set.extend(&self.of(plan, arg));
-                }
-                if let Some(inner) = filter {
-                    set.extend(&self.of(plan, inner));
-                }
-                for key in plan.sort_key_list(order).to_vec() {
-                    set.extend(&self.of(plan, key.expr));
-                }
-            }
-            Expr::Case { arms, otherwise } => {
-                for arm in plan.arm_list(arms).to_vec() {
-                    set.extend(&self.of(plan, arm.when));
-                    set.extend(&self.of(plan, arm.then));
-                }
-                if let Some(inner) = otherwise {
-                    set.extend(&self.of(plan, inner));
-                }
-            }
-            Expr::Extension(_) => {
-                let mut children = Vec::new();
-                plan.for_each_operand(expr, &mut |child| children.push(child));
-                for child in children {
-                    set.extend(&self.of(plan, child));
-                }
+        if let Some(column) = plan.expr_as::<ColumnExpr>(expr) {
+            set.insert(column.binding.table);
+        } else {
+            // A parameter's table is the lambda's and no operator produces it, and it has no
+            // operands, so walking direct operands handles every built-in and custom expression.
+            let mut children = Vec::new();
+            plan.for_each_operand(expr, &mut |child| children.push(child));
+            for child in children {
+                set.extend(&self.of(plan, child));
             }
         }
         self.known.insert(expr, set.clone());

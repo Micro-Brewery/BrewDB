@@ -95,7 +95,10 @@
 
 use brew_common::{LogicalType, Result, Span, Value};
 use crate::plan as logical;
-use crate::plan::{Arm, ColumnBinding, CompareOp, Expr, ExprRef, NodeRef, Plan, Slice};
+use crate::plan::{
+    AggregateExpr, Arm, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp,
+    ConstantExpr, ExprRef, FunctionExpr, NodeRef, Plan, Slice,
+};
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::walk;
@@ -145,9 +148,7 @@ pub(crate) fn collapse(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     }
     let mut read = keys.clone();
     for &call in &calls {
-        let Expr::Aggregate { name, args, distinct, filter } = plan.expr(call) else {
-            return None;
-        };
+        let &AggregateExpr { name, args, distinct, filter } = plan.expr_as::<AggregateExpr>(call)?;
         if distinct || filter.is_some() || !ANSWERABLE.contains(&plan.string(name)) {
             return None;
         }
@@ -171,17 +172,20 @@ pub(crate) fn collapse(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     let below = walk::fresh_index(plan);
     let span = plan.expr_span(reference);
     let ty = plan.expr_type(reference).clone();
-    let key = plan.add_expr_at(Expr::Column(source), ty.clone(), span);
+    let key = plan.add_expression_at(ColumnExpr::new(source), ty.clone(), span);
     let groups = plan.add_expr_list(&[key]);
     let counted = plan.intern("count_star");
     let weight =
-        Expr::Aggregate { name: counted, args: Slice::EMPTY, distinct: false, filter: None };
-    let weight = plan.add_expr_at(weight, LogicalType::BigInt, span);
+        AggregateExpr { name: counted, args: Slice::EMPTY, distinct: false, filter: None };
+    let weight = plan.add_expression_at(weight, LogicalType::BigInt, span);
     let aggregates = plan.add_expr_list(&[weight]);
     let counting = plan.add_node(logical::Aggregate { input, index: below, groups, aggregates });
-    let value = plan.add_expr_at(Expr::Column(ColumnBinding::new(below, 0)), ty, span);
-    let count =
-        plan.add_expr_at(Expr::Column(ColumnBinding::new(below, 1)), LogicalType::BigInt, span);
+    let value = plan.add_expression_at(ColumnExpr::new(ColumnBinding::new(below, 0)), ty, span);
+    let count = plan.add_expression_at(
+        ColumnExpr::new(ColumnBinding::new(below, 1)),
+        LogicalType::BigInt,
+        span,
+    );
 
     let outputs = answers(plan, &keys, &calls, source, value, count)?;
     let names: Vec<_> =
@@ -210,7 +214,7 @@ fn answers(
         outputs.push(key);
     }
     for &call in calls {
-        let Expr::Aggregate { name, args, .. } = plan.expr(call) else { return None };
+        let &AggregateExpr { name, args, .. } = plan.expr_as::<AggregateExpr>(call)?;
         let name = plan.string(name).to_owned();
         let want = plan.expr_type(call).clone();
         let span = plan.expr_span(call);
@@ -258,7 +262,7 @@ fn source_column(plan: &Plan, exprs: &[ExprRef]) -> Option<(ColumnBinding, ExprR
 
 /// Whether the expression is a bare reference to the column the aggregate groups on.
 fn holds(plan: &Plan, expr: ExprRef, source: ColumnBinding) -> bool {
-    matches!(plan.expr(expr), Expr::Column(binding) if binding == source)
+    plan.expr_as::<ColumnExpr>(expr) == Some(&ColumnExpr::new(source))
 }
 
 /// Whether the expression reads no column at all, and so has one value for the whole query.
@@ -270,7 +274,7 @@ fn reads_nothing(plan: &Plan, expr: ExprRef) -> bool {
 
 /// Whether the call is `COUNT(*)`.
 fn counts_rows(plan: &Plan, call: ExprRef) -> bool {
-    matches!(plan.expr(call), Expr::Aggregate { name, .. } if plan.string(name) == "count_star")
+    plan.expr_as::<AggregateExpr>(call).is_some_and(|agg| plan.string(agg.name) == "count_star")
 }
 
 /// `expr` with every reference to `source` replaced by `value`.
@@ -278,7 +282,7 @@ fn counts_rows(plan: &Plan, call: ExprRef) -> bool {
 /// The walk stops at a column rather than going through it, because what goes in its place is
 /// already written against the operator below.
 fn replace(plan: &mut Plan, expr: ExprRef, source: ColumnBinding, value: ExprRef) -> ExprRef {
-    if let Expr::Column(binding) = plan.expr(expr) {
+    if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(expr) {
         return if binding == source { value } else { expr };
     }
     walk::rebuild(plan, expr, &mut |plan, inner| replace(plan, inner, source, value))
@@ -303,13 +307,13 @@ fn weighted(plan: &mut Plan, each: ExprRef, weight: ExprRef, span: Span) -> Opti
 fn counted(plan: &mut Plan, each: ExprRef, weight: ExprRef, span: Span) -> ExprRef {
     let ty = plan.expr_type(each).clone();
     let null = plan.add_value(Value::Null);
-    let null = plan.add_expr_at(Expr::Constant(null), ty, span);
-    let present = Expr::Compare { op: CompareOp::DistinctFrom, left: each, right: null };
-    let present = plan.add_expr_at(present, LogicalType::Boolean, span);
+    let null = plan.add_expression_at(ConstantExpr::new(null), ty, span);
+    let present = CompareExpr { op: CompareOp::DistinctFrom, left: each, right: null };
+    let present = plan.add_expression_at(present, LogicalType::Boolean, span);
     let zero = plan.add_value(Value::BigInt(0));
-    let zero = plan.add_expr_at(Expr::Constant(zero), LogicalType::BigInt, span);
+    let zero = plan.add_expression_at(ConstantExpr::new(zero), LogicalType::BigInt, span);
     let arms = plan.add_arms(&[Arm { when: present, then: weight }]);
-    plan.add_expr_at(Expr::Case { arms, otherwise: Some(zero) }, LogicalType::BigInt, span)
+    plan.add_expression_at(CaseExpr { arms, otherwise: Some(zero) }, LogicalType::BigInt, span)
 }
 
 /// `total` over `seen` as a `DOUBLE`, which is how `brew-kernels` finishes an exact mean.
@@ -335,7 +339,7 @@ pub(crate) fn scalar(plan: &mut Plan, name: &str, args: &[ExprRef], span: Span) 
     }
     let name = plan.intern(resolved.name);
     let args = plan.add_expr_list(&cast_to);
-    Some(plan.add_expr_at(Expr::Function { name, args }, resolved.returns, span))
+    Some(plan.add_expression_at(FunctionExpr { name, args }, resolved.returns, span))
 }
 
 /// `expr` as `to`, which is `expr` itself when it is already that type.
@@ -343,7 +347,7 @@ pub(crate) fn cast(plan: &mut Plan, expr: ExprRef, to: &LogicalType, span: Span)
     if plan.expr_type(expr) == to {
         return expr;
     }
-    plan.add_expr_at(Expr::Cast { input: expr, try_cast: false }, to.clone(), span)
+    plan.add_expression_at(CastExpr { input: expr, try_cast: false }, to.clone(), span)
 }
 
 #[cfg(test)]

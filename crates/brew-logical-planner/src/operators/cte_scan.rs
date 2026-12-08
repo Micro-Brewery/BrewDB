@@ -23,6 +23,9 @@ pub struct CteScan {
 }
 
 impl LogicalOperator for CteScan {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_cte_scan(self);
+    }
     fn keyword(&self) -> &'static str {
         "CteScan"
     }

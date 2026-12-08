@@ -7,7 +7,7 @@
 //! and as a `BIGINT` position that counts from one.
 //!
 //! The parameters are bound as the columns of a table index of their own, which is what the pin
-//! does too, and a body reads them with [`Expr::LambdaParam`]. Everything else in the body is bound
+//! does too, and a body reads them with [`LambdaParamExpr`]. Everything else in the body is bound
 //! the ordinary way against the scope the call was written in, so an outer column is captured and
 //! is one value per row, while the parameters are one value per element. An aggregate or a window
 //! in the body is computed over the rows, and its arguments are bound with the parameters hidden,
@@ -17,7 +17,7 @@
 use brew_common::{Error, LogicalType, Result};
 use brew_parser::Ast;
 use brew_parser::ast::{self, BinaryOp};
-use crate::plan::{ColumnBinding, Expr, ExprRef};
+use crate::plan::{ColumnBinding, ExprRef, FunctionExpr, LambdaExpr, LambdaParamExpr};
 
 use crate::bind::binder::Binder;
 use crate::bind::scope::Scope;
@@ -51,19 +51,26 @@ pub(crate) struct Frame {
 /// decides the arrow is not the JSON operator. Anything else on the left of an arrow is the JSON
 /// operator and is bound as one.
 fn arrow_lambda(ast: &Ast, arg: ast::ExprRef) -> bool {
-    let bare = |expr: ast::ExprRef| matches!(ast.expr(expr), ast::Expr::Column { name } if ast.name(name).count() == 1);
-    match ast.expr(arg) {
-        ast::Expr::Binary { op: BinaryOp::Arrow, left, .. } => match ast.expr(left) {
-            ast::Expr::Row { items } => ast.expr_list(items).iter().all(|&item| bare(item)),
-            _ => bare(left),
-        },
-        _ => false,
+    let bare = |expr: ast::ExprRef| {
+        ast.expr_as::<ast::ColumnExpr>(expr)
+            .is_some_and(|col| ast.name(col.name).count() == 1)
+    };
+    if let Some(&ast::BinaryExpr { op: BinaryOp::Arrow, left, .. }) =
+        ast.expr_as::<ast::BinaryExpr>(arg)
+    {
+        if let Some(&ast::RowExpr { items }) = ast.expr_as::<ast::RowExpr>(left) {
+            ast.expr_list(items).iter().all(|&item| bare(item))
+        } else {
+            bare(left)
+        }
+    } else {
+        false
     }
 }
 
 /// Whether an argument is a lambda in either spelling.
 fn any_lambda(ast: &Ast, arg: ast::ExprRef) -> bool {
-    matches!(ast.expr(arg), ast::Expr::Lambda { .. }) || arrow_lambda(ast, arg)
+    ast.is_expr::<ast::LambdaExpr>(arg) || arrow_lambda(ast, arg)
 }
 
 impl Binder<'_> {
@@ -75,7 +82,10 @@ impl Binder<'_> {
     fn lambda_argument(&self, ast: &Ast, arg: ast::ExprRef) -> bool {
         any_lambda(ast, arg)
             || (self.semantics.single_arrow_lambdas()
-                && matches!(ast.expr(arg), ast::Expr::Binary { op: BinaryOp::Arrow, .. }))
+                && matches!(
+                    ast.expr_as::<ast::BinaryExpr>(arg),
+                    Some(&ast::BinaryExpr { op: BinaryOp::Arrow, .. })
+                ))
     }
 
     /// Refuses a lambda written with the arrow unless `lambda_syntax` allows it.
@@ -105,7 +115,7 @@ impl Binder<'_> {
             let at = frame.names.iter().position(|name| brew_catalog::same_name(name, word))?;
             Some((ColumnBinding::new(frame.table, at as u32), frame.types[at].clone()))
         })?;
-        Some(self.add_expr(Expr::LambdaParam(binding), ty))
+        Some(self.add_expression(LambdaParamExpr::new(binding), ty))
     }
 
     /// Binds a call to `list_transform`, `list_filter`, `list_reduce` or `invoke`, by any of their
@@ -188,13 +198,13 @@ impl Binder<'_> {
             (body, returns, None)
         };
         let body_type = self.plan().expr_type(body).clone();
-        let lambda = self.add_expr(Expr::Lambda { table, params, body }, body_type);
+        let lambda = self.add_expression(LambdaExpr { table, params, body }, body_type);
         let args = match initial {
             Some(initial) => self.plan_mut().add_expr_list(&[list, lambda, initial]),
             None => self.plan_mut().add_expr_list(&[list, lambda]),
         };
         let name = self.plan_mut().intern(recorded);
-        Ok(self.add_expr(Expr::Function { name, args }, returns))
+        Ok(self.add_expression(FunctionExpr { name, args }, returns))
     }
 
     /// Binds a call to `invoke`, which runs its lambda once per row over the arguments after it.
@@ -255,11 +265,11 @@ impl Binder<'_> {
         let body = self.bind_lambda_body(ast, body, scope, table, &names, types)?;
         self.arrow_allowed(arrow)?;
         let returns = self.plan().expr_type(body).clone();
-        let lambda = self.add_expr(Expr::Lambda { table, params, body }, returns.clone());
+        let lambda = self.add_expression(LambdaExpr { table, params, body }, returns.clone());
         args.insert(0, lambda);
         let args = self.plan_mut().add_expr_list(&args);
         let name = self.plan_mut().intern(INVOKE);
-        Ok(self.add_expr(Expr::Function { name, args }, returns))
+        Ok(self.add_expression(FunctionExpr { name, args }, returns))
     }
 
     /// Binds a lambda's body with its parameters in scope as `types`.
@@ -393,30 +403,31 @@ impl Binder<'_> {
 /// a repeated name is the error that table raises, in its words. Whether the arrow is allowed at
 /// all is the caller's to say, once the body has bound.
 fn lambda_parts(ast: &Ast, lambda: ast::ExprRef) -> Result<(Vec<String>, ast::ExprRef, bool)> {
-    let (names, body, arrow) = match ast.expr(lambda) {
-        ast::Expr::Lambda { params, body } => {
-            (ast.name(params).map(str::to_string).collect::<Vec<_>>(), body, false)
-        }
-        ast::Expr::Binary { op: BinaryOp::Arrow, left, right } if arrow_lambda(ast, lambda) => {
-            let items = match ast.expr(left) {
-                ast::Expr::Row { items } => ast.expr_list(items).to_vec(),
-                _ => vec![left],
-            };
-            let names = items
-                .iter()
-                .filter_map(|&item| match ast.expr(item) {
-                    ast::Expr::Column { name } => ast.name(name).next().map(str::to_string),
-                    _ => None,
-                })
-                .collect();
-            (names, right, true)
-        }
-        _ => {
-            return Err(Error::binder(
-                "Invalid lambda parameters! Parameters must be unqualified comma-separated names \
-                 like x or (x, y).",
-            ));
-        }
+    let (names, body, arrow) = if let Some(&ast::LambdaExpr { params, body }) =
+        ast.expr_as::<ast::LambdaExpr>(lambda)
+    {
+        (ast.name(params).map(str::to_string).collect::<Vec<_>>(), body, false)
+    } else if let Some(&ast::BinaryExpr { op: BinaryOp::Arrow, left, right }) =
+        ast.expr_as::<ast::BinaryExpr>(lambda)
+        && arrow_lambda(ast, lambda)
+    {
+        let items = match ast.expr_as::<ast::RowExpr>(left) {
+            Some(&ast::RowExpr { items }) => ast.expr_list(items).to_vec(),
+            None => vec![left],
+        };
+        let names = items
+            .iter()
+            .filter_map(|&item| {
+                ast.expr_as::<ast::ColumnExpr>(item)
+                    .and_then(|col| ast.name(col.name).next().map(str::to_string))
+            })
+            .collect();
+        (names, right, true)
+    } else {
+        return Err(Error::binder(
+            "Invalid lambda parameters! Parameters must be unqualified comma-separated names \
+             like x or (x, y).",
+        ));
     };
     for (at, name) in names.iter().enumerate() {
         if names[..at].iter().any(|earlier| brew_catalog::same_name(earlier, name)) {

@@ -52,7 +52,7 @@
 use brew_common::Result;
 use brew_common::rules::Rule;
 use crate::plan as logical;
-use crate::plan::{Expr, JoinKind, NodeRef, Plan, SortKey};
+use crate::plan::{ColumnExpr, JoinKind, NodeRef, Plan, SortKey};
 
 use crate::optimizer::eliminate::{equated_pair, indices, verified};
 use crate::optimizer::pass::{Context, Pass};
@@ -172,9 +172,7 @@ fn forwarded(
 ) -> Option<Vec<SortKey>> {
     let mut below = Vec::with_capacity(keys.len());
     for key in keys {
-        let Expr::Column(binding) = plan.expr(key.expr) else {
-            return None;
-        };
+        let binding = plan.expr_as::<ColumnExpr>(key.expr)?.binding;
         if binding.table != index {
             return None;
         }

@@ -58,7 +58,11 @@
 //! join is not a shape worth the arms until something measures it.
 
 use brew_common::Value;
-use crate::plan::{CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, Plan, Slice};
+use crate::plan::{
+    AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, CompareOp,
+    ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr,
+    JoinKind, LambdaExpr, LambdaParamExpr, Plan, Slice, WindowExpr,
+};
 
 use crate::optimizer::tables::TableSet;
 
@@ -147,58 +151,82 @@ fn rejects(plan: &Plan, expr: ExprRef, nulled: &TableSet) -> bool {
 
 /// What `expr` evaluates to when every column binding into `nulled` is null.
 fn known(plan: &Plan, expr: ExprRef, nulled: &TableSet) -> Known {
-    match plan.expr(expr) {
-        Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
-        Expr::Column(binding) => {
-            if nulled.contains(binding.table) {
+    struct Visitor<'a> {
+        plan: &'a Plan,
+        expr: ExprRef,
+        nulled: &'a TableSet,
+        result: Known,
+    }
+    impl BoundExprVisitor for Visitor<'_> {
+        fn visit_input(&mut self, _: &InputExpr) {
+            unreachable!("physical input slots cannot enter logical optimization");
+        }
+        fn visit_column(&mut self, expr: &ColumnExpr) {
+            self.result = if self.nulled.contains(expr.binding.table) {
                 Known::Null
             } else {
                 Known::Unknown
-            }
+            };
         }
-        Expr::Constant(value) => match plan.value(value) {
-            Value::Null => Known::Null,
-            Value::Boolean(true) => Known::True,
-            Value::Boolean(false) => Known::False,
-            _ => Known::Present,
-        },
+        fn visit_constant(&mut self, expr: &ConstantExpr) {
+            self.result = match self.plan.value(expr.value) {
+                Value::Null => Known::Null,
+                Value::Boolean(true) => Known::True,
+                Value::Boolean(false) => Known::False,
+                _ => Known::Present,
+            };
+        }
         // A cast of null is null whether or not it is a try cast, and a cast of anything else is a
         // value this has nothing to say about.
-        Expr::Cast { input, .. } => match known(plan, input, nulled) {
-            Known::Null => Known::Null,
-            _ => Known::Unknown,
-        },
-        Expr::Compare { op, left, right } => {
-            compare(op, known(plan, left, nulled), known(plan, right, nulled))
+        fn visit_cast(&mut self, expr: &CastExpr) {
+            self.result = match known(self.plan, expr.input, self.nulled) {
+                Known::Null => Known::Null,
+                _ => Known::Unknown,
+            };
         }
-        Expr::Conjunction { op, children } => {
-            let parts: Vec<Known> =
-                plan.expr_list(children).iter().map(|&part| known(plan, part, nulled)).collect();
-            match op {
+        fn visit_compare(&mut self, expr: &CompareExpr) {
+            self.result = compare(
+                expr.op,
+                known(self.plan, expr.left, self.nulled),
+                known(self.plan, expr.right, self.nulled),
+            );
+        }
+        fn visit_conjunction(&mut self, expr: &ConjunctionExpr) {
+            let parts: Vec<Known> = self
+                .plan
+                .expr_list(expr.children)
+                .iter()
+                .map(|&part| known(self.plan, part, self.nulled))
+                .collect();
+            self.result = match expr.op {
                 ConjunctionOp::And => and(&parts),
                 ConjunctionOp::Or => or(&parts),
-            }
+            };
         }
-        Expr::Function { name, args } => function(plan, plan.string(name), args, nulled),
-        Expr::Aggregate { .. }
-        | Expr::Window { .. }
-        | Expr::Case { .. }
-        | Expr::Lambda { .. }
-        | Expr::LambdaParam(_) => Known::Unknown,
-        Expr::Extension(_) => {
-            if plan.expression(expr).propagates_null_values(plan) {
+        fn visit_function(&mut self, expr: &FunctionExpr) {
+            self.result =
+                function(self.plan, self.plan.string(expr.name), expr.args, self.nulled);
+        }
+        fn visit_aggregate(&mut self, _: &AggregateExpr) {}
+        fn visit_window(&mut self, _: &WindowExpr) {}
+        fn visit_case(&mut self, _: &CaseExpr) {}
+        fn visit_lambda(&mut self, _: &LambdaExpr) {}
+        fn visit_lambda_param(&mut self, _: &LambdaParamExpr) {}
+        fn visit_extension(&mut self, expr: &dyn Expression) {
+            if expr.propagates_null_values(self.plan) {
                 let mut any_null = false;
-                plan.for_each_operand(expr, &mut |child| {
-                    if !any_null && matches!(known(plan, child, nulled), Known::Null) {
+                self.plan.for_each_operand(self.expr, &mut |child| {
+                    if !any_null && matches!(known(self.plan, child, self.nulled), Known::Null) {
                         any_null = true;
                     }
                 });
-                if any_null { Known::Null } else { Known::Unknown }
-            } else {
-                Known::Unknown
+                self.result = if any_null { Known::Null } else { Known::Unknown };
             }
         }
     }
+    let mut visitor = Visitor { plan, expr, nulled, result: Known::Unknown };
+    plan.expression(expr).accept(&mut visitor);
+    visitor.result
 }
 
 /// What a comparison of two of these evaluates to.

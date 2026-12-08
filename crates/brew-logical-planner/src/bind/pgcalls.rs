@@ -22,7 +22,7 @@ use brew_parser::ast::{BinaryOp, LiteralKind, UnaryOp};
 use brew_parser::{Ast, ast, deparse};
 use brew_pgtypes::keywords::quote_identifier;
 use crate::plan as logical;
-use crate::plan::{ColumnBinding, Expr, ExprRef, NodeRef, WindowBound};
+use crate::plan::{ColumnBinding, ColumnExpr, ExprRef, FunctionExpr, NodeRef, WindowBound};
 
 use crate::bind::advisory::{no_such_function, spelled_call};
 use crate::bind::binder::Binder;
@@ -73,7 +73,10 @@ pub(crate) fn operand_oids(
 ) -> Option<Vec<brew_pgtypes::Oid>> {
     let untyped = |at: usize| {
         types[at] == LogicalType::Null
-            || matches!(ast.expr(written[at]), ast::Expr::Literal { kind: LiteralKind::String, .. })
+            || matches!(
+                ast.expr_as::<ast::LiteralExpr>(written[at]),
+                Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+            )
     };
     (0..written.len())
         .map(|at| match untyped(at) {
@@ -127,10 +130,11 @@ pub(crate) fn pg_operator_exists(
 ) -> Result<()> {
     let untyped = |written: Option<ast::ExprRef>| {
         written.is_some_and(|written| {
+            let node = ast.expression(written);
             matches!(
-                ast.expr(written),
-                ast::Expr::Literal { kind: LiteralKind::String, .. } | ast::Expr::Parameter { .. }
-            )
+                node.downcast_ref::<ast::LiteralExpr>(),
+                Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+            ) || node.is::<ast::ParameterExpr>()
         })
     };
     let mut oids = Vec::with_capacity(types.len());
@@ -247,8 +251,8 @@ const INTEGER_RESULTS: &[&str] = &[
 
 /// The text of `expr` when it is a string literal.
 fn string_literal(ast: &Ast, expr: ast::ExprRef) -> Option<&str> {
-    match ast.expr(expr) {
-        ast::Expr::Literal { kind: LiteralKind::String, text } => Some(ast.string(text)),
+    match ast.expr_as::<ast::LiteralExpr>(expr) {
+        Some(&ast::LiteralExpr { kind: LiteralKind::String, text }) => Some(ast.string(text)),
         _ => None,
     }
 }
@@ -363,7 +367,10 @@ impl Binder<'_> {
         let ty = self.plan().expr_type(*input).clone();
         let spelled = brew_pgtypes::format_type(target);
         if ty == LogicalType::Null
-            || matches!(ast.expr(*argument), ast::Expr::Literal { kind: LiteralKind::String, .. })
+            || matches!(
+                ast.expr_as::<ast::LiteralExpr>(*argument),
+                Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+            )
         {
             return self.bind_cast(ast, *argument, &spelled, false, scope).map(Some);
         }
@@ -415,7 +422,10 @@ impl Binder<'_> {
         let untyped: Vec<bool> = arguments
             .iter()
             .map(|&argument| {
-                matches!(ast.expr(argument), ast::Expr::Literal { kind: LiteralKind::String, .. })
+                matches!(
+                    ast.expr_as::<ast::LiteralExpr>(argument),
+                    Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+                )
             })
             .collect();
         let how = Written { names: &names, variadic: ast.variadic(call), qualified: None };
@@ -446,7 +456,10 @@ impl Binder<'_> {
         let untyped: Vec<bool> = arguments
             .iter()
             .map(|&argument| {
-                matches!(ast.expr(argument), ast::Expr::Literal { kind: LiteralKind::String, .. })
+                matches!(
+                    ast.expr_as::<ast::LiteralExpr>(argument),
+                    Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+                )
             })
             .collect();
         let procs = brew_pgtypes::procs(written);
@@ -525,7 +538,10 @@ impl Binder<'_> {
         };
         let ty = self.plan().expr_type(offset).clone();
         let untyped = ty == LogicalType::Null
-            || matches!(ast.expr(written), ast::Expr::Literal { kind: LiteralKind::String, .. });
+            || matches!(
+                ast.expr_as::<ast::LiteralExpr>(written),
+                Some(ast::LiteralExpr { kind: LiteralKind::String, .. })
+            );
         let (Some(column), Some(node)) =
             (exact_oid(key), if untyped { Some(oid::UNKNOWN) } else { exact_oid(&ty) })
         else {
@@ -897,7 +913,7 @@ impl Binder<'_> {
             None => self.plan_mut().intern(&spelling),
         };
         let args = self.plan_mut().add_expr_list(args);
-        Ok(self.add_expr(Expr::Function { name, args }, returns))
+        Ok(self.add_expression(FunctionExpr { name, args }, returns))
     }
 
     /// The operator `symbol` over `bound` as the operator of `pg_operator` that PostgreSQL finds
@@ -1351,8 +1367,8 @@ impl Binder<'_> {
         };
         let mut args = vec![bound[0]];
         for at in 1..bound.len() {
-            let arg = match ast.expr(arguments[at]) {
-                ast::Expr::List { items } if ast.expr_list(items).is_empty() => {
+            let arg = match ast.expr_as::<ast::ListExpr>(arguments[at]) {
+                Some(&ast::ListExpr { items }) if ast.expr_list(items).is_empty() => {
                     let omitted = if at == 1 { 1 } else { i32::MAX };
                     self.add_constant(Value::Integer(omitted))
                 }
@@ -1390,7 +1406,7 @@ impl Binder<'_> {
     ) -> Result<(ExprRef, bool)> {
         if arguments.len() == 3 {
             let omitted = |at: usize| {
-                matches!(ast.expr(arguments[at]), ast::Expr::List { items }
+                matches!(ast.expr_as::<ast::ListExpr>(arguments[at]), Some(&ast::ListExpr { items })
                     if ast.expr_list(items).is_empty())
             };
             let error = Error::binder("jsonb subscript does not support slices")
@@ -1440,7 +1456,7 @@ impl Binder<'_> {
         call: ast::ExprRef,
         scope: &Scope,
     ) -> Result<ExprRef> {
-        let ast::Expr::Function { args, .. } = ast.expr(call) else {
+        let Some(&ast::FunctionExpr { args, .. }) = ast.expr_as::<ast::FunctionExpr>(call) else {
             return Err(Error::internal("an assignment to a subscript that is not a call"));
         };
         let &[read, written] = ast.expr_list(args) else {
@@ -1449,7 +1465,7 @@ impl Binder<'_> {
         let mut steps = Vec::new();
         let mut base = read;
         while ast.indirection(base).is_some()
-            && let ast::Expr::Function { args, .. } = ast.expr(base)
+            && let Some(&ast::FunctionExpr { args, .. }) = ast.expr_as::<ast::FunctionExpr>(base)
         {
             let args = ast.expr_list(args);
             steps.push(args);
@@ -1457,12 +1473,12 @@ impl Binder<'_> {
         }
         steps.reverse();
         let mut column = base;
-        while let ast::Expr::Function { args, .. } = ast.expr(column) {
+        while let Some(&ast::FunctionExpr { args, .. }) = ast.expr_as::<ast::FunctionExpr>(column) {
             column = ast.expr_list(args)[0];
         }
-        let column = match ast.expr(column) {
-            ast::Expr::Column { name } => ast.name(name).last().unwrap_or_default(),
-            _ => "",
+        let column = match ast.expr_as::<ast::ColumnExpr>(column) {
+            Some(&ast::ColumnExpr { name }) => ast.name(name).last().unwrap_or_default(),
+            None => "",
         };
         let value = self.bind_expr(ast, written, scope)?;
         let container = self.bind_expr(ast, base, scope)?;
@@ -1515,7 +1531,7 @@ impl Binder<'_> {
         let array = self.add_constant(Value::Boolean(array));
         let name = self.plan_mut().intern(pgjsonbsubs::KERNEL);
         let args = self.plan_mut().add_expr_list(&[container, path, value, array]);
-        Ok(self.add_expr(Expr::Function { name, args }, LogicalType::Jsonb))
+        Ok(self.add_expression(FunctionExpr { name, args }, LogicalType::Jsonb))
     }
 
     /// One subscript as an `integer`. A string literal is read by the input function of `integer`,
@@ -1629,7 +1645,7 @@ impl Binder<'_> {
         let name = self.plan_mut().intern(kernel);
         let args = [text, type_name, date_style, interval_style, stack_depth];
         let args = self.plan_mut().add_expr_list(&args);
-        Ok(self.add_expr(Expr::Function { name, args }, returns))
+        Ok(self.add_expression(FunctionExpr { name, args }, returns))
     }
 
     /// A JSON set function, such as `json_each`, as the list of its rows. The unnest around the
@@ -1654,7 +1670,10 @@ impl Binder<'_> {
         let called = self.add_constant(Value::Varchar(set.name().to_owned()));
         let name = self.plan_mut().intern(brew_functions::kernels::pgjson::KERNEL);
         let args = self.plan_mut().add_expr_list(&[document, called]);
-        Ok(self.add_expr(Expr::Function { name, args }, LogicalType::List(Box::new(set.element()))))
+        Ok(self.add_expression(
+            FunctionExpr { name, args },
+            LogicalType::List(Box::new(set.element())),
+        ))
     }
 
     /// `text ~ pattern` of a PostgreSQL session, and `text ~* pattern` when `insensitive`.
@@ -1805,7 +1824,7 @@ impl Binder<'_> {
         }
         let name = self.plan_mut().intern(brew_functions::kernels::PG_SUBSTR);
         let args = self.plan_mut().add_expr_list(&cast);
-        Ok(Some(self.add_expr(Expr::Function { name, args }, returns)))
+        Ok(Some(self.add_expression(FunctionExpr { name, args }, returns)))
     }
 
     /// `concat` or `concat_ws` with its values written by the output functions of their types, or
@@ -1943,7 +1962,7 @@ impl Binder<'_> {
             [pattern, escape].map(|argument| self.cast_to(argument, &LogicalType::Varchar));
         let name = self.plan_mut().intern(pgregexp::SIMILAR_ESCAPE);
         let args = self.plan_mut().add_expr_list(&arguments);
-        self.add_expr(Expr::Function { name, args }, LogicalType::Varchar)
+        self.add_expression(FunctionExpr { name, args }, LogicalType::Varchar)
     }
 
     /// The call of one of the kernels of `pgregexp`, with an argument for each parameter and the
@@ -1964,7 +1983,7 @@ impl Binder<'_> {
         arguments.push(collation);
         let name = self.plan_mut().intern(function.kernel());
         let args = self.plan_mut().add_expr_list(&arguments);
-        Ok(self.add_expr(Expr::Function { name, args }, function.returns()))
+        Ok(self.add_expression(FunctionExpr { name, args }, function.returns()))
     }
 
     /// The error of PostgreSQL for a set-returning function in a place that cannot give rows.
@@ -2053,7 +2072,7 @@ impl Binder<'_> {
         let template = self.cast_to(template, &LogicalType::Varchar);
         let name = self.plan_mut().intern(kernel);
         let args = self.plan_mut().add_expr_list(&[value, template]);
-        Ok(Some(self.add_expr(Expr::Function { name, args }, returns)))
+        Ok(Some(self.add_expression(FunctionExpr { name, args }, returns)))
     }
 
     /// The number of dimensions of the array that `argument` is, from its type.
@@ -2116,7 +2135,9 @@ impl Binder<'_> {
         let mut exprs = Vec::with_capacity(scope.columns.len());
         let mut names = Vec::with_capacity(scope.columns.len());
         for (at, column) in scope.columns.iter().enumerate() {
-            let read = self.plan_mut().add_expr(Expr::Column(column.binding), column.ty.clone());
+            let read = self
+                .plan_mut()
+                .add_expression(ColumnExpr::new(column.binding), column.ty.clone());
             exprs.push(match column.ty {
                 LogicalType::BigInt if at == 0 => self.cast_to(read, &LogicalType::Integer),
                 _ => read,

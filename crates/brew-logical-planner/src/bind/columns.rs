@@ -14,7 +14,7 @@
 use brew_common::{Error, JoinColumns, LogicalType, Result, Value};
 use brew_parser::ast::{self, Ast};
 use brew_parser::{NONE, deparse};
-use crate::plan::{ConjunctionOp, Expr, ExprRef};
+use crate::plan::{ColumnExpr, ConjunctionExpr, ConjunctionOp, ExprRef};
 use brew_functions::regex::Regex;
 
 use crate::bind::binder::Binder;
@@ -100,7 +100,7 @@ pub(crate) enum Found {
 /// Every `COLUMNS` in one expression has to be the same one, since they all stand for the same
 /// column in each copy.
 pub(crate) fn find_star(ast: &Ast, expr: ast::ExprRef) -> Result<Option<Found>> {
-    if matches!(ast.expr(expr), ast::Expr::Star { .. }) {
+    if ast.is_expr::<ast::StarExpr>(expr) {
         return Ok(Some(Found::Star));
     }
     let mut found = None;
@@ -120,92 +120,99 @@ fn walk(
     if expr == NONE {
         return Ok(());
     }
-    match ast.expr(expr) {
-        ast::Expr::Star { replacements, .. } => {
-            if !in_columns {
-                return Err(Error::binder(
-                    "STAR expression is only allowed as the root element of an expression. Use \
-                     COLUMNS(*) instead.",
-                ));
-            }
-            if !replacements.is_empty() {
-                return Err(Error::binder(
-                    "STAR expression with REPLACE list is only allowed as the root element of \
-                     COLUMNS",
-                ));
-            }
-            if !ast.star_lists(expr).renames.is_empty() {
-                return Err(Error::binder(
-                    "STAR expression with RENAME list is only allowed as the root element of \
-                     COLUMNS",
-                ));
-            }
-            Ok(())
+    let node = ast.expression(expr);
+    if let Some(&ast::StarExpr { replacements, .. }) = node.downcast_ref::<ast::StarExpr>() {
+        if !in_columns {
+            return Err(Error::binder(
+                "STAR expression is only allowed as the root element of an expression. Use \
+                 COLUMNS(*) instead.",
+            ));
         }
-        ast::Expr::Columns { inner, unpacked: written } => {
-            if in_columns {
-                return Err(Error::binder(
-                    "COLUMNS expression is not allowed inside another COLUMNS expression",
-                ));
-            }
-            *unpacked |= written;
-            if let Some(seen) = *found {
-                if deparse::expression(ast, seen) != deparse::expression(ast, expr) {
-                    return Err(Error::binder(
-                        "Multiple different STAR/COLUMNS in the same expression are not supported",
-                    ));
-                }
-                return Ok(());
-            }
-            *found = Some(expr);
-            // A star directly inside is the set itself and is allowed its lists.
-            if matches!(ast.expr(inner), ast::Expr::Star { .. }) {
-                return Ok(());
-            }
-            walk(ast, inner, true, found, unpacked)
+        if !replacements.is_empty() {
+            return Err(Error::binder(
+                "STAR expression with REPLACE list is only allowed as the root element of \
+                 COLUMNS",
+            ));
         }
-        // `count(*)` and its like, where the star is the call's own business. `count(DISTINCT *)`
-        // is not one, and the pin refuses it as a star that is not the root.
-        ast::Expr::Function { args, distinct: false, .. }
-        | ast::Expr::Window { args, distinct: false, .. }
-            if args.len == 1
-                && matches!(ast.expr(ast.expr_list(args)[0]), ast::Expr::Star { .. }) =>
-        {
-            Ok(())
+        if !ast.star_lists(expr).renames.is_empty() {
+            return Err(Error::binder(
+                "STAR expression with RENAME list is only allowed as the root element of \
+                 COLUMNS",
+            ));
         }
-        _ => {
-            for child in children(ast, expr) {
-                walk(ast, child, in_columns, found, unpacked)?;
-            }
-            Ok(())
-        }
+        return Ok(());
     }
+    if let Some(&ast::ColumnsExpr { inner, unpacked: written }) =
+        node.downcast_ref::<ast::ColumnsExpr>()
+    {
+        if in_columns {
+            return Err(Error::binder(
+                "COLUMNS expression is not allowed inside another COLUMNS expression",
+            ));
+        }
+        *unpacked |= written;
+        if let Some(seen) = *found {
+            if deparse::expression(ast, seen) != deparse::expression(ast, expr) {
+                return Err(Error::binder(
+                    "Multiple different STAR/COLUMNS in the same expression are not supported",
+                ));
+            }
+            return Ok(());
+        }
+        *found = Some(expr);
+        // A star directly inside is the set itself and is allowed its lists.
+        if ast.is_expr::<ast::StarExpr>(inner) {
+            return Ok(());
+        }
+        return walk(ast, inner, true, found, unpacked);
+    }
+    // `count(*)` and its like, where the star is the call's own business. `count(DISTINCT *)`
+    // is not one, and the pin refuses it as a star that is not the root.
+    let star_call_args = node
+        .downcast_ref::<ast::FunctionExpr>()
+        .filter(|f| !f.distinct)
+        .map(|f| f.args)
+        .or_else(|| node.downcast_ref::<ast::WindowExpr>().filter(|w| !w.distinct).map(|w| w.args));
+    if let Some(args) = star_call_args
+        && args.len == 1
+        && ast.is_expr::<ast::StarExpr>(ast.expr_list(args)[0])
+    {
+        return Ok(());
+    }
+    for child in children(ast, expr) {
+        walk(ast, child, in_columns, found, unpacked)?;
+    }
+    Ok(())
 }
 
 /// Whether a subquery is anywhere in `expr`.
 pub(crate) fn has_subquery(ast: &Ast, expr: ast::ExprRef) -> bool {
-    matches!(
-        ast.expr(expr),
-        ast::Expr::Subquery { .. }
-            | ast::Expr::Exists { .. }
-            | ast::Expr::InSubquery { .. }
-            | ast::Expr::QuantifiedSubquery { .. }
-    ) || children(ast, expr).into_iter().any(|child| has_subquery(ast, child))
+    let node = ast.expression(expr);
+    node.is::<ast::SubqueryExpr>()
+        || node.is::<ast::ExistsExpr>()
+        || node.is::<ast::InSubqueryExpr>()
+        || node.is::<ast::QuantifiedSubqueryExpr>()
+        || children(ast, expr).into_iter().any(|child| has_subquery(ast, child))
 }
 
 /// Whether a star or a `COLUMNS` is anywhere in `expr` outside a subquery.
 pub(crate) fn has_star(ast: &Ast, expr: ast::ExprRef) -> bool {
-    match ast.expr(expr) {
-        ast::Expr::Star { .. } | ast::Expr::Columns { .. } => true,
-        ast::Expr::Function { args, distinct: false, .. }
-        | ast::Expr::Window { args, distinct: false, .. }
-            if args.len == 1
-                && matches!(ast.expr(ast.expr_list(args)[0]), ast::Expr::Star { .. }) =>
-        {
-            false
-        }
-        _ => children(ast, expr).into_iter().any(|child| has_star(ast, child)),
+    let node = ast.expression(expr);
+    if node.is::<ast::StarExpr>() || node.is::<ast::ColumnsExpr>() {
+        return true;
     }
+    let star_call_args = node
+        .downcast_ref::<ast::FunctionExpr>()
+        .filter(|f| !f.distinct)
+        .map(|f| f.args)
+        .or_else(|| node.downcast_ref::<ast::WindowExpr>().filter(|w| !w.distinct).map(|w| w.args));
+    if let Some(args) = star_call_args
+        && args.len == 1
+        && ast.is_expr::<ast::StarExpr>(ast.expr_list(args)[0])
+    {
+        return false;
+    }
+    children(ast, expr).into_iter().any(|child| has_star(ast, child))
 }
 
 /// The expressions directly under `expr`, leaving out the body of a subquery.
@@ -236,7 +243,8 @@ impl Binder<'_> {
         star: ast::ExprRef,
         input: &Scope,
     ) -> Result<Vec<Picked>> {
-        let ast::Expr::Star { qualifier, replacements } = ast.expr(star) else {
+        let Some(&ast::StarExpr { qualifier, replacements }) = ast.expr_as::<ast::StarExpr>(star)
+        else {
             return Err(Error::internal("star columns of something that is not a star"));
         };
         let table = ast.name(qualifier).last().map(str::to_string);
@@ -302,7 +310,9 @@ impl Binder<'_> {
             }
             // A rename that names no column is not refused, and the last one to name it wins.
             for rename in renames {
-                if let ast::Expr::Column { name: from } = ast.expr(rename.expr) {
+                if let Some(&ast::ColumnExpr { name: from }) =
+                    ast.expr_as::<ast::ColumnExpr>(rename.expr)
+                {
                     let parts: Vec<&str> = ast.name(from).collect();
                     if names_column(&parts, copy) {
                         name = ast.string(rename.alias).to_string();
@@ -338,11 +348,11 @@ impl Binder<'_> {
         columns: ast::ExprRef,
         input: &Scope,
     ) -> Result<Picks> {
-        let ast::Expr::Columns { inner, .. } = ast.expr(columns) else {
+        let Some(&ast::ColumnsExpr { inner, .. }) = ast.expr_as::<ast::ColumnsExpr>(columns) else {
             return Err(Error::internal("the columns of something that is not COLUMNS"));
         };
         let written = deparse::expression(ast, columns);
-        if matches!(ast.expr(inner), ast::Expr::Star { .. }) {
+        if ast.is_expr::<ast::StarExpr>(inner) {
             let entries = self.star_columns(ast, inner, input)?;
             if entries.is_empty() {
                 return Err(Error::binder(format!(
@@ -383,19 +393,22 @@ impl Binder<'_> {
         root: ast::ExprRef,
         input: &Scope,
     ) -> Result<Option<Picks>> {
-        let (inverse, call) = match ast.expr(root) {
-            ast::Expr::Unary { op: ast::UnaryOp::Not, operand } => (true, operand),
+        let (inverse, call) = match ast.expr_as::<ast::UnaryExpr>(root) {
+            Some(&ast::UnaryExpr { op: ast::UnaryOp::Not, operand }) => (true, operand),
             _ => (false, root),
         };
         let Some(applied) = star_call(ast, call) else { return Ok(None) };
-        let ast::Expr::Star { replacements, .. } = ast.expr(applied.star) else { return Ok(None) };
+        let Some(&ast::StarExpr { replacements, .. }) = ast.expr_as::<ast::StarExpr>(applied.star)
+        else {
+            return Ok(None);
+        };
         if !FILTERS.contains(&applied.name.as_str()) {
             return Err(Error::binder(format!(
                 "Function \"\"{}\"\" cannot be applied to a star expression",
                 applied.name
             )));
         }
-        if !matches!(ast.expr(applied.pattern), ast::Expr::Literal { .. }) {
+        if !ast.is_expr::<ast::LiteralExpr>(applied.pattern) {
             return Err(Error::binder("Pattern applied to a star expression must be a constant"));
         }
         let lists = ast.star_lists(applied.star);
@@ -499,19 +512,19 @@ impl Binder<'_> {
         expr: ast::ExprRef,
         input: &Scope,
     ) -> Result<ExprRef> {
-        let parts = match ast.expr(expr) {
-            ast::Expr::Binary { op: ast::BinaryOp::And, left, right } => {
-                vec![
-                    self.bind_star_predicate(ast, left, input)?,
-                    self.bind_star_predicate(ast, right, input)?,
-                ]
-            }
-            ast::Expr::Star { .. } => {
-                return Err(Error::parser(
-                    "STAR expression is not allowed in the WHERE clause. Use COLUMNS(*) instead.",
-                ));
-            }
-            _ => match find_star(ast, expr)? {
+        let parts = if let Some(&ast::BinaryExpr { op: ast::BinaryOp::And, left, right }) =
+            ast.expr_as::<ast::BinaryExpr>(expr)
+        {
+            vec![
+                self.bind_star_predicate(ast, left, input)?,
+                self.bind_star_predicate(ast, right, input)?,
+            ]
+        } else if ast.is_expr::<ast::StarExpr>(expr) {
+            return Err(Error::parser(
+                "STAR expression is not allowed in the WHERE clause. Use COLUMNS(*) instead.",
+            ));
+        } else {
+            match find_star(ast, expr)? {
                 None | Some(Found::Star) => vec![self.bind_expr(ast, expr, input)?],
                 Some(Found::Unpacked(columns)) => {
                     let picks = self.columns_picks(ast, columns, input)?;
@@ -529,7 +542,7 @@ impl Binder<'_> {
                     }
                     parts
                 }
-            },
+            }
         };
         let mut parts = parts.into_iter();
         let first = parts
@@ -539,8 +552,8 @@ impl Binder<'_> {
         for next in parts {
             let next = self.as_boolean(ast, expr, next, "WHERE")?;
             let children = self.plan_mut().add_expr_list(&[predicate, next]);
-            let conjunction = Expr::Conjunction { op: ConjunctionOp::And, children };
-            predicate = self.add_expr(conjunction, LogicalType::Boolean);
+            let conjunction = ConjunctionExpr { op: ConjunctionOp::And, children };
+            predicate = self.add_expression(conjunction, LogicalType::Boolean);
         }
         Ok(predicate)
     }
@@ -574,7 +587,10 @@ impl Binder<'_> {
                 let mut bound = Vec::new();
                 for picked in self.star_columns(ast, expr, input)? {
                     bound.push(if picked.replacement == NONE {
-                        self.add_expr(Expr::Column(picked.column.binding), picked.column.ty)
+                        self.add_expression(
+                            ColumnExpr::new(picked.column.binding),
+                            picked.column.ty,
+                        )
                     } else {
                         self.bind_expr(ast, picked.replacement, input)?
                     });
@@ -631,9 +647,7 @@ impl Binder<'_> {
                     copy.strings.push(part);
                 }
                 let name = ast::Slice { start, len: copy.parts.len() as u32 - start };
-                copy.exprs.push(ast::Expr::Column { name });
-                copy.expr_spans.push(span);
-                (copy.exprs.len() - 1) as ast::ExprRef
+                copy.push_expr(ast::ColumnExpr { name }, span)
             })
             .collect();
         let mut stack = vec![expr];
@@ -644,7 +658,13 @@ impl Binder<'_> {
                     .expr_list(slice)
                     .iter()
                     .map(|&item| {
-                        (item, matches!(copy.expr(item), ast::Expr::Columns { unpacked: true, .. }))
+                        (
+                            item,
+                            matches!(
+                                copy.expr_as::<ast::ColumnsExpr>(item),
+                                Some(ast::ColumnsExpr { unpacked: true, .. })
+                            ),
+                        )
                     })
                     .collect();
                 if !items.iter().any(|&(_, unpacked)| unpacked) {
@@ -660,19 +680,26 @@ impl Binder<'_> {
                 }
                 Some(ast::Slice { start, len: copy.expr_lists.len() as u32 - start })
             };
-            let rewritten = match ast.expr(at) {
-                ast::Expr::Function { name, args, distinct, filter } => {
-                    expand(args).map(|args| ast::Expr::Function { name, args, distinct, filter })
+            let node = ast.expression(at);
+            if let Some(&ast::FunctionExpr { name, args, distinct, filter }) =
+                node.downcast_ref::<ast::FunctionExpr>()
+            {
+                if let Some(args) = expand(args) {
+                    copy.replace_expr(at, ast::FunctionExpr { name, args, distinct, filter });
                 }
-                ast::Expr::List { items } => expand(items).map(|items| ast::Expr::List { items }),
-                ast::Expr::Row { items } => expand(items).map(|items| ast::Expr::Row { items }),
-                ast::Expr::In { operand, list, negated } => {
-                    expand(list).map(|list| ast::Expr::In { operand, list, negated })
+            } else if let Some(&ast::ListExpr { items }) = node.downcast_ref::<ast::ListExpr>() {
+                if let Some(items) = expand(items) {
+                    copy.replace_expr(at, ast::ListExpr { items });
                 }
-                _ => None,
-            };
-            if let Some(rewritten) = rewritten {
-                copy.exprs[at as usize] = rewritten;
+            } else if let Some(&ast::RowExpr { items }) = node.downcast_ref::<ast::RowExpr>() {
+                if let Some(items) = expand(items) {
+                    copy.replace_expr(at, ast::RowExpr { items });
+                }
+            } else if let Some(&ast::InExpr { operand, list, negated }) =
+                node.downcast_ref::<ast::InExpr>()
+                && let Some(list) = expand(list)
+            {
+                copy.replace_expr(at, ast::InExpr { operand, list, negated });
             }
         }
         copy
@@ -685,7 +712,7 @@ impl Binder<'_> {
                 self.bind_expr(ast, picked.replacement, scope)
             }
             Some(picked) => {
-                Ok(self.add_expr(Expr::Column(picked.column.binding), picked.column.ty))
+                Ok(self.add_expression(ColumnExpr::new(picked.column.binding), picked.column.ty))
             }
             None => Err(Error::binder("STAR expression is not supported here")),
         }
@@ -738,58 +765,62 @@ fn star_call(ast: &Ast, expr: ast::ExprRef) -> Option<Applied> {
         inverse,
         third: NONE,
     };
-    let found = match ast.expr(expr) {
-        ast::Expr::Binary { op, left, right } => {
-            let infix = |name: &str| Some(applied(name, left, right, 2, true, false));
-            match op {
-                Op::Add => infix("+"),
-                Op::Subtract => infix("-"),
-                Op::Multiply => infix("*"),
-                Op::Divide => infix("/"),
-                Op::IntegerDivide => infix("//"),
-                Op::Modulo => infix("%"),
-                Op::Power => infix("**"),
-                Op::Caret => infix("^"),
-                Op::BitAnd => infix("&"),
-                Op::BitOr => infix("|"),
-                Op::ShiftLeft => infix("<<"),
-                Op::ShiftRight => infix(">>"),
-                Op::Concat => infix("||"),
-                Op::Like => infix("~~"),
-                Op::NotLike => infix("!~~"),
-                Op::ILike => infix("~~*"),
-                Op::NotILike => infix("!~~*"),
-                Op::Glob => infix("~~~"),
-                Op::Contains => infix("@>"),
-                Op::ContainedBy => infix("<@"),
-                Op::Overlaps => infix("&&"),
-                Op::StartsWith => infix("^@"),
-                Op::SimilarTo | Op::Regex => {
-                    Some(applied("regexp_full_match", left, right, 2, false, false))
-                }
-                Op::NotSimilarTo | Op::NotRegex => {
-                    Some(applied("regexp_full_match", left, right, 2, false, true))
-                }
-                Op::RegexInsensitive => {
-                    Some(applied("regexp_full_match", left, right, 3, false, false))
-                }
-                Op::NotRegexInsensitive => {
-                    Some(applied("regexp_full_match", left, right, 3, false, true))
-                }
-                _ => None,
+    let node = ast.expression(expr);
+    let found = if let Some(&ast::BinaryExpr { op, left, right }) =
+        node.downcast_ref::<ast::BinaryExpr>()
+    {
+        let infix = |name: &str| Some(applied(name, left, right, 2, true, false));
+        match op {
+            Op::Add => infix("+"),
+            Op::Subtract => infix("-"),
+            Op::Multiply => infix("*"),
+            Op::Divide => infix("/"),
+            Op::IntegerDivide => infix("//"),
+            Op::Modulo => infix("%"),
+            Op::Power => infix("**"),
+            Op::Caret => infix("^"),
+            Op::BitAnd => infix("&"),
+            Op::BitOr => infix("|"),
+            Op::ShiftLeft => infix("<<"),
+            Op::ShiftRight => infix(">>"),
+            Op::Concat => infix("||"),
+            Op::Like => infix("~~"),
+            Op::NotLike => infix("!~~"),
+            Op::ILike => infix("~~*"),
+            Op::NotILike => infix("!~~*"),
+            Op::Glob => infix("~~~"),
+            Op::Contains => infix("@>"),
+            Op::ContainedBy => infix("<@"),
+            Op::Overlaps => infix("&&"),
+            Op::StartsWith => infix("^@"),
+            Op::SimilarTo | Op::Regex => {
+                Some(applied("regexp_full_match", left, right, 2, false, false))
             }
+            Op::NotSimilarTo | Op::NotRegex => {
+                Some(applied("regexp_full_match", left, right, 2, false, true))
+            }
+            Op::RegexInsensitive => {
+                Some(applied("regexp_full_match", left, right, 3, false, false))
+            }
+            Op::NotRegexInsensitive => {
+                Some(applied("regexp_full_match", left, right, 3, false, true))
+            }
+            _ => None,
         }
-        ast::Expr::Function { name, args, .. } if (2..=3).contains(&args.len) => {
-            let arguments = ast.expr_list(args);
-            let written = ast.name(name).last().unwrap_or_default();
-            let mut found =
-                applied(written, arguments[0], arguments[1], arguments.len(), false, false);
-            found.third = arguments.get(2).copied().unwrap_or(NONE);
-            Some(found)
-        }
-        _ => None,
+    } else if let Some(&ast::FunctionExpr { name, args, .. }) =
+        node.downcast_ref::<ast::FunctionExpr>()
+        && (2..=3).contains(&args.len)
+    {
+        let arguments = ast.expr_list(args);
+        let written = ast.name(name).last().unwrap_or_default();
+        let mut found =
+            applied(written, arguments[0], arguments[1], arguments.len(), false, false);
+        found.third = arguments.get(2).copied().unwrap_or(NONE);
+        Some(found)
+    } else {
+        None
     }?;
-    matches!(ast.expr(found.star), ast::Expr::Star { .. }).then_some(found)
+    ast.is_expr::<ast::StarExpr>(found.star).then_some(found)
 }
 
 /// The columns out of `every` that a folded `COLUMNS` argument picks, which is a regex the name has

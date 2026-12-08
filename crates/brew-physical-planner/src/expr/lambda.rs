@@ -5,13 +5,13 @@ use crate::Schema;
 use brew_common::{Error, Field, LogicalType, Result};
 use brew_expr::function::LambdaFunction;
 use brew_functions::nested::lambda::Kind;
-use brew_logical_planner::{ColumnBinding, Expr, ExprRef, Slice};
+use brew_logical_planner::{ColumnBinding, ExprRef, InputExpr, LambdaExpr, LambdaParamExpr, Slice};
 use brew_vector::{Chunk, Vector};
 pub(crate) fn lambda_call(
     plan: &impl brew_expr::ExprAccess,
     args: Slice,
 ) -> Option<(ExprRef, Vec<ExprRef>)> {
-    let is_lambda = |lambda: ExprRef| matches!(plan.expr(lambda), Expr::Lambda { .. });
+    let is_lambda = |lambda: ExprRef| plan.is_expr::<LambdaExpr>(lambda);
     let args = plan.expr_list(args);
     match args {
         [lambda, rest @ ..] if is_lambda(*lambda) => Some((*lambda, rest.to_vec())),
@@ -36,7 +36,7 @@ impl Lambda {
     ) -> Result<Self> {
         let kind = Kind::of(name)
             .ok_or_else(|| Error::internal(format!("{name} does not take a lambda")))?;
-        let Expr::Lambda { table, params, body } = plan.expr(lambda) else {
+        let Some(&LambdaExpr { table, params, body }) = plan.expr_as::<LambdaExpr>(lambda) else {
             return Err(Error::internal("a lambda call without a lambda"));
         };
         let names = plan.name_list(params);
@@ -67,8 +67,8 @@ impl Lambda {
             }
         });
         brew_expr::visit_expr(plan, body, &mut |reference| {
-            if let Expr::Input(slot) = plan.expr(reference)
-                && let Some(flag) = captured.get_mut(slot as usize)
+            if let Some(input) = plan.expr_as::<InputExpr>(reference)
+                && let Some(flag) = captured.get_mut(input.index as usize)
             {
                 *flag = true;
             }
@@ -107,9 +107,9 @@ fn read_types(
     table: u32,
     types: &mut [LogicalType],
 ) {
-    if let Expr::LambdaParam(binding) = plan.expr(expr)
-        && binding.table == table
-        && let Some(slot) = types.get_mut(binding.column as usize)
+    if let Some(param) = plan.expr_as::<LambdaParamExpr>(expr)
+        && param.binding.table == table
+        && let Some(slot) = types.get_mut(param.binding.column as usize)
     {
         *slot = plan.expr_type(expr).clone();
     }

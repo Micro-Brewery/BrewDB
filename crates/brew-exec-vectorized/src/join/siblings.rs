@@ -32,7 +32,9 @@ use brew_pipeline::Progress;
 use brew_pipeline::legacy::Stream;
 use brew_pipeline::{Compaction, Gauge, narrow};
 use brew_storage_native::graph_model::{Adjacency, Cursor, KeyMap, Link, NO_PARENT, Rid};
-use brew_logical_planner::{ColumnBinding, CompareOp, Expr, ExprRef, JoinKind, Plan};
+use brew_logical_planner::{
+    ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, JoinKind, Plan,
+};
 use brew_common::seam::{Context, SeamId, Settings};
 use brew_vector::{Chunk, Selection, VECTOR_SIZE, Vector};
 
@@ -972,7 +974,9 @@ fn compared(plan: &Plan, walk: &Walk) -> Option<(usize, CompareOp, u32, ExprRef)
         found = Some((at, test));
     }
     let (at, test) = found?;
-    let Expr::Compare { op, left, right } = plan.expr(test) else { return None };
+    let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(test) else {
+        return None;
+    };
     let flipped = match op {
         CompareOp::Equal | CompareOp::NotEqual => op,
         CompareOp::Less => CompareOp::Greater,
@@ -986,11 +990,15 @@ fn compared(plan: &Plan, walk: &Walk) -> Option<(usize, CompareOp, u32, ExprRef)
         plan.read_columns(expr, &mut |_, binding| reads |= binding.table == walk.index);
         reads
     };
-    let (op, column, other) = match (plan.expr(left), plan.expr(right)) {
-        (Expr::Column(column), _) if column.table == walk.index && !reads_sibling(right) => {
+    let (op, column, other) = match (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ColumnExpr>(right)) {
+        (Some(&ColumnExpr { binding: column }), _)
+            if column.table == walk.index && !reads_sibling(right) =>
+        {
             (op, column, right)
         }
-        (_, Expr::Column(column)) if column.table == walk.index && !reads_sibling(left) => {
+        (_, Some(&ColumnExpr { binding: column }))
+            if column.table == walk.index && !reads_sibling(left) =>
+        {
             (flipped, column, left)
         }
         _ => return None,

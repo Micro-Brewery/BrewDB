@@ -11,8 +11,8 @@ use brew_expr::function::{
     ScalarFunction, ScalarFunctionArgs, Volatility,
 };
 use brew_expr::{
-    AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr,
-    ConjunctionOp, ConstantExpr, Expr, ExprAccess, ExprArena, ExprRef, Expression, ExpressionClass,
+    AggregateExpr, BoundExprVisitor, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp,
+    ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprAccess, ExprArena, ExprRef, Expression,
     FunctionExpr, LambdaExpr, LambdaParamExpr, Slice, WindowExpr,
 };
 use brew_vector::Vector;
@@ -55,7 +55,7 @@ fn duckdb_expression_semantics_for_builtin_nodes() -> Result<()> {
 
     // Constant vs Column
     let bk42 = arena.bound_expr(k42);
-    assert_eq!(bk42.expression_class(), ExpressionClass::BoundConstant);
+    assert!(bk42.is::<ConstantExpr>());
     assert_eq!(bk42.kind_name(), "constant");
     assert_eq!(bk42.return_type(), &LogicalType::BigInt);
     assert_eq!(bk42.span(), Span::new(0, 2));
@@ -68,7 +68,7 @@ fn duckdb_expression_semantics_for_builtin_nodes() -> Result<()> {
     assert!(!bk42.propagates_null_values());
 
     let bc0 = arena.bound_expr(c0);
-    assert_eq!(bc0.expression_class(), ExpressionClass::BoundColumnRef);
+    assert!(bc0.is::<ColumnExpr>());
     assert!(!bc0.is_scalar());
     assert!(!bc0.is_foldable());
     assert!(!bc0.can_throw());
@@ -221,10 +221,6 @@ struct CustomBetweenExpr {
 }
 
 impl Expression for CustomBetweenExpr {
-    fn expression_class(&self) -> ExpressionClass {
-        ExpressionClass::Extension
-    }
-
     fn kind_name(&self) -> &'static str {
         "custom_between"
     }
@@ -288,8 +284,8 @@ fn custom_extension_expression_stored_in_arena_works_polymorphically() -> Result
     let lo = arena.add_constant(Value::BigInt(1));
     let hi = arena.add_constant(Value::BigInt(10));
     let val = arena.add_constant(Value::BigInt(5));
-    let col = arena.add_expr_at(
-        Expr::Column(ColumnBinding::new(0, 0)),
+    let col = arena.add_expression_at(
+        ColumnExpr { binding: ColumnBinding::new(0, 0) },
         LogicalType::BigInt,
         Span::new(4, 5),
     );
@@ -312,9 +308,39 @@ fn custom_extension_expression_stored_in_arena_works_polymorphically() -> Result
         LogicalType::Boolean,
     );
 
-    assert_eq!(arena.expr(ext_foldable), Expr::Extension(ext_foldable));
+    assert!(arena.is_expr::<CustomBetweenExpr>(ext_foldable));
     assert!(arena.expression(ext_foldable).downcast_ref::<CustomBetweenExpr>().is_some());
-    assert_eq!(arena.bound_expr(ext_foldable).expression_class(), ExpressionClass::Extension);
+    // Visitor dispatches built-ins to typed visit_* and extensions to visit_extension.
+    struct TagVisitor {
+        tag: &'static str,
+    }
+    impl BoundExprVisitor for TagVisitor {
+        fn visit_column(&mut self, _: &ColumnExpr) {
+            self.tag = "column";
+        }
+        fn visit_input(&mut self, _: &brew_expr::InputExpr) {}
+        fn visit_constant(&mut self, _: &ConstantExpr) {}
+        fn visit_cast(&mut self, _: &CastExpr) {}
+        fn visit_compare(&mut self, _: &CompareExpr) {}
+        fn visit_conjunction(&mut self, _: &ConjunctionExpr) {}
+        fn visit_function(&mut self, _: &FunctionExpr) {}
+        fn visit_aggregate(&mut self, _: &AggregateExpr) {}
+        fn visit_window(&mut self, _: &WindowExpr) {}
+        fn visit_case(&mut self, _: &brew_expr::CaseExpr) {}
+        fn visit_lambda(&mut self, _: &LambdaExpr) {}
+        fn visit_lambda_param(&mut self, _: &LambdaParamExpr) {}
+        fn visit_extension(&mut self, expr: &dyn Expression) {
+            if expr.downcast_ref::<CustomBetweenExpr>().is_some() {
+                self.tag = "custom_between";
+            }
+        }
+    }
+    let mut tv = TagVisitor { tag: "" };
+    arena.bound_expr(col).accept(&mut tv);
+    assert_eq!(tv.tag, "column");
+    arena.bound_expr(ext_foldable).accept(&mut tv);
+    assert_eq!(tv.tag, "custom_between");
+
     assert!(arena.bound_expr(ext_foldable).is_foldable());
     assert!(arena.bound_expr(ext_foldable).propagates_null_values());
     assert!(!arena.bound_expr(ext_foldable).can_throw());

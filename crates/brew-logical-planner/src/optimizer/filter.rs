@@ -171,8 +171,8 @@ use std::cmp::Ordering;
 use brew_common::bounds::Bound as Edge;
 use brew_common::{LogicalType, Result};
 use crate::plan::{
-    Bound, BuildSide, ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef,
-    Plan, Slice,
+    Bound, BuildSide, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr,
+    ConjunctionOp, ConstantExpr, ExprRef, JoinKind, NodeRef, Plan, Slice,
 };
 
 use crate::optimizer::pass::{Context, Pass};
@@ -854,12 +854,12 @@ pub(crate) fn answered(
     part: ExprRef,
     below: &(TableSet, TableSet),
 ) -> bool {
-    let Expr::Compare { op: CompareOp::Equal | CompareOp::NotDistinctFrom, left, right } =
-        plan.expr(part)
+    let Some(&CompareExpr { op: CompareOp::Equal | CompareOp::NotDistinctFrom, left, right }) =
+        plan.expr_as::<CompareExpr>(part)
     else {
         return false;
     };
-    if !matches!((plan.expr(left), plan.expr(right)), (Expr::Column(_), Expr::Column(_))) {
+    if !plan.is_expr::<ColumnExpr>(left) || !plan.is_expr::<ColumnExpr>(right) {
         return false;
     }
     if plan.expr_type(left) != plan.expr_type(right) || !plan.expr_type(left).is_keyed() {
@@ -995,8 +995,8 @@ fn filter(plan: &mut Plan, input: NodeRef, parts: Vec<ExprRef>) -> NodeRef {
         1 => parts[0],
         _ => {
             let children = plan.add_expr_list(&parts);
-            let conjunction = Expr::Conjunction { op: ConjunctionOp::And, children };
-            plan.add_expr(conjunction, LogicalType::Boolean)
+            let conjunction = ConjunctionExpr { op: ConjunctionOp::And, children };
+            plan.add_expression(conjunction, LogicalType::Boolean)
         }
     };
     plan.add_node(logical::Filter { input, predicate })
@@ -1008,7 +1008,7 @@ fn filter(plan: &mut Plan, input: NodeRef, parts: Vec<ExprRef>) -> NodeRef {
 /// is the satisfiability question that `crate::optimizer::nulls` and the binary's filter combiner ask, which is
 /// a different pass from this one.
 fn always(plan: &Plan, predicate: ExprRef) -> bool {
-    let Expr::Constant(value) = plan.expr(predicate) else {
+    let Some(&ConstantExpr { value }) = plan.expr_as::<ConstantExpr>(predicate) else {
         return false;
     };
     plan.value(value).as_bool() == Some(true)
@@ -1021,7 +1021,7 @@ fn always(plan: &Plan, predicate: ExprRef) -> bool {
 /// it. The two are the same answer here and are not the same answer anywhere else, which is why
 /// this asks the question it means rather than asking for false.
 fn never(plan: &Plan, predicate: ExprRef) -> bool {
-    let Expr::Constant(value) = plan.expr(predicate) else {
+    let Some(&ConstantExpr { value }) = plan.expr_as::<ConstantExpr>(predicate) else {
         return false;
     };
     plan.value(value).as_bool() != Some(true)
@@ -1033,7 +1033,9 @@ fn never(plan: &Plan, predicate: ExprRef) -> bool {
 /// however it is written, since a row that fails one side of it may still be a row the query wants,
 /// but it is not silent either: see `shared` and `narrowed`.
 fn split(plan: &mut Plan, predicate: ExprRef, into: &mut Vec<ExprRef>) {
-    if let Expr::Conjunction { op: ConjunctionOp::And, children } = plan.expr(predicate) {
+    if let Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) =
+        plan.expr_as::<ConjunctionExpr>(predicate)
+    {
         for child in plan.expr_list(children).to_vec() {
             split(plan, child, into);
         }
@@ -1065,7 +1067,9 @@ fn split(plan: &mut Plan, predicate: ExprRef, into: &mut Vec<ExprRef>) {
 /// that are allowed to disagree, so neither branch promises anything about a third call made on its
 /// own, and `same` compares how an expression is written rather than what it will answer.
 fn shared(plan: &mut Plan, predicate: ExprRef, into: &mut Vec<ExprRef>) {
-    let Expr::Conjunction { op: ConjunctionOp::Or, children } = plan.expr(predicate) else {
+    let Some(&ConjunctionExpr { op: ConjunctionOp::Or, children }) =
+        plan.expr_as::<ConjunctionExpr>(predicate)
+    else {
         return;
     };
     let branches = plan.expr_list(children).to_vec();
@@ -1119,7 +1123,9 @@ fn shared(plan: &mut Plan, predicate: ExprRef, into: &mut Vec<ExprRef>) {
 /// predicate is evaluated somewhere else in the plan entirely, so a second call to `random()` would
 /// be deciding about a row the first call never saw.
 fn narrowed(plan: &mut Plan, predicate: ExprRef, into: &mut Vec<ExprRef>) {
-    let Expr::Conjunction { op: ConjunctionOp::Or, children } = plan.expr(predicate) else {
+    let Some(&ConjunctionExpr { op: ConjunctionOp::Or, children }) =
+        plan.expr_as::<ConjunctionExpr>(predicate)
+    else {
         return;
     };
     let branches = plan.expr_list(children).to_vec();
@@ -1245,11 +1251,17 @@ fn stretch(plan: &Plan, branches: &[Vec<ExprRef>]) -> Option<Vec<ExprRef>> {
     for atoms in branches {
         let (mut low, mut high): (Option<End>, Option<End>) = (None, None);
         for &atom in atoms {
-            let Expr::Compare { op, left, right } = plan.expr(atom) else { return None };
-            let (op, binding, value) = match (plan.expr(left), plan.expr(right)) {
-                (Expr::Column(binding), Expr::Constant(value)) => (op, binding, value),
-                (Expr::Constant(value), Expr::Column(binding)) => (op.flip(), binding, value),
-                _ => return None,
+            let &CompareExpr { op, left, right } = plan.expr_as::<CompareExpr>(atom)?;
+            let (op, binding, value) = if let (Some(col), Some(constant)) =
+                (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ConstantExpr>(right))
+            {
+                (op, col.binding, constant.value)
+            } else if let (Some(constant), Some(col)) =
+                (plan.expr_as::<ConstantExpr>(left), plan.expr_as::<ColumnExpr>(right))
+            {
+                (op.flip(), col.binding, constant.value)
+            } else {
+                return None;
             };
             if *column.get_or_insert(binding) != binding {
                 return None;
@@ -1357,7 +1369,9 @@ fn looser(one: End, other: End) -> Option<End> {
 /// containers and sizes up to 15 are each one test, and together they leave about one part in a
 /// hundred for the disjunction to look at.
 fn hull(plan: &mut Plan, predicate: ExprRef, into: &mut Vec<ExprRef>) {
-    let Expr::Conjunction { op: ConjunctionOp::Or, children } = plan.expr(predicate) else {
+    let Some(&ConjunctionExpr { op: ConjunctionOp::Or, children }) =
+        plan.expr_as::<ConjunctionExpr>(predicate)
+    else {
         return;
     };
     let branches = plan.expr_list(children).to_vec();
@@ -1420,47 +1434,53 @@ enum Said {
 /// A disjunction of equalities of the one column is an `IN` list as the binder writes it, and reads
 /// as the values in it.
 fn test_of(plan: &Plan, atom: ExprRef) -> Option<Test> {
-    match plan.expr(atom) {
-        Expr::Compare { op, left, right } => {
-            let (column, value, flipped) = match (plan.expr(left), plan.expr(right)) {
-                (Expr::Column(column), Expr::Constant(value)) => (column, value, false),
-                (Expr::Constant(value), Expr::Column(column)) => (column, value, true),
-                _ => return None,
-            };
-            let said = match op {
-                CompareOp::Equal => Said::Equal(vec![atom]),
-                CompareOp::Less
-                | CompareOp::LessOrEqual
-                | CompareOp::Greater
-                | CompareOp::GreaterOrEqual => {
-                    let below = matches!(op, CompareOp::Greater | CompareOp::GreaterOrEqual);
-                    Said::Bound {
-                        upper: below == flipped,
-                        value: Edge::of_value(plan.value(value))?,
-                        inclusive: matches!(op, CompareOp::LessOrEqual | CompareOp::GreaterOrEqual),
-                    }
+    if let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(atom) {
+        let (column, value, flipped) = if let (Some(col), Some(constant)) =
+            (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ConstantExpr>(right))
+        {
+            (col.binding, constant.value, false)
+        } else if let (Some(constant), Some(col)) =
+            (plan.expr_as::<ConstantExpr>(left), plan.expr_as::<ColumnExpr>(right))
+        {
+            (col.binding, constant.value, true)
+        } else {
+            return None;
+        };
+        let said = match op {
+            CompareOp::Equal => Said::Equal(vec![atom]),
+            CompareOp::Less
+            | CompareOp::LessOrEqual
+            | CompareOp::Greater
+            | CompareOp::GreaterOrEqual => {
+                let below = matches!(op, CompareOp::Greater | CompareOp::GreaterOrEqual);
+                Said::Bound {
+                    upper: below == flipped,
+                    value: Edge::of_value(plan.value(value))?,
+                    inclusive: matches!(op, CompareOp::LessOrEqual | CompareOp::GreaterOrEqual),
                 }
-                CompareOp::NotEqual | CompareOp::DistinctFrom | CompareOp::NotDistinctFrom => {
-                    return None;
-                }
-            };
-            Some(Test { column, said, atom })
-        }
-        Expr::Conjunction { op: ConjunctionOp::Or, children } => {
-            let list = plan.expr_list(children).to_vec();
-            let mut column = None;
-            for &child in &list {
-                let Test { column: at, said: Said::Equal(_), .. } = test_of(plan, child)? else {
-                    return None;
-                };
-                if column.is_some_and(|column| column != at) {
-                    return None;
-                }
-                column = Some(at);
             }
-            Some(Test { column: column?, said: Said::Equal(list), atom })
+            CompareOp::NotEqual | CompareOp::DistinctFrom | CompareOp::NotDistinctFrom => {
+                return None;
+            }
+        };
+        Some(Test { column, said, atom })
+    } else if let Some(&ConjunctionExpr { op: ConjunctionOp::Or, children }) =
+        plan.expr_as::<ConjunctionExpr>(atom)
+    {
+        let list = plan.expr_list(children).to_vec();
+        let mut column = None;
+        for &child in &list {
+            let Test { column: at, said: Said::Equal(_), .. } = test_of(plan, child)? else {
+                return None;
+            };
+            if column.is_some_and(|column| column != at) {
+                return None;
+            }
+            column = Some(at);
         }
-        _ => None,
+        Some(Test { column: column?, said: Said::Equal(list), atom })
+    } else {
+        None
     }
 }
 
@@ -1545,7 +1565,7 @@ fn joined_with(plan: &mut Plan, op: ConjunctionOp, parts: &[ExprRef]) -> ExprRef
         return *only;
     }
     let children = plan.add_expr_list(parts);
-    plan.add_expr(Expr::Conjunction { op, children }, LogicalType::Boolean)
+    plan.add_expression(ConjunctionExpr { op, children }, LogicalType::Boolean)
 }
 
 /// `Filter / [Limit | Project]* / rest` rebuilt as `Project* / Filter / Limit* / rest`.
@@ -1721,7 +1741,7 @@ fn substituted(plan: &mut Plan, expr: ExprRef, index: u32, held: &[ExprRef]) -> 
 /// The indexing is checked by [`substitutable`], which is the only thing that says an expression may
 /// be handed to this.
 fn substitute(plan: &mut Plan, expr: ExprRef, index: u32, held: &[ExprRef]) -> ExprRef {
-    if let Expr::Column(binding) = plan.expr(expr) {
+    if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(expr) {
         return if binding.table == index { held[binding.column as usize] } else { expr };
     }
     walk::rebuild(plan, expr, &mut |plan, child| substitute(plan, child, index, held))

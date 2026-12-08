@@ -22,6 +22,9 @@ pub struct DependentJoin {
 }
 
 impl LogicalOperator for DependentJoin {
+    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
+        visitor.visit_dependent_join(self);
+    }
     fn keyword(&self) -> &'static str {
         "DependentJoin"
     }

@@ -3,7 +3,7 @@
 use brew_common::{Error, Span, SqlState};
 use brew_parser::NONE;
 use brew_parser::ast::{
-    Closed, Cte, Cycle, Defined, Distinct, Expr, JoinKind, JoinNames, Nulls, Order, OrderItem,
+    Closed, Cte, Cycle, Defined, Distinct, FunctionExpr, JoinKind, JoinNames, Nulls, Order, OrderItem,
     Quantifier, Query, QueryBody, QueryRef, Search, Select, SetOp, Slice, Source, SourceRef,
     Statement, Target, WindowBound, WindowExclude, WindowRef, WindowSpec, WindowUnit,
 };
@@ -804,7 +804,8 @@ impl Transform<'_> {
         let named = call.args.iter().flatten().any(|node| matches!(node, Node::NamedArgExpr(_)));
         if !named {
             let expr = self.function(call)?;
-            let Expr::Function { name, args, .. } = self.ast.expr(expr) else {
+            let Some(&FunctionExpr { name, args, .. }) = self.ast.expr_as::<FunctionExpr>(expr)
+            else {
                 return clause("FuncCall");
             };
             let args: Vec<Target> =

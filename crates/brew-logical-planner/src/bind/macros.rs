@@ -682,8 +682,7 @@ impl Binder<'_> {
         named: &[ast::Target],
         scope: &Scope,
     ) -> Result<(String, Vec<String>, Vec<String>)> {
-        let starred =
-            positional.iter().any(|&argument| matches!(ast.expr(argument), ast::Expr::Star { .. }));
+        let starred = positional.iter().any(|&argument| ast.is_expr::<ast::StarExpr>(argument));
         if !starred {
             let mut fitting = Vec::new();
             for overload in overloads {
@@ -1092,7 +1091,7 @@ fn checked(
     let Some(expr) = first_target(&parsed) else {
         return Ok(false);
     };
-    if matches!(parsed.expr(expr), ast::Expr::Star { .. }) {
+    if parsed.is_expr::<ast::StarExpr>(expr) {
         return Err(Error::binder("STAR expression is not supported here"));
     }
     if let Err(error) =

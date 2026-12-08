@@ -19,9 +19,9 @@
 use std::fmt::Write as _;
 
 use crate::ast::{
-    Ast, ConflictAction, Distinct, Expr, ExprRef, Insert, LiteralKind, NONE, Order, OrderItem,
-    QueryBody, QueryRef, Slice, Source, SourceRef, Statement, StrRef, Target, WindowBound,
-    WindowRef,
+    Ast, CaseExpr, ConflictAction, Distinct, ExprRef, FunctionExpr, Insert, NONE, Order, OrderItem,
+    QueryBody, QueryRef, Slice, Source, SourceRef, StarExpr, Statement, StrRef, Target,
+    WindowBound, WindowExpr, WindowRef,
 };
 
 /// Every statement of the script, one on each line.
@@ -59,6 +59,71 @@ pub fn expression(ast: &Ast, expr: ExprRef) -> String {
 #[must_use]
 pub fn query(ast: &Ast, query: QueryRef) -> String {
     Shape { ast }.query(query)
+}
+
+pub(crate) fn shape_string(ast: &Ast, index: StrRef) -> String {
+    Shape { ast }.string(index)
+}
+
+pub(crate) fn shape_names(ast: &Ast, slice: Slice) -> String {
+    Shape { ast }.names(slice)
+}
+
+pub(crate) fn shape_exprs(ast: &Ast, slice: Slice) -> String {
+    Shape { ast }.exprs(slice)
+}
+
+pub(crate) fn shape_star(ast: &Ast, expr: ExprRef, star: StarExpr) -> String {
+    let shape = Shape { ast };
+    let lists = ast.star_lists(expr);
+    let renames = shape.targets(lists.renames);
+    let excluded: Vec<String> =
+        ast.name_list(lists.exclude).iter().map(|&name| shape.names(name)).collect();
+    format!(
+        "star{{{}, replace: {}, exclude: [{}], rename: {renames}}}",
+        shape.names(star.qualifier),
+        shape.targets(star.replacements),
+        excluded.join(", ")
+    )
+}
+
+pub(crate) fn shape_function(ast: &Ast, expr: ExprRef, func: FunctionExpr) -> String {
+    let shape = Shape { ast };
+    let mut out = format!(
+        "call{{{}, {}, distinct: {}, filter: {}",
+        shape.names(func.name),
+        shape.exprs(func.args),
+        func.distinct,
+        shape.expr(func.filter)
+    );
+    shape.call_extras(expr, &mut out);
+    out + "}"
+}
+
+pub(crate) fn shape_window(ast: &Ast, expr: ExprRef, win: WindowExpr) -> String {
+    let shape = Shape { ast };
+    let mut out = format!(
+        "over{{{}, {}, distinct: {}, filter: {}, ignore_nulls: {}, order: {}, {}",
+        shape.names(win.name),
+        shape.exprs(win.args),
+        win.distinct,
+        shape.expr(win.filter),
+        win.ignore_nulls,
+        shape.order(ast.order_list(win.order)),
+        shape.window(win.spec)
+    );
+    shape.call_extras(expr, &mut out);
+    out + "}"
+}
+
+pub(crate) fn shape_case(ast: &Ast, case: CaseExpr) -> String {
+    let shape = Shape { ast };
+    let arms: Vec<String> = ast
+        .arm_list(case.arms)
+        .iter()
+        .map(|arm| format!("{} => {}", shape.expr(arm.when), shape.expr(arm.then)))
+        .collect();
+    format!("case{{{}, [{}], else {}}}", shape.expr(case.operand), arms.join(", "), shape.expr(case.otherwise))
 }
 
 struct Shape<'a> {
@@ -166,130 +231,9 @@ impl Shape<'_> {
         if expr == NONE {
             return "-".to_string();
         }
-        let ast = self.ast;
-        match ast.expr(expr) {
-            Expr::Star { qualifier, replacements } => {
-                let lists = ast.star_lists(expr);
-                let renames = self.targets(lists.renames);
-                let excluded: Vec<String> =
-                    ast.name_list(lists.exclude).iter().map(|&name| self.names(name)).collect();
-                format!(
-                    "star{{{}, replace: {}, exclude: [{}], rename: {renames}}}",
-                    self.names(qualifier),
-                    self.targets(replacements),
-                    excluded.join(", ")
-                )
-            }
-            Expr::Columns { inner, unpacked } => {
-                format!("columns{{{}, unpacked: {unpacked}}}", self.expr(inner))
-            }
-            Expr::Fields { record } => format!("fields{{{}}}", self.expr(record)),
-            Expr::Column { name } => format!("column{}", self.names(name)),
-            Expr::Positional { index } => format!("#{index}"),
-            Expr::Literal { kind, text } => match kind {
-                LiteralKind::Null | LiteralKind::True | LiteralKind::False => {
-                    format!("{kind:?}").to_lowercase()
-                }
-                _ => format!("{}{{{}}}", format!("{kind:?}").to_lowercase(), self.string(text)),
-            },
-            Expr::Unary { op, operand } => format!("{op:?}({})", self.expr(operand)),
-            Expr::Binary { op, left, right } => {
-                let op = match op {
-                    crate::ast::BinaryOp::Named(name) => self.string(name),
-                    other => format!("{other:?}"),
-                };
-                format!("({} {op} {})", self.expr(left), self.expr(right))
-            }
-            Expr::Function { name, args, distinct, filter } => {
-                let mut out = format!(
-                    "call{{{}, {}, distinct: {distinct}, filter: {}",
-                    self.names(name),
-                    self.exprs(args),
-                    self.expr(filter)
-                );
-                self.call_extras(expr, &mut out);
-                out + "}"
-            }
-            Expr::Window { name, args, distinct, filter, ignore_nulls, order, spec } => {
-                let mut out = format!(
-                    "over{{{}, {}, distinct: {distinct}, filter: {}, ignore_nulls: {ignore_nulls}, order: {}, {}",
-                    self.names(name),
-                    self.exprs(args),
-                    self.expr(filter),
-                    self.order(ast.order_list(order)),
-                    self.window(spec)
-                );
-                self.call_extras(expr, &mut out);
-                out + "}"
-            }
-            Expr::Cast { operand, ty, try_cast } => {
-                let word = if try_cast { "try_cast" } else { "cast" };
-                format!("{word}{{{}, {}}}", self.expr(operand), self.string(ty))
-            }
-            Expr::Case { operand, arms, otherwise } => {
-                let arms: Vec<String> = ast
-                    .arm_list(arms)
-                    .iter()
-                    .map(|arm| format!("{} => {}", self.expr(arm.when), self.expr(arm.then)))
-                    .collect();
-                format!(
-                    "case{{{}, [{}], else {}}}",
-                    self.expr(operand),
-                    arms.join(", "),
-                    self.expr(otherwise)
-                )
-            }
-            Expr::Between { operand, low, high, negated } => format!(
-                "between{{{}, {}, {}, negated: {negated}}}",
-                self.expr(operand),
-                self.expr(low),
-                self.expr(high)
-            ),
-            Expr::In { operand, list, negated } => {
-                format!("in{{{}, {}, negated: {negated}}}", self.expr(operand), self.exprs(list))
-            }
-            Expr::InSubquery { operand, query, negated } => format!(
-                "in_query{{{}, {}, negated: {negated}}}",
-                self.expr(operand),
-                self.query(query)
-            ),
-            Expr::QuantifiedSubquery { operand, op, query, all } => format!(
-                "quantified_query{{{}, {op:?}, all: {all}, {}}}",
-                self.expr(operand),
-                self.query(query)
-            ),
-            Expr::QuantifiedArray { operand, op, array, all } => format!(
-                "quantified_array{{{}, {op:?}, all: {all}, {}}}",
-                self.expr(operand),
-                self.expr(array)
-            ),
-            Expr::Default => "default".to_string(),
-            Expr::Parameter { name } => format!("${}", ast.string(name)),
-            Expr::List { items } => {
-                let array = if ast.written_as_array(expr) { "array" } else { "list" };
-                format!("{array}{}", self.exprs(items))
-            }
-            Expr::Lambda { params, body } => {
-                format!("lambda{{{}, {}}}", self.names(params), self.expr(body))
-            }
-            Expr::Struct { names, values } => {
-                format!("struct{{{}, {}}}", self.names(names), self.exprs(values))
-            }
-            Expr::Row { items } => format!("row{}", self.exprs(items)),
-            Expr::Subquery { query, array } => {
-                format!("subquery{{{}, array: {array}}}", self.query(query))
-            }
-            Expr::Exists { query, negated } => {
-                format!("exists{{{}, negated: {negated}}}", self.query(query))
-            }
-            Expr::MultiAssign { source, column, columns } => {
-                format!("multiassign{{{}, {column} of {columns}}}", self.expr(source))
-            }
-            Expr::Extension(ext) => {
-                let name = ast.extension_expr(ext).map_or("extension", |n| n.name());
-                format!("extension{{{name}, {}}}", crate::expression::deparse_extension(ast, expr, ext))
-            }
-        }
+        let mut out = String::new();
+        let _ = self.ast.expression(expr).shape(self.ast, expr, &mut out);
+        out
     }
 
     fn source(&self, source: SourceRef) -> String {

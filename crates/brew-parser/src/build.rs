@@ -10,9 +10,10 @@ use std::collections::HashMap;
 use brew_common::Span;
 
 use crate::ast::{
-    Ast, BinaryOp, CaseArm, ColumnDef, ConflictAction, Expr, ExprRef, Index, Insert, JoinKind,
-    LiteralKind, NONE, OrderItem, Overriding, Query, QueryBody, QueryRef, Select, SelectRef, Slice,
-    Source, SourceRef, Statement, StrRef, Target, Truncate, WindowRef, WindowSpec,
+    Ast, BinaryOp, CaseArm, ColumnDef, ColumnExpr, ConflictAction, ExprRef, Index, Insert,
+    InsertParsedExpression, JoinKind, LiteralExpr, LiteralKind, NONE, OrderItem, Overriding, Query,
+    QueryBody, QueryRef, Select, SelectRef, Slice, Source, SourceRef, StarExpr, Statement, StrRef,
+    Target, Truncate, WindowRef, WindowSpec,
 };
 
 /// The strings already in an [`Ast`], so that one text is held once.
@@ -43,9 +44,8 @@ fn tail<T>(vector: &[T], start: usize) -> Slice {
 
 impl Ast {
     /// Add an expression that covers `span`.
-    pub fn push_expr(&mut self, expr: Expr, span: Span) -> ExprRef {
-        let index = self.exprs.len() as u32;
-        self.exprs.push(expr);
+    pub fn push_expr(&mut self, expr: impl InsertParsedExpression, span: Span) -> ExprRef {
+        let index = expr.insert(&mut self.exprs);
         self.expr_spans.push(span);
         index
     }
@@ -307,7 +307,7 @@ impl Ast {
             None => {
                 let hit = if filter == NONE { self.true_literal(span) } else { filter };
                 let star = self.push_expr(
-                    Expr::Star { qualifier: Slice::default(), replacements: Slice::default() },
+                    StarExpr { qualifier: Slice::default(), replacements: Slice::default() },
                     span,
                 );
                 let mut targets =
@@ -364,7 +364,7 @@ impl Ast {
         let inner = self.target_slice(inner);
         let select = self.push_select(Select { targets: inner, from, filter, ..Select::empty() });
         let one = interned.intern(self, "1");
-        let limit = self.push_expr(Expr::Literal { kind: LiteralKind::Number, text: one }, span);
+        let limit = self.push_expr(LiteralExpr { kind: LiteralKind::Number, text: one }, span);
         let query =
             self.push_query(Query { limit, ..Query::bare(QueryBody::Select(select)) }, span);
         let right = self.push_source(
@@ -386,11 +386,11 @@ impl Ast {
         );
         let from = self.source_slice([join]);
         let qualifier = self.part_slice([alias]);
-        let star = self.push_expr(Expr::Star { qualifier, replacements: Slice::default() }, span);
+        let star = self.push_expr(StarExpr { qualifier, replacements: Slice::default() }, span);
         let mut targets = vec![Target { expr: star, alias: NONE }];
         for named in outer_names {
             let name = self.part_slice([matched, named]);
-            let column = self.push_expr(Expr::Column { name }, span);
+            let column = self.push_expr(ColumnExpr { name }, span);
             targets.push(Target { expr: column, alias: NONE });
         }
         let targets = self.target_slice(targets);
@@ -439,7 +439,7 @@ impl Ast {
     }
 
     fn true_literal(&mut self, span: Span) -> ExprRef {
-        self.push_expr(Expr::Literal { kind: LiteralKind::True, text: NONE }, span)
+        self.push_expr(LiteralExpr { kind: LiteralKind::True, text: NONE }, span)
     }
 }
 

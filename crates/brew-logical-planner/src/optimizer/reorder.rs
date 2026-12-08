@@ -43,7 +43,11 @@
 use brew_common::rules::Rule;
 use brew_common::{LogicalType, PhysicalType, Result};
 use crate::plan as logical;
-use crate::plan::{ConjunctionOp, Expr, ExprRef, NodeRef, Plan, Slice};
+use crate::plan::{
+    AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, ConjunctionExpr,
+    ConjunctionOp, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr, LambdaExpr,
+    LambdaParamExpr, NodeRef, Plan, Slice, WindowExpr,
+};
 
 use crate::optimizer::estimate::{self, Facts};
 use crate::optimizer::pass::{Context, Pass, top_down};
@@ -85,8 +89,8 @@ impl Pass for FilterOrder {
                 continue;
             };
             if let Some(ordered) = ordered(plan, input, predicate, context.facts()) {
-                let rewritten = plan.add_expr(
-                    Expr::Conjunction { op: ConjunctionOp::And, children: ordered },
+                let rewritten = plan.add_expression(
+                    ConjunctionExpr { op: ConjunctionOp::And, children: ordered },
                     LogicalType::Boolean,
                 );
                 if let Some(logical::Filter { predicate, .. }) =
@@ -106,7 +110,9 @@ impl Pass for FilterOrder {
 /// anything is written. A pass that rewrote first and checked afterwards would have to be able to
 /// put a predicate back, and the plan has no way of forgetting an expression it has already added.
 fn ordered(plan: &mut Plan, input: NodeRef, predicate: ExprRef, stats: &Facts) -> Option<Slice> {
-    let Expr::Conjunction { op: ConjunctionOp::And, children } = plan.expr(predicate) else {
+    let &ConjunctionExpr { op: ConjunctionOp::And, children } =
+        plan.expr_as::<ConjunctionExpr>(predicate)?
+    else {
         return None;
     };
     let parts = plan.expr_list(children).to_vec();
@@ -185,44 +191,77 @@ fn modelled(conjuncts: &[Conjunct]) -> f64 {
 /// nothing reads the number itself, only which of two of them is larger, and the differences that
 /// decide an order are the big ones.
 fn cost(plan: &Plan, expr: ExprRef) -> f64 {
-    match plan.expr(expr) {
-        Expr::Input(_) => unreachable!("physical input slots cannot enter logical optimization"),
-        // Read straight out of the chunk at the point it is wanted, so there is nothing to run.
-        Expr::Column(_) => 0.0,
-        // One vector built per chunk, however many rows the chunk has.
-        Expr::Constant(_) => 0.25,
-        // The operands carry the cost of a connective, and they are what is charged for.
-        Expr::Conjunction { children, .. } => summed(plan, children),
-        Expr::Cast { input, .. } => 2.0 * touching(plan.expr_type(input)) + cost(plan, input),
-        Expr::Compare { left, right, .. } => {
-            touching(plan.expr_type(left)) + cost(plan, left) + cost(plan, right)
+    struct Visitor<'a> {
+        plan: &'a Plan,
+        expr: ExprRef,
+        result: f64,
+    }
+    impl BoundExprVisitor for Visitor<'_> {
+        fn visit_input(&mut self, _: &InputExpr) {
+            unreachable!("physical input slots cannot enter logical optimization");
         }
-        Expr::Function { args, .. } => {
-            let widest = plan
-                .expr_list(args)
+        // Read straight out of the chunk at the point it is wanted, so there is nothing to run.
+        fn visit_column(&mut self, _: &ColumnExpr) {
+            self.result = 0.0;
+        }
+        // One vector built per chunk, however many rows the chunk has.
+        fn visit_constant(&mut self, _: &ConstantExpr) {
+            self.result = 0.25;
+        }
+        // The operands carry the cost of a connective, and they are what is charged for.
+        fn visit_conjunction(&mut self, expr: &ConjunctionExpr) {
+            self.result = summed(self.plan, expr.children);
+        }
+        fn visit_cast(&mut self, expr: &CastExpr) {
+            self.result =
+                2.0 * touching(self.plan.expr_type(expr.input)) + cost(self.plan, expr.input);
+        }
+        fn visit_compare(&mut self, expr: &CompareExpr) {
+            self.result = touching(self.plan.expr_type(expr.left))
+                + cost(self.plan, expr.left)
+                + cost(self.plan, expr.right);
+        }
+        fn visit_function(&mut self, expr: &FunctionExpr) {
+            let widest = self
+                .plan
+                .expr_list(expr.args)
                 .iter()
-                .map(|&argument| touching(plan.expr_type(argument)))
+                .map(|&argument| touching(self.plan.expr_type(argument)))
                 .fold(1.0, f64::max);
-            4.0 * widest + summed(plan, args)
+            self.result = 4.0 * widest + summed(self.plan, expr.args);
         }
         // A branch per arm, each of which is an expression of its own that this does not look
         // inside. Charging for the arms alone understates it and says the right thing about the
         // order, which is that a `CASE` is not what you want in front.
-        Expr::Case { arms, .. } => 4.0 * plan.arm_list(arms).len() as f64,
+        fn visit_case(&mut self, expr: &CaseExpr) {
+            self.result = 4.0 * self.plan.arm_list(expr.arms).len() as f64;
+        }
         // An aggregate or a window inside a filter is a shape the binder does not build, and
         // costing one would be inventing a number for something that cannot get here.
-        Expr::Aggregate { .. } | Expr::Window { .. } => 0.0,
+        fn visit_aggregate(&mut self, _: &AggregateExpr) {
+            self.result = 0.0;
+        }
+        fn visit_window(&mut self, _: &WindowExpr) {
+            self.result = 0.0;
+        }
         // A parameter is read out of the chunk the body runs over, the way a column is.
-        Expr::LambdaParam(_) => 0.0,
+        fn visit_lambda_param(&mut self, _: &LambdaParamExpr) {
+            self.result = 0.0;
+        }
         // A body runs once per element rather than once per row, and the list's length is not
         // known here, so it is charged as a `CASE` is, by what it holds and not by how often.
-        Expr::Lambda { body, .. } => 4.0 + cost(plan, body),
-        Expr::Extension(_) => {
+        fn visit_lambda(&mut self, expr: &LambdaExpr) {
+            self.result = 4.0 + cost(self.plan, expr.body);
+        }
+        fn visit_extension(&mut self, _: &dyn Expression) {
             let mut total = 4.0;
-            plan.for_each_operand(expr, &mut |child| total += cost(plan, child));
-            total
+            self.plan.for_each_operand(self.expr, &mut |child| total += cost(self.plan, child));
+            self.result = total;
         }
     }
+    let mut visitor = Visitor { plan, expr, result: 0.0 };
+    plan.expression(expr).accept(&mut visitor);
+    visitor.result
 }
 
 /// What a run of expressions costs together.

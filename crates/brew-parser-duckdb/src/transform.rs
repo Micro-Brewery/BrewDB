@@ -21,7 +21,7 @@ use brew_common::{Error, IdentifierCase, Result, Span, SqlState, Value};
 
 use brew_parser::ast::{
     AlterAction, Ast, Attach, BinaryOp, CaseArm, ColumnDef, Conflict, ConflictAction, Constraint,
-    CopyTo, CreateTable, CreateView, Cte, Distinct, DropTable, Expr, ExprRef, Index, Insert,
+    CopyTo, CreateTable, CreateView, Cte, Distinct, DropTable, BetweenExpr, BinaryExpr, CaseExpr, CastExpr, ColumnExpr, ColumnsExpr, DefaultExpr, ExistsExpr, FieldsExpr, FunctionExpr, InExpr, InSubqueryExpr, LambdaExpr, ListExpr, LiteralExpr, ParameterExpr, PositionalExpr, QuantifiedArrayExpr, QuantifiedSubqueryExpr, RowExpr, StarExpr, StructExpr, SubqueryExpr, UnaryExpr, WindowExpr, ExprRef, Index, Insert,
     JoinKind, LiteralKind, MacroDef, MacroOverload, Nulls, OptionArg, Order, OrderItem, Overriding,
     Pivot, PivotColumn, Quantifier, Query, QueryBody, QueryRef, Scope, Select, SelectRef, SetOp,
     Setting, Slice, Source, SourceRef, StarLists, Statement, StrRef, Target, Transaction, Trigger,
@@ -379,7 +379,7 @@ impl<'a> Transform<'a> {
     }
 
     /// Push an expression and return its index.
-    fn push(&mut self, expr: Expr) -> ExprRef {
+    fn push(&mut self, expr: impl brew_parser::InsertParsedExpression) -> ExprRef {
         self.ast.push_expr(expr, self.current_span)
     }
 
@@ -847,19 +847,17 @@ impl<'a> Transform<'a> {
         if values.is_empty() {
             return Ok(Statement::Execute { name, values: NONE });
         }
-        let scalar = self.ast.exprs[first..].iter().all(|expr| {
-            !matches!(
-                expr,
-                Expr::Star { .. }
-                    | Expr::Columns { .. }
-                    | Expr::Fields { .. }
-                    | Expr::Column { .. }
-                    | Expr::Positional { .. }
-                    | Expr::Subquery { .. }
-                    | Expr::InSubquery { .. }
-                    | Expr::QuantifiedSubquery { .. }
-                    | Expr::Exists { .. }
-            )
+        let scalar = self.ast.expr_range(first).all(|id| {
+            let expr = self.ast.expression(id);
+            !(expr.is::<StarExpr>()
+                || expr.is::<ColumnsExpr>()
+                || expr.is::<FieldsExpr>()
+                || expr.is::<ColumnExpr>()
+                || expr.is::<PositionalExpr>()
+                || expr.is::<SubqueryExpr>()
+                || expr.is::<InSubqueryExpr>()
+                || expr.is::<QuantifiedSubqueryExpr>()
+                || expr.is::<ExistsExpr>())
         });
         if !scalar {
             return Err(Error::invalid_input(
@@ -1120,7 +1118,7 @@ impl<'a> Transform<'a> {
     fn set_schema(&mut self, text: &str) -> Statement {
         let name = self.intern("schema");
         let text = self.intern(text);
-        let value = self.push(Expr::Literal { kind: LiteralKind::String, text });
+        let value = self.push(LiteralExpr { kind: LiteralKind::String, text });
         let index = self.ast.settings.len() as u32;
         self.ast.settings.push(Setting { name, scope: Scope::Unwritten, value, pragma: false });
         Statement::Set(index)
@@ -1170,7 +1168,7 @@ impl<'a> Transform<'a> {
             _ => return self.unsupported(zone),
         };
         let text = self.intern(&text);
-        let value = self.push(Expr::Literal { kind: LiteralKind::String, text });
+        let value = self.push(LiteralExpr { kind: LiteralKind::String, text });
         let index = self.ast.settings.len() as u32;
         self.ast.settings.push(Setting { name, scope: Scope::Unwritten, value, pragma: false });
         Ok(Statement::Set(index))
@@ -1281,13 +1279,13 @@ impl<'a> Transform<'a> {
     /// clause here for a column to come out of. Only a name is turned: `PRAGMA table_info(1)` stays
     /// an integer and is told there is no overload that takes one, which is what the pin says too.
     fn quoted(&mut self, expr: ExprRef) -> ExprRef {
-        let Expr::Column { name } = self.ast.exprs[expr as usize] else {
+        let Some(&ColumnExpr { name }) = self.ast.expr_as::<ColumnExpr>(expr) else {
             return expr;
         };
         let written: Vec<&str> = self.ast.name(name).collect();
         let joined = written.join(".");
         let text = self.intern(&joined);
-        self.push(Expr::Literal { kind: LiteralKind::String, text })
+        self.push(LiteralExpr { kind: LiteralKind::String, text })
     }
 
     /// `SetVariableOrSetting <- SetVariable / SetSetting`, where the setting carries a scope word.
@@ -1421,7 +1419,9 @@ impl<'a> Transform<'a> {
             self.named_nodes(inner, "IndexElement", &mut found);
             for element in found {
                 let expr = self.expr(self.find(element, "Expression"))?;
-                if let Expr::Binary { op: BinaryOp::Collate, .. } = self.ast.exprs[expr as usize] {
+                if let Some(&BinaryExpr { op: BinaryOp::Collate, .. }) =
+                    self.ast.expr_as::<BinaryExpr>(expr)
+                {
                     return Err(Error::not_implemented("Index with collation not supported yet!"));
                 }
                 elements.push(expr);
@@ -1430,7 +1430,7 @@ impl<'a> Transform<'a> {
             for kid in self.kids(self.find(list, "ColumnList")).collect::<Vec<_>>() {
                 let part = self.identifier(kid);
                 let name = self.part_slice(vec![part]);
-                elements.push(self.push(Expr::Column { name }));
+                elements.push(self.push(ColumnExpr { name }));
             }
         }
         let kind = self.find(inner, "IndexType");
@@ -1597,61 +1597,70 @@ impl<'a> Transform<'a> {
 
     fn constant_value(&self, expr: ExprRef, minus: bool) -> Result<Option<i64>> {
         let negated = |operand: ExprRef| -> Result<Option<i64>> {
-            if !matches!(self.ast.expr(operand), Expr::Literal { .. }) {
+            if !self.ast.is_expr::<LiteralExpr>(operand) {
                 return Err(Error::invalid_input(
                     "Expected constant expression as child of minus function",
                 ));
             }
             Ok(self.constant_value(operand, false)?.map(i64::wrapping_neg))
         };
-        match self.ast.expr(expr) {
-            Expr::Literal { kind: LiteralKind::Null, .. } => Ok(None),
-            Expr::Literal { kind: LiteralKind::True, .. } => Ok(Some(1)),
-            Expr::Literal { kind: LiteralKind::False, .. } => Ok(Some(0)),
-            Expr::Literal { kind: LiteralKind::Number, text } => {
-                let text = self.ast.string(text);
-                text.parse::<i64>()
-                    .ok()
-                    .or_else(|| {
-                        text.parse::<f64>()
-                            .ok()
-                            .filter(|value| value.abs() < 9.2e18)
-                            .map(|value| value.round() as i64)
+        if let Some(&LiteralExpr { kind, text }) = self.ast.expr_as::<LiteralExpr>(expr) {
+            return match kind {
+                LiteralKind::Null => Ok(None),
+                LiteralKind::True => Ok(Some(1)),
+                LiteralKind::False => Ok(Some(0)),
+                LiteralKind::Number => {
+                    let text = self.ast.string(text);
+                    text.parse::<i64>()
+                        .ok()
+                        .or_else(|| {
+                            text.parse::<f64>()
+                                .ok()
+                                .filter(|value| value.abs() < 9.2e18)
+                                .map(|value| value.round() as i64)
+                        })
+                        .map(Some)
+                        .ok_or_else(|| {
+                            Error::conversion(format!(
+                                "Type DECIMAL with value {text} can't be cast because the value is out \
+                                 of range for the destination type INT64"
+                            ))
+                        })
+                }
+                LiteralKind::String => {
+                    let text = self.ast.string(text);
+                    text.trim().parse::<i64>().map(Some).map_err(|_| {
+                        Error::invalid_input(format!("Could not convert string '{text}' to INT64"))
                     })
-                    .map(Some)
-                    .ok_or_else(|| {
-                        Error::conversion(format!(
-                            "Type DECIMAL with value {text} can't be cast because the value is out \
-                             of range for the destination type INT64"
-                        ))
-                    })
-            }
-            Expr::Literal { kind: LiteralKind::String, text } => {
-                let text = self.ast.string(text);
-                text.trim().parse::<i64>().map(Some).map_err(|_| {
-                    Error::invalid_input(format!("Could not convert string '{text}' to INT64"))
-                })
-            }
-            Expr::Unary { op: UnaryOp::Negate, operand } => negated(operand),
-            Expr::Binary { op: BinaryOp::Subtract, left, .. } if minus => negated(left),
-            Expr::Binary { op, .. } if minus => {
-                let name = match op {
-                    BinaryOp::Add => "+",
-                    BinaryOp::Multiply => "*",
-                    BinaryOp::Divide => "/",
-                    BinaryOp::IntegerDivide => "//",
-                    BinaryOp::Modulo => "%",
-                    BinaryOp::Power => "**",
-                    BinaryOp::Caret => "^",
-                    BinaryOp::Concat => "||",
-                    _ => return Err(Error::parser("Expected constant expression.")),
-                };
-                Err(Error::invalid_input(format!(
-                    "Expected a minus function instead of \"{name}\""
-                )))
-            }
-            _ => Err(Error::parser("Expected constant expression.")),
+                }
+                LiteralKind::Blob => Err(Error::parser("Expected constant expression.")),
+            };
         }
+        if let Some(&UnaryExpr { op: UnaryOp::Negate, operand }) = self.ast.expr_as::<UnaryExpr>(expr) {
+            return negated(operand);
+        }
+        if let Some(&BinaryExpr { op, left, .. }) = self.ast.expr_as::<BinaryExpr>(expr)
+            && minus
+        {
+            if op == BinaryOp::Subtract {
+                return negated(left);
+            }
+            let name = match op {
+                BinaryOp::Add => "+",
+                BinaryOp::Multiply => "*",
+                BinaryOp::Divide => "/",
+                BinaryOp::IntegerDivide => "//",
+                BinaryOp::Modulo => "%",
+                BinaryOp::Power => "**",
+                BinaryOp::Caret => "^",
+                BinaryOp::Concat => "||",
+                _ => return Err(Error::parser("Expected constant expression.")),
+            };
+            return Err(Error::invalid_input(format!(
+                "Expected a minus function instead of \"{name}\""
+            )));
+        }
+        Err(Error::parser("Expected constant expression."))
     }
 
     /// `ALTER SEQUENCE name OWNED BY table`, the one `ALTER` there is so far.
@@ -2840,12 +2849,15 @@ impl<'a> Transform<'a> {
         }
         let from = self.ast.exprs.len();
         let body = self.write_statement(node)?;
-        let reads_row = self.ast.exprs[from..].iter().any(|expr| match *expr {
-            Expr::Column { name } if name.len > 1 => {
+        let reads_row = self.ast.expr_range(from).any(|id| {
+            if let Some(&ColumnExpr { name }) = self.ast.expr_as::<ColumnExpr>(id)
+                && name.len > 1
+            {
                 let first = self.ast.string(self.ast.parts[name.start as usize]);
                 first.eq_ignore_ascii_case("new") || first.eq_ignore_ascii_case("old")
+            } else {
+                false
             }
-            _ => false,
         });
         let written = self.trigger_written(node, body)?;
         let fired = if row && reads_row {
@@ -3193,7 +3205,7 @@ impl<'a> Transform<'a> {
                 for index in columns.start..columns.start + columns.len {
                     let part = self.ast.parts[index as usize];
                     let name = self.part_slice(vec![part]);
-                    let expr = self.push(Expr::Column { name });
+                    let expr = self.push(ColumnExpr { name });
                     targets.push(Target { expr, alias: NONE });
                 }
                 let targets = self.target_slice(targets);
@@ -3242,7 +3254,7 @@ impl<'a> Transform<'a> {
                 parameter
             };
             let value = value.unwrap_or_else(|| {
-                self.push(Expr::Literal { kind: LiteralKind::True, text: NONE })
+                self.push(LiteralExpr { kind: LiteralKind::True, text: NONE })
             });
             options.push((parameter, value));
         }
@@ -3262,7 +3274,7 @@ impl<'a> Transform<'a> {
             }
         };
         let text = self.intern(&path);
-        let path = self.push(Expr::Literal { kind: LiteralKind::String, text });
+        let path = self.push(LiteralExpr { kind: LiteralKind::String, text });
         let mut args = vec![Target { expr: path, alias: NONE }];
         for (parameter, expr) in options {
             let alias = self.intern(parameter);
@@ -3419,10 +3431,10 @@ impl<'a> Transform<'a> {
         let mut items = Vec::with_capacity(names.len());
         for name in names {
             let text = self.intern(&name);
-            items.push(self.push(Expr::Literal { kind: LiteralKind::String, text }));
+            items.push(self.push(LiteralExpr { kind: LiteralKind::String, text }));
         }
         let items = self.expr_slice(items);
-        Ok(self.push(Expr::List { items }))
+        Ok(self.push(ListExpr { items }))
     }
 
     /// `CopyOptions <- 'WITH'? CopyOptionList`, as the format it named, if it named one, and the
@@ -3679,14 +3691,16 @@ impl<'a> Transform<'a> {
             }
         }
         let value = self.expr(self.find(set, "Expression"))?;
-        let items = match self.ast.exprs[value as usize] {
-            Expr::Row { items } => Some(items),
-            Expr::Function { name, args, .. }
-                if name.len == 1 && self.ast.name_text(name).eq_ignore_ascii_case("row") =>
-            {
-                Some(args)
-            }
-            _ => None,
+        let items = if let Some(&RowExpr { items }) = self.ast.expr_as::<RowExpr>(value) {
+            Some(items)
+        } else if let Some(&FunctionExpr { name, args, .. }) =
+            self.ast.expr_as::<FunctionExpr>(value)
+            && name.len == 1
+            && self.ast.name_text(name).eq_ignore_ascii_case("row")
+        {
+            Some(args)
+        } else {
+            None
         };
         let Some(items) = items else {
             return Ok(names.into_iter().map(|name| (name, value)).collect());
@@ -4533,7 +4547,7 @@ impl<'a> Transform<'a> {
     /// `SELECT * FROM <source>`, which is what `DESCRIBE t` means.
     fn star_over(&mut self, source: SourceRef) -> QueryRef {
         let star =
-            self.push(Expr::Star { qualifier: Slice::default(), replacements: Slice::default() });
+            self.push(StarExpr { qualifier: Slice::default(), replacements: Slice::default() });
         let targets = self.target_slice(vec![Target { expr: star, alias: NONE }]);
         let from = self.ast.source_slice([source]);
         let select = self.push_select(Select { targets, from, ..Select::empty() });
@@ -4707,7 +4721,7 @@ impl<'a> Transform<'a> {
             // here rather than in the binder keeps the binder from having to know the shape of the
             // clause that was missing.
             let star = self
-                .push(Expr::Star { qualifier: Slice::default(), replacements: Slice::default() });
+                .push(StarExpr { qualifier: Slice::default(), replacements: Slice::default() });
             let start = self.ast.targets.len() as u32;
             self.ast.targets.push(Target { expr: star, alias: NONE });
             select.targets = Slice { start, len: 1 };
@@ -5098,10 +5112,9 @@ impl<'a> Transform<'a> {
                 entries.push(entry);
             }
         }
-        let tuples =
-            entries.iter().any(|entry| matches!(self.ast.expr(entry.expr), Expr::Row { .. }));
-        let exprs = match self.ast.expr(header) {
-            Expr::Row { items } if tuples => self.ast.expr_list(items).to_vec(),
+        let tuples = entries.iter().any(|entry| self.ast.is_expr::<RowExpr>(entry.expr));
+        let exprs = match self.ast.expr_as::<RowExpr>(header) {
+            Some(&RowExpr { items }) if tuples => self.ast.expr_list(items).to_vec(),
             _ => vec![header],
         };
         let exprs = self.expr_slice(exprs);
@@ -5111,13 +5124,13 @@ impl<'a> Transform<'a> {
 
     /// Whether an entry of a pivot's `IN` list is a qualified name, there or in a row value.
     fn qualified_column(&self, expr: ExprRef) -> bool {
-        match self.ast.expr(expr) {
-            Expr::Column { name } => name.len > 1,
-            Expr::Row { items } => {
-                self.ast.expr_list(items).iter().any(|&item| self.qualified_column(item))
-            }
-            _ => false,
+        if let Some(&ColumnExpr { name }) = self.ast.expr_as::<ColumnExpr>(expr) {
+            return name.len > 1;
         }
+        if let Some(&RowExpr { items }) = self.ast.expr_as::<RowExpr>(expr) {
+            return self.ast.expr_list(items).iter().any(|&item| self.qualified_column(item));
+        }
+        false
     }
 
     /// The names under a `PivotGroupByList`, an `UnpivotHeader` or an `OptionalParensNameList`,
@@ -5166,7 +5179,7 @@ impl<'a> Transform<'a> {
             for at in groups.range() {
                 let group = self.ast.parts[at];
                 let name = self.part_slice(vec![group]);
-                let column = self.push(Expr::Column { name });
+                let column = self.push(ColumnExpr { name });
                 targets.push(Target { expr: column, alias: NONE });
                 grouped.push(column);
             }
@@ -5256,8 +5269,8 @@ impl<'a> Transform<'a> {
     /// held `WITH` definition in scope carried along so the source can still read them.
     fn distinct_values(&mut self, source: SourceRef, expr: ExprRef) -> QueryRef {
         let ty = self.intern("VARCHAR");
-        let cast = self.push(Expr::Cast { operand: expr, ty, try_cast: false });
-        let filter = self.push(Expr::Unary { op: UnaryOp::IsNotNull, operand: expr });
+        let cast = self.push(CastExpr { operand: expr, ty, try_cast: false });
+        let filter = self.push(UnaryExpr { op: UnaryOp::IsNotNull, operand: expr });
         let targets = self.target_slice(vec![Target { expr: cast, alias: NONE }]);
         let from = self.ast.source_slice([source]);
         let select = self.push_select(Select {
@@ -5268,7 +5281,7 @@ impl<'a> Transform<'a> {
             ..Select::empty()
         });
         let text = self.intern("1");
-        let first = self.push(Expr::Literal { kind: LiteralKind::Number, text });
+        let first = self.push(LiteralExpr { kind: LiteralKind::Number, text });
         let order_by = self.order_slice(vec![OrderItem {
             expr: first,
             order: Order::Ascending,
@@ -5343,30 +5356,31 @@ impl<'a> Transform<'a> {
     /// Whether an expression reads nothing, which the pin calls scalar: no column, no star and no
     /// subquery anywhere in it.
     fn scalar(&self, expr: ExprRef) -> bool {
-        match self.ast.expr(expr) {
-            Expr::Column { .. }
-            | Expr::Star { .. }
-            | Expr::Columns { .. }
-            | Expr::Fields { .. }
-            | Expr::Positional { .. }
-            | Expr::Window { .. }
-            | Expr::Subquery { .. }
-            | Expr::Exists { .. }
-            | Expr::InSubquery { .. }
-            | Expr::QuantifiedSubquery { .. } => false,
-            _ => self.ast.children(expr).into_iter().all(|child| self.scalar(child)),
+        let node = self.ast.expression(expr);
+        if node.is::<ColumnExpr>()
+            || node.is::<StarExpr>()
+            || node.is::<ColumnsExpr>()
+            || node.is::<FieldsExpr>()
+            || node.is::<PositionalExpr>()
+            || node.is::<WindowExpr>()
+            || node.is::<SubqueryExpr>()
+            || node.is::<ExistsExpr>()
+            || node.is::<InSubqueryExpr>()
+            || node.is::<QuantifiedSubqueryExpr>()
+        {
+            return false;
         }
+        self.ast.children(expr).into_iter().all(|child| self.scalar(child))
     }
 
     /// Whether a subquery is anywhere in an expression.
     fn subquery_in(&self, expr: ExprRef) -> bool {
-        matches!(
-            self.ast.expr(expr),
-            Expr::Subquery { .. }
-                | Expr::Exists { .. }
-                | Expr::InSubquery { .. }
-                | Expr::QuantifiedSubquery { .. }
-        ) || self.ast.children(expr).into_iter().any(|child| self.subquery_in(child))
+        let node = self.ast.expression(expr);
+        node.is::<SubqueryExpr>()
+            || node.is::<ExistsExpr>()
+            || node.is::<InSubqueryExpr>()
+            || node.is::<QuantifiedSubqueryExpr>()
+            || self.ast.children(expr).into_iter().any(|child| self.subquery_in(child))
     }
 
     /// The pin's refusal of a pivot that takes its values from the data in a view or a macro, which
@@ -5549,7 +5563,7 @@ impl<'a> Transform<'a> {
                 "LogicalAndExpression" | "ColDefAndExpr" if count > 1 => {
                     return self.logical(node, BinaryOp::And);
                 }
-                "DefaultExpression" => return Ok(self.push(Expr::Default)),
+                "DefaultExpression" => return Ok(self.push(DefaultExpr)),
                 "LogicalNotExpression" | "NotComparisonOperand" if count > 1 => {
                     return self.logical_not(node);
                 }
@@ -5578,7 +5592,7 @@ impl<'a> Transform<'a> {
                 }
                 "ColumnReference" => {
                     let name = self.name_parts(node);
-                    return Ok(self.push(Expr::Column { name }));
+                    return Ok(self.push(ColumnExpr { name }));
                 }
                 "StarExpression" => return self.star(node),
                 "ColumnsExpression" => return self.columns(node),
@@ -5589,12 +5603,12 @@ impl<'a> Transform<'a> {
                         return Err(Error::parser("Positional reference node needs to be >= 1"));
                     }
                     let index = u32::try_from(index).unwrap_or(u32::MAX);
-                    return Ok(self.push(Expr::Positional { index }));
+                    return Ok(self.push(PositionalExpr { index }));
                 }
                 "NumberLiteral" => {
                     let text = self.text(node).to_string();
                     let text = self.intern(&text);
-                    return Ok(self.push(Expr::Literal { kind: LiteralKind::Number, text }));
+                    return Ok(self.push(LiteralExpr { kind: LiteralKind::Number, text }));
                 }
                 "StringLiteral" => return self.string_literal(node),
                 "NullLiteral" | "TrueLiteral" | "FalseLiteral" => {
@@ -5603,7 +5617,7 @@ impl<'a> Transform<'a> {
                         "TrueLiteral" => LiteralKind::True,
                         _ => LiteralKind::False,
                     };
-                    return Ok(self.push(Expr::Literal { kind, text: NONE }));
+                    return Ok(self.push(LiteralExpr { kind, text: NONE }));
                 }
                 "FunctionExpression" => return self.function(node),
                 "CoalesceExpression" => return self.coalesce(node),
@@ -5631,7 +5645,7 @@ impl<'a> Transform<'a> {
                 "BoundedListExpression" => return self.list(node),
                 "ArrayParensSelect" => {
                     let query = self.sublink(self.descendant(node, "SelectStatementInternal"))?;
-                    return Ok(self.push(Expr::Subquery { query, array: true }));
+                    return Ok(self.push(SubqueryExpr { query, array: true }));
                 }
                 "ArrayBoundedListExpression" => {
                     let inner = self.find(node, "BoundedListExpression");
@@ -5670,7 +5684,7 @@ impl<'a> Transform<'a> {
     fn apply_tail(&mut self, left: ExprRef, tail: u32) -> Result<ExprRef> {
         if self.name(tail) == "SingleArrowPair" {
             let right = self.expr(self.first(tail))?;
-            return Ok(self.push(Expr::Binary { op: BinaryOp::Arrow, left, right }));
+            return Ok(self.push(BinaryExpr { op: BinaryOp::Arrow, left, right }));
         }
         let operator = self.first(tail);
         let operand = self.kids(tail).last().unwrap_or(NONE);
@@ -5684,14 +5698,14 @@ impl<'a> Transform<'a> {
             let reference = self.descendant(operand, "SubqueryReference");
             if reference == NONE {
                 let array = self.expr(operand)?;
-                return Ok(self.push(Expr::QuantifiedArray { operand: left, op, array, all }));
+                return Ok(self.push(QuantifiedArrayExpr { operand: left, op, array, all }));
             }
             let query = self.sublink(self.first(reference))?;
-            return Ok(self.push(Expr::QuantifiedSubquery { operand: left, op, query, all }));
+            return Ok(self.push(QuantifiedSubqueryExpr { operand: left, op, query, all }));
         }
         let op = self.binary_op(operator)?;
         let right = self.expr(operand)?;
-        Ok(self.push(Expr::Binary { op, left, right }))
+        Ok(self.push(BinaryExpr { op, left, right }))
     }
 
     /// Which infix operator a tail's operator node is.
@@ -5752,7 +5766,7 @@ impl<'a> Transform<'a> {
         let mut left = self.expr(head)?;
         for tail in kids {
             let right = self.expr(self.first(tail))?;
-            left = self.push(Expr::Binary { op, left, right });
+            left = self.push(BinaryExpr { op, left, right });
         }
         Ok(left)
     }
@@ -5765,7 +5779,7 @@ impl<'a> Transform<'a> {
         let negations = self.count(self.first(node));
         let mut expr = self.expr(self.nth(node, 1))?;
         for _ in 0..negations {
-            expr = self.push(Expr::Unary { op: UnaryOp::Not, operand: expr });
+            expr = self.push(UnaryExpr { op: UnaryOp::Not, operand: expr });
         }
         Ok(expr)
     }
@@ -5808,13 +5822,13 @@ impl<'a> Transform<'a> {
             },
             _ => return self.unsupported(inner),
         };
-        Ok(self.push(Expr::Unary { op, operand: expr }))
+        Ok(self.push(UnaryExpr { op, operand: expr }))
     }
 
     fn cast_operator(&mut self, operand: ExprRef, node: u32) -> ExprRef {
         let text = self.text(self.first(node)).to_string();
         let ty = self.intern(&text);
-        self.push(Expr::Cast { operand, ty, try_cast: false })
+        self.push(CastExpr { operand, ty, try_cast: false })
     }
 
     /// IN predicates may repeat before the optional BETWEEN or LIKE predicate.
@@ -5845,7 +5859,7 @@ impl<'a> Transform<'a> {
             "BetweenClause" => {
                 let low = self.expr(self.first(inner))?;
                 let high = self.expr(self.nth(inner, 1))?;
-                Ok(self.push(Expr::Between { operand, low, high, negated }))
+                Ok(self.push(BetweenExpr { operand, low, high, negated }))
             }
             // `InClause <- 'IN' InExpression`.
             "InClause" => {
@@ -5857,11 +5871,11 @@ impl<'a> Transform<'a> {
                             items.push(self.expr(kid)?);
                         }
                         let list = self.expr_slice(items);
-                        Ok(self.push(Expr::In { operand, list, negated }))
+                        Ok(self.push(InExpr { operand, list, negated }))
                     }
                     "InSelectStatement" => {
                         let query = self.sublink(self.first(expression))?;
-                        Ok(self.push(Expr::InSubquery { operand, query, negated }))
+                        Ok(self.push(InSubqueryExpr { operand, query, negated }))
                     }
                     _ => self.unsupported(expression),
                 }
@@ -5886,7 +5900,7 @@ impl<'a> Transform<'a> {
                     let escape = self.expr(self.first(escape))?;
                     let call = self.call(called, vec![operand, pattern, escape]);
                     if negated {
-                        return Ok(self.push(Expr::Unary { op: UnaryOp::Not, operand: call }));
+                        return Ok(self.push(UnaryExpr { op: UnaryOp::Not, operand: call }));
                     }
                     return Ok(call);
                 }
@@ -5910,11 +5924,11 @@ impl<'a> Transform<'a> {
                     _ => return self.unsupported(inner),
                 };
                 let right = self.expr(self.nth(inner, 1))?;
-                let expr = self.push(Expr::Binary { op, left: operand, right });
+                let expr = self.push(BinaryExpr { op, left: operand, right });
                 // The like family folds its negation into the operator because it has a spelling
                 // for the negated form. Glob and regex do not, so theirs stays where it was.
                 if negated && matches!(op, BinaryOp::Glob | BinaryOp::Regex) {
-                    return Ok(self.push(Expr::Unary { op: UnaryOp::Not, operand: expr }));
+                    return Ok(self.push(UnaryExpr { op: UnaryOp::Not, operand: expr }));
                 }
                 Ok(expr)
             }
@@ -5933,7 +5947,7 @@ impl<'a> Transform<'a> {
                 "~" => UnaryOp::BitNot,
                 _ => return self.unsupported(operator),
             };
-            expr = self.push(Expr::Unary { op, operand: expr });
+            expr = self.push(UnaryExpr { op, operand: expr });
         }
         Ok(expr)
     }
@@ -5948,7 +5962,7 @@ impl<'a> Transform<'a> {
                 "CastOperator" => {
                     let text = self.text(self.first(inner)).to_string();
                     let ty = self.intern(&text);
-                    self.push(Expr::Cast { operand: expr, ty, try_cast: false })
+                    self.push(CastExpr { operand: expr, ty, try_cast: false })
                 }
                 "DotOperator" => {
                     let dot = self.first(inner);
@@ -5962,10 +5976,10 @@ impl<'a> Transform<'a> {
                             let text = self.ast.string(field).to_string();
                             let literal = self.intern(&text);
                             let key = self
-                                .push(Expr::Literal { kind: LiteralKind::String, text: literal });
+                                .push(LiteralExpr { kind: LiteralKind::String, text: literal });
                             let name = self.function_name("struct_extract");
                             let args = self.expr_slice(vec![expr, key]);
-                            self.push(Expr::Function { name, args, distinct: false, filter: NONE })
+                            self.push(FunctionExpr { name, args, distinct: false, filter: NONE })
                         }
                         // `DotMethodOperator <- '.' MethodExpression`, where `x.f(a)` is `f(x, a)`.
                         "DotMethodOperator" => {
@@ -5989,7 +6003,7 @@ impl<'a> Transform<'a> {
                                 }
                             }
                             let args = self.expr_slice(args);
-                            self.push(Expr::Function { name, args, distinct: false, filter: NONE })
+                            self.push(FunctionExpr { name, args, distinct: false, filter: NONE })
                         }
                         _ => return self.unsupported(dot),
                     }
@@ -6001,7 +6015,7 @@ impl<'a> Transform<'a> {
                 "SliceExpression" => self.subscript(inner, expr)?,
                 // `PostfixOperator <- '!'`.
                 "PostfixOperator" => {
-                    self.push(Expr::Unary { op: UnaryOp::Factorial, operand: expr })
+                    self.push(UnaryExpr { op: UnaryOp::Factorial, operand: expr })
                 }
                 _ => return self.unsupported(inner),
             };
@@ -6041,7 +6055,7 @@ impl<'a> Transform<'a> {
             let index = self.expr(begin)?;
             let name = self.function_name("array_extract");
             let args = self.expr_slice(vec![target, index]);
-            return Ok(self.push(Expr::Function { name, args, distinct: false, filter: NONE }));
+            return Ok(self.push(FunctionExpr { name, args, distinct: false, filter: NONE }));
         }
         let first = if begin == NONE { self.literal_number("1") } else { self.expr(begin)? };
         let written = if end == NONE { NONE } else { self.first(end) };
@@ -6050,20 +6064,20 @@ impl<'a> Transform<'a> {
         if step != NONE {
             let by = self.first(step);
             args.push(if by == NONE {
-                self.push(Expr::List { items: Slice::default() })
+                self.push(ListExpr { items: Slice::default() })
             } else {
                 self.expr(by)?
             });
         }
         let name = self.function_name("array_slice");
         let args = self.expr_slice(args);
-        Ok(self.push(Expr::Function { name, args, distinct: false, filter: NONE }))
+        Ok(self.push(FunctionExpr { name, args, distinct: false, filter: NONE }))
     }
 
     /// A number literal the transformer writes rather than reads, for a bound a range left out.
     fn literal_number(&mut self, digits: &str) -> ExprRef {
         let text = self.intern(digits);
-        self.push(Expr::Literal { kind: LiteralKind::Number, text })
+        self.push(LiteralExpr { kind: LiteralKind::Number, text })
     }
 
     /// A one part function name, for the calls the transformer invents rather than reads.
@@ -6143,12 +6157,12 @@ impl<'a> Transform<'a> {
                     "Column \"{written}\" cannot occur in both REPLACE and RENAME list"
                 )));
             }
-            let expr = self.push(Expr::Column { name: from });
+            let expr = self.push(ColumnExpr { name: from });
             let alias = self.ast.name(to).last().map(str::to_string).unwrap_or_default();
             let alias = self.intern(&alias);
             targets.push(Target { expr, alias });
         }
-        let star = self.push(Expr::Star { qualifier, replacements });
+        let star = self.push(StarExpr { qualifier, replacements });
         if !exclude.is_empty() || !targets.is_empty() {
             let exclude = self.name_list_slice(exclude);
             let renames = self.target_slice(targets);
@@ -6184,14 +6198,14 @@ impl<'a> Transform<'a> {
         let mut inner = self.expr(inner)?;
         // A lambda picks the names it is true of, which the pin writes as a filter over the list a
         // star stands for.
-        if matches!(self.ast.expr(inner), Expr::Lambda { .. }) {
+        if self.ast.is_expr::<LambdaExpr>(inner) {
             let star = self
-                .push(Expr::Star { qualifier: Slice::default(), replacements: Slice::default() });
+                .push(StarExpr { qualifier: Slice::default(), replacements: Slice::default() });
             let name = self.function_name("list_filter");
             let args = self.expr_slice(vec![star, inner]);
-            inner = self.push(Expr::Function { name, args, distinct: false, filter: NONE });
+            inner = self.push(FunctionExpr { name, args, distinct: false, filter: NONE });
         }
-        Ok(self.push(Expr::Columns { inner, unpacked }))
+        Ok(self.push(ColumnsExpr { inner, unpacked }))
     }
 
     /// `ReplaceList <- 'REPLACE' ReplaceEntries`, where an entry is `Expression 'AS'
@@ -6354,7 +6368,7 @@ impl<'a> Transform<'a> {
                 return Err(Error::binder(message));
             }
             let args = self.expr_slice(args);
-            let call = self.push(Expr::Function { name, args, distinct, filter });
+            let call = self.push(FunctionExpr { name, args, distinct, filter });
             self.ast.misnamed.push((call, message, said));
             return Ok(call);
         }
@@ -6372,7 +6386,7 @@ impl<'a> Transform<'a> {
         if packs && over == NONE && names.len() == args.len() {
             let names = self.part_slice(names);
             let values = self.expr_slice(args);
-            return Ok(self.push(Expr::Struct { names, values }));
+            return Ok(self.push(StructExpr { names, values }));
         }
         let merges = matches!(called.as_str(), "struct_insert" | "struct_update");
         let rewritten = packs || merges || called == "unnest" || called == "ifnull";
@@ -6384,7 +6398,7 @@ impl<'a> Transform<'a> {
         if merges && over == NONE && !names.is_empty() && names.len() + 1 == args.len() {
             let names = self.part_slice(names);
             let values = self.expr_slice(args.split_off(1));
-            args.push(self.push(Expr::Struct { names, values }));
+            args.push(self.push(StructExpr { names, values }));
         } else if matches!(called.as_str(), "unnest" | "make_type" | "union_value")
             && over == NONE
             && !names.is_empty()
@@ -6397,7 +6411,7 @@ impl<'a> Transform<'a> {
                 names.into_iter().zip(values).map(|(alias, expr)| Target { expr, alias }).collect();
             let named = self.target_slice(named);
             let args = self.expr_slice(args);
-            let call = self.push(Expr::Function { name, args, distinct, filter });
+            let call = self.push(FunctionExpr { name, args, distinct, filter });
             self.ast.named_args.push((call, named));
             return Ok(call);
         } else if packs && !names.is_empty() && names.len() == args.len() {
@@ -6466,7 +6480,7 @@ impl<'a> Transform<'a> {
             let args = self.expr_slice(args);
             let spec = self.over(over)?;
             let name = self.window_name(name);
-            let call = self.push(Expr::Window {
+            let call = self.push(WindowExpr {
                 name,
                 args,
                 distinct,
@@ -6492,12 +6506,12 @@ impl<'a> Transform<'a> {
             }
             let args = self.expr_slice(args);
             let name = self.function_name("coalesce");
-            let call = self.push(Expr::Function { name, args, distinct, filter });
+            let call = self.push(FunctionExpr { name, args, distinct, filter });
             self.keep_names(call, placed, unplaced);
             return Ok(call);
         }
         let args = self.expr_slice(args);
-        let call = self.push(Expr::Function { name, args, distinct, filter });
+        let call = self.push(FunctionExpr { name, args, distinct, filter });
         self.keep_names(call, placed, unplaced);
         if inner.len > 0 {
             self.ast.aggregate_orders.push((call, inner));
@@ -6535,7 +6549,7 @@ impl<'a> Transform<'a> {
             _ => LiteralKind::Number,
         };
         let text = self.intern(sql);
-        self.push(Expr::Literal { kind, text })
+        self.push(LiteralExpr { kind, text })
     }
 
     /// `WithinGroupClause <- 'WITHIN' 'GROUP' Parens(OrderByClause)`.
@@ -6806,7 +6820,7 @@ impl<'a> Transform<'a> {
         }
         let args = self.expr_slice(args);
         let name = self.function_name("coalesce");
-        Ok(self.push(Expr::Function { name, args, distinct: false, filter: NONE }))
+        Ok(self.push(FunctionExpr { name, args, distinct: false, filter: NONE }))
     }
 
     /// `LambdaExpression <- 'LAMBDA' List(ColIdOrString) ':' Expression`.
@@ -6829,7 +6843,7 @@ impl<'a> Transform<'a> {
         }
         let params = self.part_slice(names);
         let body = self.expr(body)?;
-        Ok(self.push(Expr::Lambda { params, body }))
+        Ok(self.push(LambdaExpr { params, body }))
     }
 
     /// `ListComprehensionExpression <- '[' Expression 'FOR' List(ColIdOrString) 'IN' Expression
@@ -6856,15 +6870,15 @@ impl<'a> Transform<'a> {
         let list = self.expr(kids[end - 1])?;
         let params = self.part_slice(names);
         let Some(&filter) = kids.last().filter(|_| filtered) else {
-            let lambda = self.push(Expr::Lambda { params, body: result });
+            let lambda = self.push(LambdaExpr { params, body: result });
             return Ok(self.call("list_apply", vec![list, lambda]));
         };
         let condition = self.expr(self.first(filter))?;
         let fields = vec![self.intern("filter"), self.intern("result")];
         let names = self.part_slice(fields);
         let values = self.expr_slice(vec![condition, result]);
-        let packed = self.push(Expr::Struct { names, values });
-        let lambda = self.push(Expr::Lambda { params, body: packed });
+        let packed = self.push(StructExpr { names, values });
+        let lambda = self.push(LambdaExpr { params, body: packed });
         let packed = self.call("list_apply", vec![list, lambda]);
         let kept = self.field_lambda("filter");
         let kept = self.call("list_filter", vec![packed, kept]);
@@ -6877,19 +6891,19 @@ impl<'a> Transform<'a> {
     fn field_lambda(&mut self, field: &str) -> ExprRef {
         let elem = self.intern("elem");
         let name = self.part_slice(vec![elem]);
-        let column = self.push(Expr::Column { name });
+        let column = self.push(ColumnExpr { name });
         let text = self.intern(field);
-        let field = self.push(Expr::Literal { kind: LiteralKind::String, text });
+        let field = self.push(LiteralExpr { kind: LiteralKind::String, text });
         let body = self.call("struct_extract", vec![column, field]);
         let params = self.part_slice(vec![elem]);
-        self.push(Expr::Lambda { params, body })
+        self.push(LambdaExpr { params, body })
     }
 
     /// A plain call to `name` with these arguments.
     fn call(&mut self, name: &str, args: Vec<ExprRef>) -> ExprRef {
         let name = self.function_name(name);
         let args = self.expr_slice(args);
-        self.push(Expr::Function { name, args, distinct: false, filter: NONE })
+        self.push(FunctionExpr { name, args, distinct: false, filter: NONE })
     }
 
     /// `NullIfExpression <- 'NULLIF' Parens(NullIfArguments)` and
@@ -6911,7 +6925,7 @@ impl<'a> Transform<'a> {
         let inner = self.expr(only)?;
         let args = self.expr_slice(vec![inner]);
         let name = self.function_name("try");
-        Ok(self.push(Expr::Function { name, args, distinct: false, filter: NONE }))
+        Ok(self.push(FunctionExpr { name, args, distinct: false, filter: NONE }))
     }
 
     fn null_if(&mut self, node: u32) -> Result<ExprRef> {
@@ -6925,7 +6939,7 @@ impl<'a> Transform<'a> {
         }
         let args = self.expr_slice(args);
         let name = self.function_name("nullif");
-        Ok(self.push(Expr::Function { name, args, distinct: false, filter: NONE }))
+        Ok(self.push(FunctionExpr { name, args, distinct: false, filter: NONE }))
     }
 
     /// `SubstringExpression <- 'SUBSTRING' Parens(SubstringArguments)` and
@@ -6964,7 +6978,7 @@ impl<'a> Transform<'a> {
         }
         let args = self.expr_slice(args);
         let name = self.function_name("substring");
-        Ok(self.push(Expr::Function { name, args, distinct: false, filter: NONE }))
+        Ok(self.push(FunctionExpr { name, args, distinct: false, filter: NONE }))
     }
 
     /// `PositionExpression <- 'POSITION' Parens(PositionArguments)` and
@@ -6982,7 +6996,7 @@ impl<'a> Transform<'a> {
         let haystack = self.expr(self.nth(arguments, 1))?;
         let args = self.expr_slice(vec![haystack, needle]);
         let name = self.function_name("position");
-        Ok(self.push(Expr::Function { name, args, distinct: false, filter: NONE }))
+        Ok(self.push(FunctionExpr { name, args, distinct: false, filter: NONE }))
     }
 
     /// `TrimExpression <- 'TRIM' Parens(TrimArguments)` and
@@ -7019,7 +7033,7 @@ impl<'a> Transform<'a> {
         }
         let args = self.expr_slice(args);
         let name = self.function_name(name);
-        Ok(self.push(Expr::Function { name, args, distinct: false, filter: NONE }))
+        Ok(self.push(FunctionExpr { name, args, distinct: false, filter: NONE }))
     }
 
     /// `OverlayExpression <- 'OVERLAY' Parens(OverlayArguments)` and
@@ -7044,13 +7058,13 @@ impl<'a> Transform<'a> {
         }
         let args = self.expr_slice(args);
         let name = self.function_name("overlay");
-        Ok(self.push(Expr::Function { name, args, distinct: false, filter: NONE }))
+        Ok(self.push(FunctionExpr { name, args, distinct: false, filter: NONE }))
     }
 
     /// A number literal the query did not write, for the one place a lowering has to supply one.
     fn number(&mut self, text: &str) -> ExprRef {
         let text = self.intern(text);
-        self.push(Expr::Literal { kind: LiteralKind::Number, text })
+        self.push(LiteralExpr { kind: LiteralKind::Number, text })
     }
 
     /// `ExtractExpression <- 'EXTRACT' Parens(ExtractArguments)` and
@@ -7080,11 +7094,11 @@ impl<'a> Transform<'a> {
             _ => return self.unsupported(argument),
         };
         let text = self.intern(&part);
-        let part = self.push(Expr::Literal { kind: LiteralKind::String, text });
+        let part = self.push(LiteralExpr { kind: LiteralKind::String, text });
         let operand = self.expr(self.nth(arguments, 1))?;
         let name = self.function_name("date_part");
         let args = self.expr_slice(vec![part, operand]);
-        Ok(self.push(Expr::Function { name, args, distinct: false, filter: NONE }))
+        Ok(self.push(FunctionExpr { name, args, distinct: false, filter: NONE }))
     }
 
     /// `FunctionArgument <- NamedFunctionArgument / PositionalFunctionArgument`, with the name the
@@ -7133,8 +7147,9 @@ impl<'a> Transform<'a> {
             return Ok(Target { expr, alias });
         }
         let expr = self.expr(self.first(inner))?;
-        if let Expr::Binary { op: BinaryOp::Eq, left, right } = self.ast.expr(expr)
-            && let Expr::Column { name } = self.ast.expr(left)
+        if let Some(&BinaryExpr { op: BinaryOp::Eq, left, right }) =
+            self.ast.expr_as::<BinaryExpr>(expr)
+            && let Some(&ColumnExpr { name }) = self.ast.expr_as::<ColumnExpr>(left)
             && name.len == 1
         {
             let alias = self.ast.parts[name.start as usize];
@@ -7151,7 +7166,7 @@ impl<'a> Transform<'a> {
         let operand = self.expr(self.first(arguments))?;
         let text = self.text(self.nth(arguments, 1)).to_string();
         let ty = self.intern(&text);
-        Ok(self.push(Expr::Cast { operand, ty, try_cast }))
+        Ok(self.push(CastExpr { operand, ty, try_cast }))
     }
 
     /// `TypeLiteral <- Type StringLiteral`, which is the cast written the other way round.
@@ -7167,7 +7182,7 @@ impl<'a> Transform<'a> {
         let text = self.text(self.first(node)).to_string();
         let ty = self.intern(&text);
         let operand = self.expr(self.nth(node, 1))?;
-        Ok(self.push(Expr::Cast { operand, ty, try_cast: false }))
+        Ok(self.push(CastExpr { operand, ty, try_cast: false }))
     }
 
     /// `IntervalLiteral <- 'INTERVAL' IntervalParameter Interval?`, which is a function call.
@@ -7196,7 +7211,7 @@ impl<'a> Transform<'a> {
         let unit = self.find(node, "Interval");
         if unit == NONE {
             let ty = self.intern("INTERVAL");
-            return Ok(self.push(Expr::Cast { operand, ty, try_cast: false }));
+            return Ok(self.push(CastExpr { operand, ty, try_cast: false }));
         }
         let spelling = self.name(self.first(unit));
         // The seven range forms parse and then refuse, in upstream's words, with the unit names
@@ -7211,17 +7226,17 @@ impl<'a> Transform<'a> {
             return self.unsupported(unit);
         };
         let double = self.intern("DOUBLE");
-        let mut count = self.push(Expr::Cast { operand, ty: double, try_cast: false });
+        let mut count = self.push(CastExpr { operand, ty: double, try_cast: false });
         if let Some(width) = width {
             let name = self.function_name("trunc");
             let args = self.expr_slice(vec![count]);
-            let whole = self.push(Expr::Function { name, args, distinct: false, filter: NONE });
+            let whole = self.push(FunctionExpr { name, args, distinct: false, filter: NONE });
             let ty = self.intern(width);
-            count = self.push(Expr::Cast { operand: whole, ty, try_cast: false });
+            count = self.push(CastExpr { operand: whole, ty, try_cast: false });
         }
         let name = self.function_name(function);
         let args = self.expr_slice(vec![count]);
-        Ok(self.push(Expr::Function { name, args, distinct: false, filter: NONE }))
+        Ok(self.push(FunctionExpr { name, args, distinct: false, filter: NONE }))
     }
 
     /// `CaseExpression <- 'CASE' Expression? CaseWhenThen+ CaseElse? 'END'`.
@@ -7246,7 +7261,7 @@ impl<'a> Transform<'a> {
         let start = self.ast.case_arms.len() as u32;
         self.ast.case_arms.extend(arms);
         let arms = Slice { start, len: self.ast.case_arms.len() as u32 - start };
-        Ok(self.push(Expr::Case { operand, arms, otherwise }))
+        Ok(self.push(CaseExpr { operand, arms, otherwise }))
     }
 
     /// `ParenthesisExpression <- Parens(List(Expression)?)`, which is a row value.
@@ -7262,7 +7277,7 @@ impl<'a> Transform<'a> {
             return Ok(items[0]);
         }
         let items = self.expr_slice(items);
-        Ok(self.push(Expr::Row { items }))
+        Ok(self.push(RowExpr { items }))
     }
 
     /// `RowExpression <- 'ROW' Parens(List(Expression)?)`, which is a row whatever its length, so
@@ -7273,7 +7288,7 @@ impl<'a> Transform<'a> {
             items.push(self.expr(kid)?);
         }
         let items = self.expr_slice(items);
-        Ok(self.push(Expr::Row { items }))
+        Ok(self.push(RowExpr { items }))
     }
 
     /// `Parameter <- '?' Number / '?' / '$' Number / '$' ColLabel`, a prepared statement parameter.
@@ -7299,7 +7314,7 @@ impl<'a> Transform<'a> {
             written.to_string()
         };
         let name = self.intern(&name);
-        Ok(self.push(Expr::Parameter { name }))
+        Ok(self.push(ParameterExpr { name }))
     }
 
     /// `BoundedListExpression <- '[' List(Expression)? ']'`, which is a LIST value.
@@ -7312,7 +7327,7 @@ impl<'a> Transform<'a> {
             items.push(self.expr(kid)?);
         }
         let items = self.expr_slice(items);
-        Ok(self.push(Expr::List { items }))
+        Ok(self.push(ListExpr { items }))
     }
 
     /// `MapExpression <- 'MAP' MapStructExpression`, `MapStructExpression <- '{'
@@ -7335,12 +7350,12 @@ impl<'a> Transform<'a> {
             }
         }
         let keys = self.expr_slice(keys);
-        let keys = self.push(Expr::List { items: keys });
+        let keys = self.push(ListExpr { items: keys });
         let values = self.expr_slice(values);
-        let values = self.push(Expr::List { items: values });
+        let values = self.push(ListExpr { items: values });
         let args = self.expr_slice(vec![keys, values]);
         let name = self.function_name("map");
-        Ok(self.push(Expr::Function { name, args, distinct: false, filter: NONE }))
+        Ok(self.push(FunctionExpr { name, args, distinct: false, filter: NONE }))
     }
 
     /// `StructExpression <- '{' List(StructField)? '}'` and
@@ -7361,7 +7376,7 @@ impl<'a> Transform<'a> {
         }
         let names = self.part_slice(names);
         let values = self.expr_slice(values);
-        Ok(self.push(Expr::Struct { names, values }))
+        Ok(self.push(StructExpr { names, values }))
     }
 
     /// `SubqueryExpression <- SubqueryNot? SubqueryExists? SubqueryReference`.
@@ -7371,11 +7386,11 @@ impl<'a> Transform<'a> {
         let reference = self.find(node, "SubqueryReference");
         let query = self.sublink(self.first(reference))?;
         Ok(if exists {
-            self.push(Expr::Exists { query, negated })
+            self.push(ExistsExpr { query, negated })
         } else if negated {
             return self.unsupported(node);
         } else {
-            self.push(Expr::Subquery { query, array: false })
+            self.push(SubqueryExpr { query, array: false })
         })
     }
 
@@ -7427,14 +7442,14 @@ impl<'a> Transform<'a> {
         {
             let text = blob_text(body.as_bytes())?;
             let text = self.intern(&text);
-            return Ok(self.push(Expr::Literal { kind: LiteralKind::Blob, text }));
+            return Ok(self.push(LiteralExpr { kind: LiteralKind::Blob, text }));
         }
         let value = self.string_value(node)?;
         let text = self.intern(&value);
-        let literal = self.push(Expr::Literal { kind: LiteralKind::String, text });
+        let literal = self.push(LiteralExpr { kind: LiteralKind::String, text });
         if matches!(prefix, b'N' | b'n') {
             let ty = self.intern("VARCHAR");
-            return Ok(self.push(Expr::Cast { operand: literal, ty, try_cast: false }));
+            return Ok(self.push(CastExpr { operand: literal, ty, try_cast: false }));
         }
         Ok(literal)
     }
@@ -7783,136 +7798,151 @@ mod tests {
         let list = |slice: Slice| {
             ast.expr_list(slice).iter().map(|&item| show(ast, item)).collect::<Vec<_>>().join(", ")
         };
-        match ast.expr(expr) {
-            Expr::Columns { inner, unpacked } => {
-                format!("{}COLUMNS({})", if unpacked { "*" } else { "" }, show(ast, inner))
+        let node = ast.expression(expr);
+        if let Some(&ColumnsExpr { inner, unpacked }) = node.downcast_ref::<ColumnsExpr>() {
+            format!("{}COLUMNS({})", if unpacked { "*" } else { "" }, show(ast, inner))
+        } else if let Some(&FieldsExpr { record }) = node.downcast_ref::<FieldsExpr>() {
+            format!("({}).*", show(ast, record))
+        } else if let Some(&StarExpr { qualifier, replacements }) = node.downcast_ref::<StarExpr>() {
+            let star = if qualifier.is_empty() {
+                "*".to_string()
+            } else {
+                format!("{}.*", ast.name_text(qualifier))
+            };
+            if replacements.is_empty() {
+                return star;
             }
-            Expr::Fields { record } => format!("({}).*", show(ast, record)),
-            Expr::Star { qualifier, replacements } => {
-                let star = if qualifier.is_empty() {
-                    "*".to_string()
-                } else {
-                    format!("{}.*", ast.name_text(qualifier))
-                };
-                if replacements.is_empty() {
-                    return star;
-                }
-                let entries: Vec<String> = ast
-                    .target_list(replacements)
-                    .iter()
-                    .map(|target| {
-                        format!("{} AS {}", show(ast, target.expr), ast.string(target.alias))
-                    })
-                    .collect();
-                format!("{star} REPLACE ({})", entries.join(", "))
-            }
-            Expr::Column { name } => ast.name_text(name),
-            Expr::Literal { kind, text } => match kind {
+            let entries: Vec<String> = ast
+                .target_list(replacements)
+                .iter()
+                .map(|target| format!("{} AS {}", show(ast, target.expr), ast.string(target.alias)))
+                .collect();
+            format!("{star} REPLACE ({})", entries.join(", "))
+        } else if let Some(&ColumnExpr { name }) = node.downcast_ref::<ColumnExpr>() {
+            ast.name_text(name)
+        } else if let Some(&LiteralExpr { kind, text }) = node.downcast_ref::<LiteralExpr>() {
+            match kind {
                 LiteralKind::Number => ast.string(text).to_string(),
                 LiteralKind::String => format!("'{}'", ast.string(text)),
                 LiteralKind::Blob => format!("'{}'::BLOB", ast.string(text)),
                 other => format!("{other:?}").to_uppercase(),
-            },
-            Expr::Unary { op, operand } => format!("({op:?} {})", show(ast, operand)),
-            Expr::Binary { op, left, right } => {
-                let op = match op {
-                    BinaryOp::Named(name) => ast.string(name).to_string(),
-                    other => format!("{other:?}"),
-                };
-                format!("({} {op} {})", show(ast, left), show(ast, right))
             }
-            Expr::Function { name, args, distinct, filter } => {
-                let distinct = if distinct { "DISTINCT " } else { "" };
-                let filter = shown_filter(ast, filter);
-                format!("{}({distinct}{}){filter}", ast.name_text(name), list(args))
+        } else if let Some(&UnaryExpr { op, operand }) = node.downcast_ref::<UnaryExpr>() {
+            format!("({op:?} {})", show(ast, operand))
+        } else if let Some(&BinaryExpr { op, left, right }) = node.downcast_ref::<BinaryExpr>() {
+            let op = match op {
+                BinaryOp::Named(name) => ast.string(name).to_string(),
+                other => format!("{other:?}"),
+            };
+            format!("({} {op} {})", show(ast, left), show(ast, right))
+        } else if let Some(&FunctionExpr { name, args, distinct, filter }) =
+            node.downcast_ref::<FunctionExpr>()
+        {
+            let distinct = if distinct { "DISTINCT " } else { "" };
+            let filter = shown_filter(ast, filter);
+            format!("{}({distinct}{}){filter}", ast.name_text(name), list(args))
+        } else if let Some(&WindowExpr {
+            name,
+            args,
+            distinct,
+            filter,
+            ignore_nulls,
+            order: inner,
+            spec,
+        }) = node.downcast_ref::<WindowExpr>()
+        {
+            let distinct = if distinct { "DISTINCT " } else { "" };
+            let filter = shown_filter(ast, filter);
+            let nulls = if ignore_nulls { " IGNORE NULLS" } else { "" };
+            let inner = keys(ast, inner);
+            let inner = if inner.is_empty() { inner } else { format!(" ORDER BY {inner}") };
+            let held = ast.window(spec);
+            let order = keys(ast, held.order);
+            let bound = |end: WindowBound| match end {
+                WindowBound::Preceding(offset) => format!("Preceding({})", show(ast, offset)),
+                WindowBound::Following(offset) => format!("Following({})", show(ast, offset)),
+                other => format!("{other:?}"),
+            };
+            format!(
+                "{}({distinct}{}{inner}{nulls}){filter} OVER [{}] [{order}] [{:?} {} {} {:?}]",
+                ast.name_text(name),
+                list(args),
+                list(held.partition),
+                held.unit,
+                bound(held.start),
+                bound(held.end),
+                held.exclude
+            )
+        } else if let Some(&CastExpr { operand, ty, try_cast }) = node.downcast_ref::<CastExpr>() {
+            let word = if try_cast { "TRY_CAST" } else { "CAST" };
+            format!("{word}({} AS {})", show(ast, operand), ast.string(ty))
+        } else if let Some(&CaseExpr { operand, arms, otherwise }) = node.downcast_ref::<CaseExpr>() {
+            let arms = ast
+                .arm_list(arms)
+                .iter()
+                .map(|arm| format!("WHEN {} THEN {}", show(ast, arm.when), show(ast, arm.then)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("CASE {} {arms} ELSE {} END", show(ast, operand), show(ast, otherwise))
+        } else if let Some(&BetweenExpr { operand, low, high, negated }) =
+            node.downcast_ref::<BetweenExpr>()
+        {
+            let not = if negated { "NOT " } else { "" };
+            format!("({not}{} BETWEEN {} AND {})", show(ast, operand), show(ast, low), show(ast, high))
+        } else if let Some(&InExpr { operand, list: items, negated }) = node.downcast_ref::<InExpr>()
+        {
+            let not = if negated { "NOT " } else { "" };
+            format!("({not}{} IN [{}])", show(ast, operand), list(items))
+        } else if let Some(&ListExpr { items }) = node.downcast_ref::<ListExpr>() {
+            format!("[{}]", list(items))
+        } else if let Some(&LambdaExpr { params, body }) = node.downcast_ref::<LambdaExpr>() {
+            let params: Vec<&str> = ast.name(params).collect();
+            format!("(lambda {}: {})", params.join(", "), show(ast, body))
+        } else if let Some(&ParameterExpr { name }) = node.downcast_ref::<ParameterExpr>() {
+            format!("${}", ast.string(name))
+        } else if node.is::<DefaultExpr>() {
+            "DEFAULT".to_string()
+        } else if let Some(&PositionalExpr { index }) = node.downcast_ref::<PositionalExpr>() {
+            format!("#{index}")
+        } else if let Some(&RowExpr { items }) = node.downcast_ref::<RowExpr>() {
+            format!("ROW({})", list(items))
+        } else if let Some(&StructExpr { names, values }) = node.downcast_ref::<StructExpr>() {
+            let fields: Vec<String> = ast
+                .name(names)
+                .zip(ast.expr_list(values))
+                .map(|(name, &value)| format!("{name}: {}", show(ast, value)))
+                .collect();
+            format!("{{{}}}", fields.join(", "))
+        } else if let Some(&SubqueryExpr { query, array }) = node.downcast_ref::<SubqueryExpr>() {
+            if array {
+                format!("ARRAY({})", show_query(ast, query))
+            } else {
+                format!("({})", show_query(ast, query))
             }
-            Expr::Window { name, args, distinct, filter, ignore_nulls, order: inner, spec } => {
-                let distinct = if distinct { "DISTINCT " } else { "" };
-                let filter = shown_filter(ast, filter);
-                let nulls = if ignore_nulls { " IGNORE NULLS" } else { "" };
-                let inner = keys(ast, inner);
-                let inner = if inner.is_empty() { inner } else { format!(" ORDER BY {inner}") };
-                let held = ast.window(spec);
-                let order = keys(ast, held.order);
-                let bound = |end: WindowBound| match end {
-                    WindowBound::Preceding(offset) => format!("Preceding({})", show(ast, offset)),
-                    WindowBound::Following(offset) => format!("Following({})", show(ast, offset)),
-                    other => format!("{other:?}"),
-                };
-                format!(
-                    "{}({distinct}{}{inner}{nulls}){filter} OVER [{}] [{order}] [{:?} {} {} {:?}]",
-                    ast.name_text(name),
-                    list(args),
-                    list(held.partition),
-                    held.unit,
-                    bound(held.start),
-                    bound(held.end),
-                    held.exclude
-                )
-            }
-            Expr::Cast { operand, ty, try_cast } => {
-                let word = if try_cast { "TRY_CAST" } else { "CAST" };
-                format!("{word}({} AS {})", show(ast, operand), ast.string(ty))
-            }
-            Expr::Case { operand, arms, otherwise } => {
-                let arms = ast
-                    .arm_list(arms)
-                    .iter()
-                    .map(|arm| format!("WHEN {} THEN {}", show(ast, arm.when), show(ast, arm.then)))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                format!("CASE {} {arms} ELSE {} END", show(ast, operand), show(ast, otherwise))
-            }
-            Expr::Between { operand, low, high, negated } => {
-                let not = if negated { "NOT " } else { "" };
-                format!(
-                    "({not}{} BETWEEN {} AND {})",
-                    show(ast, operand),
-                    show(ast, low),
-                    show(ast, high)
-                )
-            }
-            Expr::In { operand, list: items, negated } => {
-                let not = if negated { "NOT " } else { "" };
-                format!("({not}{} IN [{}])", show(ast, operand), list(items))
-            }
-            Expr::List { items } => format!("[{}]", list(items)),
-            Expr::Lambda { params, body } => {
-                let params: Vec<&str> = ast.name(params).collect();
-                format!("(lambda {}: {})", params.join(", "), show(ast, body))
-            }
-            Expr::Parameter { name } => format!("${}", ast.string(name)),
-            Expr::Default => "DEFAULT".to_string(),
-            Expr::Positional { index } => format!("#{index}"),
-            Expr::Row { items } => format!("ROW({})", list(items)),
-            Expr::Struct { names, values } => {
-                let fields: Vec<String> = ast
-                    .name(names)
-                    .zip(ast.expr_list(values))
-                    .map(|(name, &value)| format!("{name}: {}", show(ast, value)))
-                    .collect();
-                format!("{{{}}}", fields.join(", "))
-            }
-            Expr::Subquery { query, array: false } => format!("({})", show_query(ast, query)),
-            Expr::Subquery { query, array: true } => format!("ARRAY({})", show_query(ast, query)),
-            Expr::Exists { query, negated } => {
-                let exists = format!("EXISTS ({})", show_query(ast, query));
-                if negated { format!("NOT {exists}") } else { exists }
-            }
-            Expr::InSubquery { operand, query, negated } => {
-                let written = format!("{} IN ({})", show(ast, operand), show_query(ast, query));
-                if negated { format!("NOT {written}") } else { written }
-            }
-            Expr::QuantifiedSubquery { operand, op, query, all } => {
-                let quantifier = if all { "ALL" } else { "ANY" };
-                format!("{} {op:?} {quantifier} ({})", show(ast, operand), show_query(ast, query))
-            }
-            Expr::QuantifiedArray { operand, op, array, all } => {
-                let quantifier = if all { "ALL" } else { "ANY" };
-                format!("{} {op:?} {quantifier} ({})", show(ast, operand), show(ast, array))
-            }
-            Expr::MultiAssign { source, column, .. } => format!("{}[{column}]", show(ast, source)),
-            Expr::Extension(_) => brew_parser::deparse::expression(ast, expr),
+        } else if let Some(&ExistsExpr { query, negated }) = node.downcast_ref::<ExistsExpr>() {
+            let exists = format!("EXISTS ({})", show_query(ast, query));
+            if negated { format!("NOT {exists}") } else { exists }
+        } else if let Some(&InSubqueryExpr { operand, query, negated }) =
+            node.downcast_ref::<InSubqueryExpr>()
+        {
+            let written = format!("{} IN ({})", show(ast, operand), show_query(ast, query));
+            if negated { format!("NOT {written}") } else { written }
+        } else if let Some(&QuantifiedSubqueryExpr { operand, op, query, all }) =
+            node.downcast_ref::<QuantifiedSubqueryExpr>()
+        {
+            let quantifier = if all { "ALL" } else { "ANY" };
+            format!("{} {op:?} {quantifier} ({})", show(ast, operand), show_query(ast, query))
+        } else if let Some(&QuantifiedArrayExpr { operand, op, array, all }) =
+            node.downcast_ref::<QuantifiedArrayExpr>()
+        {
+            let quantifier = if all { "ALL" } else { "ANY" };
+            format!("{} {op:?} {quantifier} ({})", show(ast, operand), show(ast, array))
+        } else if let Some(&brew_parser::ast::MultiAssignExpr { source, column, .. }) =
+            node.downcast_ref::<brew_parser::ast::MultiAssignExpr>()
+        {
+            format!("{}[{column}]", show(ast, source))
+        } else {
+            brew_parser::deparse::expression(ast, expr)
         }
     }
 
@@ -8498,14 +8528,12 @@ mod tests {
         let Statement::Query(query) = ast.statements[0] else { panic!("a query") };
         assert_eq!(ast.query_span(query), Span::new(0, sql.len() as u32));
         let twenty_two = ast
-            .exprs
-            .iter()
-            .enumerate()
-            .find_map(|(at, expr)| match *expr {
-                Expr::Literal { kind: LiteralKind::Number, text } if ast.string(text) == "22" => {
-                    Some(at as u32)
-                }
-                _ => None,
+            .expr_refs()
+            .find(|&at| {
+                matches!(
+                    ast.expr_as::<LiteralExpr>(at),
+                    Some(&LiteralExpr { kind: LiteralKind::Number, text }) if ast.string(text) == "22"
+                )
             })
             .expect("the literal is in the arena");
         assert_eq!(ast.expr_span(twenty_two), Span::new(11, 13));

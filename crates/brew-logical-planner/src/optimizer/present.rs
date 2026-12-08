@@ -34,7 +34,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use brew_common::rules::Rule;
 use brew_common::{LogicalType, Result, Value};
-use crate::plan::{ColumnBinding, CompareOp, ConjunctionOp, Expr, ExprRef, JoinKind, NodeRef, Plan};
+use crate::plan::{
+    ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp,
+    ConstantExpr, ExprRef, JoinKind, NodeRef, Plan,
+};
 
 use crate::optimizer::estimate::{self, Facts};
 use crate::optimizer::pass::{Context, Pass};
@@ -74,11 +77,15 @@ fn keyed(plan: &Plan, facts: &Facts) -> BTreeMap<NodeRef, BTreeSet<u32>> {
             continue;
         };
         for &condition in plan.expr_list(conditions) {
-            let Expr::Compare { op: CompareOp::Equal, left, right } = plan.expr(condition) else {
+            let Some(&CompareExpr { op: CompareOp::Equal, left, right }) =
+                plan.expr_as::<CompareExpr>(condition)
+            else {
                 continue;
             };
             for side in [left, right] {
-                let Expr::Column(binding) = plan.expr(side) else { continue };
+                let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(side) else {
+                    continue;
+                };
                 let Some(scan) = walk::scan_of(plan, at, binding.table) else { continue };
                 if often_null(plan, scan, binding.column, facts) {
                     found.entry(scan).or_default().insert(binding.column);
@@ -192,17 +199,19 @@ fn filters_above(plan: &Plan) -> BTreeMap<NodeRef, NodeRef> {
 
 /// `column IS NOT NULL`, written the way the binder writes it, as `IS DISTINCT FROM NULL`.
 fn present(plan: &mut Plan, column: ColumnBinding, ty: LogicalType) -> ExprRef {
-    let left = plan.add_expr(Expr::Column(column), ty.clone());
+    let left = plan.add_expression(ColumnExpr::new(column), ty.clone());
     let null = plan.add_value(Value::Null);
-    let right = plan.add_expr(Expr::Constant(null), ty);
+    let right = plan.add_expression(ConstantExpr::new(null), ty);
     let op = CompareOp::DistinctFrom;
-    plan.add_expr(Expr::Compare { op, left, right }, LogicalType::Boolean)
+    plan.add_expression(CompareExpr { op, left, right }, LogicalType::Boolean)
 }
 
 /// The parts of a conjunction, or the predicate itself when it is not one.
 fn conjuncts(plan: &Plan, predicate: ExprRef) -> Vec<ExprRef> {
-    match plan.expr(predicate) {
-        Expr::Conjunction { op: ConjunctionOp::And, children } => plan.expr_list(children).to_vec(),
+    match plan.expr_as::<ConjunctionExpr>(predicate) {
+        Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) => {
+            plan.expr_list(children).to_vec()
+        }
         _ => vec![predicate],
     }
 }
@@ -218,7 +227,10 @@ fn conjoined(plan: &mut Plan, held: Option<ExprRef>, tests: &[ExprRef]) -> ExprR
         return only;
     }
     let children = plan.add_expr_list(&all);
-    plan.add_expr(Expr::Conjunction { op: ConjunctionOp::And, children }, LogicalType::Boolean)
+    plan.add_expression(
+        ConjunctionExpr { op: ConjunctionOp::And, children },
+        LogicalType::Boolean,
+    )
 }
 
 #[cfg(test)]
