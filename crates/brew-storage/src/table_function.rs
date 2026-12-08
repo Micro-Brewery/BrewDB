@@ -130,6 +130,17 @@ pub trait TableFunction: Debug + Send + Sync {
     ) -> Result<Arc<dyn DataSource>>;
 }
 
+/// Extensible replacement-scan hook mapping an unresolved table name (such as a file path,
+/// URI, or custom namespace) into a registered [`TableFunction`] call.
+pub trait ReplacementScan: Debug + Send + Sync {
+    /// Canonical diagnostic name of this replacement-scan hook.
+    fn name(&self) -> &str;
+
+    /// Attempts to rewrite an unresolved single-part `table_name` into
+    /// `(table_function_name, positional_arguments)`.
+    fn resolve(&self, table_name: &str) -> Option<(String, Vec<Value>)>;
+}
+
 /// Lock-free immutable snapshot of a [`TableFunctionRegistry`], safe to share across binding and
 /// planning without holding registry locks.
 #[derive(Debug, Clone, Default)]

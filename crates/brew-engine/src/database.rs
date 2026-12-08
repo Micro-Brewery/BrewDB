@@ -56,6 +56,11 @@ impl Shared {
     pub(crate) fn table_function_view(&self) -> brew_storage::table_function::TableFunctionView {
         self.inner.table_functions.snapshot()
     }
+    pub(crate) fn replacement_scans(
+        &self,
+    ) -> Vec<Arc<dyn brew_storage::table_function::ReplacementScan>> {
+        self.inner.replacement_scans.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
     pub(crate) fn bind_sql_statement(
         &self,
         stmt: &dyn brew_parser::statement::SqlStatement,
@@ -65,7 +70,8 @@ impl Shared {
     ) -> Result<brew_logical_planner::bind::Bound> {
         let host = brew_logical_planner::bind::DefaultBinderHost::new(catalog, session)
             .with_functions(self.function_view())
-            .with_table_functions(self.table_function_view());
+            .with_table_functions(self.table_function_view())
+            .with_replacement_scans(self.replacement_scans());
         brew_logical_planner::bind::StatementBinder::new(&host).bind_statement(stmt, parameters)
     }
     pub(crate) fn bind_sql_statement_outlined(
@@ -75,14 +81,12 @@ impl Shared {
         parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
     ) -> Result<brew_logical_planner::bind::Bound> {
-        brew_logical_planner::bind::bind_sql_statement_functions(
-            stmt,
-            catalog,
-            parameters,
-            session,
-            self.function_view(),
-            true,
-        )
+        let host = brew_logical_planner::bind::DefaultBinderHost::new(catalog, session)
+            .with_functions(self.function_view())
+            .with_table_functions(self.table_function_view())
+            .with_replacement_scans(self.replacement_scans())
+            .with_outlined(true);
+        brew_logical_planner::bind::StatementBinder::new(&host).bind_statement(stmt, parameters)
     }
 
     /// A handle on a new database, speaking for its first connection.
@@ -106,6 +110,7 @@ impl Shared {
 pub(crate) struct Inner {
     pub(crate) functions: Mutex<brew_expr::function::FunctionRegistry>,
     pub(crate) table_functions: brew_storage::table_function::TableFunctionRegistry,
+    pub(crate) replacement_scans: Mutex<Vec<Arc<dyn brew_storage::table_function::ReplacementScan>>>,
     #[allow(dead_code)]
     pub(crate) copy_formats: brew_formats::CopyFormatRegistry,
     /// What every statement reads, under a lock whose readers write no line another thread does,
@@ -276,6 +281,20 @@ impl Database {
         self.shared.inner.settings_revision.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Register a replacement-scan hook invoked for unresolved single-part table names.
+    pub fn register_replacement_scan(
+        &self,
+        hook: Arc<dyn brew_storage::table_function::ReplacementScan>,
+    ) {
+        self.shared
+            .inner
+            .replacement_scans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(hook);
+        self.shared.inner.settings_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Capture an immutable, lock-free snapshot of all registered table functions.
     #[must_use]
     pub fn table_functions(&self) -> brew_storage::table_function::TableFunctionView {
@@ -309,6 +328,7 @@ impl Database {
         let inner = Inner {
             functions: Mutex::new(functions),
             table_functions,
+            replacement_scans: Mutex::default(),
             copy_formats,
             catalog: ReadMostly::new(Catalog::new()),
             writer: Mutex::default(),
@@ -412,6 +432,7 @@ impl Database {
         let inner = Inner {
             functions: Mutex::new(functions),
             table_functions,
+            replacement_scans: Mutex::default(),
             copy_formats,
             catalog: ReadMostly::new(catalog),
             writer: Mutex::default(),

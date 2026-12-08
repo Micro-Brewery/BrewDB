@@ -151,6 +151,22 @@ impl<'a> Building<'a, '_> {
             return Ok(Segment::new(Arc::new(Watched::new(values, counters)), schema));
         }
 
+        if let Some(ds_op) = operator.node.downcast_ref::<brew_physical_planner::DataSourceScan>() {
+            let reader = crate::scan::source::DataSourceReader::new(
+                Arc::clone(ds_op.source()),
+                ds_op.table_index(),
+            )?;
+            let schema = reader.schema().clone();
+            let counters = self.watch(
+                reference,
+                id,
+                pipeline,
+                "DataSourceScan",
+                Some(ds_op.source().name()),
+            );
+            return Ok(Segment::new(Arc::new(Watched::new(reader, counters)), schema));
+        }
+
         if is_table_fn {
             return Ok(self.table_function(reference)?.reads());
         }
@@ -1242,6 +1258,7 @@ impl<'a> Building<'a, '_> {
 fn builtin_physical_arity(node: &dyn brew_physical_planner::PhysicalOperator) -> Option<usize> {
     if node.downcast_ref::<brew_physical_planner::Dummy>().is_some()
         || node.downcast_ref::<brew_physical_planner::Values>().is_some()
+        || node.downcast_ref::<brew_physical_planner::DataSourceScan>().is_some()
         || node.downcast_ref::<brew_physical_planner::TableFunction>().is_some()
         || node.downcast_ref::<brew_physical_planner::CteScan>().is_some()
         || node.downcast_ref::<brew_physical_planner::Consistent>().is_some()

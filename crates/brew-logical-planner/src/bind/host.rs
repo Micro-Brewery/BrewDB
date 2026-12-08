@@ -6,13 +6,14 @@
 //! trait boundary.
 
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use brew_catalog::Catalog;
 use brew_common::{Error, Result, Session};
 use brew_common::session::IdentifierCase;
 use brew_expr::function::FunctionView;
 use brew_storage::format::FormatInspector;
-use brew_storage::table_function::TableFunctionView;
+use brew_storage::table_function::{ReplacementScan, TableFunctionView};
 use brew_parser::ast::{self, Ast};
 use brew_parser::dialect::{LexToken, ParseMode, SqlDialect};
 use brew_parser::statement::{ScopedStatementDispatcher, SqlStatement};
@@ -30,10 +31,10 @@ use crate::plan::Plan;
 fn ensure_test_defaults() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        brew_parser::dialect::register_default_dialect(std::sync::Arc::new(
+        brew_parser::dialect::register_default_dialect(Arc::new(
             brew_parser_duckdb::DuckDbDialect::new(),
         ));
-        brew_storage::format::register_default_format_inspector(std::sync::Arc::new(
+        brew_storage::format::register_default_format_inspector(Arc::new(
             brew_formats::DefaultFormatInspector,
         ));
     });
@@ -90,6 +91,11 @@ pub trait BinderHost: Debug + Send + Sync {
         brew_functions::builtin_table_function_view()
     }
 
+    /// Registered replacement-scan hooks mapping unresolved table names to table functions.
+    fn replacement_scans(&self) -> Vec<Arc<dyn ReplacementScan>> {
+        Vec::new()
+    }
+
     /// SQL dialect parser used for raw SQL text, view definitions, and macro bodies.
     fn dialect(&self) -> &dyn SqlDialect {
         default_dialect()
@@ -125,6 +131,7 @@ pub struct DefaultBinderHost<'a> {
     session: &'a Session,
     functions: FunctionView,
     table_functions: TableFunctionView,
+    replacement_scans: Vec<Arc<dyn ReplacementScan>>,
     dialect: Option<&'a dyn SqlDialect>,
     dispatcher: Option<&'a ScopedStatementDispatcher<BindDispatchContext, Bound>>,
     expr_dispatcher: Option<&'a ExprBinderDispatcher>,
@@ -141,6 +148,7 @@ impl<'a> DefaultBinderHost<'a> {
             session,
             functions: FunctionView::default(),
             table_functions: brew_functions::builtin_table_function_view(),
+            replacement_scans: Vec::new(),
             dialect: None,
             dispatcher: None,
             expr_dispatcher: None,
@@ -159,6 +167,16 @@ impl<'a> DefaultBinderHost<'a> {
     #[must_use]
     pub fn with_table_functions(mut self, table_functions: TableFunctionView) -> Self {
         self.table_functions = table_functions;
+        self
+    }
+
+    /// Attaches registered [`ReplacementScan`] hooks checked before built-in file scans.
+    #[must_use]
+    pub fn with_replacement_scans(
+        mut self,
+        replacement_scans: Vec<Arc<dyn ReplacementScan>>,
+    ) -> Self {
+        self.replacement_scans = replacement_scans;
         self
     }
 
@@ -209,6 +227,10 @@ impl BinderHost for DefaultBinderHost<'_> {
 
     fn table_functions(&self) -> TableFunctionView {
         self.table_functions.clone()
+    }
+
+    fn replacement_scans(&self) -> Vec<Arc<dyn ReplacementScan>> {
+        self.replacement_scans.clone()
     }
 
     fn dialect(&self) -> &dyn SqlDialect {
@@ -271,6 +293,7 @@ impl<'a> StatementBinder<'a> {
             self.host.functions(),
             self.host.table_functions(),
         )
+        .with_replacement_scans(self.host.replacement_scans())
         .with_expr_dispatcher(self.host.expr_dispatcher());
         let mut req = BindRequest {
             catalog: self.host.catalog(),
@@ -313,6 +336,7 @@ impl<'a> StatementBinder<'a> {
             self.host.functions(),
             self.host.table_functions(),
         )
+        .with_replacement_scans(self.host.replacement_scans())
         .with_expr_dispatcher(self.host.expr_dispatcher());
         let mut binder = Binder::with_context(self.host.catalog(), &context, self.host.session());
         binder.outlined = self.host.outlined();

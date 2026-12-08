@@ -12,6 +12,7 @@ use crate::{Boundedness, OperatorContext, PhysicalOperator, PhysicalRole, Proper
 #[derive(Debug, Clone)]
 pub struct DataSourceScan {
     source: Arc<dyn DataSource>,
+    table_index: u32,
     output: Schema,
     provided: Properties,
 }
@@ -30,13 +31,24 @@ impl DataSourceScan {
             })
             .collect();
         let output = Schema::new(fields, bindings)?;
-        Ok(Self { source, output, provided: Properties { boundedness: Boundedness::Finite } })
+        Ok(Self {
+            source,
+            table_index,
+            output,
+            provided: Properties { boundedness: Boundedness::Finite },
+        })
     }
 
     /// Returns the underlying [`DataSource`].
     #[must_use]
     pub fn source(&self) -> &Arc<dyn DataSource> {
         &self.source
+    }
+
+    /// Returns the logical table index bound to this scan's output columns.
+    #[must_use]
+    pub const fn table_index(&self) -> u32 {
+        self.table_index
     }
 }
 

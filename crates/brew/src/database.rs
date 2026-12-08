@@ -35,6 +35,13 @@ impl Database {
     ) {
         self.engine.register_table_function(function);
     }
+    /// Register a replacement-scan hook invoked for unresolved single-part table names.
+    pub fn register_replacement_scan(
+        &self,
+        hook: std::sync::Arc<dyn crate::functions::ReplacementScan>,
+    ) {
+        self.engine.register_replacement_scan(hook);
+    }
     /// An immutable, lock-free snapshot of all registered table functions on this database.
     #[must_use]
     pub fn table_functions(&self) -> crate::functions::TableFunctionView {

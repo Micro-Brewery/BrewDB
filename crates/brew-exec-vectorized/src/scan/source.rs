@@ -3379,6 +3379,77 @@ impl GlobalSourceState for Dummy {
     }
 }
 
+/// Vectorized pipeline source backed by any storage-level [`brew_storage::datasource::DataSource`].
+///
+/// Used by custom [`brew_storage::table_function::TableFunction`] scans and abstract external
+/// data sources without coupling `brew-exec-vectorized` to concrete formats or table functions.
+#[derive(Debug)]
+pub(crate) struct DataSourceReader {
+    source: Arc<dyn brew_storage::datasource::DataSource>,
+    schema: Schema,
+    handout: Handout,
+    cursors: Vec<Mutex<Option<Box<dyn brew_storage::datasource::LocalScanCursor>>>>,
+}
+
+impl DataSourceReader {
+    /// Prepares `source` and binds its output schema under `table_index`.
+    ///
+    /// # Errors
+    /// Returns an error if `source.prepare(...)` fails.
+    pub(crate) fn new(
+        source: Arc<dyn brew_storage::datasource::DataSource>,
+        table_index: u32,
+    ) -> Result<Self> {
+        let plan = source.prepare(&brew_storage::datasource::ScanHints::default())?;
+        let fields = source.schema().to_vec();
+        let bindings = (0..fields.len())
+            .map(|position| brew_logical_planner::ColumnBinding::new(table_index, position as u32))
+            .collect();
+        let schema = Schema::new(fields, bindings)?;
+        let workers = plan.max_threads.max(1);
+        let cursors = (0..workers).map(|_| Mutex::new(None)).collect();
+        Ok(Self { source, schema, handout: Handout::new(workers), cursors })
+    }
+
+    pub(crate) fn schema(&self) -> &Schema {
+        &self.schema
+    }
+}
+
+impl GlobalSourceState for DataSourceReader {
+    fn morsel(&self) -> Option<Morsel> {
+        self.handout.take()
+    }
+
+    fn morsels(&self, _threads: usize, _weight: usize) -> Option<usize> {
+        Some(self.handout.total())
+    }
+
+    fn read(&self, morsel: &mut Morsel, out: &mut Chunk) -> Result<Progress> {
+        let slot = usize::try_from(morsel.index()).unwrap_or(0);
+        let Some(mutex) = self.cursors.get(slot) else {
+            return Ok(Progress::Done);
+        };
+        let mut guard = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(self.source.init_local()?);
+        }
+        let Some(cursor) = guard.as_mut() else {
+            return Ok(Progress::Done);
+        };
+        match cursor.next_chunk(out)? {
+            brew_storage::datasource::SourceStatus::HaveMore
+            | brew_storage::datasource::SourceStatus::Blocked => Ok(Progress::More),
+            brew_storage::datasource::SourceStatus::Finished => {
+                *guard = None;
+                *out = Chunk::empty(&self.schema.types());
+                morsel.advance(1);
+                Ok(Progress::Done)
+            }
+        }
+    }
+}
+
 /// Literal rows.
 ///
 /// The expressions are evaluated once when the operator is built, over a one row chunk with no

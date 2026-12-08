@@ -142,8 +142,8 @@ pub mod functions {
         ReturnField, ScalarFunction, ScalarFunctionArgs, ScalarPrepareArgs, Volatility,
     };
     pub use brew_storage::table_function::{
-        TableFunction, TableFunctionArgs, TableFunctionBindContext, TableFunctionBindData,
-        TableFunctionRegistry, TableFunctionView,
+        ReplacementScan, TableFunction, TableFunctionArgs, TableFunctionBindContext,
+        TableFunctionBindData, TableFunctionRegistry, TableFunctionView,
     };
     pub use brew_vector::Vector;
 }

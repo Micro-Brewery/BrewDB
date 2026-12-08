@@ -262,8 +262,8 @@ fn is_builtin_operator(op: &dyn LogicalOperator) -> bool {
         fn visit_table_fetch(&mut self, _: &logical::TableFetch) {
             self.0 = true;
         }
-        fn visit_extension(&mut self, _: &dyn LogicalOperator) {
-            self.0 = false;
+        fn visit_extension(&mut self, op: &dyn LogicalOperator) {
+            self.0 = op.is::<logical::DataSourceScan>();
         }
     }
     let mut probe = BuiltinProbe(false);
@@ -367,6 +367,19 @@ fn plan_builtin_with_visitor(
             self.out = Some(plan_table_fetch(self.plan, op, self.inputs, self.operators));
         }
         fn visit_extension(&mut self, op: &dyn LogicalOperator) {
+            if let Some(scan) = op.downcast_ref::<logical::DataSourceScan>() {
+                let request = brew_storage::datasource::ScanRequest {
+                    columns: (0..scan.bind_data.schema().len()).collect(),
+                    ..brew_storage::datasource::ScanRequest::default()
+                };
+                self.out = Some(
+                    scan.function.create_scan(&scan.bind_data, &request).and_then(|source| {
+                        Ok(Arc::new(crate::DataSourceScan::new(source, scan.index)?)
+                            as Arc<dyn PhysicalOperator>)
+                    }),
+                );
+                return;
+            }
             self.out = Some(Err(Error::not_implemented(format!(
                 "no PhysicalPlannerRule registered for logical operator `{}`",
                 op.keyword()
