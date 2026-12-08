@@ -11,7 +11,7 @@
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_parser::ast::{self, LiteralKind};
 use brew_parser::{Ast, NONE};
-use brew_parser_duckdb::parse_ast_with_case;
+use crate::bind::host::parse_sql_with_case;
 use crate::plan::NodeRef;
 
 use crate::bind::binder::Binder;
@@ -86,7 +86,7 @@ impl Binder<'_> {
         } else {
             query_text(&values, &spelled)?
         };
-        let parsed = parse_ast_with_case(&text, self.semantics.identifier_case())?;
+        let parsed = parse_sql_with_case(&text, self.semantics.identifier_case())?;
         let query = match parsed.statements[..] {
             [ast::Statement::Query(query)] => query,
             _ => return Err(Error::parser("Expected a single SELECT statement")),

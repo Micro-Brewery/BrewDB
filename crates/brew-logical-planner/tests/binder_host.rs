@@ -131,7 +131,10 @@ fn statement_binder_binds_sql_via_default_binder_host() -> Result<()> {
     )?;
     let session = Session::new();
     let functions = brew_functions::builtin_function_view()?;
-    let host = DefaultBinderHost::new(&catalog, &session).with_functions(functions);
+    let dialect = brew_parser_duckdb::DuckDbDialect::new();
+    let host = DefaultBinderHost::new(&catalog, &session)
+        .with_functions(functions)
+        .with_dialect(&dialect);
     let binder = StatementBinder::new(&host);
 
     let bound = binder.bind_sql("SELECT id, price + 1 FROM items WHERE id > 0", &Parameters::new())?;
@@ -156,9 +159,11 @@ fn custom_binder_host_supplies_custom_dispatcher_and_table_functions() -> Result
         new_statement_dispatcher();
     dispatcher.register::<CustomPingStmt>(Arc::new(CustomPingHandler));
 
+    let dialect = brew_parser_duckdb::DuckDbDialect::new();
     let host = DefaultBinderHost::new(&catalog, &session)
         .with_functions(functions)
         .with_table_functions(tables.snapshot())
+        .with_dialect(&dialect)
         .with_dispatcher(&dispatcher);
 
     let dyn_host: &dyn BinderHost = &host;

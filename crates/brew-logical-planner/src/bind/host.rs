@@ -6,16 +6,16 @@
 //! trait boundary.
 
 use std::fmt::Debug;
-use std::sync::OnceLock;
 
 use brew_catalog::Catalog;
 use brew_common::{Error, Result, Session};
+use brew_common::session::IdentifierCase;
 use brew_expr::function::FunctionView;
+use brew_storage::format::FormatInspector;
 use brew_storage::table_function::TableFunctionView;
 use brew_parser::ast::{self, Ast};
-use brew_parser::dialect::{ParseMode, SqlDialect};
+use brew_parser::dialect::{LexToken, ParseMode, SqlDialect};
 use brew_parser::statement::{ScopedStatementDispatcher, SqlStatement};
-use brew_parser_duckdb::DuckDbDialect;
 
 use crate::bind::binder::Binder;
 use crate::bind::expr_dispatcher::{ExprBinderDispatcher, default_expr_dispatcher};
@@ -26,11 +26,48 @@ use crate::bind::statement::{
 };
 use crate::plan::Plan;
 
-/// Returns the default process-wide DuckDB [`SqlDialect`] instance.
+#[cfg(test)]
+fn ensure_test_defaults() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        brew_parser::dialect::register_default_dialect(std::sync::Arc::new(
+            brew_parser_duckdb::DuckDbDialect::new(),
+        ));
+        brew_storage::format::register_default_format_inspector(std::sync::Arc::new(
+            brew_formats::DefaultFormatInspector,
+        ));
+    });
+}
+
+/// Returns the registered process-wide default [`SqlDialect`].
 #[must_use]
 pub fn default_dialect() -> &'static dyn SqlDialect {
-    static DIALECT: OnceLock<DuckDbDialect> = OnceLock::new();
-    DIALECT.get_or_init(DuckDbDialect::new)
+    #[cfg(test)]
+    ensure_test_defaults();
+    brew_parser::dialect::default_dialect()
+}
+
+/// Returns the registered process-wide default [`FormatInspector`].
+#[must_use]
+pub fn default_format_inspector() -> &'static dyn FormatInspector {
+    #[cfg(test)]
+    ensure_test_defaults();
+    brew_storage::format::default_format_inspector()
+}
+
+/// Parses SQL text using the active default [`SqlDialect`].
+pub(crate) fn parse_sql(sql: &str) -> Result<Ast> {
+    Ok(default_dialect().parse(sql, ParseMode::Strict)?.ast)
+}
+
+/// Parses SQL text with an explicit identifier case using the active default [`SqlDialect`].
+pub(crate) fn parse_sql_with_case(sql: &str, case: IdentifierCase) -> Result<Ast> {
+    Ok(default_dialect().parse_with_case(sql, ParseMode::Strict, case)?.ast)
+}
+
+/// Tokenizes SQL text using the active default [`SqlDialect`].
+pub(crate) fn tokenize_sql(sql: &str) -> Result<Vec<LexToken>> {
+    default_dialect().tokenize(sql)
 }
 
 /// Abstract host environment required by the binder layer.
@@ -56,6 +93,11 @@ pub trait BinderHost: Debug + Send + Sync {
     /// SQL dialect parser used for raw SQL text, view definitions, and macro bodies.
     fn dialect(&self) -> &dyn SqlDialect {
         default_dialect()
+    }
+
+    /// External format inspector used for bind-time Parquet, CSV, Hive, and JSON schema discovery.
+    fn format_inspector(&self) -> &dyn FormatInspector {
+        default_format_inspector()
     }
 
     /// Extensible statement dispatcher mapping open [`SqlStatement`] nodes to [`Bound`].

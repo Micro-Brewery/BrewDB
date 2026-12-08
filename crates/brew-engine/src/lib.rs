@@ -32,6 +32,20 @@ mod upsert;
 
 pub use adapters::compiled_host::compiled_host;
 pub use adapters::native_query::NativeExtremaValues;
+
+/// Registers the process-wide default SQL dialect and external format inspector once so
+/// `brew-logical-planner` remains independent of concrete dialect and format crates.
+pub fn ensure_runtime_registered() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        brew_parser::dialect::register_default_dialect(std::sync::Arc::new(
+            brew_parser_duckdb::DuckDbDialect::new(),
+        ));
+        brew_storage::format::register_default_format_inspector(std::sync::Arc::new(
+            brew_formats::DefaultFormatInspector,
+        ));
+    });
+}
 pub use brew_common::{Cancel, Error, Result};
 pub use config::{Config, parse_size};
 pub use connection::{Connection, LoadTarget, Transaction};

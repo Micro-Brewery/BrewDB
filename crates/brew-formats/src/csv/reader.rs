@@ -20,7 +20,7 @@ use brew_io::File;
 use brew_vector::{Chunk, VECTOR_SIZE};
 
 use crate::csv::convert::{self, Cells};
-use crate::csv::dialect::{self, Dialect, Given, Retype};
+use crate::csv::dialect::{self, Dialect, Given, GivenExt, Retype, given_shown};
 use crate::csv::infer::{self, Clocks};
 use crate::csv::scan::{Records, Span};
 
@@ -844,9 +844,9 @@ impl Reader {
              strict_mode = {strict} {}\n  date_format = {} {}\n  timestamp_format = {} {}\n  \
              null_padding = {}\n  sample_size = {}\n  ignore_errors = {}\n  all_varchar = {}\n",
             self.path,
-            Given::shown(given.delimiter, Some(self.dialect.delimiter)),
-            Given::shown(given.quote, self.dialect.quote),
-            Given::shown(given.escape, self.dialect.escape),
+            given_shown(given.delimiter, Some(self.dialect.delimiter)),
+            given_shown(given.quote, self.dialect.quote),
+            given_shown(given.escape, self.dialect.escape),
             self.line_ending,
             Given::source(given.new_line.is_some()),
             Given::source(given.header.is_some()),

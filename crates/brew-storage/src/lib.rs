@@ -15,6 +15,7 @@ pub mod count;
 pub mod datasource;
 pub mod deletes;
 pub mod engine;
+pub mod format;
 pub mod freezer;
 pub mod grams;
 pub mod graph_model;

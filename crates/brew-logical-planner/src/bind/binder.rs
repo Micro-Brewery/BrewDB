@@ -23,11 +23,9 @@ use brew_common::{
     Origin, RecursiveUnion, Result, Semantics, Session, ShowBehavior, SortOperators, SortedTargets,
     Span, SqlState, Stat, StateKey, TableNames, UnknownTypes, Value, ValuesNames, WindowOrder,
 };
-use brew_formats::{
-    Extras, Footers, Given, MAIN_FILE, Retype, TYPES_SET, add_extras, content_files,
-    csv_candidates, csv_columns, csv_fields, csv_given, csv_types, extras, files, is_file,
-    is_pattern, json_text, open_csv, open_parquet, parquet_footers, parquet_metadata_table,
-    parquet_outline, union_fields,
+use brew_storage::format::{
+    Extras, FileCompression, Footers, Given, MAIN_FILE, ParquetMetadataKind, Retype, TYPES_SET,
+    content_files, csv_columns, csv_types, files, is_file, is_pattern, union_fields,
 };
 use brew_functions::{
     Columns, FILE_ROW_NUMBER, FunctionKind, Resolved, TableFunction, kind_of, resolve,
@@ -38,7 +36,9 @@ use brew_functions::kernels::json::scan;
 
 use brew_parser::ast::{self, Ast, Distinct, LiteralKind, Nulls, Order, Quantifier, SetOp};
 use brew_parser::{NONE, identifier_parts};
-use brew_parser_duckdb::parse_ast_with_case;
+use crate::bind::host::{
+    default_format_inspector, parse_sql as parse_ast, parse_sql_with_case as parse_ast_with_case,
+};
 use crate::plan::{
     AggregateExpr, Arm, Bound, BoundExprVisitor, BuildSide, CaseExpr, CastExpr, ColumnBinding,
     ColumnExpr, CompareExpr, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, Expression,
@@ -1674,7 +1674,7 @@ impl<'a> Binder<'a> {
             let value = self.plan.add_value(Value::Null);
             return Ok(self.plan.add_expression(ConstantExpr::new(value), ty.clone()));
         };
-        let ast = brew_parser_duckdb::parse_ast(&format!("SELECT {text}"))?;
+        let ast = parse_ast(&format!("SELECT {text}"))?;
         let found = match ast.statements.first() {
             Some(&ast::Statement::Query(query)) => match ast.query(query).body {
                 ast::QueryBody::Select(select) => {
@@ -4783,9 +4783,9 @@ impl<'a> Binder<'a> {
             Columns::ParquetMetadata => {
                 let paths = self.footer_paths(cast[0])?;
                 cast = paths.iter().map(|path| self.path_constant(path)).collect();
-                parquet_metadata_table(resolved.function)
-                    .ok_or_else(|| Error::internal("a parquet metadata call with no table kind"))?
-                    .fields()
+                let kind = parquet_metadata_kind(resolved.function)
+                    .ok_or_else(|| Error::internal("a parquet metadata call with no table kind"))?;
+                default_format_inspector().parquet_metadata_fields(kind)
             }
             Columns::Fixed(fields) => fields,
             columns => {
@@ -4841,8 +4841,9 @@ impl<'a> Binder<'a> {
                         self.copy_fields(&paths, &options.given, &into, &mut written_options)?
                     }
                     Columns::Csv if options.given.union_by_name => {
+                        let inspector = default_format_inspector();
                         let fields_of =
-                            |path: &str| Ok(open_csv(path, options.given.clone())?.fields());
+                            |path: &str| inspector.csv_file_fields(path, options.given.clone());
                         union_fields(&paths, fields_of, |one, other| {
                             forced(one, other).unwrap_or(LogicalType::Varchar)
                         })?
@@ -4868,7 +4869,8 @@ impl<'a> Binder<'a> {
                         if options.union_by_name {
                             // The first file's counts say nothing about a column it does not have,
                             // so none are claimed.
-                            let fields_of = |path: &str| Ok(open_parquet(path)?.fields());
+                            let inspector = default_format_inspector();
+                            let fields_of = |path: &str| inspector.parquet_file_fields(path);
                             union_fields(&paths, fields_of, |one, other| {
                                 forced(one, other).unwrap_or(LogicalType::Varchar)
                             })?
@@ -4920,7 +4922,7 @@ impl<'a> Binder<'a> {
                 }
                 // A file column a partition key took over holds the key's value now, so what the
                 // file's statistics say about it is about values nobody reads.
-                let taken = add_extras(&mut fields, &extras)?;
+                let taken = default_format_inspector().add_extras(&mut fields, &extras)?;
                 if !taken.is_empty() {
                     bounded = None;
                     counted.retain(|(name, _)| !taken.contains(name));
@@ -5028,7 +5030,14 @@ impl<'a> Binder<'a> {
         let catalog = self.catalog;
         let mut resolve = |text: &str| crate::bind::statement::read_type(catalog, text);
         let options = scan::Options::parse(kind, &named, Some(&mut resolve))?;
-        let mut load = |path: &str| json_text(path, options.compression);
+        let compression = match options.compression {
+            scan::Compression::Auto => FileCompression::Auto,
+            scan::Compression::None => FileCompression::None,
+            scan::Compression::Gzip => FileCompression::Gzip,
+            scan::Compression::Zstd => FileCompression::Zstd,
+        };
+        let inspector = default_format_inspector();
+        let mut load = |path: &str| inspector.json_text(path, compression);
         let (fields, settled) = scan::bind(&options, paths, &mut load)?;
         let value = Value::Varchar(settled.written());
         let reference = self.plan.add_value(value.clone());
@@ -5082,11 +5091,12 @@ impl<'a> Binder<'a> {
         written: &mut Vec<(&'static str, Value, ExprRef)>,
     ) -> Result<Vec<Field>> {
         let given = &Given { width: Some(into.len()), ..given.clone() };
-        let (sniffed, _) = csv_fields(paths, given.clone())?;
+        let inspector = default_format_inspector();
+        let (sniffed, _) = inspector.csv_fields(paths, given.clone())?;
         // A file with nothing in it is read as no rows whatever the table looks like.
         let empty = || {
             paths.iter().try_fold(true, |all, path| {
-                Ok::<_, Error>(all && open_csv(path, given.clone())?.empty())
+                Ok::<_, Error>(all && inspector.csv_file_empty(path, given.clone())?)
             })
         };
         if sniffed.len() != into.len() && !empty()? {
@@ -5118,14 +5128,14 @@ impl<'a> Binder<'a> {
 
     /// The columns of a `read_csv` of `paths`, with the file their names came from written into
     /// the plan when there are several, so the scan can name it when a later file does not fit.
-    /// See [`csv_fields`].
+    /// See [`brew_storage::format::FormatInspector::csv_fields`].
     fn csv_fields(
         &mut self,
         paths: &[String],
         given: &Given,
         written: &mut Vec<(&'static str, Value, ExprRef)>,
     ) -> Result<Vec<Field>> {
-        let (fields, main) = csv_fields(paths, given.clone())?;
+        let (fields, main) = default_format_inspector().csv_fields(paths, given.clone())?;
         if paths.len() > 1 {
             self.hidden(
                 written,
@@ -5454,7 +5464,7 @@ impl<'a> Binder<'a> {
             // Read here against the catalog the same way, and kept as written, in the order given.
             let catalog = self.catalog;
             let mut read = |text: &str| crate::bind::statement::read_type(catalog, text);
-            let types = csv_candidates(&value, &mut read)?;
+            let types = default_format_inspector().csv_candidates(&value, &mut read)?;
             let value = Value::List {
                 element: LogicalType::Varchar,
                 values: types.into_iter().map(|ty| Value::Varchar(ty.to_string())).collect(),
@@ -5564,7 +5574,7 @@ impl<'a> Binder<'a> {
         let named: Vec<(&str, Value)> =
             written.iter().map(|(parameter, value, _)| (*parameter, value.clone())).collect();
         let types = self.hive_types(&named)?;
-        let extras = extras(&named, paths, &types)?;
+        let extras = default_format_inspector().extras(&named, paths, &types)?;
         written.retain(|(parameter, _, _)| !matches!(*parameter, "filename" | "hive_partitioning"));
         if let Some(name) = &extras.filename {
             let at = self.plan.add_value(Value::Varchar(name.clone()));
@@ -5665,7 +5675,7 @@ impl<'a> Binder<'a> {
             }
             _ => Read::uncounted(self.csv_fields(&paths, &Given::default(), &mut written)?),
         };
-        let taken = add_extras(&mut read.fields, &extras)?;
+        let taken = default_format_inspector().add_extras(&mut read.fields, &extras)?;
         if !taken.is_empty() {
             read.zones = None;
             read.distincts.retain(|(name, _)| !taken.contains(name));
@@ -5681,13 +5691,14 @@ impl<'a> Binder<'a> {
     /// An outline that does not state a row count is read again in full, because a read that asks
     /// for no mirror would leave the plan outlined with nothing telling the caller to bind again.
     fn footers(&self, paths: &[String], mirrorable: Option<&str>) -> Result<Footers> {
+        let inspector = default_format_inspector();
         if let Some(path) = mirrorable.filter(|_| self.outlined) {
-            let outline = parquet_outline(path)?;
+            let outline = inspector.parquet_outline(path)?;
             if outline.rows.value().is_some() {
                 return Ok(outline);
             }
         }
-        parquet_footers(paths)
+        inspector.parquet_footers(paths)
     }
 
     /// Says the Parquet file at `path` could have been read through a native mirror, when its
@@ -8285,9 +8296,21 @@ impl Options {
         if function == TableFunction::ReadCsv {
             let named: Vec<(&str, Value)> =
                 written.iter().map(|(parameter, value, _)| (*parameter, value.clone())).collect();
-            options.given = csv_given(&named)?;
+            options.given = default_format_inspector().csv_given(&named)?;
         }
         Ok(options)
+    }
+}
+
+/// Maps a Parquet metadata [`TableFunction`] to its storage-level [`ParquetMetadataKind`].
+const fn parquet_metadata_kind(function: TableFunction) -> Option<ParquetMetadataKind> {
+    match function {
+        TableFunction::ParquetMetadata => Some(ParquetMetadataKind::Columns),
+        TableFunction::ParquetSchema => Some(ParquetMetadataKind::Schema),
+        TableFunction::ParquetKvMetadata => Some(ParquetMetadataKind::KeyValue),
+        TableFunction::ParquetFileMetadata => Some(ParquetMetadataKind::File),
+        TableFunction::ParquetFullMetadata => Some(ParquetMetadataKind::Full),
+        _ => None,
     }
 }
 

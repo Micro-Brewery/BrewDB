@@ -22,7 +22,9 @@ pub mod transform;
 
 use brew_common::Result;
 use brew_common::session::IdentifierCase;
-use brew_parser::dialect::{IdentifierRules, ParseMode, ParseOutput, SqlDialect, StatementSpan};
+use brew_parser::dialect::{
+    IdentifierRules, LexKind, LexToken, ParseMode, ParseOutput, SqlDialect, StatementSpan,
+};
 
 pub use brew_parser::Ast;
 pub use brew_parser::identifier::{NOT_A_KEYWORD, classes, identifier_parts, lookup, quoted};
@@ -110,6 +112,26 @@ impl SqlDialect for DuckDbDialect {
 
     fn hints<'a>(&self, sql: &'a str) -> Result<Vec<&'a str>> {
         hints(sql)
+    }
+
+    fn tokenize(&self, sql: &str) -> Result<Vec<LexToken>> {
+        let tokens = tokenize(sql)?;
+        Ok(tokens
+            .into_iter()
+            .map(|token| LexToken {
+                kind: match token.kind {
+                    Kind::Identifier => LexKind::Identifier,
+                    Kind::QuotedIdentifier => LexKind::QuotedIdentifier,
+                    Kind::Keyword => LexKind::Keyword,
+                    Kind::Number | Kind::String => LexKind::Literal,
+                    Kind::Operator => LexKind::Operator,
+                    Kind::Terminator => LexKind::Terminator,
+                    Kind::EndOfInput => LexKind::EndOfInput,
+                },
+                start: token.start,
+                end: token.end,
+            })
+            .collect())
     }
 }
 

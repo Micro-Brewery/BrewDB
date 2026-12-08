@@ -587,70 +587,7 @@ impl Shared {
     /// `brew_links()` gives it: a setting the parser refused is one no build acted on either, so
     /// there is no link to find for it whatever this did.
     pub(crate) fn related(catalog: &Catalog, declared: &str) -> Vec<brew_logical_planner::optimizer::link::Linked> {
-        let mut found = Vec::new();
-        for link in brew_exec_vectorized::known(catalog, declared) {
-            // One column each, or two each for a key like `partsupp`'s. Anything wider has no
-            // stored form, so there is nothing to plan over.
-            let (child_keys, parent_keys) = (&link.child.columns, &link.parent.columns);
-            let (Some(child_key), Some(parent_key)) = (child_keys.first(), parent_keys.first())
-            else {
-                continue;
-            };
-            let second = match (&child_keys[1..], &parent_keys[1..]) {
-                ([], []) => None,
-                ([child], [parent]) => Some((child, parent)),
-                _ => continue,
-            };
-            let built = stored_link(
-                catalog,
-                (&link.child.table, child_keys),
-                (&link.parent.table, parent_keys),
-            );
-            let sides = (&link.child.table, child_key, &link.parent.table, parent_key);
-            // A link the budget turned away still left its counts, and a relationship every child
-            // row found a parent through is exactly one whether or not it can be followed.
-            let counted = if built.is_none() && second.is_none() {
-                measured_link(
-                    catalog,
-                    (&link.child.table, child_keys),
-                    (&link.parent.table, parent_keys),
-                )
-            } else {
-                None
-            };
-            let linked = match built {
-                Some(head) if head.linked == head.children => {
-                    brew_logical_planner::optimizer::link::Linked::verified(sides.0, sides.1, sides.2, sides.3)
-                }
-                Some(_) => brew_logical_planner::optimizer::link::Linked::built(sides.0, sides.1, sides.2, sides.3),
-                None if counted.is_some_and(|(children, linked)| linked == children) => {
-                    brew_logical_planner::optimizer::link::Linked::certified(sides.0, sides.1, sides.2, sides.3)
-                }
-                None => brew_logical_planner::optimizer::link::Linked::declared(sides.0, sides.1, sides.2, sides.3),
-            };
-            let linked = match built {
-                Some(head) if head.form == brew_storage_native::graph_model::link::Form::Monotone => linked.monotone(),
-                _ => linked,
-            };
-            let linked = if built.is_some() && second.is_none() {
-                linked.spanned(stored_spans(
-                    catalog,
-                    (&link.child.table, child_key),
-                    (&link.parent.table, parent_key),
-                ))
-            } else {
-                linked
-            };
-            found.push(match second {
-                Some((child, parent)) => linked.and(child, parent),
-                None if parent_identity(catalog, &link.parent.table, parent_keys) => {
-                    linked.identity()
-                }
-                None if parent_keyed(catalog, &link.parent.table, parent_keys) => linked.keyed(),
-                None => linked,
-            });
-        }
-        found
+        brew_logical_planner::planner::related(catalog, declared)
     }
 }
 
@@ -748,7 +685,15 @@ impl Shared {
     pub(crate) fn plan(&self, sql: &str) -> Result<String> {
         let catalog = self.read();
         let context = self.optimizer(&catalog)?;
-        Ok(planned(sql, &catalog, &context, &self.session(), self.function_view())?.to_string())
+        Ok(brew_logical_planner::LogicalPlanner::plan_sql(
+            sql,
+            crate::dialects::duckdb().as_ref(),
+            &catalog,
+            &context,
+            &self.session(),
+            self.function_view(),
+        )?
+        .to_string())
     }
 }
 

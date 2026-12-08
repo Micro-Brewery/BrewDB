@@ -297,6 +297,7 @@ impl Database {
     /// If the compiled-in default function set contains conflicting definitions.
     #[must_use]
     pub fn with_config(config: Config) -> Self {
+        crate::ensure_runtime_registered();
         let memory = Memory::new(config.memory_limit());
         let pool = runtime(&config);
         let writable = !config.read_only();
@@ -392,6 +393,7 @@ impl Database {
     ///
     /// When the file exists and is not a native database this build can read.
     pub fn open_with(path: &str, config: Config) -> Result<Self> {
+        crate::ensure_runtime_registered();
         if path.is_empty() || path == MEMORY {
             return Ok(Self::with_config(config));
         }

@@ -281,12 +281,7 @@ impl Layout {
     }
 }
 
-/// The name a struct's member at `at` is written under, which for a member with no name, as the
-/// members of a row like `(1, 'a')` are, is the name the pin gives the member of a tuple.
-#[must_use]
-pub fn member_name(name: &str, at: usize) -> Cow<'_, str> {
-    if name.is_empty() { Cow::Owned(format!("element{}", at + 1)) } else { Cow::Borrowed(name) }
-}
+pub use brew_storage::format::{FieldId, member_name};
 
 /// A leaf column of the type `ty` the query gave it, at the levels of a flat column.
 fn leaf(name: &str, ty: &LogicalType) -> Result<Column> {
@@ -771,21 +766,6 @@ pub struct Writer<W: Write> {
     version: i32,
     /// The zstd level, from [`Writer::set_compression_level`].
     level: i64,
-}
-
-/// The field id `FIELD_IDS` gives a column, with the ones it gives the columns under it.
-///
-/// The element of a list is under it as `element`, and the key and the value of a map as `key`
-/// and `value`, which are the names the pin writes them with. The repeated group between a list or
-/// a map and what it holds has no id.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FieldId {
-    /// The name of the column, which is matched to a column's without regard to case.
-    pub name: String,
-    /// The id, where one was given.
-    pub id: Option<i32>,
-    /// The ids of the columns under it.
-    pub children: Vec<FieldId>,
 }
 
 /// What one column of a file holds over all of its row groups, which is what a `COPY ... TO`

@@ -11,8 +11,6 @@ pub(crate) mod native_storage;
 pub(crate) use native_storage::*;
 pub(crate) mod persistence;
 pub(crate) use persistence::*;
-pub(crate) mod planning;
-pub(crate) use planning::*;
 pub(crate) mod query;
 pub(crate) use query::*;
 pub(crate) mod transaction;

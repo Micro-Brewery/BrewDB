@@ -34,7 +34,7 @@ use brew_parser::statement::{
     from_ast,
 };
 use brew_parser::{NONE, deparse};
-use brew_parser_duckdb::parse_ast;
+use crate::bind::host::{parse_sql as parse_ast, parse_sql_with_case};
 use crate::plan as logical;
 use crate::plan::{Arm, CaseExpr, ColumnExpr, ConstantExpr, ExprRef, FunctionExpr, Plan, SortKey};
 
@@ -183,7 +183,7 @@ pub struct CopyTo {
     /// For Parquet, the key value pairs `KV_METADATA` puts in the footer, in the order written.
     pub kv_metadata: Vec<(String, Vec<u8>)>,
     /// For Parquet, the field ids `FIELD_IDS` gives the columns, where it was written.
-    pub field_ids: Vec<brew_formats::parquet::FieldId>,
+    pub field_ids: Vec<brew_storage::format::FieldId>,
     /// For Parquet, the format version `PARQUET_VERSION` gives, which is one or two.
     pub parquet_version: i32,
     /// For Parquet, `DICTIONARY_SIZE_LIMIT`, where `None` leaves it to the size of the row group.
@@ -3620,7 +3620,7 @@ fn trigger(
         ));
     }
     let fired = ast.string(written.fired).to_string();
-    let body = brew_parser_duckdb::parse_ast_with_case(&fired, session.semantics().identifier_case())?;
+    let body = parse_sql_with_case(&fired, session.semantics().identifier_case())?;
     let (writes, does) = match body.statements.as_slice() {
         [ast::Statement::Insert(at)] => (body.inserts[*at as usize].name, Event::Insert),
         [ast::Statement::Update(at)] => (body.inserts[*at as usize].name, Event::Update),

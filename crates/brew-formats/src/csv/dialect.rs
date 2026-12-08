@@ -10,9 +10,9 @@
 //! no quote at all rather than as having the default one, which is visible in `sniff_csv` and is
 //! reproduced because the same field is printed back in an error message.
 
-use brew_common::LogicalType;
-
 use crate::csv::scan::Comments;
+
+pub use brew_storage::format::{Given, Retype};
 
 /// The delimiters tried, in the order they are tried.
 ///
@@ -42,290 +42,53 @@ pub struct Dialect {
     pub comment: Option<u8>,
 }
 
-/// What the caller said about how the file is written, where the sniffer would otherwise decide.
-///
-/// Every field is optional and a `None` means nothing was said, which is the common case and is the
-/// one the sniffer is for. What is given is not sniffed: `read_csv('f.csv', delim=';')` does not try
-/// the four candidates and pick one, it uses the semicolon, and a file that is really comma
-/// separated then comes back as one column. That is DuckDB's behaviour and it is the useful one,
-/// since somebody who wrote the delimiter down knows something the first megabyte of the file does
-/// not say.
-///
-/// A given value also changes the block DuckDB prints under a conversion error, where a line reads
-/// `(Set By User)` rather than `(Auto-Detected)`, which is why this is carried into the reader
-/// rather than folded into a [`Dialect`] and forgotten.
-///
-/// The rest are not punctuation, and they are here because they travel the same road: the
-/// binder works them out from the call to sniff the file with and the executor works them out again
-/// from the plan to read it with, and a second struct beside this one would be a second thing for
-/// the two ends to keep in step.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Given {
-    /// The byte between two fields.
-    pub delimiter: Option<u8>,
-    /// The byte that opens and closes a field.
-    pub quote: Option<u8>,
-    /// The byte that makes the next quote a literal one.
-    pub escape: Option<u8>,
-    /// The byte that starts a comment, which is `comment` on a call and `COMMENT` on a `COPY`.
-    ///
-    /// `Some(None)` is a call that said there is none, with `comment=''`, and then the sniffer
-    /// does not look for one. Unset, it tries the pin's candidates, which are none and `#`.
-    pub comment: Option<Option<u8>>,
-    /// Whether the first line names the columns.
-    pub header: Option<bool>,
-    /// The strings that read as a null, which is `nullstr` on a call and `NULL` on a `COPY`.
-    ///
-    /// `None` is DuckDB's default, where an empty field is a null. A field is compared once its
-    /// quotes and escapes are gone, so `"NA"` is as much a null as `NA` is, and with any list here
-    /// an empty field is an empty string rather than a null. Both were measured on
-    /// `v2.0.0-dev84237`, where `allow_quoted_nulls` is on unless [`Given::quoted_values`] turns
-    /// it off.
-    pub nulls: Option<Vec<String>>,
-    /// Whether a quoted field is the string it spells even when that is a null string, which is
-    /// `allow_quoted_nulls=false` on a call and on a `COPY`.
-    ///
-    /// Then `"null"` with `nullstr='null'` is the word and `""` is the empty string, while `null`
-    /// and an empty field with no quotes are still nulls. The sniffer reads the sample the same
-    /// way. Measured on `v2.0.0-dev84237`, where `42,""` reads as `42` and the empty string.
-    pub quoted_values: bool,
-    /// The columns whose nulls are read as empty strings, which is `force_not_null` on a call and
-    /// `FORCE_NOT_NULL` on a `COPY`, by name with case not mattering.
-    ///
-    /// The sniffer does not look at this, so the empty string goes to whatever type the column
-    /// has, and a column that is not text with a null in it is an error. The binder checks every
-    /// name is a column of the read before any file is read.
-    pub force_not_null: Vec<String>,
-    /// The types the sniffer tries, in the order it tries them, which is `auto_type_candidates`
-    /// on a call. `None` is [`crate::csv::infer::LADDER`].
-    pub candidates: Option<Vec<LogicalType>>,
-    /// What to call the columns, first column first, in place of what the header or the generator
-    /// called them. A list shorter than the file names the columns it reaches.
-    pub names: Option<Vec<String>>,
-    /// Whether the column types are the caller's rather than the sniffer's, which is what `COPY t
-    /// FROM` does with the table's.
-    ///
-    /// The reader converts to whatever types it is told either way. What this changes is the error
-    /// for a value that does not convert, which tells somebody who set the type to look at the data
-    /// and somebody who did not to set one.
-    pub typed: bool,
-    /// How many columns the read has to have when something other than the call said so, which is
-    /// the table a `COPY t FROM` loads.
-    ///
-    /// The delimiter is then the first that splits every line of the sample that many ways, as it
-    /// is for a call that set its columns, which is how the pin's sniffer, told the width, reads a
-    /// file of bytes with a `|` in them as one column.
-    pub width: Option<usize>,
-    /// The column types the call set, first column first, which is `columns` on a call.
-    ///
-    /// The names come with them in [`Given::names`], and the file has to have exactly this many
-    /// columns. They also decide whether the first row is a header in place of the types the rest
-    /// of the sample has, which is what the pin does: `a,b` over `1,x` is a header for `INTEGER,
-    /// VARCHAR` because `a` is not a number, and `1,x` over `2,y` is a header for `VARCHAR,
-    /// VARCHAR` because a file whose columns are all text has one.
-    pub types: Option<Vec<LogicalType>>,
-    /// Whether nothing is sniffed, which is `auto_detect=false` on a call.
-    ///
-    /// The punctuation is then what was given or the comma and the double quote, and the first row
-    /// is a row unless `header` says otherwise. Measured on `v2.0.0-dev84237`, where a file of
-    /// `a,b` over `1,x` read with two `VARCHAR` columns and `auto_detect=false` has three rows.
-    pub fixed: bool,
-    /// The types the call set for some of the columns over what the sniffer found, which is
-    /// `types`, `dtypes` or `column_types` on a call.
-    ///
-    /// They are put in once the file has been sniffed, so the header is still decided by the types
-    /// the sample has, and once the names are, so a name here is one `names` gave. Measured on
-    /// `v2.0.0-dev84237`, where `types={'a': 'INTEGER'}` with `all_varchar=true` reads `a` as
-    /// `INTEGER` and the rest as `VARCHAR`.
-    pub retype: Option<Retype>,
-    /// Whether every column the call did not set a type for is read as text, which is
-    /// `all_varchar` on a call.
-    pub all_varchar: bool,
-    /// How many bytes a line may have, which is `max_line_size` on a call, or `buffer_size` when
-    /// only that is given. `None` is the pin's default of [`Given::MAX_LINE`].
-    pub max_line: Option<usize>,
-    /// How many lines at the front of the file are stepped over before anything looks at it, which
-    /// is `skip` on a call. A line here ends at a newline whatever quotes it has in it, and the
-    /// lines stepped over still count when an error names a line. Both were measured on
-    /// `v2.0.0-dev84237`, where `"x` then `y",1` read with `skip=1` starts at `y",1`. `None` is
-    /// none, and is told apart from `skip=0` only by the block under an error.
-    pub skip: Option<usize>,
-    /// Whether the files of a read are matched by column name, each sniffed alone, with a null
-    /// for a column a file does not have. That is `union_by_name` on a call.
-    pub union_by_name: bool,
-    /// How many files the binder sniffs to settle the columns of a read of several, which is
-    /// `files_to_sniff` on a call. `None` is the pin's default of ten, and `usize::MAX` is `-1`,
-    /// which is all of them.
-    pub files_to_sniff: Option<usize>,
-    /// The file the binder took the names from, which the executor names when a later file does
-    /// not have them. It is the first file with a row in it rather than the first file, so the
-    /// binder says which one it was.
-    pub main: Option<String>,
-    /// How many chunks of [`Given::CHUNK`] rows the sniffer looks at, which is `sample_size` on a
-    /// call rounded up to a whole chunk, the way the pin counts it. `None` is the pin's default of
-    /// ten, and `usize::MAX` is `-1`, which is the whole file.
-    pub sample_chunks: Option<usize>,
-    /// Whether a row that does not fit the file is left out rather than refused, which is
-    /// `ignore_errors` on a call.
-    ///
-    /// A row with too few or too many fields is left out whatever the query reads of it, and a
-    /// value that does not convert only in a column the query reads. Measured on
-    /// `v2.0.0-dev84237`, where `count(*)` over such a file counts the rows with a bad value and
-    /// not the rows of the wrong width, and `count(b)` counts neither.
-    pub ignore_errors: bool,
-    /// Whether a row with too few fields is read with nulls for the rest, which is `null_padding`
-    /// on a call. A row with too many is refused either way.
-    pub null_padding: bool,
-    /// Whether a row with more fields than the file is refused, which is `strict_mode` on a call.
-    /// `None` is on, which the block under an error calls auto-detected.
-    ///
-    /// Off, the fields past the last column are dropped and the errors stop suggesting it.
-    /// Measured on `v2.0.0-dev84237`, where `strict_mode=false` reads `6,7,8` under `a,b` as
-    /// `6,7` and a row of one field is refused all the same.
-    pub strict_mode: Option<bool>,
-    /// The line ending the call said the file has, which is `new_line` on a call, written the way
-    /// the call writes it: `\n`, `\r` or `\r\n` with the backslashes in the text.
-    ///
-    /// Every line ending ends a line whatever this says, as the pin's scanner does. What it
-    /// changes is what the block under an error shows.
-    pub new_line: Option<&'static str>,
-    /// The format the dates in the file are written in, which is `dateformat` on a call and
-    /// `DATEFORMAT` on a `COPY`, in place of the one the sniffer would look for.
-    ///
-    /// A column the sniffer would have called a `DATE` is one only when its values are in this
-    /// format, and a value that is not is refused at read time. Measured on `v2.0.0-dev84237`,
-    /// where `05/06/2019` over `13/01/2020` read with `dateformat='%m/%d/%Y'` is a `VARCHAR`
-    /// column, and loaded into a `DATE` column is an error at the second row.
-    pub date_format: Option<String>,
-    /// The format the timestamps in the file are written in, which is `timestampformat` on a call
-    /// and `TIMESTAMPFORMAT` on a `COPY`, the same way.
-    pub timestamp_format: Option<String>,
+/// Internal CSV-sniffer helpers on [`Given`] that depend on [`crate::csv::infer`] and [`Dialect`].
+pub(crate) trait GivenExt {
+    fn sample(&self) -> usize;
+    fn sample_shown(&self) -> u64;
+    fn clocks(&self) -> brew_common::Result<crate::csv::infer::Clocks>;
 }
 
-/// The types a call set for some of a file's columns, by name or by position.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Retype {
-    /// A struct of a type name for each column it names, matched to the columns without regard to
-    /// case. A name the file has no column for is an error.
-    Named(Vec<(String, LogicalType)>),
-    /// A list of types for the first columns, first column first. A list longer than the file has
-    /// columns is an error.
-    Positional(Vec<LogicalType>),
-}
-
-impl Retype {
-    /// The type set for the column at `at`, called `name`, if there is one.
-    #[must_use]
-    pub fn of(&self, at: usize, name: &str) -> Option<&LogicalType> {
-        match self {
-            Self::Named(set) => {
-                let name = name.to_lowercase();
-                set.iter().find(|(set, _)| set.to_lowercase() == name).map(|(_, ty)| ty)
-            }
-            Self::Positional(set) => set.get(at),
-        }
-    }
-}
-
-impl Given {
-    /// The pin's longest line when the call does not say, which is two million bytes.
-    pub const MAX_LINE: usize = 2_000_000;
-
-    /// How many bytes a line may have.
-    #[must_use]
-    pub fn line_limit(&self) -> usize {
-        self.max_line.unwrap_or(Self::MAX_LINE)
-    }
-
-    /// How many rows the pin's sniffer reads at a time, which `sample_size` is counted in.
-    pub const CHUNK: usize = 2048;
-
-    /// How many rows the sniffer looks at.
-    #[must_use]
-    pub fn sample(&self) -> usize {
+impl GivenExt for Given {
+    fn sample(&self) -> usize {
         self.sample_chunks
             .map_or(crate::csv::infer::SAMPLE, |chunks| chunks.saturating_mul(Self::CHUNK))
     }
 
-    /// The `sample_size` the block under a conversion error shows, which is the pin's chunk count
-    /// times the chunk size. For `-1` that product wraps, and what the pin prints is the wrapped
-    /// number.
-    #[must_use]
-    pub fn sample_shown(&self) -> u64 {
+    fn sample_shown(&self) -> u64 {
         self.sample_chunks.map_or(crate::csv::infer::SAMPLE as u64, |chunks| {
             (chunks as u64).wrapping_mul(Self::CHUNK as u64)
         })
     }
 
-    /// How a byte is written in the block under a conversion error, and where it came from.
-    #[must_use]
-    pub fn shown(given: Option<u8>, sniffed: Option<u8>) -> String {
-        format!("{} {}", Dialect::shown(sniffed), Self::source(given.is_some()))
-    }
-
-    /// The strings that read as a null, with DuckDB's default of the empty string written out as
-    /// `None` so that a caller who wrote `NULL ''` gets the same fast test as one who wrote nothing.
-    #[must_use]
-    pub fn null_strings(&self) -> Option<Vec<Vec<u8>>> {
-        match self.nulls.as_deref() {
-            None => None,
-            Some([only]) if only.is_empty() => None,
-            Some(nulls) => Some(nulls.iter().map(|text| text.as_bytes().to_vec()).collect()),
-        }
-    }
-
-    /// A date or timestamp format a call gave, once it is known to be one.
-    ///
-    /// # Errors
-    ///
-    /// When it does not parse, in the pin's words, which say `DATEFORMAT` for a timestamp format as
-    /// well. Measured on `v2.0.0-dev84237` with `timestampformat='%Q'`.
-    pub fn format(text: &str) -> brew_common::Result<String> {
-        Self::written(text)?;
-        Ok(text.to_string())
-    }
-
-    fn written(text: &str) -> brew_common::Result<crate::csv::infer::Written> {
-        crate::csv::infer::Written::parse(text).map_err(|why| {
-            brew_common::Error::invalid_input(format!("Could not parse DATEFORMAT: {why}"))
-        })
-    }
-
-    /// The formats the call gave, taken apart.
-    ///
-    /// # Errors
-    ///
-    /// As for [`Given::format`], which a call has been through already.
-    pub fn clocks(&self) -> brew_common::Result<crate::csv::infer::Clocks> {
+    fn clocks(&self) -> brew_common::Result<crate::csv::infer::Clocks> {
         Ok(crate::csv::infer::Clocks {
-            date: self.date_format.as_deref().map(Self::written).transpose()?,
-            timestamp: self.timestamp_format.as_deref().map(Self::written).transpose()?,
+            date: self.date_format.as_deref().map(given_written).transpose()?,
+            timestamp: self.timestamp_format.as_deref().map(given_written).transpose()?,
         })
     }
+}
 
-    /// How the call writes the line ending it says a file has, in the pin's words when it is not
-    /// one of the three.
-    ///
-    /// # Errors
-    ///
-    /// When `text` is anything but `\n`, `\r` or `\r\n` with the backslashes written out, which
-    /// is what the pin takes. A real newline is refused, as `E'\n'` is on `v2.0.0-dev84237`.
-    pub fn new_line(text: &str) -> brew_common::Result<&'static str> {
-        match text {
-            "\\n" => Ok("\\n"),
-            "\\r" => Ok("\\r"),
-            "\\r\\n" => Ok("\\r\\n"),
-            _ => Err(brew_common::Error::invalid_input(format!(
-                "This is not accepted as a newline: {text}"
-            ))),
-        }
-    }
+/// How a byte is written in the block under a conversion error, and where it came from.
+#[must_use]
+pub(crate) fn given_shown(given: Option<u8>, sniffed: Option<u8>) -> String {
+    format!("{} {}", Dialect::shown(sniffed), Given::source(given.is_some()))
+}
 
-    /// What the block calls a value the caller gave and one it worked out.
-    #[must_use]
-    pub const fn source(given: bool) -> &'static str {
-        if given { "(Set By User)" } else { "(Auto-Detected)" }
-    }
+/// A date or timestamp format a call gave, once it is known to be one.
+///
+/// # Errors
+///
+/// When it does not parse, in the pin's words.
+pub(crate) fn given_format(text: &str) -> brew_common::Result<String> {
+    given_written(text)?;
+    Ok(text.to_string())
+}
+
+fn given_written(text: &str) -> brew_common::Result<crate::csv::infer::Written> {
+    crate::csv::infer::Written::parse(text).map_err(|why| {
+        brew_common::Error::invalid_input(format!("Could not parse DATEFORMAT: {why}"))
+    })
 }
 
 impl Dialect {

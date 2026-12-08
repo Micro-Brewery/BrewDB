@@ -117,7 +117,7 @@ brew-protocol-pg = brew-functions
 # One-way ratchet for pre-existing production violations scheduled for removal in Phases 2-6.
 # Removing a dependency from Cargo.toml requires deleting its entry here in the same PR.
 # Phase 3: logical planner and binder decoupling.
-brew-logical-planner = brew-parser-duckdb, brew-pgtypes, brew-formats
+brew-logical-planner = brew-pgtypes
 # Phase 4: vectorized and compiled execution decoupling.
 brew-exec-vectorized = brew-parser, brew-parser-duckdb, brew-formats, brew-catalog
 brew-exec-compiled = brew-catalog, brew-logical-planner
