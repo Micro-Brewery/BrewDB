@@ -195,7 +195,11 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Carried]) -> Carried {
         fn visit_dependent_join(&mut self, _: &logical::DependentJoin) {
             self.out = Carried::none();
         }
-        fn visit_extension(&mut self, _: &dyn crate::LogicalOperator) {
+        fn visit_extension(&mut self, op: &dyn crate::LogicalOperator) {
+            if op.downcast_ref::<logical::DataSourceScan>().is_some() {
+                self.out = Carried::none();
+                return;
+            }
             self.out = Carried::none();
         }
     }
@@ -693,6 +697,54 @@ mod tests {
             assert_eq!(carried(&plan), vec![4], "{kind:?} keeps the child and only the child");
             assert!(!root(&plan).has(5), "{kind:?} gathered the parent");
         }
+    }
+
+    #[test]
+    fn a_data_source_scan_carries_no_base_table_row_id() {
+        use std::sync::Arc;
+        use brew_common::{Error, Field, LogicalType, Result};
+        use brew_storage::datasource::{DataSource, ScanRequest};
+        use brew_storage::table_function::{
+            TableFunction, TableFunctionArgs, TableFunctionBindData,
+        };
+
+        #[derive(Debug)]
+        struct DummyBind(Vec<Field>);
+        impl TableFunctionBindData for DummyBind {
+            fn schema(&self) -> &[Field] {
+                &self.0
+            }
+        }
+
+        #[derive(Debug)]
+        struct DummyFn;
+        impl TableFunction for DummyFn {
+            fn name(&self) -> &str {
+                "dummy_source"
+            }
+            fn bind(&self, _args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
+                Ok(Arc::new(DummyBind(vec![Field::new("x", LogicalType::Integer)])))
+            }
+            fn create_scan(
+                &self,
+                _bind_data: &Arc<dyn TableFunctionBindData>,
+                _request: &ScanRequest,
+            ) -> Result<Arc<dyn DataSource>> {
+                Err(Error::internal("not executed"))
+            }
+        }
+
+        let mut plan = Plan::new();
+        let columns = plan.add_fields(&[Field::new("x", LogicalType::Integer)]);
+        let node = plan.add_node(logical::DataSourceScan {
+            index: 0,
+            name: "dummy_source".to_string(),
+            function: Arc::new(DummyFn),
+            bind_data: Arc::new(DummyBind(vec![Field::new("x", LogicalType::Integer)])),
+            columns,
+        });
+        plan.set_root(node);
+        assert!(root(&plan).is_empty(), "external table functions have no base-table row ids");
     }
 
     #[test]
