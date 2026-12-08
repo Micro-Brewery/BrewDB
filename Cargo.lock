@@ -103,7 +103,6 @@ dependencies = [
  "brew-parser",
  "brew-parser-duckdb",
  "brew-parser-pg",
- "brew-pgtypes",
  "brew-pipeline",
  "brew-storage",
  "brew-storage-native",

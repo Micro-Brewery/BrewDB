@@ -34,7 +34,7 @@ mod values;
 mod window;
 
 pub use logical_operator::{
-    ExpressionRoot, ExpressionScope, LogicalOperator, LogicalOperatorVisitor,
+    ExpressionRoot, ExpressionScope, LogicalOperator, LogicalOperatorVisitor, TableVisibility,
 };
 
 pub use aggregate::Aggregate;

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use brew_logical_planner::bind::Bound;
 use brew_catalog::{Catalog, QualifiedName};
-use brew_common::{DeclaredType, LogicalType, Memory, Origin, Result, Session, Value};
+use brew_common::{LogicalType, Memory, Origin, Result, Session, Value};
 use brew_common::metrics::{Report, Span};
 use brew_parser::ast::{self, Ast};
 use brew_parser::statement::{SelectStatement, SqlStatement};
@@ -832,39 +832,22 @@ pub(crate) fn explained_postgres(
         let table = run.catalog.table(&name).ok()?;
         Some(table.columns().iter().map(|field| field.ty.clone()).collect())
     };
-    let zone = brew_pgtypes::FixedZone::utc();
-    let settings = brew_pgtypes::OutputSettings {
-        date_format: brew_pgtypes::DateFormat::ISO_MDY,
-        interval_style: brew_pgtypes::IntervalStyle::Postgres,
-        extra_float_digits: 1,
-        bytea_output: brew_pgtypes::ByteaOutput::Hex,
-        time_zone: &zone,
-    };
     let analyzed = measured.as_ref().map(|(result, execution_ns)| brew_logical_planner::optimizer::pgexplain::Run {
         document: result.metrics().expect("a query that ran reports what it did"),
         execution_ns: *execution_ns,
         output_bytes: sent_bytes(result),
     });
-    let text = brew_logical_planner::optimizer::pgexplain::Explain {
+    let (text, xml_declared) = brew_logical_planner::optimizer::pgexplain::Explain::render_default(
         plan,
-        facts: context.facts(),
+        context.facts(),
         options,
-        settings: &settings,
-        table: &columns,
-        planning_ns: planning.parse_ns
-            + planning.bind_ns
-            + planning.rewrite_ns
-            + planning.optimize_ns,
-        run: analyzed,
-    }
-    .render();
+        &columns,
+        planning.parse_ns + planning.bind_ns + planning.rewrite_ns + planning.optimize_ns,
+        analyzed,
+    );
     let (ty, declared, values) = match options.format {
         Format::Json => (LogicalType::Json, None, vec![Value::Varchar(text)]),
-        Format::Xml => (
-            LogicalType::Varchar,
-            Some(DeclaredType { oid: brew_pgtypes::oid::XML, typmod: -1 }),
-            vec![Value::Varchar(text)],
-        ),
+        Format::Xml => (LogicalType::Varchar, xml_declared, vec![Value::Varchar(text)]),
         Format::Text | Format::Yaml => (
             LogicalType::Varchar,
             None,

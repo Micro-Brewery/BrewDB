@@ -103,5 +103,6 @@ pub use crate::operators::{
     Aggregate, Consistent, CrossProduct, CteScan, DataSourceScan, DependentJoin, Distinct, Dummy,
     ExpressionRoot, ExpressionScope, Fetch, Filter, Get, Join, LateralFunction, Limit,
     LimitPercent, LimitTies, LinkJoin, LogicalOperator, LogicalOperatorVisitor, MaterializedCte,
-    Project, RecursiveCte, SetOp, Sort, TableFetch, TableFunction, TopN, Values, Window,
+    Project, RecursiveCte, SetOp, Sort, TableFetch, TableFunction, TableVisibility, TopN, Values,
+    Window,
 };

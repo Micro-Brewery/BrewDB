@@ -5,6 +5,19 @@ use brew_common::{Result, Span};
 use std::any::Any;
 use std::fmt::Debug;
 
+/// How an operator introduces or propagates visible table indices for optimizer scope analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableVisibility {
+    /// Introduces `index` and hides child table indices (`Get`, `Project`, `Aggregate`, `SetOp`).
+    Replace(u32),
+    /// Keeps visible tables from `input` and adds `index` (`Window`, `LateralFunction`).
+    Append { input: NodeRef, index: u32 },
+    /// Propagates visible tables from one child (`MaterializedCte` body).
+    ForwardOne(NodeRef),
+    /// Propagates visible tables from all `self.inputs()` (`Filter`, `Join`, `Sort`, `Dummy`).
+    ForwardAll,
+}
+
 /// Where a directly held expression is evaluated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpressionScope {
@@ -100,6 +113,17 @@ pub trait LogicalOperator: Any + Debug + Send + Sync + CloneOperator {
     fn input(&self, position: usize) -> Option<NodeRef>;
     /// The binding index introduced by this relation, when it introduces columns.
     fn table_index(&self) -> Option<u32>;
+    /// How this operator introduces or propagates visible table indices for scope analysis.
+    ///
+    /// Defaults to [`TableVisibility::Replace`] when [`Self::table_index`] is `Some`, and
+    /// [`TableVisibility::ForwardAll`] otherwise. Operators that append columns (`Window`,
+    /// `LateralFunction`) or hide one input (`MaterializedCte`) override this method.
+    fn table_visibility(&self) -> TableVisibility {
+        match self.table_index() {
+            Some(index) => TableVisibility::Replace(index),
+            None => TableVisibility::ForwardAll,
+        }
+    }
     /// Whether this operator has the same concrete type and bound fields.
     fn equals(&self, other: &dyn LogicalOperator) -> bool;
     /// Replace inputs without changing their semantic order.

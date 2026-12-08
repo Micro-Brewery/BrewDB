@@ -115,6 +115,33 @@ impl std::fmt::Debug for Explain<'_> {
 }
 
 impl Explain<'_> {
+    /// Renders a PostgreSQL `EXPLAIN` output using default ISO/UTC formatting settings and returns
+    /// `(rendered_text, optional_declared_type)` so callers outside `brew-pgtypes` (such as
+    /// `brew-engine`) do not need to depend on `brew-pgtypes`.
+    #[must_use]
+    pub fn render_default(
+        plan: &Plan,
+        facts: &Facts,
+        options: &Options,
+        table: &Columns<'_>,
+        planning_ns: u64,
+        run: Option<Run<'_>>,
+    ) -> (String, Option<brew_common::DeclaredType>) {
+        let zone = brew_pgtypes::FixedZone::utc();
+        let settings = OutputSettings {
+            date_format: brew_pgtypes::DateFormat::ISO_MDY,
+            interval_style: brew_pgtypes::IntervalStyle::Postgres,
+            extra_float_digits: 1,
+            bytea_output: brew_pgtypes::ByteaOutput::Hex,
+            time_zone: &zone,
+        };
+        let text = Explain { plan, facts, options, settings: &settings, table, planning_ns, run }
+            .render();
+        let declared = matches!(options.format, crate::plan::explain::Format::Xml)
+            .then_some(brew_common::DeclaredType { oid: oid::XML, typmod: -1 });
+        (text, declared)
+    }
+
     /// The whole output, which is `ExplainOnePlan`. Text and YAML are one row per line, so the
     /// caller splits them. There is no line end after the last line.
     #[must_use]

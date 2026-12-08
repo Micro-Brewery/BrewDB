@@ -122,7 +122,6 @@ brew-logical-planner = brew-pgtypes
 brew-exec-vectorized = brew-parser, brew-parser-duckdb, brew-formats, brew-catalog
 brew-exec-compiled = brew-catalog, brew-logical-planner
 # Phase 5: engine and embedding facade cleanup.
-brew-engine = brew-pgtypes
 brew = brew-parser-duckdb, brew-storage-native, brew-formats, brew-exec-compiled, brew-logical-planner
 # Phase 6: dialect, server, and protocol decoupling.
 brew-functions = brew-pgtypes
