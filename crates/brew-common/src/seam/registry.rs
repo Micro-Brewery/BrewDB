@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use crate::{Error, Result};
 
+use crate::seam::SeamId;
 use crate::seam::context::Context;
 use crate::seam::policy::{ChoiceReason, Policy};
-use crate::seam::SeamId;
 use crate::seam::settings::Settings;
 use crate::seam::strategy::{Determinism, Provenance, Strategy};
 

@@ -41,8 +41,9 @@ fn as_i64(value: &Value, fn_name: &str) -> Result<i64> {
         Value::UTinyInt(v) => Ok(i64::from(*v)),
         Value::USmallInt(v) => Ok(i64::from(*v)),
         Value::UInteger(v) => Ok(i64::from(*v)),
-        Value::UBigInt(v) => i64::try_from(*v)
-            .map_err(|_| Error::invalid_input(format!("{fn_name} integer argument out of i64 range"))),
+        Value::UBigInt(v) => i64::try_from(*v).map_err(|_| {
+            Error::invalid_input(format!("{fn_name} integer argument out of i64 range"))
+        }),
         _ => Err(Error::invalid_input(format!("{fn_name} expects integer arguments"))),
     }
 }
@@ -141,7 +142,9 @@ impl LocalScanCursor for SeriesScanCursor {
         let mut values = Vec::with_capacity(len);
         for i in 0..len {
             let pos = i64::try_from(offset + i).unwrap_or(i64::MAX);
-            values.push(Value::BigInt(self.shared.start.wrapping_add(pos.wrapping_mul(self.shared.step))));
+            values.push(Value::BigInt(
+                self.shared.start.wrapping_add(pos.wrapping_mul(self.shared.step)),
+            ));
         }
         let col = Vector::from_values(LogicalType::BigInt, &values)?;
         let cols = (0..self.shared.projection_width).map(|_| col.clone()).collect();
@@ -504,7 +507,7 @@ impl TableFunction for DuckdbKeywordsTableFunction {
         require_zero_args(args, "duckdb_keywords")?;
         let schema = keyword_fields();
         let mut rows = Vec::new();
-        for (word, classes) in brew_parser::KEYWORDS {
+        for (word, classes) in brew_common::generated::keywords::KEYWORDS {
             for category in keyword_categories(classes) {
                 rows.push(vec![
                     Value::Varchar(word.to_string()),

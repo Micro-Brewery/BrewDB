@@ -1,12 +1,15 @@
 # The layer rule, per docs/specs/18-package-layout.md section 18.2.
 #
-# Every crate has a rank. A crate may depend only on crates of strictly lower rank. `cargo xtask
-# layers` checks it on every commit, which is what makes "the encoding layer cannot see the
-# execution engine" a fact about the build rather than a claim in a document.
-#
-# Adding a crate means picking a rank, and picking a rank is a design decision that should show up
-# in review as one. That is the whole reason this file is a file rather than an inference from the
-# dependency graph.
+# Every crate has a rank and an architectural role. `cargo xtask layers` checks:
+#   1. Strict rank ordering: every workspace dependency has strictly lower rank.
+#   2. Architectural role boundaries (`[forbid_roles]`) and explicit forbidden edges (`[forbid_edges]`)
+#      for production `[dependencies]`, with a one-way ratchet (`[allow_legacy]`):
+#        - adding a new forbidden edge fails CI immediately;
+#        - removing a legacy edge without removing its `[allow_legacy]` entry also fails CI so
+#          every cleanup locks in permanently.
+#   3. No unused production workspace dependencies in `[dependencies]`.
+#   4. Any `pub const RANK: u8` constant matches `[ranks]`.
+#   5. Language policy (`Dialect`/`Semantics`) stays out of core plan/optimizer/exec paths.
 
 [ranks]
 # Foundation.
@@ -15,19 +18,9 @@ brew-io = 1
 brew-vector = 1
 brew-parser = 1
 # The PostgreSQL wire codec, per notes/Spec/2140/compat/postgres/16-crate-layout.md section 16.2.
-# Rank 1 because it needs only the error type. It takes bytes and returns messages and knows
-# nothing about a socket, so brew-postgres can drive it without a server. SCRAM is generic over a
-# small hash trait, and brew-server gives it the crypto provider.
 brew-pgwire = 1
 
-# Data representation. The encoding layer sits above vectors and below everything that consumes
-# them, so a new encoding from a paper is a module here and nothing above changes.
-# The seam machinery. Rank 2 so that it can see a vector when F1 gives `Context` the forms field,
-# and no higher, because everything from the kernels upward has a seam in it and a registry that
-# sits above its own users is a registry nobody below can reach.
-# The PostgreSQL types and the PostgreSQL grammar, per the same section. Rank 2 because the types
-# read vectors and write PostgreSQL bytes, and the grammar builds the AST of brew-parser. Neither
-# reads the catalog. The deparser prints bound trees, so it is in brew-pgcatalog and not here.
+# Data representation, expressions, and dialects.
 brew-pgtypes = 2
 brew-parser-duckdb = 2
 brew-parser-pg = 3
@@ -39,33 +32,102 @@ brew-pipeline = 3
 # Unified storage contracts, in-memory storage, MVCC WAL, key indexes, and column synopses.
 brew-storage = 3
 
-# Storage and the format readers. None of these depends on the execution engine, which is what
-# keeps each of them usable and testable on its own.
+# Storage implementations, file formats, and catalog.
 brew-storage-native = 4
 brew-formats = 4
 brew-catalog = 4
 
 # Planning and execution.
-# Bound logical plan IR, SQL binder, and logical query optimizer in explicit plan/bind/optimizer layers.
 brew-logical-planner = 5
-# The pg_catalog and information_schema tables, the catalog functions and the deparser. Rank 11
-# because it reads brew-catalog, brew-plan and brew-bind. The binder does not depend on it. brew at
-# rank 16 registers its tables when a database opens, the same way as the DuckDB system views.
-# brew-pgcatalog = 11, which goes in with the crate.
-# Pure immutable physical plan, concrete operators, and extensible PhysicalPlanner shared by vectorized and compiled backends.
 brew-physical-planner = 12
 # Equal sibling execution backends with zero cross-dependency.
 brew-exec-vectorized = 13
 brew-exec-compiled = 13
 
-# Instance and session ownership sits above both execution backends. The embedding facade sits above
-# that owner, followed by extensions and client protocols.
+# Instance/session coordination, embedding facade, surfaces, and protocols.
 brew-engine = 16
 brew = 17
 brew-ffi = 19
 brew-cli = 19
-# The protocol-agnostic server host: listeners, sessions, TLS, authentication and cancel. Rank 19
-# beside the shell, because it depends on brew and neither of the two depends on the other.
 brew-server = 19
-# PostgreSQL wire protocol handler plugin above brew-server and brew-pgwire.
 brew-protocol-pg = 20
+
+[roles]
+brew-common = foundation
+brew-io = core
+brew-vector = core
+brew-parser = core
+brew-expr = core
+brew-functions = core
+brew-pipeline = core
+brew-storage = core
+brew-catalog = core
+brew-logical-planner = core
+brew-physical-planner = core
+brew-exec-vectorized = core
+brew-exec-compiled = core
+
+brew-parser-duckdb = dialect
+brew-parser-pg = dialect
+brew-pgtypes = dialect
+
+brew-storage-native = storage-impl
+brew-formats = format-impl
+
+brew-engine = assembly
+brew = facade
+
+brew-cli = surface
+brew-ffi = surface
+brew-server = surface
+
+brew-pgwire = protocol
+brew-protocol-pg = protocol
+
+[forbid_roles]
+# Core engine crates must depend only on core abstractions, never concrete dialects,
+# concrete storage engines, file formats, or wire protocols.
+core = dialect, storage-impl, format-impl, protocol
+# Dialect crates must stay mutually isolated.
+dialect = dialect, storage-impl, format-impl, protocol
+# Storage implementations and external file formats must stay mutually isolated and dialect-free.
+storage-impl = dialect, format-impl, protocol
+format-impl = dialect, storage-impl, protocol
+# User-facing surfaces (`brew-cli`, `brew-ffi`, `brew-server`) must go through `brew` / `brew-common`.
+surface = core, dialect, storage-impl, format-impl, assembly, protocol
+
+[forbid_edges]
+# Core internal boundary inversions and dead/concrete facade leaks.
+brew-functions = brew-parser
+brew-pipeline = brew-expr
+brew-catalog = brew-functions, brew-parser, brew-pgtypes
+brew-storage-native = brew-functions
+brew-formats = brew-storage
+brew-pgtypes = brew-vector
+brew-physical-planner = brew-storage, brew-catalog
+brew-exec-vectorized = brew-parser, brew-catalog
+brew-exec-compiled = brew-catalog, brew-logical-planner
+brew-engine = brew-pgtypes
+brew = brew-parser, brew-parser-duckdb, brew-storage-native, brew-formats, brew-exec-compiled, brew-logical-planner
+brew-protocol-pg = brew-functions
+
+[allow_legacy]
+# One-way ratchet for pre-existing production violations scheduled for removal in Phases 1-6.
+# Removing a dependency from Cargo.toml requires deleting its entry here in the same PR.
+# Phase 1: contract placement and lower-layer inversions.
+brew-pipeline = brew-expr
+brew-storage-native = brew-functions
+brew-formats = brew-storage
+# Phase 3: logical planner and binder decoupling.
+brew-logical-planner = brew-parser-duckdb, brew-pgtypes, brew-formats
+# Phase 4: vectorized and compiled execution decoupling.
+brew-exec-vectorized = brew-parser, brew-parser-duckdb, brew-storage-native, brew-formats, brew-catalog
+brew-exec-compiled = brew-catalog, brew-logical-planner
+# Phase 5: engine and embedding facade cleanup.
+brew-engine = brew-pgtypes
+brew = brew-parser-duckdb, brew-storage-native, brew-formats, brew-exec-compiled, brew-logical-planner
+# Phase 6: dialect, server, and protocol decoupling.
+brew-functions = brew-pgtypes
+brew-parser-pg = brew-parser-duckdb
+brew-pgtypes = brew-vector
+brew-server = brew-functions, brew-pgwire

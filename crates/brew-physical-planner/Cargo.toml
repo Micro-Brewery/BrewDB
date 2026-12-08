@@ -20,8 +20,6 @@ brew-vector.workspace = true
 brew-expr.workspace = true
 brew-functions.workspace = true
 brew-pipeline.workspace = true
-brew-storage.workspace = true
-brew-catalog.workspace = true
 brew-logical-planner.workspace = true
 
 [lints]

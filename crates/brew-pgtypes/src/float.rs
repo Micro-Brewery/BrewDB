@@ -90,19 +90,6 @@ fn plain(mantissa: &[u8]) -> Vec<u8> {
     mantissa.iter().copied().filter(|&b| b != b'.').collect()
 }
 
-/// Writes the shortest text of a finite value that is not zero, in the layout of `to_chars`.
-/// `fixed_limit` is the first exponent that is not in fixed notation.
-fn shortest(sci: &[u8], fixed_limit: i32, out: &mut Vec<u8>) {
-    let (digits, exp) = split_exp(sci);
-    if (-4..fixed_limit).contains(&exp) {
-        fixed(&plain(digits), exp, out);
-    } else {
-        // The mantissa of `{:e}` is already `d.ddd`, or `d` with one digit.
-        out.extend_from_slice(digits);
-        exponent(exp, out);
-    }
-}
-
 /// Writes `%.*g` of a finite value that is not zero, with `precision` significant digits.
 fn general(sci: &[u8], precision: i32, out: &mut Vec<u8>) {
     let (digits, exp) = split_exp(sci);
@@ -141,35 +128,33 @@ fn special(nan: bool, inf: bool, zero: bool, negative: bool, out: &mut Vec<u8>) 
 
 /// The text output of `float8`.
 pub fn float8_out(v: f64, extra_float_digits: i32, out: &mut Vec<u8>) {
+    if extra_float_digits > 0 {
+        brew_common::float::format_shortest_f64(v, out);
+        return;
+    }
     if special(v.is_nan(), v.is_infinite(), v == 0.0, v.is_sign_negative(), out) {
         return;
     }
     let mut sci = Stack::new();
-    if extra_float_digits > 0 {
-        let _ = write!(sci, "{:e}", v.abs());
-        shortest(sci.bytes(), 15, out);
-    } else {
-        let precision = (15 + extra_float_digits).clamp(1, 32);
-        let _ = write!(sci, "{:.*e}", precision as usize - 1, v.abs());
-        general(sci.bytes(), precision, out);
-    }
+    let precision = (15 + extra_float_digits).clamp(1, 32);
+    let _ = write!(sci, "{:.*e}", precision as usize - 1, v.abs());
+    general(sci.bytes(), precision, out);
 }
 
 /// The text output of `float4`.
 pub fn float4_out(v: f32, extra_float_digits: i32, out: &mut Vec<u8>) {
+    if extra_float_digits > 0 {
+        brew_common::float::format_shortest_f32(v, out);
+        return;
+    }
     if special(v.is_nan(), v.is_infinite(), v == 0.0, v.is_sign_negative(), out) {
         return;
     }
     let mut sci = Stack::new();
-    if extra_float_digits > 0 {
-        let _ = write!(sci, "{:e}", v.abs());
-        shortest(sci.bytes(), 6, out);
-    } else {
-        // `float4out` gives the value to `pg_strfromd` as a double.
-        let precision = (6 + extra_float_digits).clamp(1, 32);
-        let _ = write!(sci, "{:.*e}", precision as usize - 1, f64::from(v.abs()));
-        general(sci.bytes(), precision, out);
-    }
+    // `float4out` gives the value to `pg_strfromd` as a double.
+    let precision = (6 + extra_float_digits).clamp(1, 32);
+    let _ = write!(sci, "{:.*e}", precision as usize - 1, f64::from(v.abs()));
+    general(sci.bytes(), precision, out);
 }
 
 /// The two float types for the input, with the facts of the IEEE format that a hexadecimal

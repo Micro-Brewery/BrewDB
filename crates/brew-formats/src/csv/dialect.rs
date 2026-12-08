@@ -243,7 +243,8 @@ impl Given {
     /// How many rows the sniffer looks at.
     #[must_use]
     pub fn sample(&self) -> usize {
-        self.sample_chunks.map_or(crate::csv::infer::SAMPLE, |chunks| chunks.saturating_mul(Self::CHUNK))
+        self.sample_chunks
+            .map_or(crate::csv::infer::SAMPLE, |chunks| chunks.saturating_mul(Self::CHUNK))
     }
 
     /// The `sample_size` the block under a conversion error shows, which is the pin's chunk count

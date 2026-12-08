@@ -19,7 +19,6 @@ test-counters = []
 [dependencies]
 brew-common.workspace = true
 brew-expr.workspace = true
-brew-parser.workspace = true
 brew-pgtypes.workspace = true
 brew-vector.workspace = true
 libm.workspace = true

@@ -2,10 +2,10 @@
 
 use crate::ErrorCode;
 
+use crate::seam::SeamId;
 use crate::seam::context::Context;
 use crate::seam::policy::{ChoiceReason, Policy, PolicyMode};
 use crate::seam::registry::{Registries, Registry, RegistryView};
-use crate::seam::SeamId;
 use crate::seam::settings::Settings;
 use crate::seam::strategy::{Determinism, Provenance, Strategy};
 

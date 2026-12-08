@@ -65,8 +65,8 @@
 //! binds the name the way `DESCRIBE` binds one and hands back the rows, which is why nothing in
 //! `brew_exec` knows either name.
 
-use brew_common::{Error, Field, LogicalType, Result, SqlState};
 use crate::kernels::json::scan;
+use brew_common::{Error, Field, LogicalType, Result, SqlState};
 
 use crate::entrycatalog::{
     column_fields, constraint_fields, database_fields, dependency_fields, index_fields,
@@ -1624,7 +1624,7 @@ pub fn prepared_statement_fields() -> Vec<Field> {
 ///
 /// The vendored grammar does not carry these. It carries five keyword rules, `reserved_keyword`,
 /// `unreserved_keyword`, `column_name_keyword`, `func_name_keyword` and `type_name_keyword`, and
-/// `brew_parser::KEYWORDS` is a mask over those five because they are not disjoint. DuckDB's table
+/// `brew_common::generated::keywords::KEYWORDS` is a mask over those five because they are not disjoint. DuckDB's table
 /// reports PostgreSQL's four categories instead, where `type_function` is the one category that the
 /// grammar spells as two rules, because a word usable as a type name is usable as a function name.
 ///
@@ -1638,7 +1638,9 @@ pub fn prepared_statement_fields() -> Vec<Field> {
 /// keywords nowhere, and the pinned binary leaves all fifteen out of this table.
 #[must_use]
 pub fn keyword_categories(classes: u8) -> Vec<&'static str> {
-    use brew_parser::{COLUMN_NAME, FUNC_NAME, RESERVED, TYPE_NAME, UNRESERVED};
+    use brew_common::generated::keywords::{
+        COLUMN_NAME, FUNC_NAME, RESERVED, TYPE_NAME, UNRESERVED,
+    };
     let mut out = Vec::new();
     if classes & RESERVED != 0 {
         out.push("reserved");
@@ -1914,7 +1916,9 @@ mod tests {
 
     #[test]
     fn the_four_categories_come_out_of_the_grammars_five_rules() {
-        use brew_parser::{COLUMN_NAME, FUNC_NAME, RESERVED, TYPE_NAME, UNRESERVED};
+        use brew_common::generated::keywords::{
+            COLUMN_NAME, FUNC_NAME, RESERVED, TYPE_NAME, UNRESERVED,
+        };
         assert_eq!(keyword_categories(RESERVED), ["reserved"]);
         assert_eq!(keyword_categories(UNRESERVED), ["unreserved"]);
         assert_eq!(keyword_categories(COLUMN_NAME), ["column_name"]);

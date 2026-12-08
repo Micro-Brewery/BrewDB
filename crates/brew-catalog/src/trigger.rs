@@ -1,7 +1,7 @@
 //! A trigger, which is a statement the catalog holds against a table and runs when an `INSERT`, an
 //! `UPDATE` or a `DELETE` changes that table.
 
-use brew_parser::quoted;
+use brew_common::identifier::quoted;
 
 use crate::QualifiedName;
 

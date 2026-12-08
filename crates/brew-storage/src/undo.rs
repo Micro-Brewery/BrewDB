@@ -59,11 +59,11 @@
 //! own to wake up.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use brew_io::{File as IoFile, Filesystem, OpenMode, RealFilesystem};
 
 use crate::deletes::UNCOMMITTED;
 use crate::horizon::{Horizons, Killed};
@@ -170,14 +170,27 @@ pub struct SpillLimits {
 }
 
 /// The spill file and what is in it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Spill {
+    filesystem: Arc<dyn Filesystem>,
     limits: Option<SpillLimits>,
-    file: Option<(PathBuf, File)>,
+    file: Option<(PathBuf, Box<dyn IoFile>)>,
     /// Bytes written since the file last started again.
     written: u64,
     /// Stubs written and not yet freed. At none, nothing points into the file.
     stubs: u64,
+}
+
+impl Default for Spill {
+    fn default() -> Self {
+        Self::with_filesystem(Arc::new(RealFilesystem::new()))
+    }
+}
+
+impl Spill {
+    fn with_filesystem(filesystem: Arc<dyn Filesystem>) -> Self {
+        Self { filesystem, limits: None, file: None, written: 0, stubs: 0 }
+    }
 }
 
 /// A record read back from the spill file.
@@ -266,16 +279,22 @@ impl Default for UndoSpace {
 }
 
 impl UndoSpace {
-    /// A space with no chunks.
+    /// A space with no chunks, using the real filesystem for undo spills.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_filesystem(Arc::new(RealFilesystem::new()))
+    }
+
+    /// A space with no chunks that routes undo spill I/O through `filesystem`.
+    #[must_use]
+    pub fn with_filesystem(filesystem: Arc<dyn Filesystem>) -> Self {
         Self {
             directories: (0..DIRECTORY).map(|_| OnceLock::new()).collect(),
             chunks: AtomicU32::new(1),
             free: Mutex::new(Vec::new()),
             sealed: Mutex::new(Vec::new()),
             collector: Mutex::new(Rounds::default()),
-            spill: Mutex::new(Spill::default()),
+            spill: Mutex::new(Spill::with_filesystem(filesystem)),
             due: AtomicU64::new(0),
         }
     }
@@ -599,15 +618,33 @@ impl UndoSpace {
             if ts <= horizon[&table] {
                 continue;
             }
-            let (mut tail, mut words) = (Vec::new(), 0);
+            let (mut tail, mut words, mut ok) = (Vec::new(), 0, true);
             let mut next = newest;
             while let Some(record) = self.record(next) {
                 tail.push(next);
                 words += record.words.len();
+                if record.kind() == UndoKind::Spilled {
+                    if let Some(image) = record.images().next().and_then(|image| image.value) {
+                        let (old_offset, old_len) = (image as u64, (image >> 64) as usize);
+                        let start = bytes.len();
+                        bytes.resize(start + old_len, 0);
+                        if spill
+                            .file
+                            .as_ref()
+                            .and_then(|(_, file)| {
+                                file.read_exact_at(old_offset, &mut bytes[start..]).ok()
+                            })
+                            .is_none()
+                        {
+                            ok = false;
+                        }
+                    }
+                    break;
+                }
                 encode(record, &mut bytes);
                 next = record.prev();
             }
-            if words <= HEADER_WORDS + IMAGE_WORDS {
+            if !ok || words <= HEADER_WORDS + IMAGE_WORDS {
                 bytes.clear();
                 continue;
             }
@@ -639,7 +676,7 @@ impl UndoSpace {
         if spill.stubs == 0 {
             spill.written = 0;
             if let Some((_, file)) = &spill.file {
-                let _ = file.set_len(0);
+                let _ = file.truncate(0);
             }
         }
     }
@@ -655,11 +692,9 @@ impl UndoSpace {
         let image = stub.images().next().and_then(|image| image.value).expect("a stub's place");
         let (offset, len) = (image as u64, (image >> 64) as usize);
         let mut bytes = vec![0; len];
-        let mut spill = self.spill.lock().unwrap_or_else(PoisonError::into_inner);
-        let (_, file) = spill.file.as_mut().expect("a stub is in the file");
-        file.seek(SeekFrom::Start(offset))
-            .and_then(|_| file.read_exact(&mut bytes))
-            .expect("the undo spill file reads back");
+        let spill = self.spill.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, file) = spill.file.as_ref().expect("a stub is in the file");
+        file.read_exact_at(offset, &mut bytes).expect("the undo spill file reads back");
         drop(spill);
         decode(&bytes)
     }
@@ -757,7 +792,7 @@ impl Drop for UndoSpace {
         let spill = self.spill.get_mut().unwrap_or_else(PoisonError::into_inner);
         if let Some((path, file)) = spill.file.take() {
             drop(file);
-            let _ = std::fs::remove_file(path);
+            let _ = spill.filesystem.remove(&path);
         }
     }
 }
@@ -769,25 +804,20 @@ impl Spill {
         static FILES: AtomicU64 = AtomicU64::new(0);
         if self.file.is_none() {
             let directory = &self.limits.as_ref()?.directory;
-            std::fs::create_dir_all(directory).ok()?;
+            self.filesystem.create_dir_all(directory).ok()?;
             let name = format!(
                 "brew-undo-{}-{}.tmp",
                 std::process::id(),
                 FILES.fetch_add(1, Ordering::Relaxed)
             );
             let path = directory.join(name);
-            let file = File::options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)
-                .ok()?;
+            let file = self.filesystem.open(&path, OpenMode::Create).ok()?;
+            file.truncate(0).ok()?;
             self.file = Some((path, file));
         }
-        let (_, file) = self.file.as_mut()?;
+        let (_, file) = self.file.as_ref()?;
         let offset = self.written;
-        file.seek(SeekFrom::Start(offset)).and_then(|_| file.write_all(bytes)).ok()?;
+        file.write_at(offset, bytes).ok()?;
         self.written += bytes.len() as u64;
         Some(offset)
     }

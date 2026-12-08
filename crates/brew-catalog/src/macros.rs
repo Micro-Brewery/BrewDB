@@ -1,7 +1,7 @@
 //! A macro made with `CREATE MACRO` or `CREATE FUNCTION`, which is a body of text with names in it
 //! that a call puts its arguments in place of.
 
-use brew_parser::quoted;
+use brew_common::identifier::quoted;
 
 use crate::QualifiedName;
 
