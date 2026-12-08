@@ -513,15 +513,20 @@ impl Lower<'_> {
         let logical_ref = operator.logical;
         let node = operator.node.as_ref();
 
-        if let Some(scan) = node.downcast_ref::<physical::Scan>() {
+        if let Some(scan) = node.downcast_ref::<physical::TableScan>() {
+            let Some((_, table_ref)) = scan.catalog_source() else {
+                return Err(Refusal::new(
+                    "Scan",
+                    "external DataSource scans execute on the vectorized backend",
+                ));
+            };
             let mut columns = Vec::with_capacity(scan.output.fields().len());
             for f in scan.output.fields() {
                 check_type(&f.ty)?;
                 columns.push(Column { name: f.name.clone(), ty: f.ty.clone() });
             }
             let bindings = numbered(scan.index, columns.len());
-            let table =
-                format!("{}.{}.{}", scan.table.catalog, scan.table.schema, scan.table.table);
+            let table = format!("{}.{}.{}", table_ref.catalog, table_ref.schema, table_ref.table);
             Ok((Rel::Scan { node: logical_ref, table, columns }, bindings))
         } else if node.downcast_ref::<physical::Dummy>().is_some() {
             Ok((Rel::Values { rows: vec![Vec::new()], columns: Vec::new() }, Vec::new()))

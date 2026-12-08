@@ -167,9 +167,11 @@ fn narrow(
     {
         let matched_relation = plan.node(node);
         // The number of `WITH ORDINALITY` is the last column the call makes, so the columns of
-        // such a call stay as they are.
-        if let Some(logical::TableFunction { ordinality: true, .. }) =
-            matched_relation.downcast_ref::<logical::TableFunction>().copied()
+        // such a call stay as they are. Registered table functions bound via `Plan::bind_table_function`
+        // also keep their declared output schema intact.
+        if matched_relation
+            .downcast_ref::<logical::TableFunction>()
+            .is_some_and(|tf| tf.ordinality || plan.bound_table_function(tf.index).is_some())
         {
         } else
         // A `VALUES` list keeps its columns on purpose rather than by omission. The rows are already

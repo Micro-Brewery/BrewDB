@@ -1,7 +1,7 @@
 //! Streaming filters and markers for predicates evaluated by a selected scan.
 
 use crate::plan::validation::single_input;
-use crate::{FilterMode, Scan};
+use crate::{FilterMode, TableScan};
 use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties, Schema};
 use brew_common::{Error, LogicalType, Result};
 use brew_expr::ExprRef;
@@ -79,7 +79,8 @@ impl PhysicalOperator for Filter {
         }
         context.expressions.validate(&[self.predicate], child.output(), &self.bindings)?;
         if self.mode == FilterMode::Scan {
-            let predicate = child.node.downcast_ref::<Scan>().and_then(|s| s.predicate.as_ref());
+            let predicate =
+                child.node.downcast_ref::<TableScan>().and_then(|s| s.predicate.as_ref());
             if !predicate
                 .is_some_and(|p| p.logical == context.logical && p.predicate == self.predicate)
             {
@@ -102,7 +103,7 @@ impl PhysicalOperator for Filter {
         if filter.mode == FilterMode::Scan {
             filter.predicate = child
                 .node
-                .downcast_ref::<Scan>()
+                .downcast_ref::<TableScan>()
                 .and_then(|s| s.predicate.as_ref())
                 .ok_or_else(|| Error::internal("fused filter lost its scan predicate"))?
                 .predicate;

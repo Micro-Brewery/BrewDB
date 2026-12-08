@@ -1005,7 +1005,7 @@ impl<'a> Binder<'a> {
     }
 
     /// Binds a user-registered [`brew_storage::table_function::TableFunction`] into a
-    /// [`logical::DataSourceScan`] leaf node.
+    /// [`logical::TableFunction`] leaf node with its bound data attached on [`Plan`].
     pub(super) fn bind_registered_table_function(
         &mut self,
         ast: &Ast,
@@ -1086,12 +1086,18 @@ impl<'a> Binder<'a> {
             scope.rename(names, label)?;
         }
         let columns = self.plan.add_fields(&fields);
-        let node = self.plan.add_node(logical::DataSourceScan {
+        let function_name = self.plan.intern(&called_name.to_ascii_lowercase());
+        let empty_exprs = self.plan.add_expr_list(&[]);
+        let empty_names = self.plan.add_name_list(&[]);
+        self.plan.bind_table_function(index, function, bind_data);
+        let node = self.plan.add_node(logical::TableFunction {
             index,
-            name: called_name.to_ascii_lowercase(),
-            function,
-            bind_data,
+            function: function_name,
+            args: empty_exprs,
+            options: empty_names,
+            settings: empty_exprs,
             columns,
+            ordinality: false,
         });
         Ok((node, scope))
     }

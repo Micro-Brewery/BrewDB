@@ -37,7 +37,7 @@ impl<T: PhysicalOperator> AsPhysicalOperator for T {
     }
 }
 
-/// Compile-time exhaustive visitor over all 27 built-in [`PhysicalOperator`] types plus open
+/// Compile-time exhaustive visitor over all 26 built-in [`PhysicalOperator`] types plus open
 /// extensions.
 ///
 /// Built-in physical operators dispatch statically to their typed `visit_*` method via
@@ -45,8 +45,7 @@ impl<T: PhysicalOperator> AsPhysicalOperator for T {
 /// physical operators inherit the default [`PhysicalOperator::accept`] and route directly to
 /// [`Self::visit_extension`].
 pub trait PhysicalOperatorVisitor {
-    fn visit_scan(&mut self, op: &crate::Scan);
-    fn visit_data_source_scan(&mut self, op: &crate::DataSourceScan);
+    fn visit_table_scan(&mut self, op: &crate::TableScan);
     fn visit_filter(&mut self, op: &crate::Filter);
     fn visit_project(&mut self, op: &crate::Project);
     fn visit_dummy(&mut self, op: &crate::Dummy);

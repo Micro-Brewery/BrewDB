@@ -117,7 +117,7 @@ impl<'a> Building<'a, '_> {
         // A runtime filter reaches a scan through a filter, projection, or table function and
         // through nothing else; a join that passes a driving row through unchanged passes its
         // inherited filters into `above`.
-        let is_scan_like = operator.node.downcast_ref::<brew_physical_planner::Scan>().is_some()
+        let is_scan_like = operator.node.downcast_ref::<brew_physical_planner::TableScan>().is_some()
             || operator.node.downcast_ref::<brew_physical_planner::Filter>().is_some()
             || operator.node.downcast_ref::<brew_physical_planner::Project>().is_some();
         let is_table_fn =
@@ -167,24 +167,6 @@ impl<'a> Building<'a, '_> {
                     let counters =
                         self.builder.watch(self.reference, self.id, self.pipeline, "Values", None);
                     Ok(Segment::new(Arc::new(Watched::new(values, counters)), schema))
-                })());
-            }
-
-            fn visit_data_source_scan(&mut self, ds_op: &brew_physical_planner::DataSourceScan) {
-                self.out = Some((|| {
-                    let reader = crate::scan::source::DataSourceReader::new(
-                        Arc::clone(ds_op.source()),
-                        ds_op.table_index(),
-                    )?;
-                    let schema = reader.schema().clone();
-                    let counters = self.builder.watch(
-                        self.reference,
-                        self.id,
-                        self.pipeline,
-                        "DataSourceScan",
-                        Some(ds_op.source().name()),
-                    );
-                    Ok(Segment::new(Arc::new(Watched::new(reader, counters)), schema))
                 })());
             }
 
@@ -753,7 +735,7 @@ impl<'a> Building<'a, '_> {
                 })());
             }
 
-            fn visit_scan(&mut self, _: &brew_physical_planner::Scan) {
+            fn visit_table_scan(&mut self, _: &brew_physical_planner::TableScan) {
                 self.out = Some(self.builder.lower_executable_operator(
                     self.physical,
                     self.at,
@@ -1515,9 +1497,6 @@ fn builtin_physical_arity(node: &dyn PhysicalOperator) -> Option<usize> {
         fn visit_values(&mut self, _: &brew_physical_planner::Values) {
             self.0 = Some(0);
         }
-        fn visit_data_source_scan(&mut self, _: &brew_physical_planner::DataSourceScan) {
-            self.0 = Some(0);
-        }
         fn visit_table_function(&mut self, _: &brew_physical_planner::TableFunction) {
             self.0 = Some(0);
         }
@@ -1581,7 +1560,7 @@ fn builtin_physical_arity(node: &dyn PhysicalOperator) -> Option<usize> {
         fn visit_recursive_cte(&mut self, _: &brew_physical_planner::RecursiveCte) {
             self.0 = Some(2);
         }
-        fn visit_scan(&mut self, _: &brew_physical_planner::Scan) {}
+        fn visit_table_scan(&mut self, _: &brew_physical_planner::TableScan) {}
         fn visit_filter(&mut self, _: &brew_physical_planner::Filter) {}
         fn visit_project(&mut self, _: &brew_physical_planner::Project) {}
         fn visit_extension(&mut self, _: &dyn PhysicalOperator) {}

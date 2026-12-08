@@ -5,7 +5,7 @@
 
 use super::*;
 use brew_catalog::Table;
-use brew_physical_planner::Scan;
+use brew_physical_planner::TableScan;
 use brew_physical_planner::{Operator, OperatorStates};
 
 pub(super) fn try_prepare<'a>(
@@ -15,7 +15,10 @@ pub(super) fn try_prepare<'a>(
     counters: Option<Arc<Counters>>,
 ) -> Result<Option<OperatorStates<'a>>> {
     let erased: Arc<dyn std::any::Any + Send + Sync> = operator.node.clone();
-    let Ok(scan) = erased.downcast::<Scan>() else {
+    let Ok(scan) = erased.downcast::<TableScan>() else {
+        return Ok(None);
+    };
+    let Some((binding, _)) = scan.catalog_source() else {
         return Ok(None);
     };
     #[cfg(test)]
@@ -52,13 +55,14 @@ pub(super) fn try_prepare<'a>(
         also: std::mem::take(&mut building.above),
         cutoff: building.cutoff.take(),
     };
-    let table = tables.get(scan.binding.source.0).copied().ok_or_else(|| {
+    let table = tables.get(binding.source.0).copied().ok_or_else(|| {
         Error::internal("physical scan source is absent from its preparation context")
     })?;
     let cursor = NativeScanCursor::physical(
         building.plan,
         table,
-        &scan,
+        scan.index,
+        binding.columns.clone(),
         &scan.output,
         filters,
         building.seams,

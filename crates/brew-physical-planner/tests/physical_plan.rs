@@ -3,7 +3,9 @@ use brew_expr::{ColumnBinding, ColumnExpr, ExprAccess, ExprArena, InputExpr};
 use std::sync::Arc;
 
 use crate::{InputBindings, Operator, Schema};
-use crate::{PhysicalPlan, Project, Scan, SourceBinding, SourceId, TableReference};
+use crate::{
+    PhysicalPlan, Project, SourceBinding, SourceId, TableReference, TableScan, TableScanSource,
+};
 
 fn layout(bindings: &[ColumnBinding]) -> Schema {
     Schema::new(
@@ -55,19 +57,16 @@ fn a_layout_rewrite_must_update_its_executable_slots() {
         InputBindings::resolve(&arena, &[expr], &layout(&[a, b])).expect("original layout");
     let scan = Operator {
         logical: 0,
-        node: Arc::new(Scan {
-            output: layout(&[b, a]),
-            binding: SourceBinding { source: SourceId(0), columns: vec![Some(1), Some(0)] },
-            table: TableReference {
+        node: Arc::new(TableScan::catalog(
+            layout(&[b, a]),
+            SourceBinding { source: SourceId(0), columns: vec![Some(1), Some(0)] },
+            TableReference {
                 catalog: "memory".into(),
                 schema: "main".into(),
                 table: "t".into(),
             },
-            index: 1,
-            pruning: Vec::new(),
-            needles: Vec::new(),
-            predicate: None,
-        }),
+            1,
+        )),
     };
     let project = Operator {
         logical: 1,
@@ -89,19 +88,16 @@ fn replacing_a_scan_layout_rebinds_downstream_projection_slots() {
     let a = ColumnBinding::new(1, 0);
     let b = ColumnBinding::new(1, 1);
     let expr = arena.add_expression(ColumnExpr::new(a), LogicalType::Integer);
-    let scan = Scan {
-        output: layout(&[a, b]),
-        binding: SourceBinding { source: SourceId(0), columns: vec![Some(0), Some(1)] },
-        table: TableReference {
+    let scan = TableScan::catalog(
+        layout(&[a, b]),
+        SourceBinding { source: SourceId(0), columns: vec![Some(0), Some(1)] },
+        TableReference {
             catalog: "memory".into(),
             schema: "main".into(),
             table: "t".into(),
         },
-        index: 1,
-        pruning: vec![],
-        needles: vec![],
-        predicate: None,
-    };
+        1,
+    );
     let project = Project {
         input: 0,
         exprs: vec![expr],
@@ -119,10 +115,12 @@ fn replacing_a_scan_layout_rebinds_downstream_projection_slots() {
     .expect("plan");
     let rewritten = plan
         .rewrite(&arena, &mut |node, context| {
-            if let Some(scan) = node.downcast_ref::<Scan>() {
+            if let Some(scan) = node.downcast_ref::<TableScan>() {
                 let mut scan = scan.clone();
                 scan.output = layout(&[b, a]);
-                scan.binding.columns = vec![Some(1), Some(0)];
+                if let TableScanSource::Catalog { binding, .. } = &mut scan.source {
+                    binding.columns = vec![Some(1), Some(0)];
+                }
                 Ok(Arc::new(scan))
             } else {
                 node.with_new_expressions(node.expressions(), context)
@@ -148,19 +146,16 @@ fn forward_inputs_and_unreachable_operators_are_rejected() {
     let column = ColumnBinding::new(1, 0);
     let expr = arena.add_expression(ColumnExpr::new(column), LogicalType::Integer);
     let output = layout(&[column]);
-    let scan = Scan {
-        output: output.clone(),
-        binding: SourceBinding { source: SourceId(0), columns: vec![Some(0)] },
-        table: TableReference {
+    let scan = TableScan::catalog(
+        output.clone(),
+        SourceBinding { source: SourceId(0), columns: vec![Some(0)] },
+        TableReference {
             catalog: "memory".into(),
             schema: "main".into(),
             table: "t".into(),
         },
-        index: 1,
-        pruning: vec![],
-        needles: vec![],
-        predicate: None,
-    };
+        1,
+    );
     let provided = crate::PhysicalOperator::properties(&scan);
     let source = Operator { logical: 0, node: Arc::new(scan) };
     let project = Operator {

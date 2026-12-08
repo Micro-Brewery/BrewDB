@@ -6,7 +6,7 @@ use brew_common::Result;
 use brew_logical_planner as logical;
 use brew_logical_planner::Plan;
 
-use crate::{PhysicalOperator, Scan, Schema, SourceResolver, TableReference};
+use crate::{PhysicalOperator, Schema, SourceResolver, TableReference, TableScan};
 
 pub(super) fn plan_get(
     plan: &Plan,
@@ -22,13 +22,5 @@ pub(super) fn plan_get(
     let fields = plan.field_list(columns).to_vec();
     let binding = resolver.resolve(&table, &fields)?;
     let output = Schema::numbered(fields, index);
-    Ok(Arc::new(Scan {
-        binding,
-        table,
-        index,
-        pruning: Vec::new(),
-        needles: Vec::new(),
-        predicate: None,
-        output,
-    }))
+    Ok(Arc::new(TableScan::catalog(output, binding, table, index)))
 }
