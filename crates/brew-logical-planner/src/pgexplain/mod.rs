@@ -39,7 +39,59 @@ use crate::plan::{
 
 use self::deparse::{Deparse, Names, function_name};
 use self::format::{Writer, fixed};
+use crate::explain_format::{ExplainColumns, ExplainFormatter, ExplainInput, ExplainOutput};
 use crate::optimizer::estimate::{Facts, rows_stat};
+
+/// PostgreSQL `explain.c` implementation of [`ExplainFormatter`].
+#[derive(Debug, Clone, Copy)]
+pub struct PgExplainFormatter {
+    options: Options,
+}
+
+impl PgExplainFormatter {
+    /// Creates a PostgreSQL `EXPLAIN` formatter configured with `options`.
+    #[must_use]
+    pub const fn new(options: Options) -> Self {
+        Self { options }
+    }
+}
+
+impl ExplainFormatter for PgExplainFormatter {
+    fn name(&self) -> &'static str {
+        "postgres"
+    }
+
+    fn format(&self, input: &ExplainInput<'_>) -> ExplainOutput {
+        use crate::plan::explain::Format;
+        let run = input.run.map(|r| Run {
+            document: r.document,
+            execution_ns: r.execution_ns,
+            output_bytes: r.output_bytes,
+        });
+        let (text, xml_declared) = Explain::render_default(
+            input.plan,
+            input.context.facts(),
+            &self.options,
+            input.table_columns,
+            input.planning_ns,
+            run,
+        );
+        let (ty, declared, split_lines) = match self.options.format {
+            Format::Json => (LogicalType::Json, None, false),
+            Format::Xml => (LogicalType::Varchar, xml_declared, false),
+            Format::Text | Format::Yaml => (LogicalType::Varchar, None, true),
+        };
+        ExplainOutput {
+            text,
+            columns: ExplainColumns::SingleColumn {
+                column_name: "QUERY PLAN",
+                ty,
+                declared,
+                split_lines,
+            },
+        }
+    }
+}
 
 /// `seq_page_cost`.
 const SEQ_PAGE_COST: f64 = 1.0;

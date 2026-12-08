@@ -11,11 +11,17 @@
 #![forbid(unsafe_code)]
 
 pub mod bind;
+pub mod explain_format;
 pub mod operators;
 pub mod optimizer;
 pub mod pgexplain;
 pub mod plan;
 pub mod planner;
 
+pub use explain_format::{
+    BrewExplainFormatter, ExplainColumns, ExplainFormatter, ExplainInput, ExplainOutput,
+    ExplainRun, TableColumns,
+};
+pub use pgexplain::PgExplainFormatter;
 pub use plan::*;
 pub use planner::LogicalPlanner;
