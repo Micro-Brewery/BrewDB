@@ -1033,10 +1033,11 @@ impl Shared {
                         query.run_loading(cancel, &self.inner.pool)?;
                         drop(query);
                         drop(reading);
-                        let reader = brew_storage_native::Catalog::open(path)?.table(&table)?;
+                        let reader =
+                            crate::persisted_store().open_catalog(path, None)?.table(&table)?;
                         let mut catalog = self.write();
                         catalog.create_table(create.name.clone(), create.columns)?;
-                        catalog.table_mut(&create.name)?.commit_native(Arc::new(reader))?;
+                        catalog.table_mut(&create.name)?.commit_native(reader)?;
                         let written = catalog.table(&create.name)?.rows().len();
                         return QueryResult::created(Some(written));
                     }
@@ -1353,9 +1354,11 @@ impl Shared {
                                 // By name out of the file's catalog rather than as the one table
                                 // in the file, because after an append it is not the one table in
                                 // the file.
-                                let reader = brew_storage_native::Catalog::open(path)?.table(&table)?;
-                                let added = reader.table().rows();
-                                catalog.table_mut(&insert.name)?.commit_native(Arc::new(reader))?;
+                                let reader = crate::persisted_store()
+                                    .open_catalog(path, None)?
+                                    .table(&table)?;
+                                let added = reader.row_count();
+                                catalog.table_mut(&insert.name)?.commit_native(reader)?;
                                 // The rows are in the file already. What is left is a file the
                                 // sink may have written without an anchor, which the checkpoint
                                 // puts back, and which costs a new catalog and nothing else.

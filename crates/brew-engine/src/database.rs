@@ -149,7 +149,7 @@ pub(crate) struct Inner {
     pub(crate) pool: Pool,
     /// The pages every table of the file keeps between queries. One per database, and handed to
     /// the catalog each checkpoint opens, so a checkpoint does not start a second budget.
-    pub(crate) pages: brew_storage_native::PagePool,
+    pub(crate) pages: Arc<dyn brew_storage::persisted::PersistedPageCache>,
     /// The counts the last statement planned from, kept for the next one.
     ///
     /// What is stored carries the catalog generation it was read at, so the next statement can tell
@@ -342,7 +342,7 @@ impl Database {
             settings,
             memory,
             pool,
-            pages: brew_storage_native::PagePool::default(),
+            pages: crate::persisted_store().new_page_cache(None),
             facts: Mutex::default(),
             relationships: Mutex::default(),
             declined: Mutex::default(),
@@ -419,7 +419,7 @@ impl Database {
         }
         let path = PathBuf::from(path);
         let mut catalog = Catalog::new();
-        let pages = brew_storage_native::PagePool::new(page_budget(config.memory_limit()));
+        let pages = crate::persisted_store().new_page_cache(Some(page_budget(config.memory_limit())));
         let writable = !config.read_only();
         let anchor = restore_catalog(&mut catalog, &path, &pages)?;
         let journal = recover_database(&mut catalog, &path, anchor.as_ref(), writable)?;
@@ -633,7 +633,7 @@ mod tests {
         let held = database.shared.inner.memory.reserve(17).unwrap();
         assert_eq!(another.inner.memory.used(), 17);
         assert!(std::ptr::eq(&database.shared.inner.pool, &another.inner.pool));
-        assert!(std::ptr::eq(&database.shared.inner.pages, &another.inner.pages));
+        assert!(std::sync::Arc::ptr_eq(&database.shared.inner.pages, &another.inner.pages));
         drop(held);
         assert_eq!(another.inner.memory.used(), 0);
     }

@@ -4,22 +4,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use brew_catalog::{Catalog, DEFAULT_CATALOG, Key, KeyLog, QualifiedName};
 use brew_common::{Clustering, Error, Field, LogicalType, Result, Value};
 use brew_pipeline::legacy::Sink;
 use brew_pipeline::{Lease, Morsel, Progress};
-use brew_io::RealFilesystem;
-use brew_common::metrics::{LoadProfile, Span, Stage};
-use brew_storage_native::LogAnchor;
-use brew_storage_native::graph::Edge;
+use brew_storage::graph_model::{Edge, Relationship};
+use brew_storage::persisted::{
+    Constraints, GoneRows, KEY_RUNS_SECTION, LogAnchor, PersistedBatchWriter, PersistedPageCache,
+    PersistedStreamLane, PersistedStreamWriter, SectionAttachment, StreamWriteSpec, ViewEntry,
+};
 use brew_vector::{Chunk, Data, Form, Selection, Vector};
 
 use crate::adapters::*;
 use crate::database::*;
 
-pub(crate) use brew_storage::persisted::{check_block_size, dictionary_budget};
+pub(crate) use brew_storage::persisted::check_block_size;
 
 pub(crate) fn option_flag(value: &Value) -> Result<bool> {
     match value {
@@ -46,7 +46,7 @@ pub(crate) fn holds_a_file(inner: &Inner, catalog: &Catalog, database: &str) -> 
 /// changes, because the file is written after the statement, and a table that it cannot write
 /// would make every later write fail.
 pub(crate) fn stored(name: &str, ty: &LogicalType) -> Result<()> {
-    if brew_storage_native::stores(ty) {
+    if crate::persisted_store().stores_type(ty) {
         return Ok(());
     }
     Err(Error::not_implemented(format!(
@@ -65,10 +65,7 @@ pub(crate) fn attached_files(catalog: &Catalog) -> Vec<(String, PathBuf)> {
 }
 
 /// Whether two lists of views are the same views, ignoring the column cache on each.
-pub(crate) fn same_views(
-    held: &[brew_storage_native::ViewEntry],
-    wanted: &[brew_storage_native::ViewEntry],
-) -> bool {
+pub(crate) fn same_views(held: &[ViewEntry], wanted: &[ViewEntry]) -> bool {
     held.len() == wanted.len()
         && held.iter().zip(wanted).all(|(held, wanted)| {
             held.name == wanted.name
@@ -94,16 +91,14 @@ pub(crate) fn index(
     path: &Path,
     catalog: &mut Catalog,
     links: &str,
-    pages: &brew_storage_native::PagePool,
+    pages: &Arc<dyn PersistedPageCache>,
     only: Option<&BTreeSet<String>>,
 ) -> Result<()> {
+    let store = crate::persisted_store();
     let declared = brew_exec_vectorized::declared(catalog, links);
     if declared.is_empty() {
         return Ok(());
     }
-    // A list and not a map, because a qualified name does not order and the count here is the
-    // count of declared relationships. One entry per parent table, because section 3.7's budget is
-    // a table's budget and a table whose maps are built one column at a time would spend it twice.
     let mut wanted: Vec<(QualifiedName, Vec<usize>)> = Vec::new();
     for link in &declared {
         let [column] = &link.parent.columns[..] else { continue };
@@ -114,9 +109,7 @@ pub(crate) fn index(
             continue;
         };
         let Some(at) = table.column_index(column) else { continue };
-        // A key no form can map is passed over like the rest, and not refused at the build, which
-        // would fail the checkpoint over a relationship that only ever made a query faster.
-        if !brew_storage_native::graph::mappable(&table.columns()[at].ty) {
+        if !store.is_mappable_key_type(&table.columns()[at].ty) {
             continue;
         }
         let name = table.name().clone();
@@ -129,8 +122,6 @@ pub(crate) fn index(
             None => wanted.push((name, vec![at])),
         }
     }
-    // A table whose links are built again has all of them built, since a child table's links share
-    // one budget and are attached together.
     let mut edges = edges_of(catalog, &declared);
     if let Some(only) = only {
         let touched = edges
@@ -144,16 +135,11 @@ pub(crate) fn index(
         return Ok(());
     }
     for (name, columns) in &wanted {
-        brew_storage_native::graph::build_key_maps(path, &name.table, columns)?;
+        store.build_key_maps(path, &name.table, columns)?;
     }
-    // The second pass section 3.8 asks for, and it is a second pass over the file and not only over
-    // the declarations: a link is built by looking a child's keys up in the parent's key map, and
-    // the loop above is what put that map in the file. Doing both in one walk would mean building
-    // a link against a map that is still in memory, which works until the relationship's two tables
-    // arrive in the other order.
     let mut names = wanted.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
     if !edges.is_empty() {
-        brew_storage_native::graph::build_links(path, &edges)?;
+        store.build_links(path, &edges)?;
         for edge in &edges {
             let Some(name) = catalog
                 .stored_tables_in(DEFAULT_CATALOG)
@@ -171,53 +157,20 @@ pub(crate) fn index(
 }
 
 /// Sketches the long text columns of every table in the file that has no current sketch, and
-/// records the rows of each value of its coded text columns. See `brew_storage_native::postings`.
-///
-/// Apart from [`index`] because nothing has to be declared for it: a text sketch answers a `LIKE`
-/// on the column it was built from and on nothing else, so the file is all it needs. A table whose
-/// sketches are current is passed over, which is what keeps a checkpoint that changed one table
-/// from reading the text of all of them. See `brew_storage_native::grams`.
-///
-/// `beside` runs on this thread while the text is read on another, and a checkpoint passes the
-/// links. Neither reads what the other writes, and the two are paid at once rather than one after
-/// the other: on JOB the links held a core and a half for 20 seconds and the text sections took 18
-/// more after them. The file sees one attach at a time, which `brew_storage_native::attach` sees to.
+/// records the rows of each value of its coded text columns.
 pub(crate) fn sketch(
     path: &Path,
     catalog: &mut Catalog,
-    pages: &brew_storage_native::PagePool,
+    pages: &Arc<dyn PersistedPageCache>,
     beside: impl FnOnce(&mut Catalog) -> Result<()>,
 ) -> Result<()> {
-    let native = brew_storage_native::Catalog::open_in(path, pages)?;
-    let mut stale = Vec::new();
-    for name in native.names() {
-        let reader = native.table(name)?;
-        let grams = !brew_storage_native::grams::current(&reader);
-        let postings = !brew_storage_native::postings::current(&reader);
-        if grams || postings {
-            stale.push((reader, grams, postings));
-        }
-    }
-    drop(native);
-    let tables =
-        stale.iter().map(|(reader, _, _)| reader.table().name().to_owned()).collect::<Vec<_>>();
-    // Each reader goes once its table is done, and the global dictionaries it opened with it.
-    let text = move || -> Result<()> {
-        for (reader, grams, postings) in stale {
-            if grams {
-                brew_storage_native::grams::build_text_grams_of(path, &reader)?;
-            }
-            if postings {
-                brew_storage_native::postings::build_value_rows_of(path, &reader)?;
-            }
-        }
-        Ok(())
-    };
+    let pending = crate::persisted_store().prepare_text_sketches(path, pages.as_ref())?;
+    let tables = pending.tables().to_vec();
     let (sketched, linked) = if tables.is_empty() {
         (Ok(()), beside(catalog))
     } else {
         std::thread::scope(|scope| {
-            let sketching = scope.spawn(text);
+            let sketching = scope.spawn(move || pending.build());
             let linked = beside(catalog);
             let sketched = sketching
                 .join()
@@ -244,12 +197,7 @@ pub(crate) fn sketch(
 }
 
 /// The declared relationships whose four names all resolve, as the link builder wants them.
-///
-/// A declaration that names a table or a column that is not there is dropped rather than reported.
-/// `brew_links()` is where a user finds out, because it reads the declaration and the file side by
-/// side and can say which half is missing; a checkpoint can only refuse to index, and by section
-/// 3.1 refusing to index is not an error.
-pub(crate) fn edges_of(catalog: &Catalog, declared: &[brew_storage_native::graph_model::Relationship]) -> Vec<Edge> {
+pub(crate) fn edges_of(catalog: &Catalog, declared: &[Relationship]) -> Vec<Edge> {
     let mut edges = Vec::new();
     for link in declared {
         let find = |name: &str| {
@@ -278,30 +226,23 @@ pub(crate) fn edges_of(catalog: &Catalog, declared: &[brew_storage_native::graph
 }
 
 /// The number the graph sections name a key over these columns by, when there is one.
-///
-/// One column is its index and two are a pair, which is `brew_storage_native::graph::key_of`. The columns
-/// have to be of the same count on both sides of a relationship, and the parser already refuses one
-/// whose sides differ, so this does not check it again. A column of a type with no integer key form
-/// has no number, so a relationship over text is passed over rather than failing the build.
 pub(crate) fn key_in(table: &brew_catalog::Table, columns: &[String]) -> Option<usize> {
+    let store = crate::persisted_store();
     let at = columns.iter().map(|column| table.column_index(column)).collect::<Option<Vec<_>>>()?;
-    if !at.iter().all(|&at| brew_storage_native::graph::mappable(&table.columns()[at].ty)) {
+    if !at.iter().all(|&at| store.is_mappable_key_type(&table.columns()[at].ty)) {
         return None;
     }
-    brew_storage_native::graph::key_of(&at)
+    store.key_of(&at)
 }
 
 /// Seals the keys of every table of the file into a run each, for the keys and unique indexes
 /// whose run is missing or covers too little of the table now. See `brew_catalog::sealed`.
-///
-/// A lookup on a table just opened then reads the run rather than the key of every row of the
-/// file. It runs after the links and beside the text sections, which read other columns and write
-/// sections of their own.
 pub(crate) fn seal(
     path: &Path,
     catalog: &mut Catalog,
-    pages: &brew_storage_native::PagePool,
+    pages: &Arc<dyn PersistedPageCache>,
 ) -> Result<()> {
+    let store = crate::persisted_store();
     let wanted = catalog
         .stored_tables_in(DEFAULT_CATALOG)
         .map(|table| {
@@ -313,16 +254,16 @@ pub(crate) fn seal(
     if wanted.is_empty() {
         return Ok(());
     }
-    let native = brew_storage_native::Catalog::open_in(path, pages)?;
+    let native = store.open_catalog(path, Some(pages.as_ref()))?;
     let mut names = Vec::new();
     for (name, keys) in &wanted {
         let Ok(reader) = native.table(&name.table) else { continue };
         let mut payloads = Vec::new();
         for key in keys {
-            if brew_catalog::sealed::current(&reader, key) {
+            if brew_catalog::sealed::current(reader.as_ref(), key) {
                 continue;
             }
-            if let Some(payload) = brew_catalog::sealed::seal(&reader, key)? {
+            if let Some(payload) = brew_catalog::sealed::seal(reader.as_ref(), key)? {
                 payloads.push((key.len(), brew_catalog::sealed::id(key), payload));
             }
         }
@@ -330,17 +271,17 @@ pub(crate) fn seal(
             continue;
         }
         let attachments = payloads
-            .iter()
-            .map(|(columns, id, payload)| brew_storage_native::section::Attachment {
-                kind: *brew_storage_native::section::KEY_RUNS,
-                id: *id,
+            .into_iter()
+            .map(|(columns, id, bytes)| SectionAttachment {
+                kind: *KEY_RUNS_SECTION,
+                id,
                 flags: 0,
-                header_bytes: u32::try_from(brew_catalog::sealed::head_bytes(*columns))
+                header_bytes: u32::try_from(brew_catalog::sealed::head_bytes(columns))
                     .unwrap_or(u32::MAX),
-                bytes: payload,
+                bytes,
             })
             .collect::<Vec<_>>();
-        brew_storage_native::attach(path, &name.table, &attachments)?;
+        store.attach_sections(path, &name.table, &attachments)?;
         names.push(name.clone());
     }
     drop(native);
@@ -355,12 +296,12 @@ pub(crate) fn rebind(
     path: &Path,
     catalog: &mut Catalog,
     names: &[QualifiedName],
-    pages: &brew_storage_native::PagePool,
+    pages: &Arc<dyn PersistedPageCache>,
 ) -> Result<()> {
-    let native = brew_storage_native::Catalog::open_in(path, pages)?;
+    let native = crate::persisted_store().open_catalog(path, Some(pages.as_ref()))?;
     for name in names {
         let reader = native.table(&name.table)?;
-        catalog.table_mut(name)?.rebind_native(Arc::new(reader))?;
+        catalog.table_mut(name)?.rebind_native(reader)?;
     }
     Ok(())
 }
@@ -394,25 +335,22 @@ pub(crate) fn appended(
     path: &Path,
     catalog: &mut Catalog,
     names: &[QualifiedName],
-    views: &[brew_storage_native::ViewEntry],
+    views: &[ViewEntry],
     anchor: Option<&LogAnchor>,
-    mut marks: Vec<(String, brew_storage_native::GoneRows)>,
+    mut marks: Vec<(String, GoneRows)>,
     stale: &BTreeSet<String>,
 ) -> Result<Option<BTreeSet<String>>> {
+    let store = crate::persisted_store();
     let Some(held) = held_rows(path)? else { return Ok(None) };
     if held.is_empty() {
         return Ok(None);
     }
-    // A table some rows were deleted from is carried forward too, with the rows gone written down
-    // beside it, see [`marks`]. One that rows were appended to as well is extended below.
     let growing = |name: &str| {
         names.iter().any(|held| {
             held.table == name
                 && catalog.table(held).is_ok_and(|table| table.rows().grown_from().is_some())
         })
     };
-    // A table whose declared row order the file does not hold yet is written again, because one
-    // carried forward or extended keeps the entry the file has, which has no declaration.
     let declared = |name: &str| {
         names.iter().any(|held| {
             held.table == name
@@ -429,9 +367,6 @@ pub(crate) fn appended(
         .collect::<BTreeSet<_>>();
     let dirty =
         names.iter().filter(|name| !native.contains(&name.table)).cloned().collect::<Vec<_>>();
-    // A table the file holds that rows were only appended to keeps its stripes, and this
-    // generation writes the appended rows after them. Where it has to be written whole instead,
-    // which is a file of an older format, it is one of the disagreements below.
     let mut extended = BTreeMap::new();
     for name in dirty.iter().filter(|name| !stale.contains(&name.table)) {
         let table = catalog.table(name)?;
@@ -441,23 +376,14 @@ pub(crate) fn appended(
         }
         let marked = marks.iter().any(|(marked, _)| *marked == name.table);
         if held.get(&name.table) == Some(&rows)
-            && brew_storage_native::extendable(path, &name.table, table.columns(), rows, marked)?
+            && store.can_extend(path, &name.table, table.columns(), rows, marked)?
         {
             extended.insert(name.table.clone(), parts);
         }
     }
-    // The rows gone from a table written again whole are not in what is written, so the record
-    // goes only with the tables carried forward or extended.
     marks.retain(|(name, _)| native.contains(name) || extended.contains_key(name));
-    // Every table the file holds is carried forward as it is, extended, or written again by this
-    // generation, which drops the old entry of the same name when it starts the table. A table
-    // written again with rows in it leaves its old stripes in the file as space nothing names, and
-    // that is only worth it while most of the file is still live. Past that the whole file is
-    // written again, which is what gives the space back.
     let again = |name: &String| held.contains_key(name) && !extended.contains_key(name);
     let rewritten = dirty.iter().any(|d| again(&d.table) && held[&d.table] > 0);
-    // A table the file holds that the catalog dropped is left out of this generation, and the
-    // space it held is dead the same way a table written again leaves its old stripes dead.
     let dropped = dropped(held.keys(), names);
     let emptied = dropped.iter().any(|name| held[name] > 0);
     let carried = held.keys().all(|name| {
@@ -475,7 +401,7 @@ pub(crate) fn appended(
     if emptied && !outweighs_dropped(path, catalog, names, &extended, &dropped)? {
         return Ok(None);
     }
-    let mut writer: Option<brew_storage_native::Writer> = None;
+    let mut writer: Option<Box<dyn PersistedBatchWriter>> = None;
     let mut orders = crate::ordered::Orders::default();
     let whole = |name: &QualifiedName| {
         dirty.iter().any(|d| d == name) && !extended.contains_key(&name.table)
@@ -487,38 +413,41 @@ pub(crate) fn appended(
         let copy = fields.clone();
         let table_name = name.table.clone();
         let mut open = match (writer.take(), kept, again(&name.table)) {
-            (None, Some(_), _) => brew_storage_native::Writer::extend(path, table_name, copy)?,
-            (None, None, true) => brew_storage_native::Writer::replace(path, table_name, copy)?,
-            (None, None, false) => brew_storage_native::Writer::open(path, table_name, copy)?,
-            (Some(writer), Some(_), _) => writer.next_extending(table_name, copy)?,
-            (Some(writer), None, true) => writer.next_replacing(table_name, copy)?,
-            (Some(writer), None, false) => writer.next(table_name, copy)?,
+            (None, Some(_), _) => store.begin_extend(path, table_name, copy)?,
+            (None, None, true) => store.begin_replace(path, table_name, copy)?,
+            (None, None, false) => store.begin_open(path, table_name, copy)?,
+            (Some(mut writer), Some(_), _) => {
+                writer.next_extend(table_name, copy)?;
+                writer
+            }
+            (Some(mut writer), None, true) => {
+                writer.next_replace(table_name, copy)?;
+                writer
+            }
+            (Some(mut writer), None, false) => {
+                writer.next_table(table_name, copy)?;
+                writer
+            }
         };
-        // The tables already in the file keep theirs, because they are carried forward by
-        // directory pointer and their bytes are not rewritten. Only the ones being written here
-        // need it said again.
         if let Some(clustering) = table.clustering() {
-            open = open.declare(clustering.clone())?;
+            open.declare(clustering.clone())?;
         }
-        // Said even when there is nothing, because a table extended in place starts from what
-        // its old directory held, and an index dropped since is still in that.
-        open = open.constrain(table.stored_constraints()?)?;
+        open.constrain(table.stored_constraints()?)?;
         let order = if kept.is_none() { orders.of(catalog, name, &whole)? } else { None };
         match order {
-            Some(order) => crate::ordered::write(&mut open, table.rows(), &order, &fields)?,
-            None => write_parts(&mut open, table.rows(), kept.unwrap_or(0), &fields)?,
+            Some(order) => crate::ordered::write(open.as_mut(), table.rows(), &order, &fields)?,
+            None => write_parts(open.as_mut(), table.rows(), kept.unwrap_or(0), &fields)?,
         }
         writer = Some(open);
     }
     let Some(mut writer) = writer else { return Ok(None) };
-    writer = writer.dropping(&dropped).with_marks(marks);
+    writer.set_dropped(dropped);
+    writer.set_marks(marks);
     if let Some(anchor) = anchor {
-        writer = writer.with_log_anchor(anchor.clone());
+        writer.set_log_anchor(anchor.clone());
     }
-    // Told rather than carried forward, because the caller's list is the catalog's and the writer's
-    // is whatever the committed generation had. A view that was dropped since then is only missing
-    // from the first of those.
-    writer.with_views(views.to_vec()).finish()?;
+    writer.set_views(views.to_vec());
+    writer.finish()?;
     let whole = dirty.into_iter().filter(|name| !extended.contains_key(&name.table));
     Ok(Some(whole.map(|name| name.table).collect()))
 }
@@ -530,7 +459,7 @@ pub(crate) fn marks(
     catalog: &Catalog,
     names: &[QualifiedName],
     stale: &BTreeSet<String>,
-) -> Result<Vec<(String, brew_storage_native::GoneRows)>> {
+) -> Result<Vec<(String, GoneRows)>> {
     let mut marks = Vec::new();
     for name in names.iter().filter(|name| !stale.contains(&name.table)) {
         if let Some(gone) = catalog.table(name)?.rows().marks()? {
@@ -575,7 +504,7 @@ pub(crate) fn outweighs_dropped(
     extended: &BTreeMap<String, usize>,
     dropped: &[String],
 ) -> Result<bool> {
-    let held = brew_storage_native::Catalog::open(path)?;
+    let held = crate::persisted_store().open_catalog(path, None)?;
     let mut dead = 0u64;
     for name in dropped {
         dead = dead.saturating_add(held.held_bytes(name)?);
@@ -625,7 +554,7 @@ pub(crate) const PART_ROWS: usize = 8_192;
 /// row for a thousand inserts, which cost the checkpoint a second and every scan after it a
 /// thousand part headers to walk.
 pub(crate) fn write_parts(
-    open: &mut brew_storage_native::Writer,
+    open: &mut dyn PersistedBatchWriter,
     rows: &brew_catalog::Rows,
     from: usize,
     fields: &[Field],
@@ -816,61 +745,14 @@ pub(crate) fn appendable(path: &Path, catalog: &Catalog, target: &QualifiedName)
 /// [`Sink::combine`], takes off the time it spent inside the writer, which the writer charges to
 /// its own stages, and charges what is left once, at the end. Rows and bytes are plain integers
 /// here and go to the profile in the same one call.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct NativePlace {
-    pub(crate) morsel: u64,
-    pub(crate) chunk: u64,
-    pub(crate) held: Vec<((u64, u64), Chunk)>,
-    /// What `held` was charged to the load profile, given back once it is encoded.
-    pub(crate) holding: u64,
-    /// The stripe `held` goes into once there are [`FEED_PARTS`] of them, and how many parts it
-    /// has been handed so far.
-    pub(crate) building: Option<brew_storage_native::Building>,
-    /// What `building` was last charged to the load profile, given back once it is written.
-    pub(crate) built: u64,
-    pub(crate) fed: usize,
-    pub(crate) started: Option<Span>,
-    pub(crate) inside_wall: u64,
-    pub(crate) inside_cpu: u64,
-    pub(crate) rows: u64,
-    pub(crate) bytes: u64,
-    /// The keys of the rows this instance kept, one log for each key of the table.
-    pub(crate) logs: Vec<KeyLog>,
+    lane: Box<dyn PersistedStreamLane>,
+    logs: Vec<KeyLog>,
 }
 
-impl NativePlace {
-    /// Starts the instance's clock the first time it is called, on the thread that fills it.
-    pub(crate) fn start(&mut self) {
-        if self.started.is_none() {
-            self.started = Some(Span::start());
-        }
-    }
-}
-
-/// A writer that has been told what order the rows it is about to take are meant to be in.
-///
-/// The declaration has to go down with the table the sink writes, and not only at a checkpoint that
-/// rewrites the file. A streaming load is the path a table of any size takes, the rows arriving at
-/// it are already sorted because the binder put the sort there, and without this the file would hold
-/// the right rows in the right order with nothing saying so. The table is then rebound to what the
-/// file says, so the declaration would be gone from the catalog as well, on the statement that
-/// honoured it.
-///
-/// The keys go down with it for the same reason. A table loaded this way is not written again at
-/// the next checkpoint, so a key the file does not hold is a key the next open does not have.
-pub(crate) fn declared(
-    writer: brew_storage_native::Writer,
-    clustering: Option<Clustering>,
-    keys: &[Key],
-) -> Result<brew_storage_native::Writer> {
-    let writer = match clustering {
-        None => writer,
-        Some(clustering) => writer.declare(clustering)?,
-    };
-    if keys.is_empty() {
-        return Ok(writer);
-    }
-    let mut stored = brew_storage_native::Constraints::default();
+fn key_constraints(keys: &[Key]) -> Result<Constraints> {
+    let mut stored = Constraints::default();
     for key in keys {
         let columns = key
             .columns
@@ -880,61 +762,75 @@ pub(crate) fn declared(
             .map_err(|_| Error::internal("a key over a column past what a file can name"))?;
         stored.keys.push((columns, key.primary));
     }
-    writer.constrain(stored)
+    Ok(stored)
 }
 
-/// How many rows a load asks the scan under it to gather small row groups into, as one morsel.
-///
-/// The sink never lets a stripe span two morsels, so a Parquet file of eight thousand row groups
-/// loaded a group at a time is eight thousand row stripes, written one at a time behind the
-/// writer's lock. Loading the ClickBench ten million row sample (1,203 groups) on the 32 thread
-/// gamingpc took 76.4 s that way. Gathered, it took 17.0 s at 32,768 rows, 20.8 s at 131,072 and
-/// 19.9 s at 524,288, and the smallest target wrote a 2.31 GiB file against 1.55 GiB for the other
-/// two, because short stripes compress worse. The largest peaked at 6.46 GiB of memory against 3.37
-/// GiB, so this is the middle one: the file size and query speed of a full stripe at half its peak.
-pub(crate) const GATHER_ROWS: usize = 131_072;
-
-/// How many chunks a load instance holds before it encodes them into the stripe it is building.
-///
-/// A stripe is [`brew_storage_native::STRIPE_PARTS`] chunks, and an instance used to hold them all decoded
-/// until the stripe was full. Loading ClickBench `hits_0` at six threads on server2 peaked at about
-/// 1.03 GB that way and at about 0.89 GB feeding eight at a time, with the same file. Sixteen at a
-/// time peaked the same as eight. Eight keeps a batch big enough that spreading its columns over
-/// the encode workers is still worth starting them.
-pub(crate) const FEED_PARTS: usize = 8;
-
-/// The root of a file-backed initial insert.
+/// The root of a file-backed initial insert, validating catalog constraints and streaming rows
+/// through [`PersistedStreamWriter`].
 #[derive(Debug)]
 pub(crate) struct NativeSink {
-    pub(crate) writer: Mutex<Option<brew_storage_native::Writer>>,
-    /// Encodes a stripe as far as it can be without the writer, so that the lock is held for the
-    /// dictionary merge and the write rather than the whole encode.
-    pub(crate) preparer: brew_storage_native::Preparer,
-    /// Merges a prepared stripe into the table's dictionaries one column lock at a time, so the
-    /// writer's own lock is held only for the write.
-    pub(crate) merger: brew_storage_native::Merger,
-    /// The file being written, when it is not the database itself, and what gets renamed over the
-    /// database at the end. `None` for an append, which writes the database in place and has
-    /// nothing to rename: the bytes go past the catalog the committed generation points at, and
-    /// the file still reads as that generation until the last write lands in the header.
-    pub(crate) temporary: Option<PathBuf>,
-    pub(crate) target: PathBuf,
-    pub(crate) name: QualifiedName,
-    pub(crate) fields: Vec<Field>,
-    pub(crate) profile: Arc<LoadProfile>,
-    /// The table's primary key and unique constraints, which the rows are checked against once
-    /// they have all arrived and before the file says they are there.
-    pub(crate) keys: Vec<Key>,
-    /// What the instances noted of the keys, one log for each key.
-    pub(crate) logged: Mutex<Vec<KeyLog>>,
-    /// Whether the check found a key twice, which is the caller's sign to load the rows through
-    /// the table instead and let it name the key the way the pin does.
+    stream: Arc<dyn PersistedStreamWriter>,
+    name: QualifiedName,
+    fields: Vec<Field>,
+    keys: Vec<Key>,
+    logged: Mutex<Vec<KeyLog>>,
     pub(crate) repeated: AtomicBool,
 }
 
 impl NativeSink {
-    /// Checks the chunk's NOT NULL columns and holds it for the next stripe.
-    pub(crate) fn keep(&self, chunk: Chunk, place: &mut NativePlace) -> Result<Progress> {
+    fn open_spec(
+        target: &Path,
+        name: QualifiedName,
+        fields: Vec<Field>,
+        clustering: Option<Clustering>,
+        limit: Option<u64>,
+        keys: Vec<Key>,
+        create_new_file: bool,
+    ) -> Result<Self> {
+        let constraints = key_constraints(&keys)?;
+        let spec = StreamWriteSpec {
+            target: target.to_path_buf(),
+            table_name: name.table.clone(),
+            fields: fields.clone(),
+            clustering,
+            constraints,
+            memory_limit: limit,
+            create_new_file,
+        };
+        let stream = crate::persisted_store().open_stream_writer(spec)?;
+        Ok(Self {
+            stream,
+            name,
+            fields,
+            keys,
+            logged: Mutex::default(),
+            repeated: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn create(
+        target: &Path,
+        name: QualifiedName,
+        fields: Vec<Field>,
+        clustering: Option<Clustering>,
+        limit: Option<u64>,
+        keys: Vec<Key>,
+    ) -> Result<Self> {
+        Self::open_spec(target, name, fields, clustering, limit, keys, true)
+    }
+
+    pub(crate) fn open(
+        target: &Path,
+        name: QualifiedName,
+        fields: Vec<Field>,
+        clustering: Option<Clustering>,
+        limit: Option<u64>,
+        keys: Vec<Key>,
+    ) -> Result<Self> {
+        Self::open_spec(target, name, fields, clustering, limit, keys, false)
+    }
+
+    fn keep(&self, chunk: Chunk, place: &mut NativePlace) -> Result<Progress> {
         for (at, field) in self.fields.iter().enumerate().filter(|(_, field)| field.not_null) {
             let vector = chunk.column(at)?;
             let null = match vector.form() {
@@ -953,166 +849,8 @@ impl NativeSink {
                 log.record(&chunk, key)?;
             }
         }
-        self.begin(place);
-        place.rows = place.rows.saturating_add(chunk.len() as u64);
-        let footprint = chunk.footprint() as u64;
-        place.bytes = place.bytes.saturating_add(footprint);
-        place.holding = place.holding.saturating_add(footprint);
-        self.profile.hold(footprint);
-        place.held.push(((place.morsel, place.chunk), chunk));
-        place.chunk = place.chunk.saturating_add(1);
-        if place.held.len() == FEED_PARTS {
-            self.feed(place)?;
-        }
-        if place.fed.saturating_add(place.held.len()) == brew_storage_native::STRIPE_PARTS {
-            self.hand_over(place)?;
-        }
+        place.lane.push(chunk)?;
         Ok(Progress::More)
-    }
-
-    pub(crate) fn create(
-        target: &Path,
-        name: QualifiedName,
-        fields: Vec<Field>,
-        clustering: Option<Clustering>,
-        limit: Option<u64>,
-        keys: Vec<Key>,
-    ) -> Result<Self> {
-        let temporary = target.with_extension(format!("{}.tmp", std::process::id()));
-        if temporary.exists() {
-            std::fs::remove_file(&temporary).map_err(|error| Error::io(error.to_string()))?;
-        }
-        let profile = LoadProfile::begin(name.table.clone());
-        let writer = brew_storage_native::Writer::create(&temporary, name.table.clone(), fields.clone())?
-            .with_profile(Arc::clone(&profile))
-            .with_dictionary_cap(dictionary_budget(limit));
-        let mut writer = declared(writer, clustering, &keys)?;
-        Ok(Self {
-            preparer: writer.preparer(),
-            merger: writer.merger()?,
-            writer: Mutex::new(Some(writer)),
-            temporary: Some(temporary),
-            target: target.to_path_buf(),
-            name,
-            fields,
-            profile,
-            keys,
-            logged: Mutex::default(),
-            repeated: AtomicBool::new(false),
-        })
-    }
-
-    /// The same sink against a file that is already a database, as the generation after the one it
-    /// holds.
-    pub(crate) fn open(
-        target: &Path,
-        name: QualifiedName,
-        fields: Vec<Field>,
-        clustering: Option<Clustering>,
-        limit: Option<u64>,
-        keys: Vec<Key>,
-    ) -> Result<Self> {
-        let profile = LoadProfile::begin(name.table.clone());
-        let writer = brew_storage_native::Writer::open(target, name.table.clone(), fields.clone())?
-            .with_profile(Arc::clone(&profile))
-            .with_dictionary_cap(dictionary_budget(limit));
-        let mut writer = declared(writer, clustering, &keys)?;
-        Ok(Self {
-            preparer: writer.preparer(),
-            merger: writer.merger()?,
-            writer: Mutex::new(Some(writer)),
-            temporary: None,
-            target: target.to_path_buf(),
-            name,
-            fields,
-            profile,
-            keys,
-            logged: Mutex::default(),
-            repeated: AtomicBool::new(false),
-        })
-    }
-
-    /// Runs `work` on the writer under its lock, charging the wait for the lock as a write wait.
-    pub(crate) fn locked<T>(
-        &self,
-        work: impl FnOnce(&mut brew_storage_native::Writer) -> Result<T>,
-    ) -> Result<T> {
-        let waiting = Instant::now();
-        let mut writer =
-            self.writer.lock().map_err(|_| Error::internal("native writer panicked"))?;
-        self.profile.waited(Stage::Write, elapsed_ns(waiting));
-        work(
-            writer
-                .as_mut()
-                .ok_or_else(|| Error::internal("native writer was already committed"))?,
-        )
-    }
-
-    /// Starts the instance's clock and counts it among the callers sharing the encode, the first
-    /// time it is handed anything.
-    pub(crate) fn begin(&self, place: &mut NativePlace) {
-        if place.started.is_none() {
-            self.preparer.join();
-        }
-        place.start();
-    }
-
-    /// Encodes the chunks this instance is holding into the stripe it is building, and lets them go.
-    pub(crate) fn feed(&self, place: &mut NativePlace) -> Result<()> {
-        if place.held.is_empty() {
-            return Ok(());
-        }
-        let parts = std::mem::take(&mut place.held);
-        let holding = std::mem::take(&mut place.holding);
-        place.fed = place.fed.saturating_add(parts.len());
-        let inside = Span::start();
-        let building = place.building.get_or_insert_with(|| self.preparer.start());
-        let fed = self.preparer.feed(building, parts);
-        // The rows are charged until they are encoded, which is when they are let go, and what
-        // the stripe built from them is charged from here until it is written. The stripe is
-        // charged first so the two never both look let go at once.
-        let now = building.held();
-        if now >= place.built {
-            self.profile.hold(now - place.built);
-        } else {
-            self.profile.release(place.built - now);
-        }
-        place.built = now;
-        self.profile.release(holding);
-        let (wall, cpu) = inside.stop();
-        place.inside_wall = place.inside_wall.saturating_add(wall);
-        place.inside_cpu = place.inside_cpu.saturating_add(cpu);
-        fed
-    }
-
-    /// Hands the stripe this instance is building to the writer.
-    pub(crate) fn hand_over(&self, place: &mut NativePlace) -> Result<()> {
-        self.feed(place)?;
-        place.fed = 0;
-        let Some(building) = place.building.take() else { return Ok(()) };
-        // Once a stripe, so both clocks. The waits for the lock are write waits: they are the time
-        // one instance spent while another was writing its stripe, which is the cost of the writer
-        // being one file behind one lock.
-        //
-        // The lock is taken once, to write. The encode before it needs nothing of the writer, and
-        // the merge takes the lock of each column it merges into instead, so two stripes merge at
-        // once unless they want the same column at the same moment. That is what lets thirty two
-        // instances keep going when one of them is merging `URL`.
-        let inside = Span::start();
-        let appended = self.preparer.finish(building).and_then(|prepared| {
-            let merged = self.merger.merge(prepared)?;
-            let mut paged = merged.pages()?;
-            self.merger.give_back(&mut paged)?;
-            self.locked(|writer| writer.write(paged))
-        });
-        let (wall, cpu) = inside.stop();
-        place.inside_wall = place.inside_wall.saturating_add(wall);
-        place.inside_cpu = place.inside_cpu.saturating_add(cpu);
-        self.profile.release(std::mem::take(&mut place.built));
-        // The stripe's rows, its pages and whatever the encode built along the way were all just
-        // let go, which is the moment the allocator has the most to hand back.
-        brew_common::heap::release();
-        appended
     }
 }
 
@@ -1120,32 +858,19 @@ impl Sink for NativeSink {
     type Local = NativePlace;
 
     fn parallel(&self) -> bool {
-        // The writer is one file behind one lock, but a stripe is encoded before the lock is taken
-        // and its pages are built between the two times it is, so what one instance holds the
-        // lock for is the dictionary merge and the write. More than one instance buys the read,
-        // which is decoding a row group of the Parquet source, and the encode, which is most of
-        // what a load costs.
         true
     }
 
     fn local(&self) -> Self::Local {
-        NativePlace::default()
+        NativePlace { lane: self.stream.new_lane(), logs: Vec::new() }
     }
 
     fn gather(&self) -> usize {
-        GATHER_ROWS
+        self.stream.gather_rows()
     }
 
     fn at(&self, morsel: &Morsel, place: &mut Self::Local) -> Result<()> {
-        self.begin(place);
-        // A stripe never spans two morsels, so that its parts are a run of the source with nothing
-        // from another instance in the middle of them. The cost is a short stripe at the end of
-        // each morsel, and a morsel on ClickBench is a whole row group of about a million rows, or
-        // a run of small groups gathered up to GATHER_ROWS.
-        self.hand_over(place)?;
-        place.morsel = morsel.index();
-        place.chunk = 0;
-        Ok(())
+        place.lane.start_morsel(morsel.index())
     }
 
     fn keeps_morsels(&self) -> bool {
@@ -1156,8 +881,6 @@ impl Sink for NativeSink {
         self.keep(chunk.clone(), place)
     }
 
-    /// Keeps the chunk itself rather than a copy of it, which on a `lineitem` load from CSV was
-    /// about a tenth of the page faults and all of the copying the sink did.
     fn sink_taking(&self, chunk: &mut Chunk, place: &mut Self::Local) -> Result<Progress> {
         self.keep(std::mem::replace(chunk, Chunk::empty(&[])), place)
     }
@@ -1171,61 +894,19 @@ impl Sink for NativeSink {
                 log.merge(theirs);
             }
         }
-        // Counted out before its last stripe, which is when the others may have finished already
-        // and there are cores for it to spread over.
-        if local.started.is_some() {
-            self.preparer.leave();
-        }
-        let handed = self.hand_over(&mut local);
-        if let Some(started) = local.started.take() {
-            let (wall, cpu) = started.stop();
-            self.profile.charge(
-                Stage::Convert,
-                wall.saturating_sub(local.inside_wall),
-                cpu.saturating_sub(local.inside_cpu),
-            );
-            self.profile.moved(Stage::Convert, 0, local.bytes, local.rows);
-        }
-        handed
+        local.lane.finish()
     }
 
     fn finalize(&self, _threads: &Lease<'_>) -> Result<()> {
-        // Before the commit, so a load that repeats a key leaves the database as it was.
         let mut logged = std::mem::take(
             &mut *self.logged.lock().map_err(|_| Error::internal("a key log panicked"))?,
         );
         if logged.iter_mut().any(KeyLog::repeats) {
             self.repeated.store(true, Ordering::Relaxed);
-            if let Some(temporary) = &self.temporary {
-                let _ = std::fs::remove_file(temporary);
-            }
+            self.stream.abort();
             return Err(Error::constraint("a streamed load repeated a key"));
         }
         drop(logged);
-        let writer = self
-            .writer
-            .lock()
-            .map_err(|_| Error::internal("native writer panicked"))?
-            .take()
-            .ok_or_else(|| Error::internal("native writer was already committed"))?;
-        writer.finish()?;
-        let Some(temporary) = &self.temporary else {
-            self.profile.finish();
-            return Ok(());
-        };
-        let renamed = {
-            let _timing = self.profile.span(Stage::Publish);
-            publish(&RealFilesystem::new(), temporary, &self.target)
-        };
-        self.profile.finish();
-        renamed
-    }
-}
-
-impl Drop for NativeSink {
-    /// A load that failed or was cancelled still ends, and its profile says how long it ran before
-    /// it did. A profile that was finished already keeps the time it had.
-    fn drop(&mut self) {
-        self.profile.finish();
+        self.stream.commit()
     }
 }

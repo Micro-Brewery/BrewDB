@@ -454,7 +454,7 @@ fn bucket(day: i32, width: Width) -> i32 {
 /// window and every column of it gathered at once, and the pieces are put back into the order's
 /// order with one more gather. What is held besides the table is a window, not a table.
 pub(crate) fn write(
-    open: &mut brew_storage_native::Writer,
+    open: &mut dyn brew_storage::persisted::PersistedBatchWriter,
     rows: &Rows,
     order: &[u32],
     fields: &[Field],
