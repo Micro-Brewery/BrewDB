@@ -18,9 +18,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use brew::{Connection, Database};
-use brew_pgwire::{
-    CANCEL_KEY_LEN, Cancel, CancelKey, MOCK_NONCE_LEN, SCRAM_ITERATIONS, cancel_target,
-};
 
 use brew_common::guc;
 
@@ -88,12 +85,83 @@ pub struct Server {
     owned: Vec<PathBuf>,
 }
 
+/// Maximum byte length of a session cancel secret (matches PostgreSQL 3.2 `MAX_CANCEL_KEY_LENGTH`).
+pub const CANCEL_KEY_LEN: usize = 32;
+
+/// Byte length of the cluster-wide mock authentication nonce.
+pub const MOCK_NONCE_LEN: usize = 32;
+
+/// Default PBKDF2 iteration count for bootstrap SCRAM-SHA-256 secrets.
+pub const SCRAM_ITERATIONS: i32 = 4096;
+
+/// Opaque per-session cancellation token issued at connection admission.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CancelSecret {
+    pid: i32,
+    key: [u8; CANCEL_KEY_LEN],
+    len: usize,
+}
+
+impl std::fmt::Debug for CancelSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelSecret").field("pid", &self.pid).field("len", &self.len).finish()
+    }
+}
+
+impl CancelSecret {
+    /// Creates a cancel token for `pid` using the first `key_len` bytes of `random`.
+    ///
+    /// # Panics
+    /// Panics if `pid == 0` or `key_len == 0 || key_len > CANCEL_KEY_LEN`.
+    #[must_use]
+    pub fn new(pid: i32, key_len: usize, random: [u8; CANCEL_KEY_LEN]) -> Self {
+        assert_ne!(pid, 0, "process ID 0 cannot be canceled");
+        assert!(key_len > 0 && key_len <= CANCEL_KEY_LEN, "invalid cancel key length {key_len}");
+        let mut key = [0u8; CANCEL_KEY_LEN];
+        key[..key_len].copy_from_slice(&random[..key_len]);
+        Self { pid, key, len: key_len }
+    }
+
+    /// Process/session identifier associated with this cancel token.
+    #[must_use]
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    /// Raw secret bytes to send to the client.
+    #[must_use]
+    pub fn key(&self) -> &[u8] {
+        &self.key[..self.len]
+    }
+
+    /// Constant-time comparison against candidate `key` bytes.
+    #[must_use]
+    pub fn matches(&self, key: &[u8]) -> bool {
+        key.len() == self.len && self.key().iter().zip(key).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
+    }
+}
+
+fn match_cancel_target(
+    pid: i32,
+    key: &[u8],
+    find: impl FnOnce(i32) -> Option<CancelSecret>,
+) -> Result<i32, String> {
+    if pid == 0 {
+        return Err("invalid cancel request with PID 0".to_owned());
+    }
+    match find(pid) {
+        Some(secret) if secret.matches(key) => Ok(pid),
+        Some(_) => Err(format!("wrong key in cancel request for process {pid}")),
+        None => Err(format!("PID {pid} in cancel request did not match any process")),
+    }
+}
+
 /// One session in the registry.
 #[derive(Debug)]
 pub struct Entry {
     /// The key, from the end of the startup. A session that has no key yet does not count against
     /// `max_connections` and cannot be canceled.
-    pub key: Option<CancelKey>,
+    pub key: Option<CancelSecret>,
     /// The connection to the database, which a cancel request interrupts.
     pub connection: Option<Connection>,
     /// The write end of the wake pipe of the session.
@@ -180,9 +248,10 @@ impl ServerHost for Shared {
 
     fn cancel_query(&self, process_id: i32, secret_key: i32) -> bool {
         let key = secret_key.to_be_bytes();
-        let cancel = Cancel { pid: process_id, key: &key };
         let sessions = lock(&self.sessions);
-        match cancel_target(&cancel, |pid| sessions.map.get(&pid).and_then(|entry| entry.key)) {
+        match match_cancel_target(process_id, &key, |pid| {
+            sessions.map.get(&pid).and_then(|entry| entry.key)
+        }) {
             Ok(pid) => {
                 if let Some(connection) = sessions.map.get(&pid).and_then(|e| e.connection.as_ref())
                 {
@@ -357,15 +426,15 @@ impl Shared {
         pid
     }
 
-    /// Gives the session its cancel key at the end of the startup, unless `max_connections`
+    /// Gives the session its cancel token at the end of the startup, unless `max_connections`
     /// sessions already have one.
-    pub fn admit(&self, pid: i32, protocol: u32) -> Result<CancelKey, Refusal> {
+    pub fn admit(&self, pid: i32, key_len: usize) -> Result<CancelSecret, Refusal> {
         let mut sessions = lock(&self.sessions);
         let started = sessions.map.values().filter(|entry| entry.key.is_some()).count();
         if started >= self.config().max_connections {
             return Err(("53300", "sorry, too many clients already".to_owned()));
         }
-        let key = CancelKey::new(pid, protocol, poll::random::<CANCEL_KEY_LEN>());
+        let key = CancelSecret::new(pid, key_len, poll::random::<CANCEL_KEY_LEN>());
         if let Some(entry) = sessions.map.get_mut(&pid) {
             entry.key = Some(key);
         }
@@ -407,11 +476,13 @@ impl Shared {
         lock(&self.sessions).map.remove(&pid);
     }
 
-    /// Acts on a `CancelRequest`. The client gets no answer in any case, so a request that cancels
+    /// Acts on a cancel request. The client gets no answer in any case, so a request that cancels
     /// nothing only writes a line to the log.
-    pub fn cancel(&self, cancel: &Cancel<'_>) {
+    pub fn cancel(&self, pid: i32, key: &[u8]) {
         let sessions = lock(&self.sessions);
-        match cancel_target(cancel, |pid| sessions.map.get(&pid).and_then(|entry| entry.key)) {
+        match match_cancel_target(pid, key, |pid| {
+            sessions.map.get(&pid).and_then(|entry| entry.key)
+        }) {
             Ok(pid) => {
                 if let Some(connection) = sessions.map.get(&pid).and_then(|e| e.connection.as_ref())
                 {

@@ -124,4 +124,3 @@ brew-exec-compiled = brew-catalog, brew-logical-planner
 # Phase 6: dialect, server, and protocol decoupling.
 brew-functions = brew-pgtypes
 brew-pgtypes = brew-vector
-brew-server = brew-pgwire

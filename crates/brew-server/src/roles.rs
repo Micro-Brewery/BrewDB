@@ -15,9 +15,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use brew_pgwire::{SCRAM_SALT_LEN, ScramSecret};
-
 use crate::crypto::Provider;
+
+/// Salt length in bytes for SCRAM-SHA-256 secrets (`SCRAM_DEFAULT_SALT_LEN`).
+const SCRAM_SALT_LEN: usize = 16;
 
 /// The OID of the bootstrap superuser, `BOOTSTRAP_SUPERUSERID`.
 pub const BOOTSTRAP_SUPERUSER: u32 = 10;
@@ -405,11 +406,41 @@ pub fn os_user() -> String {
     name.or_else(|| std::env::var("USER").ok()).unwrap_or_else(|| "postgres".to_owned())
 }
 
-/// A password in clear text as a SCRAM secret with a new random salt, as `pg_be_scram_build_secret`
-/// makes it.
+/// A password in clear text as a SCRAM-SHA-256 secret with a new random salt, matching RFC 5802 /
+/// `pg_be_scram_build_secret`.
 pub fn scram(password: &str, iterations: i32) -> String {
     let salt = crate::poll::random::<SCRAM_SALT_LEN>();
-    ScramSecret::build(&Provider, password.as_bytes(), &salt, iterations).to_string()
+    scram_with_salt(password.as_bytes(), &salt, iterations)
+}
+
+fn scram_with_salt(password: &[u8], salt: &[u8], iterations: i32) -> String {
+    let iterations_used = u32::try_from(iterations).unwrap_or(1).max(1);
+    let salted = Provider.pbkdf2_sha256(password, salt, iterations_used);
+    let client_key = Provider.hmac_sha256(&salted, &[b"Client Key"]);
+    let stored_key = Provider.sha256(&[&client_key]);
+    let server_key = Provider.hmac_sha256(&salted, &[b"Server Key"]);
+    format!(
+        "SCRAM-SHA-256${iterations}:{}${}:{}",
+        encode_base64(salt),
+        encode_base64(&stored_key),
+        encode_base64(&server_key),
+    )
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3f) as usize] as char } else { '=' });
+    }
+    out
 }
 
 /// The roles of a running server.
@@ -521,5 +552,18 @@ mod tests {
         // `c` is a member of `a`, which has the ADMIN option on `b`.
         assert!(catalog.is_admin(16386, 16385));
         assert!(!catalog.is_admin(16385, 16384));
+    }
+
+    #[test]
+    fn scram_matches_postgres_oracle_secret() {
+        // Matches PostgreSQL 19 `rpg` role secret for password `rpg` and salt `ApVV/SMHQZ8qBo7/RKar3A==`.
+        let salt = [
+            0x02, 0x95, 0x55, 0xfd, 0x23, 0x07, 0x41, 0x9f, 0x2a, 0x06, 0x8e, 0xff, 0x44, 0xa6,
+            0xab, 0xdc,
+        ];
+        assert_eq!(
+            super::scram_with_salt(b"rpg", &salt, 4096),
+            "SCRAM-SHA-256$4096:ApVV/SMHQZ8qBo7/RKar3A==$Odczh9SIgXwcbcV5V3Tj7dX9y9qE9rndINjOZu5OlhU=:jdNRKaZ8FGwDLCKHOrxWVGaNB1jb06y55d3JXJd2DAE="
+        );
     }
 }

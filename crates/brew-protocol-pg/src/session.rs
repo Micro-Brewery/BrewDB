@@ -36,8 +36,8 @@ use brew_pgtypes::{
     SessionZones, StackDepth, TypeInfo, UNIX_TO_POSTGRES_USECS, ZoneAbbrevs, pg_type,
 };
 use brew_pgwire::{
-    CommandTag, Field, Frontend, Handshake, Level, OutBuf, QUERY_CANCELED, Replication, Session,
-    Step, TransactionStatus, split_startup,
+    CANCEL_KEY_LEN, CommandTag, Field, Frontend, Handshake, Level, OutBuf, PROTOCOL_3_2,
+    QUERY_CANCELED, Replication, Session, Step, TransactionStatus, split_startup,
 };
 
 use extended::Extended;
@@ -367,7 +367,7 @@ fn startup(shared: &Shared, wire: &mut Wire, input: &mut Input) -> io::Result<Op
                 return Ok(None);
             }
             Ok(Step::Cancel(cancel)) => {
-                shared.cancel(&cancel);
+                shared.cancel(cancel.pid, cancel.key);
                 return Ok(None);
             }
             Ok(Step::Answer { request, tls }) => {
@@ -580,7 +580,8 @@ fn serve(
     if start.replication != Replication::Off {
         return wire.fatal(("0A000", "replication connections are not supported".to_owned()));
     }
-    let key = match shared.admit(pid, start.protocol) {
+    let key_len = if start.protocol >= PROTOCOL_3_2 { CANCEL_KEY_LEN } else { 4 };
+    let key = match shared.admit(pid, key_len) {
         Ok(key) => key,
         Err(refusal) => return wire.fatal(refusal),
     };
@@ -625,7 +626,7 @@ fn serve(
     for (name, value) in guc.startup_reports() {
         wire.out.parameter_status(name.as_bytes(), value.as_bytes());
     }
-    key.write(&mut wire.out);
+    wire.out.backend_key_data(key.pid(), key.key());
     let mut session = Session::new();
     let mut runner = Runner {
         connection,
