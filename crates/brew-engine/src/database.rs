@@ -114,8 +114,6 @@ pub(crate) struct Inner {
     pub(crate) functions: Mutex<brew_expr::function::FunctionRegistry>,
     pub(crate) table_functions: brew_storage::table_function::TableFunctionRegistry,
     pub(crate) replacement_scans: Mutex<Vec<Arc<dyn brew_storage::table_function::ReplacementScan>>>,
-    #[allow(dead_code)]
-    pub(crate) copy_formats: brew_formats::CopyFormatRegistry,
     /// What every statement reads, under a lock whose readers write no line another thread does,
     /// see [`ReadMostly`].
     pub(crate) catalog: ReadMostly<Catalog>,
@@ -326,13 +324,11 @@ impl Database {
         let settings = Settings::new(config);
         let functions =
             crate::functions::builtins().expect("default function set has no conflicts");
-        let (table_functions, copy_formats) =
-            crate::functions::builtin_table_and_format_registries();
+        let table_functions = crate::functions::builtin_table_functions();
         let inner = Inner {
             functions: Mutex::new(functions),
             table_functions,
             replacement_scans: Mutex::default(),
-            copy_formats,
             catalog: ReadMostly::new(Catalog::new()),
             writer: Mutex::default(),
             registry: Arc::default(),
@@ -430,13 +426,11 @@ impl Database {
         let pool = runtime(&config);
         let settings = Settings::new(config);
         let functions = crate::functions::builtins()?;
-        let (table_functions, copy_formats) =
-            crate::functions::builtin_table_and_format_registries();
+        let table_functions = crate::functions::builtin_table_functions();
         let inner = Inner {
             functions: Mutex::new(functions),
             table_functions,
             replacement_scans: Mutex::default(),
-            copy_formats,
             catalog: ReadMostly::new(catalog),
             writer: Mutex::default(),
             registry: Arc::default(),

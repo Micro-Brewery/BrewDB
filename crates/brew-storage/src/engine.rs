@@ -5,13 +5,12 @@
 //! paths (late materialization row lookup, certified metadata aggregation, foreign-key RID link
 //! joins) are exposed as optional capability traits so zero performance is lost behind the seam.
 
-use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
 use brew_common::{Field, Result, Value};
 use crate::datasource::{DataSource, ScanCapabilities, ScanRequest, TableStatistics};
-use brew_io::vfs::{Location, SequentialWriter};
+use brew_io::vfs::Location;
 use brew_vector::Chunk;
 
 /// Unique identifier for a database transaction.
@@ -248,38 +247,6 @@ pub trait StorageEngine: Debug + Send + Sync {
     /// # Errors
     /// Returns an error if the database file or location cannot be opened.
     fn open(&self, options: &StorageOptions) -> Result<Arc<dyn AttachedStorage>>;
-}
-
-/// Streaming writer used by `COPY TO` export formats (Parquet, CSV, JSON, Arrow).
-pub trait CopyWriter: Debug + Send {
-    /// Encodes and writes one chunk of rows to the underlying output stream.
-    ///
-    /// # Errors
-    /// Returns an error if serialization or I/O fails.
-    fn write_chunk(&mut self, chunk: &Chunk) -> Result<()>;
-
-    /// Finalizes footers/trailers and commits the output stream, returning total rows written.
-    ///
-    /// # Errors
-    /// Returns an error if finalization or flush fails.
-    fn finish(self: Box<Self>) -> Result<u64>;
-}
-
-/// Pluggable export format contract for `COPY ... TO`.
-pub trait CopyFormat: Debug + Send + Sync {
-    /// Format identifier (for example `"parquet"` or `"csv"`).
-    fn name(&self) -> &'static str;
-
-    /// Creates a [`CopyWriter`] writing into `writer` with format-specific options.
-    ///
-    /// # Errors
-    /// Returns an error if options or schema types are unsupported by this format.
-    fn create_writer(
-        &self,
-        schema: &[Field],
-        writer: Box<dyn SequentialWriter>,
-        options: &BTreeMap<String, Value>,
-    ) -> Result<Box<dyn CopyWriter>>;
 }
 
 /// Transaction coordinator contract managing snapshots, commit ordering, and rollbacks.

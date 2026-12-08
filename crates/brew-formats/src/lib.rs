@@ -1,5 +1,5 @@
 //! Unified external format readers, writers, and interchange types (Parquet, CSV, Arrow)
-//! behind [`brew_storage::table_function::TableFunction`] and [`brew_storage::engine::CopyFormat`].
+//! behind [`brew_storage::table_function::TableFunction`] and [`brew_storage::datasource::DataSource`].
 
 #![forbid(unsafe_code)]
 
@@ -19,9 +19,8 @@ pub use file::{
 };
 pub use hive::{Extras, add_extras, extras, filename_column, hive_value, partitions};
 pub use registry::{
-    CopyFormatRegistry, CsvBindData, CsvCopyFormat, CsvDataSource, CsvTableFunction,
-    ParquetBindData, ParquetCopyFormat, ParquetDataSource, ParquetTableFunction,
-    register_builtins,
+    CsvBindData, CsvDataSource, CsvTableFunction, ParquetBindData, ParquetDataSource,
+    ParquetTableFunction, register_builtins,
 };
 
 use parquet::MetadataTable;

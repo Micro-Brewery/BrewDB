@@ -1,11 +1,9 @@
-//! Real [`TableFunction`], [`DataSource`], and [`CopyFormat`] implementations for Parquet and CSV.
+//! Real [`TableFunction`] and [`DataSource`] implementations for Parquet and CSV.
 
-use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
 
-use brew_common::{Error, Field, LogicalType, Provenance, Result, Stat, Value};
+use brew_common::{Error, Field, Provenance, Result, Stat, Value};
 use brew_storage::datasource::{
     DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
     SourceStatus, TableStatistics,
@@ -13,18 +11,11 @@ use brew_storage::datasource::{
 use brew_storage::table_function::{
     TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
 };
-use brew_functions::common::cast::cast_value;
-use brew_io::vfs::SequentialWriter;
-use brew_storage::engine::{CopyFormat, CopyWriter};
-use brew_vector::compress::Codec;
 use brew_vector::{Chunk, Selection};
 
 use crate::csv::{Given, Reader as CsvReader};
 use crate::file::{csv_given, files, open_csv, open_parquet};
-use crate::parquet::{Reader as ParquetReader, Writer as ParquetWriter};
-
-/// Default row-group target size for [`ParquetCopyFormat`].
-const DEFAULT_PARQUET_ROW_GROUP_ROWS: usize = 122_880;
+use crate::parquet::Reader as ParquetReader;
 
 fn extract_paths(args: &TableFunctionArgs, fn_name: &str) -> Result<Vec<String>> {
     let first = args.positional.first().ok_or_else(|| {
@@ -535,321 +526,23 @@ impl TableFunction for CsvTableFunction {
     }
 }
 
-#[derive(Debug)]
-struct SequentialWriteAdapter {
-    inner: Box<dyn SequentialWriter>,
-}
-
-impl Write for SequentialWriteAdapter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.inner.write(buf).map_err(|e| io::Error::other(e.to_string()))?;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn parse_parquet_codec(options: &BTreeMap<String, Value>) -> Result<Codec> {
-    let Some(val) = options
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("compression") || k.eq_ignore_ascii_case("codec"))
-        .map(|(_, v)| v)
-    else {
-        return Ok(Codec::Snappy);
-    };
-    let Value::Varchar(name) = val else {
-        return Err(Error::invalid_input("Parquet compression option must be a string"));
-    };
-    match name.to_ascii_lowercase().as_str() {
-        "uncompressed" | "none" => Ok(Codec::Uncompressed),
-        "snappy" => Ok(Codec::Snappy),
-        "gzip" => Ok(Codec::Gzip),
-        "zstd" => Ok(Codec::Zstd),
-        "lz4" | "lz4_raw" => Ok(Codec::Lz4Raw),
-        other => Err(Error::invalid_input(format!("Unsupported Parquet compression codec: {other}"))),
-    }
-}
-
-fn parse_row_group_size(options: &BTreeMap<String, Value>) -> Result<usize> {
-    let Some(val) = options
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("row_group_size"))
-        .map(|(_, v)| v)
-    else {
-        return Ok(DEFAULT_PARQUET_ROW_GROUP_ROWS);
-    };
-    let n = match val {
-        Value::BigInt(n) if *n > 0 => usize::try_from(*n).unwrap_or(usize::MAX),
-        Value::Integer(n) if *n > 0 => usize::try_from(*n).unwrap_or(usize::MAX),
-        Value::UBigInt(n) if *n > 0 => usize::try_from(*n).unwrap_or(usize::MAX),
-        _ => {
-            return Err(Error::invalid_input("row_group_size must be a positive integer"));
-        }
-    };
-    Ok(n)
-}
-
-#[derive(Debug)]
-struct ParquetCopyWriter {
-    writer: ParquetWriter<SequentialWriteAdapter>,
-    buffered: Vec<Chunk>,
-    buffered_rows: usize,
-    row_group_size: usize,
-    total_rows: u64,
-}
-
-impl CopyWriter for ParquetCopyWriter {
-    fn write_chunk(&mut self, chunk: &Chunk) -> Result<()> {
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        self.total_rows += chunk.len() as u64;
-        self.buffered_rows += chunk.len();
-        self.buffered.push(chunk.clone());
-        if self.buffered_rows >= self.row_group_size {
-            self.writer.write_group(&self.buffered)?;
-            self.buffered.clear();
-            self.buffered_rows = 0;
-        }
-        Ok(())
-    }
-
-    fn finish(mut self: Box<Self>) -> Result<u64> {
-        if !self.buffered.is_empty() {
-            self.writer.write_group(&self.buffered)?;
-            self.buffered.clear();
-        }
-        let adapter = self.writer.finish()?;
-        adapter.inner.finish()?;
-        Ok(self.total_rows)
-    }
-}
-
-/// Built-in Parquet `COPY TO` export format.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ParquetCopyFormat;
-
-impl CopyFormat for ParquetCopyFormat {
-    fn name(&self) -> &'static str {
-        "parquet"
-    }
-
-    fn create_writer(
-        &self,
-        schema: &[Field],
-        writer: Box<dyn SequentialWriter>,
-        options: &BTreeMap<String, Value>,
-    ) -> Result<Box<dyn CopyWriter>> {
-        let codec = parse_parquet_codec(options)?;
-        let row_group_size = parse_row_group_size(options)?;
-        let pq_writer =
-            ParquetWriter::new(SequentialWriteAdapter { inner: writer }, schema, codec, "brewdb")?;
-        Ok(Box::new(ParquetCopyWriter {
-            writer: pq_writer,
-            buffered: Vec::new(),
-            buffered_rows: 0,
-            row_group_size,
-            total_rows: 0,
-        }))
-    }
-}
-
-#[derive(Debug)]
-struct CsvCopyWriter {
-    writer: Box<dyn SequentialWriter>,
-    delim: u8,
-    quote: u8,
-    nullstr: String,
-    total_rows: u64,
-    line_buf: Vec<u8>,
-}
-
-impl CsvCopyWriter {
-    fn push_field(&mut self, text: &str, force_quote: bool) {
-        let needs_quote = force_quote
-            || text
-                .as_bytes()
-                .iter()
-                .any(|&b| b == self.delim || b == self.quote || b == b'\n' || b == b'\r');
-        if !needs_quote {
-            self.line_buf.extend_from_slice(text.as_bytes());
-            return;
-        }
-        self.line_buf.push(self.quote);
-        for &b in text.as_bytes() {
-            if b == self.quote {
-                self.line_buf.push(self.quote);
-            }
-            self.line_buf.push(b);
-        }
-        self.line_buf.push(self.quote);
-    }
-}
-
-impl CopyWriter for CsvCopyWriter {
-    fn write_chunk(&mut self, chunk: &Chunk) -> Result<()> {
-        let rows = chunk.len();
-        let cols = chunk.columns().len();
-        for row in 0..rows {
-            self.line_buf.clear();
-            for col in 0..cols {
-                if col > 0 {
-                    self.line_buf.push(self.delim);
-                }
-                let val = chunk.value_at(row, col);
-                if val.is_null() {
-                    self.line_buf.extend_from_slice(self.nullstr.as_bytes());
-                } else {
-                    let as_text = match cast_value(&val, &LogicalType::Varchar, false)? {
-                        Value::Varchar(s) => s,
-                        other => other.to_string(),
-                    };
-                    let force_quote = as_text == self.nullstr;
-                    self.push_field(&as_text, force_quote);
-                }
-            }
-            self.line_buf.push(b'\n');
-            self.writer.write(&self.line_buf)?;
-        }
-        self.total_rows += rows as u64;
-        Ok(())
-    }
-
-    fn finish(self: Box<Self>) -> Result<u64> {
-        let total = self.total_rows;
-        self.writer.finish()?;
-        Ok(total)
-    }
-}
-
-fn single_byte_option(options: &BTreeMap<String, Value>, keys: &[&str], default: u8) -> Result<u8> {
-    let Some((_, val)) =
-        options.iter().find(|(k, _)| keys.iter().any(|key| k.eq_ignore_ascii_case(key)))
-    else {
-        return Ok(default);
-    };
-    let Value::Varchar(s) = val else {
-        return Err(Error::invalid_input("CSV punctuation option must be a single-byte string"));
-    };
-    match s.as_bytes() {
-        [b] => Ok(*b),
-        _ => Err(Error::invalid_input("CSV punctuation option must be exactly 1 byte")),
-    }
-}
-
-/// Built-in CSV `COPY TO` export format.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct CsvCopyFormat;
-
-impl CopyFormat for CsvCopyFormat {
-    fn name(&self) -> &'static str {
-        "csv"
-    }
-
-    fn create_writer(
-        &self,
-        schema: &[Field],
-        writer: Box<dyn SequentialWriter>,
-        options: &BTreeMap<String, Value>,
-    ) -> Result<Box<dyn CopyWriter>> {
-        let delim = single_byte_option(options, &["delim", "sep", "delimiter"], b',')?;
-        let quote = single_byte_option(options, &["quote"], b'"')?;
-        let header = options
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("header"))
-            .map(|(_, v)| match v {
-                Value::Boolean(b) => Ok(*b),
-                _ => Err(Error::invalid_input("CSV header option must be a boolean")),
-            })
-            .transpose()?
-            .unwrap_or(true);
-        let nullstr = options
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("nullstr") || k.eq_ignore_ascii_case("null"))
-            .map(|(_, v)| match v {
-                Value::Varchar(s) => Ok(s.clone()),
-                _ => Err(Error::invalid_input("CSV nullstr option must be a string")),
-            })
-            .transpose()?
-            .unwrap_or_default();
-
-        let mut csv_writer = CsvCopyWriter {
-            writer,
-            delim,
-            quote,
-            nullstr,
-            total_rows: 0,
-            line_buf: Vec::with_capacity(256),
-        };
-
-        if header && !schema.is_empty() {
-            csv_writer.line_buf.clear();
-            for (idx, field) in schema.iter().enumerate() {
-                if idx > 0 {
-                    csv_writer.line_buf.push(csv_writer.delim);
-                }
-                csv_writer.push_field(&field.name, false);
-            }
-            csv_writer.line_buf.push(b'\n');
-            csv_writer.writer.write(&csv_writer.line_buf)?;
-        }
-
-        Ok(Box::new(csv_writer))
-    }
-}
-
-/// Registry of export [`CopyFormat`] implementations.
-#[derive(Debug, Default)]
-pub struct CopyFormatRegistry {
-    formats: RwLock<BTreeMap<String, Arc<dyn CopyFormat>>>,
-}
-
-impl CopyFormatRegistry {
-    /// Creates an empty format registry.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Registers an export format under its lowercase name.
-    ///
-    /// # Panics
-    /// Panics if the registry lock is poisoned.
-    pub fn register(&self, format: Arc<dyn CopyFormat>) {
-        let mut guard = self.formats.write().expect("copy format registry lock poisoned");
-        guard.insert(format.name().to_ascii_lowercase(), format);
-    }
-
-    /// Looks up an export format case-insensitively.
-    ///
-    /// # Panics
-    /// Panics if the registry lock is poisoned.
-    #[must_use]
-    pub fn get(&self, name: &str) -> Option<Arc<dyn CopyFormat>> {
-        let guard = self.formats.read().expect("copy format registry lock poisoned");
-        guard.get(&name.to_ascii_lowercase()).cloned()
-    }
-}
-
-/// Registers built-in external format table functions and copy formats into engine registries.
-pub fn register_builtins(
-    table_functions: &TableFunctionRegistry,
-    copy_formats: &CopyFormatRegistry,
-) {
+/// Registers built-in external format table functions into the engine registry.
+pub fn register_builtins(table_functions: &TableFunctionRegistry) {
     table_functions.register(Arc::new(ParquetTableFunction));
     table_functions.register(Arc::new(CsvTableFunction));
-    copy_formats.register(Arc::new(ParquetCopyFormat));
-    copy_formats.register(Arc::new(CsvCopyFormat));
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use brew_io::RealFilesystem;
-    use brew_io::vfs::{FileSystem, IoContext, LocalFileSystem, Location};
+    use std::collections::BTreeMap;
+    use std::fs::File;
+
+    use brew_common::LogicalType;
+    use brew_vector::compress::Codec;
     use brew_vector::Vector;
+
+    use super::*;
+    use crate::parquet::Writer as ParquetWriter;
 
     fn temp_path(suffix: &str) -> std::path::PathBuf {
         let mut p = std::env::temp_dir();
@@ -863,8 +556,7 @@ mod tests {
     #[test]
     fn registers_builtin_formats() {
         let tables = TableFunctionRegistry::new();
-        let copies = CopyFormatRegistry::new();
-        register_builtins(&tables, &copies);
+        register_builtins(&tables);
         assert!(tables.get("read_parquet").is_some());
         assert!(tables.get("parquet_scan").is_some());
         assert!(tables.get("read_csv").is_some());
@@ -872,15 +564,11 @@ mod tests {
         let snapshot = tables.snapshot();
         assert!(snapshot.contains("parquet_scan"));
         assert!(snapshot.contains("read_csv_auto"));
-        assert!(copies.get("PARQUET").is_some());
-        assert!(copies.get("csv").is_some());
     }
 
     #[test]
-    fn parquet_copy_format_and_table_function_round_trip() -> Result<()> {
+    fn parquet_table_function_round_trip() -> Result<()> {
         let path = temp_path("roundtrip.parquet");
-        let loc = Location::from(path.as_path());
-        let fs = LocalFileSystem::new(Arc::new(RealFilesystem::new()));
 
         let schema = vec![
             Field::new("id", LogicalType::BigInt),
@@ -897,12 +585,10 @@ mod tests {
             )?,
         ])?;
 
-        let writer_handle = fs.open_writer(&loc, &IoContext::default())?;
-        let mut copy_writer =
-            ParquetCopyFormat.create_writer(&schema, writer_handle, &BTreeMap::new())?;
-        copy_writer.write_chunk(&chunk)?;
-        let written = copy_writer.finish()?;
-        assert_eq!(written, 3);
+        let file = File::create(&path).map_err(|e| Error::io(e.to_string()))?;
+        let mut writer = ParquetWriter::new(file, &schema, Codec::Snappy, "brewdb")?;
+        writer.write_group(&[chunk])?;
+        writer.finish()?;
 
         let args = TableFunctionArgs {
             positional: vec![Value::Varchar(path.to_string_lossy().into_owned())],
@@ -940,30 +626,10 @@ mod tests {
     }
 
     #[test]
-    fn csv_copy_format_and_table_function_round_trip() -> Result<()> {
+    fn csv_table_function_round_trip() -> Result<()> {
         let path = temp_path("roundtrip.csv");
-        let loc = Location::from(path.as_path());
-        let fs = LocalFileSystem::new(Arc::new(RealFilesystem::new()));
-
-        let schema = vec![
-            Field::new("id", LogicalType::BigInt),
-            Field::new("note", LogicalType::Varchar),
-        ];
-        let chunk = Chunk::new(vec![
-            Vector::from_values(LogicalType::BigInt, &[Value::BigInt(1), Value::BigInt(2)])?,
-            Vector::from_values(
-                LogicalType::Varchar,
-                &[Value::Varchar("hello;world".into()), Value::Varchar("ok".into())],
-            )?,
-        ])?;
-
-        let mut opts = BTreeMap::new();
-        opts.insert("delim".into(), Value::Varchar(";".into()));
-        let writer_handle = fs.open_writer(&loc, &IoContext::default())?;
-        let mut copy_writer = CsvCopyFormat.create_writer(&schema, writer_handle, &opts)?;
-        copy_writer.write_chunk(&chunk)?;
-        let written = copy_writer.finish()?;
-        assert_eq!(written, 2);
+        std::fs::write(&path, "id;note\n1;\"hello;world\"\n2;ok\n")
+            .map_err(|e| Error::io(e.to_string()))?;
 
         let mut named = BTreeMap::new();
         named.insert("delim".into(), Value::Varchar(";".into()));
