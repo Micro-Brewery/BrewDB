@@ -160,10 +160,9 @@ pub(crate) fn optimizers(plan: &Plan, index: u32, columns: Slice) -> Result<Meta
     Metadata::new("duckdb_optimizers", &optimizer_fields(), &rows, plan, index, columns)
 }
 
-/// Every installed SQL parser dialect, from the registry that validates `current_dialect`.
+/// Every installed SQL parser dialect, matching `brew_parser::dialect::DIALECTS`.
 pub(crate) fn dialects(plan: &Plan, index: u32, columns: Slice) -> Result<Metadata> {
-    let rows: Vec<Vec<Value>> =
-        brew_parser::dialect::DIALECTS.iter().map(|dialect| vec![text(dialect.name())]).collect();
+    let rows: Vec<Vec<Value>> = [vec![text("duckdb")]].into_iter().collect();
     Metadata::new("duckdb_dialects", &dialect_fields(), &rows, plan, index, columns)
 }
 

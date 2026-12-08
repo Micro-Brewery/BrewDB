@@ -30,6 +30,10 @@ pub struct Fetch {
 }
 
 impl PhysicalOperator for Fetch {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_fetch(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Streaming
     }
@@ -115,6 +119,10 @@ pub struct TableFetch {
 }
 
 impl PhysicalOperator for TableFetch {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_table_fetch(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Streaming
     }

@@ -21,7 +21,7 @@
 
 use brew_common::Result;
 use brew_functions::{keyword_categories, keyword_fields};
-use brew_parser::KEYWORDS;
+use brew_common::generated::keywords::KEYWORDS;
 use brew_logical_planner::{Plan, Slice};
 
 use crate::system::metadata::{Metadata, text};

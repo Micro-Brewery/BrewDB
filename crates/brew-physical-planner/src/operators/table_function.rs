@@ -36,6 +36,10 @@ pub struct TableFunction {
 }
 
 impl PhysicalOperator for TableFunction {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_table_function(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Source
     }
@@ -130,6 +134,10 @@ pub struct LateralFunction {
 }
 
 impl PhysicalOperator for LateralFunction {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_lateral_function(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Streaming
     }

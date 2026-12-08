@@ -28,6 +28,10 @@ pub struct Aggregate {
 }
 
 impl PhysicalOperator for Aggregate {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_aggregate(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Breaker
     }
@@ -103,6 +107,10 @@ pub struct Consistent {
 }
 
 impl PhysicalOperator for Consistent {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_consistent(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Source
     }

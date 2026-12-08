@@ -21,6 +21,10 @@ pub struct Project {
     pub provided: Properties,
 }
 impl PhysicalOperator for Project {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_project(self);
+    }
+
     fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
         Ok(crate::ExecutionCapabilities::STREAM)
     }

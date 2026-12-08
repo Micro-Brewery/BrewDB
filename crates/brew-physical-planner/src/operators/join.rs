@@ -43,6 +43,10 @@ pub struct Join {
 }
 
 impl PhysicalOperator for Join {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_join(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::MultiInput
     }
@@ -121,6 +125,10 @@ pub struct CrossProduct {
 }
 
 impl PhysicalOperator for CrossProduct {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_cross_product(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::MultiInput
     }
@@ -202,6 +210,10 @@ pub struct LinkJoin {
 }
 
 impl PhysicalOperator for LinkJoin {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_link_join(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::MultiInput
     }
@@ -287,6 +299,10 @@ pub struct DependentJoin {
 }
 
 impl PhysicalOperator for DependentJoin {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_dependent_join(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::MultiInput
     }

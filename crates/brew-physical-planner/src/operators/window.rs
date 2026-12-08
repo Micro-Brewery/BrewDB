@@ -33,6 +33,10 @@ pub struct Window {
 }
 
 impl PhysicalOperator for Window {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_window(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Breaker
     }

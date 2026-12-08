@@ -25,6 +25,10 @@ pub struct Filter {
 }
 
 impl PhysicalOperator for Filter {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_filter(self);
+    }
+
     fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
         Ok(if self.mode == FilterMode::Scan {
             crate::ExecutionCapabilities::PASS_THROUGH

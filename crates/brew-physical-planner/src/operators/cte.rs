@@ -25,6 +25,10 @@ pub struct MaterializedCte {
 }
 
 impl PhysicalOperator for MaterializedCte {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_materialized_cte(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::MultiInput
     }
@@ -104,6 +108,10 @@ pub struct CteScan {
 }
 
 impl PhysicalOperator for CteScan {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_cte_scan(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Source
     }
@@ -190,6 +198,10 @@ pub struct RecursiveCte {
 }
 
 impl PhysicalOperator for RecursiveCte {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_recursive_cte(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::MultiInput
     }

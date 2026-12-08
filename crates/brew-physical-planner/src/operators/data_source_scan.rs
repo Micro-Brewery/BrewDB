@@ -53,6 +53,10 @@ impl DataSourceScan {
 }
 
 impl PhysicalOperator for DataSourceScan {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_data_source_scan(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Source
     }

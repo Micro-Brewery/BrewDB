@@ -24,6 +24,10 @@ pub struct Distinct {
 }
 
 impl PhysicalOperator for Distinct {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_distinct(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Breaker
     }

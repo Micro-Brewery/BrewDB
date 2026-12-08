@@ -30,6 +30,10 @@ pub struct Scan {
 }
 
 impl PhysicalOperator for Scan {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_scan(self);
+    }
+
     fn execution_capabilities(&self) -> Result<ExecutionCapabilities> {
         Ok(ExecutionCapabilities::SOURCE)
     }

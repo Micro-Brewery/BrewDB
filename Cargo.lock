@@ -140,8 +140,6 @@ dependencies = [
  "brew-functions",
  "brew-io",
  "brew-logical-planner",
- "brew-parser",
- "brew-parser-duckdb",
  "brew-physical-planner",
  "brew-pipeline",
  "brew-storage",
