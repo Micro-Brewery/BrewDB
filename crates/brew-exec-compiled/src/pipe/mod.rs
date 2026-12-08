@@ -28,7 +28,7 @@
 use std::fmt;
 
 use brew_common::Value;
-use brew_logical_planner::NodeRef;
+use brew_physical_planner::{NodeRef, TableReference};
 use crate::plan::{Aggregate, BuildSide, Column, Expr, JoinType, Key, Kind, Rel, Runs};
 
 pub use crate::ir::status::Status;
@@ -41,6 +41,8 @@ pub enum Source {
     Scan {
         /// The node in the original plan.
         node: NodeRef,
+        /// Structured catalog/schema/table identifier.
+        table_ref: TableReference,
         /// The table, for messages.
         table: String,
         /// The columns.
@@ -329,6 +331,8 @@ pub enum Stage {
         input: usize,
         /// The `TableFetch` node in the plan.
         node: NodeRef,
+        /// Structured catalog/schema/table identifier.
+        table_ref: TableReference,
         /// The ordinal, over the stage's columns.
         row: Expr,
         /// The output columns.
@@ -492,8 +496,9 @@ impl Graph {
 
     fn open(&mut self, rel: &Rel) -> Open {
         match rel {
-            Rel::Scan { node, table, columns } => Open::over(Source::Scan {
+            Rel::Scan { node, table_ref, table, columns } => Open::over(Source::Scan {
                 node: *node,
+                table_ref: table_ref.clone(),
                 table: table.clone(),
                 columns: columns.clone(),
             }),
@@ -634,12 +639,13 @@ impl Graph {
                 }
                 open
             }
-            Rel::Fetch { input, node, row, columns } => {
+            Rel::Fetch { input, node, table_ref, row, columns } => {
                 let open = self.open(input);
                 let input = self.close(open);
                 self.push(Stage::Fetch {
                     input,
                     node: *node,
+                    table_ref: table_ref.clone(),
                     row: row.clone(),
                     columns: columns.clone(),
                 })

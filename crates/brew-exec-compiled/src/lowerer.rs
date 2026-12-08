@@ -10,9 +10,8 @@
 use std::fmt;
 use std::sync::Arc;
 
-use brew_catalog::Catalog;
 use brew_common::Cancel;
-use brew_logical_planner::Plan;
+use brew_expr::ExprAccess;
 use brew_physical_planner::PhysicalPlan;
 use brew_pipeline::{ExecutableSink, MetaPipeline};
 
@@ -100,14 +99,13 @@ impl CompiledLowerer {
     /// by the compiled backend, signaling clean fallback to `brew-exec-vectorized`.
     pub fn compile(
         &self,
-        plan: &Plan,
         physical: &PhysicalPlan,
-        catalog: Option<&Catalog>,
+        expressions: &dyn ExprAccess,
         host: Option<&dyn CompiledHost>,
         cancel: &Cancel,
     ) -> Result<Compiled, CompileRefusal> {
         let options = Options { tier: self.tier.into(), ..Options::default() };
-        compile_physical(plan, physical, catalog, host, cancel, options).map_err(Into::into)
+        compile_physical(physical, expressions, host, cancel, options).map_err(Into::into)
     }
 
     /// Attempts to lower a standalone [`PhysicalPlan`] into a [`MetaPipeline`] ending at
@@ -260,7 +258,7 @@ mod tests {
         let cancel = Cancel::new();
         let lowerer = CompiledLowerer::new(CompileTier::Interp);
         let compiled =
-            lowerer.compile(&logical, &physical, None, None, &cancel).expect("compiled");
+            lowerer.compile(&physical, &logical, None, &cancel).expect("compiled");
         let explained = compiled.explain();
         assert!(explained.contains("pipeline"), "{explained}");
         assert!(!compiled.query().module.funcs.is_empty());
@@ -276,7 +274,7 @@ mod tests {
         let cancel = Cancel::new();
         let lowerer = CompiledLowerer::new(CompileTier::Interp);
         let refusal = lowerer
-            .compile(&logical, &physical, None, None, &cancel)
+            .compile(&physical, &logical, None, &cancel)
             .expect_err("unsupported operator refused");
         assert_eq!(refusal.what, "Distinct");
     }

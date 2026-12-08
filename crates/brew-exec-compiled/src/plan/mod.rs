@@ -14,20 +14,15 @@
 
 use std::fmt;
 
-pub use brew_logical_planner::BuildSide;
+pub use brew_physical_planner::BuildSide;
 
 use brew_common::{Field, LogicalType, PhysicalType, Value};
 use brew_expr::{
-    AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, ConjunctionExpr,
-    ConstantExpr, ExprAccess, Expression, FunctionExpr, InputExpr, LambdaExpr, LambdaParamExpr,
-    WindowExpr,
+    AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr,
+    CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprAccess, ExprRef, Expression,
+    FunctionExpr, InputExpr, LambdaExpr, LambdaParamExpr, Slice, WindowExpr,
 };
-use brew_logical_planner::{
-    Bound, ColumnBinding, CompareOp, ConjunctionOp, ExprRef, JoinKind, NodeRef, Plan,
-};
-use brew_physical_planner::{
-    self as physical, PhysicalPlan, SourceBinding, SourceId, SourceResolver, TableReference,
-};
+use brew_physical_planner::{self as physical, Bound, JoinKind, NodeRef, PhysicalPlan, TableReference};
 
 /// Why the compiled engine will not run a query.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,6 +225,8 @@ pub enum Rel {
     Scan {
         /// The `Get` node in the plan.
         node: NodeRef,
+        /// Structured catalog/schema/table identifier.
+        table_ref: TableReference,
         /// The table, for messages.
         table: String,
         /// The columns the scan produces.
@@ -304,6 +301,8 @@ pub enum Rel {
         input: Box<Rel>,
         /// The `TableFetch` node in the plan.
         node: NodeRef,
+        /// Structured catalog/schema/table identifier for the fetched table.
+        table_ref: TableReference,
         /// The ordinal, over the input.
         row: Expr,
         /// The output columns.
@@ -441,31 +440,32 @@ pub fn supported(ty: &LogicalType) -> bool {
 /// The aggregates the generator has an accumulator for.
 pub const AGGREGATES: &[&str] = &["count_star", "count", "sum", "avg", "min", "max", "any_value"];
 
-/// Identity source resolver used when compiling without catalog-specific column remapping.
+/// Identity source resolver used by unit tests lowering logical plans directly.
+#[cfg(test)]
 struct IdentitySources;
 
-impl SourceResolver for IdentitySources {
+#[cfg(test)]
+impl brew_physical_planner::SourceResolver for IdentitySources {
     fn resolve(
         &mut self,
         _name: &TableReference,
         fields: &[Field],
-    ) -> brew_common::Result<SourceBinding> {
-        Ok(SourceBinding { source: SourceId(0), columns: (0..fields.len()).map(Some).collect() })
+    ) -> brew_common::Result<brew_physical_planner::SourceBinding> {
+        Ok(brew_physical_planner::SourceBinding {
+            source: brew_physical_planner::SourceId(0),
+            columns: (0..fields.len()).map(Some).collect(),
+        })
     }
 }
 
-/// Lowers the optimized plan by first planning it through [`brew_physical_planner`], or says why
-/// the compiled engine declines it.
-///
-/// # Errors
-///
-/// A [`Refusal`] naming the first thing the compiled engine does not run.
-pub fn lower(plan: &Plan) -> Result<Rel> {
+/// Lowers an optimized logical plan in unit tests by planning it through `brew_physical_planner`.
+#[cfg(test)]
+pub(crate) fn lower(plan: &brew_logical_planner::Plan) -> Result<Rel> {
     let physical =
         brew_physical_planner::plan_physical(plan, plan.root(), &mut IdentitySources).map_err(
             |err| Refusal::new(plan.node(plan.root()).keyword(), err.message().to_owned()),
         )?;
-    lower_physical(plan, &physical)
+    lower_physical(&physical, plan)
 }
 
 /// Lowers a validated [`PhysicalPlan`] into the compiled engine's [`Rel`] tree, or refuses it.
@@ -474,19 +474,19 @@ pub fn lower(plan: &Plan) -> Result<Rel> {
 ///
 /// A [`Refusal`] naming the first physical operator, type, or expression the compiled engine does
 /// not run.
-pub fn lower_physical(plan: &Plan, physical: &PhysicalPlan) -> Result<Rel> {
+pub fn lower_physical(physical: &PhysicalPlan, expressions: &dyn ExprAccess) -> Result<Rel> {
     let root = physical
         .operators()
         .len()
         .checked_sub(1)
         .ok_or_else(|| Refusal::new("PhysicalPlan", "physical plan has no root operator"))?;
-    let mut l = Lower { plan, physical };
+    let mut l = Lower { expressions, physical };
     let (rel, _) = l.node(root)?;
     Ok(rel)
 }
 
 struct Lower<'a> {
-    plan: &'a Plan,
+    expressions: &'a dyn ExprAccess,
     physical: &'a PhysicalPlan,
 }
 
@@ -498,9 +498,9 @@ fn numbered(index: u32, n: usize) -> Bindings {
 }
 
 impl Lower<'_> {
-    fn fields(&self, slice: brew_logical_planner::Slice) -> Result<Vec<Column>> {
-        let mut out = Vec::new();
-        for f in self.plan.field_list(slice) {
+    fn schema_columns(fields: &[Field]) -> Result<Vec<Column>> {
+        let mut out = Vec::with_capacity(fields.len());
+        for f in fields {
             check_type(&f.ty)?;
             out.push(Column { name: f.name.clone(), ty: f.ty.clone() });
         }
@@ -508,7 +508,7 @@ impl Lower<'_> {
     }
 
     fn node(&mut self, at: usize) -> Result<(Rel, Bindings)> {
-        let plan = self.plan;
+        let expressions = self.expressions;
         let operator = &self.physical.operators()[at];
         let logical_ref = operator.logical;
         let node = operator.node.as_ref();
@@ -520,44 +520,50 @@ impl Lower<'_> {
                     "external DataSource scans execute on the vectorized backend",
                 ));
             };
-            let mut columns = Vec::with_capacity(scan.output.fields().len());
-            for f in scan.output.fields() {
-                check_type(&f.ty)?;
-                columns.push(Column { name: f.name.clone(), ty: f.ty.clone() });
-            }
+            let columns = Self::schema_columns(scan.output.fields())?;
             let bindings = numbered(scan.index, columns.len());
             let table = format!("{}.{}.{}", table_ref.catalog, table_ref.schema, table_ref.table);
-            Ok((Rel::Scan { node: logical_ref, table, columns }, bindings))
+            Ok((
+                Rel::Scan { node: logical_ref, table_ref: table_ref.clone(), table, columns },
+                bindings,
+            ))
         } else if node.downcast_ref::<physical::Dummy>().is_some() {
             Ok((Rel::Values { rows: vec![Vec::new()], columns: Vec::new() }, Vec::new()))
         } else if let Some(values) = node.downcast_ref::<physical::Values>() {
-            let columns = self.fields(values.columns)?;
+            let columns = Self::schema_columns(values.output.fields())?;
+            let width = columns.len();
             let mut out = Vec::new();
-            for row in plan.row_list(values.rows) {
-                let mut row_values = Vec::new();
-                for e in plan.expr_list(*row) {
-                    match plan.expr_as::<ConstantExpr>(*e) {
-                        Some(&ConstantExpr { value: v }) => row_values.push(plan.value(v).clone()),
-                        None => {
-                            return Err(Refusal::new(
-                                "Values",
-                                "a row holds an expression rather than a constant",
-                            ));
+            if width == 0 {
+                out.resize_with(values.rows.len as usize, Vec::new);
+            } else {
+                for row in values.exprs.chunks(width) {
+                    let mut row_values = Vec::with_capacity(width);
+                    for &e in row {
+                        match expressions.expression(e).downcast_ref::<ConstantExpr>() {
+                            Some(&ConstantExpr { value: v }) => {
+                                row_values.push(expressions.value(v).clone())
+                            }
+                            None => {
+                                return Err(Refusal::new(
+                                    "Values",
+                                    "a row holds an expression rather than a constant",
+                                ));
+                            }
                         }
                     }
+                    out.push(row_values);
                 }
-                out.push(row_values);
             }
             let bindings = numbered(values.index, columns.len());
             Ok((Rel::Values { rows: out, columns }, bindings))
         } else if let Some(filter) = node.downcast_ref::<physical::Filter>() {
             let (input, bindings) = self.node(filter.input)?;
-            let view = filter.bindings.expressions(plan);
+            let view = filter.bindings.expressions(expressions);
             let predicate = self.expr_in(&view, filter.predicate, &bindings)?;
             Ok((Rel::Filter { input: Box::new(input), predicate }, bindings))
         } else if let Some(project) = node.downcast_ref::<physical::Project>() {
             let (input, bindings) = self.node(project.input)?;
-            let view = project.bindings.expressions(plan);
+            let view = project.bindings.expressions(expressions);
             let mut out = Vec::with_capacity(project.exprs.len());
             let mut columns = Vec::with_capacity(project.exprs.len());
             for (e, field) in project.exprs.iter().zip(project.output.fields()) {
@@ -571,7 +577,7 @@ impl Lower<'_> {
             let (input, bindings) = self.node(agg.input)?;
             let mut columns = Vec::new();
             let mut gs = Vec::new();
-            for (i, g) in plan.expr_list(agg.groups).iter().enumerate() {
+            for (i, g) in expressions.expr_list(agg.groups).iter().enumerate() {
                 let g = self.expr(*g, &bindings)?;
                 let name = match g.kind {
                     Kind::Column(c) => input.columns()[c].name.clone(),
@@ -581,15 +587,15 @@ impl Lower<'_> {
                 gs.push(g);
             }
             let mut aggs = Vec::new();
-            for a in plan.expr_list(agg.aggregates) {
+            for a in expressions.expr_list(agg.aggregates) {
                 let item = self.aggregate(*a, &bindings)?;
                 columns.push(Column { name: format!("{}()", item.name), ty: item.ty.clone() });
                 aggs.push(item);
             }
             let bindings = numbered(agg.index, columns.len());
-            let runs = plan
-                .clustered(agg.index)
-                .then(|| if plan.grouped(agg.index) { Runs::Grouped } else { Runs::Ascending });
+            let runs = agg
+                .clustered
+                .then(|| if agg.grouped { Runs::Grouped } else { Runs::Ascending });
             let rel = Rel::Aggregate {
                 input: Box::new(input),
                 groups: gs,
@@ -624,11 +630,19 @@ impl Lower<'_> {
             let (input, bindings) = self.node(limit.input)?;
             Ok((Rel::Limit { input: Box::new(input), count, offset }, bindings))
         } else if let Some(fetch) = node.downcast_ref::<physical::TableFetch>() {
-            let columns = self.fields(fetch.columns)?;
+            let columns = Self::schema_columns(fetch.output.fields())?;
             let (input, bindings) = self.node(fetch.input)?;
             let row = self.expr(fetch.row, &bindings)?;
             let bindings = numbered(fetch.index, columns.len());
-            Ok((Rel::Fetch { input: Box::new(input), node: logical_ref, row, columns }, bindings))
+            let table_ref = TableReference {
+                catalog: expressions.string(fetch.catalog).to_owned(),
+                schema: expressions.string(fetch.schema).to_owned(),
+                table: expressions.string(fetch.table).to_owned(),
+            };
+            Ok((
+                Rel::Fetch { input: Box::new(input), node: logical_ref, table_ref, row, columns },
+                bindings,
+            ))
         } else if let Some(join) = node.downcast_ref::<physical::Join>() {
             let kind = match join.kind {
                 JoinKind::Inner => JoinType::Inner,
@@ -645,7 +659,7 @@ impl Lower<'_> {
             let (right, rb) = self.node(join.inputs[1])?;
             let both: Bindings = lb.iter().chain(&rb).copied().collect();
             let mut conjuncts = Vec::new();
-            for c in plan.expr_list(join.conditions) {
+            for c in expressions.expr_list(join.conditions) {
                 flatten(self.expr(*c, &both)?, &mut conjuncts);
             }
             let (keys, residual) = split(conjuncts, lb.len(), right.columns())?;
@@ -672,9 +686,9 @@ impl Lower<'_> {
         }
     }
 
-    fn keys(&self, keys: brew_logical_planner::Slice, bindings: &[ColumnBinding]) -> Result<Vec<Key>> {
+    fn keys(&self, keys: Slice, bindings: &[ColumnBinding]) -> Result<Vec<Key>> {
         let mut out = Vec::new();
-        for k in self.plan.sort_key_list(keys) {
+        for k in self.expressions.sort_key_list(keys) {
             out.push(Key {
                 expr: self.expr(k.expr, bindings)?,
                 descending: k.descending,
@@ -685,17 +699,17 @@ impl Lower<'_> {
     }
 
     fn aggregate(&self, at: ExprRef, bindings: &[ColumnBinding]) -> Result<Aggregate> {
-        let plan = self.plan;
+        let expressions = self.expressions;
         let Some(&AggregateExpr { name, args, distinct, filter }) =
-            plan.expr_as::<AggregateExpr>(at)
+            expressions.expression(at).downcast_ref::<AggregateExpr>()
         else {
             return Err(Refusal::new(
                 "Aggregate",
                 "an aggregate list holds something that is not an aggregate",
             ));
         };
-        let name = plan.string(name).to_owned();
-        let ty = plan.expr_type(at).clone();
+        let name = expressions.string(name).to_owned();
+        let ty = expressions.expr_type(at).clone();
         check_type(&ty)?;
         if !AGGREGATES.contains(&name.as_str()) {
             return Err(Refusal::new(
@@ -703,7 +717,7 @@ impl Lower<'_> {
                 "the generator has no accumulator for it",
             ));
         }
-        let args = plan
+        let args = expressions
             .expr_list(args)
             .iter()
             .map(|a| self.expr(*a, bindings))
@@ -724,7 +738,7 @@ impl Lower<'_> {
     }
 
     fn expr(&self, at: ExprRef, bindings: &[ColumnBinding]) -> Result<Expr> {
-        self.expr_in(self.plan, at, bindings)
+        self.expr_in(self.expressions, at, bindings)
     }
 
     fn expr_in(
@@ -742,7 +756,7 @@ impl Lower<'_> {
             out: Option<Result<Kind>>,
         }
         impl LowerExprVisitor<'_> {
-            fn list(&self, s: brew_logical_planner::Slice) -> Result<Vec<Expr>> {
+            fn list(&self, s: Slice) -> Result<Vec<Expr>> {
                 self.view
                     .expr_list(s)
                     .iter()
@@ -944,6 +958,7 @@ fn split(conjuncts: Vec<Expr>, left: usize, right: &[Column]) -> Result<(Vec<Key
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brew_logical_planner::Plan;
 
     fn lowered(text: &str) -> Result<Rel> {
         let plan = Plan::parse(text).expect("the test plan parses");

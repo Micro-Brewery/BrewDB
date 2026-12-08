@@ -6,14 +6,13 @@
 //! same way: each key is a cell with a null byte after it, and each accumulator is finished into a
 //! cell by the rule its [`AccOp`] names.
 
-use brew_logical_planner as logical;
 use std::cmp::{Ordering, Reverse};
 
-use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Error, LogicalType, PhysicalType, Result, Value};
 use brew_functions::common::compare::order;
-use brew_logical_planner::{NodeRef, Plan};
+use brew_physical_planner::TableReference;
 use crate::codegen::{AccOp, Grouping, qir_type};
+use crate::driver::host::CompiledHost;
 use crate::ir::eval::pow10;
 use crate::plan::{Column, Key, Kind};
 use crate::rt::join::JoinLayout;
@@ -737,32 +736,17 @@ fn float_order(l: f64, r: f64) -> Ordering {
 
 /// The table rows named by column `ordinal` of `chunks`, read back in the order they are named.
 ///
-/// This is `brew_exec_vectorized`'s `TableFetch` over rows the compiled engine produced: the ordinals are read
+/// Late-materialization table fetch over rows the compiled engine produced: the ordinals are read
 /// in file order, each once, and then put back into the order the stage before gave them.
 pub(crate) fn fetch(
     chunks: Vec<Chunk>,
-    plan: &Plan,
-    node: NodeRef,
+    table_ref: &TableReference,
+    columns: &[Column],
     ordinal: usize,
-    catalog: &Catalog,
+    host: &dyn CompiledHost,
 ) -> Result<Vec<Chunk>> {
-    let Some(logical::TableFetch { catalog: c, schema, table, columns, .. }) =
-        (plan.node(node)).downcast_ref::<logical::TableFetch>().copied()
-    else {
-        return Err(Error::internal("a fetch stage that names no TableFetch"));
-    };
-    let name = QualifiedName::new(plan.string(c), plan.string(schema), plan.string(table));
-    let table = catalog.table(&name)?;
-    let fields = plan.field_list(columns);
-    let positions = fields
-        .iter()
-        .map(|f| {
-            table
-                .column_index(&f.name)
-                .ok_or_else(|| Error::internal(format!("{name} has no column {}", f.name)))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let types: Vec<LogicalType> = fields.iter().map(|f| f.ty.clone()).collect();
+    let specs: Vec<(&str, LogicalType)> =
+        columns.iter().map(|c| (c.name.as_str(), c.ty.clone())).collect();
     let mut out = Vec::with_capacity(chunks.len());
     for chunk in chunks {
         let count = chunk.len();
@@ -788,7 +772,7 @@ pub(crate) fn fetch(
             }
             taken[at] = u32::try_from(rows.len() - 1).unwrap_or(u32::MAX);
         }
-        let fetched = table.rows().rows_at(&types, &positions, &rows)?;
+        let fetched = host.fetch_rows(table_ref, &specs, &rows)?;
         let mut vectors = Vec::with_capacity(fetched.width());
         for at in 0..fetched.width() {
             vectors.push(fetched.column(at)?.gather(&taken)?);

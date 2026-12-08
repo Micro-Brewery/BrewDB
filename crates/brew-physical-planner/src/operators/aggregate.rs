@@ -25,6 +25,10 @@ pub struct Aggregate {
     pub output: Schema,
     /// Properties inherited from child.
     pub provided: Properties,
+    /// Whether the single grouping key arrives in contiguous runs (from `aggregate_cluster`).
+    pub clustered: bool,
+    /// When `clustered` is true, whether runs are grouped (arbitrary key order) rather than ascending.
+    pub grouped: bool,
 }
 
 impl PhysicalOperator for Aggregate {

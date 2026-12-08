@@ -20,6 +20,7 @@ brew-parser.workspace = true
 brew-parser-duckdb.workspace = true
 brew-parser-pg.workspace = true
 brew-logical-planner.workspace = true
+brew-physical-planner.workspace = true
 brew-exec-vectorized.workspace = true
 brew-exec-compiled.workspace = true
 brew-pipeline.workspace = true

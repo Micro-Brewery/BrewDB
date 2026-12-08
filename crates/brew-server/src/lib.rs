@@ -28,4 +28,4 @@ pub mod x509;
 pub use config::Config;
 pub use protocol::{ConnectionInfo, ConnectionStream, ProtocolContext, ProtocolHandler, ServerHost};
 pub use roles::os_user;
-pub use server::{Init, Server, Shutdown, init};
+pub use server::{CancelSecret, Init, Server, Shutdown, init};

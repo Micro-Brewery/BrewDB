@@ -102,6 +102,7 @@ dependencies = [
  "brew-parser",
  "brew-parser-duckdb",
  "brew-parser-pg",
+ "brew-physical-planner",
  "brew-pipeline",
  "brew-storage",
  "brew-storage-native",
@@ -113,7 +114,6 @@ dependencies = [
 name = "brew-exec-compiled"
 version = "0.10.16"
 dependencies = [
- "brew-catalog",
  "brew-common",
  "brew-expr",
  "brew-functions",
@@ -290,7 +290,6 @@ dependencies = [
  "aws-lc-rs",
  "brew",
  "brew-common",
- "brew-pgwire",
  "libc",
  "ring",
  "rustls",

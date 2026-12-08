@@ -16,12 +16,35 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use brew_pgtypes::UNIX_TO_POSTGRES_USECS;
 use brew_pgwire::{
-    Exchange, Level, MD5_WARNING, MD5_WARNING_DETAIL, Mode, PasswordType, ProtocolError,
+    Crypto, Exchange, Level, MD5_WARNING, MD5_WARNING_DETAIL, Mode, PasswordType, ProtocolError,
     SCRAM_ITERATIONS, SCRAM_NONCE_LEN, Scram, password_message, split, verify_md5, verify_password,
 };
 
 use super::{Filled, Input, Start, Wire, terminated};
-use brew_server::crypto::Provider;
+use brew_server::crypto::Provider as ServerCrypto;
+
+/// PostgreSQL wire [`Crypto`] adapter combining `brew-server`'s TLS-backed SHA-256/HMAC/PBKDF2
+/// provider with `brew-pgwire`'s MD5 implementation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PgCrypto;
+
+impl Crypto for PgCrypto {
+    fn sha256(&self, parts: &[&[u8]]) -> [u8; 32] {
+        ServerCrypto.sha256(parts)
+    }
+
+    fn hmac_sha256(&self, key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+        ServerCrypto.hmac_sha256(key, parts)
+    }
+
+    fn pbkdf2_sha256(&self, password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+        ServerCrypto.pbkdf2_sha256(password, salt, iterations)
+    }
+
+    fn md5(&self, parts: &[&[u8]]) -> [u8; 16] {
+        brew_pgwire::md5(parts)
+    }
+}
 use brew_server::hba::{Client, ClientCert, ClientName, HbaLine, Method, system_user_name};
 use brew_server::poll;
 use brew_server::roles::Catalog;
@@ -262,7 +285,7 @@ impl Run<'_> {
             Ok(secret) => secret,
             Err(detail) => return Ok(Step::Failed(Some(detail))),
         };
-        if verify_password(&Provider, user.as_bytes(), secret.as_bytes(), &password) {
+        if verify_password(&PgCrypto, user.as_bytes(), secret.as_bytes(), &password) {
             if PasswordType::of(secret.as_bytes()) == PasswordType::Md5 {
                 notices.push(Notice::md5());
             }
@@ -299,7 +322,7 @@ impl Run<'_> {
             let Some(response) = self.password_message()? else {
                 return Ok(Step::Ended);
             };
-            if verify_md5(&Provider, secret.as_bytes(), &response, salt) {
+            if verify_md5(&PgCrypto, secret.as_bytes(), &response, salt) {
                 notices.push(Notice::md5());
                 return Ok(Step::Ok);
             }
@@ -313,7 +336,7 @@ impl Run<'_> {
             return Ok(Step::Ended);
         };
         let secret = Scram::secret_for(
-            &Provider,
+            &PgCrypto,
             user.as_bytes(),
             secret.map(str::as_bytes),
             &self.shared.mock_nonce,
@@ -323,7 +346,7 @@ impl Run<'_> {
         let hash = tls.as_ref().map(|tls| tls.hash.as_slice()).filter(|_| ssl);
         let nonce = poll::random::<SCRAM_NONCE_LEN>();
         let (mut scram, mut exchange) =
-            match Scram::start(&Provider, &body, hash, secret, nonce, &mut self.wire.out) {
+            match Scram::start(&PgCrypto, &body, hash, secret, nonce, &mut self.wire.out) {
                 Ok(started) => started,
                 Err(error) => {
                     self.error(&error)?;
@@ -340,7 +363,7 @@ impl Run<'_> {
             let Some(body) = self.read(Mode::Sasl)? else {
                 return Ok(Step::Ended);
             };
-            exchange = match scram.next(&Provider, &body, &mut self.wire.out) {
+            exchange = match scram.next(&PgCrypto, &body, &mut self.wire.out) {
                 Ok(exchange) => exchange,
                 Err(error) => {
                     self.error(&error)?;

@@ -24,6 +24,7 @@ mod physical_plan_tests;
 #[path = "../tests/physical_planner.rs"]
 mod physical_planner_tests;
 
+pub use brew_logical_planner::{Bound, BuildSide, JoinKind, NodeRef};
 pub use expr::{
     InputBindings, InputExpressions, Prepared, Scratch, evaluate, evaluate_all,
     evaluate_all_in_time_zone, written,

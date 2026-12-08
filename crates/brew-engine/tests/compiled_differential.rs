@@ -283,13 +283,13 @@ fn answer(text: &str, options: Options) -> Result<Answer> {
     let pool = Pool::default();
     // The rows are read even where the table's statistics answer, so it is the code that is tested.
     let options = Options { rows: true, ..options };
-    let compiled = compile_over(&plan, Some(&catalog), Some(brew_engine::compiled_host()), &cancel, options)
+    let compiled = brew_engine::compile_plan(&plan, Some(&catalog), &cancel, options)
         .expect("the compiled engine takes it");
     let memory = Memory::unlimited();
     let seams = brew_common::seam::Settings::new();
     let session = Session::new();
+    let host = brew_engine::compiled_host(&plan, &catalog);
     let under = Under {
-        catalog: &catalog,
         execution: brew_pipeline::Execution {
             query_id: 1,
             cancel: &cancel,
@@ -297,9 +297,9 @@ fn answer(text: &str, options: Options) -> Result<Answer> {
             session: &session,
         },
         seams: &seams,
-        host: brew_engine::compiled_host(),
+        host: &host,
     };
-    let answer = compiled.run(&plan, under)?;
+    let answer = compiled.run(under)?;
     // A named tier compiles every function that ran, and `auto` leaves the small ones on
     // `interp`. The version of a body for morsels with no NULL is compiled only when one comes.
     let report = &answer.report;
@@ -347,7 +347,8 @@ fn a_named_tier_compiles_a_pipeline_when_it_starts_and_not_before() {
     for tier in [Tier::Clif, Tier::Direct].into_iter().filter(|t| t.built()) {
         let plan = Plan::parse(SCAN).expect("a well formed plan");
         let options = Options { tier, ..Options::default() };
-        let compiled = compile_with(&plan, &Cancel::new(), options).expect("it is taken");
+        let compiled =
+            brew_engine::compile_plan(&plan, None, &Cancel::new(), options).expect("it is taken");
         assert_eq!(compiled.report().native, 0, "{tier}");
         let answer = answer(SCAN, options).expect("the scan runs");
         assert_eq!((answer.report.small, answer.report.native), (0, 1), "{tier}");
@@ -374,8 +375,8 @@ fn a_guard_that_fails_in_a_body_sends_the_morsel_back_and_is_given_up_after_thre
     let cancel = Cancel::new();
     let (pool, memory, seams, session) =
         (Pool::default(), Memory::unlimited(), brew_common::seam::Settings::new(), Session::new());
+    let host = brew_engine::compiled_host(&plan, &catalog);
     let under = Under {
-        catalog: &catalog,
         execution: brew_pipeline::Execution {
             query_id: 1,
             cancel: &cancel,
@@ -383,11 +384,11 @@ fn a_guard_that_fails_in_a_body_sends_the_morsel_back_and_is_given_up_after_thre
             session: &session,
         },
         seams: &seams,
-        host: brew_engine::compiled_host(),
+        host: &host,
     };
     for tier in [Tier::Interp, Tier::Clif, Tier::Direct].into_iter().filter(|t| t.built()) {
         let options = Options { tier, fresh: true, ..Options::default() };
-        let mut compiled = compile_with(&plan, &cancel, options).expect("it is taken");
+        let mut compiled = brew_engine::compile_plan(&plan, None, &cancel, options).expect("it is taken");
         let body = compiled.query().bodies[0].as_ref().expect("a pipeline");
         let nonull = body.nonull.clone().expect("a version with no NULL");
         let module = &compiled.query().module;
@@ -400,7 +401,7 @@ fn a_guard_that_fails_in_a_body_sends_the_morsel_back_and_is_given_up_after_thre
             format!("{}  guard false, !G{site}\n{}", &printed[..entry], &printed[entry..]);
         let parsed = ir::parse(&changed).expect("the changed module parses");
         compiled.replace_module(parsed, options);
-        let answer = compiled.run(&plan, under).expect("the projection runs");
+        let answer = compiled.run(under).expect("the projection runs");
         assert_eq!(rows(&answer.chunks), first, "{tier}");
         let report = &answer.report;
         assert_eq!((report.deopts, report.nonull), (3, 0), "{tier}: {report}");
@@ -693,7 +694,7 @@ fn arithmetic_the_statistics_bound_has_no_overflow_check_in_the_version_with_no_
     same(&text, false);
     let catalog = catalog();
     let plan = Plan::parse(&text).expect("a well formed plan");
-    let compiled = compile_over(&plan, Some(&catalog), Some(brew_engine::compiled_host()), &Cancel::new(), Options::default())
+    let compiled = brew_engine::compile_plan(&plan, Some(&catalog), &Cancel::new(), Options::default())
         .expect("it is taken");
     let body = compiled.query().bodies[0].as_ref().expect("a pipeline");
     let mut ranged: Vec<usize> = body.ranged.iter().map(|&(c, _)| c).collect();
@@ -706,7 +707,7 @@ fn arithmetic_the_statistics_bound_has_no_overflow_check_in_the_version_with_no_
     let version = &version[..version[1..].find("func @").map_or(version.len(), |n| n + 1)];
     assert!(!version.contains(".t "), "{version}");
     // Without the statistics the same version checks every step.
-    let compiled = compile_with(&plan, &Cancel::new(), Options::default()).expect("it is taken");
+    let compiled = brew_engine::compile_plan(&plan, None, &Cancel::new(), Options::default()).expect("it is taken");
     let body = compiled.query().bodies[0].as_ref().expect("a pipeline");
     assert!(body.ranged.is_empty());
     assert!(ir::print::print(&compiled.query().module).contains("smul.t"));
@@ -725,7 +726,7 @@ fn a_morsel_past_the_ranges_the_code_was_made_for_runs_the_version_that_checks()
     let cancel = Cancel::new();
     for tier in [Tier::Interp, Tier::Clif, Tier::Direct].into_iter().filter(|t| t.built()) {
         let options = Options { tier, rows: true, fresh: true, ..Options::default() };
-        let compiled = compile_over(&plan, Some(&catalog), Some(brew_engine::compiled_host()), &cancel, options).expect("it is taken");
+        let compiled = brew_engine::compile_plan(&plan, Some(&catalog), &cancel, options).expect("it is taken");
         // A price the statistics did not see when the code was made, whose charge is past what
         // an i64 holds, so that only the checks catch it and leaving them out would wrap.
         let mut catalog = catalog.clone();
@@ -743,8 +744,8 @@ fn a_morsel_past_the_ranges_the_code_was_made_for_runs_the_version_that_checks()
             .expect_err("the vectorized engine fails");
         let (pool, memory, seams, session) =
             (Pool::default(), Memory::unlimited(), brew_common::seam::Settings::new(), Session::new());
+        let host = brew_engine::compiled_host(&plan, &catalog);
         let under = Under {
-            catalog: &catalog,
             execution: brew_pipeline::Execution {
                 query_id: 1,
                 cancel: &cancel,
@@ -752,9 +753,9 @@ fn a_morsel_past_the_ranges_the_code_was_made_for_runs_the_version_that_checks()
                 session: &session,
             },
             seams: &seams,
-            host: brew_engine::compiled_host(),
+            host: &host,
         };
-        let error = compiled.run(&plan, under).expect_err("the compiled engine fails");
+        let error = compiled.run(under).expect_err("the compiled engine fails");
         assert_eq!(error.code(), first.code(), "{tier}: {error:?} against {first:?}");
     }
 }
@@ -795,7 +796,7 @@ fn a_grouping_by_text_with_few_values_finds_its_rows_by_the_index_of_each_value(
     let plan = Plan::parse(&text).expect("a well formed plan");
     let dense = |options: Options| {
         let compiled =
-            compile_over(&plan, Some(&catalog), Some(brew_engine::compiled_host()), &Cancel::new(), options).expect("it is taken");
+            brew_engine::compile_plan(&plan, Some(&catalog), &Cancel::new(), options).expect("it is taken");
         let body = compiled.query().bodies[0].clone().expect("a pipeline");
         let Out::Aggregate(grouping) = &body.sink else { panic!("an aggregate") };
         (body.domains.iter().map(|d| d.values.len()).collect::<Vec<_>>(), grouping.dense.is_some())
@@ -815,7 +816,7 @@ fn a_value_the_statistics_did_not_have_when_the_code_was_made_goes_through_the_h
     let cancel = Cancel::new();
     for tier in [Tier::Interp, Tier::Clif, Tier::Direct].into_iter().filter(|t| t.built()) {
         let options = Options { tier, rows: true, fresh: true, morsel: 333, ..Options::default() };
-        let compiled = compile_over(&plan, Some(&catalog), Some(brew_engine::compiled_host()), &cancel, options).expect("it is taken");
+        let compiled = brew_engine::compile_plan(&plan, Some(&catalog), &cancel, options).expect("it is taken");
         let mut catalog = catalog.clone();
         let words = ["new", "a", "another string longer than twelve bytes", "new"];
         let more: Vec<Vec<Value>> = (0..800)
@@ -835,8 +836,8 @@ fn a_value_the_statistics_did_not_have_when_the_code_was_made_goes_through_the_h
         );
         let (pool, memory, seams, session) =
             (Pool::default(), Memory::unlimited(), brew_common::seam::Settings::new(), Session::new());
+        let host = brew_engine::compiled_host(&plan, &catalog);
         let under = Under {
-            catalog: &catalog,
             execution: brew_pipeline::Execution {
                 query_id: 1,
                 cancel: &cancel,
@@ -844,10 +845,10 @@ fn a_value_the_statistics_did_not_have_when_the_code_was_made_goes_through_the_h
                 session: &session,
             },
             seams: &seams,
-            host: brew_engine::compiled_host(),
+            host: &host,
         };
         let mut compiled =
-            rows(&compiled.run(&plan, under).expect("the compiled engine runs").chunks);
+            rows(&compiled.run(under).expect("the compiled engine runs").chunks);
         let key = |r: &Vec<Value>| format!("{r:?}");
         first.sort_by_key(key);
         compiled.sort_by_key(key);

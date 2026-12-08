@@ -118,7 +118,7 @@ impl InputBindings {
 
     /// Borrow the common expression representation with this operator's slot replacements.
     #[must_use]
-    pub fn expressions<'a, E: ExprAccess>(&'a self, source: &'a E) -> InputExpressions<'a, E> {
+    pub fn expressions<'a, E: ExprAccess + ?Sized>(&'a self, source: &'a E) -> InputExpressions<'a, E> {
         InputExpressions { source, bindings: self }
     }
 }
@@ -128,12 +128,12 @@ impl InputBindings {
 /// Its borrow cannot outlive either the operator-scoped binding or the source. Preparation reads
 /// through the original ExprAccess, including parameter-read tracking and selected function leases.
 #[derive(Debug)]
-pub struct InputExpressions<'a, E> {
+pub struct InputExpressions<'a, E: ?Sized> {
     source: &'a E,
     bindings: &'a InputBindings,
 }
 
-impl<E: ExprAccess> ExprAccess for InputExpressions<'_, E> {
+impl<E: ExprAccess + ?Sized> ExprAccess for InputExpressions<'_, E> {
     fn expression(&self, reference: ExprRef) -> &dyn Expression {
         self.bindings
             .columns

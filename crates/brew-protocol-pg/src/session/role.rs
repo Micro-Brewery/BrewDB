@@ -11,9 +11,9 @@ use brew_common::guc::Settings;
 use brew_pgtypes::{DateTimeInput, timestamptz_in};
 use brew_pgwire::{CommandTag, OutBuf, PasswordType, md5_encrypt, verify_password};
 
+use super::auth::PgCrypto;
 use super::setting::{self, Clause, Keep, Token, spanned};
 use super::{Failure, Severity};
-use brew_server::crypto::Provider;
 use brew_server::db_role_settings::DbRoleSettings;
 use brew_server::roles::{BOOTSTRAP_SUPERUSER, Catalog, Member, Role, Roles, scram};
 
@@ -798,7 +798,7 @@ fn secret(
     let kind = PasswordType::of(password.as_bytes());
     if password.is_empty()
         || (kind != PasswordType::Plaintext
-            && verify_password(&Provider, name.as_bytes(), password.as_bytes(), b""))
+            && verify_password(&PgCrypto, name.as_bytes(), password.as_bytes(), b""))
     {
         notice(
             out,
@@ -813,7 +813,7 @@ fn secret(
     let secret = if kind != PasswordType::Plaintext {
         password.to_owned()
     } else if text("password_encryption") == "md5" {
-        md5_encrypt(&Provider, password.as_bytes(), name.as_bytes())
+        md5_encrypt(&PgCrypto, password.as_bytes(), name.as_bytes())
     } else {
         scram(password, text("scram_iterations").parse().unwrap_or(4096))
     };

@@ -173,13 +173,7 @@ impl Shared {
                 }
             }
             let compiling = Span::start();
-            let compiled = brew_exec_compiled::compile_over(
-                plan,
-                Some(catalog),
-                Some(compiled_host::compiled_host()),
-                cancel,
-                self.qc_options(),
-            );
+            let compiled = compiled_host::compile_plan(plan, Some(catalog), cancel, self.qc_options());
             let (codegen_ns, _) = compiling.stop();
             match compiled {
                 Ok(compiled) => {
