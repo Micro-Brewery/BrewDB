@@ -21,11 +21,10 @@ brew-vector.workspace = true
 brew-expr.workspace = true
 brew-functions.workspace = true
 brew-pipeline.workspace = true
-brew-catalog.workspace = true
-brew-logical-planner.workspace = true
 brew-physical-planner.workspace = true
 
 [dev-dependencies]
+brew-logical-planner.workspace = true
 brew-storage.workspace = true
 iced-x86.workspace = true
 

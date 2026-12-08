@@ -678,13 +678,13 @@ pub(crate) fn run_compiled(
     }
     memory.forget_peak();
     let driving = Span::start();
+    let host = compiled_host::compiled_host(plan, catalog);
     let qc = brew_exec_compiled::Under {
-        catalog,
         execution: cancel.execution(under.budget, session),
         seams,
-        host: compiled_host::compiled_host(),
+        host: &host,
     };
-    let answer = compiled.run(plan, qc)?;
+    let answer = compiled.run(qc)?;
     // Each pipeline compiled its function as it started, so that time is in the run's.
     let report = answer.report.clone();
     let backend = nanos(report.compile);
@@ -916,13 +916,7 @@ pub(crate) fn explained_codegen(
     cancel: &crate::query::Query<'_>,
     options: brew_exec_compiled::Options,
 ) -> Result<QueryResult> {
-    match brew_exec_compiled::compile_over(
-        plan,
-        Some(catalog),
-        Some(compiled_host::compiled_host()),
-        cancel,
-        options,
-    ) {
+    match compiled_host::compile_plan(plan, Some(catalog), cancel, options) {
         Ok(compiled) => explained("codegen", &compiled.explain()),
         Err(refusal) => explained("codegen", &format!("refused: {refusal}")),
     }

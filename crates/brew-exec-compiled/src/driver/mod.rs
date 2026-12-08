@@ -29,7 +29,6 @@
 
 #![allow(unsafe_code)]
 
-use brew_logical_planner as logical;
 mod feed;
 mod finish;
 pub mod host;
@@ -38,10 +37,9 @@ mod tier;
 
 use std::time::Instant;
 
-use brew_catalog::{Catalog, QualifiedName};
 use brew_common::bounds::Bound;
 use brew_common::{Cancel, LogicalType, Result, Value};
-use brew_logical_planner::{NodeRef, Plan};
+use brew_expr::ExprAccess;
 use brew_physical_planner::PhysicalPlan;
 use brew_pipeline::Progress;
 use crate::codegen::{Known, Out, Query};
@@ -53,7 +51,7 @@ use crate::rt::Rt;
 use brew_vector::Chunk;
 
 use crate::driver::feed::Feed;
-pub use crate::driver::host::{CompiledHost, ScanHandoff, TopCutoff};
+pub use crate::driver::host::{ColumnStats, CompiledHost, ScanHandoff, TopCutoff};
 use crate::driver::tier::Tiers;
 pub use crate::driver::tier::{Options, Report, Switch, Switches, Tier, moved_up};
 
@@ -81,101 +79,32 @@ pub struct Answer {
     pub report: Report,
 }
 
-/// Compiles an optimized plan, or says why the compiled engine will not run it.
+/// Compiles a pre-planned [`PhysicalPlan`] directly, or says why the compiled engine declines it.
 ///
 /// # Errors
 ///
-/// A refusal from the physical plan, the generator or the driver itself. None of them is an error
-/// in the query: the caller runs the vectorized engine instead and logs the refusal.
-pub fn compile(plan: &Plan, cancel: &Cancel) -> std::result::Result<Compiled, Refusal> {
-    compile_with(plan, cancel, Options::default())
-}
-
-/// [`compile`], on the tier `options` asks for.
-///
-/// # Errors
-///
-/// As for [`compile`]. A function the tier does not lower is not a refusal: it runs on `interp`,
-/// and [`Compiled::report`] says so.
-pub fn compile_with(
-    plan: &Plan,
-    cancel: &Cancel,
-    options: Options,
-) -> std::result::Result<Compiled, Refusal> {
-    compile_over(plan, None, None, cancel, options)
-}
-
-/// [`compile_with`], with the statistics `catalog` keeps about the tables the plan scans, which
-/// let the version of a body for a morsel with no NULL leave out the overflow checks the ranges of
-/// its columns rule out.
-///
-/// # Errors
-///
-/// As for [`compile`].
-pub fn compile_over(
-    plan: &Plan,
-    catalog: Option<&Catalog>,
-    host: Option<&dyn CompiledHost>,
-    cancel: &Cancel,
-    options: Options,
-) -> std::result::Result<Compiled, Refusal> {
-    let started = Instant::now();
-    if options.walks
-        && let Some(catalog) = catalog
-        && let Some(host) = host
-        && host.walks_siblings(plan, catalog)
-    {
-        return Err(Refusal::new(
-            "Siblings",
-            "the vectorized engine walks a semi or anti join to each row's siblings through a link, \
-             which compiled code does not do yet",
-        ));
-    }
-    let rel = crate::plan::lower(plan)?;
-    finish_compile(plan, rel, catalog, cancel, options, started)
-}
-
-/// Compiles a pre-planned [`PhysicalPlan`] directly without re-running logical-to-physical
-/// planning, or says why the compiled engine declines it.
-///
-/// # Errors
-///
-/// A refusal from physical operator translation, code generation, or the driver itself.
+/// A refusal from physical operator translation, code generation, or the driver itself. None of
+/// them is an error in the query: the caller runs the vectorized engine instead and logs the
+/// refusal.
 pub fn compile_physical(
-    plan: &Plan,
     physical: &PhysicalPlan,
-    catalog: Option<&Catalog>,
+    expressions: &dyn ExprAccess,
     host: Option<&dyn CompiledHost>,
     cancel: &Cancel,
     options: Options,
 ) -> std::result::Result<Compiled, Refusal> {
     let started = Instant::now();
-    if options.walks
-        && let Some(catalog) = catalog
-        && let Some(host) = host
-        && host.walks_siblings(plan, catalog)
-    {
+    if options.walks && host.is_some_and(CompiledHost::walks_siblings) {
         return Err(Refusal::new(
             "Siblings",
             "the vectorized engine walks a semi or anti join to each row's siblings through a link, \
              which compiled code does not do yet",
         ));
     }
-    let rel = crate::plan::lower_physical(plan, physical)?;
-    finish_compile(plan, rel, catalog, cancel, options, started)
-}
-
-fn finish_compile(
-    plan: &Plan,
-    rel: crate::plan::Rel,
-    catalog: Option<&Catalog>,
-    cancel: &Cancel,
-    options: Options,
-    started: Instant,
-) -> std::result::Result<Compiled, Refusal> {
+    let rel = crate::plan::lower_physical(physical, expressions)?;
     let graph = crate::pipe::split(&rel);
     check(&graph)?;
-    let known = catalog.map(|catalog| known(&graph, plan, catalog, options)).unwrap_or_default();
+    let known = host.map(|host| known(&graph, host, options)).unwrap_or_default();
     let planned = started.elapsed();
     let mut rt = Rt::new(cancel.clone());
     rt.set_ablate(options.ablate);
@@ -188,14 +117,10 @@ fn finish_compile(
 
 /// For each stage, what the statistics say about each column it scans, in the form
 /// [`crate::codegen::generate_with`] takes.
-fn known(graph: &Graph, plan: &Plan, catalog: &Catalog, options: Options) -> Vec<Vec<Known>> {
+fn known(graph: &Graph, host: &dyn CompiledHost, options: Options) -> Vec<Vec<Known>> {
     let stored = |stage: &Stage| -> Option<Vec<Known>> {
         let Stage::Pipeline(p) = stage else { return None };
-        let Source::Scan { node, columns, .. } = &p.source else { return None };
-        let logical::Get { catalog: c, schema, table, .. } =
-            (plan.node(*node)).downcast_ref::<logical::Get>().copied()?;
-        let name = QualifiedName::new(plan.string(c), plan.string(schema), plan.string(table));
-        let table = catalog.table(&name).ok()?;
+        let Source::Scan { table_ref, columns, .. } = &p.source else { return None };
         // Only a group key column is indexed by its values, so only those are asked for them.
         let keys: &[crate::plan::Expr] = match &p.sink {
             crate::pipe::Sink::Aggregate { groups, .. } => groups,
@@ -204,29 +129,33 @@ fn known(graph: &Graph, plan: &Plan, catalog: &Catalog, options: Options) -> Vec
         let key = |at: usize| keys.iter().any(|e| matches!(e.kind, Kind::Column(c) if c == at));
         let dense = !options.ablate.off(Ablate::DENSE);
         let coded = !options.ablate.off(Ablate::CODED);
-        let column = |(at, c): (usize, &crate::plan::Column)| Known {
-            bits: bits(table, &c.name, &c.ty).filter(|_| !options.ablate.off(Ablate::RANGES)),
-            values: (dense && key(at)).then(|| values(table, &c.name, &c.ty)).flatten(),
-            coded: coded && mostly_coded(table, &c.name, &c.ty),
+        let ranges = !options.ablate.off(Ablate::RANGES);
+        let column = |(at, c): (usize, &crate::plan::Column)| {
+            let want_values = dense && key(at) && c.ty == LogicalType::Varchar;
+            let stats = host.column_stats(table_ref, &c.name, want_values);
+            Known {
+                bits: ranges.then(|| bits(&stats, &c.ty)).flatten(),
+                values: want_values.then(|| values(&stats)).flatten(),
+                coded: coded && mostly_coded(&stats, &c.ty),
+            }
         };
         Some(columns.iter().enumerate().map(column).collect())
     };
     graph.stages.iter().map(|stage| stored(stage).unwrap_or_default()).collect()
 }
 
-/// Whether most rows of the column `name` of `table` are numbers coded into a dictionary, which
-/// the body is then made to read through the codes as it reads text.
-fn mostly_coded(table: &brew_catalog::Table, name: &str, ty: &LogicalType) -> bool {
+/// Whether most rows of the column are numbers coded into a dictionary, which the body is then
+/// made to read through the codes as it reads text.
+fn mostly_coded(stats: &ColumnStats, ty: &LogicalType) -> bool {
     if *ty == LogicalType::Varchar {
         return false;
     }
-    let Some(column) = table.column_index(name) else { return false };
-    matches!(table.rows().dictionary_rows(column), Ok(Some((coded, rows))) if coded > 0 && coded * 2 >= rows)
+    matches!(stats.dictionary_rows, Some((coded, rows)) if coded > 0 && coded * 2 >= rows)
 }
 
-/// The fewest `k` for which every value of the integer or decimal column `name` of `table` is at
-/// least `-2^k` and under `2^k`, as the unscaled integer of a decimal, when its zone maps know.
-fn bits(table: &brew_catalog::Table, name: &str, ty: &LogicalType) -> Option<u32> {
+/// The fewest `k` for which every value of the integer or decimal column is at least `-2^k` and
+/// under `2^k`, as the unscaled integer of a decimal, when its zone maps know.
+fn bits(stats: &ColumnStats, ty: &LogicalType) -> Option<u32> {
     let signed = matches!(
         ty,
         LogicalType::TinyInt
@@ -247,22 +176,19 @@ fn bits(table: &brew_catalog::Table, name: &str, ty: &LogicalType) -> Option<u32
     if !signed && !matches!(ty, LogicalType::Decimal { .. }) {
         return None;
     }
-    let (low, high) = table.rows().exact_extremes(table.column_index(name)?).ok()??;
-    let (low, high) = (unscaled(low)?, unscaled(high)?);
+    let (low, high) = stats.exact_extremes.as_ref()?;
+    let (low, high) = (unscaled(low.clone())?, unscaled(high.clone())?);
     (0..127).find(|&k| low >= -(1i128 << k) && high < 1i128 << k)
 }
 
-/// Every value of the text column `name` of `table`, when the statistics hold all of them and
-/// there are few enough for a grouping on the column to index an array by them.
-fn values(table: &brew_catalog::Table, name: &str, ty: &LogicalType) -> Option<Vec<Vec<u8>>> {
-    if *ty != LogicalType::Varchar {
-        return None;
-    }
-    let all = table.rows().exact_frequencies(table.column_index(name)?).ok()??;
+/// Every value of the text column, when the statistics hold all of them and there are few enough
+/// for a grouping on the column to index an array by them.
+fn values(stats: &ColumnStats) -> Option<Vec<Vec<u8>>> {
+    let all = stats.exact_frequencies.as_ref()?;
     let mut values = Vec::with_capacity(all.len());
     for (value, _) in all {
         match value {
-            Value::Varchar(text) => values.push(text.into_bytes()),
+            Value::Varchar(text) => values.push(text.as_bytes().to_vec()),
             Value::Null => {}
             _ => return None,
         }
@@ -295,12 +221,10 @@ fn check(graph: &Graph) -> std::result::Result<(), Refusal> {
     Ok(())
 }
 
-/// What a run needs from the database: the catalog the scans read, the execution context,
-/// seam settings, and the host bridge for base scans and metadata fast-paths.
+/// What a run needs from the database: the execution context, seam settings, and the host bridge
+/// for base scans, late-materialization fetches, and metadata fast-paths.
 #[derive(Clone, Copy)]
 pub struct Under<'a> {
-    /// The catalog.
-    pub catalog: &'a Catalog,
     /// The common statement identity, token, semantic inputs and resource borrow.
     pub execution: brew_pipeline::Execution<'a>,
     /// The seam settings.
@@ -312,7 +236,6 @@ pub struct Under<'a> {
 impl std::fmt::Debug for Under<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Under")
-            .field("catalog", &self.catalog)
             .field("execution", &self.execution)
             .field("seams", &self.seams)
             .finish_non_exhaustive()
@@ -358,7 +281,7 @@ impl Compiled {
     ///
     /// Whatever the query raises: an overflow, a failed cast, a cancel, or an error from the scan
     /// underneath.
-    pub fn run(mut self, plan: &Plan, under: Under<'_>) -> Result<Answer> {
+    pub fn run(mut self, under: Under<'_>) -> Result<Answer> {
         let mut outputs: Vec<Option<Vec<Chunk>>> = Vec::with_capacity(self.graph.stages.len());
         // The stages whose rows only a sort reads, which may come in any order.
         let mut unordered = vec![false; self.graph.stages.len()];
@@ -400,8 +323,7 @@ impl Compiled {
                     // vectorized engine, reads no rows.
                     if !self.tiers.rows()
                         && let Source::Scan { node, .. } = &p.source
-                        && let Some(aggregate) = summed(plan, *node)
-                        && let Some(values) = under.host.summarized(plan, under.catalog, aggregate)?
+                        && let Some(values) = under.host.summarized_for_scan(*node)?
                         && let Some(chunk) = summary(values, stage.columns())
                     {
                         outputs.push(Some(vec![chunk]));
@@ -414,7 +336,7 @@ impl Compiled {
                         Source::Scan { .. } | Source::Values { .. } => None,
                     };
                     let rows = match &p.source {
-                        Source::Scan { node, .. } => scanned(plan, *node, under.catalog),
+                        Source::Scan { node, .. } => under.host.scan_rows(*node),
                         Source::Values { rows, .. } => Some(rows.len()),
                         Source::Stage { .. } => {
                             input.as_ref().map(|chunks| chunks.iter().map(Chunk::len).sum())
@@ -454,17 +376,12 @@ impl Compiled {
                     };
                     let feed = match (&p.source, &topped[at]) {
                         (Source::Scan { node, .. }, Some(_)) => {
-                            let cut = topping(plan, filtered(plan, *node).unwrap_or(*node))
-                                .and_then(|top| under.host.top_cutoff(plan, top));
-                            feed.telling(cut)
+                            feed.telling(under.host.top_cutoff_for_scan(*node))
                         }
                         _ => feed,
                     };
                     match &p.source {
                         Source::Scan { node, .. } => {
-                            let mut scan = plan.clone();
-                            let filter = filtered(plan, *node);
-                            scan.set_root(filter.unwrap_or(*node));
                             let handoffs: Vec<ScanHandoff<'_>> = handed
                                 .iter()
                                 .enumerate()
@@ -476,7 +393,7 @@ impl Compiled {
                                     secondary: at > 0,
                                 })
                                 .collect();
-                            feed.scan(&scan, filter.is_some(), under, &handoffs)?;
+                            feed.scan(*node, under, &handoffs)?;
                         }
                         Source::Values { rows, columns } => {
                             feed.push(&finish::values(rows, columns)?)?;
@@ -511,11 +428,17 @@ impl Compiled {
                         .ok_or_else(|| brew_common::Error::internal("a join table is gone"))?;
                     finish::kept(&table.kept(*semi), &b.layout, columns)?
                 }
-                Stage::Fetch { input, node, row, .. } => {
+                Stage::Fetch { input, table_ref, row, columns, .. } => {
                     let Kind::Column(ordinal) = row.kind else {
                         return Err(brew_common::Error::internal("a fetch the check let through"));
                     };
-                    finish::fetch(take(&mut outputs, *input)?, plan, *node, ordinal, under.catalog)?
+                    finish::fetch(
+                        take(&mut outputs, *input)?,
+                        table_ref,
+                        columns,
+                        ordinal,
+                        under.host,
+                    )?
                 }
             };
             outputs.push(Some(chunks));
@@ -598,85 +521,12 @@ fn passed(p: &crate::pipe::Pipeline) -> Option<usize> {
     (p.ops.is_empty() && matches!(p.sink, crate::pipe::Sink::Result { .. })).then_some(stage)
 }
 
-/// How many rows the table a scan reads has, when the scan reads a table and not a function.
-fn scanned(plan: &Plan, node: NodeRef, catalog: &Catalog) -> Option<usize> {
-    let logical::Get { catalog: c, schema, table, .. } =
-        (plan.node(node)).downcast_ref::<logical::Get>().copied()?;
-    let name = QualifiedName::new(plan.string(c), plan.string(schema), plan.string(table));
-    catalog.table(&name).ok().map(|t| t.rows().len())
-}
-
-/// The filter right above the `Get` at `node`, if there is one, which the scan is built from so
-/// that the vectorized engine skips the parts its zone maps rule out. The filter prunes and does
-/// nothing else: every row of the parts left comes to the body, which runs the filter itself.
-fn filtered(plan: &Plan, node: NodeRef) -> Option<NodeRef> {
-    parent(plan, plan.root(), node).filter(|&p| (plan.node(p)).is::<logical::Filter>())
-}
-
-/// The top N right above the scan or filter at `node`, with nothing but filters and projections
-/// between them.
-fn topping(plan: &Plan, node: NodeRef) -> Option<NodeRef> {
-    let mut at = node;
-    loop {
-        let up = parent(plan, plan.root(), at)?;
-        {
-            let matched_relation = plan.node(up);
-
-            if (matched_relation.is::<logical::Filter>())
-                || (matched_relation.is::<logical::Project>())
-            {
-                at = up
-            } else if matched_relation.is::<logical::TopN>() {
-                return Some(up);
-            } else {
-                return None;
-            }
-        }
-    }
-}
-
-/// The aggregate right above the scan at `node`, with nothing but filters and projections between
-/// them.
-fn summed(plan: &Plan, node: NodeRef) -> Option<NodeRef> {
-    let mut at = node;
-    loop {
-        let up = parent(plan, plan.root(), at)?;
-        {
-            let matched_relation = plan.node(up);
-
-            if (matched_relation.is::<logical::Filter>())
-                || (matched_relation.is::<logical::Project>())
-            {
-                at = up
-            } else if matched_relation.is::<logical::Aggregate>() {
-                return Some(up);
-            } else {
-                return None;
-            }
-        }
-    }
-}
-
 /// The one row of `values` as a chunk of `columns`, when there is a value of the column's type
 /// for each of them.
 fn summary(values: Vec<Value>, columns: &[crate::plan::Column]) -> Option<Chunk> {
     let fits = values.len() == columns.len()
         && values.iter().zip(columns).all(|(v, c)| v.is_null() || v.logical_type() == c.ty);
     fits.then(|| finish::values(&[values], columns).ok()).flatten()
-}
-
-/// The node under `from` whose input is `child`.
-fn parent(plan: &Plan, from: NodeRef, child: NodeRef) -> Option<NodeRef> {
-    let mut stack = vec![from];
-    while let Some(n) = stack.pop() {
-        for c in plan.node(n).inputs() {
-            if c == child {
-                return Some(n);
-            }
-            stack.push(c);
-        }
-    }
-    None
 }
 
 /// The rows of an earlier stage, which only the stage after it reads.

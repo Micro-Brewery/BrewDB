@@ -34,6 +34,8 @@ pub(super) fn plan_aggregate(
         exprs,
         output: Schema::numbered(fields, index),
         provided: operators[input].node.properties(),
+        clustered: plan.clustered(index),
+        grouped: plan.grouped(index),
     }))
 }
 

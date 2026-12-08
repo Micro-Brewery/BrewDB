@@ -28,8 +28,7 @@ pub mod plan;
 pub mod rt;
 
 pub use driver::{
-    Ablate, Answer, Compiled, CompiledHost, Options, Refusal, Report, ScanHandoff, Switch,
-    Switches, Tier, TopCutoff, Under, compile, compile_over, compile_physical, compile_with,
-    moved_up,
+    Ablate, Answer, ColumnStats, Compiled, CompiledHost, Options, Refusal, Report, ScanHandoff,
+    Switch, Switches, Tier, TopCutoff, Under, compile_physical, moved_up,
 };
 pub use lowerer::{CompileRefusal, CompileTier, CompiledLowerer};

@@ -32,7 +32,7 @@ use brew_common::{Cancel, Error, ErrorCode, LogicalType, Result};
 use crate::driver::host::{ScanHandoff, TopCutoff};
 use brew_pipeline::legacy::Sink;
 use brew_pipeline::{Lease, Morsel as Cut, Progress};
-use brew_logical_planner::Plan;
+use brew_physical_planner::NodeRef;
 use crate::codegen::{AccOp, Body, Grouping, Out};
 use crate::ir::status::{Kind, Status};
 use crate::ir::{ErrorKind, Module};
@@ -720,22 +720,17 @@ impl<'a> Feed<'a> {
         Ok(())
     }
 
-    /// Runs the body over every chunk of a scan, by building `scan` in the vectorized engine with this
-    /// feed as the root. When `pruned` is set the root of `scan` is a filter that only picks the
-    /// parts the scan reads, and the body runs the filter on the rows. The scan reads only the rows
-    /// `handoffs` leave, which are the rows the joins the body probes can match.
+    /// Runs the body over every chunk of a scan by asking the host to drive `scan_node` into this
+    /// feed. The host applies zone-map filter pruning, top-N cutoffs, and join-key handoffs.
     pub(crate) fn scan<'p>(
         &'p self,
-        scan: &'p Plan,
-        pruned: bool,
+        scan_node: NodeRef,
         under: Under<'p>,
         handoffs: &[ScanHandoff<'_>],
     ) -> Result<()> {
         let sink = Arc::new(Scan(self));
         under.host.run_scan(
-            scan,
-            pruned,
-            under.catalog,
+            scan_node,
             under.execution,
             under.seams,
             sink,

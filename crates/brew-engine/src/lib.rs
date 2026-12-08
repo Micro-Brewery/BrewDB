@@ -30,7 +30,7 @@ pub mod syntax;
 mod txn;
 mod upsert;
 
-pub use execution::compiled_host::compiled_host;
+pub use execution::compiled_host::{VectorizedScanHost, compile_plan, compiled_host};
 pub use brew_exec_compiled::Switches;
 
 /// Registers the process-wide default SQL dialect, external format inspector, and persisted
