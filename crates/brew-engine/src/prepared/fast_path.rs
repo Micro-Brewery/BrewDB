@@ -1,4 +1,4 @@
-//! Transitional access implementation; see README.md for removal owners.
+//! Fast-path prepared execution: direct point/range/front reads and direct inserts.
 
 use brew_logical_planner as logical;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use crate::journal::Journal;
 use crate::result::QueryResult;
 use crate::settings::Settings;
 
-use crate::adapters::*;
+use crate::query::kept;
 use crate::database::*;
 
 impl Shared {

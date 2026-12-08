@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_io::{Filesystem, RealFilesystem};
-use brew_storage_native::{LaneStart, LogAnchor};
+use brew_storage::persisted::{LaneStart, LogAnchor};
 use brew_storage::txn::log::{
     Block, Checkpointed, CommitSync, Cut, Kind, Lane, Options, Payload, SEGMENT_BYTES,
     SEGMENT_HEADER, lanes, remove_spare, replay, segments, spares,
@@ -287,7 +287,7 @@ pub(crate) struct Journal {
     /// is. See [`Self::since`].
     window: Option<Window>,
     /// The checkpoint writing the file on a thread of its own, see `database::launch`.
-    pub(crate) flight: Option<crate::adapters::persistence::Flight>,
+    pub(crate) flight: Option<crate::persistence::Flight>,
 }
 
 /// Starts the log writer when it does not run. It syncs the lane every [`WRITER_DELAY`] while a

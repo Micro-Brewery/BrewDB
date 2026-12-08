@@ -1,4 +1,6 @@
-//! Transitional execution implementation; see README.md for removal owners.
+//! Dual-backend query execution, result materialization, and metrics instrumentation.
+
+pub(crate) mod compiled_host;
 
 use brew_logical_planner as logical;
 use std::cell::RefCell;
@@ -15,11 +17,6 @@ use brew_logical_planner::{AggregateExpr, ColumnExpr, NodeRef, Plan};
 use brew_vector::{Chunk, Vector};
 
 use crate::result::QueryResult;
-
-/// Nanoseconds since `since`, as the profile counts them.
-pub(crate) fn elapsed_ns(since: Instant) -> u64 {
-    u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
-}
 
 pub(crate) use brew_pipeline::Budget;
 
@@ -444,7 +441,7 @@ pub(crate) fn aggregates_a_table(plan: &Plan, node: NodeRef) -> bool {
 }
 
 /// The columns two scans in `plan` both read, as the table and the column, whose parts a read holds
-/// for the other scan inside one statement. See [`brew_storage_native::PagePool::rereads`].
+/// for the other scan inside one statement. See [`brew_storage::persisted::PersistedPageCache::rereads`].
 ///
 /// A scan in `walked` is one the vectorized engine answers by walking to each row's siblings, which
 /// reads the columns listed there rather than the ones the scan lists. A table read twice is not a
@@ -685,7 +682,7 @@ pub(crate) fn run_compiled(
         catalog,
         execution: cancel.execution(under.budget, session),
         seams,
-        host: super::compiled_host::compiled_host(),
+        host: compiled_host::compiled_host(),
     };
     let answer = compiled.run(plan, qc)?;
     // Each pipeline compiled its function as it started, so that time is in the run's.
@@ -922,7 +919,7 @@ pub(crate) fn explained_codegen(
     match brew_exec_compiled::compile_over(
         plan,
         Some(catalog),
-        Some(super::compiled_host::compiled_host()),
+        Some(compiled_host::compiled_host()),
         cancel,
         options,
     ) {

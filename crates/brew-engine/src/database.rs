@@ -16,7 +16,10 @@ use crate::journal::Journal;
 use crate::settings::Settings;
 use crate::txn::Board;
 
-use crate::adapters::*;
+use crate::persistence::{
+    Upkeep, attached_files, persist, persist_main, recover_database, restore_catalog,
+};
+use crate::query::CachedNativeAggregate;
 use crate::session::*;
 
 /// The name that means no file, which is DuckDB's spelling and SQLite's before it.
@@ -149,7 +152,7 @@ pub(crate) struct Inner {
     pub(crate) pool: Pool,
     /// The pages every table of the file keeps between queries. One per database, and handed to
     /// the catalog each checkpoint opens, so a checkpoint does not start a second budget.
-    pub(crate) pages: brew_storage_native::PagePool,
+    pub(crate) pages: Arc<dyn brew_storage::persisted::PersistedPageCache>,
     /// The counts the last statement planned from, kept for the next one.
     ///
     /// What is stored carries the catalog generation it was read at, so the next statement can tell
@@ -342,7 +345,7 @@ impl Database {
             settings,
             memory,
             pool,
-            pages: brew_storage_native::PagePool::default(),
+            pages: crate::persisted_store().new_page_cache(None),
             facts: Mutex::default(),
             relationships: Mutex::default(),
             declined: Mutex::default(),
@@ -419,7 +422,7 @@ impl Database {
         }
         let path = PathBuf::from(path);
         let mut catalog = Catalog::new();
-        let pages = brew_storage_native::PagePool::new(page_budget(config.memory_limit()));
+        let pages = crate::persisted_store().new_page_cache(Some(page_budget(config.memory_limit())));
         let writable = !config.read_only();
         let anchor = restore_catalog(&mut catalog, &path, &pages)?;
         let journal = recover_database(&mut catalog, &path, anchor.as_ref(), writable)?;
@@ -619,7 +622,7 @@ mod tests {
     use brew_io::{Crash, Filesystem, Op, OpenMode, SimFilesystem};
 
     use super::Database;
-    use crate::adapters::persistence::publish;
+    use crate::persistence::publish;
 
     #[test]
     fn connection_handles_share_one_instance_without_sharing_new_session_state() {
@@ -633,7 +636,7 @@ mod tests {
         let held = database.shared.inner.memory.reserve(17).unwrap();
         assert_eq!(another.inner.memory.used(), 17);
         assert!(std::ptr::eq(&database.shared.inner.pool, &another.inner.pool));
-        assert!(std::ptr::eq(&database.shared.inner.pages, &another.inner.pages));
+        assert!(std::sync::Arc::ptr_eq(&database.shared.inner.pages, &another.inner.pages));
         drop(held);
         assert_eq!(another.inner.memory.used(), 0);
     }
@@ -813,9 +816,9 @@ mod tests {
 
     #[test]
     fn a_bare_file_name_lives_in_the_current_directory() {
-        assert_eq!(super::directory_of(Path::new("db")), Path::new("."));
-        assert_eq!(super::directory_of(Path::new("/data/db")), Path::new("/data"));
-        assert_eq!(super::directory_of(Path::new("a/db")), Path::new("a"));
+        assert_eq!(brew_storage::persisted::parent_dir(Path::new("db")), Path::new("."));
+        assert_eq!(brew_storage::persisted::parent_dir(Path::new("/data/db")), Path::new("/data"));
+        assert_eq!(brew_storage::persisted::parent_dir(Path::new("a/db")), Path::new("a"));
     }
 
     #[test]

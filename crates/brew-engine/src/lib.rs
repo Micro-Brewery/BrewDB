@@ -1,26 +1,26 @@
-//! Database instance ownership, sessions and engine coordination.
+//! Database instance ownership, sessions, query execution, transactions, and persistence.
 //!
 //! Database owns one resource set; session owns each connection's mutable state.
-//! Transitional services retain direct calls until their listed follow-up task replaces them.
 #![forbid(unsafe_code)]
 
-mod adapters;
+mod command;
 mod config;
 mod connection;
 mod database;
 mod dialects;
 mod embedding;
+mod execution;
 mod export;
 mod foreign;
 mod functions;
 mod journal;
 mod mirror;
 mod ordered;
+mod persistence;
 mod prepared;
 mod query;
 mod recluster;
 mod result;
-mod serial;
 mod session;
 mod settings;
 mod statements;
@@ -30,11 +30,12 @@ pub mod syntax;
 mod txn;
 mod upsert;
 
-pub use adapters::compiled_host::compiled_host;
+pub use execution::compiled_host::compiled_host;
 pub use brew_exec_compiled::Switches;
 
-/// Registers the process-wide default SQL dialect and external format inspector once so
-/// `brew-logical-planner` remains independent of concrete dialect and format crates.
+/// Registers the process-wide default SQL dialect, external format inspector, and persisted
+/// database store once so core planner, executor, and engine subsystems remain decoupled from
+/// concrete dialect, format, and storage crates.
 pub fn ensure_runtime_registered() {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     REGISTERED.call_once(|| {
@@ -44,7 +45,17 @@ pub fn ensure_runtime_registered() {
         brew_storage::format::register_default_format_inspector(std::sync::Arc::new(
             brew_formats::DefaultFormatInspector,
         ));
+        brew_storage::persisted::register_default_persisted_store(std::sync::Arc::new(
+            brew_storage_native::NativePersistedStore::new(),
+        ));
     });
+}
+
+/// Returns the engine's registered [`brew_storage::persisted::PersistedDatabaseStore`].
+pub(crate) fn persisted_store() -> std::sync::Arc<dyn brew_storage::persisted::PersistedDatabaseStore> {
+    ensure_runtime_registered();
+    brew_storage::persisted::default_persisted_store()
+        .expect("ensure_runtime_registered registers the default PersistedDatabaseStore")
 }
 pub use brew_common::{Cancel, Error, Result};
 pub use config::{Config, parse_size};

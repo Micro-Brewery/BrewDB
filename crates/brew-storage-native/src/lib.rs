@@ -69,6 +69,7 @@ pub use brew_storage::persisted::{
     PairFrequencyCounts, PatchedRows, StoredForeign, StoredIndex, StoredPart, ViewEntry,
 };
 pub use engine::{NativeAttachedStorage, NativeStorageEngine, NativeTableStorage, native_reader};
+pub use store::NativePersistedStore;
 pub mod grams;
 pub mod graph;
 pub mod host;
@@ -83,6 +84,7 @@ use prepare::Lent;
 use ranges::Ranges;
 pub mod section;
 pub mod stats;
+pub mod store;
 mod zones;
 mod codec;
 mod reader;

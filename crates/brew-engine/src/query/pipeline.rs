@@ -1,4 +1,4 @@
-//! Transitional query implementation; see README.md for removal owners.
+//! Statement execution pipeline: SQL parsing, binding, optimization, caching, and mirroring.
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -16,7 +16,12 @@ use brew_logical_planner::Plan;
 use crate::result::QueryResult;
 use crate::settings::COMPILED_ENGINE;
 
-use crate::adapters::*;
+use crate::command::{mentions_pivot, names_prepared, several, writes_in_with};
+use crate::execution::{
+    Asked, Budget, Codegen, Noted, Planning, Rows, Under, aggregates_a_table, asked_for_mirrors,
+    built, columns_read_twice, compiled_host, explained_codegen, explaining, finish,
+    is_native_summary_aggregate, run, run_compiled, simple_cacheable,
+};
 use crate::database::*;
 use crate::session::*;
 
@@ -52,7 +57,7 @@ impl Shared {
         // A database nothing has been written to yet has no file. Its first commit writes the card
         // down along with everything else.
         if path.exists() {
-            brew_storage_native::Writer::keep_device_card(path)?;
+            crate::persisted_store().keep_device_card(path)?;
         }
         Ok(())
     }
@@ -451,12 +456,13 @@ impl Shared {
     pub(crate) fn mirror(&self, wanted: &[(String, bool)]) {
         let config = self.inner.settings.config();
         for (path, binary_as_string) in wanted {
-            let added = crate::mirror::ensure(path, *binary_as_string, config, &self.inner.pages)
-                .and_then(|found| {
-                    let Some((stamp, reader)) = found else { return Ok(false) };
-                    self.write().add_mirror(path, *binary_as_string, stamp, Arc::new(reader))?;
-                    Ok(true)
-                });
+            let added =
+                crate::mirror::ensure(path, *binary_as_string, config, self.inner.pages.as_ref())
+                    .and_then(|found| {
+                        let Some((stamp, reader)) = found else { return Ok(false) };
+                        self.write().add_mirror(path, *binary_as_string, stamp, reader)?;
+                        Ok(true)
+                    });
             if !matches!(added, Ok(true)) {
                 self.inner
                     .declined
@@ -552,10 +558,7 @@ impl Shared {
         if declared.is_empty()
             && catalog.tables().all(|table| {
                 table.foreign().is_empty()
-                    && match table.rows().stored().and_then(brew_storage_native::native_reader) {
-                        Some(rows) => !brew_storage_native::graph::carries_links(rows),
-                        None => true,
-                    }
+                    && !table.rows().stored().is_some_and(|rows| rows.carries_links())
             })
         {
             return Arc::default();

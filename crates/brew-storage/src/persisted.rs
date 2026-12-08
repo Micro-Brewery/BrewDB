@@ -8,11 +8,16 @@
 use std::any::Any;
 use std::fmt::Debug;
 use std::ops::Range as StdRange;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use brew_common::bounds::{Bound, Frequencies, Zones};
+use brew_common::metrics::LoadProfile;
 use brew_common::stat::Stat;
-use brew_common::{Clustering, ColumnFacts, DeclaredType, Field, Result, Value};
+use brew_common::{
+    Clustering, ColumnFacts, DeclaredType, Error, Field, LogicalType, Result, Value,
+};
+use brew_io::Filesystem;
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Vector};
 
@@ -22,6 +27,107 @@ use crate::zone::{Probe, Range};
 
 /// Section kind tag for sealed key-index runs (`BREWKI1\0`).
 pub const KEY_RUNS_SECTION: &[u8; 8] = b"BREWKI1\0";
+
+/// Where a persisted table's directory and gone-rows record sit inside its backing file.
+///
+/// A commit that rewrites a table or marks additional rows deleted publishes a new offset pair,
+/// allowing readers and checkpoints to tell whether an in-memory handle still matches disk.
+pub type Filed = (u64, Option<u64>);
+
+/// Where WAL replay of one lane starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LaneStart {
+    /// Segment sequence number.
+    pub sequence: u64,
+    /// Byte offset inside that segment.
+    pub offset: u64,
+}
+
+/// Durable WAL anchor recorded inside a persisted database snapshot.
+///
+/// Every commit at or below [`Self::durable`] is already reflected in the persisted snapshot;
+/// replay begins at [`Self::lanes`] and skips commits at or below the durable cut or in
+/// [`Self::voids`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LogAnchor {
+    /// Database identifier matching segment headers in this database's WAL.
+    pub database: u64,
+    /// Durable commit cut already persisted in the snapshot.
+    pub durable: u64,
+    /// Starting segment and offset for each WAL lane.
+    pub lanes: Vec<LaneStart>,
+    /// Sorted timestamps above [`Self::durable`] that were lost and must never be replayed.
+    pub voids: Vec<u64>,
+}
+
+impl LogAnchor {
+    /// Whether a commit at timestamp `ts` should be replayed (above the durable cut and not void).
+    #[must_use]
+    pub fn replays(&self, ts: u64) -> bool {
+        ts > self.durable && self.voids.binary_search(&ts).is_err()
+    }
+}
+
+/// Maximum byte budget a load's global dictionaries may consume before demoting columns.
+#[must_use]
+pub fn dictionary_budget(limit: Option<u64>) -> u64 {
+    limit.map_or(u64::MAX, |limit| limit / 4)
+}
+
+/// Validates a database `BLOCK_SIZE` option (power of two in `[16384, 262144]`).
+///
+/// # Errors
+/// Returns [`Error::invalid_input`] if `size` is out of bounds or not a power of two.
+pub fn check_block_size(size: u64) -> Result<()> {
+    const SMALLEST: u64 = 16_384;
+    const LARGEST: u64 = 262_144;
+    if !size.is_power_of_two() {
+        return Err(Error::invalid_input(format!(
+            "the block size must be a power of two, got {size}"
+        )));
+    }
+    if size < SMALLEST {
+        return Err(Error::invalid_input(format!(
+            "the block size must be greater or equal than the minimum block size of {SMALLEST}, \
+             got {size}"
+        )));
+    }
+    if size > LARGEST {
+        return Err(Error::invalid_input(format!(
+            "the block size must be lesser or equal than the maximum block size of {LARGEST}, \
+             got {size}"
+        )));
+    }
+    Ok(())
+}
+
+/// Creates a unique scratch sibling path beside `path` for atomic snapshot publication, removing
+/// any stale scratch file left behind by an earlier crashed run of this process.
+///
+/// # Errors
+/// Returns an I/O error if removing a stale scratch file fails.
+pub fn scratch_path(path: &Path) -> Result<PathBuf> {
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    if temporary.exists() {
+        brew_io::RealFilesystem::new().remove(&temporary)?;
+    }
+    Ok(temporary)
+}
+
+/// Returns the parent directory of `path`, or `"."` for a bare file name.
+#[must_use]
+pub fn parent_dir(path: &Path) -> &Path {
+    path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Atomically publishes a written temporary file over `path` and fsyncs its parent directory.
+///
+/// # Errors
+/// Returns an I/O error if renaming or directory sync fails.
+pub fn atomic_publish(fs: &dyn Filesystem, temporary: &Path, path: &Path) -> Result<()> {
+    fs.rename(temporary, path)?;
+    fs.sync_dir(parent_dir(path))
+}
 
 /// The values one column's frequency synopsis lists, with a bound on everything it left out.
 #[derive(Debug, Clone)]
@@ -590,6 +696,23 @@ pub trait PersistedTable: Any + Debug + Send + Sync {
         Ok(None)
     }
 
+    /// Whether this persisted table carries any stored forward-link or adjacency sections.
+    fn carries_links(&self) -> bool {
+        false
+    }
+
+    /// Location pair `(directory_offset, gone_rows_offset)` identifying this table's committed
+    /// version in its backing file, if file-backed.
+    fn filed(&self) -> Option<Filed> {
+        None
+    }
+
+    /// Storage byte footprint `(columns_and_indexes_bytes, directory_bytes)` from the committed
+    /// directory metadata without reading data pages.
+    fn storage_footprint(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
     /// Resolves exact matching row IDs from a per-value posting index on `column` when the
     /// matching rows are sparser than `1 / sparse_ratio`.
     fn posting_rows_for(
@@ -608,4 +731,348 @@ impl dyn PersistedTable {
     pub fn downcast_ref<T: PersistedTable>(&self) -> Option<&T> {
         self.as_any().downcast_ref::<T>()
     }
+}
+
+/// Section attachment payload stored alongside a persisted table.
+#[derive(Debug, Clone)]
+pub struct SectionAttachment {
+    /// 8-byte section kind tag (for example [`KEY_RUNS_SECTION`]).
+    pub kind: [u8; 8],
+    /// Section identifier within `kind`.
+    pub id: u64,
+    /// Backend-defined bit flags for this section.
+    pub flags: u32,
+    /// Byte length of the section header prefix.
+    pub header_bytes: u32,
+    /// Opaque section payload bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// Streaming content hash builder used for deterministic cache and mirror file naming.
+pub trait ContentHasher: Debug + Send {
+    /// Absorbs `bytes` into the running content hash.
+    fn update(&mut self, bytes: &[u8]);
+    /// Finalizes and returns the 128-bit content hash.
+    fn finish(self: Box<Self>) -> u128;
+}
+
+/// Shared page-cache handle owned by a database instance.
+pub trait PersistedPageCache: Debug + Send + Sync {
+    /// Downcasts to the concrete page-cache type inside the owning storage backend.
+    fn as_any(&self) -> &dyn Any;
+    /// Marks the upcoming statement as the last statement of a one-shot process.
+    fn last_statement(&self);
+    /// Informs the cache which `(table, column)` pairs will be read more than once in the next
+    /// statement so their decoded pages remain resident across scans.
+    fn rereads(&self, columns: &[(&str, &str)]);
+    /// Creates a child cache sharing statement-lifetime flags with this cache.
+    fn following(&self) -> Arc<dyn PersistedPageCache>;
+}
+
+/// Read-only handle to an opened persisted database catalog file.
+pub trait PersistedCatalog: Debug + Send + Sync {
+    /// Names of all committed tables in this catalog file.
+    fn names(&self) -> Vec<String>;
+    /// Opens a single committed table as a [`PersistedTable`].
+    ///
+    /// # Errors
+    /// Returns an error if the table does not exist or its metadata is corrupt.
+    fn table(&self, name: &str) -> Result<Arc<dyn PersistedTable>>;
+    /// Committed view, sequence, and user-type metadata entries.
+    fn views(&self) -> Vec<ViewEntry>;
+    /// Committed WAL anchor recorded in the catalog file, if present.
+    fn log_anchor(&self) -> Option<LogAnchor>;
+    /// Location pair `(directory_offset, gone_rows_offset)` for `name`, if present.
+    fn filed(&self, name: &str) -> Option<Filed>;
+    /// Committed row count for `name`, if present.
+    fn table_rows(&self, name: &str) -> Option<usize>;
+    /// Total committed storage bytes held by `name` in the file.
+    ///
+    /// # Errors
+    /// Returns an error if reading the table's metadata fails.
+    fn held_bytes(&self, name: &str) -> Result<u64>;
+}
+
+/// Multi-table batch / checkpoint writer producing an atomic persisted snapshot generation.
+pub trait PersistedBatchWriter: Debug + Send {
+    /// Closes the current table and begins writing a fresh table into the same generation.
+    ///
+    /// # Errors
+    /// Returns an error if flushing the previous table or opening the next fails.
+    fn next_table(&mut self, name: String, fields: Vec<Field>) -> Result<()>;
+    /// Closes the current table and begins extending an existing table in place.
+    ///
+    /// # Errors
+    /// Returns an error if flushing the previous table or preparing the extension fails.
+    fn next_extend(&mut self, name: String, fields: Vec<Field>) -> Result<()>;
+    /// Closes the current table and begins replacing an existing table in place.
+    ///
+    /// # Errors
+    /// Returns an error if flushing the previous table or opening the replacement fails.
+    fn next_replace(&mut self, name: String, fields: Vec<Field>) -> Result<()>;
+    /// Declares physical clustering metadata for the table currently being written.
+    ///
+    /// # Errors
+    /// Returns an error if the clustering declaration is invalid for the table schema.
+    fn declare(&mut self, clustering: Clustering) -> Result<()>;
+    /// Attaches table constraints, defaults, checks, and indexes to the current table.
+    ///
+    /// # Errors
+    /// Returns an error if the constraints cannot be encoded.
+    fn constrain(&mut self, constraints: Constraints) -> Result<()>;
+    /// Appends a chunk of rows to the table currently being written.
+    ///
+    /// # Errors
+    /// Returns an error if encoding or writing fails.
+    fn append(&mut self, chunk: &Chunk) -> Result<()>;
+    /// Sets the committed view/sequence/type metadata entries for this generation.
+    fn set_views(&mut self, views: Vec<ViewEntry>);
+    /// Sets the durable WAL anchor recorded with this generation.
+    fn set_log_anchor(&mut self, anchor: LogAnchor);
+    /// Sets deletion/patch marks carried forward for unmodified tables in this generation.
+    fn set_marks(&mut self, marks: Vec<(String, GoneRows)>);
+    /// Marks tables to omit from this generation.
+    fn set_dropped(&mut self, dropped: Vec<String>);
+    /// Caps memory spent on global dictionaries during this write generation.
+    fn set_dictionary_cap(&mut self, cap: u64);
+    /// Atomically publishes every table written in this generation.
+    ///
+    /// # Errors
+    /// Returns an error if flushing, syncing, or slot publication fails.
+    fn finish(self: Box<Self>) -> Result<()>;
+}
+
+/// Parameters for opening a parallel streaming table load writer.
+#[derive(Debug, Clone)]
+pub struct StreamWriteSpec {
+    /// Target database file path.
+    pub target: PathBuf,
+    /// Table name being loaded.
+    pub table_name: String,
+    /// Table column schema.
+    pub fields: Vec<Field>,
+    /// Optional physical clustering order declared on the table.
+    pub clustering: Option<Clustering>,
+    /// Table constraints (primary/unique keys) persisted alongside the table.
+    pub constraints: Constraints,
+    /// Optional database memory limit used to cap dictionary memory.
+    pub memory_limit: Option<u64>,
+    /// `true` to write a new sibling temporary file and atomically rename over `target`; `false`
+    /// to append a new generation in place inside an existing database file.
+    pub create_new_file: bool,
+}
+
+/// Per-worker parallel encoding lane owned by one pipeline worker during a streaming load.
+pub trait PersistedStreamLane: Debug + Send {
+    /// Marks the start of a new source morsel, flushing any open stripe from the previous morsel.
+    ///
+    /// # Errors
+    /// Returns an error if encoding or writing the previous stripe fails.
+    fn start_morsel(&mut self, morsel: u64) -> Result<()>;
+    /// Absorbs one chunk of rows into this worker's active stripe buffer.
+    ///
+    /// # Errors
+    /// Returns an error if encoding or writing a full stripe fails.
+    fn push(&mut self, chunk: Chunk) -> Result<()>;
+    /// Flushes remaining rows in this lane and reports worker timing to the load profile.
+    ///
+    /// # Errors
+    /// Returns an error if final stripe encoding or writing fails.
+    fn finish(self: Box<Self>) -> Result<()>;
+}
+
+/// Parallel streaming table writer supporting concurrent stripe encoding and atomic publication.
+pub trait PersistedStreamWriter: Debug + Send + Sync {
+    /// Preferred morsel gather row count for optimal stripe sizing.
+    fn gather_rows(&self) -> usize;
+    /// Live load profile tracking encode, merge, write, and publish stages.
+    fn profile(&self) -> Arc<LoadProfile>;
+    /// Allocates a worker-local lane for parallel chunk ingestion.
+    fn new_lane(&self) -> Box<dyn PersistedStreamLane>;
+    /// Finalizes and atomically publishes the loaded table to disk.
+    ///
+    /// # Errors
+    /// Returns an error if closing the writer or publishing the file fails.
+    fn commit(&self) -> Result<()>;
+    /// Aborts the load, removing any temporary file and closing the load profile.
+    fn abort(&self);
+}
+
+/// Pending text-sketch (trigram/posting) work prepared against a persisted catalog snapshot.
+pub trait PendingTextSketches: Debug + Send {
+    /// Table names whose text sketches need rebuilding.
+    fn tables(&self) -> &[String];
+    /// Executes the pending sketch builds on disk.
+    ///
+    /// # Errors
+    /// Returns an error if reading pages or attaching sections fails.
+    fn build(self: Box<Self>) -> Result<()>;
+}
+
+/// Storage-agnostic database-file persistence backend contract.
+///
+/// Implemented by concrete storage engines (such as `brew-storage-native`) and registered once at
+/// composition time so `brew-engine` orchestrates recovery, checkpoints, maintenance, and loads
+/// strictly through `brew-storage` abstractions.
+pub trait PersistedDatabaseStore: Debug + Send + Sync {
+    /// Whether `ty` can be persisted by this storage backend.
+    fn stores_type(&self, ty: &LogicalType) -> bool;
+    /// Whether `ty` supports graph key-map indexing.
+    fn is_mappable_key_type(&self, ty: &LogicalType) -> bool;
+    /// Encodes a single or composite key-column index list into the backend's key identifier.
+    fn key_of(&self, columns: &[usize]) -> Option<usize>;
+    /// Creates a new shared page cache with an optional byte budget.
+    fn new_page_cache(&self, budget_bytes: Option<usize>) -> Arc<dyn PersistedPageCache>;
+    /// Creates a streaming content hasher for mirror/cache file naming.
+    fn new_content_hasher(&self) -> Box<dyn ContentHasher>;
+    /// Opens an existing persisted database file as a read-only [`PersistedCatalog`].
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be opened or its catalog header is invalid.
+    fn open_catalog(
+        &self,
+        path: &Path,
+        cache: Option<&dyn PersistedPageCache>,
+    ) -> Result<Box<dyn PersistedCatalog>>;
+    /// Writes a valid empty database file carrying only `views` and an optional WAL `anchor`.
+    ///
+    /// # Errors
+    /// Returns an error if creating or syncing the file fails.
+    fn write_empty(
+        &self,
+        path: &Path,
+        views: &[ViewEntry],
+        anchor: Option<&LogAnchor>,
+    ) -> Result<()>;
+    /// Starts a fresh database file writer with `table` as its first table.
+    ///
+    /// # Errors
+    /// Returns an error if creating the file fails.
+    fn begin_create(
+        &self,
+        path: &Path,
+        table: String,
+        fields: Vec<Field>,
+    ) -> Result<Box<dyn PersistedBatchWriter>>;
+    /// Opens an existing database file writer to add a new `table`.
+    ///
+    /// # Errors
+    /// Returns an error if opening the file fails.
+    fn begin_open(
+        &self,
+        path: &Path,
+        table: String,
+        fields: Vec<Field>,
+    ) -> Result<Box<dyn PersistedBatchWriter>>;
+    /// Opens an existing database file writer to extend `table` in place.
+    ///
+    /// # Errors
+    /// Returns an error if opening the file or matching the table fails.
+    fn begin_extend(
+        &self,
+        path: &Path,
+        table: String,
+        fields: Vec<Field>,
+    ) -> Result<Box<dyn PersistedBatchWriter>>;
+    /// Opens an existing database file writer to replace `table` in place.
+    ///
+    /// # Errors
+    /// Returns an error if opening the file fails.
+    fn begin_replace(
+        &self,
+        path: &Path,
+        table: String,
+        fields: Vec<Field>,
+    ) -> Result<Box<dyn PersistedBatchWriter>>;
+    /// Whether `table` in `path` can be extended in place with `rows` new rows.
+    ///
+    /// # Errors
+    /// Returns an error if inspecting the committed file fails.
+    fn can_extend(
+        &self,
+        path: &Path,
+        table: &str,
+        fields: &[Field],
+        rows: usize,
+        marked: bool,
+    ) -> Result<bool>;
+    /// Updates stored constraints and NOT NULL flags for `table` in place.
+    ///
+    /// # Errors
+    /// Returns an error if restating constraints fails.
+    fn restate_constraints(
+        &self,
+        path: &Path,
+        table: &str,
+        constraints: Constraints,
+        not_null: &[bool],
+    ) -> Result<bool>;
+    /// Commits updated views, WAL anchor, deletion marks, and dropped tables without rewriting data.
+    ///
+    /// # Errors
+    /// Returns an error if publishing the new generation fails.
+    fn restate_dropping(
+        &self,
+        path: &Path,
+        views: &[ViewEntry],
+        anchor: Option<&LogAnchor>,
+        marks: &[(String, GoneRows)],
+        dropped: &[String],
+    ) -> Result<()>;
+    /// Records the current storage device card inside `path`.
+    ///
+    /// # Errors
+    /// Returns an error if reading or updating the file fails.
+    fn keep_device_card(&self, path: &Path) -> Result<()>;
+    /// Attaches opaque auxiliary sections (such as sealed key runs) to `table` in `path`.
+    ///
+    /// # Errors
+    /// Returns an error if attaching the sections fails.
+    fn attach_sections(
+        &self,
+        path: &Path,
+        table: &str,
+        attachments: &[SectionAttachment],
+    ) -> Result<()>;
+    /// Builds graph key maps over `columns` of `table` in `path`.
+    ///
+    /// # Errors
+    /// Returns an error if building or writing key maps fails.
+    fn build_key_maps(&self, path: &Path, table: &str, columns: &[usize]) -> Result<()>;
+    /// Builds graph forward links for `edges` in `path`.
+    ///
+    /// # Errors
+    /// Returns an error if building or writing links fails.
+    fn build_links(&self, path: &Path, edges: &[Edge]) -> Result<()>;
+    /// Inspects `path` and prepares pending text-sketch (trigram/posting) rebuild work.
+    ///
+    /// # Errors
+    /// Returns an error if opening the catalog fails.
+    fn prepare_text_sketches(
+        &self,
+        path: &Path,
+        cache: &dyn PersistedPageCache,
+    ) -> Result<Box<dyn PendingTextSketches>>;
+    /// Opens a parallel streaming load writer for bulk table ingestion.
+    ///
+    /// # Errors
+    /// Returns an error if initializing the writer or scratch file fails.
+    fn open_stream_writer(&self, spec: StreamWriteSpec) -> Result<Arc<dyn PersistedStreamWriter>>;
+}
+
+static DEFAULT_PERSISTED_STORE: OnceLock<Arc<dyn PersistedDatabaseStore>> = OnceLock::new();
+
+/// Registers the process-wide default [`PersistedDatabaseStore`] implementation.
+pub fn register_default_persisted_store(store: Arc<dyn PersistedDatabaseStore>) {
+    let _ = DEFAULT_PERSISTED_STORE.set(store);
+}
+
+/// Returns the registered default [`PersistedDatabaseStore`], or an error if none was registered.
+///
+/// # Errors
+/// Returns an internal error if the embedding runtime has not registered a persisted store yet.
+pub fn default_persisted_store() -> Result<Arc<dyn PersistedDatabaseStore>> {
+    DEFAULT_PERSISTED_STORE.get().cloned().ok_or_else(|| {
+        Error::internal("no default PersistedDatabaseStore has been registered by the engine")
+    })
 }
