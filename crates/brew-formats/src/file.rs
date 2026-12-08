@@ -23,25 +23,30 @@
 //!
 //! [`Columns::Parquet`]: crate::table::Columns::Parquet
 
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::csv::dialect::{GivenExt, given_format};
-use crate::csv::{Given, Reader as CsvReader, Retype};
-use crate::parquet::{MetadataTable, Reader};
-use brew_common::bounds::Zones;
+use crate::csv::{Given, Part as CsvPart, Reader as CsvReader, Retype, Split as CsvSplit};
+use crate::parquet::{MetadataTable, RawFooter, Reader, skips_with_nan};
+use brew_common::bounds::{Test, Zones};
 use brew_common::stat::Direction;
-use brew_common::{Error, Field, LogicalType, Provenance, Result, Stat, Value};
+use brew_common::{Error, Field, LogicalType, Provenance, Result, SessionTimeZone, Stat, Value};
+use brew_functions::common::cast_in_time_zone;
 use brew_functions::kernels::json::scan;
 use brew_io::{File, Filesystem, OpenMode, RealFilesystem};
 use brew_storage::format::{
-    Extras, FileCompression, FormatInspector, ParquetMetadataKind,
+    CsvFileReader, CsvFileSplit, CsvPartReader, Extras, FileCompression, FormatInspector,
+    ParquetFileReader, ParquetMetadataKind,
 };
 pub use brew_storage::format::{
     Footers, MAIN_FILE, TYPES_SET, content_files, csv_columns, csv_types, files, is_file,
     is_pattern, union_fields,
 };
 use brew_vector::compress::{gzip, zstd};
+use brew_vector::{Chunk, Vector};
 
 /// A reader over the Parquet file at `path`, positioned before its first row group.
 ///
@@ -521,8 +526,8 @@ pub fn parquet_outline(path: &str) -> Result<Footers> {
 /// # Errors
 ///
 /// When the file is missing, and everything [`crate::parquet::RawFooter::read`] reports.
-pub fn parquet_footer(path: &str) -> Result<crate::parquet::RawFooter> {
-    crate::parquet::RawFooter::read(open_file(path)?.as_ref(), path)
+pub fn parquet_footer(path: &str) -> Result<RawFooter> {
+    RawFooter::read(open_file(path)?.as_ref(), path)
 }
 
 /// Whether each row group's bloom filter for top level column `column` of the Parquet file at
@@ -533,7 +538,7 @@ pub fn parquet_footer(path: &str) -> Result<crate::parquet::RawFooter> {
 /// When the file is missing or cannot be read.
 pub fn parquet_bloom_excludes(
     path: &str,
-    footer: &crate::parquet::RawFooter,
+    footer: &RawFooter,
     column: usize,
     value: &Value,
 ) -> Result<Vec<bool>> {
@@ -696,20 +701,165 @@ pub fn csv_fields(paths: &[String], given: Given) -> Result<(Vec<Field>, usize)>
     Ok((fields, main))
 }
 
+impl ParquetFileReader for Reader {
+    fn fields(&self) -> Vec<Field> {
+        Reader::fields(self)
+    }
+
+    fn project(&mut self, columns: &[usize]) -> Result<()> {
+        Reader::project(self, columns)
+    }
+
+    fn as_string(&mut self, mask: &[bool]) {
+        Reader::as_string(self, mask);
+    }
+
+    fn row_group_count(&self) -> usize {
+        self.metadata().row_groups.len()
+    }
+
+    fn row_group_rows(&self, group: usize) -> i64 {
+        self.metadata().row_groups.get(group).map_or(0, |rg| rg.rows)
+    }
+
+    fn skips_group(&self, group: usize, tests: &[Test], can_have_nan: bool) -> bool {
+        let metadata = self.metadata();
+        metadata
+            .row_groups
+            .get(group)
+            .is_some_and(|rg| skips_with_nan(tests, rg, &metadata.schema, can_have_nan))
+    }
+
+    fn split_groups(&self, groups: Range<usize>) -> Result<Box<dyn ParquetFileReader>> {
+        Ok(Box::new(self.split(groups)?))
+    }
+
+    fn split_rows(&self, group: usize, rows: Range<usize>) -> Result<Box<dyn ParquetFileReader>> {
+        Ok(Box::new(Reader::split_rows(self, group, rows)?))
+    }
+
+    fn next_chunk(&mut self) -> Result<Option<Chunk>> {
+        Reader::next_chunk(self)
+    }
+
+    fn rows_at(&mut self, rows: &[u64]) -> Result<Chunk> {
+        Reader::rows_at(self, rows)
+    }
+
+    fn bytes_read(&self) -> u64 {
+        Reader::bytes_read(self)
+    }
+
+    fn page_bytes(&self) -> Option<u64> {
+        Reader::page_bytes(self).ok()
+    }
+
+    fn chunk_bytes(&self) -> u64 {
+        Reader::chunk_bytes(self)
+    }
+}
+
+impl CsvPartReader for CsvPart {
+    fn next_chunk(&mut self) -> Result<Option<Chunk>> {
+        CsvPart::next_chunk(self)
+    }
+
+    fn bytes_read(&self) -> u64 {
+        CsvPart::bytes_read(self)
+    }
+}
+
+#[derive(Debug)]
+struct SharedCsvSplit(Arc<CsvSplit>);
+
+impl CsvFileSplit for SharedCsvSplit {
+    fn ranges(&self) -> usize {
+        CsvSplit::ranges(&self.0)
+    }
+
+    fn part(&self, index: usize) -> Box<dyn CsvPartReader> {
+        Box::new(self.0.part(index))
+    }
+}
+
+impl CsvFileReader for CsvReader {
+    fn fields(&self) -> Vec<Field> {
+        CsvReader::fields(self)
+    }
+
+    fn project(&mut self, columns: &[usize]) -> Result<()> {
+        CsvReader::project(self, columns)
+    }
+
+    fn retype(&mut self, types: &[LogicalType]) -> Result<()> {
+        CsvReader::retype(self, types)
+    }
+
+    fn next_chunk(&mut self) -> Result<Option<Chunk>> {
+        CsvReader::next_chunk(self)
+    }
+
+    fn bytes_read(&self) -> u64 {
+        CsvReader::bytes_read(self)
+    }
+
+    fn ranges(&self, size: u64) -> usize {
+        CsvReader::ranges(self, size)
+    }
+
+    fn into_split(self: Box<Self>, ranges: usize) -> Arc<dyn CsvFileSplit> {
+        Arc::new(SharedCsvSplit(Arc::new(CsvSplit::new(*self, ranges))))
+    }
+}
+
+fn metadata_table(kind: ParquetMetadataKind) -> MetadataTable {
+    match kind {
+        ParquetMetadataKind::Columns => MetadataTable::Columns,
+        ParquetMetadataKind::Schema => MetadataTable::Schema,
+        ParquetMetadataKind::KeyValue => MetadataTable::KeyValue,
+        ParquetMetadataKind::File => MetadataTable::File,
+        ParquetMetadataKind::Full => MetadataTable::Full,
+    }
+}
+
+fn printed_metadata_rows(
+    table: MetadataTable,
+    footer: &RawFooter,
+    path: &str,
+    time_zone: SessionTimeZone,
+) -> Result<Vec<Vec<Value>>> {
+    let fields = table.fields();
+    let mut rows = table.rows(footer, path)?;
+    for row in &mut rows {
+        for (value, field) in row.iter_mut().zip(&fields) {
+            let typed = !matches!(value, Value::Null | Value::Varchar(_));
+            if field.ty == LogicalType::Varchar && typed {
+                let held = Vector::from_values(value.logical_type(), std::slice::from_ref(value))?;
+                let cast = cast_in_time_zone(&held, &LogicalType::Varchar, false, Some(time_zone))?;
+                *value = cast.value_at(0);
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn is_nested_type(ty: &LogicalType) -> bool {
+    matches!(
+        ty,
+        LogicalType::Struct(_)
+            | LogicalType::List(_)
+            | LogicalType::Array(..)
+            | LogicalType::Map(..)
+    )
+}
+
 /// Concrete [`FormatInspector`] backed by `brew-formats`' Parquet, CSV, Hive, and JSON readers.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultFormatInspector;
 
 impl FormatInspector for DefaultFormatInspector {
     fn parquet_metadata_fields(&self, kind: ParquetMetadataKind) -> Vec<Field> {
-        let table = match kind {
-            ParquetMetadataKind::Columns => MetadataTable::Columns,
-            ParquetMetadataKind::Schema => MetadataTable::Schema,
-            ParquetMetadataKind::KeyValue => MetadataTable::KeyValue,
-            ParquetMetadataKind::File => MetadataTable::File,
-            ParquetMetadataKind::Full => MetadataTable::Full,
-        };
-        table.fields()
+        metadata_table(kind).fields()
     }
 
     fn parquet_file_fields(&self, path: &str) -> Result<Vec<Field>> {
@@ -769,6 +919,113 @@ impl FormatInspector for DefaultFormatInspector {
             FileCompression::Zstd => scan::Compression::Zstd,
         };
         json_text(path, compression)
+    }
+
+    fn open_parquet_reader(&self, path: &str) -> Result<Box<dyn ParquetFileReader>> {
+        Ok(Box::new(open_parquet(path)?))
+    }
+
+    fn open_csv_reader(&self, path: &str, given: Given) -> Result<Box<dyn CsvFileReader>> {
+        Ok(Box::new(open_csv(path, given)?))
+    }
+
+    fn csv_split_size(&self) -> u64 {
+        crate::csv::split::size()
+    }
+
+    fn csv_check_agreement(
+        &self,
+        first: &str,
+        path: &str,
+        wanted: &[Field],
+        held: &[Field],
+    ) -> Result<()> {
+        let found = crate::csv::disagreements(wanted, held);
+        if !found.is_empty() {
+            return Err(crate::csv::mismatch(first, path, &found));
+        }
+        Ok(())
+    }
+
+    fn hive_partitions(&self, path: &str) -> BTreeMap<String, String> {
+        crate::hive::partitions(path)
+    }
+
+    fn hive_value(&self, key: &str, text: &str, ty: &LogicalType) -> Result<Value> {
+        crate::hive::hive_value(key, text, ty)
+    }
+
+    fn parquet_metadata_rows(
+        &self,
+        kind: ParquetMetadataKind,
+        paths: &[String],
+        time_zone: SessionTimeZone,
+    ) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
+        let table = metadata_table(kind);
+        let mut rows = Vec::new();
+        for path in paths {
+            let footer = parquet_footer(path)?;
+            if table != MetadataTable::Full {
+                rows.extend(printed_metadata_rows(table, &footer, path, time_zone)?);
+                continue;
+            }
+            let mut row = Vec::with_capacity(MetadataTable::PARTS.len());
+            for part in MetadataTable::PARTS {
+                let fields = part.fields();
+                let values = printed_metadata_rows(part, &footer, path, time_zone)?
+                    .into_iter()
+                    .map(|values| {
+                        let names = fields.iter().map(|field| field.name.clone());
+                        Value::Struct(names.zip(values).collect())
+                    })
+                    .collect();
+                row.push(Value::List { element: LogicalType::Struct(fields), values });
+            }
+            rows.push(row);
+        }
+        Ok((table.fields(), rows))
+    }
+
+    fn parquet_bloom_probe(
+        &self,
+        paths: &[String],
+        column: &str,
+        probe: &Value,
+        time_zone: SessionTimeZone,
+    ) -> Result<Vec<Vec<Value>>> {
+        let held = Vector::from_values(probe.logical_type(), std::slice::from_ref(probe))?;
+        let mut rows = Vec::new();
+        for path in paths {
+            let footer = parquet_footer(path)?;
+            let Some((at, ty, group)) = footer.probe_column(column)? else {
+                return Err(Error::invalid_input(format!("Column {column} not found in {path}")));
+            };
+            if is_nested_type(&ty)
+                && !is_nested_type(&probe.logical_type())
+                && !matches!(probe, Value::Varchar(_))
+            {
+                return Err(Error::invalid_input(format!(
+                    "Failed to cast value: Unimplemented type for cast ({} -> {ty})",
+                    probe.logical_type()
+                )));
+            }
+            let value = cast_in_time_zone(&held, &ty, false, Some(time_zone))
+                .map_err(|error| {
+                    Error::invalid_input(format!("Failed to cast value: {}", error.message()))
+                })?
+                .value_at(0);
+            let value = if group { Value::Null } else { value };
+            let excludes = parquet_bloom_excludes(path, &footer, at, &value)?;
+            for (group, excludes) in excludes.into_iter().enumerate() {
+                let group = i64::try_from(group).unwrap_or(i64::MAX);
+                rows.push(vec![
+                    Value::Varchar(path.clone()),
+                    Value::BigInt(group),
+                    Value::Boolean(excludes),
+                ]);
+            }
+        }
+        Ok(rows)
     }
 }
 

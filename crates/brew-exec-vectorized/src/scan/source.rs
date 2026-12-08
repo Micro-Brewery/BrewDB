@@ -19,15 +19,16 @@ use brew_common::stage::{self, Stage};
 use brew_common::{
     Error, Field, LogicalType, PlanErrors, Result, Session, SessionTimeZone, SqlState, Value,
 };
-use brew_formats::csv::{Part, Reader as CsvReader, Split};
+use brew_common::bounds::{Bound, Op, Test};
+use brew_storage::format::{
+    CsvFileReader, CsvFileSplit, CsvPartReader, FileCompression, Given, ParquetFileReader,
+    default_format_inspector,
+};
 use brew_vector::encoding::sequence::Sequence;
 use brew_pipeline::GlobalSourceState;
 use brew_physical_planner::ScanCursor;
 use brew_pipeline::{Compaction, Gauge, narrow};
 use brew_pipeline::{Morsel, Progress};
-use brew_formats::{
-    Given, csv_given, hive_value, json_text, open_csv, open_parquet, partitions,
-};
 use brew_functions::{FILE_ROW_NUMBER, TableFunction, series_length};
 use brew_functions::common::cast;
 use brew_storage::graph_model::{NO_PARENT, Rid, Rids};
@@ -35,7 +36,6 @@ use brew_functions::kernels::json::scan;
 use brew_functions::kernels::{Stepping, moment_steps, zoned_steps};
 use brew_common::metrics::Counters;
 use brew_storage::persisted::{PersistedTable, RunProjectionScanner};
-use brew_formats::parquet::{Bound, Op, Reader, Test, skips_with_nan};
 use brew_logical_planner::{
     CastExpr, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr,
     ExprRef, FunctionExpr, NodeRef, Plan, Slice,
@@ -3964,11 +3964,8 @@ fn gather_rows(reader: &FileReader, cut: usize, threads: usize, asked: usize) ->
     if cut != 0 || asked == 0 {
         return 0;
     }
-    let total = parquet
-        .metadata()
-        .row_groups
-        .iter()
-        .map(|group| usize::try_from(group.rows).unwrap_or(usize::MAX))
+    let total = (0..parquet.row_group_count())
+        .map(|at| group_rows(parquet.as_ref(), at))
         .fold(0_usize, usize::saturating_add);
     gather_target(total, threads, asked)
 }
@@ -4038,7 +4035,7 @@ fn morsel_rows(reader: &FileReader, groups: usize, threads: usize) -> usize {
         return 0;
     }
     let page = parquet.page_bytes().unwrap_or(u64::MAX);
-    cut_rows(page, parquet.chunk_bytes(), group_rows(parquet, 0), groups, threads)
+    cut_rows(page, parquet.chunk_bytes(), group_rows(parquet.as_ref(), 0), groups, threads)
 }
 
 /// The arithmetic of [`morsel_rows`], with the file already asked its questions.
@@ -4078,12 +4075,8 @@ fn parts(rows: usize, target: usize) -> usize {
 }
 
 /// How many rows the row group at `at` holds, or none if it is not a group this file has.
-fn group_rows(reader: &Reader, at: usize) -> usize {
-    reader
-        .metadata()
-        .row_groups
-        .get(at)
-        .map_or(0, |group| usize::try_from(group.rows).unwrap_or(usize::MAX))
+fn group_rows(reader: &dyn ParquetFileReader, at: usize) -> usize {
+    usize::try_from(reader.row_group_rows(at)).unwrap_or(usize::MAX)
 }
 
 /// Decides how finely the file being cut is worth cutting, and how many morsels that comes to.
@@ -4101,12 +4094,8 @@ fn aim(cutting: &mut Cutting) {
 /// How many morsels a whole file comes to, which is what [`GlobalSourceState::morsels`] answers with.
 fn pieces(reader: &FileReader, target: usize, gather: usize) -> usize {
     let FileReader::Parquet(reader) = reader else { return 1 };
-    let rows: Vec<usize> = reader
-        .metadata()
-        .row_groups
-        .iter()
-        .map(|group| usize::try_from(group.rows).unwrap_or(usize::MAX))
-        .collect();
+    let rows: Vec<usize> =
+        (0..reader.row_group_count()).map(|at| group_rows(reader.as_ref(), at)).collect();
     morsels_of(&rows, target, gather)
 }
 
@@ -4183,7 +4172,7 @@ struct Cutting {
     /// The CSV file being cut, once it has been cut into ranges, and the next range to hand out.
     ///
     /// The reader it was opened with is inside it, so [`Cutting::reader`] is `None` while it is set.
-    split: Option<(Arc<Split>, usize)>,
+    split: Option<(Arc<dyn CsvFileSplit>, usize)>,
     /// [`Piece::missing`] for the file being cut.
     missing: Vec<usize>,
 }
@@ -4458,13 +4447,13 @@ impl<'a> FileScan<'a> {
         if cutting.threads <= 1 || self.numbered {
             return;
         }
-        let size = brew_formats::csv::split::size();
+        let size = default_format_inspector().csv_split_size();
         match cutting.reader.take() {
             Some(FileReader::Csv(reader)) if reader.ranges(size) > 1 => {
                 let ranges = reader.ranges(size);
-                let split = Split::new(reader, ranges);
+                let split = reader.into_split(ranges);
                 cutting.pieces = split.ranges();
-                cutting.split = Some((Arc::new(split), 0));
+                cutting.split = Some((split, 0));
             }
             other => cutting.reader = other,
         }
@@ -4496,14 +4485,12 @@ impl<'a> FileScan<'a> {
             // rather than handed out and thrown away downstream, which is the whole point: the data
             // pages of a skipped group are never read, never decompressed and never decoded. The row
             // counter still moves, because a later group's rows keep the numbers the file gives them.
-            let metadata = reader.metadata();
             while cutting.group < cutting.groups {
-                let Some(group) = metadata.row_groups.get(cutting.group) else { break };
-                if !skips_with_nan(&cutting.skipping, group, &metadata.schema, self.can_have_nan) {
+                if !reader.skips_group(cutting.group, &cutting.skipping, self.can_have_nan) {
                     break;
                 }
+                cutting.row = cutting.row.saturating_add(reader.row_group_rows(cutting.group));
                 cutting.group += 1;
-                cutting.row = cutting.row.saturating_add(group.rows);
                 cutting.skipped = cutting.skipped.saturating_add(1);
                 if let Some(counters) = &self.counters {
                     counters.part_pruned();
@@ -4513,37 +4500,29 @@ impl<'a> FileScan<'a> {
         let piece = match cutting.reader.as_ref() {
             Some(FileReader::Parquet(reader)) if cutting.group < cutting.groups => {
                 let at = cutting.group;
-                let rows = group_rows(reader, at);
+                let rows = group_rows(reader.as_ref(), at);
                 // A run of small groups goes out as one morsel. It stops at a group the filter
                 // rules out, which the loop above steps over when the next morsel is cut.
                 let taken = if cutting.part == 0 && cutting.gather > rows {
-                    let metadata = reader.metadata();
-                    let later = metadata.row_groups.get(at + 1..cutting.groups).unwrap_or(&[]);
-                    let later = later
-                        .iter()
-                        .take_while(|group| {
-                            !skips_with_nan(
-                                &cutting.skipping,
-                                group,
-                                &metadata.schema,
-                                self.can_have_nan,
-                            )
+                    let later = (at + 1..cutting.groups)
+                        .take_while(|&group| {
+                            !reader.skips_group(group, &cutting.skipping, self.can_have_nan)
                         })
-                        .map(|group| usize::try_from(group.rows).unwrap_or(usize::MAX));
+                        .map(|group| group_rows(reader.as_ref(), group));
                     gathered(rows, later, cutting.gather)
                 } else {
                     1
                 };
                 if taken > 1 {
                     let covered = (at..at + taken)
-                        .map(|group| group_rows(reader, group))
+                        .map(|group| group_rows(reader.as_ref(), group))
                         .fold(0_usize, usize::saturating_add);
                     if let Some(counters) = &self.counters {
                         for _ in 0..taken {
                             counters.part_read();
                         }
                     }
-                    let split = reader.split(at..at + taken)?;
+                    let split = reader.split_groups(at..at + taken)?;
                     cutting.group = at + taken;
                     let row = cutting.row;
                     cutting.row =
@@ -4625,7 +4604,7 @@ impl<'a> FileScan<'a> {
         let rows = chunk.len();
         let path = self.paths.get(piece.file).map_or("", String::as_str);
         let found = if self.slots.iter().any(|slot| matches!(slot, Slot::Hive(_))) {
-            partitions(path)
+            default_format_inspector().hive_partitions(path)
         } else {
             BTreeMap::new()
         };
@@ -4645,7 +4624,7 @@ impl<'a> FileScan<'a> {
                 Slot::Filename => Vector::constant(ty, Value::Varchar(path.to_string()), rows),
                 Slot::Hive(key) => {
                     let text = found.get(key).map_or("", String::as_str);
-                    let value = hive_value(key, text, &ty)?;
+                    let value = default_format_inspector().hive_value(key, text, &ty)?;
                     Vector::constant(ty, value, rows)
                 }
             });
@@ -4819,10 +4798,10 @@ impl GlobalSourceState for FileScan<'_> {
 /// chunks.
 #[derive(Debug)]
 enum FileReader {
-    Parquet(Reader),
-    Csv(CsvReader),
+    Parquet(Box<dyn ParquetFileReader>),
+    Csv(Box<dyn CsvFileReader>),
     Json(JsonReader),
-    Part(Part),
+    Part(Box<dyn CsvPartReader>),
 }
 
 impl FileReader {
@@ -4836,9 +4815,10 @@ impl FileReader {
         if let Some(json) = json {
             return Ok(Self::Json(JsonReader::open(path, Arc::clone(json))?));
         }
+        let inspector = default_format_inspector();
         match function {
-            TableFunction::ReadCsv => Ok(Self::Csv(open_csv(path, given)?)),
-            _ => Ok(Self::Parquet(open_parquet(path)?)),
+            TableFunction::ReadCsv => Ok(Self::Csv(inspector.open_csv_reader(path, given)?)),
+            _ => Ok(Self::Parquet(inspector.open_parquet_reader(path)?)),
         }
     }
 
@@ -4903,7 +4883,7 @@ impl FileReader {
     /// Zero for CSV, which has none, and whose morsels are its ranges.
     fn row_groups(&self) -> usize {
         match self {
-            Self::Parquet(reader) => reader.metadata().row_groups.len(),
+            Self::Parquet(reader) => reader.row_group_count(),
             Self::Csv(_) | Self::Json(_) | Self::Part(_) => 0,
         }
     }
@@ -4936,7 +4916,13 @@ struct JsonReader {
 
 impl JsonReader {
     fn open(path: &str, json: Arc<(scan::Options, scan::Settled)>) -> Result<Self> {
-        let text: Arc<str> = Arc::from(json_text(path, json.0.compression)?);
+        let compression = match json.0.compression {
+            scan::Compression::Auto => FileCompression::Auto,
+            scan::Compression::None => FileCompression::None,
+            scan::Compression::Gzip => FileCompression::Gzip,
+            scan::Compression::Zstd => FileCompression::Zstd,
+        };
+        let text: Arc<str> = Arc::from(default_format_inspector().json_text(path, compression)?);
         let bytes = text.len() as u64;
         Ok(Self { path: path.to_string(), text, json, reading: None, bytes })
     }
@@ -5010,7 +4996,7 @@ fn csv_options(plan: &Plan, options: Slice, settings: Slice) -> Result<Given> {
     if options.len == 0 {
         return Ok(Given::default());
     }
-    csv_given(&named_options(plan, options, settings)?)
+    default_format_inspector().csv_given(&named_options(plan, options, settings)?)
 }
 
 /// The named parameters of a table function call, each with its value.
@@ -5054,7 +5040,7 @@ fn slots(produced: &[Field], named: &[(&str, Value)], paths: &[String]) -> Vec<S
             ("hive_partitioning", Value::Boolean(true)) => {
                 keys = paths
                     .first()
-                    .map(|path| partitions(path))
+                    .map(|path| default_format_inspector().hive_partitions(path))
                     .unwrap_or_default()
                     .into_keys()
                     .collect();
@@ -5140,10 +5126,7 @@ pub(crate) fn positions(
     if matches!(function, TableFunction::ReadCsv)
         && let Some(first) = first
     {
-        let found = brew_formats::csv::disagreements(wanted, held);
-        if !found.is_empty() {
-            return Err(brew_formats::csv::mismatch(first, path, &found));
-        }
+        default_format_inspector().csv_check_agreement(first, path, wanted, held)?;
     }
     let mut positions = Vec::with_capacity(wanted.len());
     for field in wanted {
@@ -5621,6 +5604,9 @@ mod tests {
         else {
             panic!("the plan is a table function");
         };
+        brew_storage::format::register_default_format_inspector(Arc::new(
+            brew_formats::DefaultFormatInspector,
+        ));
         FileScan::new(
             &plan,
             index,

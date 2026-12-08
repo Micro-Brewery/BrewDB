@@ -58,7 +58,7 @@ use brew_pipeline::{Pipeline, Watched, root, root_in_order};
 use brew_functions::TableFunction;
 use brew_functions::aggregate::Accumulator;
 use brew_common::metrics::{Counters, Driver, Report};
-use brew_formats::parquet::{Bound, Op};
+use brew_common::bounds::{Bound, Op};
 use brew_logical_planner::{
     AggregateExpr, BuildSide, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp,
     ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, FunctionExpr, JoinKind, NodeRef,
@@ -2813,8 +2813,24 @@ impl<'a> Building<'a, '_> {
                 | TableFunction::ParquetFileMetadata
                 | TableFunction::ParquetFullMetadata),
             ) => {
-                let kind = brew_formats::parquet_metadata_table(function)
-                    .ok_or_else(|| Error::internal("a parquet table with no footer table"))?;
+                let kind = match function {
+                    TableFunction::ParquetMetadata => {
+                        brew_storage::format::ParquetMetadataKind::Columns
+                    }
+                    TableFunction::ParquetSchema => {
+                        brew_storage::format::ParquetMetadataKind::Schema
+                    }
+                    TableFunction::ParquetKvMetadata => {
+                        brew_storage::format::ParquetMetadataKind::KeyValue
+                    }
+                    TableFunction::ParquetFileMetadata => {
+                        brew_storage::format::ParquetMetadataKind::File
+                    }
+                    TableFunction::ParquetFullMetadata => {
+                        brew_storage::format::ParquetMetadataKind::Full
+                    }
+                    _ => return Err(Error::internal("a parquet table with no footer table")),
+                };
                 let zone = self.session.session_time_zone();
                 let table = parquet_tables(function, kind, plan, args, index, columns, zone)?;
                 let schema = table.schema().clone();

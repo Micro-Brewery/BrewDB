@@ -6,14 +6,17 @@
 //! implementations.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::Debug;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use brew_common::bounds::Zones;
-use brew_common::{Error, Field, LogicalType, Result, Stat, Value};
+use brew_common::bounds::{Test, Zones};
+use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, Stat, Value};
 use brew_io::glob::has_magic;
 use brew_io::{Filesystem, RealFilesystem, expand};
+use brew_vector::Chunk;
 
 /// The name of the setting the binder writes into a `COPY t FROM` plan to say the column types are
 /// the table's rather than the sniffer's, with the number of columns the table has as its value.
@@ -367,10 +370,124 @@ pub fn csv_columns(
     Ok((names, types))
 }
 
-/// Bind-time external format inspection contract implemented by `brew-formats`.
+/// Chunk-level Parquet file reader abstraction consumed by `brew-exec-vectorized` without
+/// depending on `brew-formats`.
+pub trait ParquetFileReader: Debug + Send {
+    /// Output columns stored in the file footer.
+    fn fields(&self) -> Vec<Field>;
+
+    /// Restricts future reads to these column positions in the file.
+    ///
+    /// # Errors
+    /// Returns an error if any column position is out of bounds.
+    fn project(&mut self, columns: &[usize]) -> Result<()>;
+
+    /// Marks which projected binary columns should be decoded as UTF-8 strings.
+    fn as_string(&mut self, mask: &[bool]);
+
+    /// Total number of row groups in this Parquet file.
+    fn row_group_count(&self) -> usize;
+
+    /// Number of rows in `group`.
+    fn row_group_rows(&self, group: usize) -> i64;
+
+    /// Returns whether zone-map tests prove `group` can be skipped safely.
+    fn skips_group(&self, group: usize, tests: &[Test], can_have_nan: bool) -> bool;
+
+    /// Creates an independent reader covering `groups`.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying file cannot be re-opened or split.
+    fn split_groups(&self, groups: Range<usize>) -> Result<Box<dyn ParquetFileReader>>;
+
+    /// Creates an independent reader covering `rows` within `group`.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying file cannot be re-opened or split.
+    fn split_rows(&self, group: usize, rows: Range<usize>) -> Result<Box<dyn ParquetFileReader>>;
+
+    /// Reads the next chunk of rows, or `None` at end of range/file.
+    ///
+    /// # Errors
+    /// Returns an error on IO, decompression, or decoding failure.
+    fn next_chunk(&mut self) -> Result<Option<Chunk>>;
+
+    /// Random-access late materialization of sorted, deduplicated file row ordinals.
+    ///
+    /// # Errors
+    /// Returns an error on IO or decoding failure.
+    fn rows_at(&mut self, rows: &[u64]) -> Result<Chunk>;
+
+    /// Cumulative compressed bytes read so far.
+    fn bytes_read(&self) -> u64;
+
+    /// First page size in bytes across projected columns, if readable.
+    fn page_bytes(&self) -> Option<u64>;
+
+    /// Total uncompressed/compressed chunk bytes of the first row group's projected columns.
+    fn chunk_bytes(&self) -> u64;
+}
+
+/// Chunk-level range reader over one parallel slice of a CSV file.
+pub trait CsvPartReader: Debug + Send {
+    /// Reads the next chunk of rows from this slice, or `None` when done.
+    ///
+    /// # Errors
+    /// Returns an error on IO or CSV conversion failure.
+    fn next_chunk(&mut self) -> Result<Option<Chunk>>;
+
+    /// Cumulative bytes read so far.
+    fn bytes_read(&self) -> u64;
+}
+
+/// Shared parallel CSV split producing independent per-range [`CsvPartReader`] instances.
+pub trait CsvFileSplit: Debug + Send + Sync {
+    /// Number of byte ranges in this split.
+    fn ranges(&self) -> usize;
+
+    /// Opens the reader for range `index`.
+    fn part(&self, index: usize) -> Box<dyn CsvPartReader>;
+}
+
+/// Chunk-level CSV file reader abstraction consumed by `brew-exec-vectorized` without
+/// depending on `brew-formats`.
+pub trait CsvFileReader: Debug + Send {
+    /// Columns inferred or declared for this CSV file.
+    fn fields(&self) -> Vec<Field>;
+
+    /// Restricts future reads to these column positions.
+    ///
+    /// # Errors
+    /// Returns an error if any column position is out of bounds.
+    fn project(&mut self, columns: &[usize]) -> Result<()>;
+
+    /// Overrides the target column types before decoding rows.
+    ///
+    /// # Errors
+    /// Returns an error if the type slice length mismatches.
+    fn retype(&mut self, types: &[LogicalType]) -> Result<()>;
+
+    /// Reads the next chunk of rows, or `None` at EOF.
+    ///
+    /// # Errors
+    /// Returns an error on IO or CSV parsing failure.
+    fn next_chunk(&mut self) -> Result<Option<Chunk>>;
+
+    /// Cumulative bytes read so far.
+    fn bytes_read(&self) -> u64;
+
+    /// Number of parallel ranges of `size` bytes this file splits into.
+    fn ranges(&self, size: u64) -> usize;
+
+    /// Consumes this reader into a shared parallel [`CsvFileSplit`] of `ranges` slices.
+    fn into_split(self: Box<Self>, ranges: usize) -> Arc<dyn CsvFileSplit>;
+}
+
+/// Bind-time and scan-time external format contract implemented by `brew-formats`.
 ///
-/// Decouples `brew-logical-planner` from concrete Parquet, CSV, Hive, and compressed-JSON
-/// format implementations while preserving exact bind-time schema discovery and statistics.
+/// Decouples `brew-logical-planner` and `brew-exec-vectorized` from concrete Parquet, CSV,
+/// Hive, and compressed-JSON format implementations while preserving exact schema discovery,
+/// statistics, and chunk-level streaming scans.
 pub trait FormatInspector: Debug + Send + Sync {
     /// Returns the fixed output columns for a Parquet metadata table function.
     fn parquet_metadata_fields(&self, kind: ParquetMetadataKind) -> Vec<Field>;
@@ -449,6 +566,65 @@ pub trait FormatInspector: Debug + Send + Sync {
     /// # Errors
     /// Returns an IO or invalid-input error if reading, decompression, or UTF-8 validation fails.
     fn json_text(&self, path: &str, compression: FileCompression) -> Result<String>;
+
+    /// Opens a Parquet file for chunk-level scanning and random row fetching.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be opened or its footer is invalid.
+    fn open_parquet_reader(&self, path: &str) -> Result<Box<dyn ParquetFileReader>>;
+
+    /// Opens a CSV file for chunk-level scanning with the given dialect/options.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be opened or sniffed.
+    fn open_csv_reader(&self, path: &str, given: Given) -> Result<Box<dyn CsvFileReader>>;
+
+    /// Minimum byte-range size used for parallel CSV splitting.
+    fn csv_split_size(&self) -> u64;
+
+    /// Verifies that a later CSV file's columns match `wanted` (reporting DuckDB's mismatch error).
+    ///
+    /// # Errors
+    /// Returns an invalid-input error when `held` disagrees with `wanted`.
+    fn csv_check_agreement(
+        &self,
+        first: &str,
+        path: &str,
+        wanted: &[Field],
+        held: &[Field],
+    ) -> Result<()>;
+
+    /// Extracts `key=value` Hive partition entries from `path`.
+    fn hive_partitions(&self, path: &str) -> BTreeMap<String, String>;
+
+    /// Parses one Hive partition directory value into `ty`.
+    ///
+    /// # Errors
+    /// Returns a conversion error if `text` cannot be cast to `ty`.
+    fn hive_value(&self, key: &str, text: &str, ty: &LogicalType) -> Result<Value>;
+
+    /// Reads rows for a Parquet metadata table function across `paths`.
+    ///
+    /// # Errors
+    /// Returns an error if any file cannot be opened or decoded.
+    fn parquet_metadata_rows(
+        &self,
+        kind: ParquetMetadataKind,
+        paths: &[String],
+        time_zone: SessionTimeZone,
+    ) -> Result<(Vec<Field>, Vec<Vec<Value>>)>;
+
+    /// Probes Parquet bloom filters for `column = probe` across `paths`.
+    ///
+    /// # Errors
+    /// Returns an error if any file is missing, lacks `column`, or cannot cast `probe`.
+    fn parquet_bloom_probe(
+        &self,
+        paths: &[String],
+        column: &str,
+        probe: &Value,
+        time_zone: SessionTimeZone,
+    ) -> Result<Vec<Vec<Value>>>;
 }
 
 #[derive(Debug)]
@@ -516,6 +692,55 @@ impl FormatInspector for UnregisteredFormatInspector {
     }
 
     fn json_text(&self, _path: &str, _compression: FileCompression) -> Result<String> {
+        Err(unregistered_inspector_error())
+    }
+
+    fn open_parquet_reader(&self, _path: &str) -> Result<Box<dyn ParquetFileReader>> {
+        Err(unregistered_inspector_error())
+    }
+
+    fn open_csv_reader(&self, _path: &str, _given: Given) -> Result<Box<dyn CsvFileReader>> {
+        Err(unregistered_inspector_error())
+    }
+
+    fn csv_split_size(&self) -> u64 {
+        0
+    }
+
+    fn csv_check_agreement(
+        &self,
+        _first: &str,
+        _path: &str,
+        _wanted: &[Field],
+        _held: &[Field],
+    ) -> Result<()> {
+        Err(unregistered_inspector_error())
+    }
+
+    fn hive_partitions(&self, _path: &str) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
+    fn hive_value(&self, _key: &str, _text: &str, _ty: &LogicalType) -> Result<Value> {
+        Err(unregistered_inspector_error())
+    }
+
+    fn parquet_metadata_rows(
+        &self,
+        _kind: ParquetMetadataKind,
+        _paths: &[String],
+        _time_zone: SessionTimeZone,
+    ) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
+        Err(unregistered_inspector_error())
+    }
+
+    fn parquet_bloom_probe(
+        &self,
+        _paths: &[String],
+        _column: &str,
+        _probe: &Value,
+        _time_zone: SessionTimeZone,
+    ) -> Result<Vec<Vec<Value>>> {
         Err(unregistered_inspector_error())
     }
 }
