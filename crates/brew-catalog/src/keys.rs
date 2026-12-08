@@ -10,7 +10,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use brew_common::{Error, Field, LogicalType, Result, SqlState, Value};
+use brew_common::{Error, Field, Result, SqlState, Value};
+use brew_storage::key_encode::{Encoded, encode_columns, int_block_columns, push};
 use brew_vector::Chunk;
 
 use crate::QualifiedName;
@@ -316,51 +317,20 @@ impl Ints {
     }
 }
 
-/// What one row's key is: none for a key with a null in it, an integer, or the encoding written
-/// into the caller's scratch buffer.
-#[derive(Clone, Copy)]
-pub(crate) enum Encoded {
-    Null,
-    Int(i64),
-    Bytes,
-}
-
 /// The key of one row. The two integer types are the ones [`push`] writes as an `i64` behind the
 /// same tag, so a key of one of them is the same key whichever set it lands in.
-pub(crate) fn encode(chunk: &Chunk, key: &Key, row: usize, out: &mut Vec<u8>) -> Result<Encoded> {
-    out.clear();
-    if let &[column] = key.columns.as_slice() {
-        let value = chunk.column(column)?.value_at(row);
-        return Ok(match value {
-            Value::Integer(v) => Encoded::Int(i64::from(v)),
-            Value::BigInt(v) => Encoded::Int(v),
-            value if push(&value, out) => Encoded::Bytes,
-            _ => Encoded::Null,
-        });
-    }
-    for &column in &key.columns {
-        if !push(&chunk.column(column)?.value_at(row), out) {
-            return Ok(Encoded::Null);
-        }
-    }
-    Ok(Encoded::Bytes)
+#[inline]
+fn encode(chunk: &Chunk, key: &Key, row: usize, out: &mut Vec<u8>) -> Result<Encoded> {
+    encode_columns(chunk, &key.columns, row, out)
 }
 
 /// The keys of every row of the chunk as one block, for a key of one `INTEGER` or `BIGINT` column
 /// with no null in it, which is what a primary key on an `id` is. False for every other key, which
 /// is encoded a row at a time with [`encode`] instead. The block is the same keys `encode` gives,
 /// in the same order, with the row a key is from its place in the block.
-pub(crate) fn int_block(chunk: &Chunk, key: &Key, out: &mut Vec<i64>) -> Result<bool> {
-    let &[column] = key.columns.as_slice() else {
-        return Ok(false);
-    };
-    let vector = chunk.column(column)?;
-    if !matches!(vector.logical_type(), LogicalType::Integer | LogicalType::BigInt)
-        || !vector.never_null()
-    {
-        return Ok(false);
-    }
-    Ok(vector.signed_block(out) && out.len() == chunk.len())
+#[inline]
+fn int_block(chunk: &Chunk, key: &Key, out: &mut Vec<i64>) -> Result<bool> {
+    int_block_columns(chunk, &key.columns, out)
 }
 
 impl Held {
@@ -417,36 +387,6 @@ impl Held {
             }
         }
     }
-}
-
-/// One column of a key onto the end of its encoding, or false for a null.
-pub(crate) fn push(value: &Value, out: &mut Vec<u8>) -> bool {
-    match value {
-        Value::Null => return false,
-        Value::Varchar(text) => {
-            out.push(b's');
-            out.extend_from_slice(&(text.len() as u64).to_le_bytes());
-            out.extend_from_slice(text.as_bytes());
-        }
-        Value::Integer(v) => {
-            out.push(b'i');
-            out.extend_from_slice(&i64::from(*v).to_le_bytes());
-        }
-        Value::BigInt(v) => {
-            out.push(b'i');
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        // A float key is equal to itself whatever sign its zero has, which is what the pin's
-        // comparison says too.
-        Value::Double(0.0) | Value::Float(0.0) => out.extend_from_slice(b"d0"),
-        other => {
-            let text = format!("{other:?}");
-            out.push(b'v');
-            out.extend_from_slice(&(text.len() as u64).to_le_bytes());
-            out.extend_from_slice(text.as_bytes());
-        }
-    }
-    true
 }
 
 impl Key {

@@ -23,7 +23,8 @@ use std::sync::Arc;
 use brew_common::bounds::{Bound, Frequencies, Op, Remainder};
 use brew_common::stat::{Provenance, Stat};
 use brew_common::{Field, Value};
-use brew_storage::MemoryTable;
+
+use crate::MemoryTable;
 
 /// One column's values with the rows holding each, or nothing when the column keeps no list.
 type Listed = Option<Arc<[(Value, u64)]>>;

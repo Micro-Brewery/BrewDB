@@ -1,12 +1,13 @@
 //! The keys of a table's file sealed into a `BREWKI1` run at checkpoint, so that the first lookup
 //! by key after a table is opened reads the run rather than the key of every row in the file.
 //!
-//! A checkpoint writes one section of kind [`section::KEY_RUNS`] for each key and plain unique index
-//! of a table with at least [`FEWEST_ROWS`] rows, under the id [`id`] gives its columns. The payload
-//! is, little endian, the rows of the file the run covers as a `u64`, the count of the key's columns
-//! as a `u32` and each column as a `u32`, then the run (see `brew_storage::index::run`). Each entry is the
-//! normalized key of one row with the row's place in the file as its rid. A row gone when the run
-//! was written has no entry, and neither has a row with a null in its key.
+//! A checkpoint writes one section of kind [`crate::persisted::KEY_RUNS_SECTION`] for each key and
+//! plain unique index of a table with at least [`FEWEST_ROWS`] rows, under the id [`id`] gives its
+//! columns. The payload is, little endian, the rows of the file the run covers as a `u64`, the
+//! count of the key's columns as a `u32` and each column as a `u32`, then the run (see
+//! `brew_storage::index::run`). Each entry is the normalized key of one row with the row's place
+//! in the file as its rid. A row gone when the run was written has no entry, and neither has a row
+//! with a null in its key.
 //!
 //! The rows a checkpoint appended to the file since are the ones the run does not cover, and a
 //! lookup reads their keys the way it reads every key of a table with no run. The rows gone since
@@ -14,11 +15,11 @@
 //! quarter of the table, the next checkpoint writes the run again.
 
 use brew_common::{LogicalType, Result, Value};
-use brew_storage::index::{Hit, Run, RunWriter, normalize};
-use brew_storage::persisted::{KEY_RUNS_SECTION, PersistedTable};
 
 use crate::gone::Gone;
-use crate::keys::{Encoded, Key, int_block};
+use crate::index::{Hit, Run, RunWriter, normalize};
+use crate::key_encode::{Encoded, int_block_columns};
+use crate::persisted::{KEY_RUNS_SECTION, PersistedTable};
 
 /// Tables with fewer rows than this get no run. Reading every key of one costs less than a
 /// millisecond.
@@ -105,13 +106,12 @@ pub fn seal(reader: &dyn PersistedTable, columns: &[usize]) -> Result<Option<Vec
         |part: usize, row: usize| gone.as_ref().is_some_and(|gone| gone.contains(part, row));
     let mut writer = RunWriter::new();
     if let [LogicalType::Integer | LogicalType::BigInt] = types.as_slice() {
-        let projected = Key { columns: vec![0], primary: false };
         let mut keys: Vec<(i64, u64)> = Vec::with_capacity(covered as usize);
         let mut block = Vec::new();
         let mut first = 0_u64;
         for part in 0..reader.parts() {
             let chunk = reader.read_part(part, columns)?;
-            if int_block(&chunk, &projected, &mut block)? {
+            if int_block_columns(&chunk, &[0], &mut block)? {
                 for (row, &key) in block.iter().enumerate() {
                     if !is_gone(part, row) {
                         keys.push((key, first + row as u64));
@@ -119,7 +119,7 @@ pub fn seal(reader: &dyn PersistedTable, columns: &[usize]) -> Result<Option<Vec
                 }
             } else {
                 let column = chunk.column(0)?;
-                // row at a time: the fallback for a part `int_block` cannot read as a block.
+                // row at a time: the fallback for a part `int_block_columns` cannot read as a block.
                 for row in 0..chunk.len() {
                     let key = match column.value_at(row) {
                         Value::Integer(key) => i64::from(key),
@@ -212,7 +212,9 @@ fn covered(head: &[u8], columns: &[usize]) -> Option<u64> {
 /// rows to not be written again: three quarters.
 #[must_use]
 pub fn current(reader: &dyn PersistedTable, columns: &[usize]) -> bool {
-    let Some(head) = reader.usable_section_head(KEY_RUNS_SECTION, id(columns), head_bytes(columns.len())) else {
+    let Some(head) =
+        reader.usable_section_head(KEY_RUNS_SECTION, id(columns), head_bytes(columns.len()))
+    else {
         return false;
     };
     let rows = file_rows(reader);

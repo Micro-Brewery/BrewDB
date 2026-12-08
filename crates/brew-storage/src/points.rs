@@ -14,18 +14,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use brew_common::{Error, LogicalType, Result, Value};
-use brew_storage::index::normalize;
 use brew_vector::Chunk;
 
-use crate::keys::{Encoded, Key, encode, push};
+use crate::index::normalize;
+use crate::key_encode::{Encoded, encode_columns, push};
+use crate::rows::Rows;
 use crate::sealed::Sealed;
-use crate::table::Rows;
 
 /// A hasher for keys that are already spread: an integer key or the bytes of an encoded one,
 /// folded a word at a time. The default hasher is built to resist keys chosen to collide, and on a
 /// lookup that was most of the probe.
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct Fold(u64);
+struct Fold(u64);
 
 /// An odd constant with a well spread bit pattern, which is all the multiply asks of it.
 const ODD: u64 = 0x517c_c1b7_2722_0a95;
@@ -81,7 +81,7 @@ type Map<K> = HashMap<K, u64, BuildHasherDefault<Fold>>;
 /// it grows to half that one's size, so a lookup looks through no more levels than the logarithm
 /// of the keys, and [`Self::settle`] puts them back into one once nothing else holds the first.
 #[derive(Debug)]
-pub(crate) struct Located {
+struct Located {
     /// The placing of the rows this was built from.
     placed: u64,
     /// The key's columns, by place, in the order its keys are encoded in.
@@ -339,8 +339,10 @@ fn text_of(encoded: &[u8]) -> Option<&[u8]> {
 
 /// The bound of a read of a range of keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Edge<'a> {
+pub enum Edge<'a> {
+    /// An `INTEGER` or `BIGINT` bound.
     Int(i64),
+    /// A `VARCHAR` bound.
     Text(&'a str),
 }
 
@@ -355,7 +357,7 @@ impl Located {
     /// Reads the key's columns of every part of `rows` and notes where each key is. For an index
     /// that is not `unique` only where the parts start, and the keys wait for a read of a range.
     fn build(rows: &Rows, columns: &[usize], placed: u64, unique: bool) -> Result<Self> {
-        let projected = Key { columns: (0..columns.len()).collect(), primary: false };
+        let projected: Vec<usize> = (0..columns.len()).collect();
         let parts = rows.chunk_count();
         let mut level = Level::default();
         let mut starts = Vec::with_capacity(parts + 1);
@@ -369,7 +371,7 @@ impl Located {
             }
             let chunk = rows.read(part, columns)?;
             for row in 0..chunk.len() {
-                match encode(&chunk, &projected, row, &mut scratch)? {
+                match encode_columns(&chunk, &projected, row, &mut scratch)? {
                     Encoded::Null => {}
                     Encoded::Int(key) => {
                         level.ints.insert(key, number);
@@ -405,7 +407,7 @@ impl Located {
             return Ok(None);
         }
         let Some(sealed) = Sealed::read(reader, columns) else { return Ok(None) };
-        let projected = Key { columns: (0..columns.len()).collect(), primary: false };
+        let projected: Vec<usize> = (0..columns.len()).collect();
         let mut level = Level::default();
         let mut starts = Vec::with_capacity(rows.chunk_count() + 1);
         let mut taken = Vec::new();
@@ -413,7 +415,7 @@ impl Located {
         // The number of the next row, and the place in the file of the next one there, gone or not.
         let (mut number, mut place) = (0_u64, 0_u64);
         let mut note = |chunk: &Chunk, row: usize, place: u64| -> Result<()> {
-            match encode(chunk, &projected, row, &mut scratch)? {
+            match encode_columns(chunk, &projected, row, &mut scratch)? {
                 Encoded::Null => {}
                 Encoded::Int(key) => {
                     level.ints.insert(key, place);
@@ -821,7 +823,7 @@ const HELD: usize = 4;
 /// did not drop it, `stale` says so and the lookups after build into `again` under its lock, which
 /// is slower and still right.
 #[derive(Debug, Default)]
-pub(crate) struct Points {
+pub struct Points {
     built: [OnceLock<Arc<Located>>; HELD],
     stale: AtomicBool,
     again: Mutex<Vec<Arc<Located>>>,
@@ -933,7 +935,7 @@ fn pick<'a, T, K: Ord + Copy, P>(
 /// [`Points::appended`] notes once the rows are in, and the keys normalized for each that holds
 /// them that way too.
 #[derive(Debug, Default)]
-pub(crate) struct Appending(Vec<(usize, Vec<Noted>, Option<Normalized>)>);
+pub struct Appending(Vec<(usize, Vec<Noted>, Option<Normalized>)>);
 
 /// The keys of rows about to be appended as `brew_storage::index::normalize` writes them, in the rows'
 /// order.
@@ -1085,7 +1087,8 @@ impl Points {
     /// The caller has made sure `key` is a key of the table, the one at `which` among its keys and
     /// unique indexes, and that every value passes [`looks_up`] against its column. `placed` is
     /// the table's placing of its rows.
-    pub(crate) fn seek(
+    #[inline]
+    pub fn seek(
         &self,
         which: usize,
         rows: &Rows,
@@ -1127,8 +1130,8 @@ impl Points {
             read.extend_from_slice(key);
             let chunk = rows.read_selected(part, &read, &[place])?;
             let mut held = Vec::new();
-            let at = Key { columns: (columns.len()..read.len()).collect(), primary: false };
-            let same = match (encode(&chunk, &at, 0, &mut held)?, wanted) {
+            let at: Vec<usize> = (columns.len()..read.len()).collect();
+            let same = match (encode_columns(&chunk, &at, 0, &mut held)?, wanted) {
                 (Encoded::Int(left), Encoded::Int(right)) => left == right,
                 (Encoded::Bytes, Encoded::Bytes) => held == scratch,
                 _ => false,
@@ -1149,7 +1152,7 @@ impl Points {
     /// The keys of the rows of `chunks`, for each key whose rows are built, ahead of appending
     /// them. Nothing when nothing is built, which is a table nobody has looked a row up in since it
     /// last changed some other way.
-    pub(crate) fn appending(&mut self, chunks: &[Chunk]) -> Result<Appending> {
+    pub fn appending(&mut self, chunks: &[Chunk]) -> Result<Appending> {
         if *self.stale.get_mut() {
             return Ok(Appending::default());
         }
@@ -1157,12 +1160,11 @@ impl Points {
         let mut scratch = Vec::new();
         for (which, slot) in self.built.iter_mut().enumerate() {
             let Some(located) = slot.get_mut() else { continue };
-            let key = Key { columns: located.columns.clone(), primary: false };
             let mut keys = Vec::with_capacity(chunks.iter().map(Chunk::len).sum());
             for chunk in chunks {
                 for row in 0..chunk.len() {
                     keys.push(if located.unique {
-                        match encode(chunk, &key, row, &mut scratch)? {
+                        match encode_columns(chunk, &located.columns, row, &mut scratch)? {
                             Encoded::Null => Noted::Null,
                             Encoded::Int(key) => Noted::Int(key),
                             Encoded::Bytes => Noted::Bytes(scratch.as_slice().into()),
@@ -1188,7 +1190,7 @@ impl Points {
     /// What is built for a key that copies of the table share, because a transaction holds one, is
     /// copied first, which shares its keys and adds a level of its own (see [`Located`]). Anything
     /// that does not come out right is dropped.
-    pub(crate) fn appended(&mut self, appending: Appending, rows: &Rows, before: u64, from: usize) {
+    pub fn appended(&mut self, appending: Appending, rows: &Rows, before: u64, from: usize) {
         self.again.get_mut().unwrap_or_else(PoisonError::into_inner).clear();
         let mut appending = appending.0.into_iter().peekable();
         for (which, slot) in self.built.iter_mut().enumerate() {
@@ -1214,7 +1216,7 @@ impl Points {
     /// keeps its placing across the take, see [`Located::take`]. `moved` says the parts of `rows`
     /// did not stay as they were. What a copy of the table shares is copied first, as for
     /// [`Self::appended`], and anything that does not come out right is dropped.
-    pub(crate) fn taken(&mut self, rows: &Rows, numbers: &[u64], moved: bool) {
+    pub fn taken(&mut self, rows: &Rows, numbers: &[u64], moved: bool) {
         self.again.get_mut().unwrap_or_else(PoisonError::into_inner).clear();
         let stale = *self.stale.get_mut();
         for slot in &mut self.built {
@@ -1232,14 +1234,14 @@ impl Points {
     }
 
     /// How many rows were taken out of what is built for the key at `which`, if it is built.
-    #[cfg(test)]
-    pub(crate) fn taken_out(&self, which: usize) -> Option<usize> {
+    #[must_use]
+    pub fn taken_out(&self, which: usize) -> Option<usize> {
         Some(self.built.get(which)?.get()?.taken.len())
     }
 
     /// Puts the levels of what is built back into one where nothing else holds the first, which is
     /// after the transaction whose copy shared them is done.
-    pub(crate) fn settle(&mut self) {
+    pub fn settle(&mut self) {
         for slot in &mut self.built {
             if let Some(located) = slot.get_mut().and_then(Arc::get_mut) {
                 located.settle();
@@ -1255,7 +1257,7 @@ impl Points {
     /// column is an `INTEGER` or a `BIGINT` for an integer bound and a `VARCHAR` for a text one. A
     /// null key is on no side of any value.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn range(
+    pub fn range(
         &self,
         which: usize,
         rows: &Rows,
@@ -1370,7 +1372,7 @@ impl Points {
     /// The caller has made sure `key` is the key or the index at `which`, which `unique` says is a
     /// key or a unique index, and that every value passes [`looks_up`] against its column.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prefix(
+    pub fn prefix(
         &self,
         (which, unique): (usize, bool),
         rows: &Rows,
