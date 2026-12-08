@@ -153,6 +153,38 @@ impl<'a> Building<'a, '_> {
                 self.out = Some(Ok(Segment::new(Arc::new(Watched::new(dummy, counters)), schema)));
             }
 
+            fn visit_explain(&mut self, explain_op: &brew_physical_planner::Explain) {
+                self.out = Some((|| {
+                    let host = self.builder.catalog.explain_host().ok_or_else(|| {
+                        Error::not_implemented(
+                            "Explain operator requires an ExplainHost on TableResolver",
+                        )
+                    })?;
+                    let physical_plan = (!explain_op.analyze
+                        && !explain_op.codegen
+                        && explain_op.postgres.is_none())
+                    .then(|| {
+                        let mut out = String::from("Vectorized physical plans\n");
+                        out.push_str(&self.physical.explain_from(explain_op.input));
+                        out
+                    });
+                    let request = ExplainRequest {
+                        plan: self.builder.plan,
+                        input: explain_op.logical_input,
+                        analyze: explain_op.analyze,
+                        statistics: explain_op.statistics,
+                        codegen: explain_op.codegen,
+                        postgres: explain_op.postgres,
+                        physical_plan,
+                    };
+                    let schema = explain_op.output.clone();
+                    let source = ExplainSource::new(host, request, schema.clone());
+                    let counters =
+                        self.builder.watch(self.reference, self.id, self.pipeline, "Explain", None);
+                    Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema))
+                })());
+            }
+
             fn visit_values(&mut self, values_op: &brew_physical_planner::Values) {
                 self.out = Some((|| {
                     let values = Values::new(
@@ -1491,6 +1523,9 @@ fn builtin_physical_arity(node: &dyn PhysicalOperator) -> Option<usize> {
     impl PhysicalOperatorVisitor for ArityVisitor {
         fn visit_dummy(&mut self, _: &brew_physical_planner::Dummy) {
             self.0 = Some(0);
+        }
+        fn visit_explain(&mut self, _: &brew_physical_planner::Explain) {
+            self.0 = Some(1);
         }
         fn visit_values(&mut self, _: &brew_physical_planner::Values) {
             self.0 = Some(0);

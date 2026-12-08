@@ -18,8 +18,8 @@ use crate::settings::COMPILED_ENGINE;
 
 use crate::command::{mentions_pivot, names_prepared, several, writes_in_with};
 use crate::execution::{
-    Asked, Budget, Codegen, Noted, Planning, Rows, Under, aggregates_a_table, asked_for_mirrors,
-    built, columns_read_twice, compiled_host, explained_codegen, explaining, finish,
+    Budget, Codegen, EngineExplainHost, Noted, Planning, Rows, Under, aggregates_a_table,
+    asked_for_mirrors, built, columns_read_twice, compiled_host, finish, is_explain,
     is_native_summary_aggregate, run, run_compiled, simple_cacheable,
 };
 use crate::database::*;
@@ -161,6 +161,9 @@ impl Shared {
         cancel: &crate::query::Query<'_>,
         under: Under<'_>,
     ) -> Result<QueryResult> {
+        if is_explain(plan) {
+            return run(sql, plan, catalog, cancel, under);
+        }
         let walked = brew_exec_vectorized::sibling_reads(
             plan,
             &crate::system::EngineCatalog(catalog),
@@ -171,7 +174,7 @@ impl Shared {
             // A query the vectorized engine answers out of the statistics kept about its tables,
             // without reading a row, has nothing for compiled code to make faster.
             if aggregates_a_table(plan, plan.root()) {
-                let first = built(plan, catalog, cancel, under)?;
+                let first = built(plan, catalog, cancel, &under)?;
                 if !first.query.reads_tables() {
                     return finish(sql, plan, cancel, under, first);
                 }
@@ -368,7 +371,9 @@ impl Shared {
                 return self.read_mirrored(stmts, sql, parameters, cancel, parse_ns, false, noted);
             }
         }
-        if let (Some(kept), Bound::Query(plan)) = (kept, &mut bound) {
+        if let (Some(kept), Bound::Query(plan)) = (kept, &mut bound)
+            && !is_explain(plan)
+        {
             kept.keep(at, parameters, plan);
         }
         match bound {
@@ -379,8 +384,22 @@ impl Shared {
                     self.remember_simple(sql, stmt, &plan, &catalog, &session);
                 }
                 let budget = self.budget();
-                let under = Under::new(budget, context.facts(), &seams, &session, Rows::ForACaller)
-                    .after(Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns });
+                let planning = Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns };
+                let mut under = Under::new(budget, context.facts(), &seams, &session, Rows::ForACaller)
+                    .after(planning);
+                if is_explain(&plan) {
+                    under = under.with_explain(Arc::new(EngineExplainHost::new(
+                        &catalog,
+                        cancel,
+                        budget,
+                        &context,
+                        &seams,
+                        &session,
+                        sql,
+                        planning,
+                        self.qc_options(),
+                    )));
+                }
                 // A plan with parameters in it is left to the vectorized engine, which the compiled one
                 // has never been asked to take.
                 let result = if parameters.is_empty() {
@@ -389,25 +408,6 @@ impl Shared {
                     run(sql, &plan, &catalog, cancel, under)?
                 };
                 Ok(result.with_origins(plan.origins()))
-            }
-            Bound::Explain { mut plan, analyze, statistics, codegen, postgres } => {
-                let (optimize_ns, rewrite_ns) = optimized(&mut plan, &context)?;
-                if codegen {
-                    return explained_codegen(&plan, &catalog, cancel, self.qc_options());
-                }
-                let seams = brew_logical_planner::optimizer::explain::Seams::new(&seams, brew_exec_vectorized::registries());
-                explaining(
-                    &plan,
-                    &catalog,
-                    cancel,
-                    self.budget(),
-                    &context,
-                    seams,
-                    &session,
-                    Asked { analyze, statistics, postgres },
-                    sql,
-                    Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns },
-                )
             }
             // `CALL enable_logging()` parses as the query it is short for, so it can arrive here
             // and is run the way the statement path runs it.
@@ -429,7 +429,7 @@ impl Shared {
     /// thing a mirror would duplicate, and an `EXPLAIN` should not start one.
     pub(crate) fn wanted_mirrors(&self, bound: &Bound) -> Vec<(String, bool)> {
         let Bound::Query(plan) = bound else { return Vec::new() };
-        if plan.wanted_mirrors().is_empty() {
+        if is_explain(plan) || plan.wanted_mirrors().is_empty() {
             return Vec::new();
         }
         let config = self.inner.settings.config();

@@ -37,7 +37,7 @@ impl<T: PhysicalOperator> AsPhysicalOperator for T {
     }
 }
 
-/// Compile-time exhaustive visitor over all 26 built-in [`PhysicalOperator`] types plus open
+/// Compile-time exhaustive visitor over all 27 built-in [`PhysicalOperator`] types plus open
 /// extensions.
 ///
 /// Built-in physical operators dispatch statically to their typed `visit_*` method via
@@ -49,6 +49,7 @@ pub trait PhysicalOperatorVisitor {
     fn visit_filter(&mut self, op: &crate::Filter);
     fn visit_project(&mut self, op: &crate::Project);
     fn visit_dummy(&mut self, op: &crate::Dummy);
+    fn visit_explain(&mut self, op: &crate::Explain);
     fn visit_values(&mut self, op: &crate::Values);
     fn visit_limit(&mut self, op: &crate::Limit);
     fn visit_limit_percent(&mut self, op: &crate::LimitPercent);

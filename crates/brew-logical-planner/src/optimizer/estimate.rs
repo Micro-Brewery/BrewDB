@@ -807,6 +807,12 @@ pub fn rows_stat_into(
         // One row, always, the same as an aggregate with no groups, which is what it stands for.
         if matched_relation.is::<logical::Consistent>() {
             Stat::exact(1, Provenance::RowCount)
+        } else if let Some(explain) = matched_relation.downcast_ref::<logical::Explain>().copied() {
+            if explain.is_single_row() {
+                Stat::exact(1, Provenance::RowCount)
+            } else {
+                Stat::Unknown
+            }
         } else if let Some(logical::SetOp { left, right, kind, all, .. }) =
             matched_relation.downcast_ref::<logical::SetOp>().copied()
         {

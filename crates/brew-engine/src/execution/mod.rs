@@ -4,17 +4,16 @@ pub(crate) mod compiled_host;
 
 use brew_logical_planner as logical;
 use std::cell::RefCell;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use brew_logical_planner::bind::Bound;
 use brew_catalog::{Catalog, QualifiedName};
-use brew_common::{LogicalType, Memory, Origin, Result, Session, Value};
+use brew_common::{LogicalType, Memory, Origin, Result, Session};
 use brew_common::metrics::{Report, Span};
 use brew_parser::ast::{self, Ast};
 use brew_parser::statement::{SelectStatement, SqlStatement};
 use brew_logical_planner::{AggregateExpr, ColumnExpr, NodeRef, Plan};
-use brew_vector::{Chunk, Vector};
 
 use crate::result::QueryResult;
 
@@ -83,10 +82,15 @@ impl Planning {
     }
 }
 
+/// Whether the plan's root is a logical `Explain` operator.
+pub(crate) fn is_explain(plan: &Plan) -> bool {
+    plan.node(plan.root()).is::<logical::Explain>()
+}
+
 /// Whether a bound query read any Parquet file that could have gone through a native mirror,
 /// whatever became of the ask.
 pub(crate) fn asked_for_mirrors(bound: &Bound) -> bool {
-    matches!(bound, Bound::Query(plan) if !plan.wanted_mirrors().is_empty())
+    matches!(bound, Bound::Query(plan) if !is_explain(plan) && !plan.wanted_mirrors().is_empty())
 }
 
 /// The two phases a statement path got through before it knew whether it would run a plan.
@@ -106,7 +110,7 @@ pub(crate) struct Noted {
 /// `run` has to say all of them and none is a property of the plan, and passing them as one keeps
 /// the argument list from growing a slot every time something new turns out to be true of a running
 /// query rather than of the query itself.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Under<'a> {
     pub(crate) budget: Budget<'a>,
     pub(crate) facts: &'a brew_logical_planner::optimizer::estimate::Facts,
@@ -115,6 +119,7 @@ pub(crate) struct Under<'a> {
     pub(crate) going: Rows,
     pub(crate) planning: Planning,
     pub(crate) track_reads: bool,
+    pub(crate) explain: Option<Arc<dyn brew_exec_vectorized::ExplainHost + 'a>>,
 }
 
 impl<'a> Under<'a> {
@@ -133,11 +138,21 @@ impl<'a> Under<'a> {
             going,
             planning: Planning::default(),
             track_reads: true,
+            explain: None,
         }
     }
 
     pub(crate) fn without_reads(mut self) -> Self {
         self.track_reads = false;
+        self
+    }
+
+    /// Attaches an [`brew_exec_vectorized::ExplainHost`] for executing `logical::Explain` plans.
+    pub(crate) fn with_explain(
+        mut self,
+        host: Arc<dyn brew_exec_vectorized::ExplainHost + 'a>,
+    ) -> Self {
+        self.explain = Some(host);
         self
     }
 
@@ -385,7 +400,7 @@ pub(crate) fn run(
     cancel: &crate::query::Query<'_>,
     under: Under<'_>,
 ) -> Result<QueryResult> {
-    let first = built(plan, catalog, cancel, under)?;
+    let first = built(plan, catalog, cancel, &under)?;
     finish(sql, plan, cancel, under, first)
 }
 
@@ -398,15 +413,44 @@ pub(crate) struct Built<'a> {
     pub(crate) cpu: u64,
 }
 
+#[derive(Debug)]
+struct ExplainTableResolver<'a> {
+    catalog: crate::system::EngineCatalog<'a>,
+    explain: Arc<dyn brew_exec_vectorized::ExplainHost + 'a>,
+}
+
+impl<'a> brew_exec_vectorized::TableResolver<'a> for ExplainTableResolver<'a> {
+    fn resolve_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<&'a dyn brew_storage::engine::TableStorage> {
+        self.catalog.resolve_table(catalog, schema, table)
+    }
+
+    fn system_tables(&self) -> Option<&dyn brew_storage::SystemTableProvider> {
+        self.catalog.system_tables()
+    }
+
+    fn explain_host(&self) -> Option<Arc<dyn brew_exec_vectorized::ExplainHost + 'a>> {
+        Some(Arc::clone(&self.explain))
+    }
+
+    fn share(&self) -> Arc<dyn brew_exec_vectorized::TableResolver<'a> + 'a> {
+        Arc::new(Self { catalog: self.catalog, explain: Arc::clone(&self.explain) })
+    }
+}
+
 /// Builds `plan` on the vectorized engine under `under`'s budget and settings.
 pub(crate) fn built<'a>(
     plan: &'a Plan,
     catalog: &'a Catalog,
     cancel: &crate::query::Query<'_>,
-    under: Under<'_>,
+    under: &Under<'a>,
 ) -> Result<Built<'a>> {
     let Under { budget: Budget { memory, .. }, seams, session, .. } = under;
-    if under.track_reads {
+    if under.track_reads && !is_explain(plan) {
         cancel.note(plan, catalog);
     }
     // The budget is shared by the database and its high-water mark survives a query. Reset it to
@@ -417,9 +461,24 @@ pub(crate) fn built<'a>(
     memory.forget_peak();
     let report = Report::new();
     let building = Span::start();
+    let base_resolver;
+    let explain_resolver;
+    let resolver: &dyn brew_exec_vectorized::TableResolver<'a> = match under.explain.as_ref() {
+        Some(explain) => {
+            explain_resolver = ExplainTableResolver {
+                catalog: crate::system::EngineCatalog(catalog),
+                explain: Arc::clone(explain),
+            };
+            &explain_resolver
+        }
+        None => {
+            base_resolver = crate::system::EngineCatalog(catalog);
+            &base_resolver
+        }
+    };
     let query = brew_exec_vectorized::build_execution(
         plan,
-        &crate::system::EngineCatalog(catalog),
+        resolver,
         cancel.execution(under.budget, session),
         seams,
         &report,
@@ -607,6 +666,10 @@ pub(crate) fn finish(
         chunks.push(chunk);
     }
     let (ran_wall, ran_cpu) = driving.stop();
+    if is_explain(plan) {
+        let result = QueryResult::new(names, types, chunks, held).in_session(session.clone());
+        return Ok(result.streaming(streamed));
+    }
     let mut metrics = cancel.document(sql);
     metrics.settings.memory_limit = memory.limit();
     metrics.settings.threads = u32::try_from(pool.threads()).unwrap_or(u32::MAX);
@@ -736,95 +799,129 @@ pub(crate) fn run_compiled(
         .measured(metrics))
 }
 
-/// The plan `EXPLAIN` prints, run first if `ANALYZE` was asked for.
-///
-/// `ANALYZE` runs the query and throws the rows away. That is the whole difference between the two,
-/// and it is deliberately the only difference: the plan that is printed is the plan that was built
-/// and drained, so a number on a line came from the operator on that line rather than from an
-/// operator something else would have built.
-///
-/// The rows are dropped rather than returned because the result set of `EXPLAIN ANALYZE` is the
-/// plan. DuckDB does the same and calls the row `analyzed_plan`, and a client that gets a query's
-/// rows back from an `EXPLAIN` has no way to tell which it asked for.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn explaining(
-    plan: &Plan,
-    catalog: &Catalog,
-    cancel: &crate::query::Query<'_>,
-    budget: Budget<'_>,
-    context: &brew_logical_planner::optimizer::pass::Context,
-    seams: brew_logical_planner::optimizer::explain::Seams<'_>,
-    session: &Session,
-    asked: Asked,
-    sql: &str,
+/// Engine-owned [`brew_exec_vectorized::ExplainHost`] executing and formatting `EXPLAIN` plans.
+pub(crate) struct EngineExplainHost<'a> {
+    catalog: &'a Catalog,
+    cancel: &'a crate::query::Query<'a>,
+    budget: Budget<'a>,
+    context: &'a brew_logical_planner::optimizer::pass::Context,
+    seams: &'a brew_common::seam::Settings,
+    session: &'a Session,
+    sql: &'a str,
     planning: Planning,
-) -> Result<QueryResult> {
-    use brew_logical_planner::{
-        BrewExplainFormatter, ExplainColumns, ExplainFormatter, ExplainInput, ExplainRun,
-        PgExplainFormatter,
-    };
-    let analyze = asked.postgres.map_or(asked.analyze, |options| options.analyze);
-    let measured = if analyze {
-        let mut profiled = session.clone();
-        profiled.set("enable_profiling", "query_tree");
-        let under = Under::new(budget, context.facts(), seams.settings(), &profiled, Rows::ForACaller)
-            .after(planning);
-        let started = Instant::now();
-        let result = run(sql, plan, catalog, &cancel.internal(), under)?;
-        Some((result, nanos(started.elapsed())))
-    } else {
-        None
-    };
-    let physical = if !analyze && asked.postgres.is_none() {
-        Some(brew_exec_vectorized::physical_explain(plan, &crate::system::EngineCatalog(catalog))?)
-    } else {
-        None
-    };
-    let table_columns = |cat: &str, schema: &str, table: &str| {
-        let name = QualifiedName::new(cat, schema, table);
-        let table = catalog.table(&name).ok()?;
-        Some(table.columns().iter().map(|field| field.ty.clone()).collect())
-    };
-    let analyzed = measured.as_ref().map(|(result, execution_ns)| ExplainRun {
-        document: result.metrics().expect("a query that ran reports what it did"),
-        execution_ns: *execution_ns,
-        output_bytes: if asked.postgres.is_some() { sent_bytes(result) } else { 0 },
-    });
-    let input = ExplainInput {
-        plan,
-        context,
-        table_columns: &table_columns,
-        planning_ns: planning.parse_ns + planning.bind_ns + planning.rewrite_ns + planning.optimize_ns,
-        run: analyzed,
-        physical_plan: physical.as_deref(),
-    };
-    let pg_formatter = asked.postgres.map(PgExplainFormatter::new);
-    let brew_formatter = BrewExplainFormatter::new(seams, asked.statistics());
-    let formatter: &dyn ExplainFormatter = match &pg_formatter {
-        Some(pg) => pg,
-        None => &brew_formatter,
-    };
-    let output = formatter.format(&input);
-    match output.columns {
-        ExplainColumns::KeyValue { key } => explained(key, &output.text),
-        ExplainColumns::SingleColumn { column_name, ty, declared, split_lines } => {
-            let values = if split_lines {
-                output.text.lines().map(|line| Value::Varchar(line.to_owned())).collect()
-            } else {
-                vec![Value::Varchar(output.text)]
+    qc_options: brew_exec_compiled::Options,
+}
+
+impl std::fmt::Debug for EngineExplainHost<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineExplainHost")
+            .field("sql", &self.sql)
+            .field("planning", &self.planning)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> EngineExplainHost<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        catalog: &'a Catalog,
+        cancel: &'a crate::query::Query<'a>,
+        budget: Budget<'a>,
+        context: &'a brew_logical_planner::optimizer::pass::Context,
+        seams: &'a brew_common::seam::Settings,
+        session: &'a Session,
+        sql: &'a str,
+        planning: Planning,
+        qc_options: brew_exec_compiled::Options,
+    ) -> Self {
+        Self { catalog, cancel, budget, context, seams, session, sql, planning, qc_options }
+    }
+}
+
+impl brew_exec_vectorized::ExplainHost for EngineExplainHost<'_> {
+    fn explain(
+        &self,
+        request: &brew_exec_vectorized::ExplainRequest<'_>,
+    ) -> Result<brew_logical_planner::ExplainOutput> {
+        use brew_logical_planner::{
+            BrewExplainFormatter, ExplainColumns, ExplainFormatter, ExplainInput, ExplainOutput,
+            ExplainRun, PgExplainFormatter,
+        };
+        let mut inner = request.plan.clone();
+        inner.set_root(request.input);
+
+        if request.codegen {
+            let text = match compiled_host::compile_plan(
+                &inner,
+                Some(self.catalog),
+                self.cancel,
+                self.qc_options,
+            ) {
+                Ok(compiled) => compiled.explain(),
+                Err(refusal) => format!("refused: {refusal}"),
             };
-            let vector = Vector::from_values(ty.clone(), &values)?;
-            let result = QueryResult::new(
-                vec![column_name.to_owned()],
-                vec![ty],
-                vec![Chunk::new(vec![vector])?],
-                Memory::unlimited().reservation(),
-            );
-            Ok(match declared {
-                Some(declared) => result.with_origins(&[Some(Origin::column(0, 0, Some(declared)))]),
-                None => result,
-            })
+            return Ok(ExplainOutput {
+                text,
+                columns: ExplainColumns::KeyValue { key: "codegen" },
+            });
         }
+
+        let analyze = request.postgres.map_or(request.analyze, |options| options.analyze);
+        let measured = if analyze {
+            let mut profiled = self.session.clone();
+            profiled.set("enable_profiling", "query_tree");
+            let under = Under::new(
+                self.budget,
+                self.context.facts(),
+                self.seams,
+                &profiled,
+                Rows::ForACaller,
+            )
+            .after(self.planning);
+            let started = Instant::now();
+            let result = run(self.sql, &inner, self.catalog, &self.cancel.internal(), under)?;
+            Some((result, nanos(started.elapsed())))
+        } else {
+            None
+        };
+
+        let table_columns = |cat: &str, schema: &str, table: &str| {
+            let name = QualifiedName::new(cat, schema, table);
+            let table = self.catalog.table(&name).ok()?;
+            Some(table.columns().iter().map(|field| field.ty.clone()).collect())
+        };
+        let analyzed = measured.as_ref().map(|(result, execution_ns)| ExplainRun {
+            document: result.metrics().expect("a query that ran reports what it did"),
+            execution_ns: *execution_ns,
+            output_bytes: if request.postgres.is_some() { sent_bytes(result) } else { 0 },
+        });
+        let input = ExplainInput {
+            plan: &inner,
+            context: self.context,
+            table_columns: &table_columns,
+            planning_ns: self.planning.parse_ns
+                + self.planning.bind_ns
+                + self.planning.rewrite_ns
+                + self.planning.optimize_ns,
+            run: analyzed,
+            physical_plan: request.physical_plan.as_deref(),
+        };
+        let statistics = if request.statistics {
+            brew_logical_planner::optimizer::explain::Statistics::Asked
+        } else {
+            brew_logical_planner::optimizer::explain::Statistics::NotAsked
+        };
+        let seams = brew_logical_planner::optimizer::explain::Seams::new(
+            self.seams,
+            brew_exec_vectorized::registries(),
+        );
+        let pg_formatter = request.postgres.map(PgExplainFormatter::new);
+        let brew_formatter = BrewExplainFormatter::new(seams, statistics);
+        let formatter: &dyn ExplainFormatter = match &pg_formatter {
+            Some(pg) => pg,
+            None => &brew_formatter,
+        };
+        Ok(formatter.format(&input))
     }
 }
 
@@ -866,68 +963,4 @@ pub(crate) struct Codegen<'a> {
     pub(crate) codegen_ns: u64,
     /// The database's count of tier switches, which the run adds to.
     pub(crate) switches: &'a Mutex<brew_exec_compiled::Switches>,
-}
-
-/// What the compiled engine makes of a plan, for `EXPLAIN (CODEGEN)`: its stages, the QIR of
-/// every pipeline and what the tier did with it and how long that took, or the refusal it would
-/// log.
-///
-/// A refusal is an answer here and not an error, because the question was what the compiled engine
-/// does with the query and refusing it is what it does.
-pub(crate) fn explained_codegen(
-    plan: &Plan,
-    catalog: &Catalog,
-    cancel: &crate::query::Query<'_>,
-    options: brew_exec_compiled::Options,
-) -> Result<QueryResult> {
-    match compiled_host::compile_plan(plan, Some(catalog), cancel, options) {
-        Ok(compiled) => explained("codegen", &compiled.explain()),
-        Err(refusal) => explained("codegen", &format!("refused: {refusal}")),
-    }
-}
-
-/// The two flags an `EXPLAIN` can carry, which are the whole of what the options change.
-///
-/// One argument rather than two, because they arrive together, they are both booleans, and a pair
-/// of bare booleans in a row at a call site is a pair somebody eventually swaps.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Asked {
-    /// Run the query as well, and print what happened next to what was expected.
-    pub(crate) analyze: bool,
-    /// Print what the planner knew: the use and the class behind every number in the plan.
-    pub(crate) statistics: bool,
-    /// The options of a PostgreSQL `EXPLAIN`, which prints the plan in PostgreSQL's format.
-    pub(crate) postgres: Option<brew_logical_planner::explain::Options>,
-}
-
-impl Asked {
-    /// The statistics flag, in the words the printer takes it in.
-    pub(crate) fn statistics(self) -> brew_logical_planner::optimizer::explain::Statistics {
-        if self.statistics {
-            brew_logical_planner::optimizer::explain::Statistics::Asked
-        } else {
-            brew_logical_planner::optimizer::explain::Statistics::NotAsked
-        }
-    }
-}
-
-/// One row of two strings, which is the result set `EXPLAIN` hands back.
-///
-/// The column names and the shape are DuckDB's, `explain_key` and `explain_value`, because a
-/// client reading a result set has to cope with whatever comes out and there is no reason to make
-/// it cope with something new. The text in the second column is ours, since
-/// `docs/specs/12-duckdb-compat.md` section 12.5 excludes explain output from the guarantee.
-///
-/// One row rather than one per operator. DuckDB puts its whole tree in a single value and every
-/// shell prints it as a block, and splitting it into rows would mean a shell's column width
-/// deciding where a plan wraps.
-pub(crate) fn explained(key: &str, text: &str) -> Result<QueryResult> {
-    let key = Vector::from_values(LogicalType::Varchar, &[Value::Varchar(key.to_owned())])?;
-    let value = Vector::from_values(LogicalType::Varchar, &[Value::Varchar(text.to_owned())])?;
-    Ok(QueryResult::new(
-        vec!["explain_key".to_owned(), "explain_value".to_owned()],
-        vec![LogicalType::Varchar, LogicalType::Varchar],
-        vec![Chunk::new(vec![key, value])?],
-        Memory::unlimited().reservation(),
-    ))
 }

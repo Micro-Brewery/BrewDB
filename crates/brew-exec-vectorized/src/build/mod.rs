@@ -108,6 +108,37 @@ use crate::scan::window::{Window, Written};
 use crate::system::writemetrics::{codec_metrics, statement_metrics, write_metrics};
 use brew_physical_planner::{Prepared, Scratch};
 
+/// Parameters describing one `EXPLAIN` execution handed by [`ExplainSource`] to [`ExplainHost`].
+#[derive(Debug, Clone)]
+pub struct ExplainRequest<'a> {
+    /// Bound and optimized logical plan rooted at `logical::Explain`.
+    pub plan: &'a Plan,
+    /// Root logical node of the explained inner query (`logical::Explain::input`).
+    pub input: NodeRef,
+    /// Whether to execute the inner query and include actual measurements.
+    pub analyze: bool,
+    /// Whether to print planner statistics provenance and usage.
+    pub statistics: bool,
+    /// Whether to print compiled-engine codegen details.
+    pub codegen: bool,
+    /// PostgreSQL `EXPLAIN` options, when PostgreSQL explain formatting is active.
+    pub postgres: Option<brew_logical_planner::explain::Options>,
+    /// Pre-formatted physical plan description for plain Brew `EXPLAIN`.
+    pub physical_plan: Option<String>,
+}
+
+/// Engine-owned host executing and formatting an `EXPLAIN` operator for `brew-exec-vectorized`.
+///
+/// Keeps `brew-exec-vectorized` free of `brew-catalog`, `brew-pgtypes`, and `brew-exec-compiled`
+/// while allowing `physical::Explain` to run through the standard vectorized pipeline path.
+pub trait ExplainHost: std::fmt::Debug + Send + Sync {
+    /// Executes (if `analyze`) and formats the explain output for `request`.
+    ///
+    /// # Errors
+    /// Returns any execution or formatting error encountered while answering `EXPLAIN`.
+    fn explain(&self, request: &ExplainRequest<'_>) -> Result<brew_logical_planner::ExplainOutput>;
+}
+
 /// Execution-time table and virtual system-table lookup supplied by the coordinating engine.
 pub trait TableResolver<'a>: std::fmt::Debug + Send + Sync {
     /// Resolves a three-part table identifier `(catalog, schema, table)` to its [`TableStorage`].
@@ -126,8 +157,117 @@ pub trait TableResolver<'a>: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /// Optional [`ExplainHost`] executing and formatting `physical::Explain` operators.
+    fn explain_host(&self) -> Option<Arc<dyn ExplainHost + 'a>> {
+        None
+    }
+
     /// Clones a shared handle for recursive CTE rounds executed after query construction.
     fn share(&self) -> Arc<dyn TableResolver<'a> + 'a>;
+}
+
+/// Vectorized pipeline source executing a `physical::Explain` operator through [`ExplainHost`].
+///
+/// Reports `morsels() -> Some(1)` so `Pool::lease(1)` runs it synchronously on the calling thread
+/// with zero worker threads occupied, avoiding any deadlock when `EXPLAIN ANALYZE` runs the inner
+/// query on the same pool (including under `SET threads = 1`).
+#[derive(Debug)]
+pub(crate) struct ExplainSource<'a> {
+    host: Arc<dyn ExplainHost + 'a>,
+    request: ExplainRequest<'a>,
+    schema: Schema,
+    one: crate::scan::source::Handout,
+    chunks: std::sync::Mutex<Option<std::collections::VecDeque<Chunk>>>,
+}
+
+impl<'a> ExplainSource<'a> {
+    pub(crate) fn new(
+        host: Arc<dyn ExplainHost + 'a>,
+        request: ExplainRequest<'a>,
+        schema: Schema,
+    ) -> Self {
+        Self {
+            host,
+            request,
+            schema,
+            one: crate::scan::source::Handout::new(1),
+            chunks: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+fn build_explain_chunks(
+    output: &brew_logical_planner::ExplainOutput,
+) -> Result<std::collections::VecDeque<Chunk>> {
+    use brew_logical_planner::ExplainColumns;
+    use std::collections::VecDeque;
+
+    match &output.columns {
+        ExplainColumns::KeyValue { key } => {
+            let key_vec =
+                Vector::from_values(LogicalType::Varchar, &[Value::Varchar((*key).to_owned())])?;
+            let val_vec =
+                Vector::from_values(LogicalType::Varchar, &[Value::Varchar(output.text.clone())])?;
+            Ok(VecDeque::from([Chunk::new(vec![key_vec, val_vec])?]))
+        }
+        ExplainColumns::SingleColumn { ty, split_lines, .. } => {
+            let values: Vec<Value> = if *split_lines {
+                output.text.lines().map(|line| Value::Varchar(line.to_owned())).collect()
+            } else {
+                vec![Value::Varchar(output.text.clone())]
+            };
+            let mut chunks = VecDeque::with_capacity(values.len().div_ceil(VECTOR_SIZE).max(1));
+            for slice in values.chunks(VECTOR_SIZE) {
+                let vector = Vector::from_values(ty.clone(), slice)?;
+                chunks.push_back(Chunk::new(vec![vector])?);
+            }
+            Ok(chunks)
+        }
+    }
+}
+
+impl GlobalSourceState for ExplainSource<'_> {
+    fn morsel(&self) -> Option<brew_pipeline::Morsel> {
+        self.one.take()
+    }
+
+    fn morsels(&self, _threads: usize, _weight: usize) -> Option<usize> {
+        Some(1)
+    }
+
+    fn read(
+        &self,
+        morsel: &mut brew_pipeline::Morsel,
+        out: &mut Chunk,
+    ) -> Result<brew_pipeline::Progress> {
+        use std::sync::PoisonError;
+
+        let mut guard = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            drop(guard);
+            let output = self.host.explain(&self.request)?;
+            let built = build_explain_chunks(&output)?;
+            guard = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = Some(built);
+        }
+        let queue = guard.as_mut().expect("explain chunks initialized");
+        match queue.pop_front() {
+            Some(chunk) => {
+                *out = chunk;
+                if queue.is_empty() {
+                    morsel.advance(1);
+                    Ok(brew_pipeline::Progress::Done)
+                } else {
+                    Ok(brew_pipeline::Progress::More)
+                }
+            }
+            None => {
+                *out = Chunk::empty(&self.schema.types());
+                morsel.advance(1);
+                Ok(brew_pipeline::Progress::Done)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

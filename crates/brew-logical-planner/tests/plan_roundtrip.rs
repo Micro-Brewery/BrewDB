@@ -860,3 +860,73 @@ Filter (#0.0::BOOLEAN)::BOOLEAN
         assert!(Plan::parse(text).is_err(), "{what} was accepted:\n{text}");
     }
 }
+
+#[test]
+fn explain_operators_round_trip_through_text_and_optimize_their_input() {
+    let cases = [
+        "\
+Explain #1
+  Get memory.main.t AS t #0 [a::INTEGER]
+",
+        "\
+Explain #1 analyze
+  Get memory.main.t AS t #0 [a::INTEGER]
+",
+        "\
+Explain #1 statistics
+  Get memory.main.t AS t #0 [a::INTEGER]
+",
+        "\
+Explain #1 analyze statistics
+  Get memory.main.t AS t #0 [a::INTEGER]
+",
+        "\
+Explain #1 codegen
+  Get memory.main.t AS t #0 [a::INTEGER]
+",
+        "\
+Explain #1 pg(format=text)
+  Get memory.main.t AS t #0 [a::INTEGER]
+",
+        "\
+Explain #1 pg(format=json, analyze, verbose, costs=false, buffers, wal, settings, timing, summary, memory, serialize=text, io)
+  Get memory.main.t AS t #0 [a::INTEGER]
+",
+        "\
+Explain #1 pg(format=xml, generic)
+  Get memory.main.t AS t #0 [a::INTEGER]
+",
+        "\
+Explain #1 pg(format=yaml, serialize=binary)
+  Get memory.main.t AS t #0 [a::INTEGER]
+",
+    ];
+    for text in cases {
+        let parsed = Plan::parse(text).unwrap_or_else(|e| panic!("failed to parse:\n{text}\n{e}"));
+        assert_eq!(parsed.to_string(), text);
+        let explain = parsed
+            .node(parsed.root())
+            .downcast_ref::<brew_logical_planner::Explain>()
+            .expect("root is Explain");
+        assert_eq!(explain.output_fields().len(), explain.output_origins().len());
+    }
+
+    // Optimizing an Explain peels the root, optimizes the child, and re-wraps Explain cleanly.
+    let mut plan = Plan::parse(
+        "\
+Explain #2
+  Project #1 [\"+\"(1::INTEGER, 2::INTEGER)::INTEGER AS x]
+    Dummy
+",
+    )
+    .expect("parses");
+    brew_logical_planner::optimizer::optimize(&mut plan).expect("optimizes");
+    assert_eq!(
+        plan.to_string(),
+        "\
+Explain #2
+  Project #1 [3::INTEGER AS x]
+    Dummy
+"
+    );
+}

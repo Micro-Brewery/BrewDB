@@ -18,6 +18,7 @@ use super::plan_aggregate::{plan_aggregate, plan_consistent};
 use super::plan_cte::{plan_cte_scan, plan_materialized_cte, plan_recursive_cte};
 use super::plan_distinct::plan_distinct;
 use super::plan_dummy::plan_dummy;
+use super::plan_explain::plan_explain;
 use super::plan_fetch::{plan_fetch, plan_table_fetch};
 use super::plan_filter::plan_filter;
 use super::plan_get::plan_get;
@@ -196,6 +197,9 @@ fn is_builtin_operator(op: &dyn LogicalOperator) -> bool {
         fn visit_dummy(&mut self, _: &logical::Dummy) {
             self.0 = true;
         }
+        fn visit_explain(&mut self, _: &logical::Explain) {
+            self.0 = true;
+        }
         fn visit_values(&mut self, _: &logical::Values) {
             self.0 = true;
         }
@@ -299,6 +303,9 @@ fn plan_builtin_with_visitor(
         }
         fn visit_dummy(&mut self, op: &logical::Dummy) {
             self.out = Some(plan_dummy(op));
+        }
+        fn visit_explain(&mut self, op: &logical::Explain) {
+            self.out = Some(plan_explain(op, self.inputs, self.operators));
         }
         fn visit_values(&mut self, op: &logical::Values) {
             self.out = Some(plan_values(self.plan, op));

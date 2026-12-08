@@ -23,8 +23,7 @@ use crate::txn::Open;
 use crate::{foreign, upsert};
 
 use crate::execution::{
-    Asked, Budget, Noted, Planning, Rows, Under, asked_for_mirrors, explained_codegen, explaining,
-    run,
+    Budget, EngineExplainHost, Noted, Planning, Rows, Under, asked_for_mirrors, is_explain, run,
 };
 use crate::persistence::{
     NativeSink, Upkeep, appendable, attach_database, holds_a_file, index, numbered_rows, persist,
@@ -646,7 +645,10 @@ impl Shared {
         mirror: bool,
         noted: &mut Noted,
     ) -> Result<QueryResult> {
-        if matches!(stmts, [stmt] if stmt.kind() == StatementKind::Select) {
+        if matches!(
+            stmts,
+            [stmt] if matches!(stmt.kind(), StatementKind::Select | StatementKind::Explain)
+        ) {
             return self.read_mirrored(stmts, sql, parameters, cancel, parse_ns, mirror, noted);
         }
         let stmt = single_statement(stmts)?;
@@ -685,7 +687,9 @@ impl Shared {
                 );
             }
         }
-        if let (Some(kept), Bound::Query(plan)) = (kept, &mut bound) {
+        if let (Some(kept), Bound::Query(plan)) = (kept, &mut bound)
+            && !is_explain(plan)
+        {
             kept.keep(at, parameters, plan);
         }
         let writes = matches!(
@@ -743,8 +747,22 @@ impl Shared {
                     self.remember_simple(sql, stmt, &plan, &catalog, &session);
                 }
                 let budget = self.budget();
-                let under = Under::new(budget, context.facts(), &seams, &session, Rows::ForACaller)
-                    .after(Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns });
+                let planning = Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns };
+                let mut under = Under::new(budget, context.facts(), &seams, &session, Rows::ForACaller)
+                    .after(planning);
+                if is_explain(&plan) {
+                    under = under.with_explain(Arc::new(EngineExplainHost::new(
+                        &catalog,
+                        cancel,
+                        budget,
+                        &context,
+                        &seams,
+                        &session,
+                        sql,
+                        planning,
+                        self.qc_options(),
+                    )));
+                }
                 // A plan with parameters in it is left to the vectorized engine, which the compiled one
                 // has never been asked to take.
                 let result = if parameters.is_empty() {
@@ -753,27 +771,6 @@ impl Shared {
                     run(sql, &plan, &catalog, cancel, under)?
                 };
                 Ok(result.with_origins(plan.origins()))
-            }
-            Bound::Explain { mut plan, analyze, statistics, codegen, postgres } => {
-                // As for a query, which `EXPLAIN ANALYZE` runs.
-                let catalog = WriteGuard::downgrade(catalog);
-                let (optimize_ns, rewrite_ns) = optimized(&mut plan, &context)?;
-                if codegen {
-                    return explained_codegen(&plan, &catalog, cancel, self.qc_options());
-                }
-                let seams = brew_logical_planner::optimizer::explain::Seams::new(&seams, brew_exec_vectorized::registries());
-                explaining(
-                    &plan,
-                    &catalog,
-                    cancel,
-                    self.budget(),
-                    &context,
-                    seams,
-                    &session,
-                    Asked { analyze, statistics, postgres },
-                    sql,
-                    Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns },
-                )
             }
             // The statistics of a table are kept up to date as its rows are written, so `ANALYZE`
             // has nothing to gather. `VACUUM` gives back the space deleted rows and tables written

@@ -236,6 +236,9 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
         fn visit_dummy(&mut self, _: &logical::Dummy) {
             self.out = Keys::single();
         }
+        fn visit_explain(&mut self, op: &logical::Explain) {
+            self.out = if op.is_single_row() { Keys::single() } else { Keys::unknown() };
+        }
         fn visit_aggregate(&mut self, op: &logical::Aggregate) {
             let source = self.below(op.input);
             let mut keys = Keys::default();

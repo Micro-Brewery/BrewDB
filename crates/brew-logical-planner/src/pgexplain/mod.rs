@@ -166,6 +166,12 @@ impl std::fmt::Debug for Explain<'_> {
     }
 }
 
+/// Declared wire type metadata for PostgreSQL `EXPLAIN (FORMAT XML)` output.
+#[must_use]
+pub(crate) const fn xml_declared_type() -> brew_common::DeclaredType {
+    brew_common::DeclaredType { oid: oid::XML, typmod: -1 }
+}
+
 impl Explain<'_> {
     /// Renders a PostgreSQL `EXPLAIN` output using default ISO/UTC formatting settings and returns
     /// `(rendered_text, optional_declared_type)` so callers outside `brew-pgtypes` (such as
@@ -190,7 +196,7 @@ impl Explain<'_> {
         let text = Explain { plan, facts, options, settings: &settings, table, planning_ns, run }
             .render();
         let declared = matches!(options.format, crate::plan::explain::Format::Xml)
-            .then_some(brew_common::DeclaredType { oid: oid::XML, typmod: -1 });
+            .then_some(xml_declared_type());
         (text, declared)
     }
 

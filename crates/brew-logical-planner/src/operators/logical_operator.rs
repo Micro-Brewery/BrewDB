@@ -60,7 +60,7 @@ impl<T: LogicalOperator + Clone> CloneOperator for T {
     }
 }
 
-/// Compile-time exhaustive visitor over all 26 built-in [`LogicalOperator`] types plus extensions.
+/// Compile-time exhaustive visitor over all 27 built-in [`LogicalOperator`] types plus extensions.
 ///
 /// Built-in operators dispatch statically to their typed `visit_*` method via
 /// [`LogicalOperator::accept`] without `Any::downcast_ref` ladders or rule-table scans.
@@ -71,6 +71,7 @@ pub trait LogicalOperatorVisitor {
     fn visit_filter(&mut self, op: &super::Filter);
     fn visit_project(&mut self, op: &super::Project);
     fn visit_dummy(&mut self, op: &super::Dummy);
+    fn visit_explain(&mut self, op: &super::Explain);
     fn visit_values(&mut self, op: &super::Values);
     fn visit_limit(&mut self, op: &super::Limit);
     fn visit_limit_percent(&mut self, op: &super::LimitPercent);

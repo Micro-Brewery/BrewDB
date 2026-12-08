@@ -88,32 +88,6 @@ pub enum Bound {
     Detach { name: String, if_exists: bool },
     /// `BEGIN`, `COMMIT` or `ROLLBACK`, which have nothing to bind and are carried as written.
     Transaction(ast::Transaction),
-    /// `EXPLAIN` over a query, holding the plan of the query rather than the query.
-    ///
-    /// The same `Plan` a [`Bound::Query`] would have carried, bound the same way and by the same
-    /// code. What makes it an explain is that the layer above optimizes it and prints it instead
-    /// of running it, which is the point: a plan that was built differently because somebody asked
-    /// to see it is not the plan that runs.
-    ///
-    /// With `analyze` set the layer above runs it as well and prints what happened on it. Still the
-    /// same plan, for the same reason.
-    ///
-    /// With `statistics` set it prints what the planner knew as well, which is the use and the class
-    /// behind every number in the plan. That one changes nothing about the plan or the run either.
-    ///
-    /// With `codegen` set the layer above hands the plan to the compiled engine and prints what it
-    /// generated instead.
-    ///
-    /// `postgres` is the options of a PostgreSQL `EXPLAIN`, which is set when the session reads
-    /// `EXPLAIN` as PostgreSQL does. The layer above then prints the plan in the format and with the
-    /// node names of PostgreSQL, and the three flags are not read.
-    Explain {
-        plan: Plan,
-        analyze: bool,
-        statistics: bool,
-        codegen: bool,
-        postgres: Option<crate::plan::explain::Options>,
-    },
     /// `COPY ... TO`, a query and how to write what it answers.
     CopyTo(CopyTo),
     /// A table function called for what it does rather than for rows, which is `enable_logging`
@@ -1097,8 +1071,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
                 req.parameters
             };
             let mut binder = Binder::with_context(req.catalog, parameters, req.session);
-            let (root, _) = binder.bind_query(ast, stmt.query)?;
-            let plan = finish(binder, root)?;
+            let (inner_root, _) = binder.bind_query(ast, stmt.query)?;
             let postgres = match req.session.semantics().explain_output() {
                 ExplainOutput::Pin => None,
                 ExplainOutput::Postgres => {
@@ -1106,13 +1079,23 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
                 }
             };
             let analyze = postgres.map_or(stmt.analyze, |options| options.analyze);
-            Ok(Bound::Explain {
-                plan,
+            let index = binder.fresh_index();
+            let explain = logical::Explain {
+                input: inner_root,
+                index,
                 analyze,
                 statistics: stmt.statistics,
                 codegen: stmt.codegen,
                 postgres,
-            })
+            };
+            if let Some(placeholders) = parameters.placeholders() {
+                placeholders.answer(explain.output_fields());
+                placeholders.answer_origins(explain.output_origins());
+            }
+            let root = binder.plan_mut().add_node(explain);
+            let mut plan = finish(binder, root)?;
+            plan.set_origins(explain.output_origins());
+            Ok(Bound::Query(plan))
         })());
     }
 
