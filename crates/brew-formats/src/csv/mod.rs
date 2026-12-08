@@ -24,8 +24,8 @@
 //! ranges that are read on separate threads, and has each range guess where its first record
 //! starts so that the threads do not have to wait for each other to find out.
 //!
-//! There is no writer yet. `COPY t TO 'out.csv'` is the statement that wants one and it is not
-//! bound, so a writer here would be a writer nothing calls.
+//! [`write`] is the sixth: a pure streaming CSV writer generic over `std::io::Write`, supporting
+//! configurable header, delimiter, quote, escape, null representation, and `FORCE_QUOTE`.
 
 pub mod combine;
 mod convert;
@@ -34,11 +34,13 @@ pub mod infer;
 pub mod reader;
 pub mod scan;
 pub mod split;
+pub mod write;
 
 pub use combine::{can_cast, disagreements, merge, mismatch};
 pub use dialect::{Dialect, Given, Retype};
 pub use reader::Reader;
 pub use split::{Part, Split};
+pub use write::Writer;
 
 /// The crate this rank belongs to, so that the layer check has something to read.
 pub const RANK: u8 = 4;

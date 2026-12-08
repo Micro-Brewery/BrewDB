@@ -39,13 +39,18 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::fmt::Debug;
 use std::io::Write;
 use std::ops::Range;
 use std::sync::Arc;
 
 use brew_common::{Error, Field, LogicalType, Result, Value, time_tz, uuid};
-use brew_vector::compress::Codec;
+use brew_functions::common::cast::cast_in_time_zone;
+use brew_storage::format::{
+    FormatWriter, ParquetWriteOptions, WrittenColumnStats, WrittenFileStats,
+};
 use brew_vector::Chunk;
+use brew_vector::compress::Codec;
 
 use crate::parquet::bloom::{Filter, xxh64};
 use crate::parquet::encode;
@@ -1351,13 +1356,19 @@ impl<W: Write> Writer<W> {
         self.groups.len()
     }
 
+    /// How many bytes have been written to the output stream so far.
+    #[must_use]
+    pub const fn bytes_written(&self) -> u64 {
+        self.at
+    }
+
     /// Writes the footer and hands back what the file was written to.
     ///
     /// # Errors
     ///
     /// If the write fails.
     pub fn finish(self) -> Result<W> {
-        Ok(self.finish_sized()?.0)
+        Ok(self.finish_measured()?.0)
     }
 
     /// Writes the footer and hands back what the file was written to and how many bytes the
@@ -1366,7 +1377,17 @@ impl<W: Write> Writer<W> {
     /// # Errors
     ///
     /// If the write fails.
-    pub fn finish_sized(mut self) -> Result<(W, u64)> {
+    pub fn finish_sized(self) -> Result<(W, u64)> {
+        let (out, _, footer) = self.finish_measured()?;
+        Ok((out, footer))
+    }
+
+    /// Writes the footer and hands back `(out, total_bytes_written, footer_metadata_bytes)`.
+    ///
+    /// # Errors
+    ///
+    /// If the write fails.
+    pub fn finish_measured(mut self) -> Result<(W, u64, u64)> {
         let mut groups = Vec::with_capacity(self.groups.len());
         for group in std::mem::take(&mut self.groups) {
             let mut columns = Vec::with_capacity(group.columns.len());
@@ -1470,7 +1491,121 @@ impl<W: Write> Writer<W> {
         self.out
             .flush()
             .map_err(|error| Error::io(format!("could not write a parquet file: {error}")))?;
-        Ok((self.out, footer.len() as u64))
+        Ok((self.out, self.at, footer.len() as u64))
+    }
+}
+
+/// Thin [`FormatWriter`] adapter over [`Writer`] handling `storage(ty)` column casting,
+/// `row_group_size` buffering, and conversion of [`ColumnStatistics`] into [`WrittenColumnStats`].
+#[derive(Debug)]
+pub struct ParquetFormatWriter<W: Write> {
+    writer: Writer<W>,
+    types: Vec<LogicalType>,
+    stored: Vec<LogicalType>,
+    row_group_size: u64,
+    group: Vec<Chunk>,
+    waiting: usize,
+    rows: usize,
+}
+
+impl<W: Write> ParquetFormatWriter<W> {
+    /// Opens a streaming Parquet writer over `out` configured from `options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any column type is unsupported for Parquet output, if the codec is
+    /// unsupported, or if writing the file magic fails.
+    pub fn new(out: W, fields: &[Field], options: &ParquetWriteOptions) -> Result<Self> {
+        let mut types = Vec::with_capacity(fields.len());
+        let mut stored = Vec::with_capacity(fields.len());
+        for field in fields {
+            types.push(field.ty.clone());
+            stored.push(storage(&field.ty)?);
+        }
+        let mut writer = Writer::new(out, fields, options.compression, &options.created_by)?;
+        writer.set_key_values(options.kv_metadata.clone());
+        writer.set_limits(Limits {
+            dictionary: options.dictionary_size_limit,
+            string_dictionary: options.string_dictionary_page_size_limit,
+            data_page: options.data_page_size_limit,
+            bloom: options.bloom_filter_false_positive_ratio,
+        });
+        writer.set_field_ids(&options.field_ids);
+        writer.set_version(options.parquet_version);
+        if let Some(level) = options.compression_level {
+            writer.set_compression_level(level);
+        }
+        Ok(Self {
+            writer,
+            types,
+            stored,
+            row_group_size: options.row_group_size.max(1),
+            group: Vec::new(),
+            waiting: 0,
+            rows: 0,
+        })
+    }
+
+    fn push_chunk(&mut self, chunk: &Chunk) -> Result<()> {
+        let mut columns = Vec::with_capacity(chunk.width());
+        for (column, ty) in self.types.iter().enumerate() {
+            let vector = chunk.column(column)?;
+            columns.push(if *ty == self.stored[column] {
+                vector.clone()
+            } else {
+                cast_in_time_zone(vector, &self.stored[column], false, None)?
+            });
+        }
+        self.group.push(Chunk::new(columns)?);
+        self.waiting += chunk.len();
+        self.rows += chunk.len();
+        // A group ends at the end of the chunk that fills it, so it holds `ROW_GROUP_SIZE` rows or
+        // a little more.
+        if self.waiting as u64 >= self.row_group_size {
+            self.writer.write_group(&self.group)?;
+            self.group.clear();
+            self.waiting = 0;
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write + Debug + Send> FormatWriter for ParquetFormatWriter<W> {
+    fn write_chunk(&mut self, chunk: &Chunk) -> Result<()> {
+        self.push_chunk(chunk)
+    }
+
+    fn bytes_written(&self) -> u64 {
+        self.writer.bytes_written()
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<WrittenFileStats> {
+        self.writer.write_group(&self.group)?;
+        let columns = self
+            .writer
+            .statistics()
+            .iter()
+            .map(|column| WrittenColumnStats {
+                path: column.path.clone(),
+                values: column.values,
+                nulls: column.nulls,
+                nans: column.nans,
+                size: column.size,
+                min: column.min.clone(),
+                max: column.max.clone(),
+                min_exact: column.min_exact,
+                max_exact: column.max_exact,
+            })
+            .collect();
+        let row_groups = self.writer.row_groups();
+        let (_, bytes, footer_bytes) = self.writer.finish_measured()?;
+        Ok(WrittenFileStats {
+            rows: self.rows,
+            bytes,
+            footer_bytes,
+            columns,
+            row_groups,
+        })
     }
 }
 

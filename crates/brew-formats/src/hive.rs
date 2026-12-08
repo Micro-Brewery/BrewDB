@@ -22,7 +22,49 @@ use brew_functions::common::cast_value;
 
 /// What the directories of a Hive partitioned file say a partition value is when it is null, which
 /// is what the pin writes for a null key.
-const DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
+pub const DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
+
+/// Appends `text` percent encoded, where everything but a letter, a digit and `_-~.` is a `%`
+/// and two upper case hex digits a byte.
+pub fn encode(out: &mut String, text: &str) {
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'~' | b'.') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+}
+
+/// Appends a partition value percent encoded, where a value that would read as the NULL
+/// directory has its first character encoded as well so that it gets a directory of its own.
+pub fn encode_value(out: &mut String, text: &str) {
+    let start = out.len();
+    encode(out, text);
+    if out[start..].eq_ignore_ascii_case(DEFAULT_PARTITION) {
+        let first = out.as_bytes()[start];
+        out.replace_range(start..=start, &format!("%{first:02X}"));
+    }
+}
+
+/// Percent-encodes one Hive partition key/segment name into a fresh [`String`].
+#[must_use]
+pub fn encode_segment(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    encode(&mut out, text);
+    out
+}
+
+/// Percent-encodes one Hive partition value (`None` encodes as [`DEFAULT_PARTITION`]).
+#[must_use]
+pub fn encode_partition_value(value: Option<&str>) -> String {
+    let mut out = String::new();
+    match value {
+        None => out.push_str(DEFAULT_PARTITION),
+        Some(text) => encode_value(&mut out, text),
+    }
+    out
+}
 
 /// The `key=value` directories in `path`, by key.
 ///
@@ -350,5 +392,17 @@ mod tests {
         assert_eq!(hive_value("k", DEFAULT_PARTITION, &LogicalType::Varchar).unwrap(), Value::Null);
         let error = hive_value("k", "x", &int).unwrap_err();
         assert!(error.message().contains("hive partition column 'K') to: 'INTEGER'"), "{error}");
+    }
+
+    #[test]
+    fn write_encoding_escapes_special_bytes_and_default_partition_sentinel() {
+        assert_eq!(encode_segment("a/b=c 1_-.~"), "a%2Fb%3Dc%201_-.~");
+        assert_eq!(encode_partition_value(None), DEFAULT_PARTITION);
+        let literal_sentinel = encode_partition_value(Some(DEFAULT_PARTITION));
+        assert_eq!(literal_sentinel, "%5F_HIVE_DEFAULT_PARTITION__");
+        assert_eq!(
+            hive_value("k", &literal_sentinel, &LogicalType::Varchar).unwrap(),
+            Value::Varchar(DEFAULT_PARTITION.to_string())
+        );
     }
 }
