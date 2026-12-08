@@ -125,4 +125,4 @@ brew-exec-compiled = brew-catalog, brew-logical-planner
 brew-functions = brew-pgtypes
 brew-parser-pg = brew-parser-duckdb
 brew-pgtypes = brew-vector
-brew-server = brew-functions, brew-pgwire
+brew-server = brew-pgwire

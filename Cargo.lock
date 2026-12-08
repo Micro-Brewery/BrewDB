@@ -290,7 +290,6 @@ dependencies = [
  "aws-lc-rs",
  "brew",
  "brew-common",
- "brew-functions",
  "brew-pgwire",
  "libc",
  "ring",

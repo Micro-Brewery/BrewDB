@@ -145,6 +145,7 @@ pub mod functions {
         ReplacementScan, TableFunction, TableFunctionArgs, TableFunctionBindContext,
         TableFunctionBindData, TableFunctionRegistry, TableFunctionView,
     };
+    pub use brew_functions::regex;
     pub use brew_vector::Vector;
 }
 
