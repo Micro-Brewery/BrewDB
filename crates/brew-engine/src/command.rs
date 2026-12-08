@@ -1034,7 +1034,7 @@ impl Shared {
                         cancel.note(plan, &reading);
                         let query = brew_exec_vectorized::build_measured_into(
                             plan,
-                            &reading,
+                            &crate::system::EngineCatalog(&reading),
                             cancel,
                             &self.inner.memory,
                             &seams,
@@ -1343,7 +1343,7 @@ impl Shared {
                         cancel.note(&insert.source, &catalog);
                         let query = brew_exec_vectorized::build_measured_into(
                             &insert.source,
-                            &catalog,
+                            &crate::system::EngineCatalog(&catalog),
                             cancel,
                             &self.inner.memory,
                             &seams,

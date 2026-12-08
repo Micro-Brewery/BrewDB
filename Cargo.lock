@@ -239,7 +239,6 @@ name = "brew-pgtypes"
 version = "0.10.16"
 dependencies = [
  "brew-common",
- "brew-vector",
 ]
 
 [[package]]
@@ -277,6 +276,7 @@ dependencies = [
  "brew-pgtypes",
  "brew-pgwire",
  "brew-server",
+ "brew-vector",
  "libc",
  "memchr",
  "rustls",

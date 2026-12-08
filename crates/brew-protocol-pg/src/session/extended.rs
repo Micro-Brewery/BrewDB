@@ -26,9 +26,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use brew::{Chunk, Description, Prepared, QueryResult, Transaction};
 use brew_common::{Fields, LogicalType, Origin, Value};
 use brew_pgtypes::{
-    DateTimeInput, InputSettings, Oid, RowEncoder, SessionZones, TypeError, UNIX_TO_POSTGRES_USECS,
+    DateTimeInput, InputSettings, Oid, SessionZones, TypeError, UNIX_TO_POSTGRES_USECS,
     ZoneAbbrevs, logical_type, param_value, pg_type,
 };
+use crate::row::RowEncoder;
 use brew_pgwire::{Bind, CommandTag, Level, OutBuf, Portals, ProtocolError, Statements, Target};
 
 use super::copy::{self, Copy};

@@ -32,9 +32,10 @@ use brew::{Connection, ErrorCode, Notice, QueryResult, Transaction};
 use brew_common::guc::{self, Action, Origin, Settings};
 use brew_common::session::Postgres;
 use brew_pgtypes::{
-    ByteaOutput, DateFormat, DateTimeInput, IntervalStyle, OutputSettings, RowEncoder,
-    SessionZones, StackDepth, TypeInfo, UNIX_TO_POSTGRES_USECS, ZoneAbbrevs, pg_type,
+    ByteaOutput, DateFormat, DateTimeInput, IntervalStyle, OutputSettings, SessionZones,
+    StackDepth, TypeInfo, UNIX_TO_POSTGRES_USECS, ZoneAbbrevs, pg_type,
 };
+use crate::row::RowEncoder;
 use brew_pgwire::{
     CANCEL_KEY_LEN, CommandTag, Field, Frontend, Handshake, Level, OutBuf, PROTOCOL_3_2,
     QUERY_CANCELED, Replication, Session, Step, TransactionStatus, split_startup,

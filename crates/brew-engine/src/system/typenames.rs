@@ -26,9 +26,9 @@
 use brew_catalog::{Catalog, DEFAULT_SCHEMA};
 use brew_common::{LogicalType, Result, Value};
 use brew_functions::{TYPE_NAMES, canonical, type_category, type_fields, type_size};
-use brew_logical_planner::{Plan, Slice};
 
-use crate::system::metadata::{Metadata, text};
+use brew_common::Field;
+use crate::system::text;
 
 /// Every type name and every modifier signature it takes, in the columns the plan asked for.
 ///
@@ -37,10 +37,7 @@ use crate::system::metadata::{Metadata, text};
 /// If the plan asks for a column this table does not have.
 pub(crate) fn typenames(
     catalog: &Catalog,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut databases: Vec<_> = catalog.databases().iter().collect();
     databases.sort_by_key(|database| database.name().to_lowercase());
     let mut rows = Vec::with_capacity(TYPE_NAMES.len() * databases.len());
@@ -129,5 +126,5 @@ pub(crate) fn typenames(
             rows.extend(named.into_iter().map(|(_, row)| row));
         }
     }
-    Metadata::new("duckdb_types", &type_fields(), &rows, plan, index, columns)
+    Ok((type_fields(), rows))
 }

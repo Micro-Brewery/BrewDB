@@ -161,7 +161,11 @@ impl Shared {
         cancel: &crate::query::Query<'_>,
         under: Under<'_>,
     ) -> Result<QueryResult> {
-        let walked = brew_exec_vectorized::sibling_reads(plan, catalog, under.session);
+        let walked = brew_exec_vectorized::sibling_reads(
+            plan,
+            &crate::system::EngineCatalog(catalog),
+            under.session,
+        );
         self.inner.pages.rereads(&columns_read_twice(plan, &walked));
         if self.inner.settings.engine() == COMPILED_ENGINE {
             // A query the vectorized engine answers out of the statistics kept about its tables,

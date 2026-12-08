@@ -21,9 +21,9 @@ use brew_functions::link_fields;
 use brew_storage::graph_model::{
     Cardinality, Degrees, Edge, Form, Link, Relationship, Side, columns_of, key_of, parse_links,
 };
-use brew_logical_planner::{Plan, Slice};
 
-use crate::system::metadata::{Metadata, text};
+use brew_common::Field;
+use crate::system::text;
 
 /// Every declared relationship and what is stored for it, in the columns the plan asked for.
 ///
@@ -33,10 +33,7 @@ use crate::system::metadata::{Metadata, text};
 pub(crate) fn links(
     session: &Session,
     catalog: &Catalog,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     // The setting was parsed once when it was set, so this cannot fail on anything a `SET` let
     // through. A session filled in by something other than the settings layer is the other caller,
     // and a declaration it could not parse is one no build will have acted on either, so the table
@@ -46,7 +43,7 @@ pub(crate) fn links(
     for link in &declared {
         rows.push(row(catalog, link));
     }
-    Metadata::new("brew_links", &link_fields(), &rows, plan, index, columns)
+    Ok((link_fields(), rows))
 }
 
 /// Every relationship declared for this catalog: the ones `graph_links` names, then one for each
@@ -61,7 +58,7 @@ pub(crate) fn links(
 /// A setting the parser refused contributes nothing, which is the silence `brew_links()` has always
 /// given one. A foreign key over no columns or into a table of another schema is left out.
 #[must_use]
-pub fn declared(catalog: &Catalog, setting: &str) -> Vec<Relationship> {
+pub(crate) fn declared(catalog: &Catalog, setting: &str) -> Vec<Relationship> {
     let mut declared = parse_links(setting).unwrap_or_default();
     for table in catalog.tables() {
         for foreign in table.foreign() {
@@ -139,7 +136,7 @@ fn ordered_through(catalog: &Catalog, table: &Table) -> Option<Relationship> {
 /// stored link has that link already, and building it again on every checkpoint would be work for
 /// nothing.
 #[must_use]
-pub fn known(catalog: &Catalog, setting: &str) -> Vec<Relationship> {
+pub(crate) fn known(catalog: &Catalog, setting: &str) -> Vec<Relationship> {
     let mut known = declared(catalog, setting);
     for table in catalog.tables() {
         let Some(rows) = table.rows().stored() else { continue };

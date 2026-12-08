@@ -33,6 +33,7 @@ brew-common.workspace = true
 brew-pgtypes.workspace = true
 brew-pgwire.workspace = true
 brew-server.workspace = true
+brew-vector.workspace = true
 rustls.workspace = true
 
 [dev-dependencies]

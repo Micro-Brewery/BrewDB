@@ -95,7 +95,7 @@ pub(crate) fn index(
     only: Option<&BTreeSet<String>>,
 ) -> Result<()> {
     let store = crate::persisted_store();
-    let declared = brew_exec_vectorized::declared(catalog, links);
+    let declared = crate::system::links::declared(catalog, links);
     if declared.is_empty() {
         return Ok(());
     }

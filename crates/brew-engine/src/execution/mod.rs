@@ -419,7 +419,7 @@ pub(crate) fn built<'a>(
     let building = Span::start();
     let query = brew_exec_vectorized::build_execution(
         plan,
-        catalog,
+        &crate::system::EngineCatalog(catalog),
         cancel.execution(under.budget, session),
         seams,
         &report,
@@ -769,7 +769,10 @@ pub(crate) fn explaining(
     if !asked.analyze {
         let mut text = brew_logical_planner::optimizer::explain::explain_with(plan, context, seams, statistics);
         text.push('\n');
-        text.push_str(&brew_exec_vectorized::physical_explain(plan, catalog)?);
+        text.push_str(&brew_exec_vectorized::physical_explain(
+            plan,
+            &crate::system::EngineCatalog(catalog),
+        )?);
         return explained("logical_plan", &text);
     }
     // `EXPLAIN ANALYZE` is the one place a person reads these numbers with their own eyes rather

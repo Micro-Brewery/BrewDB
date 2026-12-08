@@ -27,10 +27,12 @@ mod statements;
 mod stream;
 #[doc(hidden)]
 pub mod syntax;
+mod system;
 mod txn;
 mod upsert;
 
 pub use execution::compiled_host::{VectorizedScanHost, compile_plan, compiled_host};
+pub use system::EngineCatalog;
 pub use brew_exec_compiled::Switches;
 
 /// Registers the process-wide default SQL dialect, external format inspector, and persisted

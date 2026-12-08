@@ -6,6 +6,7 @@
 
 #![cfg(unix)]
 
+mod row;
 mod session;
 
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use brew_server::server::Shared;
 use brew_server::stream::Stream;
 
 pub use brew_server::{Config, Init, Server, Shutdown, init, os_user};
+pub use row::RowEncoder;
 
 /// PostgreSQL wire-protocol handler registered on [`brew_server::Server`].
 #[derive(Debug, Default, Clone, Copy)]

@@ -23,9 +23,9 @@ use brew_catalog::{Catalog, StoredPart};
 use brew_common::{Result, Value};
 use brew_functions::table::storage_info_fields;
 use brew_common::identifier::identifier_parts;
-use brew_logical_planner::{Plan, Slice};
 
-use crate::system::metadata::{Metadata, text};
+use brew_common::Field;
+use crate::system::text;
 
 /// Every stored part of every column of one table, in the columns the plan asked for.
 ///
@@ -40,10 +40,7 @@ use crate::system::metadata::{Metadata, text};
 pub(crate) fn storage_info(
     catalog: &Catalog,
     written: &str,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let parts = identifier_parts(written);
     let spelled: Vec<&str> = parts.iter().map(String::as_str).collect();
     let name = catalog.resolve(&spelled)?;
@@ -72,7 +69,7 @@ pub(crate) fn storage_info(
             ]);
         }
     }
-    Metadata::new("pragma_storage_info", &storage_info_fields(), &rows, plan, index, columns)
+    Ok((storage_info_fields(), rows))
 }
 
 /// The two ends and the null count of one part, written the way the pin writes them.

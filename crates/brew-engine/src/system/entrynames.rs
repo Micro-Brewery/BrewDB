@@ -49,9 +49,9 @@ use brew_functions::{
     show_expanded_fields, show_table_fields, table_fields, trigger_fields, type_oid, view_fields,
 };
 use brew_common::identifier::quoted;
-use brew_logical_planner::{Plan, Slice};
 
-use crate::system::metadata::{Metadata, text};
+use brew_common::Field;
+use crate::system::text;
 
 /// Every attached database, in the columns the plan asked for.
 ///
@@ -60,10 +60,7 @@ use crate::system::metadata::{Metadata, text};
 /// If the plan asks for a column this table does not have.
 pub(crate) fn databasenames(
     catalog: &Catalog,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut rows = Vec::with_capacity(catalog.databases().len());
     for database in catalog.databases() {
         rows.push(vec![
@@ -80,7 +77,7 @@ pub(crate) fn databasenames(
             empty(),
         ]);
     }
-    Metadata::new("duckdb_databases", &database_fields(), &rows, plan, index, columns)
+    Ok((database_fields(), rows))
 }
 
 /// Every schema in every attached database, in the columns the plan asked for.
@@ -90,10 +87,7 @@ pub(crate) fn databasenames(
 /// If the plan asks for a column this table does not have.
 pub(crate) fn schemanames(
     catalog: &Catalog,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut rows = Vec::new();
     for database in catalog.databases() {
         for schema in database.schemas() {
@@ -114,7 +108,7 @@ pub(crate) fn schemanames(
             ]);
         }
     }
-    Metadata::new("duckdb_schemas", &schema_fields(), &rows, plan, index, columns)
+    Ok((schema_fields(), rows))
 }
 
 /// Every base table in the catalog, in the columns the plan asked for.
@@ -124,10 +118,7 @@ pub(crate) fn schemanames(
 /// If the plan asks for a column this table does not have.
 pub(crate) fn tablenames(
     catalog: &Catalog,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut rows = Vec::new();
     for (database, schema, table) in entries(catalog) {
         let count = i64::try_from(table.columns().len()).unwrap_or(i64::MAX);
@@ -155,7 +146,7 @@ pub(crate) fn tablenames(
             text(&create_table(catalog, table)),
         ]);
     }
-    Metadata::new("duckdb_tables", &table_fields(), &rows, plan, index, columns)
+    Ok((table_fields(), rows))
 }
 
 /// Every view in the catalog, in the columns the plan asked for.
@@ -180,10 +171,7 @@ pub(crate) fn tablenames(
 /// If the plan asks for a column this table does not have.
 pub(crate) fn viewnames(
     catalog: &Catalog,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut rows = Vec::new();
     for database in catalog.databases() {
         for schema in database.schemas() {
@@ -211,7 +199,7 @@ pub(crate) fn viewnames(
             }
         }
     }
-    Metadata::new("duckdb_views", &view_fields(), &rows, plan, index, columns)
+    Ok((view_fields(), rows))
 }
 
 /// Every trigger, in the columns the plan asked for, in the order they were made within each
@@ -222,10 +210,7 @@ pub(crate) fn viewnames(
 /// If the plan asks for a column this table does not have.
 pub(crate) fn triggernames(
     catalog: &Catalog,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut rows = Vec::new();
     for database in catalog.databases() {
         for schema in database.schemas() {
@@ -251,7 +236,7 @@ pub(crate) fn triggernames(
             }
         }
     }
-    Metadata::new("duckdb_triggers", &trigger_fields(), &rows, plan, index, columns)
+    Ok((trigger_fields(), rows))
 }
 
 /// Every index `CREATE INDEX` made, in the columns the plan asked for.
@@ -264,10 +249,7 @@ pub(crate) fn triggernames(
 /// If the plan asks for a column this table does not have.
 pub(crate) fn indexnames(
     catalog: &Catalog,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut rows = Vec::new();
     for (database, schema, table) in entries(catalog) {
         for held in table.indexes() {
@@ -289,7 +271,7 @@ pub(crate) fn indexnames(
             ]);
         }
     }
-    Metadata::new("duckdb_indexes", &index_fields(), &rows, plan, index, columns)
+    Ok((index_fields(), rows))
 }
 
 /// Which entry of the default database another one hangs on, in the columns the plan asked for.
@@ -310,10 +292,7 @@ pub(crate) fn indexnames(
 /// If the plan asks for a column this table does not have.
 pub(crate) fn dependencies(
     catalog: &Catalog,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut pairs = BTreeMap::new();
     let default = catalog.databases().iter().find(|held| held.name() == catalog.default_catalog());
     if let Some(database) = default {
@@ -359,7 +338,7 @@ pub(crate) fn dependencies(
             ]
         })
         .collect();
-    Metadata::new("duckdb_dependencies", &dependency_fields(), &rows, plan, index, columns)
+    Ok((dependency_fields(), rows))
 }
 
 /// Every constraint of every table, in the columns the plan asked for.
@@ -373,10 +352,7 @@ pub(crate) fn dependencies(
 /// If the plan asks for a column this table does not have.
 pub(crate) fn constraintnames(
     catalog: &Catalog,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut rows = Vec::new();
     for database in catalog.databases() {
         for schema in database.schemas() {
@@ -399,7 +375,7 @@ pub(crate) fn constraintnames(
             }
         }
     }
-    Metadata::new("duckdb_constraints", &constraint_fields(), &rows, plan, index, columns)
+    Ok((constraint_fields(), rows))
 }
 
 /// The `constraint_text` of one constraint, which is also how `duckdb_tables().sql` writes it.
@@ -592,10 +568,7 @@ fn check_columns(table: &Table, expression: &str) -> Vec<usize> {
 /// If the plan asks for a column this table does not have.
 pub(crate) fn sequencenames(
     catalog: &Catalog,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut rows = Vec::new();
     for database in catalog.databases() {
         for schema in database.schemas() {
@@ -632,7 +605,7 @@ pub(crate) fn sequencenames(
             }
         }
     }
-    Metadata::new("duckdb_sequences", &sequence_fields(), &rows, plan, index, columns)
+    Ok((sequence_fields(), rows))
 }
 
 /// Every column of every base table, in the columns the plan asked for.
@@ -642,10 +615,7 @@ pub(crate) fn sequencenames(
 /// If the plan asks for a column this table does not have.
 pub(crate) fn columnnames(
     catalog: &Catalog,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut rows = Vec::new();
     for database in catalog.databases() {
         for schema in database.schemas() {
@@ -686,7 +656,7 @@ pub(crate) fn columnnames(
             }
         }
     }
-    Metadata::new("duckdb_columns", &column_fields(), &rows, plan, index, columns)
+    Ok((column_fields(), rows))
 }
 
 /// Whether an entry in this database is one the engine made rather than one somebody wrote.
@@ -757,10 +727,7 @@ fn column_row(
 /// If the plan asks for a column this table does not have.
 pub(crate) fn showtables(
     catalog: &Catalog,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut names = Vec::new();
     for database in catalog.databases() {
         let reachable = database.name().eq_ignore_ascii_case(catalog.default_catalog())
@@ -778,7 +745,7 @@ pub(crate) fn showtables(
     }
     names.sort();
     let rows: Vec<Vec<Value>> = names.iter().map(|name| vec![text(name)]).collect();
-    Metadata::new("pragma_show_tables", &show_table_fields(), &rows, plan, index, columns)
+    Ok((show_table_fields(), rows))
 }
 
 /// The name of everything that is attached, which is what `PRAGMA show_databases` is.
@@ -791,10 +758,7 @@ pub(crate) fn showtables(
 /// If the plan asks for a column this table does not have.
 pub(crate) fn showdatabases(
     catalog: &Catalog,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut names: Vec<&str> = catalog
         .databases()
         .iter()
@@ -803,7 +767,7 @@ pub(crate) fn showdatabases(
         .collect();
     names.sort_unstable();
     let rows: Vec<Vec<Value>> = names.iter().map(|name| vec![text(name)]).collect();
-    Metadata::new("pragma_show_databases", &show_database_fields(), &rows, plan, index, columns)
+    Ok((show_database_fields(), rows))
 }
 
 /// Every table and view anywhere with its columns beside it, which is `PRAGMA show_tables_expanded`.
@@ -822,10 +786,7 @@ pub(crate) fn showdatabases(
 /// If the plan asks for a column this table does not have.
 pub(crate) fn showtablesexpanded(
     catalog: &Catalog,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut rows = Vec::new();
     for database in catalog.databases() {
         if entry_internal(database) {
@@ -849,14 +810,7 @@ pub(crate) fn showtablesexpanded(
         };
         (at(0), at(1), at(2))
     });
-    Metadata::new(
-        "pragma_show_tables_expanded",
-        &show_expanded_fields(),
-        &rows,
-        plan,
-        index,
-        columns,
-    )
+    Ok((show_expanded_fields(), rows))
 }
 
 /// One row of `PRAGMA show_tables_expanded`, for a table or for a view.
@@ -864,7 +818,7 @@ fn expanded_row(
     database: &Database,
     schema: &Schema,
     name: &str,
-    columns: &[brew_common::Field],
+    columns: &[Field],
 ) -> Vec<Value> {
     vec![
         text(database.name()),

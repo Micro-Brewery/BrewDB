@@ -44,11 +44,10 @@
 //! a list happens to be built in is not a fact about the language, and a sqllogictest record that
 //! cares about order says so.
 
-use brew_catalog::Catalog;
-use brew_common::{LogicalType, Memory, Result, Value, human};
+use brew_common::{LogicalType, Result, Value};
 use brew_functions::{
-    database_size_fields, dialect_fields, extension_fields, grammar_extension_fields,
-    optimizer_fields, platform_fields, user_agent_fields, version_fields,
+    dialect_fields, extension_fields, grammar_extension_fields, optimizer_fields, platform_fields,
+    user_agent_fields, version_fields,
 };
 use brew_logical_planner::optimizer::UPSTREAM;
 use brew_logical_planner::{Plan, Slice};
@@ -259,56 +258,6 @@ pub(crate) fn user_agent(plan: &Plan, index: u32, columns: Slice) -> Result<Meta
     let written = format!("brew/{}({})", library_version(), platform_name());
     let rows = vec![vec![text(&written)]];
     Metadata::new("pragma_user_agent", &user_agent_fields(), &rows, plan, index, columns)
-}
-
-/// What each attached database costs, in the columns the plan asked for.
-///
-/// One row per database somebody can create in, which is every attached database that is not one of
-/// the engine's own, and that is the pin's answer too: a fresh session reports `memory` and neither
-/// `system` nor `temp`.
-///
-/// Seven of the nine columns are about a file and brew has no files, so they are zero. That is not a
-/// placeholder, it is the size of a database that lives entirely in memory, and the pin says exactly
-/// the same about its own in memory database down to the `0 bytes` spelling. The day brew writes a
-/// database file these columns start meaning something without their definition changing.
-///
-/// The two that are answered are answered from the live budget rather than from the configuration,
-/// so a `SET memory_limit` shows up here as it does in `current_setting`, and the usage is what the
-/// query being built is allowed to see: read once when the operator is built, like every other
-/// metadata table, so that a reservation taken between two chunks does not put two numbers in one
-/// result.
-///
-/// # Errors
-///
-/// If the plan asks for a column this table does not have.
-pub(crate) fn database_size(
-    catalog: &Catalog,
-    memory: &Memory,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
-    let limit = memory.limit().map_or_else(|| "unlimited".to_string(), human);
-    let used = human(memory.used());
-    let nothing = human(0);
-    let mut rows = Vec::new();
-    for database in catalog.databases() {
-        if database.internal() {
-            continue;
-        }
-        rows.push(vec![
-            text(database.name()),
-            text(&nothing),
-            Value::BigInt(0),
-            Value::BigInt(0),
-            Value::BigInt(0),
-            Value::BigInt(0),
-            text(&nothing),
-            text(&used),
-            text(&limit),
-        ]);
-    }
-    Metadata::new("pragma_database_size", &database_size_fields(), &rows, plan, index, columns)
 }
 
 #[cfg(test)]

@@ -75,14 +75,18 @@ pub fn compile_plan(
 
 impl CompiledHost for VectorizedScanHost<'_> {
     fn walks_siblings(&self) -> bool {
-        brew_exec_vectorized::walks_siblings(self.plan, self.catalog)
+        brew_exec_vectorized::walks_siblings(self.plan, &crate::system::EngineCatalog(self.catalog))
     }
 
     fn summarized_for_scan(&self, scan_node: NodeRef) -> Result<Option<Vec<Value>>> {
         let Some(aggregate) = summed(self.plan, scan_node) else {
             return Ok(None);
         };
-        brew_exec_vectorized::summarized(self.plan, self.catalog, aggregate)
+        brew_exec_vectorized::summarized(
+            self.plan,
+            &crate::system::EngineCatalog(self.catalog),
+            aggregate,
+        )
     }
 
     fn scan_rows(&self, scan_node: NodeRef) -> Option<usize> {
@@ -165,11 +169,12 @@ impl CompiledHost for VectorizedScanHost<'_> {
         scan.set_root(filter.unwrap_or(scan_node));
         let top_cut =
             cutoff.and_then(|cut| cut.as_any().downcast_ref::<VectorizedTopCutoff>()).map(|w| &w.0);
+        let resolver = crate::system::EngineCatalog(self.catalog);
         let mut built_handoffs = Vec::with_capacity(handoffs.len());
         for spec in handoffs {
             let handoff = Handoff::for_scan(
                 &scan,
-                self.catalog,
+                &resolver,
                 execution.session,
                 spec.scan_node,
                 spec.column,
@@ -180,7 +185,7 @@ impl CompiledHost for VectorizedScanHost<'_> {
         }
         let query = brew_exec_vectorized::build_handed_into(
             &scan,
-            self.catalog,
+            &resolver,
             execution.cancel,
             execution.budget.memory,
             seams,

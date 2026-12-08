@@ -15,9 +15,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use brew::LoadTarget;
 use brew_common::{Fields, Value};
 use brew_pgtypes::{
-    DateTimeInput, InputSettings, PgType, RowEncoder, SessionZones, TypeError,
-    UNIX_TO_POSTGRES_USECS, ZoneAbbrevs, column_value,
+    DateTimeInput, InputSettings, PgType, SessionZones, TypeError, UNIX_TO_POSTGRES_USECS,
+    ZoneAbbrevs, column_value,
 };
+use crate::row::RowEncoder;
 use brew_pgwire::{CommandTag, OutBuf};
 
 use super::setting::{Token, loose_spanned};

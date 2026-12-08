@@ -19,7 +19,8 @@ use std::sync::Arc;
 
 use brew::{Chunk, RowSink};
 use brew_common::{LogicalType, Origin};
-use brew_pgtypes::{RowEncoder, TypeError};
+use brew_pgtypes::TypeError;
+use crate::row::RowEncoder;
 use brew_pgwire::{Field, OutBuf};
 
 use super::zone::{self, Zone};
