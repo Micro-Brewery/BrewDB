@@ -24,6 +24,7 @@ mod collate;
 mod collation;
 mod columns;
 mod context;
+mod copy;
 mod counted;
 mod explain;
 mod expr;
@@ -63,6 +64,7 @@ mod windoworder;
 pub use binder::{bind, bind_sql, bind_sql_with, bind_with, missing_relation};
 pub use collation::check_collation;
 pub use context::{is_session_word, micros_now};
+pub use copy::CopyTo;
 pub use expr_dispatcher::{
     ExprBindContext, ExprBinderDispatcher, ExprBinderRule, default_expr_dispatcher,
     new_expr_dispatcher,
@@ -77,7 +79,7 @@ pub use partition::{Existing, NamePiece, Partitioned, Returns};
 pub use registry::registration_name_conflict;
 pub use statement::{
     Attach, BindDispatchContext, BindRequest, Bound, Call, Checks, Conflict, ConflictAction,
-    CopyTo, CreateTable, CreateView, DropTable, Insert, MacroChange, SchemaChange, SequenceChange,
+    CreateTable, CreateView, DropTable, Insert, MacroChange, SchemaChange, SequenceChange,
     TriggerChange, TypeChange, Write, bind_checks, bind_sql_statement,
     bind_sql_statement_functions, bind_sql_statement_with_dispatcher, bind_statement,
     bind_statement_functions, bind_statement_outlined, bind_statement_sql, bind_statement_with,

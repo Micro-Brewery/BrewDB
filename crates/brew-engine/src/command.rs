@@ -811,6 +811,8 @@ impl Shared {
                 Ok(QueryResult::empty().noting(notices))
             }
             Bound::CopyTo(mut copy) => {
+                // `COPY ... TO` only reads the catalog, matching `Bound::Query` and `Bound::Explain`.
+                let catalog = WriteGuard::downgrade(catalog);
                 let (optimize_ns, rewrite_ns) = optimized(&mut copy.plan, &context)
                     .inspect_err(|_| crate::export::query_failed(&copy))?;
                 let budget = self.budget();
@@ -818,6 +820,7 @@ impl Shared {
                     .after(Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns });
                 let result = run(sql, &copy.plan, &catalog, &cancel.internal(), under)
                     .inspect_err(|_| crate::export::query_failed(&copy))?;
+                drop(catalog);
                 let zone = session.session_time_zone();
                 let threads = self.inner.pool.threads();
                 let random = session
