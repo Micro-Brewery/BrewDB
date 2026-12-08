@@ -2,7 +2,6 @@
 use crate::{Config, Connection, Prepared, QueryResult};
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Field, Memory, Result, Value};
-pub use brew_engine::NativeExtremaValues;
 use brew_vector::Chunk;
 /// A handle on a database and its original connection.
 #[derive(Debug, Clone)]
@@ -48,59 +47,6 @@ impl Database {
         self.engine.table_functions()
     }
 
-    /// Returns a filtered count for the narrow read-only CSV path without building a query
-    /// result. The count is derived from a leading zero frequency, the row count, and
-    /// null statistics when the statement runs.
-    pub fn query_native_nonzero_value_once(path: &str, sql: &str) -> Result<Option<i64>> {
-        brew_engine::Database::query_native_nonzero_value_once(path, sql)
-    }
-
-    /// Scans one native integer column and counts its nonzero values while this SQL runs.
-    /// The file's range statistic selects a small dense counter when possible; no frequency
-    /// statistic supplies a group or a count.
-    pub fn query_native_group_count_once(
-        path: &str,
-        sql: &str,
-    ) -> Result<Option<Vec<(i128, i64)>>> {
-        brew_engine::Database::query_native_group_count_once(path, sql)
-    }
-
-    /// Returns a sum, row count and average from certified native column sums.
-    /// The shell can format these on its single-statement, read-only path.
-    pub fn query_native_three_values_once(
-        path: &str,
-        sql: &str,
-    ) -> Result<Option<(i128, i64, f64)>> {
-        brew_engine::Database::query_native_three_values_once(path, sql)
-    }
-
-    /// Reads a certified integer average for a simple one-statement CSV invocation without
-    /// allocating a parsed query or result vectors. Null and unsupported cases use the normal path.
-    pub fn query_native_average_value_once(path: &str, sql: &str) -> Result<Option<f64>> {
-        brew_engine::Database::query_native_average_value_once(path, sql)
-    }
-
-    /// Reads a certified distinct count for a simple read-only CSV invocation without building
-    /// a parsed query or result vectors. Missing certificates use regular execution.
-    pub fn query_native_distinct_value_once(path: &str, sql: &str) -> Result<Option<i64>> {
-        brew_engine::Database::query_native_distinct_value_once(path, sql)
-    }
-
-    /// Reads certified bounds for a simple one-statement CSV invocation without constructing a
-    /// parsed query or result vectors. Null and unsupported bounds use regular execution.
-    pub fn query_native_extrema_values_once(
-        path: &str,
-        sql: &str,
-    ) -> Result<Option<NativeExtremaValues>> {
-        brew_engine::Database::query_native_extrema_values_once(path, sql)
-    }
-
-    /// Answers supported read-only aggregates directly from certified native synopses.
-    /// Other statements return `None` so the caller can use a regular database connection.
-    pub fn query_native_once(path: &str, sql: &str) -> Result<Option<QueryResult>> {
-        brew_engine::Database::query_native_once(path, sql)
-    }
-
     /// An empty database with the default catalog and schema, held in memory.
     #[must_use]
     pub fn new() -> Self {
@@ -140,7 +86,7 @@ impl Database {
     /// pipeline to the next, over this database's life, which only `SET qc_switch` makes them do.
     /// The tier differential reads it to know its switches landed inside live state.
     #[must_use]
-    pub fn tier_switches(&self) -> brew_exec_compiled::Switches {
+    pub fn tier_switches(&self) -> brew_engine::Switches {
         self.engine.tier_switches()
     }
 

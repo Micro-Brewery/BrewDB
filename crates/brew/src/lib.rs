@@ -121,7 +121,7 @@ pub use brew_engine::{
     Config, Connection, Description, LoadTarget, Notice, Prepared, QueryResult, RowSink, Statement,
     Transaction, is_complete, parse_size, statements, streaming,
 };
-pub use database::{Database, NativeExtremaValues};
+pub use database::Database;
 
 // The types the API deals in, so a program that embeds brew depends on this crate and nothing else.
 // `brewdb-testing` links this crate; querybrew runs the shell built on it. An embedding caller
@@ -178,7 +178,7 @@ pub mod heap {
 /// ```
 #[must_use]
 pub fn optimizers() -> Vec<&'static str> {
-    brew_logical_planner::optimizer::PASSES.iter().map(|pass| pass.name()).collect()
+    brew_engine::optimizers()
 }
 
 /// The seams, which are the parts of the engine there is more than one published way to build.
@@ -229,7 +229,7 @@ pub mod fallback {
 /// could only reach by depending on an internal crate would be a generator that teaches us nothing
 /// about the boundary.
 pub mod generate {
-    pub use brew_parser_duckdb::generate::{Catalog, Generator, Table};
+    pub use brew_engine::generate::{Catalog, Generator, Table};
 }
 
 /// What a native file holds beside its rows, for a tool that checks a file without it.
@@ -238,8 +238,7 @@ pub mod generate {
 /// show that an answer does not depend on a graph or statistics section, which the settings that
 /// turn those off cannot show because they only keep a plan from using one.
 pub mod native {
-    pub use brew_storage_native::section::{GRAPH_KINDS, LINK_COUNTS, STATISTICS_KINDS};
-    pub use brew_storage_native::strip_sections;
+    pub use brew_engine::native::{GRAPH_KINDS, LINK_COUNTS, STATISTICS_KINDS, strip_sections};
 }
 
 /// Arrow interchange, which is what [`QueryResult::to_arrow`] hands back.
@@ -248,5 +247,5 @@ pub mod native {
 /// so do we, and two types called `Field` in one namespace is a worse trade than four extra
 /// characters at the call site.
 pub mod arrow {
-    pub use brew_formats::arrow::{Array, DataType, Field, RecordBatch, Schema, TimeUnit};
+    pub use brew_engine::arrow::{Array, DataType, Field, RecordBatch, Schema, TimeUnit};
 }

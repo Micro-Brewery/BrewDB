@@ -6,7 +6,6 @@ pub(crate) use command::*;
 pub(crate) mod compiled_host;
 pub(crate) mod execution;
 pub(crate) use execution::*;
-pub(crate) mod native_query;
 pub(crate) mod native_storage;
 pub(crate) use native_storage::*;
 pub(crate) mod persistence;

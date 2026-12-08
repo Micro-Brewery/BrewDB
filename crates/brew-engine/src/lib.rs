@@ -31,7 +31,7 @@ mod txn;
 mod upsert;
 
 pub use adapters::compiled_host::compiled_host;
-pub use adapters::native_query::NativeExtremaValues;
+pub use brew_exec_compiled::Switches;
 
 /// Registers the process-wide default SQL dialect and external format inspector once so
 /// `brew-logical-planner` remains independent of concrete dialect and format crates.
@@ -54,6 +54,23 @@ pub use prepared::{Description, Prepared};
 pub use result::{Notice, QueryResult};
 pub use statements::{Statement, is_complete, statements};
 pub use stream::{RowSink, streaming};
+/// Every logical optimizer pass in execution order.
+#[must_use]
+pub fn optimizers() -> Vec<&'static str> {
+    brew_logical_planner::optimizer::PASSES.iter().map(|pass| pass.name()).collect()
+}
+
+/// SQL statement generator re-exported for embedding harnesses.
+pub mod generate {
+    pub use brew_parser_duckdb::generate::{Catalog, Generator, Table};
+}
+
+/// Native file section inspection/stripping helpers re-exported for embedding tools.
+pub mod native {
+    pub use brew_storage_native::section::{GRAPH_KINDS, LINK_COUNTS, STATISTICS_KINDS};
+    pub use brew_storage_native::strip_sections;
+}
+
 /// Types returned by the compatibility Arrow adapter.
 pub mod arrow {
     pub use brew_formats::arrow::{Array, DataType, Field, RecordBatch, Schema, TimeUnit};
