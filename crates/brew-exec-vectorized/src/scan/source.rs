@@ -3501,6 +3501,8 @@ pub(crate) struct Series {
     listed: Option<Arc<[i64]>>,
     /// Whether a second column numbers the values from 1, which is `WITH ORDINALITY`.
     ordinality: bool,
+    /// Whether the series value column itself is projected (`false` when pruned to zero columns).
+    emit_value: bool,
     /// The error of the arguments, which the first read raises in place of rows.
     refused: Option<Error>,
     morsels: AtomicU64,
@@ -3527,6 +3529,7 @@ impl Series {
         index: u32,
         function: &str,
         args: Slice,
+        columns: Slice,
         time_zone: SessionTimeZone,
         ordinality: bool,
         plan_errors: PlanErrors,
@@ -3538,6 +3541,9 @@ impl Series {
             fields.push(Field::new("ordinality", LogicalType::BigInt));
             series.schema = Schema::numbered(fields, index);
             series.ordinality = true;
+        } else if plan.field_list(columns).is_empty() {
+            series.schema = Schema::empty();
+            series.emit_value = false;
         }
         Ok(series)
     }
@@ -3623,6 +3629,7 @@ impl Series {
             ty: LogicalType::BigInt,
             listed: None,
             ordinality: false,
+            emit_value: true,
             refused: None,
             morsels: AtomicU64::new(0),
         }
@@ -3667,6 +3674,11 @@ impl GlobalSourceState for Series {
             return Ok(Progress::Done);
         }
         let first = morsel.cursor();
+        if !self.emit_value && !self.ordinality {
+            morsel.advance(u64::try_from(count).unwrap_or(u64::MAX));
+            *out = Chunk::with_rows(Vec::new(), count)?;
+            return Ok(if morsel.is_drained() { Progress::Done } else { Progress::More });
+        }
         // The loop is over `i64` rather than over `Value`, and the vector is built out of the run
         // it fills rather than out of a list of tagged values that would have to be read back one
         // at a time to find the run again. Microbenchmarks use `range()` as a source, so a chunk
