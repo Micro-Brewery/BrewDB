@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use crate::{Error, Result};
 
-use crate::seam::policy::{Policy, PolicyMode};
 use crate::seam::SeamId;
+use crate::seam::policy::{Policy, PolicyMode};
 
 /// The prefix a seam key carries in the SQL settings surface.
 ///

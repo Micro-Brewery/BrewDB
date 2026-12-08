@@ -27,7 +27,6 @@
 //! There is no writer yet. `COPY t TO 'out.csv'` is the statement that wants one and it is not
 //! bound, so a writer here would be a writer nothing calls.
 
-
 pub mod combine;
 mod convert;
 pub mod dialect;
@@ -42,4 +41,4 @@ pub use reader::Reader;
 pub use split::{Part, Split};
 
 /// The crate this rank belongs to, so that the layer check has something to read.
-pub const RANK: u8 = 5;
+pub const RANK: u8 = 4;

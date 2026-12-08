@@ -26,16 +26,16 @@ tls-aws-lc = ["brew-server/tls-aws-lc"]
 tls-ring = ["brew-server/tls-ring"]
 
 [dependencies]
-chrono.workspace = true
 libc.workspace = true
 memchr.workspace = true
 brew.workspace = true
 brew-common.workspace = true
-brew-functions.workspace = true
 brew-pgtypes.workspace = true
 brew-pgwire.workspace = true
 brew-server.workspace = true
 rustls.workspace = true
+
+[dev-dependencies]
 rustls-pki-types.workspace = true
 
 [lints]

@@ -37,8 +37,5 @@ default = []
 # The query compiler's second tier, see `brew-qc`.
 qc-clif = ["brew-exec-compiled/qc-clif"]
 
-[dev-dependencies]
-brew-formats.workspace = true
-
 [lints]
 workspace = true

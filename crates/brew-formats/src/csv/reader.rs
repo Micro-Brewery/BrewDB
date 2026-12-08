@@ -894,11 +894,18 @@ impl Reader {
                 // ranges say where fields are and not where lines are.
                 let mut at = from;
                 for _ in 0..row {
-                    at = crate::csv::scan::record(&self.buffer, at, self.dialect, true, &mut scratch)?
-                        .unwrap_or(self.at);
-                }
-                let end = crate::csv::scan::record(&self.buffer, at, self.dialect, true, &mut scratch)?
+                    at = crate::csv::scan::record(
+                        &self.buffer,
+                        at,
+                        self.dialect,
+                        true,
+                        &mut scratch,
+                    )?
                     .unwrap_or(self.at);
+                }
+                let end =
+                    crate::csv::scan::record(&self.buffer, at, self.dialect, true, &mut scratch)?
+                        .unwrap_or(self.at);
                 self.refuse_long(&self.buffer[at..end], self.line + row as u64)?;
             }
             start = next;
@@ -1133,8 +1140,14 @@ impl Reader {
             // Unless the block is the end of the file, a record the block cut in half is simply not
             // part of the sample.
             let dialect = self.dialect;
-            let Some(next) =
-                crate::csv::scan::record_quoted(sample, at, dialect, eof, &mut fields, &mut quoted)?
+            let Some(next) = crate::csv::scan::record_quoted(
+                sample,
+                at,
+                dialect,
+                eof,
+                &mut fields,
+                &mut quoted,
+            )?
             else {
                 break;
             };

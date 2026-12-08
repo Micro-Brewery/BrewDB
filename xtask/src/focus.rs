@@ -376,10 +376,13 @@ mod tests {
     /// paths is a thing that can be tested without a repository to be in.
     #[test]
     fn a_handed_over_diff_narrows_the_same_way_a_local_one_does() {
-        let focus =
-            from_paths(&root(), "abc123".into(), vec!["crates/brew-exec/src/group.rs".into()]);
+        let focus = from_paths(
+            &root(),
+            "abc123".into(),
+            vec!["crates/brew-exec-vectorized/src/aggregate/group.rs".into()],
+        );
         assert!(!focus.everything);
-        assert!(focus.crates.contains("brew-exec"), "{:?}", focus.crates);
+        assert!(focus.crates.contains("brew-exec-vectorized"), "{:?}", focus.crates);
         assert!(focus.crates.contains("brew"), "the crate above it is not in {:?}", focus.crates);
         assert!(!focus.crates.contains("brew-parser"), "reached down into {:?}", focus.crates);
         assert!(!focus.prose, "no markdown changed");

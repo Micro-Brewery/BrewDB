@@ -24,12 +24,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
 
 [[package]]
-name = "autocfg"
-version = "1.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
-
-[[package]]
 name = "aws-lc-rs"
 version = "1.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -66,7 +60,6 @@ dependencies = [
  "brew-functions",
  "brew-io",
  "brew-logical-planner",
- "brew-parser",
  "brew-parser-duckdb",
  "brew-storage",
  "brew-storage-native",
@@ -79,9 +72,6 @@ version = "0.10.16"
 dependencies = [
  "brew-common",
  "brew-expr",
- "brew-functions",
- "brew-parser",
- "brew-pgtypes",
  "brew-storage",
  "brew-vector",
 ]
@@ -97,9 +87,6 @@ dependencies = [
 [[package]]
 name = "brew-common"
 version = "0.10.16"
-dependencies = [
- "chrono",
-]
 
 [[package]]
 name = "brew-engine"
@@ -197,7 +184,6 @@ version = "0.10.16"
 dependencies = [
  "brew-common",
  "brew-expr",
- "brew-parser",
  "brew-pgtypes",
  "brew-vector",
  "libm",
@@ -223,7 +209,6 @@ dependencies = [
  "brew-parser",
  "brew-parser-duckdb",
  "brew-pgtypes",
- "brew-storage",
  "brew-vector",
  "libm",
 ]
@@ -268,13 +253,11 @@ version = "0.10.16"
 name = "brew-physical-planner"
 version = "0.10.16"
 dependencies = [
- "brew-catalog",
  "brew-common",
  "brew-expr",
  "brew-functions",
  "brew-logical-planner",
  "brew-pipeline",
- "brew-storage",
  "brew-vector",
 ]
 
@@ -293,11 +276,9 @@ version = "0.10.16"
 dependencies = [
  "brew",
  "brew-common",
- "brew-functions",
  "brew-pgtypes",
  "brew-pgwire",
  "brew-server",
- "chrono",
  "libc",
  "memchr",
  "rustls",
@@ -327,7 +308,6 @@ dependencies = [
  "brew-expr",
  "brew-io",
  "brew-vector",
- "libm",
 ]
 
 [[package]]
@@ -375,15 +355,6 @@ name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
-
-[[package]]
-name = "chrono"
-version = "0.4.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
-dependencies = [
- "num-traits",
-]
 
 [[package]]
 name = "cmake"
@@ -726,15 +697,6 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
-
-[[package]]
-name = "num-traits"
-version = "0.2.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
-dependencies = [
- "autocfg",
-]
 
 [[package]]
 name = "once_cell"

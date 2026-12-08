@@ -26,15 +26,15 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::csv::{Given, Reader as CsvReader, Retype};
+use crate::parquet::Reader;
 use brew_common::bounds::Zones;
 use brew_common::stat::Direction;
 use brew_common::{Error, Field, LogicalType, Provenance, Result, Stat, Value};
-use brew_vector::compress::{gzip, zstd};
-use crate::csv::{Given, Reader as CsvReader, Retype};
+use brew_functions::kernels::json::scan;
 use brew_io::glob::has_magic;
 use brew_io::{File, Filesystem, OpenMode, RealFilesystem, expand};
-use brew_functions::kernels::json::scan;
-use crate::parquet::Reader;
+use brew_vector::compress::{gzip, zstd};
 
 /// A reader over the Parquet file at `path`, positioned before its first row group.
 ///
@@ -394,8 +394,29 @@ pub fn csv_candidates(
 /// for one that is not UTF-8, which no JSON document can be. The two decompression errors a file
 /// that is not compressed at all meets are the pin's words for them.
 pub fn json_text(path: &str, compression: scan::Compression) -> Result<String> {
-    let bytes = std::fs::read(path)
-        .map_err(|error| Error::io(format!("Cannot open file \"{path}\": {error}")))?;
+    json_text_with(&RealFilesystem::new(), path, compression)
+}
+
+/// Reads and optionally decompresses a JSON file through `filesystem`.
+///
+/// # Errors
+///
+/// Returns an IO error if the file cannot be opened, read, or decompressed, or an invalid input
+/// error if the resulting bytes are not valid UTF-8.
+pub fn json_text_with(
+    filesystem: &dyn Filesystem,
+    path: &str,
+    compression: scan::Compression,
+) -> Result<String> {
+    let map_open =
+        |error: Error| Error::io(format!("Cannot open file \"{path}\": {}", error.message()));
+    let file = filesystem.open(Path::new(path), OpenMode::Read).map_err(map_open)?;
+    let len = usize::try_from(file.len().map_err(map_open)?)
+        .map_err(|_| Error::io(format!("Cannot open file \"{path}\": file too large")))?;
+    let mut bytes = vec![0u8; len];
+    if len > 0 {
+        file.read_exact_at(0, &mut bytes).map_err(map_open)?;
+    }
     let bytes = match compression.of(path) {
         scan::Compression::Gzip if !gzip::is_gzip(&bytes) => {
             return Err(Error::io(format!("Input is not a GZIP stream: {path}")));

@@ -1,6 +1,6 @@
 //! A libduckdb-compatible C surface, plus a native C surface.
 //!
-//! Rank 15 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
+//! Rank 19 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
 //!
 //! This crate is allowed `unsafe`, per `docs/specs/16-testing.md` section 16.7. Every block carries
 //! the invariant that makes it sound, and the lint in the workspace manifest is what turns that
@@ -25,7 +25,7 @@ use brew::{Appender, Connection, Database, QueryResult};
 use brew_common::{ErrorCode, Value};
 
 /// The crate this rank belongs to, so that the layer check has something to read.
-pub const RANK: u8 = 15;
+pub const RANK: u8 = 19;
 
 /// `duckdb_state`.
 #[repr(C)]

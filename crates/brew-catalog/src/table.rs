@@ -10,7 +10,6 @@ use brew_common::{
     Clustering, ColumnFacts, DeclaredType, Error, Field, IdentifierCompare, LogicalType, Result,
     SqlState, Value,
 };
-use brew_vector::encoding::sequence::Sequence;
 use brew_storage::engine::TableStorage;
 use brew_storage::memory_engine::MemoryTableStorage;
 use brew_storage::persisted::{
@@ -18,6 +17,7 @@ use brew_storage::persisted::{
     PairFrequencyCounts, PersistedTable, StoredForeign, StoredIndex, StoredPart,
 };
 use brew_storage::{MemoryTable, Probe, Range};
+use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Builder, Chunk, Selection, VECTOR_SIZE, Vector, concat};
 
 use crate::catalog::DETACHED;
@@ -616,8 +616,10 @@ impl Rows {
         let Self::Native(reader) = self else { return Ok(None) };
         let (locations, dense) = Self::native_locations(reader.as_ref(), ordinals)?;
         let (first, coded) = std::thread::scope(|scope| {
-            let first = scope.spawn(|| Self::read_native_signed(reader.as_ref(), first, &locations, dense));
-            let coded = scope.spawn(|| Self::read_native_codes(reader.as_ref(), second, &locations, dense));
+            let first =
+                scope.spawn(|| Self::read_native_signed(reader.as_ref(), first, &locations, dense));
+            let coded =
+                scope.spawn(|| Self::read_native_codes(reader.as_ref(), second, &locations, dense));
             let first = first
                 .join()
                 .map_err(|_| Error::internal("a signed sparse-fetch worker panicked"))??;
@@ -1513,8 +1515,12 @@ impl Rows {
                 rows.group_skips(stripe - self.stripes_in_file(), probes)
             }
             Self::Masked(reader, gone, _) => {
-                !Self::stripe_changed(reader.as_ref(), gone, stripe, probes.iter().map(|probe| probe.column))
-                    && reader.stripe_skips(stripe, probes)
+                !Self::stripe_changed(
+                    reader.as_ref(),
+                    gone,
+                    stripe,
+                    probes.iter().map(|probe| probe.column),
+                ) && reader.stripe_skips(stripe, probes)
             }
             Self::Grown(reader, rows) => {
                 let held = self.stripes_in_file();
@@ -1601,7 +1607,8 @@ impl Rows {
             // update wrote may well have.
             Self::Masked(reader, gone, _) => {
                 let fields = reader.fields();
-                reader.ascending()
+                reader
+                    .ascending()
                     .into_iter()
                     .filter(|name| {
                         !fields
@@ -3868,10 +3875,7 @@ impl Table {
 ///
 /// A foreign key's table is named in the file by name alone and is in the same schema as the table
 /// holding it, so the rest of its name is this table's.
-fn restored(
-    name: &QualifiedName,
-    stored: &Constraints,
-) -> (Vec<Key>, Vec<ForeignKey>) {
+fn restored(name: &QualifiedName, stored: &Constraints) -> (Vec<Key>, Vec<ForeignKey>) {
     let places = |columns: &[u16]| columns.iter().map(|&column| usize::from(column)).collect();
     let keys = stored
         .keys
@@ -3912,9 +3916,7 @@ fn restored_order(stored: &Constraints) -> Vec<crate::Constraint> {
 /// The defaults and the generated expressions [`Table::stored_constraints`] wrote down, each one
 /// per column or empty when no column has one. A generated column's expression is where its default
 /// would be, and the order marks the column 7.
-fn restored_generated(
-    stored: &Constraints,
-) -> (Vec<Option<String>>, Vec<Option<String>>) {
+fn restored_generated(stored: &Constraints) -> (Vec<Option<String>>, Vec<Option<String>>) {
     let mut defaults = stored.defaults.clone();
     let mut generated = Vec::new();
     for &(kind, at) in &stored.order {
@@ -4019,8 +4021,8 @@ pub(crate) fn pg_text(value: &Value) -> String {
         Value::Null => return "null".to_owned(),
         Value::Boolean(true) => return "t".to_owned(),
         Value::Boolean(false) => return "f".to_owned(),
-        Value::Float(float) => brew_pgtypes::float4_out(*float, 1, &mut out),
-        Value::Double(double) => brew_pgtypes::float8_out(*double, 1, &mut out),
+        Value::Float(float) => brew_common::float::format_shortest_f32(*float, &mut out),
+        Value::Double(double) => brew_common::float::format_shortest_f64(*double, &mut out),
         value => return value.to_string(),
     }
     String::from_utf8_lossy(&out).into_owned()
