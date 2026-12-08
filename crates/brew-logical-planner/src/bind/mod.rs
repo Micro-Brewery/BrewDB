@@ -67,7 +67,9 @@ pub use expr_dispatcher::{
     ExprBindContext, ExprBinderDispatcher, ExprBinderRule, default_expr_dispatcher,
     new_expr_dispatcher,
 };
-pub use host::{BinderHost, DefaultBinderHost, StatementBinder, default_dialect};
+pub use host::{
+    BinderHost, DefaultBinderHost, StatementBinder, default_dialect, default_format_inspector,
+};
 pub use kept::Kept;
 pub use macros::kept_macro;
 pub use parameters::{Capture, Caught, Described, Parameters, Placeholders, Written};

@@ -6,7 +6,9 @@ use brew_common::{Error, Result};
 use brew_logical_planner as logical;
 use brew_logical_planner::{NodeRef, Plan};
 
-use crate::{Filter, FilterMode, InputBindings, Operator, PhysicalOperator, Scan, ScanPredicate};
+use crate::{
+    Filter, FilterMode, InputBindings, Operator, PhysicalOperator, ScanPredicate, TableScan,
+};
 
 pub(super) fn plan_filter(
     plan: &Plan,
@@ -23,8 +25,8 @@ pub(super) fn plan_filter(
     let output = operators[input].output().clone();
     let bindings = InputBindings::resolve(plan, &[predicate], &output)?;
     let moved = brew_logical_planner::optimizer::bounds::into_scan(plan, reference);
-    let mode =
-        if let (Some(scan), Some(moved)) = (operators[input].node.downcast_ref::<Scan>(), moved) {
+    let mode = match (operators[input].node.downcast_ref::<TableScan>(), moved) {
+        (Some(scan), Some(moved)) if scan.catalog_source().is_some() => {
             let mut scan = scan.clone();
             scan.pruning =
                 brew_logical_planner::optimizer::bounds::of(plan, logical_input, predicate);
@@ -40,9 +42,9 @@ pub(super) fn plan_filter(
             });
             operators[input].node = Arc::new(scan);
             FilterMode::Scan
-        } else {
-            FilterMode::Stream
-        };
+        }
+        _ => FilterMode::Stream,
+    };
     Ok(Arc::new(Filter {
         input,
         predicate,

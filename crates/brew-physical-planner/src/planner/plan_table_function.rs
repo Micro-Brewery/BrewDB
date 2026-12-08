@@ -8,12 +8,21 @@ use brew_logical_planner::Plan;
 
 use crate::{
     Boundedness, LateralFunction, Operator, PhysicalOperator, Properties, Schema, TableFunction,
+    TableScan,
 };
 
 pub(super) fn plan_table_function(
     plan: &Plan,
     op: &logical::TableFunction,
 ) -> Result<Arc<dyn PhysicalOperator>> {
+    if let Some(bound) = plan.bound_table_function(op.index) {
+        let request = brew_storage::datasource::ScanRequest {
+            columns: (0..bound.bind_data.schema().len()).collect(),
+            ..brew_storage::datasource::ScanRequest::default()
+        };
+        let source = bound.function.create_scan(&bound.bind_data, &request)?;
+        return Ok(Arc::new(TableScan::from_data_source(source, op.index)?));
+    }
     let logical::TableFunction {
         index,
         function,

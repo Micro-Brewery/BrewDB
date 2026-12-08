@@ -14,5 +14,7 @@ pub mod bind;
 pub mod operators;
 pub mod optimizer;
 pub mod plan;
+pub mod planner;
 
 pub use plan::*;
+pub use planner::LogicalPlanner;

@@ -72,8 +72,9 @@ use std::sync::{Arc, OnceLock};
 
 use brew_common::bounds::{Bound, Op};
 use brew_common::{LogicalType, Result, SessionTimeZone};
-use brew_storage_native::graph_model::link::Form;
-use brew_storage_native::graph_model::{Adjacency, KeyMap, Link, PART_ROWS, Pushed, Rids, Spans};
+use brew_storage::graph_model::link::Form;
+use brew_storage::graph_model::{Adjacency, Edge, KeyMap, Link, PART_ROWS, Pushed, Rids, Spans};
+use brew_storage::persisted::PersistedTable;
 use brew_common::metrics::Reduced;
 use brew_logical_planner::{BuildSide, ColumnBinding, ColumnExpr, ExprRef, JoinKind, NodeRef, Plan};
 use brew_storage::{Blocked, Range};
@@ -785,14 +786,14 @@ pub(crate) struct Exact {
     gathered: u64,
 }
 
-/// The files a join's [`Exact`] reads its key map and its link out of.
+/// The persisted tables a join's [`Exact`] reads its key map and its link out of.
 #[derive(Debug)]
 pub(crate) struct Stored {
-    /// The parent's file and the column its key map is over.
-    pub(crate) parent: brew_storage_native::Reader,
+    /// The parent's persisted table and the column its key map is over.
+    pub(crate) parent: Arc<dyn PersistedTable>,
     pub(crate) column: usize,
-    /// The driving table's file and the edge its link is stored under, when it is one file.
-    pub(crate) child: Option<(brew_storage_native::Reader, brew_storage_native::graph::Edge)>,
+    /// The driving table's persisted table and the edge its link is stored under.
+    pub(crate) child: Option<(Arc<dyn PersistedTable>, Edge)>,
 }
 
 impl Exact {
@@ -815,8 +816,8 @@ impl Exact {
     /// The same, read out of the files when a build side first asks.
     pub(crate) fn stored(stored: Stored) -> Self {
         Self {
-            parents: stored.parent.table().rows() as u64,
-            children: stored.child.as_ref().map(|(child, _)| child.table().rows() as u64),
+            parents: stored.parent.row_count() as u64,
+            children: stored.child.as_ref().map(|(child, _)| child.row_count() as u64),
             keys: OnceLock::new(),
             link: OnceLock::new(),
             adjacency: OnceLock::new(),
@@ -849,7 +850,7 @@ impl Exact {
 
     /// The key map of a driving table's own unique column, read out of the file when the keys a
     /// reduction kept first ask, which turns those keys straight into the rows that hold them.
-    pub(crate) fn own(table: brew_storage_native::Reader, column: usize) -> Self {
+    pub(crate) fn own(table: Arc<dyn PersistedTable>, column: usize) -> Self {
         Self { own: true, ..Self::stored(Stored { parent: table, column, child: None }) }
     }
 
@@ -876,7 +877,7 @@ impl Exact {
         self.keys
             .get_or_init(|| {
                 let stored = self.stored.as_ref()?;
-                brew_storage_native::graph::shared_key_map(&stored.parent, stored.column)
+                stored.parent.shared_key_map(stored.column)
             })
             .as_deref()
     }
@@ -902,7 +903,7 @@ impl Exact {
             .get_or_init(|| {
                 let stored = self.stored.as_ref()?;
                 let (child, edge) = stored.child.as_ref()?;
-                brew_storage_native::graph::shared_adjacency(child, &stored.parent, edge)
+                child.shared_adjacency(stored.parent.as_ref(), edge)
             })
             .as_deref()
     }
@@ -912,8 +913,7 @@ impl Exact {
         let form = self.form.get_or_init(|| {
             let Some(stored) = self.stored.as_ref() else { return self.link().map(Link::form) };
             let (child, edge) = stored.child.as_ref()?;
-            brew_storage_native::graph::stored_link_counts(child, &stored.parent, edge)
-                .map(|counts| counts.form)
+            child.stored_link_counts(stored.parent.as_ref(), edge).map(|counts| counts.form)
         });
         *form == Some(Form::Monotone)
     }
@@ -923,7 +923,7 @@ impl Exact {
             .get_or_init(|| {
                 let stored = self.stored.as_ref()?;
                 let (child, edge) = stored.child.as_ref()?;
-                brew_storage_native::graph::shared_link(child, &stored.parent, edge)
+                child.shared_link(stored.parent.as_ref(), edge)
             })
             .as_deref()
     }
@@ -2200,7 +2200,7 @@ mod tests {
     use brew_storage::Blocked;
     use brew_vector::{Chunk, Validity, Vector};
 
-    use brew_storage_native::graph_model::{Adjacency, KeyMap, Link};
+    use brew_storage::graph_model::{Adjacency, KeyMap, Link};
 
     use super::{
         Across, Exact, Extremes, Found, Keyed, SMALL, Schema, Sideways, beneath, found_for, hash,

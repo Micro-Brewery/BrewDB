@@ -346,19 +346,19 @@ fn rewriting_a_fused_predicate_invalidates_its_old_pruning_proofs() {
     .expect("logical");
     let replacement = plan.add_constant(brew_common::Value::Boolean(false));
     let physical = plan_physical(&plan, plan.root(), &mut Sources::default()).expect("physical");
-    let scan = physical.operators()[0].node.downcast_ref::<crate::Scan>().expect("scan");
+    let scan = physical.operators()[0].node.downcast_ref::<crate::TableScan>().expect("scan");
     assert!(!scan.pruning.is_empty());
     assert!(scan.predicate.as_ref().expect("predicate").whole);
     let rewritten = physical
         .rewrite(&plan, &mut |node, context| {
-            if node.downcast_ref::<crate::Scan>().is_some() {
+            if node.downcast_ref::<crate::TableScan>().is_some() {
                 node.with_new_expressions(&[replacement], context)
             } else {
                 node.with_new_expressions(node.expressions(), context)
             }
         })
         .expect("predicate rewrite");
-    let scan = rewritten.operators()[0].node.downcast_ref::<crate::Scan>().expect("scan");
+    let scan = rewritten.operators()[0].node.downcast_ref::<crate::TableScan>().expect("scan");
     let predicate = scan.predicate.as_ref().expect("predicate");
     assert!(scan.pruning.is_empty());
     assert!(scan.needles.is_empty());
@@ -373,7 +373,7 @@ fn rewriting_a_fused_predicate_invalidates_its_old_pruning_proofs() {
     assert!(
         physical
             .rewrite(&plan, &mut |node, context| {
-                if node.downcast_ref::<crate::Scan>().is_some() {
+                if node.downcast_ref::<crate::TableScan>().is_some() {
                     node.with_new_expressions(&[numeric], context)
                 } else {
                     node.with_new_expressions(node.expressions(), context)

@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use brew_common::{Error, IdentifierCase, LogicalType, Result, Value};
 use brew_parser::ast;
 use brew_parser::{Ast, NONE};
-use brew_parser_duckdb::parse_ast_with_case;
+use crate::bind::host::parse_sql_with_case;
 use crate::plan::{ColumnBinding, ColumnExpr, NodeRef};
 
 use crate::bind::binder::Binder;
@@ -172,7 +172,7 @@ fn parsed(case: IdentifierCase) -> Result<Arc<Ast>> {
     if let Some((_, parsed)) = cache.iter().find(|(folded, _)| *folded == case) {
         return Ok(Arc::clone(parsed));
     }
-    let parsed = Arc::new(parse_ast_with_case(&all_types_text(), case)?);
+    let parsed = Arc::new(parse_sql_with_case(&all_types_text(), case)?);
     cache.push((case, Arc::clone(&parsed)));
     Ok(parsed)
 }

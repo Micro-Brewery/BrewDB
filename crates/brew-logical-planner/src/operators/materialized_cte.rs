@@ -51,6 +51,9 @@ impl LogicalOperator for MaterializedCte {
     fn table_index(&self) -> Option<u32> {
         None
     }
+    fn table_visibility(&self) -> crate::operators::TableVisibility {
+        crate::operators::TableVisibility::ForwardOne(self.body)
+    }
     fn equals(&self, other: &dyn LogicalOperator) -> bool {
         other.downcast_ref::<Self>().is_some_and(|other| self == other)
     }

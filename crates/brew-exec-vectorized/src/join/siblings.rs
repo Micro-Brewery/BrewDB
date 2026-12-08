@@ -31,7 +31,7 @@ use brew_common::{Cancel, Error, Field, LogicalType, Result, Session};
 use brew_pipeline::Progress;
 use brew_pipeline::legacy::Stream;
 use brew_pipeline::{Compaction, Gauge, narrow};
-use brew_storage_native::graph_model::{Adjacency, Cursor, KeyMap, Link, NO_PARENT, Rid};
+use brew_storage::graph_model::{Adjacency, Cursor, KeyMap, Link, NO_PARENT, Rid};
 use brew_logical_planner::{
     ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, JoinKind, Plan,
 };

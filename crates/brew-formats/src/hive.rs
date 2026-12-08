@@ -59,25 +59,7 @@ pub fn partitions(path: &str) -> BTreeMap<String, String> {
     found
 }
 
-/// The columns a read adds after the file's own, worked out from its options and its file names.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct Extras {
-    /// The name of the column holding the path, when `filename` asks for one.
-    pub filename: Option<String>,
-    /// Each partition key with its type, in key order, when the read is partitioned.
-    pub hive: Vec<(String, LogicalType)>,
-    /// Whether the read is partitioned, which it can be with no keys at all when every file was
-    /// asked for with `hive_partitioning=true` and none of them is under a `key=value` directory.
-    pub partitioned: bool,
-}
-
-impl Extras {
-    /// Whether the read adds no column.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.filename.is_none() && self.hive.is_empty()
-    }
-}
+pub use brew_storage::format::Extras;
 
 /// What the `filename` option asks for: a string names the column, and anything else is read as
 /// whether to add one called `filename`, with a value that does not cast to a boolean read as no.

@@ -18,8 +18,9 @@
 use brew_catalog::{Catalog, Table};
 use brew_common::{Result, Session, Value};
 use brew_functions::link_fields;
-use brew_storage_native::graph_model::{Cardinality, Degrees, Relationship, Side, parse_links};
-use brew_storage_native::graph::Edge;
+use brew_storage::graph_model::{
+    Cardinality, Degrees, Edge, Form, Link, Relationship, Side, columns_of, key_of, parse_links,
+};
 use brew_logical_planner::{Plan, Slice};
 
 use crate::system::metadata::{Metadata, text};
@@ -141,11 +142,11 @@ fn ordered_through(catalog: &Catalog, table: &Table) -> Option<Relationship> {
 pub fn known(catalog: &Catalog, setting: &str) -> Vec<Relationship> {
     let mut known = declared(catalog, setting);
     for table in catalog.tables() {
-        let Some(rows) = table.rows().stored().and_then(brew_storage_native::native_reader) else { continue };
-        for (child_key, parent, parent_key) in brew_storage_native::graph::stored_relationships(rows) {
+        let Some(rows) = table.rows().stored() else { continue };
+        for (child_key, parent, parent_key) in rows.stored_relationships() {
             let Some(parent) = table_named(catalog, &parent) else { continue };
             let names = |on: &Table, key: usize| {
-                brew_storage_native::graph::columns_of(key)
+                columns_of(key)
                     .into_iter()
                     .map(|at| on.columns().get(at).map(|field| field.name.clone()))
                     .collect::<Option<Vec<String>>>()
@@ -238,7 +239,7 @@ fn clamp(count: u64) -> i64 {
 
 /// A key map found in a table, reduced to what the table reports.
 struct Stored {
-    form: brew_storage_native::graph_model::Form,
+    form: Form,
     bytes: usize,
     distinct: bool,
 }
@@ -254,8 +255,8 @@ fn key_map_of(catalog: &Catalog, parent: &Side) -> Option<Stored> {
     }
     let table = table_named(catalog, &parent.table)?;
     let column = table.column_index(&parent.columns[0])?;
-    let Some(reader) = table.rows().stored().and_then(brew_storage_native::native_reader) else { return None };
-    let map = brew_storage_native::graph::key_map(reader, column)?;
+    let Some(reader) = table.rows().stored() else { return None };
+    let map = reader.key_map(column)?;
     Some(Stored { form: map.form(), bytes: map.bytes(), distinct: map.observed().distinct })
 }
 
@@ -272,8 +273,8 @@ fn refused_key_map_of(catalog: &Catalog, parent: &Side) -> Option<u64> {
     }
     let table = table_named(catalog, &parent.table)?;
     let column = table.column_index(&parent.columns[0])?;
-    let Some(reader) = table.rows().stored().and_then(brew_storage_native::native_reader) else { return None };
-    brew_storage_native::graph::refused_key_map(reader, column).map(|(_, bytes)| bytes)
+    let Some(reader) = table.rows().stored() else { return None };
+    reader.refused_key_map(column).map(|(_, bytes)| bytes)
 }
 
 /// What a forward link over a relationship's child column would have cost, when a build measured
@@ -287,9 +288,8 @@ fn refused_key_map_of(catalog: &Catalog, parent: &Side) -> Option<u64> {
 /// column and different parents read the same size, which is the size of whichever was built last.
 fn refused_link_of(catalog: &Catalog, link: &Relationship) -> Option<u64> {
     let child = table_named(catalog, &link.child.table)?;
-    let Some(rows) = child.rows().stored().and_then(brew_storage_native::native_reader) else { return None };
-    brew_storage_native::graph::refused_link(rows, key_in(child, &link.child.columns)?)
-        .map(|(_, bytes)| bytes)
+    let Some(rows) = child.rows().stored() else { return None };
+    rows.refused_link(key_in(child, &link.child.columns)?).map(|(_, bytes)| bytes)
 }
 
 /// The stored forward link of a relationship, when both of its tables are in the same file and the
@@ -300,13 +300,10 @@ fn refused_link_of(catalog: &Catalog, link: &Relationship) -> Option<u64> {
 /// them, so a link stored in one file that names a parent in another would be resolvable only by a
 /// reader that had both open and had checked that neither had moved since. Nothing declares one
 /// today and this reports nothing for one rather than guessing.
-fn forward_link_of(catalog: &Catalog, link: &Relationship) -> Option<brew_storage_native::graph_model::Link> {
+fn forward_link_of(catalog: &Catalog, link: &Relationship) -> Option<Link> {
     let child = table_named(catalog, &link.child.table)?;
     let parent = table_named(catalog, &link.parent.table)?;
-    let (Some(child_rows), Some(parent_rows)) = (
-        child.rows().stored().and_then(brew_storage_native::native_reader),
-        parent.rows().stored().and_then(brew_storage_native::native_reader),
-    )
+    let (Some(child_rows), Some(parent_rows)) = (child.rows().stored(), parent.rows().stored())
     else {
         return None;
     };
@@ -316,7 +313,7 @@ fn forward_link_of(catalog: &Catalog, link: &Relationship) -> Option<brew_storag
         parent: parent.name().table.clone(),
         parent_column: key_in(parent, &link.parent.columns)?,
     };
-    brew_storage_native::graph::stored_link(child_rows, parent_rows, &edge)
+    child_rows.stored_link(parent_rows, &edge)
 }
 
 /// What the link build measured of a relationship's shape, when the child table carries it.
@@ -327,15 +324,15 @@ fn forward_link_of(catalog: &Catalog, link: &Relationship) -> Option<brew_storag
 /// generation, so a file cannot hold one of them current without the other.
 fn degrees_of(catalog: &Catalog, link: &Relationship) -> Option<Degrees> {
     let child = table_named(catalog, &link.child.table)?;
-    let Some(rows) = child.rows().stored().and_then(brew_storage_native::native_reader) else { return None };
-    brew_storage_native::graph::stored_degrees(rows, key_in(child, &link.child.columns)?)
+    let Some(rows) = child.rows().stored() else { return None };
+    rows.stored_degrees(key_in(child, &link.child.columns)?)
 }
 
 /// The number the graph sections name a key over these columns by: the column's index for one, and
-/// `brew_storage_native::graph::key_of`'s pair for two.
+/// `brew_storage::graph_model::key_of`'s pair for two.
 fn key_in(table: &Table, columns: &[String]) -> Option<usize> {
     let at = columns.iter().map(|column| table.column_index(column)).collect::<Option<Vec<_>>>()?;
-    brew_storage_native::graph::key_of(&at)
+    key_of(&at)
 }
 
 /// The first table of that name in any schema of any database.
@@ -362,7 +359,7 @@ fn verdict(
     catalog: &Catalog,
     link: &Relationship,
     stored: Option<&Stored>,
-    held: Option<&brew_storage_native::graph_model::Link>,
+    held: Option<&Link>,
     measured_map: bool,
     measured_link: bool,
 ) -> (&'static str, Option<&'static str>) {
@@ -422,7 +419,7 @@ fn verdict(
 /// found a parent is a relationship that is total in the direction the declaration claims, and one
 /// that did not is still at most one and is why the monotone form was refused.
 fn linked(
-    held: Option<&brew_storage_native::graph_model::Link>,
+    held: Option<&Link>,
     measured_link: bool,
 ) -> (&'static str, Option<&'static str>) {
     match held {

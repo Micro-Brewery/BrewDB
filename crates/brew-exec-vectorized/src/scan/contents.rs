@@ -12,12 +12,9 @@
 use std::time::UNIX_EPOCH;
 
 use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, Value};
-use brew_formats::{parquet_bloom_excludes, parquet_footer};
 use brew_functions::{TableFunction, content_fields};
-use brew_functions::common::cast_in_time_zone;
-use brew_formats::parquet::{MetadataTable, RawFooter};
 use brew_logical_planner::{ConstantExpr, ExprRef, Plan, Slice};
-use brew_vector::Vector;
+use brew_storage::format::{ParquetMetadataKind, default_format_inspector};
 
 use crate::system::metadata::{Metadata, text};
 
@@ -82,80 +79,21 @@ pub(crate) fn contents(
 /// When a file is missing or is not Parquet, and what [`MetadataTable::rows`] reports.
 pub(crate) fn parquet_tables(
     function: TableFunction,
-    table: MetadataTable,
+    table: ParquetMetadataKind,
     plan: &Plan,
     args: Slice,
     index: u32,
     columns: Slice,
     time_zone: SessionTimeZone,
 ) -> Result<Metadata> {
-    let mut rows = Vec::new();
-    for path in paths(plan, args)? {
-        let footer = parquet_footer(&path)?;
-        if table != MetadataTable::Full {
-            rows.extend(printed(table, &footer, &path, time_zone)?);
-            continue;
-        }
-        let mut row = Vec::with_capacity(MetadataTable::PARTS.len());
-        for part in MetadataTable::PARTS {
-            let fields = part.fields();
-            let values = printed(part, &footer, &path, time_zone)?
-                .into_iter()
-                .map(|values| {
-                    let names = fields.iter().map(|field| field.name.clone());
-                    Value::Struct(names.zip(values).collect())
-                })
-                .collect();
-            row.push(Value::List { element: LogicalType::Struct(fields), values });
-        }
-        rows.push(row);
-    }
-    Metadata::new(function.name(), &table.fields(), &rows, plan, index, columns)
-}
-
-/// The rows of `table` for the file at `path`, with every value in a `VARCHAR` column as text.
-///
-/// A statistic comes back from the footer in its column's type and is turned into text here, in
-/// the session's time zone, which is where a `TIMESTAMPTZ` bound gets the offset it prints with.
-fn printed(
-    table: MetadataTable,
-    footer: &RawFooter,
-    path: &str,
-    time_zone: SessionTimeZone,
-) -> Result<Vec<Vec<Value>>> {
-    let fields = table.fields();
-    let mut rows = table.rows(footer, path)?;
-    for row in &mut rows {
-        for (value, field) in row.iter_mut().zip(&fields) {
-            let typed = !matches!(value, Value::Null | Value::Varchar(_));
-            if field.ty == LogicalType::Varchar && typed {
-                let held = Vector::from_values(value.logical_type(), std::slice::from_ref(value))?;
-                let cast = cast_in_time_zone(&held, &LogicalType::Varchar, false, Some(time_zone))?;
-                *value = cast.value_at(0);
-            }
-        }
-    }
-    Ok(rows)
-}
-
-/// Whether `ty` is a struct, list, array or map, which the pin has no cast to from a value that is
-/// neither text nor one of those.
-fn nested(ty: &LogicalType) -> bool {
-    matches!(
-        ty,
-        LogicalType::Struct(_)
-            | LogicalType::List(_)
-            | LogicalType::Array(..)
-            | LogicalType::Map(..)
-    )
+    let files = paths(plan, args)?;
+    let (fields, rows) =
+        default_format_inspector().parquet_metadata_rows(table, &files, time_zone)?;
+    Metadata::new(function.name(), &fields, &rows, plan, index, columns)
 }
 
 /// The rows of `parquet_bloom_probe`, a row per row group of each file saying whether the column's
 /// bloom filter rules the value out.
-///
-/// The binder put the column name and the value ahead of the files. The value is cast to the
-/// column's type in each file, in the session's time zone, and a value that does not cast is the
-/// pin's error about it, as is a column the file does not have.
 ///
 /// # Errors
 ///
@@ -177,31 +115,8 @@ pub(crate) fn bloom_probe(
         other => return Err(Error::internal(format!("a column name arrived as {other}"))),
     };
     let probe = constant(plan, *probe)?;
-    let held = Vector::from_values(probe.logical_type(), std::slice::from_ref(probe))?;
-    let mut rows = Vec::new();
-    for path in names(plan, files)? {
-        let footer = parquet_footer(&path)?;
-        let Some((at, ty, group)) = footer.probe_column(&column)? else {
-            return Err(Error::invalid_input(format!("Column {column} not found in {path}")));
-        };
-        if nested(&ty) && !nested(&probe.logical_type()) && !matches!(probe, Value::Varchar(_)) {
-            return Err(Error::invalid_input(format!(
-                "Failed to cast value: Unimplemented type for cast ({} -> {ty})",
-                probe.logical_type()
-            )));
-        }
-        let value = cast_in_time_zone(&held, &ty, false, Some(time_zone))
-            .map_err(|error| {
-                Error::invalid_input(format!("Failed to cast value: {}", error.message()))
-            })?
-            .value_at(0);
-        let value = if group { Value::Null } else { value };
-        let excludes = parquet_bloom_excludes(&path, &footer, at, &value)?;
-        for (group, excludes) in excludes.into_iter().enumerate() {
-            let group = i64::try_from(group).unwrap_or(i64::MAX);
-            rows.push(vec![text(&path), Value::BigInt(group), Value::Boolean(excludes)]);
-        }
-    }
+    let paths = names(plan, files)?;
+    let rows = default_format_inspector().parquet_bloom_probe(&paths, &column, probe, time_zone)?;
     let fields = [
         Field::new("file_name", LogicalType::Varchar),
         Field::new("row_group_id", LogicalType::BigInt),

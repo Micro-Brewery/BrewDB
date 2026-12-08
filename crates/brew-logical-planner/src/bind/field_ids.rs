@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 
 use brew_common::{Error, LogicalType, Result, Value};
-use brew_formats::parquet::{FieldId, member_name};
+use brew_storage::format::{FieldId, member_name};
 
 use crate::bind::statement::Written;
 

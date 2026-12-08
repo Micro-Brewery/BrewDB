@@ -6,14 +6,61 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
-use brew_common::Result;
+use brew_common::{Error, Result};
 use brew_common::notice::Notice;
 use brew_common::session::IdentifierCase;
 
 use crate::Ast;
 use crate::statement::{SqlStatement, from_ast};
+
+/// Coarse token class returned by [`SqlDialect::tokenize`] for dialect-neutral SQL scanning
+/// (macro substitution, CHECK constraint column extraction, and script splitting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LexKind {
+    /// Unquoted identifier.
+    Identifier,
+    /// Double-quoted identifier.
+    QuotedIdentifier,
+    /// SQL keyword.
+    Keyword,
+    /// Numeric or string literal.
+    Literal,
+    /// Punctuation or operator run.
+    Operator,
+    /// Statement terminator (`;`).
+    Terminator,
+    /// End of input sentinel.
+    EndOfInput,
+}
+
+impl LexKind {
+    /// Whether this token is an identifier (unquoted or double-quoted).
+    #[must_use]
+    pub const fn is_identifier(self) -> bool {
+        matches!(self, Self::Identifier | Self::QuotedIdentifier)
+    }
+}
+
+/// Dialect-neutral token span returned by [`SqlDialect::tokenize`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LexToken {
+    /// Coarse token classification.
+    pub kind: LexKind,
+    /// Start byte offset in the source SQL string.
+    pub start: u32,
+    /// Exclusive end byte offset in the source SQL string.
+    pub end: u32,
+}
+
+impl LexToken {
+    /// Slice of `source` covered by this token.
+    #[must_use]
+    pub fn text<'a>(self, source: &'a str) -> &'a str {
+        &source[self.start as usize..self.end as usize]
+    }
+}
 
 /// Parsing strictness mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +135,15 @@ pub trait SqlDialect: Debug + Send + Sync {
         self.parse(sql, mode)
     }
 
+    /// Parses PostgreSQL-dialect SQL through a compatibility fallback parser when a statement is
+    /// not yet directly lowered by `brew-parser-pg`.
+    ///
+    /// # Errors
+    /// Returns a parser error with dialect-appropriate message, SQLSTATE, and span.
+    fn parse_postgres_compat(&self, sql: &str, case: IdentifierCase) -> Result<ParseOutput> {
+        self.parse_with_case(sql, ParseMode::Strict, case)
+    }
+
     /// Parses SQL text into open [`SqlStatement`] trait objects with
     /// [`crate::statement::StatementProperties`].
     ///
@@ -137,6 +193,62 @@ pub trait SqlDialect: Debug + Send + Sync {
     fn deparse(&self, ast: &Ast) -> String {
         crate::deparse::prepared(ast, &ast.source)
     }
+
+    /// Tokenizes SQL text into dialect-neutral [`LexToken`] spans.
+    ///
+    /// # Errors
+    /// Returns a parser error if lexing fails on malformed tokens.
+    fn tokenize(&self, _sql: &str) -> Result<Vec<LexToken>> {
+        Err(Error::not_implemented(format!(
+            "SQL dialect '{}' does not implement tokenize",
+            self.name()
+        )))
+    }
+}
+
+/// Fallback dialect returned by [`default_dialect`] before an assembly crate registers one.
+#[derive(Debug)]
+struct UnregisteredDialect;
+
+impl SqlDialect for UnregisteredDialect {
+    fn name(&self) -> &'static str {
+        "unregistered"
+    }
+
+    fn identifier_rules(&self) -> IdentifierRules {
+        IdentifierRules { fold_unquoted_to_lowercase: false, case_insensitive_lookup: true }
+    }
+
+    fn parse(&self, _sql: &str, _mode: ParseMode) -> Result<ParseOutput> {
+        Err(Error::internal(
+            "no default SQL dialect registered; initialize brew-engine or call \
+             brew_parser::dialect::register_default_dialect",
+        ))
+    }
+
+    fn split_statements(&self, _script: &str) -> Result<Vec<StatementSpan>> {
+        Err(Error::internal(
+            "no default SQL dialect registered; initialize brew-engine or call \
+             brew_parser::dialect::register_default_dialect",
+        ))
+    }
+}
+
+static DEFAULT_DIALECT: OnceLock<Arc<dyn SqlDialect>> = OnceLock::new();
+static UNREGISTERED_DIALECT: UnregisteredDialect = UnregisteredDialect;
+
+/// Registers the process-wide default [`SqlDialect`] (typically called once by `brew-engine`).
+///
+/// Subsequent calls are ignored once a default dialect has been registered.
+pub fn register_default_dialect(dialect: Arc<dyn SqlDialect>) {
+    let _ = DEFAULT_DIALECT.set(dialect);
+}
+
+/// Returns the process-wide default [`SqlDialect`], or a fallback that reports a clear error if
+/// no dialect has been registered yet.
+#[must_use]
+pub fn default_dialect() -> &'static dyn SqlDialect {
+    DEFAULT_DIALECT.get().map_or(&UNREGISTERED_DIALECT as &'static dyn SqlDialect, Arc::as_ref)
 }
 
 /// Thread-safe registry of installed [`SqlDialect`] implementations.

@@ -53,3 +53,49 @@ pub use rids::{Pushed, Rids, SPARSE_RATIO, STOP_AFTER};
 pub use span::Span;
 pub use tail::Held;
 pub use wire::Payload;
+
+/// Marks a packed two-column key index.
+const PAIR: usize = 1 << 31;
+
+/// How many bits each column index of a [`pair`] gets (room for 32,768 columns).
+const PAIR_BITS: u32 = 15;
+
+/// The number that names a key over these columns, or `None` for a list this cannot name.
+#[must_use]
+pub fn key_of(columns: &[usize]) -> Option<usize> {
+    let fits = |column: usize| column < 1 << PAIR_BITS;
+    match *columns {
+        [column] if column < PAIR => Some(column),
+        [first, second] if fits(first) && fits(second) => Some(PAIR | first << PAIR_BITS | second),
+        _ => None,
+    }
+}
+
+/// The two columns of a pair key, first then second.
+#[must_use]
+pub fn pair(first: usize, second: usize) -> Option<usize> {
+    key_of(&[first, second])
+}
+
+/// The columns a key number names, which [`key_of`] made.
+#[must_use]
+pub fn columns_of(key: usize) -> Vec<usize> {
+    if key & PAIR == 0 {
+        return vec![key];
+    }
+    let mask = (1 << PAIR_BITS) - 1;
+    vec![(key >> PAIR_BITS) & mask, key & mask]
+}
+
+/// A directed foreign-key edge between a child table and a parent table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edge {
+    /// The many side, which is where the link is stored.
+    pub child: String,
+    /// Which column (or packed pair via [`key_of`]) holds the key in the child.
+    pub child_column: usize,
+    /// The one side, which is where the key map is stored.
+    pub parent: String,
+    /// Which column (or packed pair via [`key_of`]) holds the key in the parent.
+    pub parent_column: usize,
+}

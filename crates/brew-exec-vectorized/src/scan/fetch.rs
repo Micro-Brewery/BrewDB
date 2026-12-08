@@ -25,10 +25,9 @@ use brew_catalog::Table;
 use brew_common::{Error, Field, LogicalType, Result, Session};
 use brew_pipeline::Progress;
 use brew_pipeline::legacy::Stream;
-use brew_formats::open_parquet;
+use brew_storage::format::{ParquetFileReader, default_format_inspector};
 use brew_functions::common::cast;
 use brew_common::metrics::Counters;
-use brew_formats::parquet::Reader;
 use brew_logical_planner::{ExprRef, Plan, Slice};
 use brew_vector::{Chunk, Data};
 
@@ -54,7 +53,7 @@ pub(crate) struct Fetch {
 #[derive(Debug)]
 pub(crate) struct Fetching {
     scratch: Scratch,
-    reader: Option<Reader>,
+    reader: Option<Box<dyn ParquetFileReader>>,
 }
 
 /// Reads rows back from a catalog table after a top N selected their ordinals.
@@ -205,8 +204,8 @@ impl Fetch {
     }
 
     /// Opens the file and narrows it to the columns this fetch produces.
-    fn open(&self) -> Result<Reader> {
-        let mut reader = open_parquet(&self.path)?;
+    fn open(&self) -> Result<Box<dyn ParquetFileReader>> {
+        let mut reader = default_format_inspector().open_parquet_reader(&self.path)?;
         let held = reader.fields();
         reader.project(&positions(
             brew_functions::TableFunction::ReadParquet,

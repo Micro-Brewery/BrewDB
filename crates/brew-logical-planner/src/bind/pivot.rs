@@ -20,7 +20,7 @@ use brew_catalog::same_name;
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_parser::ast::{self, Ast, LiteralKind};
 use brew_parser::{NONE, deparse};
-use brew_parser_duckdb::parse_ast_with_case;
+use crate::bind::host::parse_sql_with_case;
 use crate::plan::NodeRef;
 
 use crate::bind::binder::Binder;
@@ -84,7 +84,7 @@ impl Binder<'_> {
             text.push_str(&filter.join(" AND "));
         }
         self.keep_statement(ast);
-        let parsed = parse_ast_with_case(&text, self.semantics.identifier_case())?;
+        let parsed = parse_sql_with_case(&text, self.semantics.identifier_case())?;
         let Some(&ast::Statement::Query(query)) = parsed.statements.first() else {
             return Err(Error::internal("the query a pivot stands for"));
         };

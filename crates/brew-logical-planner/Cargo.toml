@@ -17,11 +17,14 @@ libm.workspace = true
 brew-common.workspace = true
 brew-vector.workspace = true
 brew-parser.workspace = true
-brew-parser-duckdb.workspace = true
 brew-pgtypes.workspace = true
 brew-expr.workspace = true
 brew-functions.workspace = true
+brew-storage.workspace = true
 brew-catalog.workspace = true
+
+[dev-dependencies]
+brew-parser-duckdb.workspace = true
 brew-formats.workspace = true
 
 [lints]

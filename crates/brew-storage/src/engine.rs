@@ -10,7 +10,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use brew_common::{Field, Result, Value};
-use brew_expr::datasource::{DataSource, ScanCapabilities, ScanRequest, TableStatistics};
+use crate::datasource::{DataSource, ScanCapabilities, ScanRequest, TableStatistics};
 use brew_io::vfs::{Location, SequentialWriter};
 use brew_vector::Chunk;
 

@@ -3,14 +3,14 @@
 use std::collections::BTreeMap;
 
 use brew_common::{LogicalType, Result, Value};
-use brew_expr::datasource::{ScanHints, ScanRequest, SourceStatus};
-use brew_expr::table_function::{TableFunctionArgs, TableFunctionRegistry};
+use brew_storage::datasource::{ScanHints, ScanRequest, SourceStatus};
+use brew_storage::table_function::{TableFunctionArgs, TableFunctionRegistry};
 use brew_functions::{
     builtin_function_view, builtin_table_function_view, register_builtin_table_functions,
 };
 use brew_vector::Chunk;
 
-fn collect_all(source: &dyn brew_expr::datasource::DataSource) -> Result<Vec<Vec<Value>>> {
+fn collect_all(source: &dyn brew_storage::datasource::DataSource) -> Result<Vec<Vec<Value>>> {
     source.prepare(&ScanHints::default())?;
     let mut cursor = source.init_local()?;
     let mut out = Chunk::empty(&[]);

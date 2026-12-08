@@ -60,3 +60,13 @@ pub use typecatalog::{
     Signature, TYPE_NAMES, TypeEntry, representative, sort_key, type_category, type_fields,
     type_oid, type_size,
 };
+
+/// Whether a built-in scalar function can return a non-null result when one of its arguments is
+/// `NULL` (non-strict null semantics).
+///
+/// Optimizer null-rejection analysis consults this function instead of hardcoding dialect-specific
+/// internal function names.
+#[must_use]
+pub fn is_null_tolerant(name: &str) -> bool {
+    matches!(name, "coalesce" | "greatest" | "least" | "__brew_pg_array_fill")
+}

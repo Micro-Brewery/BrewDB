@@ -16,9 +16,10 @@ readme.workspace = true
 brew-common.workspace = true
 brew-io.workspace = true
 brew-vector.workspace = true
-brew-expr.workspace = true
-brew-functions.workspace = true
 brew-storage.workspace = true
+
+[dev-dependencies]
+brew-functions.workspace = true
 
 [lints]
 workspace = true

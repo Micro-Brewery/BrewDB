@@ -27,6 +27,10 @@ pub struct Limit {
 }
 
 impl PhysicalOperator for Limit {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_limit(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Streaming
     }
@@ -105,6 +109,10 @@ pub struct LimitPercent {
 }
 
 impl PhysicalOperator for LimitPercent {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_limit_percent(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Breaker
     }
@@ -185,6 +193,10 @@ pub struct LimitTies {
 }
 
 impl PhysicalOperator for LimitTies {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_limit_ties(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Streaming
     }

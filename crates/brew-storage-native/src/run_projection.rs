@@ -305,7 +305,89 @@ impl RunProjectionScan<'_> {
     }
 }
 
+#[derive(Debug)]
+pub struct OwnedRunProjectionScan {
+    reader: Reader,
+    extents: Vec<section::Extent>,
+    first_page: Vec<u8>,
+    dictionary: Vec<i32>,
+    rows: u64,
+    header: usize,
+    code_bytes: usize,
+    rle: bool,
+}
+
+impl OwnedRunProjectionScan {
+    fn borrowed(&self) -> RunProjectionScan<'_> {
+        RunProjectionScan {
+            reader: &self.reader,
+            extents: self.extents.clone(),
+            first_page: self.first_page.clone(),
+            dictionary: self.dictionary.clone(),
+            rows: self.rows,
+            header: self.header,
+            code_bytes: self.code_bytes,
+            rle: self.rle,
+        }
+    }
+}
+
+impl brew_storage::persisted::RunProjectionScanner for OwnedRunProjectionScan {
+    fn pages(&self) -> usize {
+        self.extents.len()
+    }
+
+    fn scan_partition(
+        &self,
+        part: usize,
+        parts: usize,
+    ) -> Result<Box<dyn std::any::Any + Send>> {
+        let scanned = self.borrowed().partition(part, parts)?;
+        Ok(Box::new(scanned))
+    }
+
+    fn finish_partitions(
+        &self,
+        parts: Vec<Box<dyn std::any::Any + Send>>,
+        limit: usize,
+    ) -> Result<Vec<(i32, u64)>> {
+        let mut unpacked = Vec::with_capacity(parts.len());
+        for boxed in parts {
+            let part = boxed
+                .downcast::<RunProjectionPart>()
+                .map_err(|_| invalid("run projection partition type mismatch"))?;
+            unpacked.push(*part);
+        }
+        self.borrowed().finish(unpacked, limit)
+    }
+}
+
 impl Reader {
+    /// Opens an owned [`OwnedRunProjectionScan`] implementing
+    /// [`brew_storage::persisted::RunProjectionScanner`].
+    ///
+    /// # Errors
+    /// Returns an error if projection metadata cannot be decoded.
+    pub fn owned_run_projection_scan(
+        &self,
+        order: usize,
+        covered: usize,
+    ) -> Result<Option<OwnedRunProjectionScan>> {
+        let Some(scan) = self.run_projection_scan(order, covered)? else {
+            return Ok(None);
+        };
+        Ok(Some(OwnedRunProjectionScan {
+            reader: self.clone(),
+            extents: scan.extents,
+            first_page: scan.first_page,
+            dictionary: scan.dictionary,
+            rows: scan.rows,
+            header: scan.header,
+            code_bytes: scan.code_bytes,
+            rle: scan.rle,
+        }))
+    }
+
     /// Whether a current row-preserving projection covers these columns.
     ///
     /// The payload is validated when it is read, not during this directory lookup.

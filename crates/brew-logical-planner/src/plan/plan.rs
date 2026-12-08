@@ -1,11 +1,22 @@
 //! The arena a plan lives in, and the invariant that keeps its indices honest.
 
 use crate as logical;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use brew_common::bounds::{Frequencies, Zones};
 use brew_common::{ColumnFacts, Error, Field, LogicalType, Origin, Result, Span, Stat, Value};
+use brew_storage::table_function::{TableFunction as ExtTableFunction, TableFunctionBindData};
+
+/// Bound state for a registered [`ExtTableFunction`] stored on a [`Plan`] by relation index.
+#[derive(Debug, Clone)]
+pub struct BoundTableFunction {
+    /// Registered table function that creates the scan [`brew_storage::datasource::DataSource`].
+    pub function: Arc<dyn ExtTableFunction>,
+    /// Immutable bind data produced during binding.
+    pub bind_data: Arc<dyn TableFunctionBindData>,
+}
 
 use crate::plan::annotations::PlanAnnotations;
 use crate::plan::reducer::Reducer;
@@ -42,6 +53,8 @@ pub struct Plan {
     positions: Vec<u32>,
     /// The join trees of the [`crate::plan::Consistent`] nodes, which each point at one by position.
     reducers: Vec<Reducer>,
+    /// Registered table-function bindings keyed by logical relation index (`TableFunction::index`).
+    bound_table_functions: BTreeMap<u32, BoundTableFunction>,
     root: NodeRef,
     /// Non-semantic statistics, layout hints, mirror requests, decline reasons, and column origins
     /// kept beside the pure relational IR pools.
@@ -114,6 +127,20 @@ impl Plan {
     pub fn bind_function(&mut self, function: brew_expr::function::BoundFunction) -> StrRef {
         self.expressions.bind_function(function)
     }
+    /// Associates a bound registered table function with logical relation `index`.
+    pub fn bind_table_function(
+        &mut self,
+        index: u32,
+        function: Arc<dyn ExtTableFunction>,
+        bind_data: Arc<dyn TableFunctionBindData>,
+    ) {
+        self.bound_table_functions.insert(index, BoundTableFunction { function, bind_data });
+    }
+    /// Returns the bound registered table function for logical relation `index`, if any.
+    #[must_use]
+    pub fn bound_table_function(&self, index: u32) -> Option<&BoundTableFunction> {
+        self.bound_table_functions.get(&index)
+    }
     /// Read a bound implementation by its arena identity; never resolves a SQL name.
     #[must_use]
     pub fn function(&self, name: StrRef) -> Option<&brew_expr::function::BoundFunction> {
@@ -159,6 +186,7 @@ impl Plan {
             rows: Vec::new(),
             positions: Vec::new(),
             reducers: Vec::new(),
+            bound_table_functions: BTreeMap::new(),
             root: 0,
             annotations: PlanAnnotations::new(),
             watch: None,

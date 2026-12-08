@@ -41,6 +41,9 @@ impl LogicalOperator for Window {
     fn table_index(&self) -> Option<u32> {
         Some(self.index)
     }
+    fn table_visibility(&self) -> crate::operators::TableVisibility {
+        crate::operators::TableVisibility::Append { input: self.input, index: self.index }
+    }
     fn equals(&self, other: &dyn LogicalOperator) -> bool {
         other.downcast_ref::<Self>().is_some_and(|other| self == other)
     }

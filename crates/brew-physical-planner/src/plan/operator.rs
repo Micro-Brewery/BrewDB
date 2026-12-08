@@ -23,11 +23,70 @@ pub enum PhysicalRole {
     MultiInput,
 }
 
+/// Trait-object coercion helper enabling default [`PhysicalOperator::accept`] dispatch for
+/// out-of-crate custom physical operators.
+#[doc(hidden)]
+pub trait AsPhysicalOperator {
+    /// Coerces `&self` to `&dyn PhysicalOperator` for default visitor dispatch.
+    fn as_physical_operator(&self) -> &dyn PhysicalOperator;
+}
+
+impl<T: PhysicalOperator> AsPhysicalOperator for T {
+    fn as_physical_operator(&self) -> &dyn PhysicalOperator {
+        self
+    }
+}
+
+/// Compile-time exhaustive visitor over all 26 built-in [`PhysicalOperator`] types plus open
+/// extensions.
+///
+/// Built-in physical operators dispatch statically to their typed `visit_*` method via
+/// [`PhysicalOperator::accept`] without `Any::downcast_ref` ladders. Custom out-of-crate
+/// physical operators inherit the default [`PhysicalOperator::accept`] and route directly to
+/// [`Self::visit_extension`].
+pub trait PhysicalOperatorVisitor {
+    fn visit_table_scan(&mut self, op: &crate::TableScan);
+    fn visit_filter(&mut self, op: &crate::Filter);
+    fn visit_project(&mut self, op: &crate::Project);
+    fn visit_dummy(&mut self, op: &crate::Dummy);
+    fn visit_values(&mut self, op: &crate::Values);
+    fn visit_limit(&mut self, op: &crate::Limit);
+    fn visit_limit_percent(&mut self, op: &crate::LimitPercent);
+    fn visit_limit_ties(&mut self, op: &crate::LimitTies);
+    fn visit_sort(&mut self, op: &crate::Sort);
+    fn visit_top_n(&mut self, op: &crate::TopN);
+    fn visit_distinct(&mut self, op: &crate::Distinct);
+    fn visit_aggregate(&mut self, op: &crate::Aggregate);
+    fn visit_consistent(&mut self, op: &crate::Consistent);
+    fn visit_join(&mut self, op: &crate::Join);
+    fn visit_cross_product(&mut self, op: &crate::CrossProduct);
+    fn visit_link_join(&mut self, op: &crate::LinkJoin);
+    fn visit_dependent_join(&mut self, op: &crate::DependentJoin);
+    fn visit_window(&mut self, op: &crate::Window);
+    fn visit_set_op(&mut self, op: &crate::SetOp);
+    fn visit_table_function(&mut self, op: &crate::TableFunction);
+    fn visit_lateral_function(&mut self, op: &crate::LateralFunction);
+    fn visit_materialized_cte(&mut self, op: &crate::MaterializedCte);
+    fn visit_cte_scan(&mut self, op: &crate::CteScan);
+    fn visit_recursive_cte(&mut self, op: &crate::RecursiveCte);
+    fn visit_fetch(&mut self, op: &crate::Fetch);
+    fn visit_table_fetch(&mut self, op: &crate::TableFetch);
+    fn visit_extension(&mut self, op: &dyn PhysicalOperator);
+}
+
 /// Common contract for every physical operator, including locally defined extensions.
 ///
 /// Inputs are indices into the containing plan, always preceding their consumer. Expressions
 /// remain in the original owner's pools. Replacements must rebind their operator-scoped slots.
-pub trait PhysicalOperator: Any + Debug + Send + Sync {
+pub trait PhysicalOperator: Any + Debug + Send + Sync + AsPhysicalOperator {
+    /// Dispatches this physical operator to a [`PhysicalOperatorVisitor`].
+    ///
+    /// Built-in operators override this to call their typed `visit_*` method; custom out-of-crate
+    /// operators inherit this default and route directly to
+    /// [`PhysicalOperatorVisitor::visit_extension`].
+    fn accept(&self, visitor: &mut dyn PhysicalOperatorVisitor) {
+        visitor.visit_extension(self.as_physical_operator());
+    }
     /// Pipeline-topology classification of this operator.
     fn role(&self) -> PhysicalRole {
         match self.inputs().len() {

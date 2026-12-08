@@ -24,6 +24,10 @@ pub struct Sort {
 }
 
 impl PhysicalOperator for Sort {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_sort(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Breaker
     }
@@ -104,6 +108,10 @@ pub struct TopN {
 }
 
 impl PhysicalOperator for TopN {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_top_n(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Breaker
     }

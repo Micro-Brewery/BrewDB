@@ -113,7 +113,7 @@ impl CompiledLowerer {
     /// Attempts to lower a standalone [`PhysicalPlan`] into a [`MetaPipeline`] ending at
     /// `root_sink`.
     ///
-    /// Standalone `DataSourceScan` plans without a logical expression arena are refused cleanly so
+    /// Standalone `TableScan` plans without a logical expression arena are refused cleanly so
     /// callers fall back to `brew-exec-vectorized`.
     ///
     /// # Errors
@@ -134,10 +134,10 @@ impl CompiledLowerer {
 mod tests {
     use brew_common::{Field, LogicalType, Result};
     use brew_expr::ExprArena;
-    use brew_expr::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
+    use brew_storage::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
     use brew_logical_planner::Plan;
     use brew_physical_planner::{
-        DataSourceScan, Operator, PhysicalPlan, SourceBinding, SourceId, SourceResolver,
+        Operator, PhysicalPlan, SourceBinding, SourceId, SourceResolver, TableScan,
         TableReference, plan_physical,
     };
     use brew_pipeline::meta::GlobalSinkState;
@@ -240,13 +240,13 @@ mod tests {
     #[test]
     fn standalone_meta_pipeline_refuses_cleanly_to_vectorized() {
         let source = Arc::new(EmptySource { schema: vec![Field::new("x", LogicalType::BigInt)] });
-        let scan = Arc::new(DataSourceScan::new(source, 0).expect("scan"));
+        let scan = Arc::new(TableScan::from_data_source(source, 0).expect("scan"));
         let plan =
             PhysicalPlan::new(vec![Operator { logical: 0, node: scan }], &ExprArena::default())
                 .expect("plan");
         let lowerer = CompiledLowerer::new(CompileTier::Auto);
         let refusal = lowerer.try_lower(&plan, Arc::new(NullSink)).expect_err("refusal");
-        assert_eq!(refusal.what, "DataSourceScan");
+        assert_eq!(refusal.what, "Scan");
     }
 
     #[test]

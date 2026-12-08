@@ -26,6 +26,10 @@ pub struct SetOp {
 }
 
 impl PhysicalOperator for SetOp {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_set_op(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::MultiInput
     }

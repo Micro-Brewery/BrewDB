@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use brew_common::bounds::{Bound, Frequencies, Zones};
 use brew_common::{Clustering, ColumnFacts, Error, Field, Provenance, Result, Stat, Value};
-use brew_expr::datasource::{
+use brew_storage::datasource::{
     ColumnStatistics, DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints,
     ScanRequest, SourceStatus, TableStatistics,
 };
@@ -689,6 +689,151 @@ impl PersistedTable for Reader {
             .find(|held| held.kind == *kind && held.id == id)
             .filter(|held| held.usable(table.generation()))?;
         self.payload(held).ok()
+    }
+
+    fn holds_key_map(&self, column: usize) -> bool {
+        crate::graph::holds_key_map(self, column)
+    }
+
+    fn holds_identity_key_map(&self, column: usize) -> bool {
+        crate::graph::holds_identity_key_map(self, column)
+    }
+
+    fn shared_key_map(&self, column: usize) -> Option<Arc<brew_storage::graph_model::KeyMap>> {
+        crate::graph::shared_key_map(self, column)
+    }
+
+    fn key_map(&self, column: usize) -> Option<brew_storage::graph_model::KeyMap> {
+        crate::graph::key_map(self, column)
+    }
+
+    fn refused_key_map(&self, column: usize) -> Option<(brew_storage::graph_model::Form, u64)> {
+        crate::graph::refused_key_map(self, column)
+    }
+
+    fn link_parent(&self, column: usize) -> Option<(String, usize)> {
+        crate::graph::link_parent(self, column)
+    }
+
+    fn adjacency_parent(&self, column: usize) -> Option<(String, usize)> {
+        crate::graph::adjacency_parent(self, column)
+    }
+
+    fn stored_degrees(&self, column: usize) -> Option<brew_storage::graph_model::Degrees> {
+        crate::graph::stored_degrees(self, column)
+    }
+
+    fn stored_spans(&self, column: usize) -> Vec<brew_storage::graph_model::Span> {
+        crate::graph::stored_spans(self, column)
+    }
+
+    fn stored_relationships(&self) -> Vec<(usize, String, usize)> {
+        crate::graph::stored_relationships(self)
+    }
+
+    fn refused_link(&self, column: usize) -> Option<(brew_storage::graph_model::link::Form, u64)> {
+        crate::graph::refused_link(self, column)
+    }
+
+    fn shared_link(
+        &self,
+        parent: &dyn PersistedTable,
+        edge: &brew_storage::graph_model::Edge,
+    ) -> Option<Arc<brew_storage::graph_model::Link>> {
+        let parent = native_reader(parent)?;
+        crate::graph::shared_link(self, parent, edge)
+    }
+
+    fn stored_link(
+        &self,
+        parent: &dyn PersistedTable,
+        edge: &brew_storage::graph_model::Edge,
+    ) -> Option<brew_storage::graph_model::Link> {
+        let parent = native_reader(parent)?;
+        crate::graph::stored_link(self, parent, edge)
+    }
+
+    fn shared_adjacency(
+        &self,
+        parent: &dyn PersistedTable,
+        edge: &brew_storage::graph_model::Edge,
+    ) -> Option<Arc<brew_storage::graph_model::Adjacency>> {
+        let parent = native_reader(parent)?;
+        crate::graph::shared_adjacency(self, parent, edge)
+    }
+
+    fn stored_link_counts(
+        &self,
+        parent: &dyn PersistedTable,
+        edge: &brew_storage::graph_model::Edge,
+    ) -> Option<brew_storage::graph_model::Counts> {
+        let parent = native_reader(parent)?;
+        crate::graph::stored_link_counts(self, parent, edge)
+    }
+
+    fn measured_link_counts(
+        &self,
+        parent: &dyn PersistedTable,
+        edge: &brew_storage::graph_model::Edge,
+    ) -> Option<(u64, u64)> {
+        let parent = native_reader(parent)?;
+        crate::graph::measured_counts(self, parent, edge)
+    }
+
+    fn has_run_projection(&self, order_column: usize, group_column: usize) -> Result<bool> {
+        self.has_run_projection(order_column, group_column)
+    }
+
+    fn grouped_distinct_run_projection(
+        &self,
+        order_column: usize,
+        group_column: usize,
+        limit: usize,
+        workers: usize,
+    ) -> Result<Option<Vec<(i32, u64)>>> {
+        self.grouped_distinct_run_projection_with_workers(
+            order_column,
+            group_column,
+            limit,
+            workers,
+        )
+    }
+
+    fn open_run_projection(
+        &self,
+        order_column: usize,
+        group_column: usize,
+    ) -> Result<Option<Arc<dyn brew_storage::persisted::RunProjectionScanner>>> {
+        Ok(self
+            .owned_run_projection_scan(order_column, group_column)?
+            .map(|scan| Arc::new(scan) as Arc<dyn brew_storage::persisted::RunProjectionScanner>))
+    }
+
+    fn posting_rows_for(
+        &self,
+        column: usize,
+        sparse_ratio: usize,
+        match_codes: &dyn Fn(&Arc<Vector>) -> Option<Vec<u32>>,
+    ) -> Option<brew_storage::graph_model::Rids> {
+        let rows = self.table().rows();
+        let dictionary = self.global_dictionary(column).ok()??;
+        if dictionary.len().saturating_mul(crate::postings::FEWEST_ROWS_PER_VALUE) > rows {
+            return None;
+        }
+        let index = self.value_rows(column)?;
+        if dictionary.len() != index.values()
+            || index
+                .held(&[])
+                .is_none_or(|whole| whole.saturating_mul(sparse_ratio as u64) > index.rows())
+        {
+            return None;
+        }
+        let codes = match_codes(&dictionary)?;
+        let held = index.held(&codes)?;
+        if held.saturating_mul(sparse_ratio as u64) > index.rows() {
+            return None;
+        }
+        index.rows_of(self, &codes).ok()
     }
 }
 

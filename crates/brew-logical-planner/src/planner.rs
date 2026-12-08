@@ -1,0 +1,328 @@
+//! Unified logical planning facade ([`LogicalPlanner`]) and catalog graph-relationship discovery.
+//!
+//! Coordinates SQL dialect parsing, binding, and logical optimization inside `brew-logical-planner`
+//! rather than splitting planning entry points across `brew-engine`.
+
+use brew_catalog::{Catalog, Table};
+use brew_common::{Result, Session};
+use brew_expr::function::FunctionView;
+use brew_parser::ast::Ast;
+use brew_parser::dialect::{ParseMode, SqlDialect};
+use brew_storage::graph_model::{self, Edge, Relationship, Side, columns_of, key_of, parse_links};
+use brew_storage::persisted::PersistedTable;
+
+use crate::bind::{Parameters, bind_with};
+use crate::optimizer::link::{Linked, Span};
+use crate::optimizer::optimize_with;
+use crate::optimizer::pass::Context as OptimizerContext;
+use crate::plan::Plan;
+
+/// High-level logical planner coordinating parse → bind → optimize over a [`SqlDialect`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LogicalPlanner;
+
+impl LogicalPlanner {
+    /// Parses `sql` with `dialect`, binds it against `catalog`, and optimizes the resulting
+    /// logical [`Plan`].
+    ///
+    /// # Errors
+    /// Returns a parse, bind, or optimization error if any stage fails.
+    pub fn plan_sql(
+        sql: &str,
+        dialect: &dyn SqlDialect,
+        catalog: &Catalog,
+        context: &OptimizerContext,
+        session: &Session,
+        functions: FunctionView,
+    ) -> Result<Plan> {
+        let ast = dialect
+            .parse_with_case(sql, ParseMode::Strict, session.semantics().identifier_case())?
+            .ast;
+        Self::plan_ast(&ast, catalog, context, session, functions)
+    }
+
+    /// Binds an already-parsed [`Ast`] against `catalog` and runs the logical optimizer.
+    ///
+    /// # Errors
+    /// Returns a bind or optimization error if either stage fails.
+    pub fn plan_ast(
+        ast: &Ast,
+        catalog: &Catalog,
+        context: &OptimizerContext,
+        session: &Session,
+        functions: FunctionView,
+    ) -> Result<Plan> {
+        let parameters = Parameters::new().with_functions(functions);
+        let mut plan = bind_with(ast, catalog, &parameters, session)?;
+        optimize_with(&mut plan, context)?;
+        Ok(plan)
+    }
+}
+
+/// Discovers all declared and persisted graph relationships in `catalog` (combining `graph_links`
+/// declarations and stored relationship metadata) and builds the optimizer's [`Linked`] facts.
+#[must_use]
+pub fn related(catalog: &Catalog, declared: &str) -> Vec<Linked> {
+    let mut found = Vec::new();
+    for link in known_relationships(catalog, declared) {
+        let (child_keys, parent_keys) = (&link.child.columns, &link.parent.columns);
+        let (Some(child_key), Some(parent_key)) = (child_keys.first(), parent_keys.first()) else {
+            continue;
+        };
+        let second = match (&child_keys[1..], &parent_keys[1..]) {
+            ([], []) => None,
+            ([child], [parent]) => Some((child, parent)),
+            _ => continue,
+        };
+        let built = stored_link(
+            catalog,
+            (&link.child.table, child_keys),
+            (&link.parent.table, parent_keys),
+        );
+        let sides = (&link.child.table, child_key, &link.parent.table, parent_key);
+        let counted = if built.is_none() && second.is_none() {
+            measured_link(catalog, (&link.child.table, child_keys), (&link.parent.table, parent_keys))
+        } else {
+            None
+        };
+        let linked = match built {
+            Some(head) if head.linked == head.children => {
+                Linked::verified(sides.0, sides.1, sides.2, sides.3)
+            }
+            Some(_) => Linked::built(sides.0, sides.1, sides.2, sides.3),
+            None if counted.is_some_and(|(children, linked)| linked == children) => {
+                Linked::certified(sides.0, sides.1, sides.2, sides.3)
+            }
+            None => Linked::declared(sides.0, sides.1, sides.2, sides.3),
+        };
+        let linked = match built {
+            Some(head) if head.form == graph_model::link::Form::Monotone => linked.monotone(),
+            _ => linked,
+        };
+        let linked = if built.is_some() && second.is_none() {
+            linked.spanned(stored_spans(
+                catalog,
+                (&link.child.table, child_key),
+                (&link.parent.table, parent_key),
+            ))
+        } else {
+            linked
+        };
+        found.push(match second {
+            Some((child, parent)) => linked.and(child, parent),
+            None if parent_identity(catalog, &link.parent.table, parent_keys) => linked.identity(),
+            None if parent_keyed(catalog, &link.parent.table, parent_keys) => linked.keyed(),
+            None => linked,
+        });
+    }
+    found
+}
+
+/// Returns every declared foreign-key / `graph_links` relationship plus any stored relationship
+/// recorded in persisted table metadata.
+#[must_use]
+pub fn known_relationships(catalog: &Catalog, setting: &str) -> Vec<Relationship> {
+    let mut known = declared_relationships(catalog, setting);
+    for table in catalog.tables() {
+        let Some(rows) = table.rows().stored() else { continue };
+        for (child_key, parent, parent_key) in rows.stored_relationships() {
+            let Some(parent) = table_named(catalog, &parent) else { continue };
+            let names = |on: &Table, key: usize| {
+                columns_of(key)
+                    .into_iter()
+                    .map(|at| on.columns().get(at).map(|field| field.name.clone()))
+                    .collect::<Option<Vec<String>>>()
+            };
+            let (Some(child_columns), Some(parent_columns)) =
+                (names(table, child_key), names(parent, parent_key))
+            else {
+                continue;
+            };
+            let (Ok(child), Ok(parent)) = (
+                Side::composite(table.name().table.clone(), child_columns),
+                Side::composite(parent.name().table.clone(), parent_columns),
+            ) else {
+                continue;
+            };
+            let Ok(link) = Relationship::declare(child, parent) else { continue };
+            if !same_relationship_listed(&known, &link) {
+                known.push(link);
+            }
+        }
+    }
+    known
+}
+
+fn declared_relationships(catalog: &Catalog, setting: &str) -> Vec<Relationship> {
+    let mut out = Vec::new();
+    for table in catalog.tables() {
+        for fk in table.foreign() {
+            let child_columns: Vec<String> = fk
+                .columns
+                .iter()
+                .filter_map(|&at| table.columns().get(at).map(|f| f.name.clone()))
+                .collect();
+            let Some(parent) = catalog.table(&fk.table).ok() else { continue };
+            let parent_columns: Vec<String> = fk
+                .referenced
+                .iter()
+                .filter_map(|&at| parent.columns().get(at).map(|f| f.name.clone()))
+                .collect();
+            let (Ok(child), Ok(parent)) = (
+                Side::composite(table.name().table.clone(), child_columns),
+                Side::composite(parent.name().table.clone(), parent_columns),
+            ) else {
+                continue;
+            };
+            let Ok(link) = Relationship::declare(child, parent) else { continue };
+            if !same_relationship_listed(&out, &link) {
+                out.push(link);
+            }
+        }
+    }
+    if let Ok(parsed) = parse_links(setting) {
+        for link in parsed {
+            if !same_relationship_listed(&out, &link) {
+                out.push(link);
+            }
+        }
+    }
+    out
+}
+
+fn same_relationship_listed(list: &[Relationship], candidate: &Relationship) -> bool {
+    list.iter().any(|existing| {
+        existing.child.table.eq_ignore_ascii_case(&candidate.child.table)
+            && existing.parent.table.eq_ignore_ascii_case(&candidate.parent.table)
+            && existing.child.columns.len() == candidate.child.columns.len()
+            && existing.parent.columns.len() == candidate.parent.columns.len()
+            && existing
+                .child
+                .columns
+                .iter()
+                .zip(&candidate.child.columns)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            && existing
+                .parent
+                .columns
+                .iter()
+                .zip(&candidate.parent.columns)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    })
+}
+
+/// Header counts of the forward link stored for `(child, parent)`, if bound to the current parent.
+#[must_use]
+pub fn stored_link(
+    catalog: &Catalog,
+    child: (&str, &[String]),
+    parent: (&str, &[String]),
+) -> Option<graph_model::Counts> {
+    on_edge(catalog, child, parent, PersistedTable::stored_link_counts)
+}
+
+/// Measured `(children, matched_children)` counts for a relationship whose link was not kept.
+#[must_use]
+pub fn measured_link(
+    catalog: &Catalog,
+    child: (&str, &[String]),
+    parent: (&str, &[String]),
+) -> Option<(u64, u64)> {
+    on_edge(catalog, child, parent, PersistedTable::measured_link_counts)
+}
+
+/// Executes `read` against the persisted storage handles for both sides of a relationship edge.
+pub fn on_edge<T>(
+    catalog: &Catalog,
+    child: (&str, &[String]),
+    parent: (&str, &[String]),
+    read: impl FnOnce(&dyn PersistedTable, &dyn PersistedTable, &Edge) -> Option<T>,
+) -> Option<T> {
+    let child_table = table_named(catalog, child.0)?;
+    let parent_table = table_named(catalog, parent.0)?;
+    let (Some(child_rows), Some(parent_rows)) =
+        (child_table.rows().stored(), parent_table.rows().stored())
+    else {
+        return None;
+    };
+    let (Some(child_column), Some(parent_column)) =
+        (key_in(child_table, child.1), key_in(parent_table, parent.1))
+    else {
+        return None;
+    };
+    let edge = Edge {
+        child: child_table.name().table.clone(),
+        child_column,
+        parent: parent_table.name().table.clone(),
+        parent_column,
+    };
+    read(child_rows, parent_rows, &edge)
+}
+
+/// Cross-table column spans measured for a single-column relationship.
+#[must_use]
+pub fn stored_spans(
+    catalog: &Catalog,
+    child: (&str, &String),
+    parent: (&str, &String),
+) -> Vec<Span> {
+    let (Some(child_table), Some(parent_table)) =
+        (table_named(catalog, child.0), table_named(catalog, parent.0))
+    else {
+        return Vec::new();
+    };
+    let (Some(child_rows), Some(parent_rows)) =
+        (child_table.rows().stored(), parent_table.rows().stored())
+    else {
+        return Vec::new();
+    };
+    let Some(child_column) = key_in(child_table, std::slice::from_ref(child.1)) else {
+        return Vec::new();
+    };
+    let (child_fields, parent_fields) = (child_rows.fields(), parent_rows.fields());
+    child_rows
+        .stored_spans(child_column)
+        .into_iter()
+        .filter_map(|span| {
+            let child = child_fields.get(span.child as usize)?;
+            let parent = parent_fields.get(span.parent as usize)?;
+            Some(Span {
+                child_column: child.name.clone(),
+                parent_column: parent.name.clone(),
+                low: span.low,
+                high: span.high,
+                onto_parent: span.onto_parent,
+                onto_child: span.onto_child,
+            })
+        })
+        .collect()
+}
+
+/// Whether `table` holds a usable key map over `columns`.
+#[must_use]
+pub fn parent_keyed(catalog: &Catalog, table: &str, columns: &[String]) -> bool {
+    let Some(table) = table_named(catalog, table) else { return false };
+    let Some(rows) = table.rows().stored() else { return false };
+    key_in(table, columns).is_some_and(|column| rows.holds_key_map(column))
+}
+
+/// Whether `table` holds a usable identity-form key map over `columns`.
+#[must_use]
+pub fn parent_identity(catalog: &Catalog, table: &str, columns: &[String]) -> bool {
+    let Some(table) = table_named(catalog, table) else { return false };
+    let Some(rows) = table.rows().stored() else { return false };
+    key_in(table, columns).is_some_and(|column| rows.holds_identity_key_map(column))
+}
+
+/// First table matching `name` (case-insensitive) across attached schemas.
+#[must_use]
+pub fn table_named<'a>(catalog: &'a Catalog, name: &str) -> Option<&'a Table> {
+    catalog.tables().into_iter().find(|table| table.name().table.eq_ignore_ascii_case(name))
+}
+
+/// Packed column key index for `columns` in `table`.
+#[must_use]
+pub fn key_in(table: &Table, columns: &[String]) -> Option<usize> {
+    let at = columns.iter().map(|column| table.column_index(column)).collect::<Option<Vec<_>>>()?;
+    key_of(&at)
+}

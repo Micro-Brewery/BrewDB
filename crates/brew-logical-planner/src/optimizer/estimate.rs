@@ -1149,6 +1149,29 @@ fn sampled(plan: &Plan, input: NodeRef, conjunct: ExprRef) -> Option<f64> {
 /// filter's own result. Only a filter of one condition, since two over different columns are
 /// counted together or not at all, and the conjunctions of JOB's dimension filters are on tables
 /// whose other conditions the synopsis counts.
+fn string_predicate(
+    function: &str,
+    pattern: &str,
+) -> impl Fn(&brew_vector::Vector) -> Option<Vec<bool>> + use<> {
+    let pattern_val = Value::Varchar(pattern.to_owned());
+    let recipe = brew_functions::kernels::Recipe::new(function, &[None, Some(pattern_val.clone())]);
+    move |values: &brew_vector::Vector| {
+        let pat_vec = brew_vector::Vector::constant(
+            brew_common::LogicalType::Varchar,
+            pattern_val.clone(),
+            values.len(),
+        );
+        let passed = brew_functions::kernels::call_prepared(
+            &recipe,
+            &[values, &pat_vec],
+            &brew_common::LogicalType::Boolean,
+            None,
+        )
+        .ok()?;
+        Some((0..passed.len()).map(|row| passed.value_at(row) == Value::Boolean(true)).collect())
+    }
+}
+
 fn evaluated(plan: &Plan, input: NodeRef, predicate: ExprRef) -> Option<u64> {
     let [conjunct] = conjuncts(plan, predicate)[..] else { return None };
     let branches = match plan.expr_as::<ConjunctionExpr>(conjunct) {
@@ -1169,13 +1192,27 @@ fn evaluated(plan: &Plan, input: NodeRef, predicate: ExprRef) -> Option<u64> {
         asked.push((function, constant));
     }
     let (zones, column) = store?;
-    zones.counted(column, &asked)
+    if let Some(sampled) = brew_storage::zones::as_sampled(zones.as_ref()) {
+        let owned: Vec<_> =
+            asked.iter().map(|&(f, c)| string_predicate(f, c)).collect();
+        let refs: Vec<brew_storage::zones::VectorPredicate<'_>> =
+            owned.iter().map(|f| f as brew_storage::zones::VectorPredicate<'_>).collect();
+        sampled.counted_with(column, &asked, &refs)
+    } else {
+        zones.counted(column, &asked)
+    }
 }
 
 /// [`sampled`] for one condition, with the store's number for the column it reads.
 fn sampled_one(plan: &Plan, input: NodeRef, conjunct: ExprRef) -> Option<(usize, f64)> {
     let (zones, function, column, constant) = condition(plan, input, conjunct)?;
-    Some((column, zones.matching(column, function, constant)?))
+    let share = if let Some(sampled) = brew_storage::zones::as_sampled(zones.as_ref()) {
+        let eval = string_predicate(function, constant);
+        sampled.matching_with(column, function, constant, &eval)?
+    } else {
+        zones.matching(column, function, constant)?
+    };
+    Some((column, share))
 }
 
 /// A `LIKE`, an equality or an ordering of a string column of the scan against a constant, as the
@@ -1256,7 +1293,13 @@ pub(crate) fn picked(
     for &branch in branches {
         let (zones, function, column, constant) = condition(plan, input, branch)?;
         let key = zones.column(key)?;
-        values.extend(zones.picked(column, function, constant, key, most)?);
+        let picked = if let Some(sampled) = brew_storage::zones::as_sampled(zones.as_ref()) {
+            let eval = string_predicate(function, constant);
+            sampled.picked_with(column, function, constant, key, most, &eval)?
+        } else {
+            zones.picked(column, function, constant, key, most)?
+        };
+        values.extend(picked);
         if values.len() > most {
             return None;
         }

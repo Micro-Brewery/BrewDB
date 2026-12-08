@@ -10,7 +10,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
-use brew_physical_planner::{DataSourceScan, PhysicalOperator, PhysicalPlan};
+use brew_physical_planner::{PhysicalOperator, PhysicalPlan, TableScan};
 use brew_pipeline::{
     DataSourceAdapter, ExecutableOperator, ExecutableSink, ExecutableSource, MetaPipeline,
     PipelineBuilder, PipelineKey,
@@ -44,7 +44,7 @@ pub trait VectorizedOperatorLowerer: Debug + Send + Sync {
     fn try_lower(&self, operator: &dyn PhysicalOperator) -> Result<Option<LoweredStage>>;
 }
 
-/// Built-in lowerer translating [`DataSourceScan`] directly into [`DataSourceAdapter`].
+/// Built-in lowerer translating [`TableScan`] backed by a [`DataSource`] directly into [`DataSourceAdapter`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ScanLowerer;
 
@@ -54,10 +54,13 @@ impl VectorizedOperatorLowerer for ScanLowerer {
     }
 
     fn try_lower(&self, operator: &dyn PhysicalOperator) -> Result<Option<LoweredStage>> {
-        let Some(scan) = operator.downcast_ref::<DataSourceScan>() else {
+        let Some(scan) = operator.downcast_ref::<TableScan>() else {
             return Ok(None);
         };
-        Ok(Some(LoweredStage::Source(Arc::new(DataSourceAdapter::new(scan.source().clone())))))
+        let Some(source) = scan.data_source() else {
+            return Ok(None);
+        };
+        Ok(Some(LoweredStage::Source(Arc::new(DataSourceAdapter::new(Arc::clone(source))))))
     }
 }
 
@@ -176,9 +179,9 @@ mod tests {
     use std::sync::Mutex;
 
     use brew_common::{Cancel, Field, LogicalType, Memory, Value};
-    use brew_expr::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
+    use brew_storage::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
     use brew_expr::ExprArena;
-    use brew_physical_planner::{DataSourceScan, Operator, PhysicalPlan};
+    use brew_physical_planner::{Operator, PhysicalPlan, TableScan};
     use brew_pipeline::meta::GlobalSinkState;
     use brew_pipeline::{ExecutionContext, LocalSinkState, PipelineExecutor, SinkStatus};
     use brew_vector::{Chunk, Vector};
@@ -299,10 +302,10 @@ mod tests {
         .expect("vector");
         let chunk = Chunk::new(vec![vec]).expect("chunk");
         let source = Arc::new(StaticSource { schema, chunks: vec![chunk] });
-        let scan = Arc::new(DataSourceScan::new(source, 0).expect("scan"));
+        let scan = Arc::new(TableScan::from_data_source(source, 0).expect("scan"));
         let plan = PhysicalPlan::new(vec![Operator { logical: 0, node: scan }], &ExprArena::default())
             .expect("valid physical plan");
-        assert!(plan.explain().contains("DataSourceScan (static)"));
+        assert!(plan.explain().contains("Scan (static)"));
 
         let out = Arc::new(Mutex::new(Vec::new()));
         let sink: Arc<dyn ExecutableSink> = Arc::new(CollectSink { out: out.clone() });

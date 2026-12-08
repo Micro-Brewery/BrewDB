@@ -53,8 +53,13 @@ impl Shared {
     pub(crate) fn function_view(&self) -> brew_expr::function::FunctionView {
         self.inner.functions.lock().unwrap_or_else(PoisonError::into_inner).view()
     }
-    pub(crate) fn table_function_view(&self) -> brew_expr::table_function::TableFunctionView {
+    pub(crate) fn table_function_view(&self) -> brew_storage::table_function::TableFunctionView {
         self.inner.table_functions.snapshot()
+    }
+    pub(crate) fn replacement_scans(
+        &self,
+    ) -> Vec<Arc<dyn brew_storage::table_function::ReplacementScan>> {
+        self.inner.replacement_scans.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
     pub(crate) fn bind_sql_statement(
         &self,
@@ -65,7 +70,8 @@ impl Shared {
     ) -> Result<brew_logical_planner::bind::Bound> {
         let host = brew_logical_planner::bind::DefaultBinderHost::new(catalog, session)
             .with_functions(self.function_view())
-            .with_table_functions(self.table_function_view());
+            .with_table_functions(self.table_function_view())
+            .with_replacement_scans(self.replacement_scans());
         brew_logical_planner::bind::StatementBinder::new(&host).bind_statement(stmt, parameters)
     }
     pub(crate) fn bind_sql_statement_outlined(
@@ -75,14 +81,12 @@ impl Shared {
         parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
     ) -> Result<brew_logical_planner::bind::Bound> {
-        brew_logical_planner::bind::bind_sql_statement_functions(
-            stmt,
-            catalog,
-            parameters,
-            session,
-            self.function_view(),
-            true,
-        )
+        let host = brew_logical_planner::bind::DefaultBinderHost::new(catalog, session)
+            .with_functions(self.function_view())
+            .with_table_functions(self.table_function_view())
+            .with_replacement_scans(self.replacement_scans())
+            .with_outlined(true);
+        brew_logical_planner::bind::StatementBinder::new(&host).bind_statement(stmt, parameters)
     }
 
     /// A handle on a new database, speaking for its first connection.
@@ -105,7 +109,8 @@ impl Shared {
 #[derive(Debug)]
 pub(crate) struct Inner {
     pub(crate) functions: Mutex<brew_expr::function::FunctionRegistry>,
-    pub(crate) table_functions: brew_expr::table_function::TableFunctionRegistry,
+    pub(crate) table_functions: brew_storage::table_function::TableFunctionRegistry,
+    pub(crate) replacement_scans: Mutex<Vec<Arc<dyn brew_storage::table_function::ReplacementScan>>>,
     #[allow(dead_code)]
     pub(crate) copy_formats: brew_formats::CopyFormatRegistry,
     /// What every statement reads, under a lock whose readers write no line another thread does,
@@ -270,15 +275,29 @@ impl Database {
     /// Register a table function (including any declared aliases) on this database instance.
     pub fn register_table_function(
         &self,
-        function: Arc<dyn brew_expr::table_function::TableFunction>,
+        function: Arc<dyn brew_storage::table_function::TableFunction>,
     ) {
         self.shared.inner.table_functions.register(function);
         self.shared.inner.settings_revision.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Register a replacement-scan hook invoked for unresolved single-part table names.
+    pub fn register_replacement_scan(
+        &self,
+        hook: Arc<dyn brew_storage::table_function::ReplacementScan>,
+    ) {
+        self.shared
+            .inner
+            .replacement_scans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(hook);
+        self.shared.inner.settings_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Capture an immutable, lock-free snapshot of all registered table functions.
     #[must_use]
-    pub fn table_functions(&self) -> brew_expr::table_function::TableFunctionView {
+    pub fn table_functions(&self) -> brew_storage::table_function::TableFunctionView {
         self.shared.table_function_view()
     }
 
@@ -297,6 +316,7 @@ impl Database {
     /// If the compiled-in default function set contains conflicting definitions.
     #[must_use]
     pub fn with_config(config: Config) -> Self {
+        crate::ensure_runtime_registered();
         let memory = Memory::new(config.memory_limit());
         let pool = runtime(&config);
         let writable = !config.read_only();
@@ -308,6 +328,7 @@ impl Database {
         let inner = Inner {
             functions: Mutex::new(functions),
             table_functions,
+            replacement_scans: Mutex::default(),
             copy_formats,
             catalog: ReadMostly::new(Catalog::new()),
             writer: Mutex::default(),
@@ -392,6 +413,7 @@ impl Database {
     ///
     /// When the file exists and is not a native database this build can read.
     pub fn open_with(path: &str, config: Config) -> Result<Self> {
+        crate::ensure_runtime_registered();
         if path.is_empty() || path == MEMORY {
             return Ok(Self::with_config(config));
         }
@@ -410,6 +432,7 @@ impl Database {
         let inner = Inner {
             functions: Mutex::new(functions),
             table_functions,
+            replacement_scans: Mutex::default(),
             copy_formats,
             catalog: ReadMostly::new(catalog),
             writer: Mutex::default(),
@@ -596,13 +619,6 @@ mod tests {
     use brew_io::{Crash, Filesystem, Op, OpenMode, SimFilesystem};
 
     use super::Database;
-    use crate::adapters::native_query::{
-        NativeExtremaValues, native_extrema_shape, native_nonzero_shape,
-        native_simple_average_statement, native_simple_distinct_statement,
-        native_simple_extrema_statement, native_simple_nonzero_statement,
-        native_simple_three_statement, native_single_average_shape, native_single_distinct_shape,
-        native_three_aggregate_shape,
-    };
     use crate::adapters::persistence::publish;
 
     #[test]
@@ -727,545 +743,6 @@ mod tests {
         let result = database.query("SELECT count(*), sum(id) FROM t").expect("reads");
         assert_eq!(result.value_at(0, 0), Value::BigInt(400));
         assert_eq!(result.value_at(0, 1), Value::HugeInt(4 * 4950 + 100 * 6000));
-    }
-
-    #[test]
-    fn grouped_counts_read_rows_instead_of_returning_a_saved_frequency_list() {
-        let path =
-            std::env::temp_dir().join(format!("brew-grouped-rows-{}.rdb", std::process::id()));
-        let name = path.to_str().unwrap();
-        let database = Database::open(name).unwrap();
-        database.execute("CREATE TABLE events (source_id SMALLINT)").unwrap();
-        database.execute("INSERT INTO events VALUES (2), (2), (3), (0), (NULL)").unwrap();
-        database.execute("CREATE TABLE wide_events (source_id BIGINT)").unwrap();
-        database
-            .execute("INSERT INTO wide_events VALUES (-10000), (-10000), (10000), (0), (NULL)")
-            .unwrap();
-        drop(database);
-
-        let sql = "SELECT source_id, COUNT(*) FROM events WHERE source_id <> 0 GROUP BY source_id ORDER BY COUNT(*) DESC";
-        assert!(Database::query_native_once(name, sql).unwrap().is_none());
-        assert_eq!(
-            Database::query_native_group_count_once(name, sql).unwrap(),
-            Some(vec![(2, 2), (3, 1)])
-        );
-        assert_eq!(
-            Database::query_native_group_count_once(
-                name,
-                "SELECT source_id, COUNT(*) FROM wide_events WHERE source_id <> 0 GROUP BY source_id ORDER BY COUNT(*) DESC"
-            )
-            .unwrap(),
-            Some(vec![(-10000, 2), (10000, 1)])
-        );
-        assert!(
-            Database::query_native_group_count_once(name, "SELECT COUNT(*) FROM events")
-                .unwrap()
-                .is_none()
-        );
-        for changed_sql in [
-            "SELECT source_id, COUNT(*) FROM events WHERE source_id <> 1 GROUP BY source_id ORDER BY COUNT(*) DESC",
-            "SELECT source_id, COUNT(*) FROM events WHERE source_id <> 0 GROUP BY source_id ORDER BY source_id DESC",
-            "SELECT source_id, COUNT(*) FROM events WHERE source_id <> 0 GROUP BY source_id ORDER BY COUNT(*) DESC LIMIT 1",
-        ] {
-            assert!(Database::query_native_group_count_once(name, changed_sql).unwrap().is_none());
-        }
-        let database = Database::open(name).unwrap();
-        let rows = database.query(sql).unwrap().rows().collect::<Vec<_>>();
-        assert_eq!(
-            rows,
-            vec![
-                vec![Value::SmallInt(2), Value::BigInt(2)],
-                vec![Value::SmallInt(3), Value::BigInt(1)]
-            ]
-        );
-        drop(database);
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn covering_projection_runs_grouped_distinct_from_bound_columns() {
-        let path = std::env::temp_dir()
-            .join(format!("brew-covering-distinct-plan-{}.rdb", std::process::id()));
-        let name = path.to_str().unwrap();
-        let database = Database::open(name).unwrap();
-        database
-            .execute("CREATE TABLE events (person BIGINT NOT NULL, zone INTEGER NOT NULL)")
-            .unwrap();
-        database
-            .execute(
-                "INSERT INTO events VALUES (9, 7), (2, 1), (9, 7), (2, 2), \
-                 (2, 2), (5, 1), (9, 1), (7, 2)",
-            )
-            .unwrap();
-        drop(database);
-        brew_storage_native::build_run_projection(name, "events", "person", "zone").unwrap();
-
-        let database = Database::open(name).unwrap();
-        let plain = "SELECT zone, COUNT(DISTINCT person) FROM events GROUP BY zone ORDER BY zone";
-        let result = database.query(plain).unwrap();
-        assert_eq!(
-            result.rows().collect::<Vec<_>>(),
-            vec![
-                vec![Value::Integer(1), Value::BigInt(3)],
-                vec![Value::Integer(2), Value::BigInt(2)],
-                vec![Value::Integer(7), Value::BigInt(1)],
-            ]
-        );
-        assert!(
-            result.metrics().unwrap().operators.iter().any(|operator| {
-                operator.detail.as_deref() == Some("covering grouped distinct")
-            })
-        );
-        let ranked = database
-            .query("SELECT zone AS z, COUNT(DISTINCT person) AS n FROM events GROUP BY zone ORDER BY n DESC LIMIT 2")
-            .unwrap();
-        assert_eq!(
-            ranked.rows().collect::<Vec<_>>(),
-            vec![
-                vec![Value::Integer(1), Value::BigInt(3)],
-                vec![Value::Integer(2), Value::BigInt(2)],
-            ]
-        );
-        assert!(
-            ranked.metrics().unwrap().operators.iter().any(|operator| {
-                operator.detail.as_deref() == Some("covering grouped distinct")
-            })
-        );
-        // The projection keeps every row in another order, so it is an index rather than a kept
-        // answer and turning the stored answers off leaves it in use.
-        database.execute("SET stored_answers = false").unwrap();
-        let read = database.query(plain).unwrap();
-        assert_eq!(read.rows().collect::<Vec<_>>(), result.rows().collect::<Vec<_>>());
-        assert!(
-            read.metrics().unwrap().operators.iter().any(|operator| {
-                operator.detail.as_deref() == Some("covering grouped distinct")
-            })
-        );
-        database.execute("RESET stored_answers").unwrap();
-        let filtered = database
-            .query("SELECT zone, COUNT(DISTINCT person) FROM events WHERE zone > 0 GROUP BY zone ORDER BY zone")
-            .unwrap();
-        assert_eq!(filtered.rows().collect::<Vec<_>>(), result.rows().collect::<Vec<_>>());
-        assert!(
-            !filtered.metrics().unwrap().operators.iter().any(|operator| {
-                operator.detail.as_deref() == Some("covering grouped distinct")
-            })
-        );
-        database.execute("INSERT INTO events VALUES (3, 1)").unwrap();
-        let stale = database.query(plain).unwrap();
-        assert_eq!(stale.rows().next().unwrap(), vec![Value::Integer(1), Value::BigInt(4)]);
-        assert!(
-            !stale.metrics().unwrap().operators.iter().any(|operator| {
-                operator.detail.as_deref() == Some("covering grouped distinct")
-            })
-        );
-        drop(database);
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn cold_extrema_shape_accepts_only_direct_bounds() {
-        let parsed =
-            brew_parser_duckdb::parse_ast("SELECT MIN(EventDate), MAX(EventDate) FROM hits").unwrap();
-        assert_eq!(
-            native_extrema_shape(&parsed),
-            Some(("hits", "EventDate", ["min(EventDate)".into(), "max(EventDate)".into()]))
-        );
-        for sql in [
-            "SELECT MIN(EventDate), MAX(EventDate) FROM hits WHERE EventDate > 0",
-            "SELECT MIN(EventDate), MAX(EventDate) FROM hits LIMIT 1",
-            "SELECT MIN(EventDate + 1), MAX(EventDate) FROM hits",
-            "SELECT MIN(EventDate), MAX(OtherDate) FROM hits",
-            "SELECT MIN(DISTINCT EventDate), MAX(EventDate) FROM hits",
-        ] {
-            let parsed = brew_parser_duckdb::parse_ast(sql).unwrap();
-            assert_eq!(native_extrema_shape(&parsed), None, "{sql}");
-        }
-    }
-
-    #[test]
-    fn simple_extrema_statement_rejects_other_sql() {
-        assert_eq!(
-            native_simple_extrema_statement(" SELECT MIN(EventDate), MAX(EventDate) FROM hits; "),
-            Some(("hits", "EventDate"))
-        );
-        for sql in [
-            "SELECT MIN(EventDate), MAX(EventDate) FROM hits WHERE EventDate > 0",
-            "SELECT MIN(EventDate), MAX(OtherDate) FROM hits",
-            "SELECT MIN(EventDate + 1), MAX(EventDate) FROM hits",
-            "SELECT MIN(EventDate), MAX(EventDate) FROM hits; SELECT 1",
-            "SELECT MIN(EventDate), MAX(EventDate) FROM hits GROUP BY RegionID",
-        ] {
-            assert_eq!(native_simple_extrema_statement(sql), None, "{sql}");
-        }
-    }
-
-    #[test]
-    fn cold_extrema_matches_regular_execution_for_dates_and_nulls() {
-        let path = std::env::temp_dir().join(format!("brew-q7-{}.rdb", std::process::id()));
-        let name = path.to_str().unwrap();
-        let database = Database::open(name).unwrap();
-        database.execute("CREATE TABLE hits (EventDate DATE)").unwrap();
-        database
-            .execute("INSERT INTO hits VALUES (DATE '2013-07-31'), (NULL), (DATE '2013-07-02')")
-            .unwrap();
-        database.execute("CREATE TABLE small_hits (EventDate USMALLINT)").unwrap();
-        database.execute("INSERT INTO small_hits VALUES (15917), (15888), (NULL)").unwrap();
-        database.execute("CREATE TABLE empty_hits (EventDate DATE)").unwrap();
-        database.execute("CREATE TABLE null_hits (EventDate DATE)").unwrap();
-        database.execute("INSERT INTO null_hits VALUES (NULL)").unwrap();
-        let cases = [
-            "SELECT MIN(EventDate), MAX(EventDate) FROM hits",
-            "SELECT MIN(EventDate), MAX(EventDate) FROM small_hits",
-            "SELECT MIN(EventDate), MAX(EventDate) FROM empty_hits",
-            "SELECT MIN(EventDate), MAX(EventDate) FROM null_hits",
-        ];
-        let expected = cases.map(|sql| database.query(sql).unwrap().rows().collect::<Vec<_>>());
-        drop(database);
-        for (sql, expected) in cases.into_iter().zip(expected) {
-            let actual = Database::query_native_once(name, sql).unwrap().unwrap();
-            assert_eq!(actual.rows().collect::<Vec<_>>(), expected, "{sql}");
-        }
-        assert_eq!(
-            Database::query_native_extrema_values_once(
-                name,
-                "SELECT MIN(EventDate), MAX(EventDate) FROM hits"
-            )
-            .unwrap(),
-            Some(NativeExtremaValues::Date { low: 15888, high: 15917 })
-        );
-        assert_eq!(
-            Database::query_native_extrema_values_once(
-                name,
-                "SELECT MIN(EventDate), MAX(EventDate) FROM small_hits"
-            )
-            .unwrap(),
-            Some(NativeExtremaValues::Integer { low: 15888, high: 15917 })
-        );
-        for table in ["empty_hits", "null_hits"] {
-            let sql = format!("SELECT MIN(EventDate), MAX(EventDate) FROM {table}");
-            assert_eq!(Database::query_native_extrema_values_once(name, &sql).unwrap(), None);
-        }
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn cold_distinct_shape_accepts_only_a_direct_count() {
-        let parsed = brew_parser_duckdb::parse_ast("SELECT COUNT(DISTINCT UserID) FROM hits").unwrap();
-        assert_eq!(
-            native_single_distinct_shape(&parsed),
-            Some(("hits", "UserID", "count(DISTINCT UserID)".into()))
-        );
-        for sql in [
-            "SELECT COUNT(DISTINCT UserID) FROM hits WHERE UserID > 0",
-            "SELECT COUNT(DISTINCT UserID + 1) FROM hits",
-            "SELECT COUNT(UserID) FROM hits",
-            "SELECT COUNT(DISTINCT UserID) FROM hits LIMIT 1",
-            "SELECT COUNT(DISTINCT UserID) FROM hits GROUP BY RegionID",
-        ] {
-            let parsed = brew_parser_duckdb::parse_ast(sql).unwrap();
-            assert_eq!(native_single_distinct_shape(&parsed), None, "{sql}");
-        }
-    }
-
-    #[test]
-    fn simple_distinct_statement_rejects_other_sql() {
-        assert_eq!(
-            native_simple_distinct_statement(" SELECT COUNT(DISTINCT UserID) FROM hits; "),
-            Some(("hits", "UserID"))
-        );
-        for sql in [
-            "SELECT COUNT(DISTINCT UserID) FROM hits WHERE UserID > 0",
-            "SELECT COUNT(DISTINCT UserID + 1) FROM hits",
-            "SELECT COUNT(UserID) FROM hits",
-            "SELECT COUNT(DISTINCT UserID) FROM hits; SELECT 1",
-            "SELECT COUNT(DISTINCT UserID) FROM hits GROUP BY RegionID",
-            "SELECT COUNT(DISTINCT UserID) FROM hits; ;",
-        ] {
-            assert_eq!(native_simple_distinct_statement(sql), None, "{sql}");
-        }
-    }
-
-    #[test]
-    fn cold_distinct_matches_regular_execution_with_nulls() {
-        let path = std::env::temp_dir().join(format!("brew-q5-{}.rdb", std::process::id()));
-        let name = path.to_str().unwrap();
-        let database = Database::open(name).unwrap();
-        database.execute("CREATE TABLE hits (UserID BIGINT)").unwrap();
-        database.execute("INSERT INTO hits VALUES (1), (2), (1), (NULL)").unwrap();
-        database.execute("CREATE TABLE empty_hits (UserID BIGINT)").unwrap();
-        database.execute("CREATE TABLE null_hits (UserID BIGINT)").unwrap();
-        database.execute("INSERT INTO null_hits VALUES (NULL)").unwrap();
-        let cases = [
-            "SELECT COUNT(DISTINCT UserID) FROM hits",
-            "SELECT COUNT(DISTINCT UserID) FROM empty_hits",
-            "SELECT COUNT(DISTINCT UserID) FROM null_hits",
-        ];
-        let expected = cases.map(|sql| database.query(sql).unwrap().rows().collect::<Vec<_>>());
-        drop(database);
-        for (sql, expected) in cases.into_iter().zip(expected) {
-            let actual = Database::query_native_once(name, sql).unwrap().unwrap();
-            assert_eq!(actual.rows().collect::<Vec<_>>(), expected, "{sql}");
-        }
-        assert_eq!(
-            Database::query_native_distinct_value_once(
-                name,
-                "SELECT COUNT(DISTINCT UserID) FROM hits"
-            )
-            .unwrap(),
-            Some(2)
-        );
-        for sql in [
-            "SELECT COUNT(DISTINCT UserID) FROM empty_hits",
-            "SELECT COUNT(DISTINCT UserID) FROM null_hits",
-        ] {
-            assert_eq!(Database::query_native_distinct_value_once(name, sql).unwrap(), Some(0));
-        }
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn cold_average_shape_accepts_only_a_direct_aggregate() {
-        let parsed = brew_parser_duckdb::parse_ast("SELECT AVG(UserID) FROM hits").unwrap();
-        assert_eq!(
-            native_single_average_shape(&parsed),
-            Some(("hits", "UserID", "avg(UserID)".into()))
-        );
-        let aliased = brew_parser_duckdb::parse_ast("SELECT AVG(UserID) AS mean_user FROM hits").unwrap();
-        assert_eq!(
-            native_single_average_shape(&aliased),
-            Some(("hits", "UserID", "mean_user".into()))
-        );
-        for sql in [
-            "SELECT AVG(UserID) FROM hits WHERE UserID > 0",
-            "SELECT AVG(DISTINCT UserID) FROM hits",
-            "SELECT AVG(UserID + 1) FROM hits",
-            "SELECT AVG(UserID) FROM hits LIMIT 1",
-            "SELECT AVG(UserID) FROM hits GROUP BY RegionID",
-        ] {
-            let parsed = brew_parser_duckdb::parse_ast(sql).unwrap();
-            assert_eq!(native_single_average_shape(&parsed), None, "{sql}");
-        }
-    }
-
-    #[test]
-    fn simple_average_statement_rejects_other_sql() {
-        assert_eq!(
-            native_simple_average_statement(" SELECT AVG(UserID) FROM hits; "),
-            Some(("hits", "UserID"))
-        );
-        for sql in [
-            "SELECT AVG(UserID) FROM hits WHERE UserID > 0",
-            "SELECT AVG(DISTINCT UserID) FROM hits",
-            "SELECT AVG(UserID + 1) FROM hits",
-            "SELECT AVG(UserID) FROM hits; SELECT 1",
-            "SELECT AVG(UserID) FROM hits GROUP BY RegionID",
-            "SELECT AVG(UserID) FROM hits -- comment",
-            "SELECT AVG(UserID) FROM hits; ;",
-        ] {
-            assert_eq!(native_simple_average_statement(sql), None, "{sql}");
-        }
-    }
-
-    #[test]
-    fn cold_average_matches_regular_execution_for_bigints_and_nulls() {
-        let path = std::env::temp_dir().join(format!("brew-q4-{}.rdb", std::process::id()));
-        let name = path.to_str().unwrap();
-        let database = Database::open(name).unwrap();
-        database.execute("CREATE TABLE hits (UserID BIGINT)").unwrap();
-        database
-            .execute("INSERT INTO hits VALUES (2414420660257356000), (2534231104689841000), (NULL)")
-            .unwrap();
-        database.execute("CREATE TABLE empty_hits (UserID BIGINT)").unwrap();
-        database.execute("CREATE TABLE null_hits (UserID BIGINT)").unwrap();
-        database.execute("INSERT INTO null_hits VALUES (NULL)").unwrap();
-        let cases = [
-            "SELECT AVG(UserID) FROM hits",
-            "SELECT AVG(UserID) FROM empty_hits",
-            "SELECT AVG(UserID) FROM null_hits",
-        ];
-        let expected = cases.map(|sql| database.query(sql).unwrap().rows().collect::<Vec<_>>());
-        drop(database);
-        for (sql, expected) in cases.into_iter().zip(expected) {
-            let actual = Database::query_native_once(name, sql).unwrap().unwrap();
-            assert_eq!(actual.rows().collect::<Vec<_>>(), expected, "{sql}");
-        }
-        assert_eq!(
-            Database::query_native_average_value_once(name, "SELECT AVG(UserID) FROM hits")
-                .unwrap(),
-            Some((2414420660257356000_i128 + 2534231104689841000_i128) as f64 / 2.0)
-        );
-        for sql in ["SELECT AVG(UserID) FROM empty_hits", "SELECT AVG(UserID) FROM null_hits"] {
-            assert_eq!(Database::query_native_average_value_once(name, sql).unwrap(), None);
-        }
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn cold_three_aggregate_shape_accepts_only_the_certified_query() {
-        let parsed = brew_parser_duckdb::parse_ast(
-            "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits",
-        )
-        .unwrap();
-        assert_eq!(
-            native_three_aggregate_shape(&parsed),
-            Some((
-                "hits",
-                "AdvEngineID",
-                "ResolutionWidth",
-                ["sum(AdvEngineID)".into(), "count_star()".into(), "avg(ResolutionWidth)".into()]
-            ))
-        );
-        for sql in [
-            "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits WHERE AdvEngineID > 0",
-            "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits LIMIT 1",
-            "SELECT SUM(DISTINCT AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits",
-            "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits GROUP BY RegionID",
-        ] {
-            let parsed = brew_parser_duckdb::parse_ast(sql).unwrap();
-            assert_eq!(native_three_aggregate_shape(&parsed), None, "{sql}");
-        }
-    }
-
-    #[test]
-    fn simple_three_statement_uses_requested_columns_and_rejects_other_clauses() {
-        assert_eq!(
-            native_simple_three_statement(
-                " SELECT SUM(Points), COUNT(*), AVG(Width) FROM measurements; "
-            ),
-            Some(("measurements", "Points", "Width"))
-        );
-        for sql in [
-            "SELECT SUM(Points), COUNT(*), AVG(Width) FROM measurements WHERE Points > 0",
-            "SELECT SUM(DISTINCT Points), COUNT(*), AVG(Width) FROM measurements",
-            "SELECT SUM(Points), COUNT(*), AVG(Width) FROM measurements GROUP BY Width",
-            "SELECT SUM(Points), COUNT(*), AVG(Width) FROM measurements LIMIT 1",
-            "SELECT SUM(Points), COUNT(*), AVG(Width) FROM measurements; SELECT 1",
-            "SELECT SUM(Points), COUNT(*), AVG(Width + 1) FROM measurements",
-            "SELECT SUM(select), COUNT(*), AVG(Width) FROM measurements",
-            "SELECT SUM(Points), COUNT(*), AVG(Width) FROM from",
-        ] {
-            assert_eq!(native_simple_three_statement(sql), None, "{sql}");
-        }
-    }
-
-    #[test]
-    fn cold_three_aggregate_answers_from_native_catalog() {
-        let path = std::env::temp_dir().join(format!("brew-q3-{}.rdb", std::process::id()));
-        let name = path.to_str().unwrap();
-        let database = Database::open(name).unwrap();
-        database
-            .execute("CREATE TABLE hits (AdvEngineID SMALLINT, ResolutionWidth SMALLINT)")
-            .unwrap();
-        database.execute("INSERT INTO hits VALUES (1, 100), (NULL, 200), (3, NULL)").unwrap();
-        database
-            .execute("CREATE TABLE empty_hits (AdvEngineID SMALLINT, ResolutionWidth SMALLINT)")
-            .unwrap();
-        database
-            .execute("CREATE TABLE null_hits (AdvEngineID SMALLINT, ResolutionWidth SMALLINT)")
-            .unwrap();
-        database.execute("INSERT INTO null_hits VALUES (NULL, NULL)").unwrap();
-        database.execute("CREATE TABLE measurements (Points SMALLINT, Width SMALLINT)").unwrap();
-        database.execute("INSERT INTO measurements VALUES (2, 10), (5, 20)").unwrap();
-        drop(database);
-        let result = Database::query_native_once(
-            name,
-            "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits",
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            result.rows().collect::<Vec<_>>(),
-            vec![vec![Value::HugeInt(4), Value::BigInt(3), Value::Double(150.0)]]
-        );
-        assert_eq!(
-            Database::query_native_three_values_once(
-                name,
-                "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits",
-            )
-            .unwrap(),
-            Some((4, 3, 150.0))
-        );
-        assert_eq!(
-            Database::query_native_three_values_once(
-                name,
-                "SELECT SUM(Points), COUNT(*), AVG(Width) FROM measurements",
-            )
-            .unwrap(),
-            Some((7, 2, 15.0))
-        );
-        assert_eq!(
-            Database::query_native_three_values_once(
-                name,
-                "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits; SELECT 1",
-            )
-            .unwrap(),
-            None
-        );
-        for (table, count) in [("empty_hits", 0), ("null_hits", 1)] {
-            let sql =
-                format!("SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM {table}");
-            let result = Database::query_native_once(name, &sql).unwrap().unwrap();
-            assert_eq!(
-                result.rows().collect::<Vec<_>>(),
-                vec![vec![Value::Null, Value::BigInt(count), Value::Null]]
-            );
-        }
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn cold_count_shape_accepts_only_the_certified_query() {
-        let parsed = brew_parser_duckdb::parse_ast("SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0")
-            .expect("query parses");
-        assert_eq!(native_nonzero_shape(&parsed), Some(("hits", "AdvEngineID", "count_star()")));
-        for sql in [
-            "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 1",
-            "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0 LIMIT 1",
-            "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0 AND RegionID = 1",
-            "SELECT COUNT(DISTINCT AdvEngineID) FROM hits WHERE AdvEngineID <> 0",
-        ] {
-            let parsed = brew_parser_duckdb::parse_ast(sql).expect("query parses");
-            assert_eq!(native_nonzero_shape(&parsed), None, "{sql}");
-        }
-    }
-
-    #[test]
-    fn cold_nonzero_csv_count_uses_column_statistics() {
-        let path = std::env::temp_dir().join(format!("brew-q2-csv-{}.rdb", std::process::id()));
-        let name = path.to_str().unwrap();
-        let database = Database::open(name).unwrap();
-        database.execute("CREATE TABLE hits (AdvEngineID SMALLINT)").unwrap();
-        database.execute("INSERT INTO hits VALUES (0), (0), (NULL), (2), (-3)").unwrap();
-        database.execute("CREATE TABLE events (engine INTEGER)").unwrap();
-        database.execute("INSERT INTO events VALUES (0), (8), (NULL)").unwrap();
-        drop(database);
-        let sql = "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0";
-        assert_eq!(Database::query_native_nonzero_value_once(name, sql).unwrap(), Some(2));
-        assert_eq!(
-            Database::query_native_nonzero_value_once(
-                name,
-                "select count(*) from events where engine <> 0;"
-            )
-            .unwrap(),
-            Some(1)
-        );
-        assert_eq!(
-            Database::query_native_nonzero_value_once(
-                name,
-                "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 1"
-            )
-            .unwrap(),
-            None
-        );
-        for sql in [
-            "SELECT COUNT(*) FROM select WHERE AdvEngineID <> 0",
-            "SELECT COUNT(*) FROM hits WHERE select <> 0",
-        ] {
-            assert_eq!(native_simple_nonzero_statement(sql), None);
-            assert_eq!(Database::query_native_nonzero_value_once(name, sql).unwrap(), None);
-        }
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1471,7 +948,7 @@ mod tests {
     fn catalog_snapshot_manager_exposes_memory_and_native_table_storage() {
         use brew_catalog::entry::EntryKind;
         use brew_common::Value;
-        use brew_expr::datasource::{ScanHints, ScanRequest, SourceStatus};
+        use brew_storage::datasource::{ScanHints, ScanRequest, SourceStatus};
         use brew_storage::engine::{ExactAggregateOp, TxnContext, TxnId};
         use brew_vector::Chunk;
 

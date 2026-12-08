@@ -25,7 +25,10 @@ use brew_catalog::{Catalog, Overload, Parameter, QualifiedName};
 use brew_common::{Error, LogicalType, Result, Session, Value};
 use brew_parser::NONE;
 use brew_parser::{Ast, ast, deparse, quoted};
-use brew_parser_duckdb::{Kind, parse_ast_with_case, tokenize};
+use brew_parser::dialect::LexKind as Kind;
+use crate::bind::host::{
+    parse_sql as parse_ast, parse_sql_with_case as parse_ast_with_case, tokenize_sql as tokenize,
+};
 use crate::plan::{ExprRef, NodeRef};
 
 use brew_functions::{FunctionKind, kind_of};
@@ -913,7 +916,7 @@ pub(crate) fn statement(
 ///
 /// If the statement is not one `CREATE MACRO`.
 pub fn kept_macro(sql: &str, database: &str, aggregating: &[bool]) -> Result<brew_catalog::Macro> {
-    let parsed = brew_parser_duckdb::parse_ast(sql)?;
+    let parsed = parse_ast(sql)?;
     let Some(&ast::Statement::Macro(index)) = parsed.statements.first() else {
         return Err(Error::internal(format!("a kept macro that is not one: {sql}")));
     };

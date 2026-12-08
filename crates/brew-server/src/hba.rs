@@ -22,7 +22,7 @@ use std::ffi::CStr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 
-use brew_functions::regex::Regex;
+use brew::functions::regex::Regex;
 
 use crate::roles::Catalog;
 use crate::tls::os_text;

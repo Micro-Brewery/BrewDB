@@ -34,6 +34,10 @@ impl Dummy {
 }
 
 impl PhysicalOperator for Dummy {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_dummy(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Source
     }

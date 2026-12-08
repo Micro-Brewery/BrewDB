@@ -66,14 +66,10 @@ use crate::plan::{
 
 use crate::optimizer::tables::TableSet;
 
-/// The functions that can answer something other than null when an argument of theirs is null.
+/// Core SQL functions that can answer something other than null when an argument is null.
 ///
-/// Everything else is taken to answer null, which is what DuckDB's scalar functions do unless they
-/// ask not to. The list is short because brew has few functions, and the way it goes wrong is a
-/// function added here that quietly swallows a null, so a function that has an opinion about null
-/// arguments belongs in this list on the same commit that adds it. `__brew_pg_array_fill` is the
-/// `array_fill` of a PostgreSQL session, which fills an array with a null value.
-pub const TOLERANT: [&str; 4] = ["coalesce", "greatest", "least", "__brew_pg_array_fill"];
+/// Dialect-specific non-strict functions are registered in `brew_functions::is_null_tolerant`.
+pub const TOLERANT: [&str; 3] = ["coalesce", "greatest", "least"];
 
 /// What a predicate evaluates to over a row whose columns from one side are all null.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,7 +296,7 @@ fn function(plan: &Plan, name: &str, args: Slice, nulled: &TableSet) -> Known {
             _ => Known::Unknown,
         };
     }
-    if TOLERANT.contains(&name) {
+    if TOLERANT.contains(&name) || brew_functions::is_null_tolerant(name) {
         return Known::Unknown;
     }
     if parts.contains(&Known::Null) { Known::Null } else { Known::Unknown }

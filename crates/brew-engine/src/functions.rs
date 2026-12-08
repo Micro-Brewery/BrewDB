@@ -2,7 +2,7 @@
 
 use brew_common::Result;
 use brew_expr::function::FunctionRegistry;
-use brew_expr::table_function::TableFunctionRegistry;
+use brew_storage::table_function::TableFunctionRegistry;
 use brew_formats::CopyFormatRegistry;
 
 /// Assembles the default scalar, nested, aggregate, and window function registry.

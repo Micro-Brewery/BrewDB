@@ -23,18 +23,30 @@
 //!
 //! [`Columns::Parquet`]: crate::table::Columns::Parquet
 
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::csv::{Given, Reader as CsvReader, Retype};
-use crate::parquet::Reader;
-use brew_common::bounds::Zones;
+use crate::csv::dialect::{GivenExt, given_format};
+use crate::csv::{Given, Part as CsvPart, Reader as CsvReader, Retype, Split as CsvSplit};
+use crate::parquet::{MetadataTable, RawFooter, Reader, skips_with_nan};
+use brew_common::bounds::{Test, Zones};
 use brew_common::stat::Direction;
-use brew_common::{Error, Field, LogicalType, Provenance, Result, Stat, Value};
+use brew_common::{Error, Field, LogicalType, Provenance, Result, SessionTimeZone, Stat, Value};
+use brew_functions::common::cast_in_time_zone;
 use brew_functions::kernels::json::scan;
-use brew_io::glob::has_magic;
-use brew_io::{File, Filesystem, OpenMode, RealFilesystem, expand};
+use brew_io::{File, Filesystem, OpenMode, RealFilesystem};
+use brew_storage::format::{
+    CsvFileReader, CsvFileSplit, CsvPartReader, Extras, FileCompression, FormatInspector,
+    ParquetFileReader, ParquetMetadataKind,
+};
+pub use brew_storage::format::{
+    Footers, MAIN_FILE, TYPES_SET, content_files, csv_columns, csv_types, files, is_file,
+    is_pattern, union_fields,
+};
 use brew_vector::compress::{gzip, zstd};
+use brew_vector::{Chunk, Vector};
 
 /// A reader over the Parquet file at `path`, positioned before its first row group.
 ///
@@ -106,9 +118,9 @@ pub fn csv_given(options: &[(&str, Value)]) -> Result<Given> {
             ("null_padding", Value::Boolean(on)) => given.null_padding = *on,
             ("strict_mode", Value::Boolean(on)) => given.strict_mode = Some(*on),
             ("new_line", Value::Varchar(text)) => given.new_line = Some(Given::new_line(text)?),
-            ("dateformat", Value::Varchar(text)) => given.date_format = Some(Given::format(text)?),
+            ("dateformat", Value::Varchar(text)) => given.date_format = Some(given_format(text)?),
             ("timestampformat", Value::Varchar(text)) => {
-                given.timestamp_format = Some(Given::format(text)?);
+                given.timestamp_format = Some(given_format(text)?);
             }
             ("buffer_size", Value::UBigInt(size)) => {
                 if *size == 0 {
@@ -259,86 +271,6 @@ fn agree(columns: &[LogicalType], types: &[LogicalType]) -> Result<()> {
     Ok(())
 }
 
-/// The types a `types`, `dtypes` or `column_types` parameter sets, which is a struct of a type
-/// name for each column it names or a list of type names for the first columns, with `read` making
-/// a type of each name. `parameter` is the spelling the call used, which the errors repeat.
-///
-/// The binder reads the names against the catalog and writes them back out, the way it does for
-/// [`csv_columns`]. A list with a null in it is refused the way a struct with one is, where
-/// `v2.0.0-dev84237` raises an internal error (historical DuckDB report #47).
-///
-/// # Errors
-///
-/// When the value is neither a struct nor a list of strings, when an entry is not a string, and
-/// whatever `read` says about a name.
-pub fn csv_types(
-    parameter: &str,
-    value: &Value,
-    read: &mut dyn FnMut(&str) -> Result<LogicalType>,
-) -> Result<Retype> {
-    let not_a_name = || {
-        Error::binder(format!("read_csv \"{parameter}\" requires a type specification as string"))
-    };
-    match value {
-        Value::Struct(children) => {
-            let mut named = Vec::with_capacity(children.len());
-            for (name, child) in children {
-                let Value::Varchar(written) = child else { return Err(not_a_name()) };
-                named.push((name.clone(), read(written)?));
-            }
-            Ok(Retype::Named(named))
-        }
-        Value::List { element: LogicalType::Varchar, values } if !values.is_empty() => {
-            let mut types = Vec::with_capacity(values.len());
-            for child in values {
-                let Value::Varchar(written) = child else { return Err(not_a_name()) };
-                types.push(read(written)?);
-            }
-            Ok(Retype::Positional(types))
-        }
-        Value::List { .. } => Err(Error::binder(format!(
-            "read_csv \"{parameter}\" requires a list of types (varchar) as input"
-        ))),
-        _ => Err(Error::binder(format!(
-            "read_csv \"{parameter}\" requires a struct or list as input"
-        ))),
-    }
-}
-
-/// The names and the types a `columns` parameter gives, which is a struct of one type name each,
-/// with `read` making a type of each name.
-///
-/// The binder reads the names against the catalog and writes the plan's copy of the parameter back
-/// out with the types they stand for, so the executor reads them again with nothing but the parser
-/// and a type a `CREATE TYPE` made is not a name it has to know. The refusals are the pin's, in its
-/// words.
-///
-/// # Errors
-///
-/// When the value is not a struct, when it has no fields, when a field is not a string, and
-/// whatever `read` says about a name.
-pub fn csv_columns(
-    value: &Value,
-    read: &mut dyn FnMut(&str) -> Result<LogicalType>,
-) -> Result<(Vec<String>, Vec<LogicalType>)> {
-    let Value::Struct(children) = value else {
-        return Err(Error::binder("read_csv columns requires a struct as input"));
-    };
-    if children.is_empty() {
-        return Err(Error::binder("read_csv requires at least a single column as input!"));
-    }
-    let mut names = Vec::with_capacity(children.len());
-    let mut types = Vec::with_capacity(children.len());
-    for (name, child) in children {
-        let Value::Varchar(written) = child else {
-            return Err(Error::binder("read_csv requires a type specification as string"));
-        };
-        names.push(name.clone());
-        types.push(read(written)?);
-    }
-    Ok((names, types))
-}
-
 /// The types `auto_type_candidates` names, each read with `read`, in the order it names them.
 ///
 /// The sniffer tries them in its own order, which [`crate::csv::infer::ladder`] puts them in, and
@@ -432,18 +364,6 @@ pub fn json_text_with(
         .map_err(|_| Error::invalid_input(format!("File \"{path}\" is not valid UTF-8")))
 }
 
-/// The name of the setting the binder writes into a `COPY t FROM` plan to say the column types are
-/// the table's rather than the sniffer's, with the number of columns the table has as its value.
-///
-/// It is not in `read_csv`'s parameter list, so a call cannot write it, and it rides with the named
-/// parameters rather than beside them because that list is what the executor rebuilds the reader
-/// from. See [`Given::typed`] and [`Given::width`] for what it changes.
-pub const TYPES_SET: &str = "types_set";
-
-/// The name of the setting the binder writes into the plan of a read of several CSV files to say
-/// which of them the names came from, which is [`Given::main`]. Hidden the way [`TYPES_SET`] is.
-pub const MAIN_FILE: &str = "main_file";
-
 /// The strings a list parameter was given, refusing a null in the list, which DuckDB does too.
 fn strings(parameter: &str, values: &[Value]) -> Result<Vec<String>> {
     values
@@ -474,61 +394,6 @@ fn one_byte(parameter: &str, text: &str) -> Result<u8> {
     }
 }
 
-/// Whether there is a file, rather than a directory, at `path`.
-///
-/// The replacement scan asks, because a name that looks like a file and is not one is a different
-/// answer from a file this build has no reader for. A directory is not a file: DuckDB reports
-/// `SELECT * FROM 'some/directory'` as a table that does not exist, which was measured.
-#[must_use]
-pub fn is_file(path: &str) -> bool {
-    let at = Path::new(path);
-    let filesystem = RealFilesystem::new();
-    filesystem.exists(at) && !filesystem.is_dir(at)
-}
-
-/// Whether a path argument stands for a set of files rather than for one.
-///
-/// The binder asks because the two are named differently. A file gives its columns the stem of its
-/// name to answer to and a pattern gives them the whole of what was written, both measured.
-#[must_use]
-pub fn is_pattern(path: &str) -> bool {
-    has_magic(path)
-}
-
-/// The files a path argument names, which is one file, or every file a pattern matched.
-///
-/// Expanded here rather than in the executor because DuckDB expands at bind time: a pattern that
-/// matches nothing is an error before the query starts, and the schema comes from the first file, so
-/// the binder has to know which file that is.
-///
-/// # Errors
-///
-/// When nothing matched, with DuckDB's own wording, which says pattern whether or not one was
-/// written because a path that is simply missing and a pattern that matched nothing are the same
-/// answer there.
-pub fn files(pattern: &str) -> Result<Vec<String>> {
-    let found = expand(&RealFilesystem::new(), pattern)?;
-    if found.is_empty() {
-        return Err(Error::io(format!("No files found that match the pattern \"{pattern}\"")));
-    }
-    Ok(found)
-}
-
-/// The files a `read_text` or a `read_blob` pattern names, which unlike [`files`] can be none.
-///
-/// A missing path and a pattern that matches nothing read as no rows there, which is the pin's
-/// answer, and a directory named on its own is not a file to read.
-///
-/// # Errors
-///
-/// A directory on the way that cannot be read.
-pub fn content_files(pattern: &str) -> Result<Vec<String>> {
-    let filesystem = RealFilesystem::new();
-    let mut found = expand(&filesystem, pattern)?;
-    found.retain(|path| !filesystem.is_dir(Path::new(path)));
-    Ok(found)
-}
-
 /// The file at `path`, open for reading.
 fn open_file(path: &str) -> Result<Box<dyn File>> {
     let filesystem = RealFilesystem::new();
@@ -539,33 +404,6 @@ fn open_file(path: &str) -> Result<Box<dyn File>> {
         return Err(Error::io(format!("No files found that match the pattern \"{path}\"")));
     }
     filesystem.open(at, OpenMode::Read)
-}
-
-/// What the footers of the Parquet files behind one call said about them.
-///
-/// Four answers out of the one read. A Parquet footer states the schema, the row count and
-/// whatever statistics the writer kept in the same few kilobytes at the end of the file, so a
-/// binder that has read one has read all of it, and splitting them into four functions would mean
-/// four ways to open the same file.
-#[derive(Debug, Clone, Default)]
-pub struct Footers {
-    /// The columns the call produces, which are the first file's.
-    pub fields: Vec<Field>,
-    /// How many rows all of the files hold.
-    pub rows: Stat<u64>,
-    /// How many distinct values each column holds, by name, for the columns that were stated.
-    ///
-    /// A [`Stat`] and not a number, because the footer states this per row group and the question is
-    /// about the column. A file of one row group comes back exact and a file of several comes back
-    /// as a certified lower bound with the gap between the two ends of the bracket stated on it.
-    pub distincts: Vec<(String, Stat<u64>)>,
-    /// The minimum and the maximum of every column of every row group, where anything can answer.
-    ///
-    /// Behind a trait object and not a table of numbers, because the file this matters most on has
-    /// a hundred and five columns in eight thousand row groups and the bounds of it are already
-    /// parsed and already in memory on the side that read them. What the planner wants out of them
-    /// is one number, so the question travels to the bounds rather than the bounds to the question.
-    pub zones: Option<Arc<dyn Zones>>,
 }
 
 /// The columns a `read_parquet` of `paths` produces, how many rows all of them hold, and how many
@@ -688,8 +526,8 @@ pub fn parquet_outline(path: &str) -> Result<Footers> {
 /// # Errors
 ///
 /// When the file is missing, and everything [`crate::parquet::RawFooter::read`] reports.
-pub fn parquet_footer(path: &str) -> Result<crate::parquet::RawFooter> {
-    crate::parquet::RawFooter::read(open_file(path)?.as_ref(), path)
+pub fn parquet_footer(path: &str) -> Result<RawFooter> {
+    RawFooter::read(open_file(path)?.as_ref(), path)
 }
 
 /// Whether each row group's bloom filter for top level column `column` of the Parquet file at
@@ -700,7 +538,7 @@ pub fn parquet_footer(path: &str) -> Result<crate::parquet::RawFooter> {
 /// When the file is missing or cannot be read.
 pub fn parquet_bloom_excludes(
     path: &str,
-    footer: &crate::parquet::RawFooter,
+    footer: &RawFooter,
     column: usize,
     value: &Value,
 ) -> Result<Vec<bool>> {
@@ -863,32 +701,332 @@ pub fn csv_fields(paths: &[String], given: Given) -> Result<(Vec<Field>, usize)>
     Ok((fields, main))
 }
 
-/// The columns a read of `paths` with `union_by_name` produces, where `fields_of` is what one file
-/// holds.
-///
-/// Every file is asked for itself and the columns are matched by name, without regard to case, in
-/// the order they first turn up. Where two files disagree about a column's type `force` says what
-/// it becomes, which is how a `UNION BY NAME` forces two types to one and is the binder's to say. A
-/// column only some of the files have is null in the rest.
-///
-/// # Errors
-///
-/// Whatever `fields_of` reports.
-pub fn union_fields(
-    paths: &[String],
-    mut fields_of: impl FnMut(&str) -> Result<Vec<Field>>,
-    force: impl Fn(&LogicalType, &LogicalType) -> LogicalType,
-) -> Result<Vec<Field>> {
-    let mut fields: Vec<Field> = Vec::new();
-    for path in paths {
-        for field in fields_of(path)? {
-            match fields.iter_mut().find(|held| held.name.eq_ignore_ascii_case(&field.name)) {
-                Some(held) => held.ty = force(&held.ty, &field.ty),
-                None => fields.push(field),
+impl ParquetFileReader for Reader {
+    fn fields(&self) -> Vec<Field> {
+        Reader::fields(self)
+    }
+
+    fn project(&mut self, columns: &[usize]) -> Result<()> {
+        Reader::project(self, columns)
+    }
+
+    fn as_string(&mut self, mask: &[bool]) {
+        Reader::as_string(self, mask);
+    }
+
+    fn row_group_count(&self) -> usize {
+        self.metadata().row_groups.len()
+    }
+
+    fn row_group_rows(&self, group: usize) -> i64 {
+        self.metadata().row_groups.get(group).map_or(0, |rg| rg.rows)
+    }
+
+    fn skips_group(&self, group: usize, tests: &[Test], can_have_nan: bool) -> bool {
+        let metadata = self.metadata();
+        metadata
+            .row_groups
+            .get(group)
+            .is_some_and(|rg| skips_with_nan(tests, rg, &metadata.schema, can_have_nan))
+    }
+
+    fn split_groups(&self, groups: Range<usize>) -> Result<Box<dyn ParquetFileReader>> {
+        Ok(Box::new(self.split(groups)?))
+    }
+
+    fn split_rows(&self, group: usize, rows: Range<usize>) -> Result<Box<dyn ParquetFileReader>> {
+        Ok(Box::new(Reader::split_rows(self, group, rows)?))
+    }
+
+    fn next_chunk(&mut self) -> Result<Option<Chunk>> {
+        Reader::next_chunk(self)
+    }
+
+    fn rows_at(&mut self, rows: &[u64]) -> Result<Chunk> {
+        Reader::rows_at(self, rows)
+    }
+
+    fn bytes_read(&self) -> u64 {
+        Reader::bytes_read(self)
+    }
+
+    fn page_bytes(&self) -> Option<u64> {
+        Reader::page_bytes(self).ok()
+    }
+
+    fn chunk_bytes(&self) -> u64 {
+        Reader::chunk_bytes(self)
+    }
+}
+
+impl CsvPartReader for CsvPart {
+    fn next_chunk(&mut self) -> Result<Option<Chunk>> {
+        CsvPart::next_chunk(self)
+    }
+
+    fn bytes_read(&self) -> u64 {
+        CsvPart::bytes_read(self)
+    }
+}
+
+#[derive(Debug)]
+struct SharedCsvSplit(Arc<CsvSplit>);
+
+impl CsvFileSplit for SharedCsvSplit {
+    fn ranges(&self) -> usize {
+        CsvSplit::ranges(&self.0)
+    }
+
+    fn part(&self, index: usize) -> Box<dyn CsvPartReader> {
+        Box::new(self.0.part(index))
+    }
+}
+
+impl CsvFileReader for CsvReader {
+    fn fields(&self) -> Vec<Field> {
+        CsvReader::fields(self)
+    }
+
+    fn project(&mut self, columns: &[usize]) -> Result<()> {
+        CsvReader::project(self, columns)
+    }
+
+    fn retype(&mut self, types: &[LogicalType]) -> Result<()> {
+        CsvReader::retype(self, types)
+    }
+
+    fn next_chunk(&mut self) -> Result<Option<Chunk>> {
+        CsvReader::next_chunk(self)
+    }
+
+    fn bytes_read(&self) -> u64 {
+        CsvReader::bytes_read(self)
+    }
+
+    fn ranges(&self, size: u64) -> usize {
+        CsvReader::ranges(self, size)
+    }
+
+    fn into_split(self: Box<Self>, ranges: usize) -> Arc<dyn CsvFileSplit> {
+        Arc::new(SharedCsvSplit(Arc::new(CsvSplit::new(*self, ranges))))
+    }
+}
+
+fn metadata_table(kind: ParquetMetadataKind) -> MetadataTable {
+    match kind {
+        ParquetMetadataKind::Columns => MetadataTable::Columns,
+        ParquetMetadataKind::Schema => MetadataTable::Schema,
+        ParquetMetadataKind::KeyValue => MetadataTable::KeyValue,
+        ParquetMetadataKind::File => MetadataTable::File,
+        ParquetMetadataKind::Full => MetadataTable::Full,
+    }
+}
+
+fn printed_metadata_rows(
+    table: MetadataTable,
+    footer: &RawFooter,
+    path: &str,
+    time_zone: SessionTimeZone,
+) -> Result<Vec<Vec<Value>>> {
+    let fields = table.fields();
+    let mut rows = table.rows(footer, path)?;
+    for row in &mut rows {
+        for (value, field) in row.iter_mut().zip(&fields) {
+            let typed = !matches!(value, Value::Null | Value::Varchar(_));
+            if field.ty == LogicalType::Varchar && typed {
+                let held = Vector::from_values(value.logical_type(), std::slice::from_ref(value))?;
+                let cast = cast_in_time_zone(&held, &LogicalType::Varchar, false, Some(time_zone))?;
+                *value = cast.value_at(0);
             }
         }
     }
-    Ok(fields)
+    Ok(rows)
+}
+
+fn is_nested_type(ty: &LogicalType) -> bool {
+    matches!(
+        ty,
+        LogicalType::Struct(_)
+            | LogicalType::List(_)
+            | LogicalType::Array(..)
+            | LogicalType::Map(..)
+    )
+}
+
+/// Concrete [`FormatInspector`] backed by `brew-formats`' Parquet, CSV, Hive, and JSON readers.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultFormatInspector;
+
+impl FormatInspector for DefaultFormatInspector {
+    fn parquet_metadata_fields(&self, kind: ParquetMetadataKind) -> Vec<Field> {
+        metadata_table(kind).fields()
+    }
+
+    fn parquet_file_fields(&self, path: &str) -> Result<Vec<Field>> {
+        Ok(open_parquet(path)?.fields())
+    }
+
+    fn parquet_footers(&self, paths: &[String]) -> Result<Footers> {
+        parquet_footers(paths)
+    }
+
+    fn parquet_outline(&self, path: &str) -> Result<Footers> {
+        parquet_outline(path)
+    }
+
+    fn csv_given(&self, options: &[(&str, Value)]) -> Result<Given> {
+        csv_given(options)
+    }
+
+    fn csv_fields(&self, paths: &[String], given: Given) -> Result<(Vec<Field>, usize)> {
+        csv_fields(paths, given)
+    }
+
+    fn csv_file_fields(&self, path: &str, given: Given) -> Result<Vec<Field>> {
+        Ok(open_csv(path, given)?.fields())
+    }
+
+    fn csv_file_empty(&self, path: &str, given: Given) -> Result<bool> {
+        Ok(open_csv(path, given)?.empty())
+    }
+
+    fn csv_candidates(
+        &self,
+        value: &Value,
+        read: &mut dyn FnMut(&str) -> Result<LogicalType>,
+    ) -> Result<Vec<LogicalType>> {
+        csv_candidates(value, read)
+    }
+
+    fn extras(
+        &self,
+        options: &[(&str, Value)],
+        paths: &[String],
+        types: &[(String, LogicalType)],
+    ) -> Result<Extras> {
+        crate::hive::extras(options, paths, types)
+    }
+
+    fn add_extras(&self, fields: &mut Vec<Field>, extras: &Extras) -> Result<Vec<String>> {
+        crate::hive::add_extras(fields, extras)
+    }
+
+    fn json_text(&self, path: &str, compression: FileCompression) -> Result<String> {
+        let compression = match compression {
+            FileCompression::Auto => scan::Compression::Auto,
+            FileCompression::None => scan::Compression::None,
+            FileCompression::Gzip => scan::Compression::Gzip,
+            FileCompression::Zstd => scan::Compression::Zstd,
+        };
+        json_text(path, compression)
+    }
+
+    fn open_parquet_reader(&self, path: &str) -> Result<Box<dyn ParquetFileReader>> {
+        Ok(Box::new(open_parquet(path)?))
+    }
+
+    fn open_csv_reader(&self, path: &str, given: Given) -> Result<Box<dyn CsvFileReader>> {
+        Ok(Box::new(open_csv(path, given)?))
+    }
+
+    fn csv_split_size(&self) -> u64 {
+        crate::csv::split::size()
+    }
+
+    fn csv_check_agreement(
+        &self,
+        first: &str,
+        path: &str,
+        wanted: &[Field],
+        held: &[Field],
+    ) -> Result<()> {
+        let found = crate::csv::disagreements(wanted, held);
+        if !found.is_empty() {
+            return Err(crate::csv::mismatch(first, path, &found));
+        }
+        Ok(())
+    }
+
+    fn hive_partitions(&self, path: &str) -> BTreeMap<String, String> {
+        crate::hive::partitions(path)
+    }
+
+    fn hive_value(&self, key: &str, text: &str, ty: &LogicalType) -> Result<Value> {
+        crate::hive::hive_value(key, text, ty)
+    }
+
+    fn parquet_metadata_rows(
+        &self,
+        kind: ParquetMetadataKind,
+        paths: &[String],
+        time_zone: SessionTimeZone,
+    ) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
+        let table = metadata_table(kind);
+        let mut rows = Vec::new();
+        for path in paths {
+            let footer = parquet_footer(path)?;
+            if table != MetadataTable::Full {
+                rows.extend(printed_metadata_rows(table, &footer, path, time_zone)?);
+                continue;
+            }
+            let mut row = Vec::with_capacity(MetadataTable::PARTS.len());
+            for part in MetadataTable::PARTS {
+                let fields = part.fields();
+                let values = printed_metadata_rows(part, &footer, path, time_zone)?
+                    .into_iter()
+                    .map(|values| {
+                        let names = fields.iter().map(|field| field.name.clone());
+                        Value::Struct(names.zip(values).collect())
+                    })
+                    .collect();
+                row.push(Value::List { element: LogicalType::Struct(fields), values });
+            }
+            rows.push(row);
+        }
+        Ok((table.fields(), rows))
+    }
+
+    fn parquet_bloom_probe(
+        &self,
+        paths: &[String],
+        column: &str,
+        probe: &Value,
+        time_zone: SessionTimeZone,
+    ) -> Result<Vec<Vec<Value>>> {
+        let held = Vector::from_values(probe.logical_type(), std::slice::from_ref(probe))?;
+        let mut rows = Vec::new();
+        for path in paths {
+            let footer = parquet_footer(path)?;
+            let Some((at, ty, group)) = footer.probe_column(column)? else {
+                return Err(Error::invalid_input(format!("Column {column} not found in {path}")));
+            };
+            if is_nested_type(&ty)
+                && !is_nested_type(&probe.logical_type())
+                && !matches!(probe, Value::Varchar(_))
+            {
+                return Err(Error::invalid_input(format!(
+                    "Failed to cast value: Unimplemented type for cast ({} -> {ty})",
+                    probe.logical_type()
+                )));
+            }
+            let value = cast_in_time_zone(&held, &ty, false, Some(time_zone))
+                .map_err(|error| {
+                    Error::invalid_input(format!("Failed to cast value: {}", error.message()))
+                })?
+                .value_at(0);
+            let value = if group { Value::Null } else { value };
+            let excludes = parquet_bloom_excludes(path, &footer, at, &value)?;
+            for (group, excludes) in excludes.into_iter().enumerate() {
+                let group = i64::try_from(group).unwrap_or(i64::MAX);
+                rows.push(vec![
+                    Value::Varchar(path.clone()),
+                    Value::BigInt(group),
+                    Value::Boolean(excludes),
+                ]);
+            }
+        }
+        Ok(rows)
+    }
 }
 
 #[cfg(test)]

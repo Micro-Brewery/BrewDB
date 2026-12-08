@@ -48,8 +48,7 @@ use brew_functions::{
     index_fields, numeric_facts, schema_fields, sequence_fields, show_database_fields,
     show_expanded_fields, show_table_fields, table_fields, trigger_fields, type_oid, view_fields,
 };
-use brew_parser::quoted;
-use brew_parser_duckdb::{Kind, tokenize};
+use brew_common::identifier::quoted;
 use brew_logical_planner::{Plan, Slice};
 
 use crate::system::metadata::{Metadata, text};
@@ -489,22 +488,87 @@ fn constraint_row(catalog: &Catalog, table: &Table, held: Constraint) -> Vec<Val
 /// Read off the tokens of its text: a word that names a column and is not followed by a `(`,
 /// which would make it a function.
 fn check_columns(table: &Table, expression: &str) -> Vec<usize> {
-    let Ok(tokens) = tokenize(expression) else {
-        return Vec::new();
-    };
+    let bytes = expression.as_bytes();
+    let mut at = 0;
     let mut places = Vec::new();
-    for (at, token) in tokens.iter().enumerate() {
-        let word = &expression[token.start as usize..token.end as usize];
-        let word = match token.kind {
-            Kind::Identifier | Kind::Keyword => word.to_string(),
-            Kind::QuotedIdentifier => word.trim_matches('"').replace("\"\"", "\""),
-            _ => continue,
+    while at < bytes.len() {
+        let b = bytes[at];
+        if b.is_ascii_whitespace() {
+            at += 1;
+            continue;
+        }
+        // Skip SQL line comments `-- ...`
+        if b == b'-' && bytes.get(at + 1) == Some(&b'-') {
+            at += 2;
+            while at < bytes.len() && bytes[at] != b'\n' {
+                at += 1;
+            }
+            continue;
+        }
+        // Skip SQL block comments `/* ... */`
+        if b == b'/' && bytes.get(at + 1) == Some(&b'*') {
+            at += 2;
+            while at + 1 < bytes.len() && !(bytes[at] == b'*' && bytes[at + 1] == b'/') {
+                at += 1;
+            }
+            at = (at + 2).min(bytes.len());
+            continue;
+        }
+        // Skip single-quoted string literals `'...'` (with `''` escapes)
+        if b == b'\'' {
+            at += 1;
+            while at < bytes.len() {
+                if bytes[at] == b'\'' {
+                    at += 1;
+                    if bytes.get(at) == Some(&b'\'') {
+                        at += 1;
+                        continue;
+                    }
+                    break;
+                }
+                at += 1;
+            }
+            continue;
+        }
+        // Parse double-quoted identifier or bare identifier/keyword
+        let word = if b == b'"' {
+            let start = at + 1;
+            at += 1;
+            let mut decoded = String::new();
+            while at < bytes.len() {
+                if bytes[at] == b'"' {
+                    if bytes.get(at + 1) == Some(&b'"') {
+                        decoded.push('"');
+                        at += 2;
+                        continue;
+                    }
+                    at += 1;
+                    break;
+                }
+                let ch = expression[at..].chars().next().unwrap_or('\0');
+                decoded.push(ch);
+                at += ch.len_utf8();
+            }
+            let _ = start;
+            decoded
+        } else if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 {
+            let start = at;
+            while at < bytes.len()
+                && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_' || bytes[at] >= 0x80)
+            {
+                at += 1;
+            }
+            expression[start..at].to_string()
+        } else {
+            at += 1;
+            continue;
         };
-        let call = tokens.get(at + 1).is_some_and(|next| {
-            next.kind == Kind::Operator
-                && &expression[next.start as usize..next.end as usize] == "("
-        });
-        if call {
+        // Skip function calls (identifier immediately followed by `(` ignoring whitespace).
+        let mut next = at;
+        while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+            next += 1;
+        }
+        if bytes.get(next) == Some(&b'(') {
             continue;
         }
         if let Some(place) =
@@ -830,7 +894,7 @@ fn entries(catalog: &Catalog) -> impl Iterator<Item = (&Database, &Schema, &Tabl
 ///
 /// Written back out rather than stored. The pin does the same, which is measured: a table created
 /// with odd spacing and lower case type names comes back normalised, so the column is a deparse of
-/// the entry and not the text somebody typed. Identifiers go through [`brew_parser::quoted`], which
+/// the entry and not the text somebody typed. Identifiers go through [`brew_common::identifier::quoted`], which
 /// is the rule the binder already uses for a generated column name.
 ///
 /// The constraints follow the pin's own deparse. A key of one column written on that column stays

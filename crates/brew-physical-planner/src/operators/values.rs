@@ -25,6 +25,10 @@ pub struct Values {
 }
 
 impl PhysicalOperator for Values {
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_values(self);
+    }
+
     fn role(&self) -> PhysicalRole {
         PhysicalRole::Source
     }

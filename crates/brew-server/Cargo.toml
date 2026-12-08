@@ -33,7 +33,6 @@ libc.workspace = true
 ring = { workspace = true, optional = true }
 brew.workspace = true
 brew-common.workspace = true
-brew-functions.workspace = true
 brew-pgwire.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
