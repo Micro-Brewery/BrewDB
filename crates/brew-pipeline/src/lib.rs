@@ -11,9 +11,9 @@ mod compact;
 mod dynamic;
 mod executor;
 mod hold;
-pub mod legacy;
 pub mod meta;
 mod morsel;
+pub mod operator;
 mod pages;
 mod parallel;
 mod pipeline;
@@ -37,6 +37,7 @@ pub use meta::{
     PipelineBuilder, PipelineExecutor, PipelineKey, SinkStatus,
 };
 pub use morsel::Morsel;
+pub use operator::{Sink, Stream};
 pub use pages::keep_pages;
 pub use parallel::{Spread, run_parallel};
 pub use pipeline::{Locals, Pipeline};

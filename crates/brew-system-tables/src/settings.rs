@@ -1,39 +1,25 @@
-//! `duckdb_settings()`, every setting `SET` will take and what each one is now.
+//! `duckdb_settings()`, `duckdb_variables()`, and `duckdb_prepared_statements()`.
 //!
-//! The one metadata table whose rows are not all decided at compile time. Which settings exist, what
-//! each one is for and what type it takes are static and live in `brew_functions::settingcatalog`.
-//! What each one is now belongs to whoever ran the `SET`, so it arrives in the [`Session`] the query
-//! is being built with.
+//! Which settings exist, what each one is for, and what type it takes are static and live in
+//! `brew_functions::settingcatalog`. What each one is now belongs to whoever ran `SET`, so it
+//! arrives in the [`Session`] passed through [`brew_storage::SystemTableContext`].
 //!
-//! A session that has never been filled in reports null rather than a default. That is the shape a
-//! caller of [`crate::build`] gets, and it is the honest answer there: this crate has no database
-//! behind it, so it does not know what the memory limit is and guessing would produce a table that
-//! says something false about a running system. The embedding API fills the session in, so every
-//! value read through `brew` is a real one.
+//! A session that has never been filled in reports null rather than a default. The embedding API
+//! fills the session in, so every value read through `brew` is a real one.
 //!
 //! `value` and `typed_value` hold the same text, which is what the pin does on 191 of its 192 rows.
 //! The pin's column is a `VARIANT` and this one is a `VARCHAR`, and `brew_functions::settingcatalog`
 //! is where that is written down.
 
-use brew_common::{LogicalType, Result, Session, Value};
+use brew_common::{Field, LogicalType, Result, Session, Value};
 use brew_functions::{
     LOCAL, SETTINGS, UNSET, prepared_statement_fields, setting_fields, variable_fields,
 };
-use brew_logical_planner::{Plan, Slice};
 
-use crate::system::metadata::{Metadata, text};
+use crate::text;
 
-/// Every setting and what this session has it at, in the columns the plan asked for.
-///
-/// # Errors
-///
-/// If the plan asks for a column this table does not have.
-pub(crate) fn settingnames(
-    session: &Session,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+/// Every setting and what this session has it at.
+pub(crate) fn settings(session: &Session) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut rows = Vec::with_capacity(SETTINGS.len());
     for entry in SETTINGS {
         // A setting that is unset reads as null and not as the empty string, and so does a setting
@@ -52,20 +38,11 @@ pub(crate) fn settingnames(
             value,
         ]);
     }
-    Metadata::new("duckdb_settings", &setting_fields(), &rows, plan, index, columns)
+    Ok((setting_fields(), rows))
 }
 
 /// `duckdb_variables()`, every variable this session holds, in the order they were first set.
-///
-/// # Errors
-///
-/// If the plan asks for a column this table does not have.
-pub(crate) fn variablenames(
-    session: &Session,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+pub(crate) fn variables(session: &Session) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let rows: Vec<Vec<Value>> = session
         .variables()
         .map(|held| {
@@ -76,21 +53,12 @@ pub(crate) fn variablenames(
             vec![text(&held.name), value, text(&held.ty.to_string())]
         })
         .collect();
-    Metadata::new("duckdb_variables", &variable_fields(), &rows, plan, index, columns)
+    Ok((variable_fields(), rows))
 }
 
 /// `duckdb_prepared_statements()`, every statement this session holds by name, in the order of the
 /// names.
-///
-/// # Errors
-///
-/// If the plan asks for a column this table does not have.
-pub(crate) fn preparednames(
-    session: &Session,
-    plan: &Plan,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
+pub(crate) fn prepared_statements(session: &Session) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let list = |names: Vec<String>| Value::List {
         element: LogicalType::Varchar,
         values: names.into_iter().map(Value::Varchar).collect(),
@@ -110,8 +78,7 @@ pub(crate) fn preparednames(
             vec![text(&held.name), text(&held.statement), parameters, results]
         })
         .collect();
-    let fields = prepared_statement_fields();
-    Metadata::new("duckdb_prepared_statements", &fields, &rows, plan, index, columns)
+    Ok((prepared_statement_fields(), rows))
 }
 
 /// The `VARCHAR[]` of other spellings, empty for a setting that has none.

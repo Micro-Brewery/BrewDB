@@ -597,8 +597,8 @@ fn read_table_index(c: &mut Cursor<'_>) -> Result<u32> {
     read_number(c)
 }
 
-fn read_pg_explain_options(c: &mut Cursor<'_>) -> Result<crate::plan::explain::Options> {
-    use crate::plan::explain::{Format, Options, Serialize};
+fn read_pg_explain_options(c: &mut Cursor<'_>) -> Result<crate::explain::Options> {
+    use crate::explain::{Format, Options, Serialize};
     c.expect("(")?;
     let mut opts = Options::default();
     if !c.eat_space_then(")") {

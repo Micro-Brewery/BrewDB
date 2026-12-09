@@ -6,7 +6,7 @@
 //! PostgreSQL reads this output, so the spaces, the commas and the line ends are those of the C
 //! code and not a simpler form of them.
 
-use crate::plan::explain::Format;
+use super::Format;
 
 /// The flags of `ExplainXMLTag`.
 const X_OPENING: u8 = 0;

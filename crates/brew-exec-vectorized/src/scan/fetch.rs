@@ -25,7 +25,7 @@ use brew_storage::Rows;
 use brew_storage::engine::TableStorage;
 use brew_common::{Error, Field, LogicalType, Result, Session};
 use brew_pipeline::Progress;
-use brew_pipeline::legacy::Stream;
+use brew_pipeline::Stream;
 use brew_storage::format::{ParquetFileReader, default_format_inspector};
 use brew_functions::common::cast;
 use brew_common::metrics::Counters;

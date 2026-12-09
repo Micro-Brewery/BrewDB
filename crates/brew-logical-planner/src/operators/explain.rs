@@ -1,7 +1,7 @@
 //! The logical `Explain` operator.
 
 use crate::operators::logical_operator::LogicalOperator;
-use crate::plan::explain::{Format, Options, Serialize};
+use crate::explain::{Format, Options, Serialize, xml_declared_type};
 use crate::plan::{ColumnBinding, NodeRef};
 use brew_common::{Error, Field, LogicalType, Origin, Result};
 
@@ -50,7 +50,7 @@ impl Explain {
     pub fn output_origins(&self) -> Vec<Option<Origin>> {
         match self.postgres {
             Some(options) if matches!(options.format, Format::Xml) => {
-                vec![Some(Origin::column(0, 0, Some(crate::pgexplain::xml_declared_type())))]
+                vec![Some(Origin::column(0, 0, Some(xml_declared_type())))]
             }
             Some(_) => vec![None],
             None => vec![None, None],

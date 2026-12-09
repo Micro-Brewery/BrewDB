@@ -65,8 +65,47 @@ use crate::plan::{
 };
 use brew_common::seam::{Registries, SeamId, Settings};
 
+use super::{ExplainColumns, ExplainFormatter, ExplainInput, ExplainOutput};
 use crate::optimizer::estimate::{CARDINALITY, DISTINCT, Facts, rows_stat, rows_stat_into, rows_stats};
 use crate::optimizer::pass::Context;
+
+/// Default BrewDB/DuckDB `EXPLAIN` formatter producing `(explain_key, explain_value)` output.
+#[derive(Debug, Clone, Copy)]
+pub struct BrewExplainFormatter<'a> {
+    seams: Seams<'a>,
+    statistics: Statistics,
+}
+
+impl<'a> BrewExplainFormatter<'a> {
+    /// Creates a formatter using the active seam configuration and statistics flag.
+    #[must_use]
+    pub const fn new(seams: Seams<'a>, statistics: Statistics) -> Self {
+        Self { seams, statistics }
+    }
+}
+
+impl ExplainFormatter for BrewExplainFormatter<'_> {
+    fn name(&self) -> &'static str {
+        "brew"
+    }
+
+    fn format(&self, input: &ExplainInput<'_>) -> ExplainOutput {
+        if let Some(run) = input.run {
+            let text =
+                analyzed(input.plan, input.context, self.seams, run.document, self.statistics);
+            return ExplainOutput {
+                text,
+                columns: ExplainColumns::KeyValue { key: "analyzed_plan" },
+            };
+        }
+        let mut text = explain_with(input.plan, input.context, self.seams, self.statistics);
+        if let Some(physical) = input.physical_plan {
+            text.push('\n');
+            text.push_str(physical);
+        }
+        ExplainOutput { text, columns: ExplainColumns::KeyValue { key: "logical_plan" } }
+    }
+}
 
 /// Whether `EXPLAIN` was asked what the planner knew.
 ///

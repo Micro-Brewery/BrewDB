@@ -24,7 +24,7 @@ use crate::txn::Open;
 use crate::{foreign, upsert};
 
 use crate::execution::{
-    Budget, EngineExplainHost, Noted, Planning, Rows, Under, asked_for_mirrors, is_explain, run,
+    Budget, Noted, Planning, Rows, Under, asked_for_mirrors, explain_codegen, is_explain, run,
 };
 use crate::persistence::{
     NativeSink, Upkeep, appendable, attach_database, holds_a_file, index, numbered_rows, persist,
@@ -762,21 +762,16 @@ impl Shared {
                 let mut under = Under::new(budget, context.facts(), &seams, &session, Rows::ForACaller)
                     .after(planning);
                 if is_explain(&plan) {
-                    under = under.with_explain(Arc::new(EngineExplainHost::new(
-                        &state,
-                        cancel,
-                        budget,
-                        &context,
-                        &seams,
-                        &session,
-                        sql,
-                        planning,
-                        self.qc_options(),
-                    )));
+                    under = under.with_optimizer(&context);
                 }
                 // A plan with parameters in it is left to the vectorized engine, which the compiled one
                 // has never been asked to take.
-                let result = if parameters.is_empty() {
+                let result = if let Some(explain) =
+                    plan.node(plan.root()).downcast_ref::<brew_logical_planner::Explain>()
+                    && explain.codegen
+                {
+                    explain_codegen(&plan, explain.input, &state, cancel, &session, self.qc_options())?
+                } else if parameters.is_empty() {
                     self.answer(sql, &plan, &state, cancel, under)?
                 } else {
                     run(sql, &plan, &state, cancel, under)?

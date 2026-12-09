@@ -135,33 +135,112 @@ impl<'a> Building<'a, '_> {
 
             fn visit_explain(&mut self, explain_op: &brew_physical_planner::Explain) {
                 self.out = Some((|| {
-                    let host = self.builder.explain.clone().ok_or_else(|| {
-                        Error::not_implemented(
-                            "Explain operator requires an ExplainHost on BuildContext",
-                        )
-                    })?;
-                    let physical_plan = (!explain_op.analyze
-                        && !explain_op.codegen
-                        && explain_op.postgres.is_none())
-                    .then(|| {
-                        let mut out = String::from("Vectorized physical plans\n");
-                        out.push_str(&self.physical.explain_from(explain_op.input));
-                        out
-                    });
-                    let request = ExplainRequest {
-                        plan: self.builder.plan,
-                        input: explain_op.logical_input,
-                        analyze: explain_op.analyze,
-                        statistics: explain_op.statistics,
-                        codegen: explain_op.codegen,
-                        postgres: explain_op.postgres,
-                        physical_plan,
+                    if explain_op.codegen {
+                        return Err(Error::not_implemented(
+                            "EXPLAIN (CODEGEN) requires the compiled engine",
+                        ));
+                    }
+                    let analyze = explain_op.postgres.map_or(explain_op.analyze, |opts| opts.analyze);
+                    if !analyze {
+                        let (source, schema) = explain::build_static_explain(
+                            self.builder.plan,
+                            self.physical,
+                            explain_op,
+                            self.builder.catalog,
+                            self.builder.seams,
+                            self.builder.explain,
+                        )?;
+                        let counters = self.builder.watch(
+                            self.reference,
+                            self.id,
+                            self.pipeline,
+                            "Explain",
+                            None,
+                        );
+                        return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
+                    }
+
+                    // EXPLAIN ANALYZE: normal unary Sink + Source pipeline breaker over the child
+                    // physical plan, collecting child operator metrics in-place with zero callback.
+                    let table_columns = explain::collect_table_columns(
+                        self.builder.plan,
+                        explain_op.logical_input,
+                        self.builder.catalog,
+                    );
+                    let child_report = Arc::new(Report::new());
+                    let child_shape = Shape::under(self.builder.plan, explain_op.logical_input);
+                    for pipeline in child_shape.all() {
+                        child_report.pipeline(pipeline);
+                        for waits_for in child_shape.waits_for(pipeline) {
+                            child_report.depends(pipeline, *waits_for);
+                        }
+                    }
+                    let child_offset = self
+                        .builder
+                        .pipeline_offset
+                        .saturating_add(u32::try_from(self.builder.shape.pipelines()).unwrap_or(1));
+                    let building_child = brew_common::metrics::Span::start();
+                    let (child_reads, child_done, child_drivers, source) = {
+                        let mut child = Building {
+                            plan: self.builder.plan,
+                            catalog: self.builder.catalog,
+                            cancel: self.builder.cancel,
+                            memory: self.builder.memory,
+                            seams: self.builder.seams,
+                            session: self.builder.session,
+                            report: &child_report,
+                            explain: None,
+                            force_profiling: true,
+                            pipeline_offset: child_offset,
+                            shape: child_shape,
+                            done: Vec::new(),
+                            reads: false,
+                            drivers: Vec::new(),
+                            pruning: Vec::new(),
+                            needles: Vec::new(),
+                            pushing: None,
+                            sideways: None,
+                            above: Vec::new(),
+                            armed: Vec::new(),
+                            cutoff: None,
+                            top_counts: Vec::new(),
+                            marking: None,
+                            pruning_only: None,
+                            held: Vec::new(),
+                        };
+                        let below = child.lower_physical_node(self.physical, explain_op.input)?;
+                        let (build_wall_ns, build_cpu_ns) = building_child.stop();
+                        let (sink, source) = explain::build_analyze_pair(explain::AnalyzeBuild {
+                            plan: self.builder.plan,
+                            explain_op,
+                            table_columns,
+                            seams: self.builder.seams,
+                            session: self.builder.session,
+                            memory: self.builder.memory,
+                            metadata: self.builder.explain,
+                            report: Arc::clone(&child_report),
+                            build_wall_ns,
+                            build_cpu_ns,
+                        });
+                        child.close(below, ROOT, Arc::new(sink));
+                        (child.reads, child.done, child.drivers, source)
                     };
+                    self.builder.reads |= child_reads;
+                    self.builder.done.extend(child_done);
+                    self.builder.drivers.extend(child_drivers);
                     let schema = explain_op.output.clone();
-                    let source = ExplainSource::new(host, request, schema.clone());
-                    let counters =
-                        self.builder.watch(self.reference, self.id, self.pipeline, "Explain", None);
-                    Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema))
+                    let counters = self.builder.watch(
+                        self.reference,
+                        self.id,
+                        self.pipeline,
+                        "ExplainAnalyze",
+                        None,
+                    );
+                    Ok(Segment::reading(
+                        Arc::new(Watched::new(source, counters)),
+                        schema,
+                        child_offset.saturating_sub(self.builder.pipeline_offset),
+                    ))
                 })());
             }
 
@@ -1816,6 +1895,8 @@ mod tests {
                 session: &session,
                 report: &report,
                 explain: None,
+                force_profiling: false,
+                pipeline_offset: 0,
                 shape: Shape::under(plan, plan.root()),
                 done: vec![],
                 reads: false,

@@ -1,14 +1,9 @@
 //! A table whose rows are a fact about the engine rather than data somebody stored.
 //!
-//! `brew_strategies()` was the first of these and `duckdb_keywords()`, `duckdb_types()`,
-//! `duckdb_functions()` and `duckdb_settings()` followed it, and D2 has about eight more in it: the
-//! schemas, the tables, the columns, the views, the databases, the extensions and the optimizer
-//! passes. Every one of them is the same operator with a different list of rows behind it, so the
-//! operator is here once and each table is the function that builds its rows.
-//!
-//! Four of the five build their rows out of something that cannot change while the process runs.
-//! `duckdb_settings()` is the exception and it reads the session the query is being built with,
-//! which is why [`crate::build_measured`] takes one.
+//! Virtual system tables (`brew_strategies()`, `duckdb_keywords()`, `duckdb_types()`,
+//! `duckdb_functions()`, `duckdb_settings()`, `duckdb_tables()`, etc.) as well as file-metadata
+//! table functions (`read_text()`, `read_blob()`, `glob()`, `parquet_*`) share this single
+//! vectorized source operator with a different list of rows behind it.
 //!
 //! What the operator does is the part that is easy to get subtly wrong twelve times. The plan's
 //! column list is resolved against the table's own by name, because the binder projects every
@@ -24,15 +19,14 @@
 //! would otherwise show up as two values in one result set.
 
 use brew_common::{Error, Field, Result, Value};
-use brew_pipeline::GlobalSourceState;
-use brew_pipeline::{Morsel, Progress};
 use brew_logical_planner::{Plan, Slice};
+use brew_pipeline::{GlobalSourceState, Morsel, Progress};
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
-use crate::schema::Schema;
 use crate::scan::source::{Handout, position};
+use crate::schema::Schema;
 
-/// The rows of one metadata table, in the columns the plan asked for.
+/// The rows of one metadata or virtual system table, in the columns the plan asked for.
 #[derive(Debug)]
 pub(crate) struct Metadata {
     schema: Schema,

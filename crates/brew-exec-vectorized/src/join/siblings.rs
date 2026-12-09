@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 use brew_storage::Rows;
 use brew_common::{Cancel, Error, Field, LogicalType, Result, Session};
 use brew_pipeline::Progress;
-use brew_pipeline::legacy::Stream;
+use brew_pipeline::Stream;
 use brew_pipeline::{Compaction, Gauge, narrow};
 use brew_storage::graph_model::{Adjacency, Cursor, KeyMap, Link, NO_PARENT, Rid};
 use brew_logical_planner::{

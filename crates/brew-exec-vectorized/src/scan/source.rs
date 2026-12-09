@@ -969,7 +969,7 @@ struct Pushed {
     /// allocations of a vector per step of the predicate on a call a scan makes a hundred thousand
     /// times.
     ///
-    /// [`Stream`]: brew_pipeline::legacy::Stream
+    /// [`Stream`]: brew_pipeline::Stream
     spare: Vec<Mutex<Option<Working>>>,
 }
 
@@ -3673,7 +3673,7 @@ fn more(morsel: &Morsel) -> Progress {
 /// not about the query, so nothing the operators say should move it.
 ///
 /// Ordinary work is a weight of 1 and gives back exactly the rule that was measured. See
-/// [`Stream::weight`](brew_pipeline::legacy::Stream::weight) for what an operator is answering.
+/// [`Stream::weight`](brew_pipeline::Stream::weight) for what an operator is answering.
 fn instances_for(rows: usize, weight: usize) -> usize {
     let small = rows.saturating_mul(weight.max(1)).div_ceil(25_000).min(8);
     let large = rows.div_ceil(62_500);

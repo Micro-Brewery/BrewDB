@@ -1,28 +1,18 @@
 //! `brew_strategies()`, the table that says what the engine can be made of.
 //!
 //! One row per registered implementation of a seam, and one row for every seam that has no
-//! implementations yet, which today is twenty six of the twenty seven. A reader who wants to know
-//! what brew will let them swap runs this, and a reader who wants to know what it lets them swap
-//! now reads the same table and finds the implementation columns null.
-//!
-//! The operator is [`Metadata`], which every table of this kind shares. What is here is the list of
-//! rows and nothing else.
+//! implementations yet. Registered rows arrive through
+//! [`brew_storage::SystemTableContext::strategies`] so `brew-system-tables` stays at Rank 4 with
+//! zero dependency on `brew-exec-vectorized`.
 
-use brew_common::{Result, Value};
-use brew_functions::strategy_fields;
-use brew_logical_planner::{Plan, Slice};
 use brew_common::seam::{SeamId, StrategyRow};
+use brew_common::{Field, Result, Value};
+use brew_functions::strategy_fields;
 
-use crate::system::metadata::{Metadata, text};
-use crate::register::registries;
+use crate::text;
 
-/// Every seam and everything registered against it, in the columns the plan asked for.
-///
-/// # Errors
-///
-/// If the plan asks for a column this table does not have.
-pub(crate) fn strategies(plan: &Plan, index: u32, columns: Slice) -> Result<Metadata> {
-    let registered = registries().rows();
+/// Every seam and everything registered against it.
+pub(crate) fn strategies(registered: &[StrategyRow]) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut rows = Vec::new();
     for seam in SeamId::ALL.iter().copied() {
         let mut any = false;
@@ -34,7 +24,7 @@ pub(crate) fn strategies(plan: &Plan, index: u32, columns: Slice) -> Result<Meta
             rows.push(planned(seam));
         }
     }
-    Metadata::new("brew_strategies", &strategy_fields(), &rows, plan, index, columns)
+    Ok((strategy_fields(), rows))
 }
 
 /// The row an implementation produces.

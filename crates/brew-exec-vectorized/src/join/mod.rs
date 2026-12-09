@@ -1,5 +1,6 @@
 //! Vectorized hash joins, link joins, sideways information passing, lateral and recursive operators.
 
+pub(crate) mod extents;
 pub(crate) mod gather;
 pub(crate) mod join;
 pub(crate) mod lateral;

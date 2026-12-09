@@ -26,6 +26,8 @@ pub mod tls;
 pub mod x509;
 
 pub use config::Config;
-pub use protocol::{ConnectionInfo, ConnectionStream, ProtocolContext, ProtocolHandler, ServerHost};
+pub use protocol::{
+    ConnectionInfo, ConnectionStream, ProtocolContext, ProtocolHandler, ServerBackend,
+};
 pub use roles::os_user;
 pub use server::{CancelSecret, Init, Server, Shutdown, init};

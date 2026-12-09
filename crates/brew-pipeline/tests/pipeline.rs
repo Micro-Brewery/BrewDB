@@ -10,7 +10,7 @@ use brew_vector::{Chunk, Vector};
 use crate::GlobalSourceState;
 use crate::Morsel;
 use crate::Pool;
-use crate::legacy::{Sink, Stream};
+use crate::{Sink, Stream};
 use crate::parallel::run_parallel;
 use crate::pipeline::Pipeline;
 use crate::root::{root, root_in_order};

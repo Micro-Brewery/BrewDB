@@ -116,7 +116,7 @@ use brew_functions::common::{
     Comparison, compare as compare_vectors, rank_at, rank_within, select_against_rank, selection,
 };
 
-use brew_pipeline::legacy::Sink;
+use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_logical_planner::{Plan, Slice, SortKey};
 use brew_vector::{Chunk, Selection, Vector};

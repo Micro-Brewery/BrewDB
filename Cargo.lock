@@ -136,12 +136,12 @@ dependencies = [
  "brew-expr",
  "brew-formats",
  "brew-functions",
- "brew-io",
  "brew-logical-planner",
  "brew-physical-planner",
  "brew-pipeline",
  "brew-storage",
  "brew-storage-cask",
+ "brew-system-tables",
  "brew-vector",
 ]
 
@@ -323,7 +323,9 @@ dependencies = [
  "brew-catalog",
  "brew-common",
  "brew-functions",
+ "brew-io",
  "brew-storage",
+ "brew-vector",
 ]
 
 [[package]]

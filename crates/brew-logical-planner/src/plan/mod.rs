@@ -57,7 +57,6 @@
 
 mod annotations;
 mod arena;
-pub mod explain;
 pub(crate) mod expressions;
 mod parse;
 mod plan;
