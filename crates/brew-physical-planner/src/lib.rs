@@ -11,8 +11,8 @@
 //! - [`expr`]: compiled physical expressions, ordering, fusion, and vectorized evaluation.
 //! - [`scan_driver`]: backend-agnostic [`ScanDriver`], [`ColumnStats`], [`TopCutoff`], and
 //!   [`ScanHandoff`] contracts for base scans and storage metadata fast paths.
-//! - [`direct_exec`]: stateless direct keyed lookup execution, value/row coercion helpers, and
-//!   direct `EXPLAIN` plan formatting.
+//! - [`direct_exec`]: direct keyed target resolution, `EXPLAIN` plan formatting, value/row
+//!   coercion helpers, and unified direct read/write execution.
 
 #![forbid(unsafe_code)]
 

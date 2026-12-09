@@ -84,11 +84,15 @@ impl Shared {
             // A statement with its values written in takes the short ways of a prepared one, so an
             // update of one row by its key does not bind and plan a write of the whole table.
             if stmts.first().is_none_or(|stmt| stmt.parameters().is_empty())
-                && let Some(answer) = crate::prepared::Short::written(
-                    &stmts,
-                    session.semantics().identifier_compare(),
+                && let Some(answer) = self.run_short(
+                    &brew_logical_planner::direct::Short::written(
+                        &stmts,
+                        session.semantics().identifier_compare(),
+                    ),
+                    brew_logical_planner::direct::Given::Positional(&[]),
+                    sql,
+                    cancel,
                 )
-                .run(self, crate::prepared::Given::Positional(&[]), sql, cancel)
             {
                 return answer;
             }

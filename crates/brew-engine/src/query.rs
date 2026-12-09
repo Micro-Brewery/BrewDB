@@ -1,5 +1,7 @@
 //! Statement execution pipeline: SQL parsing, binding, optimization, caching, and mirroring.
 
+pub(crate) use crate::query_scope::Query;
+
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
@@ -91,7 +93,7 @@ impl Shared {
     /// rows and this is the path that reads rows back. It takes the read lock like any other query,
     /// since printing a plan changes nothing. A statement that writes is refused here rather than
     /// run under a read lock.
-    pub(crate) fn query(&self, sql: &str, cancel: &crate::query::Query<'_>) -> Result<QueryResult> {
+    pub(crate) fn query(&self, sql: &str, cancel: &Query<'_>) -> Result<QueryResult> {
         cancel.check()?;
         if let Some(script) = several(sql) {
             return self.run_script(&script, cancel, Self::query);
@@ -119,7 +121,7 @@ impl Shared {
     pub(crate) fn cached_native_aggregate(
         &self,
         sql: &str,
-        cancel: &crate::query::Query<'_>,
+        cancel: &Query<'_>,
     ) -> Result<Option<QueryResult>> {
         if self.has_local() {
             return Ok(None);
@@ -158,7 +160,7 @@ impl Shared {
         sql: &str,
         plan: &Plan,
         state: &DatabaseState,
-        cancel: &crate::query::Query<'_>,
+        cancel: &Query<'_>,
         under: Under<'_>,
     ) -> Result<QueryResult> {
         if is_explain(plan) {
@@ -237,7 +239,7 @@ impl Shared {
     pub(crate) fn cached_simple(
         &self,
         sql: &str,
-        cancel: &crate::query::Query<'_>,
+        cancel: &Query<'_>,
     ) -> Result<Option<QueryResult>> {
         let plan = {
             let simple = self.conn.simple.lock().unwrap_or_else(PoisonError::into_inner);
@@ -300,7 +302,7 @@ impl Shared {
     pub(crate) fn query_mirrored(
         &self,
         sql: &str,
-        cancel: &crate::query::Query<'_>,
+        cancel: &Query<'_>,
         noted: &mut Noted,
     ) -> Result<QueryResult> {
         let session = cancel.session(self.session());
@@ -325,7 +327,7 @@ impl Shared {
         stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
-        cancel: &crate::query::Query<'_>,
+        cancel: &Query<'_>,
         parse_ns: u64,
         mirror: bool,
         noted: &mut Noted,
@@ -677,7 +679,7 @@ impl Shared {
 pub(crate) fn kept(
     sql: &str,
     parse_ns: u64,
-    query: &crate::query::Query<'_>,
+    query: &Query<'_>,
     statement: impl FnOnce(&mut Noted) -> Result<QueryResult>,
 ) -> Result<QueryResult> {
     let before = brew_common::metrics::remembered_here();

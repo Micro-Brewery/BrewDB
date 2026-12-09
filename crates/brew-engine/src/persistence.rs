@@ -1,7 +1,6 @@
 //! Persisted database recovery, checkpointing, WAL replay, and ATTACH coordination.
 
-pub(crate) mod storage;
-pub(crate) use storage::{
+pub(crate) use crate::checkpoint::{
     NativeSink, appendable, appended, attached_files, check_block_size, holds_a_file, index,
     marks, numbered_rows, option_flag, outweighs_dropped, rebind, same_views, seal, sketch, split,
     stored, write_parts,

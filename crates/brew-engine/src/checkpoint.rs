@@ -17,7 +17,7 @@ use brew_storage::persisted::{
 use brew_storage::{KeyLog, KeySpec, RowStorage, Rows};
 use brew_vector::{Chunk, Data, Form, Selection, Vector};
 
-use super::{dropped, held_rows};
+use crate::persistence::{dropped, held_rows};
 use crate::database::*;
 use crate::state::{DatabaseState, key_specs, storage_constraints_of};
 

@@ -386,7 +386,7 @@ pub struct Insert {
     /// The table's `CHECK` constraints, for the rows an append or an update writes.
     pub checks: Option<Checks>,
     /// For an `UPDATE` that writes its rows beside the file rather than the whole table again,
-    /// the columns it sets, see [`brew_catalog::Table::patch_rows`]. The source then reads the new
+    /// the columns it sets, see `Table::patch_rows`. The source then reads the new
     /// value of each of them, null where the row did not match, and the flag, and nothing else.
     pub patched: Option<Vec<usize>>,
 }
@@ -626,7 +626,7 @@ pub(crate) fn bind_one(
 #[derive(Debug, Clone, Copy)]
 pub struct BindDispatchContext;
 
-/// Borrowed per-statement binding inputs passed into each [`ScopedStatementHandler`].
+/// Borrowed per-statement binding inputs passed into each `ScopedStatementHandler`.
 #[derive(Debug)]
 pub struct BindRequest<'a> {
     /// Catalog snapshot against which names are resolved.

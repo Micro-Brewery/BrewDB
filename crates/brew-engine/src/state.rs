@@ -13,8 +13,7 @@ use brew_common::{Clustering, Error, Field, Result, Value};
 use brew_storage::engine::TableStorage;
 use brew_storage::persisted::{Constraints, PersistedTable, StoredForeign, StoredIndex, ViewEntry};
 use brew_storage::{
-    KeySpec, RowStorage, RowStorageMut, Spot, SystemTableContext, SystemTableProvider,
-    TableResolver,
+    KeySpec, RowStorage, RowStorageMut, SystemTableContext, SystemTableProvider, TableResolver,
 };
 use brew_vector::Chunk;
 
@@ -317,24 +316,6 @@ impl DatabaseState {
         *slot = meta;
         self.tables.insert(oid, storage);
         Ok(())
-    }
-
-    /// Writes `values` over columns `targets` of the row at `spot` in-place while preserving key
-    /// placings and advancing catalog generation and table revision.
-    ///
-    /// # Errors
-    /// Returns an error if the table is missing, not backed by [`RowStorageMut`], or the row fails
-    /// validation.
-    pub(crate) fn put_row(
-        &mut self,
-        name: &QualifiedName,
-        spot: Spot,
-        targets: &[usize],
-        values: &[Value],
-        row: &Chunk,
-    ) -> Result<bool> {
-        let (_, storage) = self.table_appending(name)?;
-        storage.put_row(spot, targets, values, row)
     }
 
     /// Whether a `DELETE` from `name` can mark rows gone beside its file without reading kept rows.

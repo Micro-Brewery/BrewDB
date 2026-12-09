@@ -176,9 +176,15 @@ mod tests {
         let stmts = brew_parser::statement::from_ast(
             brew_parser_duckdb::parse_ast(prepared.sql()).expect("parses"),
         );
-        let short = crate::prepared::Short::of(&stmts, Default::default());
-        let failed = short
-            .run(&db.shared, crate::prepared::Given::Positional(&given), prepared.sql(), &scope)
+        let short = brew_logical_planner::direct::Short::of(&stmts, Default::default());
+        let failed = db
+            .shared
+            .run_short(
+                &short,
+                brew_logical_planner::direct::Given::Positional(&given),
+                prepared.sql(),
+                &scope,
+            )
             .expect("shortcut")
             .expect_err("expired");
         assert_eq!(failed.code(), brew_common::ErrorCode::Interrupt);

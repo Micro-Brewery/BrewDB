@@ -1,125 +1,48 @@
-//! A statement parsed once and run many times, with values for its parameters.
-
-mod fast_path;
+//! AST shape recognition for statements that can execute directly without full binding or
+//! pipeline planning.
+//!
+//! Prepared statements and single-statement text queries that match a known keyed shape — trickle
+//! inserts, point lookups, bounded single-key range scans, composite index/key prefix scans,
+//! single-row keyed updates/deletes, and single-row upserts — are recognized once from their
+//! parsed AST into [`Short`]. Downstream physical/engine execution validates catalog metadata and
+//! either executes directly against storage or falls back to the general bound plan.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use brew_logical_planner::bind::{Kept, Parameters};
 use brew_catalog::QualifiedName;
-use brew_common::{
-    Cancel, DeclaredType, Error, Field, IdentifierCompare, LogicalType, Origin, Result, Value,
-};
+use brew_common::{IdentifierCompare, LogicalType, Origin, Value};
 use brew_parser::ast::{self, Ast};
 use brew_parser::statement::{
-    DeleteStatement, InsertStatement, SelectStatement, SqlStatement, StatementKind, UpdateStatement,
+    DeleteStatement, InsertStatement, SelectStatement, SqlStatement, UpdateStatement,
 };
 
-use crate::connection::single;
-use crate::database::Shared;
-use crate::result::QueryResult;
-
-/// What [`Prepared::describe`] found.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Description {
-    /// The type of each parameter, in the order of [`Prepared::parameters`], or `None` where
-    /// nothing in the statement settles it.
-    pub parameters: Vec<Option<LogicalType>>,
-    /// The PostgreSQL type of each parameter, in the same order, where a cast or the declaration
-    /// of a column wrote one, such as `varchar(10)`.
-    pub written: Vec<Option<DeclaredType>>,
-    /// The columns the statement answers, or `None` for a statement that answers no rows.
-    pub fields: Option<Vec<Field>>,
-    /// The table column that each of `fields` reads with no change, where there is one.
-    pub origins: Vec<Option<Origin>>,
-    /// The error that planning a query of a PostgreSQL session with no parameters raises, from
-    /// the folding of its constant parts. PostgreSQL sends it at `Bind`.
-    pub planning: Option<Error>,
-}
-
-/// A prepared statement.
-///
-/// The statement is parsed here, and bound with the values of its first execution in hand. The
-/// bound plan is kept, and a later execution with values of the same types sets them into it and
-/// skips the binder, as long as the catalog's names and the settings are as they were (see
-/// [`Kept`]). It is optimized at each execution, with the values in hand: an analytical query is
-/// planned against the data it reads, so a plan built without knowing that `$1` is `1` or
-/// `1000000` is a plan built blind. A read, write or insert by key skips all of that and runs on a
-/// short way of its own.
-///
-/// What a parameter can be written as is DuckDB's list: `?` numbered by where it is, `?1` and `$1`
-/// numbered by hand, and `$name`. A parameter used twice is one parameter, because it is one value
-/// to provide.
-///
-/// ```
-/// # use brew_engine as brew;
-/// use brew::Database;
-/// use brew_common::Value;
-///
-/// let db = Database::new();
-/// db.execute("CREATE TABLE t (a INTEGER)")?;
-/// db.execute("INSERT INTO t VALUES (1), (2), (3)")?;
-///
-/// let counted = db.prepare("SELECT count(*) FROM t WHERE a > ?")?;
-/// assert_eq!(counted.value(&[Value::Integer(1)])?, Value::BigInt(2));
-/// assert_eq!(counted.value(&[Value::Integer(2)])?, Value::BigInt(1));
-/// # Ok::<(), brew_common::Error>(())
-/// ```
-#[derive(Debug, Clone)]
-pub struct Prepared {
-    shared: Shared,
-    /// The flag of the connection that prepared the statement, so that an interrupt of the
-    /// connection stops an execution, as it stops any other statement.
-    cancel: Cancel,
-    sql: String,
-    statements: Vec<Box<dyn SqlStatement>>,
-    names: Vec<String>,
-    short: Short,
-    /// Whether the parameters are `1` to `n` and nothing else, so that `n` values by position are
-    /// exactly the values the statement wants, with nothing missing and nothing left over.
-    numbered: bool,
-    /// The last description, with the stamp and the declared types it was found with. A client of
-    /// the extended protocol asks for one before each execution.
-    described: Arc<Mutex<Option<Described>>>,
-    /// The PostgreSQL type that the client declared for each parameter, in the order of `names`.
-    types: Vec<Option<DeclaredType>>,
-    /// The plans bound for the statement that it runs again with other values, for an execution
-    /// none of the short ways takes.
-    kept: Kept,
-}
-
-/// A description that [`Prepared::describe`] keeps.
-#[derive(Debug)]
-struct Described {
-    stamp: (u64, u64, brew_common::Session),
-    declared: Vec<Option<LogicalType>>,
-    description: Description,
-}
+use crate::bind::Parameters;
 
 /// An `INSERT INTO t [(columns)] VALUES (row), ...` whose items are parameters or `NULL`, with
 /// no `ON CONFLICT` after the rows and a `RETURNING` of columns at most.
 ///
 /// This is the trickle insert, one row or a few per statement, and binding it builds a plan of a
-/// projection over a `VALUES` only for the executor to walk it back down to the rows. So the shape is
-/// read once here, and an execution that finds a plain table under the name puts the row straight
-/// in. A column the statement leaves out gets its default here when the default is a constant, a
-/// `nextval` or the time of the transaction. Anything else the shape does not settle by itself, a
-/// constraint, another default or a value that needs more than a widening to fit its column, goes
-/// the long way, so the errors and the answers are the ones the plan gives. A `RETURNING` of the
-/// table's columns gives them from the rows as they went in.
+/// projection over a `VALUES` only for the executor to walk it back down to the rows. So the shape
+/// is read once here, and an execution that finds a plain table under the name puts the row
+/// straight in. A column the statement leaves out gets its default here when the default is a
+/// constant, a `nextval` or the time of the transaction. Anything else the shape does not settle
+/// by itself, a constraint, another default or a value that needs more than a widening to fit its
+/// column, goes the long way, so the errors and the answers are the ones the plan gives. A
+/// `RETURNING` of the table's columns gives them from the rows as they went in.
 #[derive(Debug, Clone)]
-pub(crate) struct Direct {
+pub struct Direct {
     /// The table's name, as it was written.
-    pub(crate) name: Vec<String>,
+    pub name: Vec<String>,
     /// The column list, empty when the statement did not write one.
-    pub(crate) columns: Vec<String>,
+    pub columns: Vec<String>,
     /// The rows, each one item for each column the statement names.
-    pub(crate) rows: Vec<Vec<Item>>,
+    pub rows: Vec<Vec<Item>>,
     /// The `RETURNING` list, read as a [`Lookup`] that sets nothing equal.
-    pub(crate) returning: Option<Lookup>,
+    pub returning: Option<Lookup>,
     /// How the session that read the statement compares a column name with a name of the table.
-    pub(crate) compare: IdentifierCompare,
+    pub compare: IdentifierCompare,
     /// What the last execution worked out about the table, kept while the catalog stays as it was.
-    pub(crate) found: Found,
+    pub found: Found,
 }
 
 /// The table a [`Direct`] insert found and where its items land, with the catalog generation it
@@ -129,11 +52,11 @@ pub(crate) struct Direct {
 /// changes until the catalog does. The insert itself moves the generation on, so it is the
 /// generation after the insert that is kept.
 #[derive(Debug, Default)]
-pub(crate) struct Found(Mutex<Option<(u64, QualifiedName, Targets)>>);
+pub struct Found(Mutex<Option<(u64, QualifiedName, Targets)>>);
 
 impl Found {
     /// The name and targets found at `generation`, taken out so the caller can hand them back.
-    pub(crate) fn take(&self, generation: u64) -> Option<(QualifiedName, Targets)> {
+    pub fn take(&self, generation: u64) -> Option<(QualifiedName, Targets)> {
         let mut found = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match found.take() {
             Some((at, name, targets)) if at == generation => Some((name, targets)),
@@ -142,25 +65,25 @@ impl Found {
     }
 
     /// Keeps `name` and `targets` as what the catalog holds at `generation`.
-    pub(crate) fn keep(&self, generation: u64, name: QualifiedName, targets: Targets) {
+    pub fn keep(&self, generation: u64, name: QualifiedName, targets: Targets) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((generation, name, targets));
     }
 }
 
 /// Where the items of a [`Direct`] row land, and what goes into the columns the row leaves out.
 #[derive(Debug, Clone)]
-pub(crate) struct Targets {
+pub struct Targets {
     /// The column of each item, in the order of the items.
-    pub(crate) at: Vec<usize>,
+    pub at: Vec<usize>,
     /// Each column the row leaves out that has a default, with the default.
-    pub(crate) fills: Vec<(usize, Fill)>,
+    pub fills: Vec<(usize, Fill)>,
     /// The columns the `RETURNING` list gives, with their names and types.
-    pub(crate) returning: Option<Arc<Target>>,
+    pub returning: Option<Arc<Target>>,
 }
 
 /// A column default that a [`Direct`] insert can supply with no plan.
 #[derive(Debug, Clone)]
-pub(crate) enum Fill {
+pub enum Fill {
     /// A constant, already of the column's type.
     Value(Value),
     /// `nextval('name')`, retaining the already resolved sequence counter.
@@ -186,19 +109,19 @@ impl Clone for Found {
 /// of the table's columns, columns that are not a key, or a value that is not already its
 /// column's type.
 #[derive(Debug, Clone)]
-pub(crate) struct Lookup {
+pub struct Lookup {
     /// The table's name, as it was written.
-    pub(crate) name: Vec<String>,
+    pub name: Vec<String>,
     /// The alias the table was given, if any, which is then the only qualifier a column takes.
-    pub(crate) alias: Option<String>,
+    pub alias: Option<String>,
     /// What the select list asks for, in order.
-    pub(crate) picks: Vec<Pick>,
+    pub picks: Vec<Pick>,
     /// Each column the `WHERE` names, as written, with the item it is set equal to.
-    pub(crate) equal: Vec<(Vec<String>, Item)>,
+    pub equal: Vec<(Vec<String>, Item)>,
     /// How the session that read the statement compares a column name with a name of the table.
-    pub(crate) compare: IdentifierCompare,
+    pub compare: IdentifierCompare,
     /// What the last execution worked out from the names, kept while they resolve the same.
-    pub(crate) found: Resolved,
+    pub found: Resolved,
 }
 
 /// The equalities of a `WHERE` that is `column = parameter` joined by `AND` and nothing else, as
@@ -248,18 +171,18 @@ fn equalities(ast: &Ast, filter: ast::ExprRef) -> Option<Vec<(Vec<String>, Item)
 /// A `DELETE` with the same `WHERE` is one too, with nothing to set, and takes the row out where it
 /// is, see `Table::remove_rows`, unless a foreign key points into the table.
 #[derive(Debug, Clone)]
-pub(crate) struct PointWrite {
+pub struct PointWrite {
     /// The table and the key, as a [`Lookup`] of every column.
-    pub(crate) lookup: Lookup,
+    pub lookup: Lookup,
     /// Each column the `SET` names, as written, with what it is set to.
-    pub(crate) sets: Vec<(String, Set)>,
+    pub sets: Vec<(String, Set)>,
     /// Whether this is a `DELETE`, which sets nothing.
-    pub(crate) delete: bool,
+    pub delete: bool,
 }
 
 /// What one column of a [`PointWrite`] is set to.
 #[derive(Debug, Clone)]
-pub(crate) enum Set {
+pub enum Set {
     /// An item as it is.
     To(Item),
     /// The column as it was plus the item, or minus it when this says so.
@@ -276,18 +199,18 @@ pub(crate) enum Set {
 /// [`Direct`] row does, and one that is takes its new values where it is, as a [`PointWrite`] row
 /// does. Anything else goes the long way.
 #[derive(Debug, Clone)]
-pub(crate) struct Upsert {
+pub struct Upsert {
     /// The row, as an insert of its own.
-    pub(crate) insert: Direct,
+    pub insert: Direct,
     /// The columns of the key the statement named, empty when it named none.
-    pub(crate) key: Vec<String>,
+    pub key: Vec<String>,
     /// What becomes of a row whose key the table holds.
-    pub(crate) action: Action,
+    pub action: Action,
 }
 
 /// What an [`Upsert`] does with a row whose key the table holds.
 #[derive(Debug, Clone)]
-pub(crate) enum Action {
+pub enum Action {
     /// Nothing: the row is dropped.
     Nothing,
     /// The held row takes the new row's values in the columns the statement wrote.
@@ -298,7 +221,7 @@ pub(crate) enum Action {
 
 /// What one column of an [`Action::Update`] is set to.
 #[derive(Debug, Clone)]
-pub(crate) enum Change {
+pub enum Change {
     /// A value as it is.
     To(Source),
     /// The column as it was plus the value, or minus it when this says so.
@@ -307,7 +230,7 @@ pub(crate) enum Change {
 
 /// Where a value of an [`Action::Update`] comes from.
 #[derive(Debug, Clone)]
-pub(crate) enum Source {
+pub enum Source {
     /// A parameter or a `NULL`.
     Given(Item),
     /// `excluded.column`, the new row's value, by the column as written.
@@ -316,7 +239,7 @@ pub(crate) enum Source {
 
 /// One entry of a [`Lookup`] select list.
 #[derive(Debug, Clone)]
-pub(crate) enum Pick {
+pub enum Pick {
     /// `*`, or `t.*` with the qualifier.
     All(Vec<String>),
     /// A column as written, with the alias it was given.
@@ -326,30 +249,35 @@ pub(crate) enum Pick {
 /// What a [`Lookup`] resolves to: the table, the key's columns in the order of the `WHERE`, the
 /// columns to read, and the names and types of the result.
 #[derive(Debug)]
-pub(crate) struct Target {
-    pub(crate) name: QualifiedName,
-    pub(crate) key: Vec<usize>,
-    pub(crate) columns: Vec<usize>,
-    pub(crate) names: Arc<[String]>,
-    pub(crate) types: Arc<[LogicalType]>,
+pub struct Target {
+    /// The resolved table name.
+    pub name: QualifiedName,
+    /// The key columns in the order of the `WHERE` predicate.
+    pub key: Vec<usize>,
+    /// The table columns projected into the output.
+    pub columns: Vec<usize>,
+    /// The output column names.
+    pub names: Arc<[String]>,
+    /// The output column logical types.
+    pub types: Arc<[LogicalType]>,
     /// The table column of each column of the result, as the binder gives it to a client.
-    pub(crate) origins: Arc<[Option<Origin>]>,
+    pub origins: Arc<[Option<Origin>]>,
     /// Whether a column may hold a `TIMESTAMPTZ`, which is the one kind of value a result needs
     /// the session to write.
-    pub(crate) zoned: bool,
+    pub zoned: bool,
     /// The columns a [`PointWrite`] sets, in the order of its `SET`, and nothing for a lookup.
-    pub(crate) sets: Vec<usize>,
+    pub sets: Vec<usize>,
 }
 
 /// The [`Target`] a [`Lookup`] resolved to, with the catalog's [`naming`] it was resolved at.
 ///
 /// [`naming`]: brew_catalog::Catalog::naming
 #[derive(Debug, Default)]
-pub(crate) struct Resolved(Mutex<Option<(u64, Arc<Target>)>>);
+pub struct Resolved(Mutex<Option<(u64, Arc<Target>)>>);
 
 impl Resolved {
     /// The target resolved at `naming`, if that is what is held.
-    pub(crate) fn get(&self, naming: u64) -> Option<Arc<Target>> {
+    pub fn get(&self, naming: u64) -> Option<Arc<Target>> {
         match &*self.0.lock().unwrap_or_else(PoisonError::into_inner) {
             Some((at, target)) if *at == naming => Some(Arc::clone(target)),
             _ => None,
@@ -357,7 +285,7 @@ impl Resolved {
     }
 
     /// Keeps `target` as what the names resolve to at `naming`.
-    pub(crate) fn keep(&self, naming: u64, target: Arc<Target>) {
+    pub fn keep(&self, naming: u64, target: Arc<Target>) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((naming, target));
     }
 }
@@ -371,7 +299,7 @@ impl Clone for Resolved {
 
 /// One item of a [`Direct`] row.
 #[derive(Debug, Clone)]
-pub(crate) enum Item {
+pub enum Item {
     /// A parameter, by its identifier, and by its place among values given by position when the
     /// identifier is a number.
     Parameter(String, Option<usize>),
@@ -386,7 +314,8 @@ pub(crate) enum Item {
 ///
 /// A number is only an integer of up to 64 bits, with a minus sign or not, which is the value the
 /// binder reads the same text as. A number with a point or an exponent is the plan's to type.
-fn item(ast: &Ast, expr: ast::ExprRef) -> Option<Item> {
+#[must_use]
+pub fn item(ast: &Ast, expr: ast::ExprRef) -> Option<Item> {
     let integer = |text: &str, negative: bool| {
         if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
@@ -425,7 +354,7 @@ fn item(ast: &Ast, expr: ast::ExprRef) -> Option<Item> {
 
 /// The values an execution was given, as a [`Direct`] insert reads them.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Given<'a> {
+pub enum Given<'a> {
     /// Checked against the statement, by name.
     Named(&'a Parameters),
     /// By position, one for each of the parameters `1` to `n`.
@@ -434,7 +363,8 @@ pub(crate) enum Given<'a> {
 
 impl Given<'_> {
     /// The value `item` stands for, or `None` for a parameter with no value.
-    pub(crate) fn value(self, item: &Item) -> Option<Value> {
+    #[must_use]
+    pub fn value(self, item: &Item) -> Option<Value> {
         match (item, self) {
             (Item::Null, _) => Some(Value::Null),
             (Item::Value(value), _) => Some(value.clone()),
@@ -448,13 +378,15 @@ impl Given<'_> {
 ///
 /// Only a number written the way [`Parameters::positional`] writes one, so that `$01` is left to
 /// the lookup by name, which does not take it for `1`.
-fn numbered(name: &str) -> Option<usize> {
+#[must_use]
+pub fn numbered(name: &str) -> Option<usize> {
     let number: usize = name.parse().ok()?;
     (number >= 1 && number.to_string() == name).then(|| number - 1)
 }
 
 /// Whether `names` are `1` to `n` in some order, each once.
-fn numbered_one_to_n(names: &[String]) -> bool {
+#[must_use]
+pub fn numbered_one_to_n(names: &[String]) -> bool {
     let mut seen = vec![false; names.len()];
     names.iter().all(|name| match numbered(name) {
         Some(at) if at < seen.len() && !seen[at] => {
@@ -467,7 +399,8 @@ fn numbered_one_to_n(names: &[String]) -> bool {
 
 impl Direct {
     /// The shape of `stmt`, if it is a direct insert statement.
-    fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
+    #[must_use]
+    pub fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
         let insert_stmt = stmt.downcast_ref::<InsertStatement>()?;
         let ast = &insert_stmt.ast;
         let insert = ast.insert(insert_stmt.insert);
@@ -546,7 +479,8 @@ impl Direct {
 
 impl Upsert {
     /// The shape of `stmt`, if it is a direct upsert statement.
-    fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
+    #[must_use]
+    pub fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
         let insert_stmt = stmt.downcast_ref::<InsertStatement>()?;
         let ast = &insert_stmt.ast;
         let insert = ast.insert(insert_stmt.insert);
@@ -655,7 +589,8 @@ impl Upsert {
 
 impl Lookup {
     /// The shape of `stmt`, if it is a point lookup query.
-    fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
+    #[must_use]
+    pub fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
         let select_stmt = stmt.downcast_ref::<SelectStatement>()?;
         let ast = &select_stmt.ast;
         let query = ast.query(select_stmt.query);
@@ -733,32 +668,37 @@ impl Lookup {
 /// table and sorts the ones that pass to keep a few. An execution that finds the key's column to be
 /// an integer key of the table reads the rows in key order from where the key is held.
 #[derive(Debug, Clone)]
-pub(crate) struct RangeRead {
+pub struct RangeRead {
     /// The table and the select list, with the key's column set equal to the bound.
-    pub(crate) lookup: Lookup,
+    pub lookup: Lookup,
     /// The side of the bound the rows' keys are on.
-    pub(crate) reach: brew_storage::Reach,
+    pub reach: brew_storage::Reach,
     /// The order the `ORDER BY` wrote, and `None` when it wrote none and the session's applies.
-    pub(crate) descending: Option<bool>,
+    pub descending: Option<bool>,
     /// How many rows at most.
-    pub(crate) limit: Limit,
+    pub limit: Limit,
 }
 
-/// One of the shapes a prepared statement can take the short way with, for
-/// [`Prepared::explain`].
+/// One of the shapes a prepared statement can take the short way with, for direct plan explanation.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Shape<'a> {
+pub enum Shape<'a> {
+    /// A direct trickle `INSERT ... VALUES`.
     Insert(&'a Direct),
+    /// A point lookup by full key equality.
     Lookup(&'a Lookup),
+    /// A keyed single-row `UPDATE` or `DELETE`.
     Write(&'a PointWrite),
+    /// A bounded single-key range scan.
     Range(&'a RangeRead),
+    /// A composite key/index prefix scan.
     Front(&'a FrontRead),
+    /// A single-row keyed `INSERT ... ON CONFLICT` / `INSERT OR ...` upsert.
     Upsert(&'a Upsert),
 }
 
 /// The `LIMIT` of a [`RangeRead`].
 #[derive(Debug, Clone)]
-pub(crate) enum Limit {
+pub enum Limit {
     /// A number written into the statement.
     Rows(usize),
     /// A parameter.
@@ -766,11 +706,12 @@ pub(crate) enum Limit {
 }
 
 /// The most rows a [`RangeRead`] reads one at a time. Past this the plan's scan is the better way.
-pub(crate) const RANGE_ROWS: usize = 1_000;
+pub const RANGE_ROWS: usize = 1_000;
 
 impl RangeRead {
     /// The shape of `stmt`, if it is a range-read query.
-    fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
+    #[must_use]
+    pub fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
         let select_stmt = stmt.downcast_ref::<SelectStatement>()?;
         let ast = &select_stmt.ast;
         let query = ast.query(select_stmt.query);
@@ -844,19 +785,19 @@ impl RangeRead {
 /// equal, and whose next is the one bounded or ordered by, reads the rows where it holds them, see
 /// `Table::prefix`.
 #[derive(Debug, Clone)]
-pub(crate) struct FrontRead {
+pub struct FrontRead {
     /// The table and the select list, with the columns set equal to their values, then the column
     /// bounded or ordered by set to the bound, or to [`Item::Null`] when there is none.
-    pub(crate) lookup: Lookup,
+    pub lookup: Lookup,
     /// How many of the lookup's columns are set equal.
-    pub(crate) equal: usize,
+    pub equal: usize,
     /// The side of the bound the rows are on, when there is one.
-    pub(crate) reach: Option<brew_storage::Reach>,
+    pub reach: Option<brew_storage::Reach>,
     /// The order the `ORDER BY` wrote, when there is one, and `None` in it when it wrote none and
     /// the session's applies.
-    pub(crate) order: Option<Option<bool>>,
+    pub order: Option<Option<bool>>,
     /// How many rows at most, when it says.
-    pub(crate) limit: Option<Limit>,
+    pub limit: Option<Limit>,
 }
 
 /// The side of a bound `column op parameter` puts a column on, with `flipped` when the parameter
@@ -888,7 +829,8 @@ fn limit_of(ast: &Ast, query: ast::Query) -> Option<Limit> {
 
 impl FrontRead {
     /// The shape of `stmt`, if it is a front-read query.
-    fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
+    #[must_use]
+    pub fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
         let select_stmt = stmt.downcast_ref::<SelectStatement>()?;
         let ast = &select_stmt.ast;
         let query = ast.query(select_stmt.query);
@@ -997,7 +939,8 @@ impl PointWrite {
     ///
     /// The statement is held as `SELECT *, hit, values... FROM table`, see the parser's
     /// `changed_rows`, so that is the query looked for here.
-    fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
+    #[must_use]
+    pub fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
         let (ast, at, delete) = if let Some(upd) = stmt.downcast_ref::<UpdateStatement>() {
             (&upd.ast, upd.update, false)
         } else if let Some(del) = stmt.downcast_ref::<DeleteStatement>() {
@@ -1093,30 +1036,30 @@ impl PointWrite {
     }
 }
 
-/// The shapes of a statement that run without binding and planning, see [`Prepared::explain`].
+/// The shapes of a statement that can run without full binding and planning.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Short {
-    direct: Option<Direct>,
-    lookup: Option<Lookup>,
-    write: Option<PointWrite>,
-    range: Option<RangeRead>,
-    front: Option<FrontRead>,
-    upsert: Option<Upsert>,
+pub struct Short {
+    /// A direct trickle `INSERT ... VALUES`, if recognized.
+    pub direct: Option<Direct>,
+    /// A point `SELECT` by key equality, if recognized.
+    pub lookup: Option<Lookup>,
+    /// A keyed `UPDATE` or `DELETE`, if recognized.
+    pub write: Option<PointWrite>,
+    /// A bounded single-key range `SELECT`, if recognized.
+    pub range: Option<RangeRead>,
+    /// A composite key/index prefix `SELECT`, if recognized.
+    pub front: Option<FrontRead>,
+    /// A single-row keyed `INSERT ... ON CONFLICT` / `INSERT OR ...` upsert, if recognized.
+    pub upsert: Option<Upsert>,
 }
 
 impl Short {
-    /// The shapes `ast` has, with the names compared as `compare` says, which is the rule of the
+    /// The shapes `stmts` has, with the names compared as `compare` says, which is the rule of the
     /// session that read the statement.
-    pub(crate) fn of(stmts: &[Box<dyn SqlStatement>], compare: IdentifierCompare) -> Self {
+    #[must_use]
+    pub fn of(stmts: &[Box<dyn SqlStatement>], compare: IdentifierCompare) -> Self {
         let [stmt] = stmts else {
-            return Self {
-                direct: None,
-                lookup: None,
-                write: None,
-                range: None,
-                front: None,
-                upsert: None,
-            };
+            return Self::default();
         };
         let stmt = stmt.as_ref();
         Self {
@@ -1132,419 +1075,131 @@ impl Short {
     /// The shapes of `stmts` when it has its values written in. An insert of more than one row is a
     /// load, which the plan streams into the file of a database, so only an insert of one row
     /// takes the short way.
-    pub(crate) fn written(stmts: &[Box<dyn SqlStatement>], compare: IdentifierCompare) -> Self {
+    #[must_use]
+    pub fn written(stmts: &[Box<dyn SqlStatement>], compare: IdentifierCompare) -> Self {
         let mut short = Self::of(stmts, compare);
         short.direct = short.direct.filter(|direct| direct.rows.len() == 1);
         short
     }
 
-    /// Runs the statement `sql` one of the short ways, or gives `None` when none of them takes it
-    /// and the statement goes the long way.
-    pub(crate) fn run(
-        &self,
-        shared: &Shared,
-        given: Given<'_>,
-        sql: &str,
-        query: &crate::query::Query<'_>,
-    ) -> Option<Result<QueryResult>> {
-        if let Err(error) = query.check() {
-            return Some(Err(error));
-        }
-        if let Some(lookup) = &self.lookup
-            && let Some(done) = shared.lookup(lookup, given, sql, query)
-        {
-            return Some(done);
-        }
-        if let Some(range) = &self.range
-            && let Some(done) = shared.range_read(range, given, sql, query)
-        {
-            return Some(done);
-        }
-        if let Some(front) = &self.front
-            && let Some(done) = shared.front_read(front, given, sql, query)
-        {
-            return Some(done);
-        }
-        // The short ways do not fire triggers, so a write goes the long way once there is one.
-        if shared.triggered() {
-            return None;
-        }
-        if let Some(direct) = &self.direct
-            && let Some(done) = shared.insert_direct(direct, given, sql, query)
-        {
-            return Some(done);
-        }
-        if let Some(write) = &self.write
-            && let Some(done) = if write.delete {
-                shared.delete_point(write, given, sql, query)
-            } else {
-                shared.write_point(write, given, sql, query)
-            }
-        {
-            return Some(done);
-        }
-        if let Some(upsert) = &self.upsert
-            && let Some(done) = shared.upsert_point(upsert, given, sql, query)
-        {
-            return Some(done);
-        }
-        None
-    }
-}
-
-impl Prepared {
-    /// Parses `sql` and reads the parameters out of it.
-    pub(crate) fn new(shared: Shared, sql: &str, cancel: Cancel) -> Result<Self> {
-        let session = shared.session();
-        let statements = crate::query::parse_client_statements(&session, sql)?;
-        let names = crate::query::statement_parameters(&statements);
-        let short = Short::of(&statements, session.semantics().identifier_compare());
-        let numbered = numbered_one_to_n(&names);
-        let sql = sql.to_string();
-        let described = Arc::default();
-        let kept = Kept::default();
-        let types = Vec::new();
-        Ok(Self {
-            shared,
-            cancel,
-            sql,
-            statements,
-            names,
-            short,
-            numbered,
-            described,
-            types,
-            kept,
-        })
-    }
-
-    /// Gives the parameters the PostgreSQL types that the client declared, in the order of
-    /// [`Prepared::parameters`], with `None` for no type. A parameter alone in the select list is
-    /// a column of its declared type, so `SELECT $1` of a `name` is a `name` and not a `text`.
-    pub fn declare(&mut self, types: Vec<Option<DeclaredType>>) {
-        self.types = types;
-        *self.described.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        // A plan bound under the types declared before is not the plan these bind.
-        self.kept = Kept::default();
-    }
-
-    /// `parameters` with the declared types.
-    fn typed(&self, mut parameters: Parameters) -> Parameters {
-        for (name, ty) in self.names.iter().zip(&self.types) {
-            if let Some(ty) = ty {
-                parameters.declare(name.clone(), *ty);
-            }
-        }
-        parameters
-    }
-
-    /// The statement as it was written.
+    /// All recognized shapes in precedence order for explanation and dispatch.
     #[must_use]
-    pub fn sql(&self) -> &str {
-        &self.sql
+    pub fn shapes(&self) -> [Option<Shape<'_>>; 6] {
+        [
+            self.direct.as_ref().map(Shape::Insert),
+            self.lookup.as_ref().map(Shape::Lookup),
+            self.write.as_ref().map(Shape::Write),
+            self.range.as_ref().map(Shape::Range),
+            self.front.as_ref().map(Shape::Front),
+            self.upsert.as_ref().map(Shape::Upsert),
+        ]
     }
 
-    /// Whether the statement is a query, an `INSERT`, an `UPDATE` or a `DELETE`. PostgreSQL binds
-    /// these when it parses them, and binds every other statement only when it runs.
+    /// The first recognized direct shape, if any.
     #[must_use]
-    pub fn binds_at_parse(&self) -> bool {
-        matches!(
-            self.statements.as_slice(),
-            [stmt] if matches!(
-                stmt.kind(),
-                StatementKind::Select
-                    | StatementKind::Insert
-                    | StatementKind::Update
-                    | StatementKind::Delete
-            )
-        )
+    pub fn shape(&self) -> Option<Shape<'_>> {
+        self.shapes().into_iter().flatten().next()
     }
 
-    /// The parameters the statement uses, once each, in the order they were written.
-    ///
-    /// The identifier of a positional parameter is its number as a string, so a statement written
-    /// with `?` twice has parameters `1` and `2`.
+    /// Whether any read-side direct shape (`Lookup`, `RangeRead`, or `FrontRead`) was recognized.
     #[must_use]
-    pub fn parameters(&self) -> &[String] {
-        &self.names
+    pub fn is_read(&self) -> bool {
+        self.lookup.is_some() || self.range.is_some() || self.front.is_some()
     }
 
-    /// What the statement takes and gives, found without running it: the type of each parameter,
-    /// in the order of [`Prepared::parameters`], and the columns it answers.
-    ///
-    /// `declared` has the types the caller knows, in the same order, with `None` for one it does
-    /// not know. A parameter of no known type takes the type of the first cast the binder puts on
-    /// it, which is the type of what it is compared with, what it is passed to or the column it is
-    /// written to. One that no cast reaches stays `None`, and a PostgreSQL client calls that `text`.
-    ///
-    /// # Errors
-    ///
-    /// Anything binding the statement reports, such as a table or a column that is not there.
-    pub fn describe(&self, declared: &[Option<LogicalType>]) -> Result<Description> {
-        let stamp = self.shared.stamp();
-        let mut kept = self.described.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(held) = kept.as_ref()
-            && held.stamp == stamp
-            && held.declared == declared
-        {
-            return Ok(held.description.clone());
-        }
-        let described =
-            self.shared.describe(&self.statements, &self.names, declared, &self.types)?;
-        let parameters = self
-            .names
-            .iter()
-            .map(|name| {
-                described
-                    .resolved
-                    .iter()
-                    .find(|(held, _)| held.eq_ignore_ascii_case(name))
-                    .map(|(_, ty)| ty.clone())
-            })
-            .collect();
-        let written = self
-            .names
-            .iter()
-            .map(|name| {
-                described
-                    .written
-                    .iter()
-                    .find(|(held, _)| held.eq_ignore_ascii_case(name))
-                    .map(|(_, ty)| *ty)
-            })
-            .collect();
-        let description = Description {
-            parameters,
-            written,
-            fields: described.fields,
-            origins: described.origins,
-            planning: described.planning,
-        };
-        let declared = declared.to_vec();
-        *kept = Some(Described { stamp, declared, description: description.clone() });
-        Ok(description)
-    }
-
-    /// What the statement runs as, as it stands against the database now: a point plan for one of
-    /// the shapes that skip binding and planning, named the way `engine-v4/13-the-point-path.md`
-    /// section 13.4 does, and `PIPELINE` for anything bound, planned and run as a pipeline each
-    /// time.
-    ///
-    /// The point plans are `InsertOne t`, `InsertRows t`, `POINT Lookup t(key)`,
-    /// `UpdateOne t(key) SET column`, `DeltaOne t(key) SET column`, `DeleteOne t(key)`,
-    /// `Range t(key)` for a range by a key or by the first columns of a key or an index, and
-    /// `Upsert t(key)`. They hold for values of the key's and the columns' types. Inside a
-    /// transaction all of them take the short way too, until the transaction aborts.
-    /// A benchmark checks this before it measures, so a statement that would fall back to the
-    /// pipeline is found out by name rather than by a slow number.
+    /// Whether any write-side direct shape (`Direct`, `PointWrite`, or `Upsert`) was recognized.
     #[must_use]
-    pub fn explain(&self) -> String {
-        let short = &self.short;
-        let shapes = [
-            short.direct.as_ref().map(Shape::Insert),
-            short.lookup.as_ref().map(Shape::Lookup),
-            short.write.as_ref().map(Shape::Write),
-            short.range.as_ref().map(Shape::Range),
-            short.front.as_ref().map(Shape::Front),
-            short.upsert.as_ref().map(Shape::Upsert),
-        ];
-        let plan = shapes.into_iter().flatten().find_map(|shape| self.shared.point_plan(shape));
-        plan.unwrap_or_else(|| "PIPELINE".to_owned())
+    pub fn is_write(&self) -> bool {
+        self.direct.is_some() || self.write.is_some() || self.upsert.is_some()
     }
 
-    /// Runs the statement with values by position, numbered from one.
-    ///
-    /// # Errors
-    ///
-    /// If a parameter was given no value, if a value was given for a parameter the statement does
-    /// not use, or anything binding and running the statement reports.
-    pub fn execute(&self, values: &[Value]) -> Result<QueryResult> {
-        drop(brew_common::notice::take());
-        let token = self.shared.scope(&self.sql, self.shared.restart(&self.cancel));
-        let result = self.shared.in_transaction(&self.sql, || {
-            // The short ways, which have the values they want and nothing else, read them where
-            // they are rather than copying them into parameters to look them up by name again.
-            if self.numbered
-                && values.len() == self.names.len()
-                && let Some(done) = self.short(Given::Positional(values), &token)
-            {
-                return done;
-            }
-            let mut parameters = self.typed(Parameters::positional(values.to_vec()));
-            parameters.keep_in(self.kept.clone());
-            self.run(&parameters, &token)
-        });
-        result.map_err(|error| self.shared.process_error(error))
-    }
-
-    /// Runs the statement with values by name, which is what `$name` wants.
-    ///
-    /// A name is matched without regard to case, which is what DuckDB does for this and for nothing
-    /// else. Positional parameters can be given this way too, under the identifiers `1`, `2` and so
-    /// on, since a position is only a name that happens to be a number.
-    ///
-    /// # Errors
-    ///
-    /// The same as [`Prepared::execute`].
-    pub fn execute_named(&self, values: &[(&str, Value)]) -> Result<QueryResult> {
-        drop(brew_common::notice::take());
-        let token = self.shared.scope(&self.sql, self.shared.restart(&self.cancel));
-        let mut parameters = Parameters::new();
-        for (name, value) in values {
-            parameters.set(*name, value.clone());
-        }
-        let mut parameters = self.typed(parameters);
-        parameters.keep_in(self.kept.clone());
-        let result = self.shared.in_transaction(&self.sql, || self.run(&parameters, &token));
-        result.map_err(|error| self.shared.process_error(error))
-    }
-
-    /// Runs the statement with values by position and returns the single value it produced.
-    ///
-    /// # Errors
-    ///
-    /// Everything [`Prepared::execute`] can raise, plus an error if the result is not one row of one
-    /// column.
-    pub fn value(&self, values: &[Value]) -> Result<Value> {
-        single(&self.execute(values)?)
-    }
-
-    /// The statement run one of the ways that skip binding and planning, where one of them takes
-    /// it: an insert of a row or a few, a read by key, a write by key, a short range or an upsert.
-    fn short(
-        &self,
-        given: Given<'_>,
-        token: &crate::query::Query<'_>,
-    ) -> Option<Result<QueryResult>> {
-        self.short.run(&self.shared, given, &self.sql, token)
-    }
-
-    /// Checks the values against the statement and runs it.
-    fn run(&self, parameters: &Parameters, token: &crate::query::Query<'_>) -> Result<QueryResult> {
-        self.check(parameters)?;
-        if let Some(done) = self.short(Given::Named(parameters), token) {
-            return done;
-        }
-        // Zero for the parse, because this statement was parsed once at `PREPARE` and the whole
-        // point of it is that this execution did not parse anything.
-        self.shared.execute_statements(&self.statements, &self.sql, parameters, token, 0)
-    }
-
-    /// Both halves of the mismatch, in DuckDB's words.
-    ///
-    /// Missing first, because that is the order duckdb v1.4.1 reports them in when both are true:
-    /// running a statement written with `$a` and `$b` by position says the values for `a` and `b`
-    /// were not provided rather than that the values for `1` and `2` were not wanted.
-    fn check(&self, parameters: &Parameters) -> Result<()> {
-        let missing: Vec<&str> = self
-            .names
-            .iter()
-            .filter(|name| parameters.get(name).is_none())
-            .map(String::as_str)
-            .collect();
-        if !missing.is_empty() {
-            return Err(Error::invalid_input(format!(
-                "Values were not provided for the following prepared statement parameters: {}",
-                missing.join(", ")
-            )));
-        }
-        let excess: Vec<&str> = parameters
-            .names()
-            .filter(|name| !self.names.iter().any(|held| held.eq_ignore_ascii_case(name)))
-            .collect();
-        if !excess.is_empty() {
-            return Err(Error::invalid_input(format!(
-                "Parameter argument/count mismatch, identifiers of the excess parameters: {}",
-                excess.join(", ")
-            )));
-        }
-        Ok(())
+    /// Whether no direct shape was recognized.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.is_read() && !self.is_write()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use brew_logical_planner::bind::Parameters;
-    use brew_common::Value;
+    use std::sync::Arc;
 
-    use super::{Direct, Given};
-    use crate::Database;
+    use brew_catalog::QualifiedName;
+    use brew_common::{IdentifierCompare, LogicalType, Value};
+    use brew_parser::statement::{SqlStatement, from_ast};
+    use brew_storage::Reach;
 
-    /// The tests in `tests/direct_insert.rs` check that the short way lands what the plan lands,
-    /// which they would also do if the short way were never taken. This checks that it is.
+    use super::{
+        Action, Change, Direct, Found, Given, Item, Limit, Pick, Resolved, Set, Shape, Short,
+        Source, Target, Targets, numbered, numbered_one_to_n,
+    };
+    use crate::bind::Parameters;
+
+    fn parse(sql: &str) -> Vec<Box<dyn SqlStatement>> {
+        from_ast(brew_parser_duckdb::parse_ast(sql).expect("parses"))
+    }
+
+    fn recognize(sql: &str) -> Short {
+        Short::of(&parse(sql), IdentifierCompare::default())
+    }
+
     #[test]
-    fn a_plain_table_takes_the_short_way() {
-        let db = Database::new();
-        db.execute("CREATE TABLE t (id BIGINT, name VARCHAR, price DOUBLE, qty INTEGER)")
-            .expect("creates");
-        let prepared = db.prepare("INSERT INTO t VALUES (?, ?, ?, NULL)").expect("prepares");
-        let direct = prepared.short.direct.as_ref().expect("the shape is recognised");
-        let values = vec![Value::BigInt(1), Value::Varchar("a".into()), Value::Integer(2)];
-        let taken = prepared.shared.insert_direct(
-            direct,
-            Given::Positional(&values),
-            prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
+    fn recognizes_direct_insert_and_rejects_non_direct() {
+        let short = recognize("INSERT INTO t (id, name, qty) VALUES (?, 'a', NULL), (2, ?, -3)");
+        assert!(short.is_write());
+        assert!(!short.is_read());
+        assert!(matches!(short.shape(), Some(Shape::Insert(_))));
+        let direct = short.direct.as_ref().expect("direct insert");
+        assert_eq!(direct.name, vec!["t"]);
+        assert_eq!(direct.columns, vec!["id", "name", "qty"]);
+        assert_eq!(direct.rows.len(), 2);
+        assert!(matches!(direct.rows[0][0], Item::Parameter(ref n, Some(0)) if n == "1"));
+        assert!(matches!(direct.rows[0][1], Item::Value(Value::Varchar(ref s)) if s == "a"));
+        assert!(matches!(direct.rows[0][2], Item::Null));
+        assert!(matches!(direct.rows[1][2], Item::Value(Value::Integer(-3))));
+        assert!(direct.returning.is_none());
+
+        // `Short::written` rejects multi-row inserts so bulk loads stream through the plan.
+        let written_multi = Short::written(
+            &parse("INSERT INTO t VALUES (1, 'a'), (2, 'b')"),
+            IdentifierCompare::default(),
         );
-        assert_eq!(taken.expect("taken").expect("runs").value_at(0, 0), Value::BigInt(1));
-        let named = Parameters::positional(values);
-        let taken = prepared.shared.insert_direct(
-            direct,
-            Given::Named(&named),
-            prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
-        );
-        assert_eq!(taken.expect("taken").expect("runs").value_at(0, 0), Value::BigInt(1));
-        assert_eq!(db.table_len("t").expect("counts"), 2);
+        assert!(written_multi.direct.is_none());
+        let written_one =
+            Short::written(&parse("INSERT INTO t VALUES (1, 'a')"), IdentifierCompare::default());
+        assert!(written_one.direct.is_some());
+
+        // `RETURNING` of columns is accepted.
+        let ret = recognize("INSERT INTO t VALUES (?, ?) RETURNING id, name AS label");
+        let direct = ret.direct.as_ref().expect("direct insert with returning");
+        let returning = direct.returning.as_ref().expect("returning lookup");
+        assert_eq!(returning.picks.len(), 2);
+        assert!(matches!(&returning.picks[1], Pick::Column(c, Some(a)) if c == &["name"] && a == "label"));
 
         for sql in [
             "INSERT INTO t VALUES (?, ?, ?, ?) RETURNING id + 1",
             "INSERT INTO t VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id",
             "INSERT INTO t SELECT ?, ?, ?, ?",
             "INSERT INTO t VALUES (?, ?, ?, 1 + ?)",
+            "INSERT INTO t VALUES (1, 2), (3)",
         ] {
-            assert!(db.prepare(sql).expect("prepares").short.direct.is_none(), "{sql}");
+            assert!(recognize(sql).direct.is_none(), "{sql}");
         }
-        let stmts = brew_parser::statement::from_ast(
-            brew_parser_duckdb::parse_ast("SELECT ?").expect("parses"),
-        );
-        assert!(Direct::of(stmts[0].as_ref(), brew_common::IdentifierCompare::default()).is_none());
+        let stmts = parse("SELECT ?");
+        assert!(Direct::of(stmts[0].as_ref(), IdentifierCompare::default()).is_none());
     }
 
     #[test]
-    fn a_read_by_key_takes_the_short_way() {
-        let db = Database::new();
-        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, name VARCHAR)").expect("creates");
-        db.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')").expect("inserts");
-        let prepared = db.prepare("SELECT name FROM t WHERE id = ?").expect("prepares");
-        let lookup = prepared.short.lookup.as_ref().expect("the shape is recognised");
-        let values = vec![Value::BigInt(2)];
-        let taken = prepared.shared.lookup(
-            lookup,
-            Given::Positional(&values),
-            prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
-        );
-        let result = taken.expect("taken").expect("runs");
-        assert_eq!(result.value_at(0, 0), Value::Varchar("b".into()));
-        let values = vec![Value::Varchar("2".into())];
-        let taken = prepared.shared.lookup(
-            lookup,
-            Given::Positional(&values),
-            prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
-        );
-        assert!(taken.is_none(), "a value the plan would cast goes to the plan");
-        let prepared = db.prepare("SELECT name FROM t WHERE name = ?").expect("prepares");
-        let lookup = prepared.short.lookup.as_ref().expect("the shape is recognised");
-        let values = vec![Value::Varchar("b".into())];
-        let taken = prepared.shared.lookup(
-            lookup,
-            Given::Positional(&values),
-            prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
-        );
-        assert!(taken.is_none(), "name is no key");
+    fn recognizes_point_lookup_and_rejects_non_lookup() {
+        let short = recognize("SELECT u.name AS n, u.* FROM t AS u WHERE u.id = ? AND u.k = 42");
+        assert!(short.is_read());
+        assert!(!short.is_write());
+        assert!(matches!(short.shape(), Some(Shape::Lookup(_))));
+        let lookup = short.lookup.as_ref().expect("lookup");
+        assert_eq!(lookup.name, vec!["t"]);
+        assert_eq!(lookup.alias.as_deref(), Some("u"));
+        assert_eq!(lookup.picks.len(), 2);
+        assert_eq!(lookup.equal.len(), 2);
 
         for sql in [
             "SELECT name FROM t WHERE id = ? LIMIT 1",
@@ -1554,38 +1209,27 @@ mod tests {
             "SELECT upper(name) FROM t WHERE id = ?",
             "SELECT t.name FROM t, t AS u WHERE t.id = ?",
             "SELECT name FROM t",
+            "SELECT name FROM t WHERE id = NULL",
         ] {
-            assert!(db.prepare(sql).expect("prepares").short.lookup.is_none(), "{sql}");
+            assert!(recognize(sql).lookup.is_none(), "{sql}");
         }
     }
 
     #[test]
-    fn a_short_range_by_key_takes_the_short_way() {
-        let db = Database::new();
-        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, name VARCHAR)").expect("creates");
-        db.execute("INSERT INTO t VALUES (3, 'c'), (1, 'a'), (2, 'b')").expect("inserts");
-        let prepared =
-            db.prepare("SELECT name FROM t WHERE id >= ? ORDER BY id LIMIT ?").expect("prepares");
-        let range = prepared.short.range.as_ref().expect("the shape is recognised");
-        let values = vec![Value::BigInt(2), Value::BigInt(5)];
-        let taken = prepared.shared.range_read(
-            range,
-            Given::Positional(&values),
-            prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
-        );
-        let result = taken.expect("taken").expect("runs");
-        assert_eq!(result.len(), 2);
-        assert_eq!(result.value_at(0, 0), Value::Varchar("b".into()));
-        assert_eq!(result.value_at(1, 0), Value::Varchar("c".into()));
-        let values = vec![Value::BigInt(2), Value::BigInt(5000)];
-        let taken = prepared.shared.range_read(
-            range,
-            Given::Positional(&values),
-            prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
-        );
-        assert!(taken.is_none(), "a long range goes to the plan");
+    fn recognizes_range_read_and_rejects_non_range() {
+        let short = recognize("SELECT name FROM t WHERE id >= ? ORDER BY id LIMIT ?");
+        assert!(short.is_read());
+        assert!(matches!(short.shape(), Some(Shape::Range(_))));
+        let range = short.range.as_ref().expect("range read");
+        assert_eq!(range.reach, Reach::AtLeast);
+        assert_eq!(range.descending, None);
+        assert!(matches!(range.limit, Limit::Given(Item::Parameter(_, Some(1)))));
+
+        let flipped = recognize("SELECT * FROM t WHERE ? < id ORDER BY id DESC LIMIT 10");
+        let range = flipped.range.as_ref().expect("flipped range read");
+        assert_eq!(range.reach, Reach::Above);
+        assert_eq!(range.descending, Some(true));
+        assert!(matches!(range.limit, Limit::Rows(10)));
 
         for sql in [
             "SELECT name FROM t WHERE id >= ? ORDER BY name LIMIT 1",
@@ -1598,53 +1242,28 @@ mod tests {
             "SELECT name FROM t WHERE id <> ? ORDER BY id LIMIT 1",
             "SELECT name FROM t WHERE id >= ? ORDER BY id LIMIT 5000",
         ] {
-            assert!(db.prepare(sql).expect("prepares").short.range.is_none(), "{sql}");
+            assert!(recognize(sql).range.is_none(), "{sql}");
         }
     }
 
     #[test]
-    fn a_range_over_the_front_of_an_index_takes_the_short_way() {
-        let db = Database::new();
-        db.execute("CREATE TABLE t (a INTEGER, b VARCHAR, c BIGINT, v VARCHAR)").expect("creates");
-        db.execute("CREATE INDEX t_abc ON t (a, b, c)").expect("indexes");
-        db.execute("INSERT INTO t SELECT i % 3, 'b' || (i % 5), i, 'v' || i FROM range(30) r(i)")
-            .expect("inserts");
-        for (sql, plan) in [
-            ("SELECT v FROM t WHERE a = ? AND b = ? ORDER BY c DESC LIMIT 1", "Range t(a, b, c)"),
-            ("SELECT v FROM t WHERE b = ? AND a = ? ORDER BY c", "Range t(b, a, c)"),
-            (
-                "SELECT * FROM t WHERE a = ? AND b = ? AND c >= ? ORDER BY c LIMIT ?",
-                "Range t(a, b, c)",
-            ),
-            ("SELECT * FROM t WHERE a = ? AND c < ?", "PIPELINE"),
-            ("SELECT * FROM t WHERE a = ? ORDER BY b", "Range t(a, b)"),
-            ("SELECT * FROM t WHERE a = ?", "Range t(a)"),
-            ("SELECT * FROM t WHERE b = ?", "PIPELINE"),
-            ("SELECT * FROM t WHERE a = ? ORDER BY c", "PIPELINE"),
-        ] {
-            let prepared = db.prepare(sql).expect("prepares");
-            assert!(prepared.short.front.is_some(), "{sql}");
-            assert_eq!(prepared.explain(), plan, "{sql}");
-        }
-        let prepared = db
-            .prepare("SELECT c, v FROM t WHERE a = ? AND b = ? ORDER BY c DESC LIMIT 2")
-            .expect("prepares");
-        let front = prepared.short.front.as_ref().expect("the shape is recognised");
-        let values = vec![Value::Integer(1), Value::Varchar("b1".into())];
-        let taken = prepared.shared.front_read(
-            front,
-            Given::Positional(&values),
-            prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
-        );
-        let result = taken.expect("taken").expect("runs");
-        assert_eq!(
-            result.rows().collect::<Vec<_>>(),
-            vec![
-                vec![Value::BigInt(16), Value::Varchar("v16".into())],
-                vec![Value::BigInt(1), Value::Varchar("v1".into())],
-            ]
-        );
+    fn recognizes_front_read_and_rejects_non_front() {
+        let short =
+            recognize("SELECT * FROM t WHERE a = ? AND b = ? AND c >= ? ORDER BY c DESC LIMIT ?");
+        assert!(short.is_read());
+        assert!(matches!(short.shape(), Some(Shape::Front(_))));
+        let front = short.front.as_ref().expect("front read");
+        assert_eq!(front.equal, 2);
+        assert_eq!(front.reach, Some(Reach::AtLeast));
+        assert_eq!(front.order, Some(Some(true)));
+        assert!(matches!(front.limit, Some(Limit::Given(_))));
+        assert_eq!(front.lookup.equal.len(), 3);
+
+        // Equality-only matches both Lookup and FrontRead.
+        let both = recognize("SELECT v FROM t WHERE a = ?");
+        assert!(both.lookup.is_some());
+        assert!(both.front.is_some());
+        assert_eq!(both.shapes().into_iter().flatten().count(), 2);
 
         for sql in [
             "SELECT v FROM t WHERE a >= ? ORDER BY a LIMIT 1",
@@ -1658,56 +1277,30 @@ mod tests {
             "SELECT v FROM t WHERE a = ? OR b = ?",
             "SELECT v FROM t WHERE a <> ?",
         ] {
-            assert!(db.prepare(sql).expect("prepares").short.front.is_none(), "{sql}");
+            assert!(recognize(sql).front.is_none(), "{sql}");
         }
     }
 
     #[test]
-    fn a_write_by_key_takes_the_short_way() {
-        let db = Database::new();
-        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, name VARCHAR, n BIGINT)")
-            .expect("creates");
-        db.execute("INSERT INTO t SELECT i, 'v' || i, i FROM range(3000) r(i)").expect("inserts");
-        let prepared =
-            db.prepare("UPDATE t SET name = ?, n = n + ? WHERE id = ?").expect("prepares");
-        let write = prepared.short.write.as_ref().expect("the shape is recognised");
-        let values = vec![Value::Varchar("b".into()), Value::BigInt(5), Value::BigInt(2)];
-        let taken = prepared.shared.write_point(
-            write,
-            Given::Positional(&values),
-            prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
-        );
-        assert_eq!(taken.expect("taken").expect("runs").value_at(0, 0), Value::BigInt(1));
-        let values = vec![Value::Varchar("c".into()), Value::BigInt(5), Value::BigInt(-2)];
-        let taken = prepared.shared.write_point(
-            write,
-            Given::Positional(&values),
-            prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
-        );
-        assert_eq!(taken.expect("taken").expect("runs").value_at(0, 0), Value::BigInt(0));
-        let read = db.execute("SELECT name, n FROM t WHERE id = 2").expect("reads");
-        assert_eq!(read.value_at(0, 0), Value::Varchar("b".into()));
-        assert_eq!(read.value_at(0, 1), Value::BigInt(7));
-        let values = vec![Value::Varchar("c".into()), Value::BigInt(i64::MAX), Value::BigInt(2)];
-        let taken = prepared.shared.write_point(
-            write,
-            Given::Positional(&values),
-            prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
-        );
-        assert!(taken.is_none(), "a sum that overflows goes to the plan");
-        let prepared = db.prepare("UPDATE t SET id = ? WHERE id = ?").expect("prepares");
-        let write = prepared.short.write.as_ref().expect("the shape is recognised");
-        let values = vec![Value::BigInt(-1), Value::BigInt(2)];
-        let taken = prepared.shared.write_point(
-            write,
-            Given::Positional(&values),
-            prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
-        );
-        assert!(taken.is_none(), "a key written goes to the plan");
+    fn recognizes_point_update_and_delete() {
+        let short =
+            recognize("UPDATE t SET name = ?, n = n + ?, m = m - ?, x = NULL WHERE id = ?");
+        assert!(short.is_write());
+        assert!(matches!(short.shape(), Some(Shape::Write(_))));
+        let write = short.write.as_ref().expect("point update");
+        assert!(!write.delete);
+        assert_eq!(write.sets.len(), 4);
+        assert!(matches!(write.sets[0].1, Set::To(Item::Parameter(_, Some(0)))));
+        assert!(matches!(write.sets[1].1, Set::Add(Item::Parameter(_, Some(1)), false)));
+        assert!(matches!(write.sets[2].1, Set::Add(Item::Parameter(_, Some(2)), true)));
+        assert!(matches!(write.sets[3].1, Set::To(Item::Null)));
+
+        let del = recognize("DELETE FROM t WHERE id = ?");
+        assert!(del.is_write());
+        let write = del.write.as_ref().expect("point delete");
+        assert!(write.delete);
+        assert!(write.sets.is_empty());
+        assert_eq!(write.lookup.equal.len(), 1);
 
         for sql in [
             "UPDATE t SET name = ? WHERE id = ? RETURNING id",
@@ -1717,61 +1310,100 @@ mod tests {
             "UPDATE t SET n = id + ? WHERE id = ?",
             "UPDATE t SET name = ? FROM t AS u WHERE t.id = ?",
             "UPDATE t SET name = ?",
+            "DELETE FROM t",
+            "DELETE FROM t WHERE id = ? RETURNING id",
         ] {
-            assert!(db.prepare(sql).expect("prepares").short.write.is_none(), "{sql}");
+            assert!(recognize(sql).write.is_none(), "{sql}");
         }
-        let delete = db.prepare("DELETE FROM t WHERE id = ?").expect("prepares");
-        assert!(delete.short.write.as_ref().is_some_and(|write| write.delete));
     }
 
-    /// A plan bound once runs again with the values of each execution and the facts the tables
-    /// have by then, so it answers what binding again would have.
     #[test]
-    fn a_plan_bound_once_runs_again_with_other_values() {
-        let db = Database::new();
-        db.execute("CREATE TABLE o (w INTEGER, d INTEGER, i INTEGER)").expect("creates");
-        db.execute("CREATE TABLE s (w INTEGER, i INTEGER, q INTEGER)").expect("creates");
-        db.execute("INSERT INTO o SELECT r % 3, r % 10, r FROM range(100) t(r)").expect("inserts");
-        db.execute("INSERT INTO s SELECT r % 3, r, r % 20 FROM range(100) t(r)").expect("inserts");
-        let level = "SELECT count(DISTINCT s.i) FROM o, s WHERE o.w = ? AND o.d = ? AND s.w = o.w \
-                     AND s.i = o.i AND s.q < ?";
-        let grouped = "SELECT max(c) FROM (SELECT i, count(*) AS c FROM o WHERE w = ? GROUP BY i)";
-        let kept = [db.prepare(level).expect("prepares"), db.prepare(grouped).expect("prepares")];
-        let same = |at: usize, values: &[Value]| {
-            let sql = [level, grouped][at];
-            let fresh = db.prepare(sql).expect("prepares").value(values).expect("runs");
-            assert_eq!(kept[at].value(values).expect("runs"), fresh, "{sql} with {values:?}");
-        };
-        let ints = |values: &[i32]| values.iter().map(|&v| Value::Integer(v)).collect::<Vec<_>>();
+    fn recognizes_point_upsert_variants() {
+        let nothing = recognize("INSERT INTO t VALUES (?, ?) ON CONFLICT (id) DO NOTHING");
+        assert!(nothing.is_write());
+        assert!(matches!(nothing.shape(), Some(Shape::Upsert(_))));
+        let upsert = nothing.upsert.as_ref().expect("upsert do nothing");
+        assert_eq!(upsert.key, vec!["id"]);
+        assert!(matches!(upsert.action, Action::Nothing));
 
-        same(0, &ints(&[1, 1, 10]));
-        assert_eq!(kept[0].kept.len(), 1, "the plan is kept");
-        same(0, &ints(&[2, 5, 15]));
-        same(1, &ints(&[1]));
-        assert_eq!(kept[1].kept.len(), 1, "the plan is kept");
-        // Rows that put `i` out of order and land beside a group already seen.
-        db.execute("INSERT INTO o VALUES (1, 1, 1), (1, 1, 1), (0, 0, NULL)").expect("inserts");
-        db.execute("DELETE FROM s WHERE i = 1").expect("deletes");
-        same(0, &ints(&[1, 1, 10]));
-        same(1, &ints(&[1]));
-        assert_eq!(kept[1].value(&ints(&[1])).expect("runs"), Value::BigInt(3));
-        same(0, &[Value::BigInt(0), Value::Integer(0), Value::Integer(19)]);
-        assert_eq!(kept[0].kept.len(), 2, "one plan for each set of types");
+        let replace = recognize("INSERT OR REPLACE INTO t VALUES (?, ?)");
+        let upsert = replace.upsert.as_ref().expect("insert or replace");
+        assert!(upsert.key.is_empty());
+        assert!(matches!(upsert.action, Action::Replace));
 
-        // A change of what the names resolve to binds again.
-        db.execute("ALTER TABLE s ADD COLUMN extra INTEGER").expect("alters");
-        same(0, &ints(&[0, 3, 4]));
-        assert_eq!(kept[0].kept.len(), 1, "the plans of the names before are let go");
+        let ignore = recognize("INSERT OR IGNORE INTO t VALUES (?, ?)");
+        assert!(matches!(ignore.upsert.as_ref().map(|u| &u.action), Some(Action::Nothing)));
 
-        // A value read while binding, or the clock, leaves nothing to keep.
+        let update = recognize(
+            "INSERT INTO t (id, name, n) VALUES (?, ?, ?) \
+             ON CONFLICT (id) DO UPDATE SET name = excluded.name, n = n + excluded.n",
+        );
+        let upsert = update.upsert.as_ref().expect("upsert do update");
+        let Action::Update(changes) = &upsert.action else { panic!("expected update action") };
+        assert_eq!(changes.len(), 2);
+        assert!(matches!(&changes[0], (col, Change::To(Source::Excluded(src))) if col == "name" && src == "name"));
+        assert!(matches!(&changes[1], (col, Change::Add(Source::Excluded(src), false)) if col == "n" && src == "n"));
+
         for sql in [
-            "SELECT count(*) FROM (SELECT * FROM o LIMIT ?)",
-            "SELECT count(*) FROM o WHERE w = ? AND now() IS NOT NULL",
-            "SELECT count(*) FROM range(?)",
+            "INSERT INTO t VALUES (1, 'a'), (2, 'b') ON CONFLICT DO NOTHING",
+            "INSERT INTO t VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name WHERE id > 0",
+            "INSERT INTO t VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING id",
         ] {
-            let prepared = db.prepare(sql).expect("prepares");
-            prepared.value(&ints(&[2])).expect("runs");
-            assert!(prepared.kept.is_empty(), "{sql}");
+            assert!(recognize(sql).upsert.is_none(), "{sql}");
         }
+    }
+
+    #[test]
+    fn helpers_and_caches_work() {
+        assert_eq!(numbered("1"), Some(0));
+        assert_eq!(numbered("12"), Some(11));
+        assert_eq!(numbered("0"), None);
+        assert_eq!(numbered("01"), None);
+        assert_eq!(numbered("name"), None);
+
+        assert!(numbered_one_to_n(&["2".into(), "1".into(), "3".into()]));
+        assert!(!numbered_one_to_n(&["1".into(), "1".into()]));
+        assert!(!numbered_one_to_n(&["1".into(), "3".into()]));
+        assert!(!numbered_one_to_n(&["a".into()]));
+
+        let values = vec![Value::Integer(10), Value::Varchar("hi".into())];
+        let pos = Given::Positional(&values);
+        assert_eq!(pos.value(&Item::Null), Some(Value::Null));
+        assert_eq!(pos.value(&Item::Value(Value::Boolean(true))), Some(Value::Boolean(true)));
+        assert_eq!(pos.value(&Item::Parameter("2".into(), Some(1))), Some(Value::Varchar("hi".into())));
+        assert_eq!(pos.value(&Item::Parameter("3".into(), Some(2))), None);
+
+        let named = Parameters::positional(values.clone());
+        let by_name = Given::Named(&named);
+        assert_eq!(by_name.value(&Item::Parameter("1".into(), Some(0))), Some(Value::Integer(10)));
+
+        // Multi-statement input produces an empty `Short`.
+        let multi = Short::of(&parse("SELECT 1; SELECT 2"), IdentifierCompare::default());
+        assert!(multi.is_empty());
+
+        // `Found` and `Resolved` caches drop entries on generation/naming mismatch and reset on clone.
+        let found = Found::default();
+        let qname = QualifiedName::new("memory", "main", "t");
+        found.keep(7, qname.clone(), Targets { at: vec![0], fills: vec![], returning: None });
+        assert!(found.clone().take(7).is_none());
+        assert!(found.take(8).is_none());
+        found.keep(7, qname.clone(), Targets { at: vec![0], fills: vec![], returning: None });
+        assert!(found.take(7).is_some());
+
+        let resolved = Resolved::default();
+        let target = Arc::new(Target {
+            name: qname,
+            key: vec![0],
+            columns: vec![1],
+            names: Arc::from([String::from("v")]),
+            types: Arc::from([LogicalType::Integer]),
+            origins: Arc::from([None]),
+            zoned: false,
+            sets: vec![],
+        });
+        resolved.keep(3, Arc::clone(&target));
+        assert!(resolved.clone().get(3).is_none());
+        assert!(resolved.get(4).is_none());
+        assert!(resolved.get(3).is_some());
     }
 }

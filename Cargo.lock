@@ -248,6 +248,7 @@ version = "0.10.16"
 name = "brew-physical-planner"
 version = "0.10.16"
 dependencies = [
+ "brew-catalog",
  "brew-common",
  "brew-expr",
  "brew-functions",

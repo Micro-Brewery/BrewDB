@@ -3,6 +3,7 @@
 //! Database owns one resource set; session owns each connection's mutable state.
 #![forbid(unsafe_code)]
 
+mod checkpoint;
 mod command;
 mod config;
 mod connection;
@@ -19,6 +20,7 @@ mod ordered;
 mod persistence;
 mod prepared;
 mod query;
+mod query_scope;
 mod recluster;
 mod result;
 mod session;
