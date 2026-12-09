@@ -1,7 +1,5 @@
 //! Dual-backend query execution, result materialization, and metrics instrumentation.
 
-pub(crate) mod compiled_host;
-
 use brew_logical_planner as logical;
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -262,7 +260,7 @@ pub(crate) fn is_native_summary_aggregate(
     }
     let source =
         QualifiedName::new(plan.string(source_catalog), plan.string(schema), plan.string(table));
-    state.cask(&source).is_ok_and(|cask| cask.rows().is_native())
+    state.row_storage(&source).is_ok_and(|storage| storage.rows().is_native())
 }
 
 /// Whether the optimized plan of `ast` gives the same answer when it runs again in a later
@@ -682,6 +680,23 @@ pub(crate) fn streams(
             .is_none_or(|rows| rows >= STREAM_FROM)
 }
 
+/// Plans `plan` through `brew-physical-planner` and compiles it with `brew-exec-compiled`.
+///
+/// # Errors
+/// Returns [`brew_exec_compiled::Refusal`] when physical planning or compiled lowering/codegen
+/// declines the query.
+pub fn compile_plan(
+    plan: &Plan,
+    driver: Option<&dyn brew_physical_planner::ScanDriver>,
+    cancel: &brew_common::Cancel,
+    options: brew_exec_compiled::Options,
+) -> std::result::Result<brew_exec_compiled::Compiled, brew_exec_compiled::Refusal> {
+    let physical = brew_physical_planner::plan_physical(plan, plan.root()).map_err(|err| {
+        brew_exec_compiled::Refusal::new(plan.node(plan.root()).keyword(), err.message().to_owned())
+    })?;
+    brew_exec_compiled::compile_physical(&physical, plan, driver, cancel, options)
+}
+
 /// Runs a plan the compiled engine took, with the same budget and the same timing fields `run`
 /// fills, so a benchmark reads either engine the same way.
 pub(crate) fn run_compiled(
@@ -699,7 +714,7 @@ pub(crate) fn run_compiled(
     }
     memory.forget_peak();
     let driving = Span::start();
-    let host = compiled_host::compiled_host(plan, state);
+    let host = brew_exec_vectorized::scan_driver(plan, &state);
     let qc = brew_exec_compiled::Under {
         execution: cancel.execution(under.budget, session),
         seams,
@@ -809,12 +824,8 @@ impl brew_exec_vectorized::ExplainHost for EngineExplainHost<'_> {
         inner.set_root(request.input);
 
         if request.codegen {
-            let text = match compiled_host::compile_plan(
-                &inner,
-                Some(self.state),
-                self.cancel,
-                self.qc_options,
-            ) {
+            let driver = brew_exec_vectorized::scan_driver(&inner, &self.state);
+            let text = match compile_plan(&inner, Some(&driver), self.cancel, self.qc_options) {
                 Ok(compiled) => compiled.explain(),
                 Err(refusal) => format!("refused: {refusal}"),
             };

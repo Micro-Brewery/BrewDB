@@ -445,7 +445,7 @@ fn the_internal_views_are_not_written_into_the_file() {
 /// A view made against a database whose tables are already committed reaches the file too.
 ///
 /// The checkpoint this takes writes a new catalog over the same pages rather than the whole file
-/// again, which is asserted where it can be seen, in `brew_storage_native`'s
+/// again, which is asserted where it can be seen, in `brew_storage_cask`'s
 /// `restating_the_views_leaves_every_table_where_it_was`. What is worth asserting from out here is
 /// that the path is taken at all and that the table is still readable through the generation it
 /// commits, since carrying the wrong directory pointers forward is how that would go wrong.

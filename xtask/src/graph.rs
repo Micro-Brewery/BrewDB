@@ -35,8 +35,8 @@
 use std::path::Path;
 use std::time::Duration;
 
-use brew_storage_native::Catalog;
-use brew_storage_native::graph::{Built, BuiltLink, Edge, build_key_maps, build_links};
+use brew_storage_cask::Catalog;
+use brew_storage_cask::graph::{Built, BuiltLink, Edge, build_key_maps, build_links};
 
 /// Builds a key map over every column named on the command line, then prints what each one cost.
 pub(crate) fn run(args: &[String]) -> Result<(), String> {

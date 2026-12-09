@@ -15,7 +15,7 @@ use brew_expr::ExprAccess;
 use brew_physical_planner::PhysicalPlan;
 use brew_pipeline::{ExecutableSink, MetaPipeline};
 
-use crate::driver::{Compiled, CompiledHost, Options, Tier, compile_physical};
+use crate::driver::{Compiled, Options, ScanDriver, Tier, compile_physical};
 
 /// Reason the compiled backend declined a physical plan or sub-pipeline, triggering clean fallback
 /// to `brew-exec-vectorized` without failing the query.
@@ -101,7 +101,7 @@ impl CompiledLowerer {
         &self,
         physical: &PhysicalPlan,
         expressions: &dyn ExprAccess,
-        host: Option<&dyn CompiledHost>,
+        host: Option<&dyn ScanDriver>,
         cancel: &Cancel,
     ) -> Result<Compiled, CompileRefusal> {
         let options = Options { tier: self.tier.into(), ..Options::default() };

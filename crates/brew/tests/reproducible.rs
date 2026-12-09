@@ -17,7 +17,7 @@
 use brew::Database;
 use brew_catalog::QualifiedName;
 use brew_storage::Rows;
-use brew_storage_native::Reads;
+use brew_storage_cask::Reads;
 
 /// Queries with enough shape in them that a cardinality estimate could move a plan if anything let
 /// it. A join has a build side to choose, a group by and a sort are both above a filter, and the
@@ -62,7 +62,7 @@ fn reads(database: &Database) -> Reads {
         .with_table_storage(&name, |storage| {
             match storage.row_storage().expect("row storage").rows() {
                 Rows::Native(reader) => {
-                    brew_storage_native::native_reader(reader.as_ref())
+                    brew_storage_cask::cask_reader(reader.as_ref())
                         .expect("native reader")
                         .reads()
                 }

@@ -6,9 +6,14 @@ use std::sync::atomic::Ordering;
 
 use brew_logical_planner::bind::{Bound, Parameters, Placeholders, Write};
 use brew_catalog::{Catalog, DEFAULT_CATALOG, DETACHED, Entry, QualifiedName, TableMeta};
-use brew_common::{DeclaredType, Error, LogicalType, Memory, Origin, Result, Session, Value};
-use brew_parser::statement::{SqlStatement, StatementKind};
+use brew_common::{Error, LogicalType, Memory, Origin, Result, Session, Value};
 use brew_logical_planner::{NodeRef, Plan};
+use brew_parser::statement::{SqlStatement, StatementKind};
+use brew_physical_planner::direct_exec::{
+    DirectPlanShape, coerce_value, execute_point, execute_prefix, execute_range, execute_spot,
+    format_direct_plan, keys_fit, quoted_text, returning_chunks, row_matches_as_given, shifted,
+    unzoned,
+};
 use brew_vector::{Chunk, Vector};
 
 use crate::journal::Journal;
@@ -89,11 +94,11 @@ impl Shared {
                 if transacting {
                     self.refuse_row_keys_since(&state, &name, &rows)?;
                 }
-                let (meta, cask) = state.table_appending(&name)?;
+                let (meta, storage) = state.table_appending(&name)?;
                 // Several rows go in together, so a key the last one repeats leaves out the first.
                 match rows.as_slice() {
-                    [row] => cask.append_row(row)?,
-                    many => cask
+                    [row] => storage.append_row(row)?,
+                    many => storage
                         .append_rows(&many.iter().map(|row| row.to_vec()).collect::<Vec<_>>())?,
                 }
                 if journals && let Some(rows) = &staged {
@@ -121,23 +126,8 @@ impl Shared {
 }
 
 impl Shared {
-    /// What a `RETURNING` list of columns gives for `rows` as they went in, each one already of its
-    /// column's type.
-    pub(crate) fn returned(
-        &self,
-        target: &crate::prepared::Target,
-        rows: &[&[Value]],
-    ) -> Result<QueryResult> {
-        let columns = target
-            .columns
-            .iter()
-            .zip(target.types.iter())
-            .map(|(&at, ty)| {
-                let values = rows.iter().map(|row| row[at].clone()).collect::<Vec<_>>();
-                Vector::from_values(ty.clone(), &values)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let chunks = if rows.is_empty() { Vec::new() } else { vec![Chunk::new(columns)?] };
+    /// Wraps direct-path `chunks` in a [`QueryResult`] using `target`'s cached metadata.
+    fn direct_result(&self, target: &crate::prepared::Target, chunks: Vec<Chunk>) -> QueryResult {
         let reservation = Memory::unlimited().reservation();
         let result = QueryResult::new(
             Arc::clone(&target.names),
@@ -146,7 +136,20 @@ impl Shared {
             reservation,
         )
         .with_origins(&target.origins);
-        Ok(if target.zoned { result.in_session(self.session()) } else { result })
+        // The session is built under a lock every statement shares, and only a zoned value
+        // reads it.
+        if target.zoned { result.in_session(self.session()) } else { result }
+    }
+
+    /// What a `RETURNING` list of columns gives for `rows` as they went in, each one already of its
+    /// column's type.
+    pub(crate) fn returned(
+        &self,
+        target: &crate::prepared::Target,
+        rows: &[&[Value]],
+    ) -> Result<QueryResult> {
+        let chunks = returning_chunks(&target.columns, &target.types, rows)?;
+        Ok(self.direct_result(target, chunks))
     }
 }
 
@@ -223,31 +226,18 @@ impl Shared {
             }
         };
         let table = state.catalog.table(&target.name).ok()?;
-        if !keys_fit(table, &target.key, &values) {
+        if !keys_fit(table.columns(), |at| table.declared_type(at), &target.key, &values) {
             return None;
         }
         let storage = state.table_storage(&target.name).ok()?.point_lookup()?;
         let mut unanswered = false;
         let result = kept(sql, 0, query, |_| {
-            let Some(point) = storage.point(&target.key, &values, &target.columns)? else {
+            let Some(chunks) = execute_point(storage, &target.key, &values, &target.columns)?
+            else {
                 unanswered = true;
                 return Err(Error::internal("a point read the table cannot answer by its key"));
             };
-            let chunks = match point {
-                brew_storage::Point::Absent => Vec::new(),
-                brew_storage::Point::Found(chunk) => vec![chunk],
-            };
-            let reservation = Memory::unlimited().reservation();
-            let result = QueryResult::new(
-                Arc::clone(&target.names),
-                Arc::clone(&target.types),
-                chunks,
-                reservation,
-            )
-            .with_origins(&target.origins);
-            // The session is built under a lock every statement shares, and only a zoned value
-            // reads it.
-            Ok(if target.zoned { result.in_session(self.session()) } else { result })
+            Ok(self.direct_result(&target, chunks))
         });
         if !unanswered {
             query.reads().note_key(table, &target.key, &values);
@@ -287,27 +277,25 @@ impl Shared {
         };
         let table = state.catalog.table(&target.name).ok()?;
         let [key] = target.key.as_slice() else { return None };
-        if !keys_fit(table, &target.key, std::slice::from_ref(&bound)) {
+        if !keys_fit(
+            table.columns(),
+            |at| table.declared_type(at),
+            &target.key,
+            std::slice::from_ref(&bound),
+        ) {
             return None;
         }
         let storage = state.table_storage(&target.name).ok()?.point_lookup()?;
         let mut unanswered = false;
         let result = kept(sql, 0, query, |_| {
             let reach = (range.reach, &bound);
-            let Some(chunks) = storage.range(*key, reach, descending, limit, &target.columns)?
+            let Some(chunks) =
+                execute_range(storage, *key, reach, descending, limit, &target.columns)?
             else {
                 unanswered = true;
                 return Err(Error::internal("a range read the table cannot answer by its key"));
             };
-            let reservation = Memory::unlimited().reservation();
-            let result = QueryResult::new(
-                Arc::clone(&target.names),
-                Arc::clone(&target.types),
-                chunks,
-                reservation,
-            )
-            .with_origins(&target.origins);
-            Ok(if target.zoned { result.in_session(self.session()) } else { result })
+            Ok(self.direct_result(&target, chunks))
         });
         // A serializable transaction takes a short range for a read of the whole table.
         if !unanswered {
@@ -359,7 +347,7 @@ impl Shared {
         let equal = front.equal;
         // A value that the normalized form of its column does not hold as the column does, such
         // as a `char(n)` with trailing spaces, is left to the plan, as for a point read.
-        if !keys_fit(table, &target.key, &values) {
+        if !keys_fit(table.columns(), |at| table.declared_type(at), &target.key, &values) {
             return None;
         }
         let storage = state.table_storage(&target.name).ok()?.point_lookup()?;
@@ -369,22 +357,13 @@ impl Shared {
         let mut unanswered = false;
         let result = kept(sql, 0, query, |_| {
             let fronted = (&target.key[..equal], &values[..equal]);
-            let read = storage.prefix(fronted, bound, order, (limit, most), &target.columns)?;
             let Some(chunks) =
-                read.filter(|chunks| chunks.iter().map(Chunk::len).sum::<usize>() <= RANGE_ROWS)
+                execute_prefix(storage, fronted, bound, order, (limit, most), &target.columns)?
             else {
                 unanswered = true;
                 return Err(Error::internal("a range read the table cannot answer by an index"));
             };
-            let reservation = Memory::unlimited().reservation();
-            let result = QueryResult::new(
-                Arc::clone(&target.names),
-                Arc::clone(&target.types),
-                chunks,
-                reservation,
-            )
-            .with_origins(&target.origins);
-            Ok(if target.zoned { result.in_session(self.session()) } else { result })
+            Ok(self.direct_result(&target, chunks))
         });
         // A serializable transaction takes a read over the front of a key for a read of the whole
         // table, as it does a short range.
@@ -413,10 +392,9 @@ impl Shared {
             return None;
         }
         let state = self.read();
-        let named = |name: &QualifiedName, key: &[usize]| {
+        let key_names = |name: &QualifiedName, key: &[usize]| -> Option<Vec<&str>> {
             let fields = state.catalog.table(name).ok()?.columns();
-            let key: Vec<&str> = key.iter().map(|&at| fields[at].name.as_str()).collect();
-            Some(format!("{}({})", name.table, key.join(", ")))
+            Some(key.iter().map(|&at| fields[at].name.as_str()).collect())
         };
         match shape {
             Shape::Insert(direct) => {
@@ -424,72 +402,99 @@ impl Shared {
                     return None;
                 }
                 let (name, _) = direct_targets(&state, direct)?;
-                let plan = if direct.rows.len() == 1 { "InsertOne" } else { "InsertRows" };
-                Some(format!("{plan} {}", name.table))
+                Some(format_direct_plan(DirectPlanShape::Insert {
+                    table: &name.table,
+                    row_count: direct.rows.len(),
+                }))
             }
             Shape::Lookup(lookup) => {
                 let target = lookup_target(&state.catalog, lookup)?;
-                let finds = match state.cask(&target.name) {
-                    Ok(cask) => cask.finds_by(&target.key),
+                let finds = match state.row_storage(&target.name) {
+                    Ok(storage) => storage.finds_by(&target.key),
                     Err(_) => state.table_storage(&target.name).ok()?.point_lookup().is_some(),
                 };
                 if !finds {
                     return None;
                 }
-                Some(format!("POINT Lookup {}", named(&target.name, &target.key)?))
+                let key_columns = key_names(&target.name, &target.key)?;
+                Some(format_direct_plan(DirectPlanShape::Point {
+                    table: &target.name.table,
+                    key_columns: &key_columns,
+                }))
             }
             Shape::Write(write) if write.delete => {
                 let target = point_write_target(&state.catalog, write)?;
-                let cask = state.cask(&target.name).ok()?;
+                let storage = state.row_storage(&target.name).ok()?;
                 if !self.instance.writable
-                    || !cask.finds_by(&target.key)
+                    || !storage.finds_by(&target.key)
                     || state.catalog.referenced(&target.name)
                 {
                     return None;
                 }
-                Some(format!("DeleteOne {}", named(&target.name, &target.key)?))
+                let key_columns = key_names(&target.name, &target.key)?;
+                Some(format_direct_plan(DirectPlanShape::Delete {
+                    table: &target.name.table,
+                    key_columns: &key_columns,
+                }))
             }
             Shape::Write(write) => {
                 let target = point_write_target(&state.catalog, write)?;
-                let (table, cask) = state.table_and_cask(&target.name).ok()?;
+                let (table, storage) = state.table_and_storage(&target.name).ok()?;
                 if !self.instance.writable
-                    || !cask.finds_by(&target.key)
+                    || !storage.finds_by(&target.key)
                     || !writes_in_place(&state.catalog, &target)
                 {
                     return None;
                 }
                 let fields = table.columns();
-                let sets: Vec<&str> =
+                let set_columns: Vec<&str> =
                     target.sets.iter().map(|&at| fields[at].name.as_str()).collect();
-                let key = named(&target.name, &target.key)?;
+                let key_columns = key_names(&target.name, &target.key)?;
                 // Every value added to what the column held, section 13.4's additive update.
                 let delta =
                     write.sets.iter().all(|(_, set)| matches!(set, crate::prepared::Set::Add(..)));
-                let plan = if delta { "DeltaOne" } else { "UpdateOne" };
-                Some(format!("{plan} {key} SET {}", sets.join(", ")))
+                Some(format_direct_plan(DirectPlanShape::Update {
+                    table: &target.name.table,
+                    key_columns: &key_columns,
+                    set_columns: &set_columns,
+                    delta,
+                }))
             }
             Shape::Range(range) => {
                 let target = lookup_target(&state.catalog, &range.lookup)?;
                 let [key] = target.key.as_slice() else { return None };
-                if !state.cask(&target.name).ok()?.ranges_by(*key) {
+                if !state.row_storage(&target.name).ok()?.ranges_by(*key) {
                     return None;
                 }
-                Some(format!("Range {}", named(&target.name, &target.key)?))
+                let key_columns = key_names(&target.name, &target.key)?;
+                Some(format_direct_plan(DirectPlanShape::Range {
+                    table: &target.name.table,
+                    key_columns: &key_columns,
+                }))
             }
             Shape::Front(front) => {
                 let target = lookup_target(&state.catalog, &front.lookup)?;
                 let (front, next) = target.key.split_at(front.equal);
-                if !state.cask(&target.name).ok()?.reads_front(front, next.first().copied()) {
+                if !state.row_storage(&target.name).ok()?.reads_front(front, next.first().copied())
+                {
                     return None;
                 }
-                Some(format!("Range {}", named(&target.name, &target.key)?))
+                let key_columns = key_names(&target.name, &target.key)?;
+                Some(format_direct_plan(DirectPlanShape::Prefix {
+                    table: &target.name.table,
+                    key_columns: &key_columns,
+                }))
             }
             Shape::Upsert(upsert) => {
                 if !self.instance.writable {
                     return None;
                 }
                 let (name, _, key) = upsert_target(&state, upsert)?;
-                Some(format!("Upsert {}", named(&name, &key)?))
+                let key_columns = key_names(&name, &key)?;
+                Some(format_direct_plan(DirectPlanShape::Upsert {
+                    table: &name.table,
+                    key_columns: &key_columns,
+                }))
             }
         }
     }
@@ -515,7 +520,7 @@ impl Shared {
         let writing = (!transacting).then(|| self.writing());
         let mut state = self.write();
         let (name, targets, key) = upsert_target(&state, upsert)?;
-        let (table, cask) = state.table_and_cask(&name).ok()?;
+        let (table, storage) = state.table_and_storage(&name).ok()?;
         let fields = table.columns();
         let [items] = upsert.insert.rows.as_slice() else { return None };
         let row = typed_row(items, given, &targets, table)?;
@@ -524,7 +529,7 @@ impl Shared {
         }
         let values: Vec<Value> = key.iter().map(|&at| row[at].clone()).collect();
         let all: Vec<usize> = (0..fields.len()).collect();
-        let spotted = cask.spot(&key, &values, &all).ok()??;
+        let spotted = execute_spot(storage, &key, &values, &all).ok()??;
         query.reads().note_key(table, &key, &values);
         let Some((spot, held)) = spotted else {
             // Nobody holds the key, so the row goes in.
@@ -533,8 +538,8 @@ impl Shared {
                 self.refuse_row_keys_since(&state, &name, &[row.as_slice()]).ok()?;
             }
             let result = kept(sql, 0, query, |_| {
-                let (meta, cask) = state.table_appending(&name)?;
-                cask.append_row(&row)?;
+                let (meta, storage) = state.table_appending(&name)?;
+                storage.append_row(&row)?;
                 if let Some(rows) = &staged {
                     self.stage_rows(&name, meta.columns(), rows);
                 }
@@ -554,18 +559,8 @@ impl Shared {
             upsert.insert.compare.find(fields.iter().map(|field| field.name.as_str()), written)
         };
         // A value of the column at `at`, as the plan's cast to it would leave it.
-        let typed = |value: Value, at: usize| {
-            let ty = &fields[at].ty;
-            if !fits_declared(&value, table.declared_type(at)) {
-                None
-            } else if value.is_null() || value.is_of(ty) {
-                Some(value)
-            } else if widens(&value.logical_type(), ty) {
-                brew_functions::common::cast::cast_value(&value, ty, false).ok()
-            } else {
-                None
-            }
-        };
+        let typed =
+            |value: Value, at: usize| coerce_value(&value, &fields[at].ty, table.declared_type(at));
         let mut sets = Vec::new();
         let mut written = Vec::new();
         match &upsert.action {
@@ -614,7 +609,7 @@ impl Shared {
         }
         let watched = transacting || self.registry().watched();
         let claim = if watched {
-            self.claim(table, cask, false, (&[spot.number], cask.rows().len()), None).ok()?
+            self.claim(table, storage, false, (&[spot.number], storage.rows().len()), None).ok()?
         } else {
             None
         };
@@ -699,11 +694,13 @@ impl Shared {
         };
         let name = &target.name;
         let sets = target.sets.as_slice();
-        let (table, cask) = state.table_and_cask(name).ok()?;
-        if !writes_in_place(&state.catalog, &target) || !keys_fit(table, &target.key, &keys) {
+        let (table, storage) = state.table_and_storage(name).ok()?;
+        if !writes_in_place(&state.catalog, &target)
+            || !keys_fit(table.columns(), |at| table.declared_type(at), &target.key, &keys)
+        {
             return None;
         }
-        let spotted = cask.spot(&target.key, &keys, &target.columns).ok()??;
+        let spotted = execute_spot(storage, &target.key, &keys, &target.columns).ok()??;
         query.reads().note_key(table, &target.key, &keys);
         let Some((spot, row)) = spotted else {
             // No row holds the key, so nothing changes and there is nothing to commit.
@@ -717,8 +714,8 @@ impl Shared {
             // is off and every write of a row is to fail as the pin's does.
             let delta = write.sets.iter().all(|(_, set)| matches!(set, Set::Add(..)))
                 && !self.instance.settings.lock_timeout().is_zero();
-            let at = (&[spot.number][..], cask.rows().len());
-            self.claim(table, cask, false, at, Some((sets, delta))).ok()?
+            let at = (&[spot.number][..], storage.rows().len());
+            self.claim(table, storage, false, at, Some((sets, delta))).ok()?
         } else {
             None
         };
@@ -729,16 +726,7 @@ impl Shared {
             let ty = &fields[column].ty;
             let value = match set {
                 Set::To(item) => {
-                    let value = given.value(item)?;
-                    if !fits_declared(&value, table.declared_type(column)) {
-                        return None;
-                    } else if value.is_null() || value.is_of(ty) {
-                        value
-                    } else if widens(&value.logical_type(), ty) {
-                        brew_functions::common::cast::cast_value(&value, ty, false).ok()?
-                    } else {
-                        return None;
-                    }
+                    coerce_value(&given.value(item)?, ty, table.declared_type(column))?
                 }
                 Set::Add(item, minus) => {
                     let was = row.column(column).ok()?.try_value_at(0).ok()?;
@@ -831,8 +819,8 @@ impl Shared {
         if state.catalog.referenced(name) {
             return None;
         }
-        let (table, cask) = state.table_and_cask(name).ok()?;
-        let spotted = cask.spot(&target.key, &keys, &target.key).ok()??;
+        let (table, storage) = state.table_and_storage(name).ok()?;
+        let spotted = execute_spot(storage, &target.key, &keys, &target.key).ok()??;
         query.reads().note_key(table, &target.key, &keys);
         let Some((spot, _)) = spotted else {
             drop(state);
@@ -840,10 +828,13 @@ impl Shared {
             return Some(kept(sql, 0, query, |_| QueryResult::changed(0)));
         };
         let number = [spot.number];
-        let len = cask.rows().len();
+        let len = storage.rows().len();
         let watched = transacting || self.registry().watched();
-        let claim =
-            if watched { self.claim(table, cask, true, (&number, len), None).ok()? } else { None };
+        let claim = if watched {
+            self.claim(table, storage, true, (&number, len), None).ok()?
+        } else {
+            None
+        };
         let oid = table.oid();
         let logs = self.journal().as_ref().is_some_and(Journal::logs);
         let staged = logs.then(|| {
@@ -948,7 +939,7 @@ pub(crate) fn upsert_target(
         return None;
     }
     let targets = targets.at;
-    let (table, cask) = state.table_and_cask(&name).ok()?;
+    let (table, storage) = state.table_and_storage(&name).ok()?;
     let guards = table.guards();
     let [guard] = guards.as_slice() else { return None };
     if !upsert.key.is_empty() {
@@ -1005,7 +996,7 @@ pub(crate) fn upsert_target(
         }),
         _ => false,
     };
-    if pointed || rekeys || !cask.finds_by(&guard.columns) {
+    if pointed || rekeys || !storage.finds_by(&guard.columns) {
         return None;
     }
     Some((name, targets, guard.columns.clone()))
@@ -1022,19 +1013,7 @@ pub(crate) fn typed_row(
     let fields = table.columns();
     let mut row = vec![Value::Null; fields.len()];
     for (item, &at) in items.iter().zip(targets) {
-        let value = given.value(item)?;
-        let ty = &fields[at].ty;
-        let value = if !fits_declared(&value, table.declared_type(at)) {
-            return None;
-        } else if value.is_null() {
-            Value::Null
-        } else if value.is_of(ty) {
-            value
-        } else if widens(&value.logical_type(), ty) {
-            brew_functions::common::cast::cast_value(&value, ty, false).ok()?
-        } else {
-            return None;
-        };
+        let value = coerce_value(&given.value(item)?, &fields[at].ty, table.declared_type(at))?;
         if value.is_null() && fields[at].not_null {
             return None;
         }
@@ -1049,47 +1028,21 @@ pub(crate) fn as_given<'a>(
     targets: &[usize],
     table: &TableMeta,
 ) -> Option<&'a [Value]> {
-    let fields = table.columns();
     use crate::prepared::{Given, Item};
     let Given::Positional(values) = given else { return None };
     let [items] = direct.rows.as_slice() else { return None };
-    let fits = values.len() == fields.len()
-        && items.len() == fields.len()
-        && items.iter().zip(targets).enumerate().all(|(column, (item, &at))| {
-            at == column && matches!(item, Item::Parameter(_, Some(place)) if *place == column)
-        })
-        && values.iter().zip(fields).enumerate().all(|(at, (value, field))| {
-            let typed = if value.is_null() { !field.not_null } else { value.is_of(&field.ty) };
-            typed && fits_declared(value, table.declared_type(at))
+    let positional = items.len() == targets.len()
+        && items.iter().enumerate().all(|(column, item)| {
+            matches!(item, Item::Parameter(_, Some(place)) if *place == column)
         });
-    fits.then_some(values)
-}
-
-/// Whether a string goes into a column of this PostgreSQL type with no change. A `name` holds at
-/// most 63 bytes, and a `varchar(n)` or a `char(n)` at most n characters. A `char(n)` value is
-/// kept with no trailing spaces. A value that the length rule of its type cuts, refuses or changes
-/// is left to the plan, which applies the rule. A string of n bytes or less has n characters or
-/// less, so the check counts no characters. A string for a column of another declared type is left
-/// to the plan too.
-pub(crate) fn fits_declared(value: &Value, declared: Option<DeclaredType>) -> bool {
-    const NAME: u32 = 19;
-    const BPCHAR: u32 = 1042;
-    const VARCHAR: u32 = 1043;
-    const TEXT: u32 = 25;
-    let (Value::Varchar(text), Some(declared)) = (value, declared) else { return true };
-    let max = match declared.oid {
-        NAME => 63,
-        VARCHAR | BPCHAR if declared.typmod >= 4 => (declared.typmod - 4) as usize,
-        TEXT | VARCHAR | BPCHAR => return true,
-        _ => return false,
-    };
-    text.len() <= max && !(declared.oid == BPCHAR && text.ends_with(' '))
-}
-
-/// Whether the key values of a point read or a point write fit the key columns as
-/// [`fits_declared`] has it.
-pub(crate) fn keys_fit(table: &TableMeta, key: &[usize], values: &[Value]) -> bool {
-    key.iter().zip(values).all(|(&at, value)| fits_declared(value, table.declared_type(at)))
+    (positional
+        && row_matches_as_given(
+            table.columns(),
+            |at| table.declared_type(at),
+            targets,
+            values,
+        ))
+    .then_some(values)
 }
 
 /// The table a [`crate::prepared::Direct`] insert writes and where its items land, or `None` when
@@ -1108,8 +1061,8 @@ pub(crate) fn direct_targets(
         return None;
     }
     let table = catalog.table(&name).ok()?;
-    // External (non-CaskTable) storages route through the statement writer path (`create_writer`).
-    if state.cask(&name).is_err() {
+    // External (non-RowStorage) storages route through the statement writer path (`create_writer`).
+    if state.row_storage(&name).is_err() {
         return None;
     }
     if !table.checks().is_empty()
@@ -1221,37 +1174,11 @@ pub(crate) fn fill_of(
             }
         }
     };
-    if !fits_declared(&value, table.declared_type(at)) {
+    let value = coerce_value(&value, &field.ty, table.declared_type(at))?;
+    if value.is_null() && field.not_null {
         return None;
     }
-    let value = if value.is_null() {
-        if field.not_null {
-            return None;
-        }
-        value
-    } else if value.is_of(&field.ty) {
-        value
-    } else if widens(&value.logical_type(), &field.ty) {
-        brew_functions::common::cast::cast_value(&value, &field.ty, false).ok()?
-    } else {
-        return None;
-    };
     Some(Fill::Value(value))
-}
-
-/// The text of a string written in single quotes, with a doubled quote standing for one, or `None`
-/// when `text` is not only that.
-pub(crate) fn quoted_text(text: &str) -> Option<String> {
-    let inner = text.strip_prefix('\'')?.strip_suffix('\'')?;
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == '\'' && chars.next() != Some('\'') {
-            return None;
-        }
-        out.push(c);
-    }
-    Some(out)
 }
 
 /// The table a [`crate::prepared::Lookup`] reads, the key its `WHERE` names and the columns its
@@ -1381,92 +1308,4 @@ pub(crate) fn rows_given(
             _ => None,
         },
     }
-}
-
-/// The integer or decimal `was` of a column of type `ty` plus `by`, or minus it, for an `UPDATE`
-/// that sets a column to itself and a parameter or a whole number. `None` for anything but
-/// integers and decimals the column holds as they are, or an answer that does not fit, which
-/// leaves it to the plan and its words for the overflow.
-pub(crate) fn shifted(was: &Value, by: &Value, minus: bool, ty: &LogicalType) -> Option<Value> {
-    let wide = |value: &Value| match value {
-        Value::Integer(value) => Some(i128::from(*value)),
-        Value::BigInt(value) => Some(i128::from(*value)),
-        _ => None,
-    };
-    if by.is_null() || was.is_null() {
-        let added =
-            matches!(ty, LogicalType::Integer | LogicalType::BigInt | LogicalType::Decimal { .. });
-        return added.then_some(Value::Null);
-    }
-    if let LogicalType::Decimal { width, scale } = *ty {
-        // Exactly, so only what needs no rounding into the column's scale, as the plan's sum
-        // cast back to the column does.
-        let Value::Decimal { unscaled: was, scale: held, .. } = *was else { return None };
-        let by = match *by {
-            Value::Decimal { unscaled, scale: given, .. } if given <= scale && held == scale => {
-                unscaled.checked_mul(10_i128.checked_pow(u32::from(scale - given))?)?
-            }
-            Value::Integer(_) | Value::BigInt(_) if held == scale => {
-                wide(by)?.checked_mul(10_i128.checked_pow(u32::from(scale))?)?
-            }
-            _ => return None,
-        };
-        let value = if minus { was.checked_sub(by)? } else { was.checked_add(by)? };
-        let fits = value.checked_abs()? < 10_i128.checked_pow(u32::from(width))?;
-        return fits.then_some(Value::Decimal { unscaled: value, width, scale });
-    }
-    let (was, by) = (wide(was)?, wide(by)?);
-    let value = if minus { was - by } else { was + by };
-    match ty {
-        LogicalType::Integer => {
-            i32::try_from(by).ok()?;
-            Some(Value::Integer(i32::try_from(value).ok()?))
-        }
-        LogicalType::BigInt => Some(Value::BigInt(i64::try_from(value).ok()?)),
-        _ => None,
-    }
-}
-
-/// Whether a value of type `from` goes into a column of type `to` by one of the casts
-/// [`Shared::insert_direct`] makes by itself: an integer into another integer or a `DOUBLE`, and a
-/// `FLOAT` into a `DOUBLE`. An integer that does not fit a narrower one fails the cast, and then
-/// the plan runs and refuses it in its own words.
-pub(crate) fn widens(from: &LogicalType, to: &LogicalType) -> bool {
-    (from.is_integer() && (to.is_integer() || matches!(to, LogicalType::Double)))
-        || (matches!(from, LogicalType::Float) && matches!(to, LogicalType::Double))
-}
-
-/// Whether a column of type `ty` never holds a `TIMESTAMPTZ`, and so writes the same in every
-/// session. Only the flat types are said to, which leaves a nested type to the session whatever it
-/// holds.
-pub(crate) fn unzoned(ty: &LogicalType) -> bool {
-    use LogicalType as T;
-    matches!(
-        ty,
-        T::Null
-            | T::Boolean
-            | T::TinyInt
-            | T::SmallInt
-            | T::Integer
-            | T::BigInt
-            | T::HugeInt
-            | T::UTinyInt
-            | T::USmallInt
-            | T::UInteger
-            | T::UBigInt
-            | T::UHugeInt
-            | T::Float
-            | T::Double
-            | T::Varchar
-            | T::Blob
-            | T::Uuid
-            | T::Date
-            | T::Time
-            | T::TimeTz
-            | T::Timestamp
-            | T::TimestampS
-            | T::TimestampMs
-            | T::TimestampNs
-            | T::TimeNs
-    )
 }

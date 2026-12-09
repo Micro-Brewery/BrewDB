@@ -11,17 +11,17 @@ use std::collections::HashSet;
 
 use brew_catalog::{ForeignKey, QualifiedName, TableMeta};
 use brew_common::{Error, Result, Value};
-use brew_storage_native::{CaskTable, encode_key_row};
+use brew_storage::{RowStorage, encode_key_row};
 use brew_vector::Chunk;
 
 use crate::state::DatabaseState;
 
 /// The encoded keys over these columns of every row the table holds.
-fn held(cask: &CaskTable, columns: &[usize]) -> Result<HashSet<Box<[u8]>>> {
+fn held(storage: &dyn RowStorage, columns: &[usize]) -> Result<HashSet<Box<[u8]>>> {
     let key: Vec<usize> = (0..columns.len()).collect();
     let mut keys = HashSet::new();
-    for at in 0..cask.rows().chunk_count() {
-        let chunk = cask.rows().read(at, columns)?;
+    for at in 0..storage.rows().chunk_count() {
+        let chunk = storage.rows().read(at, columns)?;
         for row in 0..chunk.len() {
             let values: Vec<Value> = chunk.row(row).collect();
             if let Some(encoded) = encode_key_row(&key, &values) {
@@ -42,8 +42,8 @@ fn named(names: impl Iterator<Item = String>, values: impl Iterator<Item = Value
 pub(crate) fn missing(state: &DatabaseState, name: &QualifiedName, rows: &[Chunk]) -> Result<()> {
     let table = state.catalog.table(name)?;
     for foreign in table.foreign() {
-        let (target, target_cask) = state.table_and_cask(&foreign.table)?;
-        let keys = held(target_cask, &foreign.referenced)?;
+        let (target, target_storage) = state.table_and_storage(&foreign.table)?;
+        let keys = held(target_storage, &foreign.referenced)?;
         for chunk in rows {
             for row in 0..chunk.len() {
                 let values: Vec<Value> = chunk.row(row).collect();
@@ -77,10 +77,10 @@ pub(crate) fn lost(state: &DatabaseState, name: &QualifiedName, after: &[Chunk])
     if holders.is_empty() {
         return Ok(());
     }
-    let (_, cask) = state.table_and_cask(name)?;
+    let (_, storage) = state.table_and_storage(name)?;
     for (holder, foreign) in holders {
-        let Some(holder_cask) = state.cask_by_oid(holder.oid()) else { continue };
-        let before = held(cask, &foreign.referenced)?;
+        let Some(holder_storage) = state.row_storage_by_oid(holder.oid()) else { continue };
+        let before = held(storage, &foreign.referenced)?;
         let mut kept = HashSet::new();
         for chunk in after {
             for row in 0..chunk.len() {
@@ -95,8 +95,8 @@ pub(crate) fn lost(state: &DatabaseState, name: &QualifiedName, after: &[Chunk])
             continue;
         }
         let key: Vec<usize> = (0..foreign.columns.len()).collect();
-        for at in 0..holder_cask.rows().chunk_count() {
-            let chunk = holder_cask.rows().read(at, &foreign.columns)?;
+        for at in 0..holder_storage.rows().chunk_count() {
+            let chunk = holder_storage.rows().read(at, &foreign.columns)?;
             for row in 0..chunk.len() {
                 let values: Vec<Value> = chunk.row(row).collect();
                 let Some(encoded) = encode_key_row(&key, &values) else { continue };

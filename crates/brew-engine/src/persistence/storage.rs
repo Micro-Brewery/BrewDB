@@ -9,19 +9,17 @@ use brew_catalog::{Catalog, DEFAULT_CATALOG, Key, QualifiedName, TableMeta};
 use brew_common::{Clustering, Error, Field, LogicalType, Result, Value};
 use brew_pipeline::legacy::Sink;
 use brew_pipeline::{Lease, Morsel, Progress};
-use brew_storage::Rows;
 use brew_storage::graph_model::{Edge, Relationship};
 use brew_storage::persisted::{
     Constraints, GoneRows, KEY_RUNS_SECTION, LogAnchor, PersistedBatchWriter, PersistedPageCache,
     PersistedStreamLane, PersistedStreamWriter, SectionAttachment, StreamWriteSpec, ViewEntry,
 };
-use brew_storage_native::{CaskTable, KeyLog, KeySpec};
+use brew_storage::{KeyLog, KeySpec, RowStorage, Rows};
 use brew_vector::{Chunk, Data, Form, Selection, Vector};
 
-use super::codec::stored_constraints;
 use super::{dropped, held_rows};
 use crate::database::*;
-use crate::state::{DatabaseState, key_specs};
+use crate::state::{DatabaseState, key_specs, storage_constraints_of};
 
 pub(crate) use brew_storage::persisted::check_block_size;
 
@@ -99,7 +97,7 @@ pub(crate) fn index(
     only: Option<&BTreeSet<String>>,
 ) -> Result<()> {
     let store = crate::persisted_store();
-    let declared = crate::system::links::declared(&state.catalog, links);
+    let declared = brew_system_tables::declared_links(&state.catalog, links);
     if declared.is_empty() {
         return Ok(());
     }
@@ -113,7 +111,7 @@ pub(crate) fn index(
         else {
             continue;
         };
-        if state.cask_by_oid(table.oid()).is_none() {
+        if state.row_storage_by_oid(table.oid()).is_none() {
             continue;
         }
         let Some(at) = table.column_index(column) else { continue };
@@ -255,8 +253,8 @@ pub(crate) fn seal(
         .catalog
         .stored_tables_in(DEFAULT_CATALOG)
         .filter_map(|table| {
-            let cask = state.cask_by_oid(table.oid())?;
-            let keys = cask.point_keys().into_iter().map(<[usize]>::to_vec).collect::<Vec<_>>();
+            let storage = state.row_storage_by_oid(table.oid())?;
+            let keys = storage.point_keys().into_iter().map(<[usize]>::to_vec).collect::<Vec<_>>();
             Some((table.name().clone(), keys))
         })
         .filter(|(_, keys)| !keys.is_empty())
@@ -310,11 +308,11 @@ pub(crate) fn rebind(
 ) -> Result<()> {
     let native = crate::persisted_store().open_catalog(path, Some(pages.as_ref()))?;
     for name in names {
-        if state.cask(name).is_err() {
+        if state.row_storage(name).is_err() {
             continue;
         }
         let reader = native.table(&name.table)?;
-        state.cask_mut(name)?.rebind_native(reader)?;
+        state.row_storage_mut(name)?.rebind_native(reader)?;
     }
     Ok(())
 }
@@ -336,19 +334,19 @@ pub(crate) fn appended(
     let growing = |name: &str| {
         names.iter().any(|held| {
             held.table == name
-                && state.cask(held).is_ok_and(|cask| cask.rows().grown_from().is_some())
+                && state.row_storage(held).is_ok_and(|rs| rs.rows().grown_from().is_some())
         })
     };
     let declared = |name: &str| {
         names.iter().any(|held| {
             held.table == name
-                && state.cask(held).is_ok_and(|cask| cask.file_declares_clustering())
+                && state.row_storage(held).is_ok_and(RowStorage::file_declares_clustering)
         })
     };
     let native = names
         .iter()
         .filter(|name| !stale.contains(&name.table))
-        .filter(|name| state.cask(name).is_ok_and(|cask| cask.rows().is_stored()))
+        .filter(|name| state.row_storage(name).is_ok_and(|rs| rs.rows().is_stored()))
         .map(|name| name.table.clone())
         .chain(marks.iter().filter(|(name, _)| !growing(name)).map(|(name, _)| name.clone()))
         .filter(|name| declared(name))
@@ -357,9 +355,9 @@ pub(crate) fn appended(
         names.iter().filter(|name| !native.contains(&name.table)).cloned().collect::<Vec<_>>();
     let mut extended = BTreeMap::new();
     for name in dirty.iter().filter(|name| !stale.contains(&name.table)) {
-        let (table, cask) = state.table_and_cask(name)?;
-        let Some((rows, parts)) = cask.rows().grown_from() else { continue };
-        if !cask.file_declares_clustering() {
+        let (table, storage) = state.table_and_storage(name)?;
+        let Some((rows, parts)) = storage.rows().grown_from() else { continue };
+        if !storage.file_declares_clustering() {
             continue;
         }
         let marked = marks.iter().any(|(marked, _)| *marked == name.table);
@@ -395,7 +393,7 @@ pub(crate) fn appended(
         dirty.iter().any(|d| d == name) && !extended.contains_key(&name.table)
     };
     for name in &dirty {
-        let (table, cask) = state.table_and_cask(name)?;
+        let (table, storage) = state.table_and_storage(name)?;
         let fields = table.columns().to_vec();
         let kept = extended.get(&name.table).copied();
         let copy = fields.clone();
@@ -420,11 +418,11 @@ pub(crate) fn appended(
         if let Some(clustering) = table.clustering() {
             open.declare(clustering.clone())?;
         }
-        open.constrain(stored_constraints(table)?)?;
+        open.constrain(storage_constraints_of(table)?)?;
         let order = if kept.is_none() { orders.of(state, name, &whole)? } else { None };
         match order {
-            Some(order) => crate::ordered::write(open.as_mut(), cask.rows(), &order, &fields)?,
-            None => write_parts(open.as_mut(), cask.rows(), kept.unwrap_or(0), &fields)?,
+            Some(order) => crate::ordered::write(open.as_mut(), storage.rows(), &order, &fields)?,
+            None => write_parts(open.as_mut(), storage.rows(), kept.unwrap_or(0), &fields)?,
         }
         writer = Some(open);
     }
@@ -447,8 +445,8 @@ pub(crate) fn marks(
 ) -> Result<Vec<(String, GoneRows)>> {
     let mut marks = Vec::new();
     for name in names.iter().filter(|name| !stale.contains(&name.table)) {
-        let Ok(cask) = state.cask(name) else { continue };
-        if let Some(gone) = cask.rows().marks()? {
+        let Ok(storage) = state.row_storage(name) else { continue };
+        if let Some(gone) = storage.rows().marks()? {
             marks.push((name.table.clone(), gone));
         }
     }
@@ -487,8 +485,8 @@ pub(crate) fn live_bytes(
 ) -> Result<u64> {
     let mut live = 0u64;
     for name in names {
-        let Ok(cask) = state.cask(name) else { continue };
-        let reader = match cask.rows() {
+        let Ok(storage) = state.row_storage(name) else { continue };
+        let reader = match storage.rows() {
             Rows::Native(reader) => reader,
             Rows::Masked(reader, _, tail)
                 if tail.is_empty() || extended.contains_key(&name.table) =>
@@ -500,7 +498,7 @@ pub(crate) fn live_bytes(
         };
         let (mut held, directory) = reader.storage_footprint();
         // Rows gone from a table still take their space, so only the share left counts as live.
-        if let Some(gone) = cask.rows().gone() {
+        if let Some(gone) = storage.rows().gone() {
             let rows = reader.row_count().max(1) as u128;
             let left = rows.saturating_sub(gone.total() as u128);
             held = u64::try_from(u128::from(held) * left / rows).unwrap_or(held);
@@ -568,7 +566,7 @@ pub(crate) fn joined(held: &[Chunk], fields: &[Field], rows: usize) -> Result<Ch
 }
 
 /// The rows of a table at the given numbers, which are in order, with every column of each.
-pub(crate) fn numbered_rows(table: &CaskTable, numbers: &[u64]) -> Result<Vec<Vec<Value>>> {
+pub(crate) fn numbered_rows(table: &dyn RowStorage, numbers: &[u64]) -> Result<Vec<Vec<Value>>> {
     let rows = table.rows();
     let columns: Vec<usize> = (0..table.columns().len()).collect();
     let mut found = Vec::with_capacity(numbers.len());
@@ -676,14 +674,14 @@ pub(crate) fn appendable(
     let others = state
         .catalog
         .stored_tables()
-        .filter(|table| table.name() != target && state.cask_by_oid(table.oid()).is_some())
+        .filter(|table| table.name() != target && state.row_storage_by_oid(table.oid()).is_some())
         .count();
     let native = state
         .catalog
         .stored_tables()
         .filter(|table| {
             table.name() != target
-                && state.cask_by_oid(table.oid()).is_some_and(|cask| cask.rows().is_stored())
+                && state.row_storage_by_oid(table.oid()).is_some_and(|rs| rs.rows().is_stored())
         })
         .map(|table| table.name().table.clone())
         .collect::<BTreeSet<_>>();
@@ -796,7 +794,7 @@ impl NativeSink {
             };
             if null {
                 let row = (0..vector.len()).find(|&row| vector.is_null_at(row)).unwrap_or(0);
-                let row = brew_storage_native::row_of(&chunk, row)?;
+                let row = brew_storage::row_of(&chunk, row)?;
                 return Err(brew_catalog::null_in(&self.name, &field.name, &row));
             }
         }

@@ -1,7 +1,7 @@
 //! Physical plans, logical-to-physical planning, shared physical operators, and physical
 //! expression evaluation shared by both execution backends.
 //!
-//! Organized into four explicit layers:
+//! Organized into six explicit layers:
 //! - [`plan`]: physical plan IR, single canonical [`PhysicalOperator`] contract, properties,
 //!   schemas, and validation.
 //! - [`planner`]: extensible [`PhysicalPlanner`] / [`PhysicalPlannerRule`] covering all 27
@@ -9,13 +9,19 @@
 //! - [`operators`]: shared physical operator descriptors and runtime states for all 27 operator
 //!   families (with [`TableScan`] unifying catalog tables and abstract data sources).
 //! - [`expr`]: compiled physical expressions, ordering, fusion, and vectorized evaluation.
+//! - [`scan_driver`]: backend-agnostic [`ScanDriver`], [`ColumnStats`], [`TopCutoff`], and
+//!   [`ScanHandoff`] contracts for base scans and storage metadata fast paths.
+//! - [`direct_exec`]: stateless direct keyed lookup execution, value/row coercion helpers, and
+//!   direct `EXPLAIN` plan formatting.
 
 #![forbid(unsafe_code)]
 
+pub mod direct_exec;
 pub mod expr;
 pub mod operators;
 pub mod plan;
 pub mod planner;
+pub mod scan_driver;
 
 #[cfg(test)]
 #[path = "../tests/physical_plan.rs"]
@@ -43,3 +49,4 @@ pub use plan::{
 pub use planner::{
     PhysicalPlanner, PhysicalPlannerRule, later_passes, marking_pays, plan_physical,
 };
+pub use scan_driver::{ColumnStats, ScanDriver, ScanHandoff, TopCutoff};

@@ -19,7 +19,7 @@ use crate::state::DatabaseState;
 use crate::command::{mentions_pivot, names_prepared, several, writes_in_with};
 use crate::execution::{
     Budget, Codegen, EngineExplainHost, Noted, Planning, Rows, Under, aggregates_a_table,
-    asked_for_mirrors, built, columns_read_twice, compiled_host, finish, is_explain,
+    asked_for_mirrors, built, columns_read_twice, compile_plan, finish, is_explain,
     is_native_summary_aggregate, run, run_compiled, simple_cacheable,
 };
 use crate::database::*;
@@ -176,7 +176,8 @@ impl Shared {
                 }
             }
             let compiling = Span::start();
-            let compiled = compiled_host::compile_plan(plan, Some(state), cancel, self.qc_options());
+            let driver = brew_exec_vectorized::scan_driver(plan, &state);
+            let compiled = compile_plan(plan, Some(&driver), cancel, self.qc_options());
             let (codegen_ns, _) = compiling.stop();
             match compiled {
                 Ok(compiled) => {
@@ -526,8 +527,8 @@ impl Shared {
             && state.catalog.tables().all(|table| {
                 table.foreign().is_empty()
                     && !state
-                        .cask_by_oid(table.oid())
-                        .and_then(|cask| cask.rows().stored())
+                        .row_storage_by_oid(table.oid())
+                        .and_then(|rs| rs.rows().stored())
                         .is_some_and(|rows| rows.carries_links())
             })
         {
@@ -593,10 +594,10 @@ impl Shared {
         let mut facts = brew_logical_planner::optimizer::estimate::Facts::at(generation);
         for table in state.catalog.tables().chain(state.catalog.mirrored_tables()) {
             let name = table.name();
-            if let Some(cask) = state.cask_by_oid(table.oid()) {
-                let rows = u64::try_from(cask.rows().len()).unwrap_or(u64::MAX);
+            if let Some(rs) = state.row_storage_by_oid(table.oid()) {
+                let rows = u64::try_from(rs.rows().len()).unwrap_or(u64::MAX);
                 facts.record(&name.catalog, &name.schema, &name.table, rows);
-                let provenance = match cask.rows() {
+                let provenance = match rs.rows() {
                     brew_storage::Rows::Memory(_) => Provenance::Sketch,
                     brew_storage::Rows::Native(_) => Provenance::Dictionary,
                     brew_storage::Rows::Grown(_, _) | brew_storage::Rows::Masked(..) => {
@@ -604,7 +605,7 @@ impl Shared {
                     }
                 };
                 for (at, column) in table.columns().iter().enumerate() {
-                    let Ok(Some(distinct)) = cask.rows().distinct_values(at) else {
+                    let Ok(Some(distinct)) = rs.rows().distinct_values(at) else {
                         continue;
                     };
                     facts.record_distinct(

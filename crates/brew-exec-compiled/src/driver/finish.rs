@@ -10,9 +10,8 @@ use std::cmp::{Ordering, Reverse};
 
 use brew_common::{Error, LogicalType, PhysicalType, Result, Value};
 use brew_functions::common::compare::order;
-use brew_physical_planner::TableReference;
+use brew_physical_planner::{ScanDriver, TableReference};
 use crate::codegen::{AccOp, Grouping, qir_type};
-use crate::driver::host::CompiledHost;
 use crate::ir::eval::pow10;
 use crate::plan::{Column, Key, Kind};
 use crate::rt::join::JoinLayout;
@@ -743,7 +742,7 @@ pub(crate) fn fetch(
     table_ref: &TableReference,
     columns: &[Column],
     ordinal: usize,
-    host: &dyn CompiledHost,
+    host: &dyn ScanDriver,
 ) -> Result<Vec<Chunk>> {
     let specs: Vec<(&str, LogicalType)> =
         columns.iter().map(|c| (c.name.as_str(), c.ty.clone())).collect();

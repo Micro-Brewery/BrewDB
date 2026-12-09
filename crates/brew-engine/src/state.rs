@@ -5,14 +5,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use brew_catalog::{
-    Alteration, Catalog, DEFAULT_SCHEMA, DETACHED, Database as CatalogDatabase, FileStamp, Index,
-    Key, QualifiedName, TableMeta, View, same_name,
+    Alteration, Catalog, DEFAULT_SCHEMA, DETACHED, Database as CatalogDatabase, FileStamp,
+    ForeignKeySpec, Index, IndexSpec, Key, QualifiedName, TableConstraints, TableMeta, View,
+    same_name,
 };
 use brew_common::{Clustering, Error, Field, Result, Value};
 use brew_storage::engine::TableStorage;
-use brew_storage::persisted::{PersistedTable, ViewEntry};
-use brew_storage::{Spot, SystemTableProvider, TableResolver};
-use brew_storage_native::{CaskTable, KeySpec};
+use brew_storage::persisted::{Constraints, PersistedTable, StoredForeign, StoredIndex, ViewEntry};
+use brew_storage::{
+    KeySpec, RowStorage, RowStorageMut, Spot, SystemTableContext, SystemTableProvider,
+    TableResolver,
+};
 use brew_vector::Chunk;
 
 /// Atomic transactional snapshot pairing SQL metadata with abstract table storage backends.
@@ -40,33 +43,110 @@ pub(crate) fn key_specs(keys: &[Key]) -> Vec<KeySpec> {
         .collect()
 }
 
-/// Borrows the [`CaskTable`] stored at `oid` mutably with zero-copy copy-on-write semantics.
+/// Maps catalog [`TableConstraints`] (from [`TableMeta::to_constraints`]) into storage
+/// [`Constraints`] for checkpoint persistence.
+pub(crate) fn storage_constraints_of(meta: &TableMeta) -> Result<Constraints> {
+    let tc = meta.to_constraints()?;
+    Ok(Constraints {
+        keys: tc.keys,
+        foreign: tc
+            .foreign
+            .into_iter()
+            .map(|fk| StoredForeign {
+                columns: fk.columns,
+                table: fk.table,
+                referenced: fk.referenced,
+            })
+            .collect(),
+        defaults: tc.defaults,
+        checks: tc.checks,
+        order: tc.order,
+        indexes: tc
+            .indexes
+            .into_iter()
+            .map(|idx| StoredIndex {
+                name: idx.name,
+                unique: idx.unique,
+                plain: idx.plain,
+                columns: idx.columns,
+                expressions: idx.expressions,
+                sql: idx.sql,
+            })
+            .collect(),
+        types: tc.types,
+    })
+}
+
+/// Whether the backing persisted file for `storage` records the same `NOT NULL` flags and
+/// constraints as `meta`. True for pure in-memory tables, which a checkpoint writes whole.
+pub(crate) fn declared_is_stored(meta: &TableMeta, storage: &dyn RowStorage) -> Result<bool> {
+    let constraints = storage_constraints_of(meta)?;
+    Ok(storage.declared_is_stored(meta.columns(), &constraints))
+}
+
+/// Restores [`TableMeta`] from a committed [`PersistedTable`] by mapping storage [`Constraints`]
+/// into catalog [`TableConstraints`].
+pub(crate) fn restore_meta_from_persisted(
+    name: QualifiedName,
+    reader: &dyn PersistedTable,
+) -> Result<TableMeta> {
+    let stored = reader.constraints();
+    let tc = TableConstraints {
+        keys: stored.keys.clone(),
+        foreign: stored
+            .foreign
+            .iter()
+            .map(|fk| ForeignKeySpec {
+                columns: fk.columns.clone(),
+                table: fk.table.clone(),
+                referenced: fk.referenced.clone(),
+            })
+            .collect(),
+        defaults: stored.defaults.clone(),
+        checks: stored.checks.clone(),
+        order: stored.order.clone(),
+        indexes: stored
+            .indexes
+            .iter()
+            .map(|idx| IndexSpec {
+                name: idx.name.clone(),
+                unique: idx.unique,
+                plain: idx.plain,
+                columns: idx.columns.clone(),
+                expressions: idx.expressions.clone(),
+                sql: idx.sql.clone(),
+            })
+            .collect(),
+        types: stored.types.clone(),
+    };
+    TableMeta::from_constraints(name, reader.fields().to_vec(), reader.clustering().cloned(), &tc)
+}
+
+/// Borrows the [`RowStorageMut`] stored at `oid` mutably with zero-copy copy-on-write semantics.
 ///
-/// Only clones the `CaskTable` when another snapshot shares the same `Arc` (`strong_count > 1`).
-fn cask_mut_in<'a>(
+/// Only clones the underlying [`TableStorage`] via [`TableStorage::clone_storage`] when another
+/// snapshot shares the same `Arc` (`strong_count > 1`).
+fn row_storage_mut_in<'a>(
     tables: &'a mut BTreeMap<i64, Arc<dyn TableStorage>>,
     oid: i64,
     table_name: &str,
-) -> Result<&'a mut CaskTable> {
+) -> Result<&'a mut dyn RowStorageMut> {
     let entry = tables
         .get_mut(&oid)
         .ok_or_else(|| Error::catalog(format!("Table with name {table_name} does not exist!")))?;
-    if entry.as_any().downcast_ref::<CaskTable>().is_none() {
-        return Err(Error::not_implemented("mutation requires CaskTable storage"));
+    if entry.row_storage().is_none() {
+        return Err(Error::not_implemented("mutation requires RowStorage"));
     }
     if Arc::get_mut(entry).is_none() {
         let cloned = entry
-            .as_any()
-            .downcast_ref::<CaskTable>()
-            .expect("checked CaskTable above")
-            .clone();
-        *entry = Arc::new(cloned);
+            .clone_storage()
+            .ok_or_else(|| Error::not_implemented("mutation requires cloneable RowStorage"))?;
+        *entry = cloned;
     }
     let storage = Arc::get_mut(entry).expect("sole owner after COW");
-    Ok(storage
-        .as_any_mut()
-        .downcast_mut::<CaskTable>()
-        .expect("checked CaskTable above"))
+    storage
+        .row_storage_mut()
+        .ok_or_else(|| Error::not_implemented("mutation requires mutable RowStorage"))
 }
 
 impl DatabaseState {
@@ -124,97 +204,101 @@ impl DatabaseState {
         self.tables.get(&oid).cloned()
     }
 
-    /// Borrows the built-in [`CaskTable`] backing `name`, if backed by `CaskTable`.
+    /// Borrows the built-in [`RowStorage`] backing `name`, if backed by a row storage engine.
     ///
     /// # Errors
     /// Returns a catalog error if missing, or `NotImplemented` if backed by an external engine.
-    pub(crate) fn cask(&self, name: &QualifiedName) -> Result<&CaskTable> {
+    pub(crate) fn row_storage(&self, name: &QualifiedName) -> Result<&dyn RowStorage> {
         self.table_storage(name)?
-            .as_any()
-            .downcast_ref::<CaskTable>()
-            .ok_or_else(|| Error::not_implemented("operation requires CaskTable storage"))
+            .row_storage()
+            .ok_or_else(|| Error::not_implemented("operation requires RowStorage"))
     }
 
-    /// Borrows the built-in [`CaskTable`] backing `oid`, if present and a `CaskTable`.
+    /// Borrows the built-in [`RowStorage`] backing `oid`, if present and backed by row storage.
     #[must_use]
-    pub(crate) fn cask_by_oid(&self, oid: i64) -> Option<&CaskTable> {
-        self.tables.get(&oid)?.as_any().downcast_ref::<CaskTable>()
+    pub(crate) fn row_storage_by_oid(&self, oid: i64) -> Option<&dyn RowStorage> {
+        self.tables.get(&oid)?.row_storage()
     }
 
-    /// Borrows both [`TableMeta`] and [`CaskTable`] for `name`.
+    /// Borrows both [`TableMeta`] and [`RowStorage`] for `name`.
     ///
     /// # Errors
     /// Returns a catalog error if missing, or `NotImplemented` if backed by an external engine.
-    pub(crate) fn table_and_cask(&self, name: &QualifiedName) -> Result<(&TableMeta, &CaskTable)> {
+    pub(crate) fn table_and_storage(
+        &self,
+        name: &QualifiedName,
+    ) -> Result<(&TableMeta, &dyn RowStorage)> {
         let meta = self.catalog.table(name)?;
-        let cask = self
+        let storage = self
             .tables
             .get(&meta.oid())
             .ok_or_else(|| Error::catalog(format!("Table with name {} does not exist!", name.table)))?
-            .as_any()
-            .downcast_ref::<CaskTable>()
-            .ok_or_else(|| Error::not_implemented("operation requires CaskTable storage"))?;
-        Ok((meta, cask))
+            .row_storage()
+            .ok_or_else(|| Error::not_implemented("operation requires RowStorage"))?;
+        Ok((meta, storage))
     }
 
-    /// Borrows [`CaskTable`] mutably via COW by `oid`, without touching catalog generation.
+    /// Borrows [`RowStorageMut`] mutably via COW by `oid`, without touching catalog generation.
     #[allow(dead_code)]
-    pub(crate) fn cask_mut_by_oid(&mut self, oid: i64) -> Result<&mut CaskTable> {
-        cask_mut_in(&mut self.tables, oid, "")
+    pub(crate) fn row_storage_mut_by_oid(&mut self, oid: i64) -> Result<&mut dyn RowStorageMut> {
+        row_storage_mut_in(&mut self.tables, oid, "")
     }
 
-    /// Borrows [`TableMeta`] and [`CaskTable`] mutably, bumping catalog generation, table revision,
-    /// and key placing (dropping cached point lookups).
+    /// Borrows [`TableMeta`] and [`RowStorageMut`] mutably, bumping catalog generation, table
+    /// revision, and key placing (dropping cached point lookups).
     ///
     /// # Errors
-    /// Returns an error if the table is missing or not backed by `CaskTable`.
-    pub(crate) fn table_mut(&mut self, name: &QualifiedName) -> Result<(&mut TableMeta, &mut CaskTable)> {
+    /// Returns an error if the table is missing or not backed by mutable [`RowStorage`].
+    pub(crate) fn table_mut(
+        &mut self,
+        name: &QualifiedName,
+    ) -> Result<(&mut TableMeta, &mut dyn RowStorageMut)> {
         let meta = self.catalog.table_mut(name)?;
         let oid = meta.oid();
         let rev = meta.revision();
-        let cask = cask_mut_in(&mut self.tables, oid, &name.table)?;
-        cask.touch(rev);
-        Ok((meta, cask))
+        let storage = row_storage_mut_in(&mut self.tables, oid, &name.table)?;
+        storage.touch(rev);
+        Ok((meta, storage))
     }
 
-    /// Convenience helper borrowing only the mutable [`CaskTable`] with full mutation touch.
+    /// Convenience helper borrowing only the mutable [`RowStorageMut`] with full mutation touch.
     ///
     /// # Errors
-    /// Returns an error if the table is missing or not backed by `CaskTable`.
-    pub fn cask_mut(&mut self, name: &QualifiedName) -> Result<&mut CaskTable> {
-        self.table_mut(name).map(|(_, cask)| cask)
+    /// Returns an error if the table is missing or not backed by mutable [`RowStorage`].
+    pub fn row_storage_mut(&mut self, name: &QualifiedName) -> Result<&mut dyn RowStorageMut> {
+        self.table_mut(name).map(|(_, storage)| storage)
     }
 
-    /// Borrows [`TableMeta`] and [`CaskTable`] for appending/removing rows while preserving cached
-    /// key placings and point lookups.
+    /// Borrows [`TableMeta`] and [`RowStorageMut`] for appending/removing rows while preserving
+    /// cached key placings and point lookups.
     ///
     /// # Errors
-    /// Returns an error if the table is missing or not backed by `CaskTable`.
+    /// Returns an error if the table is missing or not backed by mutable [`RowStorage`].
     pub(crate) fn table_appending(
         &mut self,
         name: &QualifiedName,
-    ) -> Result<(&mut TableMeta, &mut CaskTable)> {
+    ) -> Result<(&mut TableMeta, &mut dyn RowStorageMut)> {
         let meta = self.catalog.table_appending(name)?;
         let oid = meta.oid();
         let rev = meta.revision();
-        let cask = cask_mut_in(&mut self.tables, oid, &name.table)?;
-        cask.touch_rows(rev);
-        Ok((meta, cask))
+        let storage = row_storage_mut_in(&mut self.tables, oid, &name.table)?;
+        storage.touch_rows(rev);
+        Ok((meta, storage))
     }
 
-    /// Borrows [`TableMeta`] and [`CaskTable`] to update cached internal state (such as settling
-    /// key runs) without advancing catalog generation or table revision.
+    /// Borrows [`TableMeta`] and [`RowStorageMut`] to update cached internal state (such as
+    /// settling key runs) without advancing catalog generation or table revision.
     ///
     /// # Errors
-    /// Returns an error if the table is missing or not backed by `CaskTable`.
+    /// Returns an error if the table is missing or not backed by mutable [`RowStorage`].
     pub(crate) fn table_noting(
         &mut self,
         name: &QualifiedName,
-    ) -> Result<(&mut TableMeta, &mut CaskTable)> {
+    ) -> Result<(&mut TableMeta, &mut dyn RowStorageMut)> {
         let meta = self.catalog.table_noting(name)?;
         let oid = meta.oid();
-        let cask = cask_mut_in(&mut self.tables, oid, &name.table)?;
-        Ok((meta, cask))
+        let storage = row_storage_mut_in(&mut self.tables, oid, &name.table)?;
+        Ok((meta, storage))
     }
 
     /// Replaces both metadata and storage of an existing table atomically, bumping catalog
@@ -239,7 +323,8 @@ impl DatabaseState {
     /// placings and advancing catalog generation and table revision.
     ///
     /// # Errors
-    /// Returns an error if the table is missing, not a `CaskTable`, or the row fails validation.
+    /// Returns an error if the table is missing, not backed by [`RowStorageMut`], or the row fails
+    /// validation.
     pub(crate) fn put_row(
         &mut self,
         name: &QualifiedName,
@@ -248,27 +333,35 @@ impl DatabaseState {
         values: &[Value],
         row: &Chunk,
     ) -> Result<bool> {
-        let (_, cask) = self.table_appending(name)?;
-        cask.put_row(spot, targets, values, row)
+        let (_, storage) = self.table_appending(name)?;
+        storage.put_row(spot, targets, values, row)
     }
 
     /// Whether a `DELETE` from `name` can mark rows gone beside its file without reading kept rows.
     #[must_use]
     pub(crate) fn takes_rows(&self, name: &QualifiedName) -> bool {
-        self.cask(name).is_ok_and(CaskTable::takes_rows) && !self.catalog.referenced(name)
+        self.row_storage(name).is_ok_and(RowStorage::takes_rows) && !self.catalog.referenced(name)
     }
 
-    /// Creates an empty built-in [`CaskTable`] and registers its metadata in `self.catalog`.
+    /// Creates an empty built-in row table via the registered persisted store and registers its
+    /// metadata in `self.catalog`.
     ///
     /// # Errors
     /// Returns a catalog error if the schema is missing, the name is taken, or columns duplicate.
     pub fn create_table(&mut self, name: QualifiedName, columns: Vec<Field>) -> Result<()> {
         let meta = TableMeta::new(name.clone(), columns.clone())?;
         let rev = meta.revision();
-        let mut cask = CaskTable::new(&name.catalog, &name.schema, &name.table, columns)?;
-        cask.set_revision(rev);
+        let mut storage = crate::persisted_store().create_table(
+            &name.catalog,
+            &name.schema,
+            &name.table,
+            columns,
+        )?;
+        if let Some(rs) = Arc::get_mut(&mut storage).and_then(TableStorage::row_storage_mut) {
+            rs.set_revision(rev);
+        }
         let oid = self.catalog.insert_table_meta(meta)?;
-        self.tables.insert(oid, Arc::new(cask));
+        self.tables.insert(oid, storage);
         Ok(())
     }
 
@@ -307,21 +400,22 @@ impl DatabaseState {
         reader: Arc<dyn PersistedTable>,
     ) -> Result<()> {
         let name = QualifiedName::new(database, DEFAULT_SCHEMA, reader.table_name());
-        let meta = crate::persistence::codec::restored_meta(name.clone(), reader.as_ref())?;
+        let meta = restore_meta_from_persisted(name.clone(), reader.as_ref())?;
         let rev = meta.revision();
         let guards = key_specs(&meta.guards());
         let non_unique = meta.non_unique_plain_indexes();
-        let mut cask = CaskTable::from_persisted(
+        let storage = crate::persisted_store().open_persisted_table(
             &name.catalog,
             &name.schema,
             &name.table,
             reader,
+            meta.clustering().cloned(),
             guards,
             non_unique,
+            rev,
         )?;
-        cask.set_revision(rev);
         let oid = self.catalog.insert_table_meta(meta)?;
-        self.tables.insert(oid, Arc::new(cask));
+        self.tables.insert(oid, storage);
         Ok(())
     }
 
@@ -350,15 +444,16 @@ impl DatabaseState {
         ))
     }
 
-    /// Declares keys on a table, updating both [`TableMeta`] and [`CaskTable`] uniqueness guards.
+    /// Declares keys on a table, updating both [`TableMeta`] and [`RowStorageMut`] uniqueness
+    /// guards.
     ///
     /// # Errors
     /// Returns an error if the table is missing, a key is invalid, or existing rows violate it.
     pub(crate) fn set_keys(&mut self, name: &QualifiedName, keys: Vec<Key>) -> Result<()> {
-        let (meta, cask) = self.table_mut(name)?;
+        let (meta, storage) = self.table_mut(name)?;
         let mut updated = meta.clone();
         updated.apply_keys_meta(keys)?;
-        cask.set_guards(
+        storage.set_guards(
             updated.columns().to_vec(),
             key_specs(&updated.guards()),
             updated.non_unique_plain_indexes(),
@@ -367,7 +462,7 @@ impl DatabaseState {
         Ok(())
     }
 
-    /// Updates clustering on both [`TableMeta`] and [`CaskTable`] (if backed by `CaskTable`).
+    /// Updates clustering on both [`TableMeta`] and [`RowStorageMut`] (if backed by row storage).
     ///
     /// # Errors
     /// Returns an error if the table is missing or the clustering names unknown/duplicate columns.
@@ -381,9 +476,9 @@ impl DatabaseState {
         let oid = meta.oid();
         let rev = meta.revision();
         let updated = meta.clustering().cloned();
-        if let Ok(cask) = cask_mut_in(&mut self.tables, oid, &name.table) {
-            cask.set_clustering(updated);
-            cask.touch(rev);
+        if let Ok(storage) = row_storage_mut_in(&mut self.tables, oid, &name.table) {
+            storage.set_clustering(updated);
+            storage.touch(rev);
         }
         Ok(())
     }
@@ -469,7 +564,7 @@ impl DatabaseState {
         self.tables = before.tables;
     }
 
-    /// Applies one `ALTER TABLE` change (or view rename) across metadata and [`CaskTable`].
+    /// Applies one `ALTER TABLE` change (or view rename) across metadata and [`RowStorageMut`].
     ///
     /// # Errors
     /// Returns any catalog refusal, constraint violation on existing rows, or storage rewrite error,
@@ -485,16 +580,16 @@ impl DatabaseState {
         let tables_ref = &self.tables;
         let (table_oid, moved) =
             self.catalog.alter_meta_with(name, alteration, |original, alteration| {
-                let cask = tables_ref
+                let storage = tables_ref
                     .get(&original.oid())
-                    .and_then(|storage| storage.as_any().downcast_ref::<CaskTable>())
-                    .ok_or_else(|| {
-                        Error::not_implemented("ALTER TABLE requires CaskTable storage")
-                    })?;
+                    .and_then(|storage| storage.row_storage())
+                    .ok_or_else(|| Error::not_implemented("ALTER TABLE requires RowStorage"))?;
                 match alteration {
-                    Alteration::NotNull { column, set: true } => cask.validate_not_null(*column)?,
+                    Alteration::NotNull { column, set: true } => {
+                        storage.validate_not_null(*column)?;
+                    }
                     Alteration::AddKey { columns, primary } => {
-                        cask.validate_new_key(columns, *primary)?;
+                        storage.validate_new_key(columns, *primary)?;
                     }
                     _ => {}
                 }
@@ -507,15 +602,16 @@ impl DatabaseState {
             self.catalog = saved_catalog;
             return Err(Error::catalog(format!("Table with name {} does not exist!", name.table)));
         };
-        let Some(current) = self
-            .tables
-            .get(&table_oid)
-            .and_then(|storage| storage.as_any().downcast_ref::<CaskTable>())
+        let Some(mut cloned) =
+            self.tables.get(&table_oid).and_then(|storage| storage.clone_storage())
         else {
             self.catalog = saved_catalog;
-            return Err(Error::not_implemented("ALTER TABLE requires CaskTable storage"));
+            return Err(Error::not_implemented("ALTER TABLE requires cloneable RowStorage"));
         };
-        let mut updated = current.clone();
+        let Some(updated) = Arc::get_mut(&mut cloned).and_then(TableStorage::row_storage_mut) else {
+            self.catalog = saved_catalog;
+            return Err(Error::not_implemented("ALTER TABLE requires mutable RowStorage"));
+        };
         updated.set_name(meta.name().table.clone());
         updated.set_columns(meta.columns().to_vec());
         updated.set_clustering(meta.clustering().cloned());
@@ -533,11 +629,11 @@ impl DatabaseState {
             self.catalog = saved_catalog;
             return Err(error);
         }
-        self.tables.insert(table_oid, Arc::new(updated));
+        self.tables.insert(table_oid, cloned);
         Ok(())
     }
 
-    /// Creates an index on `table`, validating uniqueness against [`CaskTable`] rows first.
+    /// Creates an index on `table`, validating uniqueness against [`RowStorage`] rows first.
     ///
     /// # Errors
     /// Returns a catalog error if the index name is taken (when `!quiet`) or a constraint error if
@@ -563,7 +659,7 @@ impl DatabaseState {
             )));
         }
         if index.unique && index.plain {
-            self.cask(table)?.validate_new_key(&index.columns, false)?;
+            self.row_storage(table)?.validate_new_key(&index.columns, false)?;
         }
         let Some(oid) = self.catalog.create_index_meta(table, index, quiet)? else {
             return Ok(false);
@@ -573,14 +669,14 @@ impl DatabaseState {
         let non_unique = meta.non_unique_plain_indexes();
         let rev = meta.revision();
         let table_name = meta.name().table.clone();
-        if let Ok(cask) = cask_mut_in(&mut self.tables, oid, &table_name) {
-            cask.sync_indexes(guards, non_unique);
-            cask.touch(rev);
+        if let Ok(storage) = row_storage_mut_in(&mut self.tables, oid, &table_name) {
+            storage.sync_indexes(guards, non_unique);
+            storage.touch(rev);
         }
         Ok(true)
     }
 
-    /// Drops an index by its written name and synchronizes the owning [`CaskTable`].
+    /// Drops an index by its written name and synchronizes the owning [`RowStorageMut`].
     ///
     /// # Errors
     /// Returns a catalog error if no index matches and `!quiet`.
@@ -593,18 +689,18 @@ impl DatabaseState {
         let non_unique = meta.non_unique_plain_indexes();
         let rev = meta.revision();
         let table_name = meta.name().table.clone();
-        if let Ok(cask) = cask_mut_in(&mut self.tables, oid, &table_name) {
-            cask.sync_indexes(guards, non_unique);
-            cask.touch(rev);
+        if let Ok(storage) = row_storage_mut_in(&mut self.tables, oid, &table_name) {
+            storage.sync_indexes(guards, non_unique);
+            storage.touch(rev);
         }
         Ok(true)
     }
 
-    /// Registers a Parquet native mirror, inserting its [`CaskTable`] under the new OID and
-    /// removing any replaced mirror's old OID.
+    /// Registers a Parquet native mirror, inserting its storage under the new OID and removing any
+    /// replaced mirror's old OID.
     ///
     /// # Errors
-    /// Returns an error if restoring metadata or initializing the persisted [`CaskTable`] fails.
+    /// Returns an error if restoring metadata or initializing the persisted storage fails.
     pub(crate) fn add_mirror(
         &mut self,
         path: &str,
@@ -615,23 +711,24 @@ impl DatabaseState {
         let reader_for_meta = Arc::clone(&reader);
         let (oid, replaced) =
             self.catalog.add_mirror_meta(path, binary_as_string, stamp, move |name| {
-                crate::persistence::codec::restored_meta(name, reader_for_meta.as_ref())
+                restore_meta_from_persisted(name, reader_for_meta.as_ref())
             })?;
         let meta = self.catalog.table_by_oid(oid).expect("mirror exists after add_mirror_meta");
         let name = meta.name();
-        let mut cask = CaskTable::from_persisted(
+        let storage = crate::persisted_store().open_persisted_table(
             &name.catalog,
             &name.schema,
             &name.table,
             reader,
+            meta.clustering().cloned(),
             key_specs(&meta.guards()),
             meta.non_unique_plain_indexes(),
+            meta.revision(),
         )?;
-        cask.set_revision(meta.revision());
         if let Some(old_oid) = replaced {
             self.tables.remove(&old_oid);
         }
-        self.tables.insert(oid, Arc::new(cask));
+        self.tables.insert(oid, storage);
         Ok(())
     }
 
@@ -639,9 +736,9 @@ impl DatabaseState {
     /// [`crate::Database::with_catalog_mut`].
     ///
     /// - Removes storage entries for tables dropped from `self.catalog`.
-    /// - Creates empty [`CaskTable`] entries for tables added directly to `self.catalog`.
+    /// - Creates empty row-storage entries for tables added directly to `self.catalog`.
     /// - Synchronizes metadata changes (clustering, columns, name, guards, revision) onto existing
-    ///   [`CaskTable`] entries.
+    ///   row-storage entries.
     pub(crate) fn reconcile_after_catalog_mut(&mut self) {
         let live: BTreeSet<i64> = self
             .catalog
@@ -663,48 +760,64 @@ impl DatabaseState {
             let non_unique = meta.non_unique_plain_indexes();
             if !self.tables.contains_key(&oid) {
                 let name = meta.name();
-                if let Ok(mut cask) = CaskTable::new(
+                if let Ok(mut storage) = crate::persisted_store().create_table(
                     &name.catalog,
                     &name.schema,
                     &name.table,
                     meta.columns().to_vec(),
                 ) {
-                    cask.set_clustering(meta.clustering().cloned());
-                    cask.sync_indexes(guards, non_unique);
-                    cask.set_revision(meta.revision());
-                    self.tables.insert(oid, Arc::new(cask));
+                    if let Some(rs) =
+                        Arc::get_mut(&mut storage).and_then(TableStorage::row_storage_mut)
+                    {
+                        rs.set_clustering(meta.clustering().cloned());
+                        rs.sync_indexes(guards, non_unique);
+                        rs.set_revision(meta.revision());
+                    }
+                    self.tables.insert(oid, storage);
                 }
                 continue;
             }
-            let needs_sync = self.tables.get(&oid).and_then(|s| s.as_any().downcast_ref::<CaskTable>()).is_some_and(
-                |cask| {
-                    cask.clustering() != meta.clustering()
-                        || cask.columns() != meta.columns()
-                        || cask.table_name() != meta.name().table
-                        || cask.guards() != guards.as_slice()
-                        || cask.revision() != meta.revision()
+            let needs_sync = self.tables.get(&oid).and_then(|s| s.row_storage()).is_some_and(
+                |rs| {
+                    rs.clustering() != meta.clustering()
+                        || rs.columns() != meta.columns()
+                        || rs.table_name() != meta.name().table
+                        || rs.guards() != guards.as_slice()
+                        || rs.revision() != meta.revision()
                 },
             );
             if needs_sync
-                && let Ok(cask) = cask_mut_in(&mut self.tables, oid, &meta.name().table)
+                && let Ok(rs) = row_storage_mut_in(&mut self.tables, oid, &meta.name().table)
             {
-                if cask.table_name() != meta.name().table {
-                    cask.set_name(meta.name().table.clone());
+                if rs.table_name() != meta.name().table {
+                    rs.set_name(meta.name().table.clone());
                 }
-                if cask.columns() != meta.columns() {
-                    cask.set_columns(meta.columns().to_vec());
+                if rs.columns() != meta.columns() {
+                    rs.set_columns(meta.columns().to_vec());
                 }
-                if cask.clustering() != meta.clustering() {
-                    cask.set_clustering(meta.clustering().cloned());
+                if rs.clustering() != meta.clustering() {
+                    rs.set_clustering(meta.clustering().cloned());
                 }
-                if cask.guards() != guards.as_slice() {
-                    cask.sync_indexes(guards, non_unique);
+                if rs.guards() != guards.as_slice() {
+                    rs.sync_indexes(guards, non_unique);
                 }
-                if cask.revision() != meta.revision() {
-                    cask.set_revision(meta.revision());
+                if rs.revision() != meta.revision() {
+                    rs.set_revision(meta.revision());
                 }
             }
         }
+    }
+}
+
+impl SystemTableProvider for DatabaseState {
+    fn query_rows(
+        &self,
+        name: &str,
+        arg: Option<&str>,
+        context: SystemTableContext<'_>,
+    ) -> Result<Option<(Vec<Field>, Vec<Vec<Value>>)>> {
+        let resolver = self;
+        brew_system_tables::query_rows(&self.catalog, &resolver, name, arg, context)
     }
 }
 

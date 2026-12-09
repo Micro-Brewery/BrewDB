@@ -10,7 +10,7 @@ use brew_catalog::{DEFAULT_CATALOG, QualifiedName, TableMeta};
 use brew_common::{Error, Field, Result, Value};
 use brew_parser::ast;
 use brew_parser::statement::{SqlStatement, StatementKind};
-use brew_storage_native::CaskTable;
+use brew_storage::RowStorage;
 use brew_vector::{Chunk, Vector};
 
 use crate::journal::Journal;
@@ -387,8 +387,8 @@ impl Shared {
                     continue;
                 };
                 let name = table.name().clone();
-                if let Ok((_, cask)) = committed.table_noting(&name) {
-                    cask.settle_keys();
+                if let Ok((_, storage)) = committed.table_noting(&name) {
+                    storage.settle_keys();
                 }
             }
         }
@@ -436,7 +436,7 @@ impl Shared {
         let Some(snapshot) = open.as_ref().and_then(|open| open.snapshot.as_ref()) else {
             return Ok(());
         };
-        let Some(before) = snapshot.base.cask_by_oid(oid) else {
+        let Some(before) = snapshot.base.row_storage_by_oid(oid) else {
             return Ok(());
         };
         let mut committed = self.committed();
@@ -507,7 +507,7 @@ impl Shared {
     pub(crate) fn claim(
         &self,
         table: &TableMeta,
-        cask: &CaskTable,
+        storage: &dyn RowStorage,
         delete: bool,
         (flagged, scanned): (&[u64], usize),
         columns: Option<(&[usize], bool)>,
@@ -520,7 +520,7 @@ impl Shared {
             marks
         };
         let oid = table.oid();
-        let whole = scanned != cask.rows().len();
+        let whole = scanned != storage.rows().len();
         let open = self.open();
         let registry = self.registry();
         let marks = match open.as_ref().and_then(|open| open.snapshot.as_ref()) {
@@ -539,7 +539,7 @@ impl Shared {
             }
             None if registry.watched() => {
                 let rows = if whole { BTreeSet::new() } else { flagged.iter().copied().collect() };
-                let marks = written(txn::Marks::rows(cask.frame(), rows, whole));
+                let marks = written(txn::Marks::rows(storage.frame(), rows, whole));
                 let clash = registry.clashes(None, oid, &marks, u64::MAX);
                 self.clashed(&registry, None, clash, delete)?;
                 marks

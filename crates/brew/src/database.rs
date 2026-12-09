@@ -50,12 +50,14 @@ impl Database {
     /// An empty database with the default catalog and schema, held in memory.
     #[must_use]
     pub fn new() -> Self {
+        crate::ensure_cask_store_registered();
         Self { engine: brew_engine::Database::new() }
     }
 
     /// An empty database held in memory, opened with these settings.
     #[must_use]
     pub fn with_config(config: Config) -> Self {
+        crate::ensure_cask_store_registered();
         Self { engine: brew_engine::Database::with_config(config) }
     }
 
@@ -156,6 +158,7 @@ impl Database {
     ///
     /// When the file exists and is not a native database this build can read.
     pub fn open(path: &str) -> Result<Self> {
+        crate::ensure_cask_store_registered();
         brew_engine::Database::open(path).map(|engine| Self { engine })
     }
 
@@ -165,6 +168,7 @@ impl Database {
     ///
     /// When the file exists and is not a native database this build can read.
     pub fn open_with(path: &str, config: Config) -> Result<Self> {
+        crate::ensure_cask_store_registered();
         brew_engine::Database::open_with(path, config).map(|engine| Self { engine })
     }
 

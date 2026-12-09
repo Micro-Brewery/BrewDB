@@ -987,7 +987,7 @@ impl Shared {
                         && state
                             .catalog
                             .stored_tables()
-                            .filter(|t| state.cask_by_oid(t.oid()).is_some())
+                            .filter(|t| state.row_storage_by_oid(t.oid()).is_some())
                             .count()
                             == 0;
                     if fresh && (alone || appendable(path, &state, &create.name)?) {
@@ -1039,8 +1039,8 @@ impl Shared {
                             crate::persisted_store().open_catalog(path, None)?.table(&table)?;
                         let mut state = self.write();
                         state.create_table(create.name.clone(), create.columns)?;
-                        state.cask_mut(&create.name)?.commit_native(reader)?;
-                        let written = state.cask(&create.name)?.rows().len();
+                        state.row_storage_mut(&create.name)?.commit_native(reader)?;
+                        let written = state.row_storage(&create.name)?.rows().len();
                         return QueryResult::created(Some(written));
                     }
                 }
@@ -1267,18 +1267,18 @@ impl Shared {
                             .catalog
                             .table(&insert.name)
                             .is_ok_and(|table| table.foreign().is_empty())
-                        && state.cask(&insert.name).is_ok()
+                        && state.row_storage(&insert.name).is_ok()
                 }) {
                     self.land_flight(&mut state)?;
-                    let (target, target_cask) = state.table_and_cask(&insert.name)?;
+                    let (target, target_storage) = state.table_and_storage(&insert.name)?;
                     let alone = !path.exists()
                         && state
                             .catalog
                             .stored_tables()
-                            .filter(|t| state.cask_by_oid(t.oid()).is_some())
+                            .filter(|t| state.row_storage_by_oid(t.oid()).is_some())
                             .count()
                             == 1;
-                    let empty = target_cask.rows().is_empty();
+                    let empty = target_storage.rows().is_empty();
                     let ordered =
                         target.clustering().is_none_or(|clustering| clustering.parent().is_none());
                     if empty && ordered && (alone || appendable(path, &state, &insert.name)?) {
@@ -1329,7 +1329,7 @@ impl Shared {
                                     .open_catalog(path, None)?
                                     .table(&table)?;
                                 let added = reader.row_count();
-                                state.cask_mut(&insert.name)?.commit_native(reader)?;
+                                state.row_storage_mut(&insert.name)?.commit_native(reader)?;
                                 self.unlogged();
                                 return QueryResult::changed(added);
                             }
@@ -1372,7 +1372,7 @@ impl Shared {
                         let added = chunks.iter().map(Chunk::len).sum();
                         let written = if wanted { chunks.clone() } else { Vec::new() };
                         let name = &insert.name;
-                        if state.cask(name).is_err() {
+                        if state.row_storage(name).is_err() {
                             let storage = state.table_storage_arc(name)?;
                             let txn = brew_storage::engine::TxnContext::read_write(
                                 brew_storage::engine::TxnId(0),
@@ -1396,8 +1396,8 @@ impl Shared {
                                     journal.encode(&name.schema, &name.table, fields, &chunks)
                                 });
                             let noted = self.transacting().then(|| chunks.clone());
-                            let (meta, cask) = state.table_appending(name)?;
-                            cask.append_all(chunks, workers)?;
+                            let (meta, storage) = state.table_appending(name)?;
+                            storage.append_all(chunks, workers)?;
                             if let Some(noted) = noted {
                                 self.wrote(meta.oid(), |written, _| written.appended(noted));
                             }
@@ -1416,21 +1416,21 @@ impl Shared {
                         let watched = self.transacting() || self.registry().watched();
                         let (_, values, count, flagged, scanned) =
                             split(chunks, false, true, false)?;
-                        let (_, cask) = state.table_and_cask(name)?;
-                        if scanned != cask.rows().len() || !state.takes_rows(name) {
+                        let (_, storage) = state.table_and_storage(name)?;
+                        if scanned != storage.rows().len() || !state.takes_rows(name) {
                             return Err(Error::internal(
                                 "an update read only the columns it sets and cannot write the \
                                  table again",
                             ));
                         }
-                        let changed = cask.patched_rows(&flagged, &targets, &values)?;
+                        let changed = storage.patched_rows(&flagged, &targets, &values)?;
                         if let Some(checks) = checks.as_mut() {
                             self.check(sql, &mut state, place, name, checks, &changed)?;
                         }
                         foreign::missing(&state, name, &changed)?;
-                        let (table, cask) = state.table_and_cask(name)?;
+                        let (table, storage) = state.table_and_storage(name)?;
                         let claim = if watched {
-                            self.claim(table, cask, false, (&flagged, scanned), None)?
+                            self.claim(table, storage, false, (&flagged, scanned), None)?
                         } else {
                             None
                         };
@@ -1445,7 +1445,7 @@ impl Shared {
                                 &changed,
                             )
                         });
-                        state.cask_mut(name)?.patch_rows(&flagged, &targets, &changed)?;
+                        state.row_storage_mut(name)?.patch_rows(&flagged, &targets, &changed)?;
                         if let Some(marks) = claim {
                             self.claimed(oid, marks);
                         }
@@ -1464,9 +1464,9 @@ impl Shared {
                         let watched = self.transacting() || self.registry().watched();
                         let needed =
                             wanted || checks.is_some() || !plain || (logs && !delete) || watched;
-                        let (meta, cask) = state.table_and_cask(&insert.name)?;
+                        let (meta, storage) = state.table_and_storage(&insert.name)?;
                         let width = meta.columns().len();
-                        let rows = cask.rows().len();
+                        let rows = storage.rows().len();
                         let whole = chunks.iter().map(Chunk::len).sum::<usize>() == rows;
                         let taken = delete && state.takes_rows(&insert.name) && whole;
                         let truncated = delete && whole && self.truncating(&insert.name);
@@ -1491,17 +1491,17 @@ impl Shared {
                             foreign::lost(&state, &insert.name, &kept)?;
                         }
                         let name = &insert.name;
-                        let (table, cask) = state.table_and_cask(name)?;
+                        let (table, storage) = state.table_and_storage(name)?;
                         let claim = if watched {
-                            self.claim(table, cask, delete, (&flagged, scanned), None)?
+                            self.claim(table, storage, delete, (&flagged, scanned), None)?
                         } else {
                             None
                         };
-                        let (oid, len) = (table.oid(), cask.rows().len());
+                        let (oid, len) = (table.oid(), storage.rows().len());
                         let staged = logs.then(|| {
                             let journal = self.journal();
                             let journal = journal.as_ref()?;
-                            if scanned != cask.rows().len() {
+                            if scanned != storage.rows().len() {
                                 return None;
                             }
                             if delete {
@@ -1518,17 +1518,17 @@ impl Shared {
                             }
                         });
                         if capture.is_some() && !delete && scanned == len {
-                            before = numbered_rows(cask, &flagged)?;
+                            before = numbered_rows(storage, &flagged)?;
                         }
-                        let (_, cask) = state.table_mut(name)?;
+                        let (_, storage) = state.table_mut(name)?;
                         if taken {
-                            cask.take_rows(&flagged)?;
+                            storage.take_rows(&flagged)?;
                         } else if removed {
-                            cask.remove_rows(&flagged, workers)?;
+                            storage.remove_rows(&flagged, workers)?;
                         } else if delete {
-                            cask.replace_all(kept, workers)?;
+                            storage.replace_all(kept, workers)?;
                         } else {
-                            cask.update_all(kept, workers)?;
+                            storage.update_all(kept, workers)?;
                         }
                         if let Some(marks) = claim {
                             self.claimed(oid, marks);
@@ -1567,8 +1567,8 @@ impl Shared {
                 let Some(mut returning) = insert.returning else {
                     return QueryResult::changed(count);
                 };
-                if state.cask(&insert.name).is_ok() {
-                    let held = state.cask_mut(&insert.name)?.stand_in(written, workers)?;
+                if state.row_storage(&insert.name).is_ok() {
+                    let held = state.row_storage_mut(&insert.name)?.stand_in(written, workers)?;
                     let answer = (|| {
                         let context = self.optimizer(&state)?;
                         brew_logical_planner::optimizer::optimize_with(&mut returning, &context)?;
@@ -1582,19 +1582,23 @@ impl Shared {
                         let result = run(sql, &returning, &state, cancel, under)?;
                         Ok(result.with_origins(returning.origins()))
                     })();
-                    state.cask_mut(&insert.name)?.put_back(held);
+                    state.row_storage_mut(&insert.name)?.put_back(held);
                     answer
                 } else {
                     let oid = state.catalog.table(&insert.name)?.oid();
                     let fields = state.catalog.table(&insert.name)?.columns().to_vec();
-                    let mut stand_in = brew_storage_native::CaskTable::new(
+                    let mut stand_in = crate::persisted_store().create_table(
                         &insert.name.catalog,
                         &insert.name.schema,
                         &insert.name.table,
                         fields,
                     )?;
-                    stand_in.append_all(written, workers)?;
-                    let previous = state.tables.insert(oid, Arc::new(stand_in));
+                    if let Some(rs) = Arc::get_mut(&mut stand_in)
+                        .and_then(brew_storage::engine::TableStorage::row_storage_mut)
+                    {
+                        rs.append_all(written, workers)?;
+                    }
+                    let previous = state.tables.insert(oid, stand_in);
                     let answer = (|| {
                         let context = self.optimizer(&state)?;
                         brew_logical_planner::optimizer::optimize_with(&mut returning, &context)?;
@@ -1698,7 +1702,7 @@ impl Shared {
             self.check("", &mut state, place, name, &mut checks, &chunks)?;
         }
         foreign::missing(&state, name, &chunks)?;
-        if state.cask(name).is_err() {
+        if state.row_storage(name).is_err() {
             let storage = state.table_storage_arc(name)?;
             let txn =
                 brew_storage::engine::TxnContext::read_write(brew_storage::engine::TxnId(0), 0);
@@ -1718,8 +1722,8 @@ impl Shared {
             .map(|journal| journal.encode(&name.schema, &name.table, fields, &chunks));
         let workers = self.instance.pool.threads();
         let noted = self.transacting().then(|| chunks.clone());
-        let (meta, cask) = state.table_mut(name)?;
-        cask.append_all(chunks, workers)?;
+        let (meta, storage) = state.table_mut(name)?;
+        storage.append_all(chunks, workers)?;
         if let Some(noted) = noted {
             self.wrote(meta.oid(), |written, _| written.appended(noted));
         }
@@ -1746,7 +1750,7 @@ impl Shared {
             return Ok(());
         }
         let workers = self.instance.pool.threads();
-        let before = state.cask_mut(name)?.stand_in(rows.to_vec(), workers)?;
+        let before = state.row_storage_mut(name)?.stand_in(rows.to_vec(), workers)?;
         let answer = (|| {
             let context = self.optimizer(state)?;
             brew_logical_planner::optimizer::optimize_with(&mut checks.plan, &context)?;
@@ -1754,7 +1758,7 @@ impl Shared {
                 Under::new(self.budget(), context.facts(), seams, session, Rows::ForACaller);
             run(sql, &checks.plan, state, &cancel.internal(), under)
         })();
-        state.cask_mut(name)?.put_back(before);
+        state.row_storage_mut(name)?.put_back(before);
         let chunks = answer?.into_chunks();
         for (at, message) in checks.messages.iter().enumerate() {
             let failed = chunks.iter().any(|chunk| {
@@ -1782,14 +1786,14 @@ impl Shared {
         chunks: Vec<Chunk>,
     ) -> Result<(usize, Vec<Chunk>)> {
         let workers = self.instance.pool.threads();
-        let (table, cask) = state.table_and_cask(name)?;
+        let (table, storage) = state.table_and_storage(name)?;
         let types = table.types();
         let fields = table.columns().to_vec();
         let keys = table.guards();
         let all: Vec<usize> = (0..fields.len()).collect();
-        let mut stored = Vec::with_capacity(cask.rows().chunk_count());
-        for at in 0..cask.rows().chunk_count() {
-            stored.push(cask.rows().read(at, &all)?);
+        let mut stored = Vec::with_capacity(storage.rows().chunk_count());
+        for at in 0..storage.rows().chunk_count() {
+            stored.push(storage.rows().read(at, &all)?);
         }
         let mut held = upsert::rows_of(&stored);
         let new = upsert::rows_of(&chunks);
@@ -1827,9 +1831,9 @@ impl Shared {
                 state.create_table(excluded.clone(), loose)?;
                 let answer = (|| {
                     let rows = upsert::chunks_of(&types, &incoming)?;
-                    state.cask_mut(&excluded)?.append_all(rows, workers)?;
+                    state.row_storage_mut(&excluded)?.append_all(rows, workers)?;
                     let rows = upsert::chunks_of(&types, &matched)?;
-                    let before = state.cask_mut(name)?.stand_in(rows, workers)?;
+                    let before = state.row_storage_mut(name)?.stand_in(rows, workers)?;
                     let answer = (|| {
                         let context = self.optimizer(state)?;
                         brew_logical_planner::optimizer::optimize_with(&mut plan, &context)?;
@@ -1842,7 +1846,7 @@ impl Shared {
                         );
                         run(sql, &plan, state, &cancel.internal(), under)
                     })();
-                    state.cask_mut(name)?.put_back(before);
+                    state.row_storage_mut(name)?.put_back(before);
                     answer
                 })();
                 state.drop_table(&excluded)?;
@@ -1860,7 +1864,7 @@ impl Shared {
                     let changed: Vec<Vec<Value>> =
                         updated.iter().map(|&at| held[at].clone()).collect();
                     let rows = upsert::chunks_of(&types, &changed)?;
-                    let before = state.cask_mut(name)?.stand_in(rows, workers)?;
+                    let before = state.row_storage_mut(name)?.stand_in(rows, workers)?;
                     let answer = (|| {
                         let context = self.optimizer(state)?;
                         brew_logical_planner::optimizer::optimize_with(&mut generate, &context)?;
@@ -1873,7 +1877,7 @@ impl Shared {
                         );
                         run(sql, &generate, state, &cancel.internal(), under)
                     })();
-                    state.cask_mut(name)?.put_back(before);
+                    state.row_storage_mut(name)?.put_back(before);
                     let rows = upsert::rows_of(&answer?.into_chunks());
                     for (&at, row) in updated.iter().zip(rows) {
                         held[at] = row;
@@ -1890,12 +1894,12 @@ impl Shared {
             self.check(sql, state, (cancel, seams, session), name, checks, &rows)?;
         }
         foreign::missing(state, name, &rows)?;
-        let (_, cask) = state.table_mut(name)?;
+        let (_, storage) = state.table_mut(name)?;
         if updated.is_empty() {
-            cask.append_all(upsert::chunks_of(&types, &added)?, workers)?;
+            storage.append_all(upsert::chunks_of(&types, &added)?, workers)?;
         } else {
             held.extend(added);
-            cask.replace_all(upsert::chunks_of(&types, &held)?, workers)?;
+            storage.replace_all(upsert::chunks_of(&types, &held)?, workers)?;
         }
         Ok((count, upsert::chunks_of(&types, &written)?))
     }
@@ -2005,7 +2009,7 @@ pub(crate) fn create_table(
     }
     let Some(rows) = rows else { return Ok(None) };
     let written = rows.len();
-    state.cask_mut(&create.name)?.append_all(rows.into_chunks(), budget.pool.threads())?;
+    state.row_storage_mut(&create.name)?.append_all(rows.into_chunks(), budget.pool.threads())?;
     Ok(Some(written))
 }
 

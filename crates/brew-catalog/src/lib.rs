@@ -8,9 +8,11 @@
 
 pub mod alter;
 pub mod catalog;
+pub mod constraints;
 pub mod index;
 pub mod keys;
 pub mod macros;
+pub mod manager;
 pub mod mirror;
 pub mod name;
 pub mod search;
@@ -23,9 +25,15 @@ pub use alter::Alteration;
 pub use catalog::{
     Catalog, DEFAULT_CATALOG, DEFAULT_SCHEMA, DETACHED, Database, Entry, Schema, Sequence, UserType,
 };
+pub use constraints::{ForeignKeySpec, IndexSpec, TableConstraints};
 pub use index::Index;
 pub use keys::{Constraint, ForeignKey, Identity, Key};
 pub use macros::{Macro, Overload, Parameter};
+pub use manager::{
+    CatalogEntry, CatalogHandle, CatalogManager, CatalogSnapshot, CatalogStore, EntryKind,
+    IndexCatalogEntry, MacroCatalogEntry, SchemaEntry, SequenceCatalogEntry, TableCatalogEntry,
+    ViewCatalogEntry,
+};
 pub use mirror::{FileStamp, MIRROR_CATALOG};
 pub use name::{QualifiedName, same_name};
 pub use search::SearchEntry;

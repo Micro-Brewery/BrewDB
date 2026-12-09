@@ -85,7 +85,7 @@ fn demoted(database: &Database, column: usize) -> bool {
         .with_table_storage(&name, |storage| {
             match storage.row_storage().expect("row storage").rows() {
                 Rows::Native(reader) => {
-                    brew_storage_native::native_reader(reader.as_ref())
+                    brew_storage_cask::cask_reader(reader.as_ref())
                         .expect("native reader")
                         .demoted(column)
                 }

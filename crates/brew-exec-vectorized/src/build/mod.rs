@@ -288,7 +288,7 @@ impl GlobalSourceState for ExplainSource<'_> {
 #[derive(Debug, Default)]
 pub(crate) struct TestStore {
     catalog: brew_catalog::Catalog,
-    tables: HashMap<(String, String, String), brew_storage_native::CaskTable>,
+    tables: HashMap<(String, String, String), brew_storage_cask::CaskTable>,
     custom: HashMap<(String, String, String), Arc<dyn TableStorage>>,
 }
 
@@ -312,7 +312,7 @@ impl TestStore {
         columns: Vec<Field>,
     ) -> Result<()> {
         let key = Self::key(&name.catalog, &name.schema, &name.table);
-        let cask = brew_storage_native::CaskTable::new(
+        let cask = brew_storage_cask::CaskTable::new(
             name.catalog.clone(),
             name.schema.clone(),
             name.table.clone(),
@@ -330,7 +330,7 @@ impl TestStore {
         let name = brew_catalog::QualifiedName::new("memory", "main", reader.table_name());
         let key = Self::key(&name.catalog, &name.schema, &name.table);
         let columns = reader.fields().to_vec();
-        let cask = brew_storage_native::CaskTable::from_persisted(
+        let cask = brew_storage_cask::CaskTable::from_persisted(
             name.catalog.clone(),
             name.schema.clone(),
             name.table.clone(),
@@ -350,7 +350,7 @@ impl TestStore {
     pub(crate) fn table_mut(
         &mut self,
         name: &brew_catalog::QualifiedName,
-    ) -> Result<&mut brew_storage_native::CaskTable> {
+    ) -> Result<&mut brew_storage_cask::CaskTable> {
         let key = Self::key(&name.catalog, &name.schema, &name.table);
         self.tables.get_mut(&key).ok_or_else(|| {
             Error::catalog(format!("Table with name {} does not exist!", name.table))
@@ -2078,7 +2078,7 @@ pub fn walks_siblings(plan: &Plan, catalog: &dyn TableResolver<'_>) -> bool {
 /// The walk reads the columns its tests read and never the key it follows, which the link and the
 /// key map answer. A page pool told the columns a statement reads twice holds a decoded part for
 /// the second read, and counted off the plan alone the order key of TPC-H q21 is read three times
-/// when it is read once. See `brew_storage_native::PagePool::rereads`.
+/// when it is read once. See `brew_storage_cask::PagePool::rereads`.
 #[must_use]
 pub fn sibling_reads(plan: &Plan, catalog: &dyn TableResolver<'_>, session: &Session) -> Vec<(u32, Vec<String>)> {
     fn reads(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef, out: &mut Vec<(u32, Vec<String>)>) {
@@ -3284,7 +3284,7 @@ impl<'a> Building<'a, '_> {
     /// `Plan::check` insists on one equality per key column. Each equality names two columns, each
     /// of them a binding into a table index, and a table index reaches the `Get` that introduced
     /// it, and a `Get` names a stored table whose columns have positions. So the four fields of the
-    /// [`brew_storage_native::graph::Edge`] a stored link is looked up by are read out of the plan rather
+    /// [`brew_storage_cask::graph::Edge`] a stored link is looked up by are read out of the plan rather
     /// than written into it, and there is no second spelling of the relationship that could
     /// disagree with the first.
     ///
@@ -3656,7 +3656,7 @@ mod tests {
             Field::required("id", LogicalType::BigInt),
             Field::required("phrase", LogicalType::Varchar),
         ];
-        let mut writer = brew_storage_native::Writer::create(&path, "items", fields).expect("new file");
+        let mut writer = brew_storage_cask::Writer::create(&path, "items", fields).expect("new file");
         for rows in rows.chunks(VECTOR_SIZE) {
             let ids = rows.iter().map(|(id, _)| Value::BigInt(*id)).collect::<Vec<_>>();
             let phrases =
@@ -3669,7 +3669,7 @@ mod tests {
             writer.append(&chunk).expect("rows");
         }
         writer.finish().expect("commit");
-        let native = brew_storage_native::Catalog::open(&path).expect("reopen");
+        let native = brew_storage_cask::Catalog::open(&path).expect("reopen");
         let mut catalog = TestStore::new();
         catalog
             .create_native_table(std::sync::Arc::new(native.table("items").expect("stored table")))

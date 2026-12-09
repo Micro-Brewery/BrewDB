@@ -8,6 +8,7 @@
 //! - [`system`]: engine metadata and diagnostic table views.
 //! - [`build`]: physical-to-pipeline vectorized query builder.
 //! - [`lowerer`]: extensible [`VectorizedLowerer`] lowering `brew-physical-planner` trees into `MetaPipeline`.
+//! - [`scan_driver`]: [`VectorizedScanDriver`] implementing `brew_physical_planner::ScanDriver`.
 
 #![forbid(unsafe_code)]
 
@@ -18,6 +19,7 @@ pub mod lowerer;
 mod query;
 mod register;
 mod scan;
+pub mod scan_driver;
 mod schema;
 mod sort;
 mod system;
@@ -35,6 +37,7 @@ pub use build::{
 pub use lowerer::{LoweredStage, ScanLowerer, VectorizedLowerer, VectorizedOperatorLowerer};
 pub use query::Query;
 pub use register::registries;
+pub use scan_driver::{VectorizedScanDriver, scan_driver};
 pub use schema::Schema;
 
 /// Returns the backing [`brew_storage::Rows`] of a [`brew_storage::engine::TableStorage`] via its

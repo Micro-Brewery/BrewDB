@@ -6917,12 +6917,12 @@ fn a_relationship_is_declared_by_a_setting_and_read_back_from_one() {
          orders(o_custkey) -> customer(c_custkey)'",
     )
     .unwrap();
-    let declared = brew_storage_native::graph_model::parse_links(&db.setting("graph_links").unwrap()).unwrap();
+    let declared = brew_storage_cask::graph_model::parse_links(&db.setting("graph_links").unwrap()).unwrap();
     assert_eq!(declared.len(), 2);
     assert_eq!(declared[0].name(), "lineitem(l_orderkey) -> orders(o_orderkey)");
     assert_eq!(
         declared[0].cardinality,
-        brew_storage_native::graph_model::Cardinality::Unverified,
+        brew_storage_cask::graph_model::Cardinality::Unverified,
         "a declaration says what the author believes and the build says what is true"
     );
 
@@ -6931,7 +6931,7 @@ fn a_relationship_is_declared_by_a_setting_and_read_back_from_one() {
     let error = db.execute("SET graph_links = 'lineitem(l_orderkey)'").unwrap_err();
     assert!(error.to_string().contains("child(column) -> parent(column)"), "{error}");
     assert_eq!(
-        brew_storage_native::graph_model::parse_links(&db.setting("graph_links").unwrap()).unwrap().len(),
+        brew_storage_cask::graph_model::parse_links(&db.setting("graph_links").unwrap()).unwrap().len(),
         2,
         "and the declaration that worked is still there"
     );

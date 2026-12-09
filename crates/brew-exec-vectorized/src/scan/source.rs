@@ -988,7 +988,7 @@ struct Working {
 /// with the exact rows a join hands down, so a filter that keeps a few percent of a table reads a
 /// few percent of it. On JOB `cast_info.note IN (...)` keeps 2.4 of 36 million rows and the scan
 /// used to decode every code to find them. The filter still runs over what is read, so the rows only
-/// ever say where to look. See `brew_storage_native::postings`.
+/// ever say where to look. See `brew_storage_cask::postings`.
 #[derive(Debug)]
 struct Valued {
     input: usize,
@@ -5446,7 +5446,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use brew_storage_native::CaskTable;
+    use brew_storage_cask::CaskTable;
     use brew_common::{Field, LogicalType, Value};
     use brew_pipeline::GlobalSourceState;
     use brew_pipeline::Progress;
@@ -5568,7 +5568,7 @@ mod tests {
             .as_nanos();
         let path = std::env::temp_dir()
             .join(format!("brew-exec-{label}-{}-{stamp}.rdb", std::process::id()));
-        let mut writer = brew_storage_native::Writer::create(
+        let mut writer = brew_storage_cask::Writer::create(
             &path,
             "items",
             vec![Field::required("id", LogicalType::Integer)],
@@ -5584,7 +5584,7 @@ mod tests {
             writer.append(&chunk).expect("one part");
         }
         writer.finish().expect("commit");
-        let reader = brew_storage_native::Reader::open(&path).expect("reopen from disk");
+        let reader = brew_storage_cask::Reader::open(&path).expect("reopen from disk");
         let table = CaskTable::from_persisted(
             "memory",
             "main",

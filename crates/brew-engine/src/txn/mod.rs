@@ -40,7 +40,7 @@ use std::time::Instant;
 
 use brew_catalog::{QualifiedName, TableMeta};
 use brew_common::{Error, Field, LogicalType, Result, Value};
-use brew_storage_native::CaskTable;
+use brew_storage::RowStorage;
 use brew_vector::vector::VECTOR_SIZE;
 use brew_vector::{Chunk, Selection, Vector};
 
@@ -89,13 +89,13 @@ impl Snapshot {
     /// What the transaction wrote to the table `oid`, and how many rows the table had in the
     /// snapshot, none for a table the transaction created.
     pub(crate) fn written(&mut self, oid: i64) -> (&mut Written, u64) {
-        let base = self.base.cask_by_oid(oid).map_or(0, |cask| cask.rows().len() as u64);
+        let base = self.base.row_storage_by_oid(oid).map_or(0, |rs| rs.rows().len() as u64);
         (self.written.entry(oid).or_default(), base)
     }
 
     /// The frame and the row count of the table `oid` in the snapshot, if it was there.
     pub(crate) fn before(&self, oid: i64) -> Option<(u64, u64)> {
-        self.base.cask_by_oid(oid).map(|cask| (cask.frame(), cask.rows().len() as u64))
+        self.base.row_storage_by_oid(oid).map(|rs| (rs.frame(), rs.rows().len() as u64))
     }
 }
 
@@ -654,8 +654,10 @@ pub(crate) fn merge(
                 return Ok(Vec::new());
             }
             if written.appends() {
-                let before_cask = base.cask_by_oid(table.oid()).ok_or_else(commit_conflict)?;
-                let mine_cask = mine.cask_by_oid(table.oid()).ok_or_else(commit_conflict)?;
+                let before_storage =
+                    base.row_storage_by_oid(table.oid()).ok_or_else(commit_conflict)?;
+                let mine_storage =
+                    mine.row_storage_by_oid(table.oid()).ok_or_else(commit_conflict)?;
                 let written = snapshot.written.remove(&table.oid()).expect("asked just above");
                 let changes = written.into_changes().ok_or_else(commit_conflict)?;
                 let blends = blend.contains(&table.oid());
@@ -663,7 +665,7 @@ pub(crate) fn merge(
                 rebase(
                     committed,
                     &name,
-                    (before_cask, mine_cask),
+                    (before_storage, mine_storage),
                     changes,
                     workers,
                     blends,
@@ -693,14 +695,15 @@ pub(crate) fn merge(
                 next.replace_table(&name, table.clone(), storage)?;
                 continue;
             }
-            let before_cask = base.cask_by_oid(table.oid()).ok_or_else(commit_conflict)?;
-            let mine_cask = mine.cask_by_oid(table.oid()).ok_or_else(commit_conflict)?;
+            let before_storage =
+                base.row_storage_by_oid(table.oid()).ok_or_else(commit_conflict)?;
+            let mine_storage = mine.row_storage_by_oid(table.oid()).ok_or_else(commit_conflict)?;
             let changes = written.into_changes().ok_or_else(commit_conflict)?;
             let blends = blend.contains(&table.oid());
             snapshot.renumbered |= rebase(
                 &mut next,
                 &name,
-                (before_cask, mine_cask),
+                (before_storage, mine_storage),
                 changes,
                 workers,
                 blends,
@@ -743,7 +746,7 @@ pub(crate) type Blended = Vec<(QualifiedName, Vec<u64>, Vec<Chunk>)>;
 fn rebase(
     committed: &mut DatabaseState,
     name: &QualifiedName,
-    (before, mine): (&CaskTable, &CaskTable),
+    (before, mine): (&dyn RowStorage, &dyn RowStorage),
     changes: Vec<Change>,
     workers: usize,
     blends: bool,
@@ -763,7 +766,7 @@ fn rebase(
         return table.append_committing(chunks, workers).map_err(failed_commit).map(|()| false);
     }
     let base = before.rows().len() as u64;
-    let now = committed.cask(name)?;
+    let now = committed.row_storage(name)?;
     let others = now.rows().len() as u64 != base;
     if now.frame() == before.frame()
         && now.rows().len() as u64 >= base
@@ -785,7 +788,7 @@ fn rebase(
             rows = together;
         }
         let own = picked(mine, &(kept..mine.rows().len() as u64).collect::<Vec<_>>())?;
-        // Where the keys are stays built across all three, see `CaskTable::remove_rows`.
+        // Where the keys are stays built across all three, see `RowStorageMut::remove_rows`.
         let (_, table) = committed.table_appending(name)?;
         if !table.put_rows(&numbers, &rows)? {
             return Err(commit_conflict());
@@ -845,8 +848,8 @@ fn rebase(
 /// commit before that can, and then the row is not the snapshot's and the commit fails, as it
 /// would have for a write of that row at its own number.
 fn found_again(
-    before: &CaskTable,
-    now: &CaskTable,
+    before: &dyn RowStorage,
+    now: &dyn RowStorage,
     done: &Redone,
 ) -> Result<Option<(Vec<u64>, Vec<u64>)>> {
     if now.columns() != before.columns() {
@@ -896,8 +899,8 @@ fn found_again(
 /// A column both changed that cannot be added to, or a sum that does not fit its column, which
 /// fails the commit.
 fn blended(
-    before: &CaskTable,
-    now: &CaskTable,
+    before: &dyn RowStorage,
+    now: &dyn RowStorage,
     numbers: &[u64],
     mine: &[Chunk],
 ) -> Result<(Vec<Chunk>, bool)> {
@@ -1081,7 +1084,7 @@ fn failed_commit(error: Error) -> Error {
 
 /// Every column of the rows of `table` at `numbers`, which rise, a chunk for each chunk of the
 /// table they are in.
-fn picked(table: &CaskTable, numbers: &[u64]) -> Result<Vec<Chunk>> {
+fn picked(table: &dyn RowStorage, numbers: &[u64]) -> Result<Vec<Chunk>> {
     let rows = table.rows();
     let all = (0..table.columns().len()).collect::<Vec<_>>();
     let mut out = Vec::new();

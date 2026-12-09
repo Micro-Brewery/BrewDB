@@ -27,6 +27,7 @@ pub mod hot;
 pub mod image;
 pub mod index;
 pub mod key_encode;
+pub mod key_set;
 pub mod memory;
 pub mod memory_engine;
 pub mod mostly;
@@ -52,7 +53,8 @@ pub mod zones;
 
 pub use count::{Counting, Counts, Partial};
 pub use deletes::{DeleteVector, Refusal, Write};
-pub use engine::{PointLookup, RowStorage, TableResolver};
+pub use engine::{PointLookup, RowStorage, RowStorageMut, TableResolver};
+pub use key_set::{KeyLog, KeySpec, encode_key_row, null_in, pg_text, row_of};
 pub use freezer::{Encoder, Freezer, Pass};
 pub use gone::Gone;
 pub use grams::Grams;

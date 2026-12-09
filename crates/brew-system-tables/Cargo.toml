@@ -1,0 +1,22 @@
+[package]
+name = "brew-system-tables"
+description = "Catalog-backed virtual system metadata tables (duckdb_*, pragma_*, brew_links)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+
+[dependencies]
+brew-common.workspace = true
+brew-catalog.workspace = true
+brew-storage.workspace = true
+brew-functions.workspace = true
+
+[lints]
+workspace = true

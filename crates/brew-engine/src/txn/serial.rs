@@ -27,7 +27,7 @@ use brew_catalog::{Catalog, QualifiedName, TableMeta};
 use brew_common::{Error, Field, Result, Value};
 use brew_exec_vectorized::Schema;
 use brew_logical_planner::{ExprRef, NodeRef, Plan};
-use brew_storage_native::CaskTable;
+use brew_storage::RowStorage;
 use brew_vector::{Chunk, Selection};
 
 use crate::state::DatabaseState;
@@ -266,7 +266,7 @@ pub(crate) fn check(
         let Some(before_meta) = by_oid(base, read.oid) else { continue };
         let met = match by_oid(now, read.oid) {
             Some(after_meta) if after_meta.revision() == before_meta.revision() => false,
-            Some(_) => match (base.cask_by_oid(read.oid), now.cask_by_oid(read.oid)) {
+            Some(_) => match (base.row_storage_by_oid(read.oid), now.row_storage_by_oid(read.oid)) {
                 (Some(before), Some(after)) => met(read, before, after, &marks(read.oid))?,
                 _ => true,
             },
@@ -293,7 +293,12 @@ pub(crate) fn failure() -> Error {
 /// marks name and the ones added on the end, each as it was and as it is. Otherwise the rows moved
 /// and cannot be matched up one for one, and the rows the read picks from each table are compared
 /// whole.
-fn met(read: &Read, before: &CaskTable, after: &CaskTable, marks: &[Marks]) -> Result<bool> {
+fn met(
+    read: &Read,
+    before: &dyn RowStorage,
+    after: &dyn RowStorage,
+    marks: &[Marks],
+) -> Result<bool> {
     let frame = before.frame();
     let (old, new) = (before.rows().len() as u64, after.rows().len() as u64);
     let placed = after.frame() == frame
@@ -319,7 +324,7 @@ fn met(read: &Read, before: &CaskTable, after: &CaskTable, marks: &[Marks]) -> R
 }
 
 /// Whether `read` picks any of the rows of `table` numbered `rows`, which rise.
-fn picks_any(read: &Read, table: &CaskTable, rows: &[u64]) -> Result<bool> {
+fn picks_any(read: &Read, table: &dyn RowStorage, rows: &[u64]) -> Result<bool> {
     if rows.is_empty() {
         return Ok(false);
     }
@@ -333,7 +338,7 @@ fn picks_any(read: &Read, table: &CaskTable, rows: &[u64]) -> Result<bool> {
 
 /// The rows of `table` that `read` picks, as text and sorted, for comparing two tables whose rows
 /// are not numbered alike. `None` stands for rows the filter could not be worked out over.
-fn rows_picked(read: &Read, table: &CaskTable) -> Result<Option<Vec<String>>> {
+fn rows_picked(read: &Read, table: &dyn RowStorage) -> Result<Option<Vec<String>>> {
     let columns = match read.picked.fields() {
         Some(fields) => match columns(fields, table) {
             Some(columns) => columns,
@@ -356,7 +361,7 @@ fn rows_picked(read: &Read, table: &CaskTable) -> Result<Option<Vec<String>>> {
 
 /// Where the columns a read read are in `table`, or `None` when one of them is not there any more
 /// as it was.
-fn columns(fields: &[Field], table: &CaskTable) -> Option<Vec<usize>> {
+fn columns(fields: &[Field], table: &dyn RowStorage) -> Option<Vec<usize>> {
     fields
         .iter()
         .map(|field| {

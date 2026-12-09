@@ -5,14 +5,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
-use brew_catalog::QualifiedName;
+use brew_catalog::{CatalogHandle, CatalogManager, QualifiedName};
 use brew_common::{Memory, Result};
 use brew_pipeline::{Pool, keep_pages};
 use brew_storage::engine::{StorageEngine, TableStorage};
 use brew_storage::memory_engine::InMemoryStorageEngine;
 use brew_storage::{ReadGuard, ReadMostly, WriteGuard};
 
-use crate::catalog_manager::{CatalogHandle, CatalogManager};
 use crate::config::Config;
 use crate::connection::Connection;
 use crate::journal::Journal;
@@ -536,15 +535,13 @@ impl Database {
 }
 
 impl Database {
-    /// Exposes a snapshot of all attached databases through the trait-based
-    /// [`CatalogManager`] and [`brew_storage::engine::TableStorage`] contracts.
+    /// Exposes a snapshot of all attached databases through the pure [`CatalogManager`] contract.
     ///
     /// # Errors
     /// Returns an error if an attached catalog snapshot cannot be registered.
     pub fn catalog_snapshot_manager(&self) -> Result<CatalogManager> {
-        let snapshot = self.shared.read().clone();
-        let db_names: Vec<(String, bool)> = snapshot
-            .catalog
+        let catalog = self.shared.read().catalog.clone();
+        let db_names: Vec<(String, bool)> = catalog
             .databases()
             .iter()
             .map(|db| {
@@ -553,7 +550,7 @@ impl Database {
                 (db.name().to_owned(), internal)
             })
             .collect();
-        let shared = Arc::new(RwLock::new(snapshot));
+        let shared = Arc::new(RwLock::new(catalog));
         let manager = CatalogManager::new();
         for (name, internal) in db_names {
             let adapter = CatalogHandle::open(
@@ -1009,12 +1006,11 @@ mod tests {
 
     #[test]
     fn catalog_snapshot_manager_exposes_memory_and_native_table_storage() {
+        use brew_catalog::{CatalogSnapshot, EntryKind, QualifiedName};
         use brew_common::Value;
         use brew_storage::datasource::{ScanHints, ScanRequest, SourceStatus};
         use brew_storage::engine::{ExactAggregateOp, TxnContext, TxnId};
         use brew_vector::Chunk;
-
-        use crate::catalog_manager::EntryKind;
 
         let path = std::env::temp_dir().join(format!(
             "brew-catalog-api-test-{}-{}.brew",
@@ -1029,36 +1025,55 @@ mod tests {
         database.execute("CREATE TABLE t (id BIGINT, label VARCHAR)").unwrap();
         database.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')").unwrap();
 
+        let snap = CatalogSnapshot::read_only(0);
         let txn = TxnContext::read_only(TxnId(1), 0);
-        // An in-memory database exposes MemoryTableStorage.
+        // An in-memory database exposes pure catalog metadata via CatalogManager and memory storage
+        // via Database::with_table_storage.
         let mem_db = Database::open(":memory:").expect("open memory db");
         mem_db.execute("CREATE TABLE m (id BIGINT)").unwrap();
         mem_db.execute("INSERT INTO m VALUES (10), (20)").unwrap();
         let mgr_mem = mem_db.catalog_snapshot_manager().expect("snapshot manager");
         let cat = mgr_mem.get("memory").expect("memory catalog");
-        let schema = cat.get_schema(&txn, "main").unwrap().expect("main schema");
-        let entry = schema.lookup(&txn, EntryKind::Table, "m").unwrap().expect("table m");
+        let schema = cat.get_schema(snap, "main").unwrap().expect("main schema");
+        let entry = schema.lookup(snap, EntryKind::Table, "m").unwrap().expect("table m");
         let tbl = entry.as_table().expect("table entry");
-        assert_eq!(tbl.storage().backend_name(), "memory");
+        assert_eq!(tbl.schema().len(), 1);
+        assert_eq!(tbl.schema()[0].name, "id");
+        let m_name = QualifiedName::new("memory", "main", "m");
+        assert_eq!(
+            mem_db.with_table_storage(&m_name, |s| s.backend_name()).unwrap(),
+            "memory"
+        );
 
-        // File-backed database exposes NativeTableStorage with exact aggregates and scan.
+        // File-backed database exposes pure catalog metadata via CatalogManager and native storage
+        // with exact aggregates and scan via Database::with_table_storage.
         database.execute("CHECKPOINT").unwrap();
         let default_name = database.shared.read().catalog.default_catalog().to_owned();
         let mgr_native = database.catalog_snapshot_manager().expect("snapshot manager");
         let cat = mgr_native.get(&default_name).expect("default catalog");
-        let schema = cat.get_schema(&txn, "main").unwrap().expect("main schema");
-        let entry = schema.lookup(&txn, EntryKind::Table, "t").unwrap().expect("table t");
+        let schema = cat.get_schema(snap, "main").unwrap().expect("main schema");
+        let entry = schema.lookup(snap, EntryKind::Table, "t").unwrap().expect("table t");
         let tbl = entry.as_table().expect("table entry");
-        assert_eq!(tbl.storage().backend_name(), "native");
-        assert_eq!(
-            tbl.storage().exact_aggregate().and_then(|a| a.evaluate(ExactAggregateOp::CountStar)),
-            Some(Value::BigInt(3))
-        );
+        assert_eq!(tbl.schema().len(), 2);
+        assert_eq!(tbl.schema()[0].name, "id");
+        assert_eq!(tbl.schema()[1].name, "label");
 
-        let scan = tbl
-            .storage()
-            .create_scan(&txn, &ScanRequest { columns: vec![0], ..ScanRequest::default() })
+        let t_name = QualifiedName::new(&default_name, "main", "t");
+        let (backend, count_star, scan) = database
+            .with_table_storage(&t_name, |storage| {
+                let backend = storage.backend_name();
+                let count_star = storage
+                    .exact_aggregate()
+                    .and_then(|a| a.evaluate(ExactAggregateOp::CountStar));
+                let scan = storage
+                    .create_scan(&txn, &ScanRequest { columns: vec![0], ..ScanRequest::default() })
+                    .unwrap();
+                (backend, count_star, scan)
+            })
             .unwrap();
+        assert_eq!(backend, "native");
+        assert_eq!(count_star, Some(Value::BigInt(3)));
+
         scan.prepare(&ScanHints::default()).unwrap();
         let mut cursor = scan.init_local().unwrap();
         let mut out = Chunk::empty(&[]);

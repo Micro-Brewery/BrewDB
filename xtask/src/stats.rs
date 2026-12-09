@@ -36,8 +36,8 @@
 use std::path::Path;
 use std::time::Duration;
 
-use brew_storage_native::Catalog;
-use brew_storage_native::stats::{BUDGET_SHARE, Built, build_stats_for, read_columns, summarizable};
+use brew_storage_cask::Catalog;
+use brew_storage_cask::stats::{BUDGET_SHARE, Built, build_stats_for, read_columns, summarizable};
 
 /// Builds the statistics for every summarizable column of each named table and prints what it cost.
 pub(crate) fn run(args: &[String]) -> Result<(), String> {

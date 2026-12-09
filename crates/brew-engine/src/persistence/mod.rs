@@ -1,6 +1,5 @@
 //! Persisted database recovery, checkpointing, WAL replay, and ATTACH coordination.
 
-pub(crate) mod codec;
 pub(crate) mod storage;
 pub(crate) use storage::{
     NativeSink, appendable, appended, attached_files, check_block_size, holds_a_file, index,
@@ -53,19 +52,17 @@ use brew_logical_planner::bind::{Bound, Write};
 use brew_catalog::{Catalog, DEFAULT_CATALOG, QualifiedName, TableMeta, same_name};
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_io::{Filesystem, RealFilesystem};
-use brew_storage::Rows;
+use brew_storage::{RowStorageMut, Rows};
 use brew_storage::persisted::{
     Filed, LogAnchor, PersistedBatchWriter, PersistedPageCache, ViewEntry, atomic_publish,
     scratch_path,
 };
-use brew_storage_native::CaskTable;
 use brew_vector::Chunk;
 
 use crate::config::Config;
 use crate::journal::{Change, Journal, Replayed};
-use crate::persistence::codec::{declared_is_stored, stored_constraints};
 use crate::settings::{Settings, Visibility};
-use crate::state::DatabaseState;
+use crate::state::{DatabaseState, declared_is_stored, storage_constraints_of};
 
 use crate::database::*;
 
@@ -194,7 +191,7 @@ impl Pending {
                     self.appends[at].1.extend(chunks);
                     if self.appends[at].1.len() >= APPEND_BATCH {
                         let (name, chunks) = self.appends.swap_remove(at);
-                        state.cask_mut(&name)?.append_all(chunks, workers)?;
+                        state.row_storage_mut(&name)?.append_all(chunks, workers)?;
                     }
                     return Ok(());
                 }
@@ -202,14 +199,14 @@ impl Pending {
                     // The table's own appends go in first, because the change reads its rows.
                     if let Some(at) = self.appends.iter().position(|(pending, _)| pending == name) {
                         let (name, chunks) = self.appends.swap_remove(at);
-                        state.cask_mut(&name)?.append_all(chunks, workers)?;
+                        state.row_storage_mut(&name)?.append_all(chunks, workers)?;
                     }
                     // A table still in its file takes the change beside the file, the way the
                     // statement did, rather than read every row into memory to take a few.
-                    if state.cask(name)?.takes_rows() {
-                        return beside(state.cask_mut(name)?, change);
+                    if state.row_storage(name)?.takes_rows() {
+                        return beside(state.row_storage_mut(name)?, change);
                     }
-                    let rows = state.cask(name)?.rows();
+                    let rows = state.row_storage(name)?.rows();
                     let all = (0..fields.len()).collect::<Vec<_>>();
                     let chunks = (0..rows.chunk_count())
                         .map(|at| rows.read(at, &all).and_then(Chunk::settled))
@@ -228,16 +225,16 @@ impl Pending {
     /// Puts everything taken into the state.
     pub(crate) fn settle(&mut self, state: &mut DatabaseState, workers: usize) -> Result<()> {
         for (name, chunks) in self.appends.drain(..) {
-            state.cask_mut(&name)?.append_all(chunks, workers)?;
+            state.row_storage_mut(&name)?.append_all(chunks, workers)?;
         }
         for (name, chunks) in self.held.drain(..) {
-            state.cask_mut(&name)?.replace_all(chunks, 1)?;
+            state.row_storage_mut(&name)?.replace_all(chunks, 1)?;
         }
         Ok(())
     }
 }
 
-pub(crate) fn beside(table: &mut CaskTable, change: Change) -> Result<()> {
+pub(crate) fn beside(table: &mut dyn RowStorageMut, change: Change) -> Result<()> {
     let numbers = |runs: &[(u64, u64)]| {
         runs.iter().flat_map(|&(first, len)| first..first + len).collect::<Vec<_>>()
     };
@@ -503,15 +500,15 @@ pub(crate) fn drifted(state: &DatabaseState, database: &str) -> BTreeSet<String>
         .catalog
         .stored_tables_in(database)
         .filter(|table| {
-            let Some(cask) = state.cask_by_oid(table.oid()) else { return false };
-            let (held, tail, gone) = match cask.rows() {
+            let Some(storage) = state.row_storage_by_oid(table.oid()) else { return false };
+            let (held, tail, gone) = match storage.rows() {
                 Rows::Grown(reader, tail) => (reader.row_count(), tail.len(), 0),
                 Rows::Masked(reader, gone, tail) => {
                     (reader.row_count(), tail.len(), gone.total() + gone.patched_rows())
                 }
                 Rows::Native(_) | Rows::Memory(_) => return false,
             };
-            let changed = cask.drift().saturating_add(tail).saturating_add(gone);
+            let changed = storage.drift().saturating_add(tail).saturating_add(gone);
             held > 0 && changed.saturating_mul(DRIFT_SHARE) >= held.saturating_add(tail)
         })
         .map(|table| table.name().table.clone())
@@ -579,7 +576,7 @@ pub(crate) fn launch(
     let tables = state
         .catalog
         .stored_tables_in(DEFAULT_CATALOG)
-        .filter(|table| state.cask_by_oid(table.oid()).is_some())
+        .filter(|table| state.row_storage_by_oid(table.oid()).is_some())
         .map(|table| (table.name().clone(), table.oid(), table.revision()))
         .collect();
     let mut copy = state.clone();
@@ -624,16 +621,16 @@ pub(crate) fn land(state: &mut DatabaseState, journal: &mut Journal, wait: bool)
             changed.push(name.clone());
             continue;
         }
-        let Ok(then) = written.cask(name) else { continue };
+        let Ok(then) = written.row_storage(name) else { continue };
         let reader = match then.rows() {
             Rows::Native(reader) | Rows::Masked(reader, ..) => reader.clone(),
             _ => continue,
         };
         let drift = then.drift();
-        if let Ok(cask) = state.cask_mut(name)
-            && cask.rebind_native(reader).is_ok()
+        if let Ok(storage) = state.row_storage_mut(name)
+            && storage.rebind_native(reader).is_ok()
         {
-            cask.set_drift(drift);
+            storage.set_drift(drift);
         }
     }
     if let Some(since) = since
@@ -669,13 +666,13 @@ pub(crate) fn rebase(
         (records, since) = since
             .into_iter()
             .partition(|replayed| !replayed.is_statement() && named(replayed, name));
-        let Ok((now_meta, now_cask)) = state.table_and_cask(name) else { continue };
-        let Ok((then_meta, _)) = written.table_and_cask(name) else { continue };
+        let Ok((now_meta, now_storage_ref)) = state.table_and_storage(name) else { continue };
+        let Ok((then_meta, _)) = written.table_and_storage(name) else { continue };
         if now_meta.columns() != then_meta.columns() || now_meta.oid() != then_meta.oid() {
             continue;
         }
-        let now_len = now_cask.rows().len();
-        let frame = now_cask.frame();
+        let now_len = now_storage_ref.rows().len();
+        let frame = now_storage_ref.frame();
         let now_meta_cloned = now_meta.clone();
         let Ok(now_storage) = state.table_storage_arc(name) else { continue };
         let Ok(then_storage) = written.table_storage_arc(name) else { continue };
@@ -683,10 +680,10 @@ pub(crate) fn rebase(
             continue;
         }
         let played = replay_changes(state, records).is_ok()
-            && state.cask(name).is_ok_and(|cask| cask.rows().len() == now_len);
+            && state.row_storage(name).is_ok_and(|rs| rs.rows().len() == now_len);
         if played {
-            if let Ok(cask) = state.cask_mut(name) {
-                cask.renumber_as(frame);
+            if let Ok(storage) = state.row_storage_mut(name) {
+                storage.renumber_as(frame);
             }
         } else {
             let _ = state.replace_table(name, now_meta_cloned, now_storage);
@@ -705,7 +702,7 @@ pub(crate) fn vacuum_main(
     let names = state
         .catalog
         .stored_tables_in(DEFAULT_CATALOG)
-        .filter(|table| state.cask_by_oid(table.oid()).is_some())
+        .filter(|table| state.row_storage_by_oid(table.oid()).is_some())
         .map(|table| table.name().clone())
         .collect::<Vec<_>>();
     if names.is_empty() || !wasted(path, state, &names)? {
@@ -721,8 +718,8 @@ pub(crate) fn wasted(path: &Path, state: &DatabaseState, names: &[QualifiedName]
     let size = std::fs::metadata(path)?.len();
     let mut live = 0u64;
     for name in names {
-        let Ok(cask) = state.cask(name) else { continue };
-        let rows = cask.rows();
+        let Ok(storage) = state.row_storage(name) else { continue };
+        let rows = storage.rows();
         if rows.gone().is_some_and(|gone| gone.total() > 0) {
             return Ok(true);
         }
@@ -749,7 +746,7 @@ pub(crate) fn persist_anchored(
     let names = state
         .catalog
         .stored_tables_in(database)
-        .filter(|table| state.cask_by_oid(table.oid()).is_some())
+        .filter(|table| state.row_storage_by_oid(table.oid()).is_some())
         .map(|table| table.name().clone())
         .collect::<Vec<_>>();
     let views = views(&state.catalog, database);
@@ -759,11 +756,11 @@ pub(crate) fn persist_anchored(
     let changes = changes(state, &names);
     let mut clean = true;
     for table in state.catalog.stored_tables_in(database) {
-        let Some(cask) = state.cask_by_oid(table.oid()) else { continue };
+        let Some(storage) = state.row_storage_by_oid(table.oid()) else { continue };
         clean &= !stale.contains(&table.name().table)
-            && cask.rows().is_stored()
-            && cask.clustering_is_stored()
-            && declared_is_stored(table, cask)?;
+            && storage.rows().is_stored()
+            && storage.clustering_is_stored()
+            && declared_is_stored(table, storage)?;
     }
     let anchored = |held: &Held| anchor.is_none_or(|anchor| held.anchor.as_ref() == Some(anchor));
     if clean
@@ -782,10 +779,10 @@ pub(crate) fn persist_anchored(
     let restated = !whole && restate(path, state, &names, held.as_ref(), &stale)?;
     let marks = marks(state, &names, &stale)?;
     let marked = state.catalog.stored_tables_in(database).all(|table| {
-        let Some(cask) = state.cask_by_oid(table.oid()) else { return true };
+        let Some(storage) = state.row_storage_by_oid(table.oid()) else { return true };
         !stale.contains(&table.name().table)
-            && (cask.rows().is_stored() || cask.rows().markable())
-            && cask.clustering_is_stored()
+            && (storage.rows().is_stored() || storage.rows().markable())
+            && storage.clustering_is_stored()
     });
     let dropped = held.as_ref().map(|held| dropped(&held.tables, &names)).unwrap_or_default();
     if restated
@@ -807,7 +804,7 @@ pub(crate) fn persist_anchored(
     let mut writer: Option<Box<dyn PersistedBatchWriter>> = None;
     let mut orders = crate::ordered::Orders::default();
     for name in &names {
-        let (table, cask) = state.table_and_cask(name)?;
+        let (table, storage) = state.table_and_storage(name)?;
         let fields = table.columns().to_vec();
         let mut open = match writer.take() {
             None => store.begin_create(&temporary, name.table.clone(), fields.clone())?,
@@ -819,13 +816,13 @@ pub(crate) fn persist_anchored(
         if let Some(clustering) = table.clustering() {
             open.declare(clustering.clone())?;
         }
-        let constraints = stored_constraints(table)?;
+        let constraints = storage_constraints_of(table)?;
         if !constraints.is_empty() {
             open.constrain(constraints)?;
         }
         match orders.of(state, name, &|_| true)? {
-            Some(order) => crate::ordered::write(open.as_mut(), cask.rows(), &order, &fields)?,
-            None => write_parts(open.as_mut(), cask.rows(), 0, &fields)?,
+            Some(order) => crate::ordered::write(open.as_mut(), storage.rows(), &order, &fields)?,
+            None => write_parts(open.as_mut(), storage.rows(), 0, &fields)?,
         }
         writer = Some(open);
     }
@@ -844,7 +841,7 @@ pub(crate) fn changes(state: &DatabaseState, names: &[QualifiedName]) -> BTreeMa
     names
         .iter()
         .filter_map(|name| {
-            let changed = match state.cask(name).ok()?.rows() {
+            let changed = match state.row_storage(name).ok()?.rows() {
                 Rows::Grown(_, tail) | Rows::Masked(_, _, tail) => tail.len(),
                 Rows::Native(_) | Rows::Memory(_) => return None,
             };
@@ -860,11 +857,11 @@ pub(crate) fn settle(
     whole: impl Fn(&str) -> bool,
 ) -> Result<()> {
     for name in names {
-        let Ok(cask) = state.cask_mut(name) else { continue };
+        let Ok(storage) = state.row_storage_mut(name) else { continue };
         if whole(&name.table) {
-            cask.set_drift(0);
+            storage.set_drift(0);
         } else if let Some(changed) = changes.get(&name.table) {
-            cask.set_drift(cask.drift().saturating_add(*changed));
+            storage.set_drift(storage.drift().saturating_add(*changed));
         }
     }
     Ok(())
@@ -879,17 +876,17 @@ pub(crate) fn restate(
 ) -> Result<bool> {
     let Some(held) = held else { return Ok(true) };
     for name in names {
-        let Ok((table, cask)) = state.table_and_cask(name) else { continue };
-        let carried =
-            !stale.contains(&name.table) && (cask.rows().is_stored() || cask.rows().markable());
-        if !carried || declared_is_stored(table, cask)? || !held.tables.contains(&name.table) {
+        let Ok((table, storage)) = state.table_and_storage(name) else { continue };
+        let carried = !stale.contains(&name.table)
+            && (storage.rows().is_stored() || storage.rows().markable());
+        if !carried || declared_is_stored(table, storage)? || !held.tables.contains(&name.table) {
             continue;
         }
         let not_null: Vec<bool> = table.columns().iter().map(|column| column.not_null).collect();
         if !crate::persisted_store().restate_constraints(
             path,
             &name.table,
-            stored_constraints(table)?,
+            storage_constraints_of(table)?,
             &not_null,
         )? {
             return Ok(false);
@@ -962,8 +959,8 @@ pub(crate) fn stale(
     names
         .iter()
         .filter(|name| {
-            let Ok(cask) = state.cask(name) else { return false };
-            let reader = match cask.rows() {
+            let Ok(storage) = state.row_storage(name) else { return false };
+            let reader = match storage.rows() {
                 Rows::Native(reader) | Rows::Grown(reader, _) | Rows::Masked(reader, ..) => reader,
                 Rows::Memory(_) => return false,
             };

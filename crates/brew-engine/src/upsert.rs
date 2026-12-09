@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use brew_catalog::Key;
 use brew_common::{LogicalType, Result, Value};
-use brew_storage_native::encode_key_row;
+use brew_storage::encode_key_row;
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
 /// What becomes of one row the statement brings.

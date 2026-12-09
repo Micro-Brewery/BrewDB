@@ -61,7 +61,7 @@ dependencies = [
  "brew-logical-planner",
  "brew-parser-duckdb",
  "brew-storage",
- "brew-storage-native",
+ "brew-storage-cask",
  "brew-vector",
 ]
 
@@ -103,7 +103,8 @@ dependencies = [
  "brew-physical-planner",
  "brew-pipeline",
  "brew-storage",
- "brew-storage-native",
+ "brew-storage-cask",
+ "brew-system-tables",
  "brew-vector",
  "iana-time-zone",
 ]
@@ -140,7 +141,7 @@ dependencies = [
  "brew-physical-planner",
  "brew-pipeline",
  "brew-storage",
- "brew-storage-native",
+ "brew-storage-cask",
  "brew-vector",
 ]
 
@@ -304,7 +305,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "brew-storage-native"
+name = "brew-storage-cask"
 version = "0.10.16"
 dependencies = [
  "brew-common",
@@ -312,6 +313,16 @@ dependencies = [
  "brew-io",
  "brew-storage",
  "brew-vector",
+]
+
+[[package]]
+name = "brew-system-tables"
+version = "0.10.16"
+dependencies = [
+ "brew-catalog",
+ "brew-common",
+ "brew-functions",
+ "brew-storage",
 ]
 
 [[package]]
@@ -1112,7 +1123,7 @@ dependencies = [
  "brew-logical-planner",
  "brew-parser",
  "brew-parser-duckdb",
- "brew-storage-native",
+ "brew-storage-cask",
  "brew-vector",
 ]
 

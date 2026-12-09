@@ -78,16 +78,16 @@ impl Orders {
         whole: &dyn Fn(&QualifiedName) -> bool,
         depth: usize,
     ) -> Result<Option<Arc<Vec<u32>>>> {
-        let Ok((table, cask)) = state.table_and_cask(name) else { return Ok(None) };
+        let Ok((table, storage)) = state.table_and_storage(name) else { return Ok(None) };
         let Some(clustering) = table.clustering() else { return Ok(None) };
-        if !whole(name) || cask.rows().is_empty() {
+        if !whole(name) || storage.rows().is_empty() {
             return Ok(None);
         }
         let Some(parent) = clustering.parent() else {
-            if cask.clustering_is_stored() {
+            if storage.clustering_is_stored() {
                 return Ok(None);
             }
-            return Ok(Some(Arc::new(by_own(cask.rows(), clustering)?)));
+            return Ok(Some(Arc::new(by_own(storage.rows(), clustering)?)));
         };
         // A parent dropped since the declaration orders nothing, and neither does a chain of
         // parents that comes back round on itself, which the setting cannot stop since each step
@@ -108,10 +108,10 @@ impl Orders {
                 worked
             }
         };
-        if moved.is_none() && cask.clustering_is_stored() {
+        if moved.is_none() && storage.clustering_is_stored() {
             return Ok(None);
         }
-        let Ok((parent_table, parent_cask)) = state.table_and_cask(&parent_name) else {
+        let Ok((parent_table, parent_storage)) = state.table_and_storage(&parent_name) else {
             return Ok(None);
         };
         let mut theirs = Vec::with_capacity(parent.columns().len());
@@ -127,9 +127,9 @@ impl Orders {
         }
         let own = clustering.columns().iter().map(|&at| at as usize).collect::<Vec<_>>();
         let order = through(
-            cask.rows(),
+            storage.rows(),
             &own,
-            parent_cask.rows(),
+            parent_storage.rows(),
             &theirs,
             moved.as_ref().map(|order| order.as_slice()),
         )?;

@@ -417,7 +417,7 @@ brew-common.workspace = true
 brew-storage.workspace = true
 
 [dev-dependencies]
-brew-storage-native.workspace = true
+brew-storage-cask.workspace = true
 
 [build-dependencies]
 brew-parser.workspace = true
@@ -431,16 +431,16 @@ brew-parser.workspace = true
             r#"
 [ranks]
 brew-common = 0
-brew-storage-native = 4
+brew-storage-cask = 4
 brew-exec-vectorized = 13
 [roles]
 brew-common = foundation
-brew-storage-native = storage-impl
+brew-storage-cask = storage-impl
 brew-exec-vectorized = core
 [forbid_roles]
 core = storage-impl
 [allow_legacy]
-brew-exec-vectorized = brew-storage-native
+brew-exec-vectorized = brew-storage-cask
 "#,
         )
         .expect("valid config");
@@ -450,13 +450,13 @@ brew-exec-vectorized = brew-storage-native
         check_prod_boundaries(
             "brew-exec-vectorized",
             Some("core"),
-            &["brew-common".into(), "brew-storage-native".into()],
+            &["brew-common".into(), "brew-storage-cask".into()],
             &cfg,
             &mut matched,
             &mut problems,
         );
         assert!(problems.is_empty());
-        assert!(matched.contains(&("brew-exec-vectorized".into(), "brew-storage-native".into())));
+        assert!(matched.contains(&("brew-exec-vectorized".into(), "brew-storage-cask".into())));
 
         // Without legacy allowlist, the same edge is rejected.
         let mut strict = cfg;
@@ -464,7 +464,7 @@ brew-exec-vectorized = brew-storage-native
         check_prod_boundaries(
             "brew-exec-vectorized",
             Some("core"),
-            &["brew-storage-native".into()],
+            &["brew-storage-cask".into()],
             &strict,
             &mut matched,
             &mut problems,

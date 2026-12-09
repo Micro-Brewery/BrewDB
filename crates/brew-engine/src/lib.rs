@@ -3,7 +3,6 @@
 //! Database owns one resource set; session owns each connection's mutable state.
 #![forbid(unsafe_code)]
 
-mod catalog_manager;
 mod command;
 mod config;
 mod connection;
@@ -29,22 +28,23 @@ mod statements;
 mod stream;
 #[doc(hidden)]
 pub mod syntax;
-mod system;
 mod txn;
 mod upsert;
 
-pub use catalog_manager::{
-    CatalogEntry, CatalogHandle, CatalogManager, CatalogStore, EntryKind, IndexCatalogEntry,
-    MacroCatalogEntry, SchemaEntry, SequenceCatalogEntry, TableCatalogEntry, ViewCatalogEntry,
+pub use brew_catalog::{
+    CatalogEntry, CatalogHandle, CatalogManager, CatalogSnapshot, CatalogStore, EntryKind,
+    IndexCatalogEntry, MacroCatalogEntry, SchemaEntry, SequenceCatalogEntry, TableCatalogEntry,
+    ViewCatalogEntry,
 };
-pub use execution::compiled_host::{VectorizedScanHost, compile_plan, compiled_host};
+pub use brew_exec_vectorized::{VectorizedScanDriver, scan_driver};
+pub use execution::compile_plan;
 #[doc(hidden)]
 pub use state::DatabaseState;
 pub use brew_exec_compiled::Switches;
 
-/// Registers the process-wide default SQL dialect, external format inspector, and persisted
-/// database store once so core planner, executor, and engine subsystems remain decoupled from
-/// concrete dialect, format, and storage crates.
+/// Registers the process-wide default SQL dialect and external format inspector once so core
+/// planner, executor, and engine subsystems remain decoupled from concrete dialect and format
+/// crates. The composition root (`brew`) registers the default persisted database store at startup.
 pub fn ensure_runtime_registered() {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     REGISTERED.call_once(|| {
@@ -54,8 +54,9 @@ pub fn ensure_runtime_registered() {
         brew_storage::format::register_default_format_inspector(std::sync::Arc::new(
             brew_formats::DefaultFormatInspector,
         ));
+        #[cfg(test)]
         brew_storage::persisted::register_default_persisted_store(std::sync::Arc::new(
-            brew_storage_native::NativePersistedStore::new(),
+            brew_storage_cask::CaskStore::new(),
         ));
     });
 }
@@ -64,7 +65,7 @@ pub fn ensure_runtime_registered() {
 pub(crate) fn persisted_store() -> std::sync::Arc<dyn brew_storage::persisted::PersistedDatabaseStore> {
     ensure_runtime_registered();
     brew_storage::persisted::default_persisted_store()
-        .expect("ensure_runtime_registered registers the default PersistedDatabaseStore")
+        .expect("default PersistedDatabaseStore must be registered before engine use")
 }
 pub use brew_common::{Cancel, Error, Result};
 pub use config::{Config, parse_size};
@@ -83,12 +84,6 @@ pub fn optimizers() -> Vec<&'static str> {
 /// SQL statement generator re-exported for embedding harnesses.
 pub mod generate {
     pub use brew_parser_duckdb::generate::{Catalog, Generator, Table};
-}
-
-/// Native file section inspection/stripping helpers re-exported for embedding tools.
-pub mod native {
-    pub use brew_storage_native::section::{GRAPH_KINDS, LINK_COUNTS, STATISTICS_KINDS};
-    pub use brew_storage_native::strip_sections;
 }
 
 /// Types returned by the compatibility Arrow adapter.

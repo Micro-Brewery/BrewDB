@@ -35,9 +35,8 @@ use brew_catalog::{QualifiedName, TableMeta};
 use brew_common::bounds::{Bound, scale_of};
 use brew_common::value::civil_from_days;
 use brew_common::{LogicalType, Result, Width};
-use brew_storage::Rows;
 use brew_storage::engine::TableStorage;
-use brew_storage_native::CaskTable;
+use brew_storage::{RowStorage, Rows};
 use brew_vector::{Chunk, VECTOR_SIZE};
 
 use crate::state::DatabaseState;
@@ -52,7 +51,9 @@ pub(crate) type Before = Vec<(QualifiedName, TableMeta, Arc<dyn TableStorage>)>;
 /// Whether some clustered table of `database` has decayed past `depth`.
 pub(crate) fn any_decayed(state: &DatabaseState, database: &str, depth: f64) -> bool {
     state.catalog.stored_tables_in(database).any(|table| {
-        state.cask_by_oid(table.oid()).is_some_and(|cask| decayed(table, cask, depth, false).is_some())
+        state
+            .row_storage_by_oid(table.oid())
+            .is_some_and(|storage| decayed(table, storage, depth, false).is_some())
     })
 }
 
@@ -74,19 +75,19 @@ pub(crate) fn reorder(
         .catalog
         .stored_tables_in(database)
         .filter_map(|table| {
-            let cask = state.cask_by_oid(table.oid())?;
+            let storage = state.row_storage_by_oid(table.oid())?;
             let whole = whole.contains(&table.name().table);
-            Some((table.name().clone(), decayed(table, cask, depth, whole)?))
+            Some((table.name().clone(), decayed(table, storage, depth, whole)?))
         })
         .collect::<Vec<_>>();
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let mut before = Vec::with_capacity(due.len());
     for (name, width) in due {
-        let Ok((table, cask)) = state.table_and_cask(&name) else { continue };
+        let Ok((table, storage_ref)) = state.table_and_storage(&name) else { continue };
         let Some(clustering) = table.clustering().cloned() else { continue };
         let storage = state.table_storage_arc(&name)?;
         before.push((name.clone(), table.clone(), storage));
-        let done = sorted(cask, clustering.columns(), width)
+        let done = sorted(storage_ref, clustering.columns(), width)
             .and_then(|chunks| state.table_mut(&name)?.1.replace_all(chunks, workers));
         if let Err(error) = done {
             restore(state, before);
@@ -107,7 +108,7 @@ pub(crate) fn restore(state: &mut DatabaseState, before: Before) {
 /// The width a decayed clustered table is sorted by, or `None` for a table that is fine as it is,
 /// is not clustered or is not in the file yet. With `whole` any decay is enough, as long as
 /// reordering is on at all.
-fn decayed(table: &TableMeta, cask: &CaskTable, depth: f64, whole: bool) -> Option<Width> {
+fn decayed(table: &TableMeta, storage: &dyn RowStorage, depth: f64, whole: bool) -> Option<Width> {
     if depth.is_nan() || depth <= 0.0 {
         return None;
     }
@@ -120,7 +121,7 @@ fn decayed(table: &TableMeta, cask: &CaskTable, depth: f64, whole: bool) -> Opti
     if clustering.parent().is_some() {
         return None;
     }
-    let rows = cask.rows();
+    let rows = storage.rows();
     if matches!(rows, Rows::Memory(_)) {
         return None;
     }
@@ -326,7 +327,7 @@ fn day(bound: &Bound, ty: &LogicalType) -> Option<i64> {
 /// The rows of `table` in the order `columns` declares, the first of them bucketed by `width`, a
 /// vector's worth to a chunk. Rows with the same key keep the order they had, and nulls go last,
 /// the way the binder sorts a load.
-fn sorted(table: &CaskTable, columns: &[u32], width: Width) -> Result<Vec<Chunk>> {
+fn sorted(table: &dyn RowStorage, columns: &[u32], width: Width) -> Result<Vec<Chunk>> {
     let rows = table.rows();
     let fields = table.columns();
     let every = (0..fields.len()).collect::<Vec<_>>();

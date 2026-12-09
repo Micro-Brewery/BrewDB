@@ -1,6 +1,6 @@
 //! How many rows of a table in memory hold each value of a column, for the planner to ask.
 //!
-//! The file side of this is `brew_storage_native::Common`, which answers out of the synopsis the writer put
+//! The file side of this is `brew_storage_cask::Common`, which answers out of the synopsis the writer put
 //! in the directory and can keep answering for as long as the reader is open. A table in memory has
 //! no directory and no reader. What it has is the tally `brew_storage::tally` built as the rows
 //! arrived, and that tally belongs to the table rather than being shared behind a reference count,

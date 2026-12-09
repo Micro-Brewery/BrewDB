@@ -1,7 +1,7 @@
 //! DataSource and TableStatistics contracts shared across storage, formats, planning, and execution.
 //!
 //! Living at rank 2 inside `brew-storage` guarantees that `brew-pipeline`, `brew-functions`,
-//! `brew-storage-native`, `brew-formats`, `brew-catalog`, `brew-logical-planner`,
+//! `brew-storage-cask`, `brew-formats`, `brew-catalog`, `brew-logical-planner`,
 //! `brew-physical-planner`, and both execution backends all speak the exact same scan and
 //! statistics abstractions without circular dependencies.
 

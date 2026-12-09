@@ -15,7 +15,6 @@ readme.workspace = true
 [dependencies]
 brew-expr.workspace = true
 brew-common.workspace = true
-brew-storage-native.workspace = true
 brew-parser.workspace = true
 brew-parser-duckdb.workspace = true
 brew-parser-pg.workspace = true
@@ -25,12 +24,16 @@ brew-exec-vectorized.workspace = true
 brew-exec-compiled.workspace = true
 brew-pipeline.workspace = true
 brew-catalog.workspace = true
+brew-system-tables.workspace = true
 brew-functions.workspace = true
 brew-formats.workspace = true
 brew-storage.workspace = true
 brew-vector.workspace = true
 brew-io.workspace = true
 iana-time-zone.workspace = true
+
+[dev-dependencies]
+brew-storage-cask.workspace = true
 
 [features]
 default = []
