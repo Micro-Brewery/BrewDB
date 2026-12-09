@@ -16,7 +16,7 @@ use brew_functions::{TableFunction, content_fields};
 use brew_logical_planner::{ConstantExpr, ExprRef, Plan, Slice};
 use brew_storage::format::{ParquetMetadataKind, default_format_inspector};
 
-use crate::system::metadata::{Metadata, text};
+use crate::scan::system::{Metadata, text};
 
 /// The rows of a `read_text` or a `read_blob` over the files its arguments name.
 ///

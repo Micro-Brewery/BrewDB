@@ -10,9 +10,10 @@
 //! user's data nor anything they created.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::name::QualifiedName;
-use crate::table::Table;
+use crate::table::TableMeta;
 
 /// The database name a mirror's table is found under.
 ///
@@ -70,7 +71,7 @@ pub(crate) struct Mirror {
     pub(crate) path: String,
     pub(crate) binary_as_string: bool,
     pub(crate) stamp: FileStamp,
-    pub(crate) table: Table,
+    pub(crate) table: Arc<TableMeta>,
 }
 
 impl Mirror {

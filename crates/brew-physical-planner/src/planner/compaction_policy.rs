@@ -51,6 +51,7 @@ fn reads(node: &dyn brew_logical_planner::LogicalOperator) -> u32 {
         if (matched_relation.is::<logical::Limit>())
             || (matched_relation.is::<logical::Get>())
             || (matched_relation.is::<logical::Dummy>())
+            || (matched_relation.is::<logical::Explain>())
             || (matched_relation.is::<logical::Values>())
             || (matched_relation.is::<logical::TableFunction>())
             || (matched_relation.is::<logical::CteScan>())

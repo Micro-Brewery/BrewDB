@@ -14,19 +14,19 @@ readme.workspace = true
 
 [dependencies]
 brew-common.workspace = true
-brew-io.workspace = true
-brew-vector.workspace = true
 brew-expr.workspace = true
 brew-functions.workspace = true
-brew-pipeline.workspace = true
-brew-storage.workspace = true
 brew-logical-planner.workspace = true
 brew-physical-planner.workspace = true
+brew-pipeline.workspace = true
+brew-storage.workspace = true
+brew-system-tables.workspace = true
+brew-vector.workspace = true
 
 [dev-dependencies]
 brew-catalog.workspace = true
 brew-formats.workspace = true
-brew-storage-native.workspace = true
+brew-storage-cask.workspace = true
 
 [lints]
 workspace = true

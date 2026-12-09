@@ -9,19 +9,22 @@
 
 use std::collections::HashSet;
 
-use brew_catalog::{Catalog, ForeignKey, Key, QualifiedName, Table};
+use brew_catalog::{ForeignKey, QualifiedName, TableMeta};
 use brew_common::{Error, Result, Value};
+use brew_storage::{RowStorage, encode_key_row};
 use brew_vector::Chunk;
 
+use crate::state::DatabaseState;
+
 /// The encoded keys over these columns of every row the table holds.
-fn held(table: &Table, columns: &[usize]) -> Result<HashSet<Box<[u8]>>> {
-    let key = Key { columns: (0..columns.len()).collect(), primary: false };
+fn held(storage: &dyn RowStorage, columns: &[usize]) -> Result<HashSet<Box<[u8]>>> {
+    let key: Vec<usize> = (0..columns.len()).collect();
     let mut keys = HashSet::new();
-    for at in 0..table.rows().chunk_count() {
-        let chunk = table.rows().read(at, columns)?;
+    for at in 0..storage.rows().chunk_count() {
+        let chunk = storage.rows().read(at, columns)?;
         for row in 0..chunk.len() {
             let values: Vec<Value> = chunk.row(row).collect();
-            if let Some(encoded) = key.of_row(&values) {
+            if let Some(encoded) = encode_key_row(&key, &values) {
                 keys.insert(encoded);
             }
         }
@@ -36,16 +39,15 @@ fn named(names: impl Iterator<Item = String>, values: impl Iterator<Item = Value
 
 /// Refuses rows about to be written into a table when one of them has a key its foreign key does
 /// not find in the referenced table.
-pub(crate) fn missing(catalog: &Catalog, name: &QualifiedName, rows: &[Chunk]) -> Result<()> {
-    let table = catalog.table(name)?;
+pub(crate) fn missing(state: &DatabaseState, name: &QualifiedName, rows: &[Chunk]) -> Result<()> {
+    let table = state.catalog.table(name)?;
     for foreign in table.foreign() {
-        let target = catalog.table(&foreign.table)?;
-        let keys = held(target, &foreign.referenced)?;
-        let key = Key { columns: foreign.columns.clone(), primary: false };
+        let (target, target_storage) = state.table_and_storage(&foreign.table)?;
+        let keys = held(target_storage, &foreign.referenced)?;
         for chunk in rows {
             for row in 0..chunk.len() {
                 let values: Vec<Value> = chunk.row(row).collect();
-                let Some(encoded) = key.of_row(&values) else { continue };
+                let Some(encoded) = encode_key_row(&foreign.columns, &values) else { continue };
                 if keys.contains(&encoded) {
                     continue;
                 }
@@ -64,8 +66,9 @@ pub(crate) fn missing(catalog: &Catalog, name: &QualifiedName, rows: &[Chunk]) -
 
 /// Refuses a write that leaves a table holding these rows when a key it held before is gone and a
 /// row of some table still references it.
-pub(crate) fn lost(catalog: &Catalog, name: &QualifiedName, after: &[Chunk]) -> Result<()> {
-    let holders: Vec<(&Table, &ForeignKey)> = catalog
+pub(crate) fn lost(state: &DatabaseState, name: &QualifiedName, after: &[Chunk]) -> Result<()> {
+    let holders: Vec<(&TableMeta, &ForeignKey)> = state
+        .catalog
         .tables()
         .flat_map(|table| {
             table.foreign().iter().filter(|foreign| &foreign.table == name).map(move |f| (table, f))
@@ -74,15 +77,15 @@ pub(crate) fn lost(catalog: &Catalog, name: &QualifiedName, after: &[Chunk]) -> 
     if holders.is_empty() {
         return Ok(());
     }
-    let table = catalog.table(name)?;
+    let (_, storage) = state.table_and_storage(name)?;
     for (holder, foreign) in holders {
-        let before = held(table, &foreign.referenced)?;
-        let key = Key { columns: foreign.referenced.clone(), primary: false };
+        let Some(holder_storage) = state.row_storage_by_oid(holder.oid()) else { continue };
+        let before = held(storage, &foreign.referenced)?;
         let mut kept = HashSet::new();
         for chunk in after {
             for row in 0..chunk.len() {
                 let values: Vec<Value> = chunk.row(row).collect();
-                if let Some(encoded) = key.of_row(&values) {
+                if let Some(encoded) = encode_key_row(&foreign.referenced, &values) {
                     kept.insert(encoded);
                 }
             }
@@ -91,12 +94,12 @@ pub(crate) fn lost(catalog: &Catalog, name: &QualifiedName, after: &[Chunk]) -> 
         if gone.is_empty() {
             continue;
         }
-        let key = Key { columns: (0..foreign.columns.len()).collect(), primary: false };
-        for at in 0..holder.rows().chunk_count() {
-            let chunk = holder.rows().read(at, &foreign.columns)?;
+        let key: Vec<usize> = (0..foreign.columns.len()).collect();
+        for at in 0..holder_storage.rows().chunk_count() {
+            let chunk = holder_storage.rows().read(at, &foreign.columns)?;
             for row in 0..chunk.len() {
                 let values: Vec<Value> = chunk.row(row).collect();
-                let Some(encoded) = key.of_row(&values) else { continue };
+                let Some(encoded) = encode_key_row(&key, &values) else { continue };
                 if !gone.contains(&encoded) {
                     continue;
                 }

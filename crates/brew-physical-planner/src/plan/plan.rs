@@ -95,21 +95,25 @@ impl PhysicalPlan {
         }
         Self::new(operators, source)
     }
-    /// Explain each node using the common contract and stable physical/logical source mapping.
+    /// Explain each node from `0..=root` using the common contract and stable physical/logical
+    /// source mapping, treating `self.operators[root]` as the logical root.
     #[must_use]
-    pub fn explain(&self) -> String {
+    pub fn explain_from(&self, root: usize) -> String {
         let mut out = String::new();
-        let Some(root) = self.operators.last() else {
+        let Some(slice) = self.operators.get(..=root) else {
             return out;
         };
-        for (id, operator) in self.operators.iter().enumerate().rev() {
+        let Some(root_op) = slice.last() else {
+            return out;
+        };
+        for (id, operator) in slice.iter().enumerate().rev() {
             match operator.node.explain_detail() {
                 Some(detail) => {
                     let _ = writeln!(
                         out,
                         "{} ({detail}) [logical_root={}, physical={id}, logical={}, columns={}]",
                         operator.node.name(),
-                        root.logical,
+                        root_op.logical,
                         operator.logical,
                         operator.output().width()
                     );
@@ -119,7 +123,7 @@ impl PhysicalPlan {
                         out,
                         "{} [logical_root={}, physical={id}, logical={}, columns={}]",
                         operator.node.name(),
-                        root.logical,
+                        root_op.logical,
                         operator.logical,
                         operator.output().width()
                     );
@@ -127,5 +131,13 @@ impl PhysicalPlan {
             }
         }
         out
+    }
+    /// Explain each node using the common contract and stable physical/logical source mapping.
+    #[must_use]
+    pub fn explain(&self) -> String {
+        let Some(last) = self.operators.len().checked_sub(1) else {
+            return String::new();
+        };
+        self.explain_from(last)
     }
 }

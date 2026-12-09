@@ -15,4 +15,4 @@ pub use operator_context::{ExpressionBinder, OperatorContext};
 pub use plan::PhysicalPlan;
 pub use properties::{Boundedness, Properties};
 pub use schema::Schema;
-pub use source::{FilterMode, ScanPredicate, SourceBinding, SourceId, TableReference};
+pub use source::{FilterMode, ScanPredicate, TableReference};

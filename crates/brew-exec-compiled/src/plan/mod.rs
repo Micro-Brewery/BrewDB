@@ -440,31 +440,12 @@ pub fn supported(ty: &LogicalType) -> bool {
 /// The aggregates the generator has an accumulator for.
 pub const AGGREGATES: &[&str] = &["count_star", "count", "sum", "avg", "min", "max", "any_value"];
 
-/// Identity source resolver used by unit tests lowering logical plans directly.
-#[cfg(test)]
-struct IdentitySources;
-
-#[cfg(test)]
-impl brew_physical_planner::SourceResolver for IdentitySources {
-    fn resolve(
-        &mut self,
-        _name: &TableReference,
-        fields: &[Field],
-    ) -> brew_common::Result<brew_physical_planner::SourceBinding> {
-        Ok(brew_physical_planner::SourceBinding {
-            source: brew_physical_planner::SourceId(0),
-            columns: (0..fields.len()).map(Some).collect(),
-        })
-    }
-}
-
 /// Lowers an optimized logical plan in unit tests by planning it through `brew_physical_planner`.
 #[cfg(test)]
 pub(crate) fn lower(plan: &brew_logical_planner::Plan) -> Result<Rel> {
-    let physical =
-        brew_physical_planner::plan_physical(plan, plan.root(), &mut IdentitySources).map_err(
-            |err| Refusal::new(plan.node(plan.root()).keyword(), err.message().to_owned()),
-        )?;
+    let physical = brew_physical_planner::plan_physical(plan, plan.root()).map_err(|err| {
+        Refusal::new(plan.node(plan.root()).keyword(), err.message().to_owned())
+    })?;
     lower_physical(&physical, plan)
 }
 
@@ -514,7 +495,7 @@ impl Lower<'_> {
         let node = operator.node.as_ref();
 
         if let Some(scan) = node.downcast_ref::<physical::TableScan>() {
-            let Some((_, table_ref)) = scan.catalog_source() else {
+            let Some(table_ref) = scan.catalog_source() else {
                 return Err(Refusal::new(
                     "Scan",
                     "external DataSource scans execute on the vectorized backend",

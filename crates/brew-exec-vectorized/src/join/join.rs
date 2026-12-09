@@ -92,7 +92,7 @@ use brew_common::{
 };
 use brew_functions::common::{Connective, combine, is_true};
 
-use brew_pipeline::legacy::{Sink, Stream};
+use brew_pipeline::{Sink, Stream};
 use brew_pipeline::{Lease, Progress};
 use brew_common::metrics::{Algorithm, Counters, Declined, Joined};
 use brew_logical_planner::{
@@ -103,7 +103,7 @@ use brew_logical_planner::{
 use brew_vector::{Chunk, Data, Selection, VECTOR_SIZE, Validity, Vector};
 
 use crate::scan::buffer::Buffered;
-use crate::system::extents::{Extents, Spread};
+use crate::join::extents::{Extents, Spread};
 use crate::join::gather::{self, Gathering};
 use crate::join::lookup::{Lookup, MISS, NONE, Scratch};
 use crate::aggregate::pairs::in_parallel;

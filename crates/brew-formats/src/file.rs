@@ -38,8 +38,8 @@ use brew_functions::common::cast_in_time_zone;
 use brew_functions::kernels::json::scan;
 use brew_io::{File, Filesystem, OpenMode, RealFilesystem};
 use brew_storage::format::{
-    CsvFileReader, CsvFileSplit, CsvPartReader, Extras, FileCompression, FormatInspector,
-    ParquetFileReader, ParquetMetadataKind,
+    CopyFormatOptions, CsvFileReader, CsvFileSplit, CsvPartReader, Extras, FileCompression,
+    FormatInspector, FormatWriter, ParquetFileReader, ParquetMetadataKind,
 };
 pub use brew_storage::format::{
     Footers, MAIN_FILE, TYPES_SET, content_files, csv_columns, csv_types, files, is_file,
@@ -1026,6 +1026,43 @@ impl FormatInspector for DefaultFormatInspector {
             }
         }
         Ok(rows)
+    }
+
+    fn open_writer(
+        &self,
+        path: &str,
+        fields: &[Field],
+        options: &CopyFormatOptions,
+        time_zone: SessionTimeZone,
+    ) -> Result<Box<dyn FormatWriter>> {
+        let file = std::fs::File::create(path)
+            .map_err(|error| Error::io(format!("Cannot open file \"{path}\": {error}")))?;
+        let out = std::io::BufWriter::new(file);
+        match options {
+            CopyFormatOptions::Csv(csv_options) => Ok(Box::new(crate::csv::Writer::new(
+                out,
+                fields,
+                csv_options.clone(),
+                time_zone,
+            )?)),
+            CopyFormatOptions::Json(json_options) => Ok(Box::new(crate::json::Writer::new(
+                out,
+                fields,
+                json_options,
+                time_zone,
+            )?)),
+            CopyFormatOptions::Parquet(parquet_options) => Ok(Box::new(
+                crate::parquet::ParquetFormatWriter::new(out, fields, parquet_options)?,
+            )),
+        }
+    }
+
+    fn hive_encode_segment(&self, text: &str) -> String {
+        crate::hive::encode_segment(text)
+    }
+
+    fn hive_encode_value(&self, value: Option<&str>) -> String {
+        crate::hive::encode_partition_value(value)
     }
 }
 

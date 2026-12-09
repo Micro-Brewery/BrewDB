@@ -132,7 +132,7 @@ impl<'a> Pipeline<'a> {
     /// What one row costs this pipeline, counted in what the source spends reading it.
     ///
     /// One for the source, plus whatever each operator says it spends beyond an ordinary one. See
-    /// [`Stream::weight`](crate::legacy::Stream::weight). The source is the only caller, and it is the
+    /// [`Stream::weight`](crate::Stream::weight). The source is the only caller, and it is the
     /// caller because the source is what decides how many instances to run and the row count it
     /// used to decide on was only ever standing in for the work behind those rows.
     ///

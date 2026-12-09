@@ -75,6 +75,8 @@ use brew_common::seam::SEAM_PREFIX;
 use brew_storage::ReadMostly;
 use brew_storage::txn::log::CommitSync;
 
+use crate::state::DatabaseState;
+
 /// The values `lambda_syntax` takes, in the order the pin declares them.
 const LAMBDA_SYNTAXES: [&str; 3] = ["DEFAULT", "ENABLE_SINGLE_ARROW", "DISABLE_SINGLE_ARROW"];
 
@@ -656,13 +658,13 @@ impl Settings {
         local: &mut Option<Box<Local>>,
         memory: &Memory,
         pool: &Pool,
-        catalog: &mut Catalog,
+        state: &mut DatabaseState,
         name: &str,
         scope: Scope,
         value: Option<&Value>,
     ) -> Result<()> {
         let Some(entry) = brew_functions::setting_named(canonical(name)) else {
-            return self.apply(memory, pool, catalog, name, scope, value);
+            return self.apply(memory, pool, state, name, scope, value);
         };
         let verb = if value.is_some() { "set" } else { "reset" };
         // The fifteen the table reports as per connection already take every spelling, and the
@@ -684,7 +686,7 @@ impl Settings {
                 _ => false,
             };
         if !connection {
-            return self.apply(memory, pool, catalog, name, scope, value);
+            return self.apply(memory, pool, state, name, scope, value);
         }
         self.warn(entry, value)?;
         let local = local.get_or_insert_with(|| {
@@ -697,7 +699,7 @@ impl Settings {
         local.written.retain(|held| *held != entry.name);
         // A reset puts the connection's copy back at its default as well, so that a later `SET`
         // that fails is judged against the value the connection reads and not one it dropped.
-        local.settings.apply(memory, pool, catalog, name, Scope::Unwritten, value)?;
+        local.settings.apply(memory, pool, state, name, Scope::Unwritten, value)?;
         if value.is_some() {
             local.written.push(entry.name);
         }
@@ -733,12 +735,12 @@ impl Settings {
         &self,
         memory: &Memory,
         pool: &Pool,
-        catalog: &mut Catalog,
+        state: &mut DatabaseState,
         name: &str,
         scope: Scope,
         value: Option<&Value>,
     ) -> Result<()> {
-        let applied = self.applied(memory, pool, catalog, name, scope, value);
+        let applied = self.applied(memory, pool, state, name, scope, value);
         self.changes.fetch_add(1, AtomicOrdering::AcqRel);
         applied
     }
@@ -748,7 +750,7 @@ impl Settings {
         &self,
         memory: &Memory,
         pool: &Pool,
-        catalog: &mut Catalog,
+        state: &mut DatabaseState,
         name: &str,
         scope: Scope,
         value: Option<&Value>,
@@ -938,7 +940,7 @@ impl Settings {
             // checkpoint reads them and where an open puts the ones the file holds, so a copy in
             // the session would be a second answer that goes stale the moment a file is opened.
             // [`clustering`] is the read, and it builds the text back out of the catalog.
-            return declare(catalog, &value.map_or_else(String::new, text_of));
+            return declare(state, &value.map_or_else(String::new, text_of));
         }
         if let Some(which) = graph_size(name) {
             let mut sizes = self.sizes.write().unwrap_or_else(|held| held.into_inner());
@@ -967,8 +969,8 @@ impl Settings {
             // The search path lives on the catalog, because that is what reads it for every name,
             // and [`crate::Database::setting`] reads it back from there.
             match value {
-                None => catalog.reset_search_path(),
-                Some(value) => catalog.set_search_path(&text_of(value), one)?,
+                None => state.catalog.reset_search_path(),
+                Some(value) => state.catalog.set_search_path(&text_of(value), one)?,
             }
             return Ok(());
         }
@@ -2007,22 +2009,23 @@ pub(crate) fn is_clustering(name: &str) -> bool {
 /// Everything is resolved before anything is written. A setting naming three tables where the third
 /// column name is a typo has to leave the catalog as it found it, because a partly applied
 /// declaration is a layout nobody asked for and nothing left behind would say so.
-fn declare(catalog: &mut Catalog, written: &str) -> Result<()> {
+fn declare(state: &mut DatabaseState, written: &str) -> Result<()> {
     let asked = parse_clustering(written)?;
     let mut wanted = Vec::with_capacity(asked.len());
     for declared in &asked {
-        wanted.push(resolved(catalog, declared)?);
+        wanted.push(resolved(&state.catalog, declared)?);
     }
-    let cleared = catalog
+    let cleared = state
+        .catalog
         .tables()
         .filter(|table| table.clustering().is_some())
         .map(|table| table.name().clone())
         .collect::<Vec<_>>();
     for name in cleared {
-        catalog.table_mut(&name)?.cluster_by(None)?;
+        state.set_clustering(&name, None)?;
     }
     for (name, clustering) in wanted {
-        catalog.table_mut(&name)?.cluster_by(Some(clustering))?;
+        state.set_clustering(&name, Some(clustering))?;
     }
     Ok(())
 }
@@ -2491,7 +2494,7 @@ fn bytes_of(text: &str) -> Result<Option<u64>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Catalog, Local, Settings, bytes_of, zone_in};
+    use super::{DatabaseState, Local, Settings, bytes_of, zone_in};
     use crate::config::Config;
     use brew_common::{Memory, Value};
     use brew_pipeline::Pool;
@@ -2529,7 +2532,7 @@ mod tests {
                 .apply(
                     &memory,
                     &Pool::default(),
-                    &mut Catalog::new(),
+                    &mut DatabaseState::new(),
                     name,
                     Scope::Unwritten,
                     Some(&value),
@@ -2557,7 +2560,7 @@ mod tests {
             .apply(
                 &memory,
                 &Pool::default(),
-                &mut Catalog::new(),
+                &mut DatabaseState::new(),
                 "memory_limit",
                 Scope::Unwritten,
                 Some(&value),
@@ -2569,7 +2572,7 @@ mod tests {
             .apply(
                 &memory,
                 &Pool::default(),
-                &mut Catalog::new(),
+                &mut DatabaseState::new(),
                 "memory_limit",
                 Scope::Unwritten,
                 None,
@@ -2586,7 +2589,7 @@ mod tests {
             .apply(
                 &memory,
                 &Pool::default(),
-                &mut Catalog::new(),
+                &mut DatabaseState::new(),
                 "disabled_optimizers",
                 Scope::Unwritten,
                 Some(&value),
@@ -2600,7 +2603,7 @@ mod tests {
     fn a_name_that_is_not_a_setting_says_so_and_offers_the_nearest_ones() {
         let (settings, memory) = settings();
         let error = settings
-            .apply(&memory, &Pool::default(), &mut Catalog::new(), "bogus", Scope::Unwritten, None)
+            .apply(&memory, &Pool::default(), &mut DatabaseState::new(), "bogus", Scope::Unwritten, None)
             .expect_err("not a setting");
         assert_eq!(error.code().duckdb_name(), "Catalog Error");
         assert_eq!(error.message(), "unrecognized configuration parameter \"bogus\"");
@@ -2608,7 +2611,7 @@ mod tests {
             .apply(
                 &memory,
                 &Pool::default(),
-                &mut Catalog::new(),
+                &mut DatabaseState::new(),
                 "memory_limitt",
                 Scope::Unwritten,
                 None,
@@ -2625,7 +2628,7 @@ mod tests {
             .apply(
                 &memory,
                 &Pool::default(),
-                &mut Catalog::new(),
+                &mut DatabaseState::new(),
                 "threads",
                 Scope::Local,
                 Some(&value),
@@ -2636,7 +2639,7 @@ mod tests {
             .apply(
                 &memory,
                 &Pool::default(),
-                &mut Catalog::new(),
+                &mut DatabaseState::new(),
                 "threads",
                 Scope::Session,
                 Some(&value),
@@ -2646,11 +2649,11 @@ mod tests {
         // The word changes with the statement, because a writer who wrote `RESET` should not read a
         // sentence about `SET`.
         let error = settings
-            .apply(&memory, &Pool::default(), &mut Catalog::new(), "threads", Scope::Local, None)
+            .apply(&memory, &Pool::default(), &mut DatabaseState::new(), "threads", Scope::Local, None)
             .expect_err("no local scope");
         assert_eq!(error.message(), "RESET LOCAL is not implemented.");
         let error = settings
-            .apply(&memory, &Pool::default(), &mut Catalog::new(), "threads", Scope::Session, None)
+            .apply(&memory, &Pool::default(), &mut DatabaseState::new(), "threads", Scope::Session, None)
             .expect_err("no session copy");
         assert_eq!(error.message(), "option \"threads\" cannot be reset locally");
     }
@@ -2666,7 +2669,7 @@ mod tests {
             .apply(
                 &memory,
                 &pool,
-                &mut Catalog::new(),
+                &mut DatabaseState::new(),
                 "enable_http_metadata_cache",
                 Scope::Global,
                 Some(&Value::Boolean(true)),
@@ -2678,7 +2681,7 @@ mod tests {
             .apply(
                 &memory,
                 &pool,
-                &mut Catalog::new(),
+                &mut DatabaseState::new(),
                 "enable_http_metadata_cache",
                 Scope::Global,
                 None,
@@ -2692,7 +2695,7 @@ mod tests {
             .apply(
                 &memory,
                 &pool,
-                &mut Catalog::new(),
+                &mut DatabaseState::new(),
                 "enable_http_metadata_cache",
                 Scope::Global,
                 Some(&text),
@@ -2706,7 +2709,7 @@ mod tests {
             .apply(
                 &memory,
                 &pool,
-                &mut Catalog::new(),
+                &mut DatabaseState::new(),
                 "partitioned_write_max_open_files",
                 Scope::Global,
                 Some(&text),
@@ -2729,7 +2732,7 @@ mod tests {
             .apply(
                 &memory,
                 &pool,
-                &mut Catalog::new(),
+                &mut DatabaseState::new(),
                 "binary_as_string",
                 Scope::Global,
                 Some(&Value::Boolean(false)),
@@ -2739,7 +2742,7 @@ mod tests {
             .apply(
                 &memory,
                 &pool,
-                &mut Catalog::new(),
+                &mut DatabaseState::new(),
                 "binary_as_string",
                 Scope::Global,
                 Some(&Value::Boolean(true)),
@@ -2749,7 +2752,7 @@ mod tests {
         assert!(error.message().contains("brew behaves as if"), "{error}");
         // A reset is always fine, since it is asking for what it already is.
         settings
-            .apply(&memory, &pool, &mut Catalog::new(), "binary_as_string", Scope::Global, None)
+            .apply(&memory, &pool, &mut DatabaseState::new(), "binary_as_string", Scope::Global, None)
             .expect("a reset asks for the default");
     }
 
@@ -2765,7 +2768,7 @@ mod tests {
                 .apply(
                     &memory,
                     &pool,
-                    &mut Catalog::new(),
+                    &mut DatabaseState::new(),
                     "profiling_renderer_settings",
                     scope,
                     Some(&renderer),
@@ -2789,7 +2792,7 @@ mod tests {
                     local,
                     &memory,
                     &pool,
-                    &mut Catalog::new(),
+                    &mut DatabaseState::new(),
                     name,
                     scope,
                     value.as_ref(),
@@ -2838,11 +2841,11 @@ mod tests {
         for (written, other, value) in pairs {
             let held = Value::Varchar(value.to_string());
             settings
-                .apply(&memory, &pool, &mut Catalog::new(), written, Scope::Global, Some(&held))
+                .apply(&memory, &pool, &mut DatabaseState::new(), written, Scope::Global, Some(&held))
                 .expect("a setting");
             assert_eq!(settings.value(other).expect("a setting"), value, "{written}");
             settings
-                .apply(&memory, &pool, &mut Catalog::new(), other, Scope::Global, None)
+                .apply(&memory, &pool, &mut DatabaseState::new(), other, Scope::Global, None)
                 .expect("a setting");
             assert_eq!(
                 settings.value(written).expect("a setting"),
@@ -2860,7 +2863,7 @@ mod tests {
             .apply(
                 &memory,
                 &pool,
-                &mut Catalog::new(),
+                &mut DatabaseState::new(),
                 "threads",
                 Scope::Global,
                 Some(&Value::BigInt(4)),
@@ -2872,7 +2875,7 @@ mod tests {
             .apply(
                 &memory,
                 &Pool::default(),
-                &mut Catalog::new(),
+                &mut DatabaseState::new(),
                 "threads",
                 Scope::Global,
                 Some(&Value::BigInt(0)),
@@ -2884,7 +2887,7 @@ mod tests {
             .apply(
                 &memory,
                 &Pool::default(),
-                &mut Catalog::new(),
+                &mut DatabaseState::new(),
                 "threads",
                 Scope::Global,
                 Some(&text),

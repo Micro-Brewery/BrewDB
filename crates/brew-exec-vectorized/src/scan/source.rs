@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use brew_storage::Rows;
-use brew_storage::engine::TableStorage;
+use brew_storage::datasource::{DataSource, LocalScanCursor, ScanHints, ScanRequest, SourceStatus};
+use brew_storage::engine::{TableStorage, TxnContext, TxnId};
 use brew_common::stage::{self, Stage};
 use brew_common::{
     Error, Field, LogicalType, PlanErrors, Result, Session, SessionTimeZone, SqlState, Value,
@@ -406,7 +407,7 @@ fn poisoned<T>(_: T) -> Error {
 ///
 /// A morsel here is one stored chunk, because that is the unit the table hands back and reading
 /// half of one costs the same as reading all of it. Over a native file with enough stripes to go
-/// round it is a whole stripe instead, which is sixty four chunks, for the reason [`NativeScanCursor::stripes`]
+/// round it is a whole stripe instead, which is sixty four chunks, for the reason [`CaskScanCursor::stripes`]
 /// gives.
 ///
 /// `probes` is what the filter above this scan already knows, in the same shape [`FileScan`] takes
@@ -422,7 +423,7 @@ fn poisoned<T>(_: T) -> Error {
 /// `cutoff` is a third, and it is the only one that keeps changing while the scan runs: how good a
 /// row has to be to still be wanted by the top N above. See [`crate::aggregate::cutoff`].
 #[derive(Debug)]
-pub(crate) struct NativeScanCursor<'a> {
+pub(crate) struct CaskScanCursor<'a> {
     rows: &'a Rows,
     columns: Vec<Option<usize>>,
     offsets: Vec<i64>,
@@ -524,7 +525,7 @@ pub(crate) struct NativeScanCursor<'a> {
 const WARMUP: usize = 1 << 16;
 
 /// How few rows in how many a join's filter has to keep before a scan reads its other columns only
-/// at the rows it kept, whatever their type. See [`NativeScanCursor::read_deferring`].
+/// at the rows it kept, whatever their type. See [`CaskScanCursor::read_deferring`].
 const TIGHT: usize = 16;
 
 /// Whether the runtime filter is worth the hash it costs, counted as the scan goes.
@@ -544,7 +545,7 @@ struct Paying {
     seen: AtomicUsize,
     kept: AtomicUsize,
     /// The rows the bitmap was timed over and the nanoseconds it took, with the chunk narrowed to
-    /// the rows it kept, see [`NativeScanCursor::sift_exact_but`].
+    /// the rows it kept, see [`CaskScanCursor::sift_exact_but`].
     timed: AtomicUsize,
     spent: AtomicU64,
 }
@@ -849,7 +850,7 @@ thread_local! {
 }
 
 /// How many times the rows the fewest kept keys reach another relation's kept keys may reach and
-/// still be read as rows beside them, see [`NativeScanCursor::handed`].
+/// still be read as rows beside them, see [`CaskScanCursor::handed`].
 ///
 /// Gathering costs a few instructions a row reached, and the rows it saves reading cost hundreds,
 /// strings among them. In JOB 24a the movies kept reach ten times the 23,041 rows of `cast_info`
@@ -869,7 +870,7 @@ const SPARSE_READ: usize = 8;
 /// already reads one at a time.
 ///
 /// A row of `rows` the keys would remove costs the scan a read of one column and a bit test, see
-/// `NativeScanCursor::read_reduced`, and gathering costs a few instructions or a few tens for every row the
+/// `CaskScanCursor::read_reduced`, and gathering costs a few instructions or a few tens for every row the
 /// keys reach, which are more. What gathering buys beyond that is a part with no row left in it,
 /// which is never opened. So the keys are gathered when the rows in both, taking the two as
 /// independent, are expected to touch under half the parts `rows` touches. In JOB 24a the rows
@@ -933,7 +934,7 @@ struct Pushed {
     /// The conjuncts that read one text column and nothing else, by column. See [`Valued`].
     valued: Vec<Valued>,
     /// The whole predicate when it is a `LIKE` a compressed text page can answer without its
-    /// strings being read. See [`NativeScanCursor::read_stored`].
+    /// strings being read. See [`CaskScanCursor::read_stored`].
     stored: Option<Stored>,
     compaction: &'static dyn Compaction,
     passes: u32,
@@ -974,7 +975,7 @@ struct Pushed {
     /// allocations of a vector per step of the predicate on a call a scan makes a hundred thousand
     /// times.
     ///
-    /// [`Stream`]: brew_pipeline::legacy::Stream
+    /// [`Stream`]: brew_pipeline::Stream
     spare: Vec<Mutex<Option<Working>>>,
 }
 
@@ -993,7 +994,7 @@ struct Working {
 /// with the exact rows a join hands down, so a filter that keeps a few percent of a table reads a
 /// few percent of it. On JOB `cast_info.note IN (...)` keeps 2.4 of 36 million rows and the scan
 /// used to decode every code to find them. The filter still runs over what is read, so the rows only
-/// ever say where to look. See `brew_storage_native::postings`.
+/// ever say where to look. See `brew_storage_cask::postings`.
 #[derive(Debug)]
 struct Valued {
     input: usize,
@@ -1503,7 +1504,7 @@ pub(crate) fn scan_columns(table: &dyn TableStorage, fields: &[Field]) -> Result
         .collect()
 }
 
-impl<'a> NativeScanCursor<'a> {
+impl<'a> CaskScanCursor<'a> {
     /// A scan of `table` producing the plan's projected columns.
     ///
     /// # Errors
@@ -1561,9 +1562,8 @@ impl<'a> NativeScanCursor<'a> {
         seams: &Settings,
         session: &Session,
     ) -> Result<Self> {
-        let rows = table
-            .rows()
-            .ok_or_else(|| Error::not_implemented("NativeScanCursor requires row-backed TableStorage"))?;
+        let rows = crate::cask_rows(table)
+            .ok_or_else(|| Error::not_implemented("CaskScanCursor requires CaskTable storage"))?;
         let ProjectedScan { index, schema, columns } = projection;
         let Filters { pruning, needles, pushed: pushdown, sideways, also, cutoff } = filters;
         let probes = onto(&columns, pruning);
@@ -3532,7 +3532,7 @@ fn best_first(
     (out, order)
 }
 
-impl ScanCursor for NativeScanCursor<'_> {
+impl ScanCursor for CaskScanCursor<'_> {
     fn morsel(&self) -> Option<Morsel> {
         let Some(spread) = self.spread.get() else {
             return self.chunks.take();
@@ -3683,6 +3683,344 @@ impl ScanCursor for NativeScanCursor<'_> {
     }
 }
 
+#[derive(Debug)]
+struct PreparedDataSource {
+    workers: usize,
+    cursors: Vec<Mutex<Option<Box<dyn LocalScanCursor>>>>,
+}
+
+/// Generic [`ScanCursor`] executing against any [`TableStorage`] via [`TableStorage::create_scan`].
+///
+/// Supports column projection (including zero-column `SELECT count(*)` and `FILE_ROW_NUMBER`),
+/// fused pushed predicates (`TableScan.predicate` / `Filters::pushed`), join runtime filters
+/// (`sideways` / `also`), empty-chunk skipping, and `EXPLAIN ANALYZE` counters.
+#[derive(Debug)]
+pub(crate) struct DataSourceScanCursor<'a> {
+    source: Arc<dyn DataSource>,
+    schema: Schema,
+    /// For each output column in `schema`: `Some(src_idx)` reads column `src_idx` from the chunk
+    /// returned by `DataSource`, and `None` synthesizes `FILE_ROW_NUMBER`.
+    output_map: Vec<Option<usize>>,
+    /// True when the chunk returned by `DataSource` already matches `schema` column-for-column.
+    direct_projection: bool,
+    has_row_number: bool,
+    row_offset: AtomicU64,
+    index: u32,
+    pushed: Option<Pushed>,
+    sideways: Option<Arc<Sideways<'a>>>,
+    also: Vec<(Arc<Sideways<'a>>, Paying)>,
+    paying: Paying,
+    prepared: OnceLock<PreparedDataSource>,
+    prepare_error: Mutex<Option<Error>>,
+    next_worker: AtomicU64,
+    counters: Option<Arc<Counters>>,
+}
+
+impl<'a> DataSourceScanCursor<'a> {
+    /// Opens a generic [`TableStorage::create_scan`] cursor for a non-Cask table.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn physical(
+        plan: &Plan,
+        table: &'a dyn TableStorage,
+        index: u32,
+        columns: Vec<Option<usize>>,
+        schema: &Schema,
+        filters: Filters<'a>,
+        seams: &Settings,
+        session: &Session,
+    ) -> Result<Self> {
+        let Filters { pruning, pushed: pushdown, sideways, also, .. } = filters;
+        let has_row_number = columns.iter().any(Option::is_none);
+        let projected: Vec<usize> = columns.iter().flatten().copied().collect();
+        let request_filters: Vec<Test> = pruning
+            .iter()
+            .filter_map(|(at, op, value)| {
+                let column = columns.get(*at).copied().flatten()?;
+                Some(Test { column, op: *op, value: value.clone() })
+            })
+            .collect();
+        let request = ScanRequest {
+            columns: projected.clone(),
+            filters: request_filters,
+            limit: None,
+            emit_row_ids: false,
+            preserve_order: has_row_number,
+        };
+        let txn = TxnContext::read_only(TxnId(0), 0);
+        let source = table.create_scan(&txn, &request)?;
+
+        let ds_schema = source.schema();
+        let table_schema = table.schema();
+        let matches_projected = !projected.is_empty()
+            && ds_schema.len() == projected.len()
+            && projected.iter().enumerate().all(|(k, &table_col)| {
+                table_schema
+                    .get(table_col)
+                    .is_some_and(|field| ds_schema[k].name.eq_ignore_ascii_case(&field.name))
+            });
+        let mut next_projected = 0usize;
+        let mut output_map = Vec::with_capacity(columns.len());
+        for &column in &columns {
+            match column {
+                None => output_map.push(None),
+                Some(table_col) => {
+                    if matches_projected {
+                        output_map.push(Some(next_projected));
+                        next_projected += 1;
+                    } else {
+                        let field_name = table_schema
+                            .get(table_col)
+                            .map(|field| field.name.as_str())
+                            .unwrap_or("");
+                        let pos = ds_schema
+                            .iter()
+                            .position(|field| field.name.eq_ignore_ascii_case(field_name))
+                            .or_else(|| (table_col < ds_schema.len()).then_some(table_col))
+                            .ok_or_else(|| {
+                                Error::catalog(format!(
+                                    "DataSource \"{}\" does not expose column \"{}\"",
+                                    source.name(),
+                                    field_name
+                                ))
+                            })?;
+                        output_map.push(Some(pos));
+                    }
+                }
+            }
+        }
+        let direct_projection = !has_row_number
+            && !output_map.is_empty()
+            && output_map.len() == ds_schema.len()
+            && output_map.iter().enumerate().all(|(i, &mapped)| mapped == Some(i));
+
+        let pushed = pushdown
+            .map(|pushdown| Pushed::new(plan, schema, &columns, pushdown, seams, session))
+            .transpose()?;
+
+        Ok(Self {
+            source,
+            schema: schema.clone(),
+            output_map,
+            direct_projection,
+            has_row_number,
+            row_offset: AtomicU64::new(0),
+            index,
+            pushed,
+            sideways,
+            also: also.into_iter().map(|sideways| (sideways, Paying::default())).collect(),
+            paying: Paying::default(),
+            prepared: OnceLock::new(),
+            prepare_error: Mutex::new(None),
+            next_worker: AtomicU64::new(0),
+            counters: None,
+        })
+    }
+
+    /// Connects this scan's chunk counts to the operator row that owns it.
+    pub(crate) fn watched(mut self, counters: Arc<Counters>) -> Self {
+        self.counters = Some(counters);
+        self
+    }
+
+    fn ensure_prepared(&self, threads: usize, weight: usize) -> &PreparedDataSource {
+        self.prepared.get_or_init(|| {
+            let max_threads = if self.has_row_number { 1 } else { threads.max(1) };
+            let hints = ScanHints {
+                max_threads,
+                target_morsel_rows: 0,
+                pipeline_weight: weight.max(1),
+            };
+            match self.source.prepare(&hints) {
+                Ok(plan) => {
+                    let workers = if self.has_row_number {
+                        1
+                    } else {
+                        plan.max_threads.clamp(1, max_threads)
+                    };
+                    let cursors = (0..workers).map(|_| Mutex::new(None)).collect();
+                    PreparedDataSource { workers, cursors }
+                }
+                Err(err) => {
+                    if let Ok(mut slot) = self.prepare_error.lock() {
+                        *slot = Some(err);
+                    }
+                    PreparedDataSource { workers: 1, cursors: vec![Mutex::new(None)] }
+                }
+            }
+        })
+    }
+
+    fn project_chunk(&self, raw: Chunk) -> Result<Chunk> {
+        let rows = raw.len();
+        let row_offset = if self.has_row_number {
+            self.row_offset.fetch_add(u64::try_from(rows).unwrap_or(u64::MAX), Ordering::Relaxed)
+        } else {
+            0
+        };
+        if self.output_map.is_empty() {
+            return Chunk::with_rows(Vec::new(), rows);
+        }
+        if self.direct_projection && raw.columns().len() == self.output_map.len() {
+            return Ok(raw);
+        }
+        let mut held = Vec::with_capacity(self.output_map.len());
+        for &mapped in &self.output_map {
+            match mapped {
+                Some(src_idx) => held.push(raw.column(src_idx)?.clone()),
+                None => held.push(Vector::sequence(
+                    i64::try_from(row_offset).unwrap_or(i64::MAX),
+                    1,
+                    rows,
+                )),
+            }
+        }
+        Chunk::with_rows(held, rows)
+    }
+
+    fn apply_pushed(&self, chunk: &mut Chunk) -> Result<()> {
+        let Some(pushed) = self.pushed.as_ref() else { return Ok(()) };
+        let slot = reader();
+        let mut working = pushed.take(slot);
+        let filtering = stage::Timing::start(Stage::Filter);
+        let kept = pushed.predicate.evaluate_filter(chunk, &mut working.scratch);
+        filtering.stop(0);
+        let kept = kept?;
+        let alone = self.sideways.is_none() && self.also.is_empty();
+        if kept.len() != chunk.len() {
+            if alone && pushed.marks && marking_pays(kept.len(), chunk.len()) {
+                let whole = std::mem::replace(chunk, Chunk::empty(&[]));
+                *chunk = whole.marked(kept);
+            } else {
+                narrow(pushed.compaction, chunk, &kept, &mut working.gauge)?;
+            }
+        }
+        pushed.give(slot, working);
+        Ok(())
+    }
+
+    fn sift_one(&self, sideways: &Sideways<'a>, paying: &Paying, chunk: &mut Chunk) -> Result<()> {
+        if chunk.is_empty() || !paying.worth() {
+            return Ok(());
+        }
+        if let Some((at, domain)) = sideways.domain(self.index) {
+            let Ok(column) = chunk.column(at) else { return Ok(()) };
+            let rows = chunk.len();
+            let kept = domain.kept(column, rows, &mut Vec::new());
+            paying.saw(rows, kept.count());
+            if kept.count() < rows {
+                let whole = std::mem::replace(chunk, Chunk::empty(&[]));
+                *chunk = whole.select(&Selection::from_indices(kept.indices()))?;
+            }
+            return Ok(());
+        }
+        let Some((at, filter)) = sideways.sifting(self.index) else { return Ok(()) };
+        let Ok(column) = chunk.column(at) else { return Ok(()) };
+        let rows = chunk.len();
+        let mut hashes = Vec::new();
+        hash(std::slice::from_ref(column), rows, &mut hashes, Across::TwoInputs);
+        let mut held = Vec::new();
+        filter.holds_run(&hashes, &mut held);
+        let kept = Selection::from_predicate(rows, |row| held[row]);
+        paying.saw(rows, kept.len());
+        if kept.len() < rows {
+            let whole = std::mem::replace(chunk, Chunk::empty(&[]));
+            *chunk = whole.select(&kept)?;
+        }
+        Ok(())
+    }
+
+    fn sift(&self, chunk: &mut Chunk) -> Result<()> {
+        if let Some(sideways) = self.sideways.as_ref() {
+            self.sift_one(sideways, &self.paying, chunk)?;
+        }
+        for (sideways, paying) in &self.also {
+            if chunk.is_empty() {
+                break;
+            }
+            self.sift_one(sideways, paying, chunk)?;
+        }
+        Ok(())
+    }
+}
+
+impl ScanCursor for DataSourceScanCursor<'_> {
+    fn morsel(&self) -> Option<Morsel> {
+        let prepared = self.ensure_prepared(1, 1);
+        let at = self.next_worker.fetch_add(1, Ordering::Relaxed);
+        (at < prepared.workers as u64).then(|| Morsel::new(at, at, at + 1))
+    }
+
+    fn morsels(&self, threads: usize, weight: usize) -> Option<usize> {
+        Some(self.ensure_prepared(threads, weight).workers)
+    }
+
+    fn read(&self, morsel: &mut Morsel, out: &mut Chunk) -> Result<Progress> {
+        if morsel.is_drained() {
+            *out = Chunk::empty(&self.schema.types());
+            return Ok(Progress::Done);
+        }
+        if let Some(err) = self.prepare_error.lock().map_err(poisoned)?.take() {
+            *out = Chunk::empty(&self.schema.types());
+            morsel.advance(1);
+            return Err(err);
+        }
+        let prepared = self.ensure_prepared(1, 1);
+        let slot = usize::try_from(morsel.index()).unwrap_or(0);
+        let Some(mutex) = prepared.cursors.get(slot) else {
+            *out = Chunk::empty(&self.schema.types());
+            morsel.advance(1);
+            return Ok(Progress::Done);
+        };
+        let mut guard = mutex.lock().map_err(poisoned)?;
+        if guard.is_none() {
+            *guard = Some(self.source.init_local()?);
+        }
+        let Some(cursor) = guard.as_mut() else {
+            *out = Chunk::empty(&self.schema.types());
+            morsel.advance(1);
+            return Ok(Progress::Done);
+        };
+        loop {
+            let mut raw = Chunk::empty(&[]);
+            match cursor.next_chunk(&mut raw)? {
+                SourceStatus::Finished => {
+                    *guard = None;
+                    *out = Chunk::empty(&self.schema.types());
+                    morsel.advance(1);
+                    return Ok(Progress::Done);
+                }
+                SourceStatus::Blocked if raw.is_empty() => {
+                    *out = Chunk::empty(&self.schema.types());
+                    return Ok(Progress::More);
+                }
+                SourceStatus::HaveMore | SourceStatus::Blocked => {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    if let Some(counters) = &self.counters {
+                        counters.part_read();
+                    }
+                    let mut chunk = self.project_chunk(raw)?;
+                    self.apply_pushed(&mut chunk)?;
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.sift(&mut chunk)?;
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    *out = chunk;
+                    return Ok(Progress::More);
+                }
+            }
+        }
+    }
+
+    fn weight(&self) -> usize {
+        self.pushed.as_ref().map_or(0, |pushed| pushed.predicate.passes())
+    }
+}
+
 /// Whether a morsel the scan has just taken a part out of has another one in it.
 fn more(morsel: &Morsel) -> Progress {
     if morsel.is_drained() { Progress::Done } else { Progress::More }
@@ -3743,7 +4081,7 @@ fn more(morsel: &Morsel) -> Progress {
 /// not about the query, so nothing the operators say should move it.
 ///
 /// Ordinary work is a weight of 1 and gives back exactly the rule that was measured. See
-/// [`Stream::weight`](brew_pipeline::legacy::Stream::weight) for what an operator is answering.
+/// [`Stream::weight`](brew_pipeline::Stream::weight) for what an operator is answering.
 fn instances_for(rows: usize, weight: usize) -> usize {
     let small = rows.saturating_mul(weight.max(1)).div_ceil(25_000).min(8);
     let large = rows.div_ceil(62_500);
@@ -4169,7 +4507,7 @@ pub(crate) fn moments(
 /// before the first row, and closing each one at its end is what makes a scan of a whole directory
 /// cost one.
 ///
-/// The plan's column list is resolved against each file's by name, which is the same thing [`NativeScanCursor`]
+/// The plan's column list is resolved against each file's by name, which is the same thing [`CaskScanCursor`]
 /// does against a catalog table and for the same reason. Today the binder projects every column in
 /// order, so the mapping is the identity, and the moment projection pushdown makes the plan's list a
 /// subset the reader reads a subset. That is the difference `docs/specs/engine/05-scan.md` section 5.6
@@ -4206,7 +4544,7 @@ pub(crate) fn moments(
 /// and a second thread asking for work got none.
 ///
 /// `sideways` is what a join above this scan worked out about the key it is going to look these
-/// rows up by, which is the same handoff [`NativeScanCursor`] takes and for the same reason. It arrives here
+/// rows up by, which is the same handoff [`CaskScanCursor`] takes and for the same reason. It arrives here
 /// rather than in the plan because it is not known until the join's other side has finished. Only
 /// the filter tier is read: the range tier would have to reach the row group bounds, and those are
 /// asked before the build side has run.
@@ -4653,7 +4991,7 @@ impl<'a> FileScan<'a> {
 
     /// Drops the rows of one chunk that a join above this scan cannot hold a match for.
     ///
-    /// The same test [`NativeScanCursor::sift`] makes and the same argument for it, applied where the rows come
+    /// The same test [`CaskScanCursor::sift`] makes and the same argument for it, applied where the rows come
     /// out of a file rather than out of a stored table. One hash of one column and one cache line
     /// touched per row, against a filter holding the keys the build side turned out to have.
     ///
@@ -5516,7 +5854,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use brew_catalog::{QualifiedName, Table};
+    use brew_storage_cask::CaskTable;
     use brew_common::{Field, LogicalType, Value};
     use brew_pipeline::GlobalSourceState;
     use brew_pipeline::Progress;
@@ -5527,7 +5865,7 @@ mod tests {
     use brew_vector::{Chunk, Data, Vector};
 
     use super::{
-        Across, Bound, Cutoff, FileScan, Filters, Handout, Live, NativeScanCursor, OnceLock, Op,
+        Across, Bound, Cutoff, FileScan, Filters, Handout, Live, CaskScanCursor, OnceLock, Op,
         Order, Paying, Probe, Pushdown, RUN, Schema, Series, Session, Settings, Sideways,
         VECTOR_SIZE, WARMUP, best_first, cut_rows, gather_target, gathered, hash, instances_for,
         morsels_of, next_piece, parts, runs_of, worth_sifting,
@@ -5631,14 +5969,14 @@ mod tests {
     ///
     /// The file is written rather than faked because the thing under test is what the scan does
     /// with the stripes the format puts the parts in, and only the format knows where those are.
-    fn native(label: &str, parts: usize, rows: usize) -> (Table, std::path::PathBuf) {
+    fn native(label: &str, parts: usize, rows: usize) -> (CaskTable, std::path::PathBuf) {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("time advances")
             .as_nanos();
         let path = std::env::temp_dir()
             .join(format!("brew-exec-{label}-{}-{stamp}.rdb", std::process::id()));
-        let mut writer = brew_storage_native::Writer::create(
+        let mut writer = brew_storage_cask::Writer::create(
             &path,
             "items",
             vec![Field::required("id", LogicalType::Integer)],
@@ -5654,14 +5992,21 @@ mod tests {
             writer.append(&chunk).expect("one part");
         }
         writer.finish().expect("commit");
-        let reader = brew_storage_native::Reader::open(&path).expect("reopen from disk");
-        let table = Table::native(QualifiedName::new("memory", "main", "items"), Arc::new(reader))
-            .expect("a native table");
+        let reader = brew_storage_cask::Reader::open(&path).expect("reopen from disk");
+        let table = CaskTable::from_persisted(
+            "memory",
+            "main",
+            "items",
+            Arc::new(reader),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("a native table");
         (table, path)
     }
 
     /// A scan of a table, built the way the builder builds one.
-    fn scan_of(table: &Table) -> NativeScanCursor<'_> {
+    fn scan_of(table: &CaskTable) -> CaskScanCursor<'_> {
         let plan = Plan::parse("Get memory.main.items AS items #0 [id::INTEGER]")
             .expect("the plan text round trips");
         let Some(logical::Get { index, columns, .. }) =
@@ -5669,7 +6014,7 @@ mod tests {
         else {
             panic!("the plan is a get");
         };
-        NativeScanCursor::new(
+        CaskScanCursor::new(
             &plan,
             table,
             index,
@@ -5682,7 +6027,7 @@ mod tests {
     }
 
     /// Every morsel the scan hands out, as the parts it covers and the rows that came out of it.
-    fn taken(scan: &NativeScanCursor<'_>) -> Vec<(std::ops::Range<u64>, usize)> {
+    fn taken(scan: &CaskScanCursor<'_>) -> Vec<(std::ops::Range<u64>, usize)> {
         let mut out = Vec::new();
         while let Some(mut morsel) = scan.morsel() {
             let mut rows = 0;
@@ -5744,7 +6089,7 @@ mod tests {
     }
 
     /// A scan of a native table with bounds tests on its only column, the way a filter compiles one.
-    fn pruned_scan(table: &Table, tests: Vec<(usize, Op, Bound)>) -> NativeScanCursor<'_> {
+    fn pruned_scan(table: &CaskTable, tests: Vec<(usize, Op, Bound)>) -> CaskScanCursor<'_> {
         let plan = Plan::parse("Get memory.main.items AS items #0 [id::INTEGER]")
             .expect("the plan text round trips");
         let Some(logical::Get { index, columns, .. }) =
@@ -5752,7 +6097,7 @@ mod tests {
         else {
             panic!("the plan is a get");
         };
-        NativeScanCursor::new(
+        CaskScanCursor::new(
             &plan,
             table,
             index,
@@ -6052,9 +6397,11 @@ mod tests {
 
     /// A table of one `INTEGER` column holding `0..rows`, which puts a different range in every
     /// chunk and so makes the zone maps worth having.
-    fn counted(rows: usize) -> Table {
-        let mut table = Table::new(
-            QualifiedName::new("memory", "main", "t"),
+    fn counted(rows: usize) -> CaskTable {
+        let mut table = CaskTable::new(
+            "memory",
+            "main",
+            "t",
             vec![Field::new("n", LogicalType::Integer)],
         )
         .expect("one column");
@@ -6064,11 +6411,11 @@ mod tests {
     }
 
     /// A scan of that table with `tests` on its only column, built without going through a plan.
-    fn scanning(table: &Table, tests: Vec<(usize, Op, Bound)>) -> NativeScanCursor<'_> {
+    fn scanning(table: &CaskTable, tests: Vec<(usize, Op, Bound)>) -> CaskScanCursor<'_> {
         let fields = vec![Field::new("n", LogicalType::Integer)];
         let probes =
             tests.into_iter().map(|(column, op, value)| Probe { column, op, value }).collect();
-        NativeScanCursor {
+        CaskScanCursor {
             rows: table.rows(),
             columns: vec![Some(0)],
             offsets: (0..table.rows().chunk_count())
@@ -6106,7 +6453,7 @@ mod tests {
     /// A scan of that table under a top N that has filled its candidates and reached `bound`.
     ///
     /// No tests of its own, so the only thing that can rule a part out here is the cutoff.
-    fn beaten(table: &Table, op: Op, bound: Option<Bound>) -> NativeScanCursor<'_> {
+    fn beaten(table: &CaskTable, op: Op, bound: Option<Bound>) -> CaskScanCursor<'_> {
         let cutoff = Cutoff::new();
         cutoff.about(ColumnBinding::new(0, 0), op);
         if let Some(bound) = bound {
@@ -6121,7 +6468,7 @@ mod tests {
     ///
     /// The plan is written out and parsed rather than assembled, so the predicate this applies is
     /// the one a query would really have produced, casts and all.
-    fn applying<'a>(table: &'a Table, predicate: &str) -> (Plan, NativeScanCursor<'a>) {
+    fn applying<'a>(table: &'a CaskTable, predicate: &str) -> (Plan, CaskScanCursor<'a>) {
         let plan =
             Plan::parse(&format!("Filter {predicate}\n  Get memory.main.t AS t #0 [n::INTEGER]"))
                 .expect("the plan text round trips");
@@ -6148,7 +6495,7 @@ mod tests {
             marks: false,
         };
         let filters = Filters { pruning, pushed: Some(pushdown), ..Filters::default() };
-        let scan = NativeScanCursor::new(
+        let scan = CaskScanCursor::new(
             &plan,
             table,
             index,
@@ -6165,8 +6512,10 @@ mod tests {
     /// the shape of JOB 20c's `char_name` filter, and nothing that reads a second column.
     #[test]
     fn an_or_of_likes_over_one_column_is_answered_by_the_pages() {
-        let table = Table::new(
-            QualifiedName::new("memory", "main", "t"),
+        let table = CaskTable::new(
+            "memory",
+            "main",
+            "t",
             vec![
                 Field::new("name", LogicalType::Varchar),
                 Field::new("kind", LogicalType::Varchar),
@@ -6200,7 +6549,7 @@ mod tests {
                 marks: false,
             };
             let filters = Filters { pushed: Some(pushdown), ..Filters::default() };
-            let scan = NativeScanCursor::new(
+            let scan = CaskScanCursor::new(
                 &plan,
                 &table,
                 index,
@@ -6239,8 +6588,10 @@ mod tests {
     /// A necessary LIKE can read one column first without changing the full AND answer.
     #[test]
     fn a_sparse_like_fetches_the_second_column_after_selection() {
-        let mut table = Table::new(
-            QualifiedName::new("memory", "main", "t"),
+        let mut table = CaskTable::new(
+            "memory",
+            "main",
+            "t",
             vec![
                 Field::new("URL", LogicalType::Varchar),
                 Field::new("SearchPhrase", LogicalType::Varchar),
@@ -6285,7 +6636,7 @@ mod tests {
             marks: false,
         };
         let filters = Filters { pushed: Some(pushdown), ..Filters::default() };
-        let scan = NativeScanCursor::new(
+        let scan = CaskScanCursor::new(
             &plan,
             &table,
             index,
@@ -6441,7 +6792,7 @@ mod tests {
     }
 
     /// How many rows the scan produced, over every morsel it hands out.
-    fn counted_rows(scan: &NativeScanCursor<'_>) -> usize {
+    fn counted_rows(scan: &CaskScanCursor<'_>) -> usize {
         let mut rows = 0;
         while let Some(mut morsel) = scan.morsel() {
             let mut chunk = Chunk::empty(&[LogicalType::Integer]);

@@ -60,4 +60,4 @@ pub use metadata::{
 pub use page::{Body, DataV1, DataV2, Dictionary, Header};
 pub use prune::{Bound, Footer, Op, Test, skips, skips_with_nan};
 pub use reader::{Reader, read};
-pub use write::{ColumnStatistics, FieldId, Limits, Writer, member_name, storage};
+pub use write::{ColumnStatistics, FieldId, Limits, ParquetFormatWriter, Writer, member_name, storage};

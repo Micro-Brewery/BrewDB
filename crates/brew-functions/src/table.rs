@@ -46,11 +46,11 @@
 //! four more of that third kind and they are the four where the fact is about this build and this
 //! process rather than about the language. The first three are a constant worked out from the crate
 //! version and the target, and the fourth reads the catalog and the memory budget, so like
-//! `duckdb_settings()` its rows are not all known here. `brew_exec::enginenames` decides all four
+//! `duckdb_settings()` its rows are not all known here. `brew_system_tables` decides all four
 //! values and argues there for why they describe brew rather than reporting DuckDB's answers.
 //!
 //! D2 adds a few more of that third kind. Each one is a column list here and a list of rows in
-//! `brew_exec::metadata`, and nothing else.
+//! `brew_system_tables`, and nothing else.
 //!
 //! `brew_device_card(path)` is the one of that kind that takes an argument, because the fact it
 //! reports is about a directory rather than the process: what a sync costs on the device under it,
@@ -1316,7 +1316,7 @@ pub fn storage_info_fields() -> Vec<Field> {
 /// Three columns rather than one, because a build has three things worth asking about: which release
 /// it is, which source it was made from and what that release is called. brew answers all three
 /// about itself rather than reporting a DuckDB version, for the reason `crate` level compatibility
-/// does not extend to lying about which engine is running. `crates/brew-exec/src/enginenames.rs` is
+/// does not extend to lying about which engine is running. `crates/brew-system-tables/src/engine_info.rs` is
 /// where the three values are decided and it argues the case there.
 #[must_use]
 pub fn version_fields() -> Vec<Field> {

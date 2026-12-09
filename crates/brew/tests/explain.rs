@@ -303,3 +303,25 @@ fn a_scan_says_how_many_parts_its_statistics_ruled_out() {
     assert!(!scan.contains("parts skipped"), "nothing was ruled out here: {scan}");
     assert!(scan.contains("100 rows"), "{scan}");
 }
+
+#[test]
+fn explain_preserves_metrics_absence_single_thread_analyze_and_clean_refusal_log() {
+    let database = with_rows(100);
+    let plain = database.query("EXPLAIN SELECT a FROM t WHERE a > 5").expect("plain explain runs");
+    assert!(plain.metrics().is_none(), "plain EXPLAIN must not attach outer metrics");
+
+    database.execute("SET threads = 1").expect("sets threads=1");
+    let analyzed = database
+        .query("EXPLAIN ANALYZE SELECT a, COUNT(*) FROM t GROUP BY a")
+        .expect("EXPLAIN ANALYZE under threads=1 must not deadlock");
+    assert_eq!(analyzed.value_at(0, 0), Value::Varchar("analyzed_plan".to_owned()));
+    assert!(analyzed.metrics().is_none(), "outer EXPLAIN ANALYZE result has no outer metrics");
+
+    database.execute("SET engine = 'compiled'").expect("sets compiled engine");
+    let _ = explained(&database, "EXPLAIN SELECT a FROM t WHERE a > 5");
+    assert_eq!(
+        database.refusals(),
+        Vec::<String>::new(),
+        "EXPLAIN under compiled engine must not pollute refusal log"
+    );
+}

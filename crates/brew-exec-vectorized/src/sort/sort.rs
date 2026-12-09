@@ -110,7 +110,7 @@ use std::sync::atomic::{AtomicUsize, Ordering as Atomic};
 use std::sync::{Arc, Mutex, RwLock};
 
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Session, TieOrder, Value};
-use brew_pipeline::legacy::Sink;
+use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_logical_planner::{Plan, Slice, SortKey};
 use brew_vector::{

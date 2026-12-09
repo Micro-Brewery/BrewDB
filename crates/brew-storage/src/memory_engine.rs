@@ -1,6 +1,7 @@
 //! In-memory [`StorageEngine`], [`AttachedStorage`], [`TableStorage`], [`DataSource`], and
 //! [`ExactAggregate`] implementation backed by [`MemoryTable`].
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -262,6 +263,14 @@ impl TableWriter for MemoryTableWriter {
 }
 
 impl TableStorage for MemoryTableStorage {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
     fn backend_name(&self) -> &'static str {
         "memory"
     }

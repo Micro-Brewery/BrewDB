@@ -1,7 +1,7 @@
 //! DataSource and TableStatistics contracts shared across storage, formats, planning, and execution.
 //!
 //! Living at rank 2 inside `brew-storage` guarantees that `brew-pipeline`, `brew-functions`,
-//! `brew-storage-native`, `brew-formats`, `brew-catalog`, `brew-logical-planner`,
+//! `brew-storage-cask`, `brew-formats`, `brew-catalog`, `brew-logical-planner`,
 //! `brew-physical-planner`, and both execution backends all speak the exact same scan and
 //! statistics abstractions without circular dependencies.
 
@@ -52,6 +52,21 @@ pub trait TableStatistics: Debug + Send + Sync {
     /// Optional whole-table column facts snapshot.
     fn column_facts(&self) -> Option<Arc<ColumnFacts>> {
         None
+    }
+
+    /// Named per-column distinct counts when whole-table [`Self::column_facts`] are unavailable.
+    fn distincts(&self) -> Vec<(String, Stat<u64>)> {
+        Vec::new()
+    }
+
+    /// Names of columns known to be stored in ascending order.
+    fn ascending(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Average encoded byte width per variable-width column, when known.
+    fn widths(&self) -> Vec<(String, u64)> {
+        Vec::new()
     }
 }
 

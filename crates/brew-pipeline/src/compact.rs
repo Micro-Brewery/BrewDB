@@ -24,7 +24,7 @@
 //!
 //! The decision is per chunk and it decides between [`Chunk::select`] and [`Chunk::compact`]. The
 //! other half of the paper is a buffer that merges several sparse chunks into a full one. No
-//! operator here can do that, because [`Stream::push`](crate::legacy::Stream::push) transforms one chunk in
+//! operator here can do that, because [`Stream::push`](crate::Stream::push) transforms one chunk in
 //! place and has nowhere to keep a remainder, so the driver does it between operators instead, in
 //! `hold`.
 //!
@@ -77,7 +77,7 @@ pub struct Copied {
 ///
 /// The strategies are shared: one object in the registry answers for every query in the process, so
 /// nothing a query knows can live in one. This is where that goes, and it is per instance for the
-/// same reason [`Stream::Local`](crate::legacy::Stream::Local) is, so that thirty two threads running one
+/// same reason [`Stream::Local`](crate::Stream::Local) is, so that thirty two threads running one
 /// pipeline learn thirty two times rather than fighting over one number.
 ///
 /// It holds the plan time fact that the gain function needs, which is how many more times the rows

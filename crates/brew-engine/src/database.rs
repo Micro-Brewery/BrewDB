@@ -1,19 +1,22 @@
 //! Instance assembly, resources and database lifetime.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
-use brew_catalog::Catalog;
+use brew_catalog::{CatalogHandle, CatalogManager, QualifiedName};
 use brew_common::{Memory, Result};
 use brew_pipeline::{Pool, keep_pages};
+use brew_storage::engine::{StorageEngine, TableStorage};
+use brew_storage::memory_engine::InMemoryStorageEngine;
 use brew_storage::{ReadGuard, ReadMostly, WriteGuard};
 
 use crate::config::Config;
 use crate::connection::Connection;
 use crate::journal::Journal;
 use crate::settings::Settings;
+use crate::state::DatabaseState;
 use crate::txn::Board;
 
 use crate::persistence::{
@@ -30,7 +33,7 @@ pub(crate) const MEMORY: &str = ":memory:";
 /// One catalog, held in memory, with no file behind it. `ATTACH` and the storage format are E2, and
 /// the shape of this type does not change when they arrive: a database with a file behind it is a
 /// catalog whose tables read from a block manager rather than from a `Vec` of chunks, which is a
-/// change under [`brew_catalog::Table`] and not a change here.
+/// change under [`brew_storage::engine::TableStorage`] and not a change here.
 ///
 /// A handle rather than the thing itself. Cloning one is cheap and gives another handle on the same
 /// database, and [`Database::connect`] gives a [`Connection`], which is the same sharing with a
@@ -46,7 +49,7 @@ pub struct Database {
 /// The state one database is, however many handles are on it.
 #[derive(Debug, Clone)]
 pub(crate) struct Shared {
-    pub(crate) inner: Arc<Inner>,
+    pub(crate) instance: Arc<DatabaseInstance>,
     /// The connection this handle speaks for. A [`Database`] is a connection of its own, and each
     /// [`Database::connect`] makes another.
     pub(crate) conn: Arc<Conn>,
@@ -54,71 +57,73 @@ pub(crate) struct Shared {
 
 impl Shared {
     pub(crate) fn function_view(&self) -> brew_expr::function::FunctionView {
-        self.inner.functions.lock().unwrap_or_else(PoisonError::into_inner).view()
+        self.instance.functions.lock().unwrap_or_else(PoisonError::into_inner).view()
     }
     pub(crate) fn table_function_view(&self) -> brew_storage::table_function::TableFunctionView {
-        self.inner.table_functions.snapshot()
+        self.instance.table_functions.snapshot()
     }
     pub(crate) fn replacement_scans(
         &self,
     ) -> Vec<Arc<dyn brew_storage::table_function::ReplacementScan>> {
-        self.inner.replacement_scans.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.instance.replacement_scans.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
     pub(crate) fn bind_sql_statement(
         &self,
         stmt: &dyn brew_parser::statement::SqlStatement,
-        catalog: &Catalog,
+        state: &DatabaseState,
         parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
     ) -> Result<brew_logical_planner::bind::Bound> {
-        let host = brew_logical_planner::bind::DefaultBinderHost::new(catalog, session)
+        let env = brew_logical_planner::bind::BindEnv::new(&state.catalog, session)
+            .with_table_resolver(&state)
             .with_functions(self.function_view())
             .with_table_functions(self.table_function_view())
             .with_replacement_scans(self.replacement_scans());
-        brew_logical_planner::bind::StatementBinder::new(&host).bind_statement(stmt, parameters)
+        brew_logical_planner::bind::StatementBinder::new(&env).bind_statement(stmt, parameters)
     }
     pub(crate) fn bind_sql_statement_outlined(
         &self,
         stmt: &dyn brew_parser::statement::SqlStatement,
-        catalog: &Catalog,
+        state: &DatabaseState,
         parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
     ) -> Result<brew_logical_planner::bind::Bound> {
-        let host = brew_logical_planner::bind::DefaultBinderHost::new(catalog, session)
+        let env = brew_logical_planner::bind::BindEnv::new(&state.catalog, session)
+            .with_table_resolver(&state)
             .with_functions(self.function_view())
             .with_table_functions(self.table_function_view())
             .with_replacement_scans(self.replacement_scans())
             .with_outlined(true);
-        brew_logical_planner::bind::StatementBinder::new(&host).bind_statement(stmt, parameters)
+        brew_logical_planner::bind::StatementBinder::new(&env).bind_statement(stmt, parameters)
     }
 
     /// A handle on a new database, speaking for its first connection.
-    pub(crate) fn first(inner: Inner) -> Self {
-        let inner = Arc::new(inner);
-        let conn = Arc::new(Conn::new(&inner, 0));
-        Self { inner, conn }
+    pub(crate) fn first(instance: DatabaseInstance) -> Self {
+        let instance = Arc::new(instance);
+        let conn = Arc::new(Conn::new(&instance, 0));
+        Self { instance, conn }
     }
 }
 
 impl Shared {
     /// A handle on the same database for a new connection.
     pub(crate) fn another(&self) -> Self {
-        let worker = self.inner.workers.fetch_add(1, Ordering::Relaxed);
-        let conn = Arc::new(Conn::new(&self.inner, worker));
-        Self { inner: Arc::clone(&self.inner), conn }
+        let worker = self.instance.workers.fetch_add(1, Ordering::Relaxed);
+        let conn = Arc::new(Conn::new(&self.instance, worker));
+        Self { instance: Arc::clone(&self.instance), conn }
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct Inner {
+pub(crate) struct DatabaseInstance {
     pub(crate) functions: Mutex<brew_expr::function::FunctionRegistry>,
     pub(crate) table_functions: brew_storage::table_function::TableFunctionRegistry,
     pub(crate) replacement_scans: Mutex<Vec<Arc<dyn brew_storage::table_function::ReplacementScan>>>,
-    #[allow(dead_code)]
-    pub(crate) copy_formats: brew_formats::CopyFormatRegistry,
+    /// Registered storage engine implementations, keyed by lowercase engine name.
+    pub(crate) storage_engines: RwLock<HashMap<String, Arc<dyn StorageEngine>>>,
     /// What every statement reads, under a lock whose readers write no line another thread does,
     /// see [`ReadMostly`].
-    pub(crate) catalog: ReadMostly<Catalog>,
+    pub(crate) state: ReadMostly<DatabaseState>,
     /// Held by whatever might write the file or change the catalog, for as long as it does, and
     /// always taken before the catalog lock.
     ///
@@ -201,20 +206,20 @@ pub(crate) struct Inner {
 /// The error is swallowed, because a `Drop` has nowhere to put one. [`Database::close`] is the same
 /// write with the error handed back, for a program that wants to know. Nothing is written for an in
 /// memory database, which has no file, or for a read only one, which was asked not to.
-impl Drop for Inner {
+impl Drop for DatabaseInstance {
     fn drop(&mut self) {
-        // What the transactions still open changed is in their own catalogs, so this one is only
+        // What the transactions still open changed is in their own states, so this one is only
         // what was committed.
-        let catalog = self.catalog.get_mut();
+        let state = self.state.get_mut();
         if let Some(path) = self.path.as_ref().filter(|_| self.writable) {
             let journal = self.journal.get_mut().unwrap_or_else(PoisonError::into_inner);
             let upkeep = Upkeep::of(&self.settings);
-            let _ = persist_main(path, catalog, &self.pages, journal, true, &upkeep);
+            let _ = persist_main(path, state, &self.pages, journal, true, &upkeep);
         }
         // Every attached file gets the same write, which is what the pin does for one that was
         // never detached.
-        for (name, path) in attached_files(catalog) {
-            let _ = persist(&path, catalog, &self.pages, &name);
+        for (name, path) in attached_files(&state.catalog) {
+            let _ = persist(&path, state, &self.pages, &name);
         }
     }
 }
@@ -255,18 +260,21 @@ impl Database {
         descriptor: brew_expr::function::FunctionDescriptor,
         function: Arc<dyn brew_expr::function::ScalarFunction>,
     ) -> Result<brew_expr::function::FunctionId> {
-        let catalog = self.shared.read();
-        if brew_logical_planner::bind::registration_name_conflict(&descriptor.name, &catalog)
-            || descriptor.aliases.iter().any(|a| brew_logical_planner::bind::registration_name_conflict(a, &catalog))
+        let state = self.shared.read();
+        if brew_logical_planner::bind::registration_name_conflict(&descriptor.name, &state.catalog)
+            || descriptor
+                .aliases
+                .iter()
+                .any(|a| brew_logical_planner::bind::registration_name_conflict(a, &state.catalog))
         {
             return Err(brew_common::Error::binder(
                 "user registration conflicts with a builtin function name",
             ));
         }
         let mut registry =
-            self.shared.inner.functions.lock().unwrap_or_else(PoisonError::into_inner);
+            self.shared.instance.functions.lock().unwrap_or_else(PoisonError::into_inner);
         let selected = registry.register_scalar(descriptor, function)?;
-        self.shared.inner.settings_revision.fetch_add(1, Ordering::Relaxed);
+        self.shared.instance.settings_revision.fetch_add(1, Ordering::Relaxed);
         Ok(selected.id())
     }
     /// Capture a read-only function registry view.
@@ -280,8 +288,8 @@ impl Database {
         &self,
         function: Arc<dyn brew_storage::table_function::TableFunction>,
     ) {
-        self.shared.inner.table_functions.register(function);
-        self.shared.inner.settings_revision.fetch_add(1, Ordering::Relaxed);
+        self.shared.instance.table_functions.register(function);
+        self.shared.instance.settings_revision.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Register a replacement-scan hook invoked for unresolved single-part table names.
@@ -290,12 +298,59 @@ impl Database {
         hook: Arc<dyn brew_storage::table_function::ReplacementScan>,
     ) {
         self.shared
-            .inner
+            .instance
             .replacement_scans
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(hook);
-        self.shared.inner.settings_revision.fetch_add(1, Ordering::Relaxed);
+        self.shared.instance.settings_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Registers a pluggable [`StorageEngine`] on this database instance under its name.
+    pub fn register_storage_engine(&self, engine: Arc<dyn StorageEngine>) {
+        self.shared
+            .instance
+            .storage_engines
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(engine.name().to_ascii_lowercase(), engine);
+        self.shared.instance.settings_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Registers an external [`TableStorage`] under `name`, creating its matching catalog metadata
+    /// from `storage.schema()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the target catalog/schema does not exist or the table name already exists.
+    pub fn register_table_storage(
+        &self,
+        name: QualifiedName,
+        storage: Arc<dyn TableStorage>,
+    ) -> Result<()> {
+        let writing = self.shared.writing();
+        self.shared.unlogged();
+        let registered = {
+            let mut state = self.shared.write();
+            state.register_table_storage(name, storage)
+        };
+        let settled = self.shared.settle(writing);
+        registered.and(settled)
+    }
+
+    /// Inspects the [`TableStorage`] backing `name` under a read guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` does not resolve to an existing table.
+    pub fn with_table_storage<T>(
+        &self,
+        name: &QualifiedName,
+        f: impl FnOnce(&dyn TableStorage) -> T,
+    ) -> Result<T> {
+        let state = self.shared.read();
+        let storage = state.table_storage(name)?;
+        Ok(f(storage))
     }
 
     /// Capture an immutable, lock-free snapshot of all registered table functions.
@@ -326,14 +381,15 @@ impl Database {
         let settings = Settings::new(config);
         let functions =
             crate::functions::builtins().expect("default function set has no conflicts");
-        let (table_functions, copy_formats) =
-            crate::functions::builtin_table_and_format_registries();
-        let inner = Inner {
+        let table_functions = crate::functions::builtin_table_functions();
+        let mut storage_engines: HashMap<String, Arc<dyn StorageEngine>> = HashMap::new();
+        storage_engines.insert("memory".to_string(), Arc::new(InMemoryStorageEngine::new()));
+        let instance = DatabaseInstance {
             functions: Mutex::new(functions),
             table_functions,
             replacement_scans: Mutex::default(),
-            copy_formats,
-            catalog: ReadMostly::new(Catalog::new()),
+            storage_engines: RwLock::new(storage_engines),
+            state: ReadMostly::new(DatabaseState::new()),
             writer: Mutex::default(),
             registry: Arc::default(),
             workers: AtomicUsize::new(1),
@@ -356,7 +412,7 @@ impl Database {
             switches: Mutex::default(),
             triggered: AtomicBool::new(false),
         };
-        Self { shared: Shared::first(inner) }
+        Self { shared: Shared::first(instance) }
     }
 }
 
@@ -368,7 +424,7 @@ impl Database {
     /// `Config` is three numbers, so a copy costs nothing worth avoiding.
     #[must_use]
     pub fn config(&self) -> Config {
-        self.shared.inner.settings.config()
+        self.shared.instance.settings.config()
     }
 }
 
@@ -376,7 +432,7 @@ impl Database {
     /// What this database was opened with, which is what `RESET` puts a setting back to.
     #[must_use]
     pub fn opened_with(&self) -> Config {
-        self.shared.inner.settings.defaults()
+        self.shared.instance.settings.defaults()
     }
 }
 
@@ -389,7 +445,7 @@ impl Database {
     /// is being held, and a program that sets a limit wants to know how close it is.
     #[must_use]
     pub fn memory(&self) -> &Memory {
-        &self.shared.inner.memory
+        &self.shared.instance.memory
     }
 }
 
@@ -421,23 +477,24 @@ impl Database {
             return Ok(Self::with_config(config));
         }
         let path = PathBuf::from(path);
-        let mut catalog = Catalog::new();
+        let mut state = DatabaseState::new();
         let pages = crate::persisted_store().new_page_cache(Some(page_budget(config.memory_limit())));
         let writable = !config.read_only();
-        let anchor = restore_catalog(&mut catalog, &path, &pages)?;
-        let journal = recover_database(&mut catalog, &path, anchor.as_ref(), writable)?;
+        let anchor = restore_catalog(&mut state, &path, &pages)?;
+        let journal = recover_database(&mut state, &path, anchor.as_ref(), writable)?;
         let memory = Memory::new(config.memory_limit());
         let pool = runtime(&config);
         let settings = Settings::new(config);
         let functions = crate::functions::builtins()?;
-        let (table_functions, copy_formats) =
-            crate::functions::builtin_table_and_format_registries();
-        let inner = Inner {
+        let table_functions = crate::functions::builtin_table_functions();
+        let mut storage_engines: HashMap<String, Arc<dyn StorageEngine>> = HashMap::new();
+        storage_engines.insert("memory".to_string(), Arc::new(InMemoryStorageEngine::new()));
+        let instance = DatabaseInstance {
             functions: Mutex::new(functions),
             table_functions,
             replacement_scans: Mutex::default(),
-            copy_formats,
-            catalog: ReadMostly::new(catalog),
+            storage_engines: RwLock::new(storage_engines),
+            state: ReadMostly::new(state),
             writer: Mutex::default(),
             registry: Arc::default(),
             workers: AtomicUsize::new(1),
@@ -460,7 +517,7 @@ impl Database {
             switches: Mutex::default(),
             triggered: AtomicBool::new(false),
         };
-        Ok(Self { shared: Shared::first(inner) })
+        Ok(Self { shared: Shared::first(instance) })
     }
 }
 
@@ -473,19 +530,18 @@ impl Database {
     /// do not change, and a statement after this one is still answered, only without what the
     /// last one would have kept for it.
     pub fn last_statement(&self) {
-        self.shared.inner.pages.last_statement();
+        self.shared.instance.pages.last_statement();
     }
 }
 
 impl Database {
-    /// Exposes a snapshot of all attached databases through the trait-based
-    /// [`brew_catalog::manager::CatalogManager`] and [`brew_storage::engine::TableStorage`] contracts.
+    /// Exposes a snapshot of all attached databases through the pure [`CatalogManager`] contract.
     ///
     /// # Errors
     /// Returns an error if an attached catalog snapshot cannot be registered.
-    pub fn catalog_snapshot_manager(&self) -> Result<brew_catalog::manager::CatalogManager> {
-        let snapshot = self.shared.read().clone();
-        let db_names: Vec<(String, bool)> = snapshot
+    pub fn catalog_snapshot_manager(&self) -> Result<CatalogManager> {
+        let catalog = self.shared.read().catalog.clone();
+        let db_names: Vec<(String, bool)> = catalog
             .databases()
             .iter()
             .map(|db| {
@@ -494,10 +550,10 @@ impl Database {
                 (db.name().to_owned(), internal)
             })
             .collect();
-        let shared = Arc::new(std::sync::RwLock::new(snapshot));
-        let manager = brew_catalog::manager::CatalogManager::new();
+        let shared = Arc::new(RwLock::new(catalog));
+        let manager = CatalogManager::new();
         for (name, internal) in db_names {
-            let adapter = brew_catalog::CatalogHandle::open(
+            let adapter = CatalogHandle::open(
                 Arc::clone(&shared),
                 &name,
                 internal,
@@ -534,80 +590,81 @@ impl Database {
     /// Everything `CHECKPOINT` raises. An in memory database and a read only one both have nothing
     /// to write and are always `Ok`.
     pub fn close(self) -> Result<()> {
-        let Some(path) = self.shared.inner.path.as_ref().filter(|_| self.shared.inner.writable)
+        let Some(path) =
+            self.shared.instance.path.as_ref().filter(|_| self.shared.instance.writable)
         else {
             return Ok(());
         };
         let path = path.clone();
         let _writing = self.shared.writing();
-        let mut catalog = self.shared.committed();
+        let mut state = self.shared.committed();
         let mut journal = self.shared.committed_journal();
-        let upkeep = Upkeep::of(&self.shared.inner.settings);
-        persist_main(&path, &mut catalog, &self.shared.inner.pages, &mut journal, true, &upkeep)?;
+        let upkeep = Upkeep::of(&self.shared.instance.settings);
+        persist_main(&path, &mut state, &self.shared.instance.pages, &mut journal, true, &upkeep)?;
         drop(journal);
-        for (name, path) in attached_files(&catalog) {
-            persist(&path, &mut catalog, &self.shared.inner.pages, &name)?;
+        for (name, path) in attached_files(&state.catalog) {
+            persist(&path, &mut state, &self.shared.instance.pages, &name)?;
         }
         Ok(())
     }
 }
 
 impl Shared {
-    /// The catalog, for reading.
+    /// The database state, for reading.
     ///
     /// The lock is a [`ReadMostly`], so a read writes only the reader's own slot, and nothing is
-    /// poisoned. A panic while the catalog was held leaves it as it was, and the catalog is a `Vec`
+    /// poisoned. A panic while the state was held leaves it as it was, and the state is a `Vec`
     /// of chunks rather than an invariant somebody was halfway through breaking, so refusing every
     /// later query would turn one panicked query into a dead database.
     ///
-    /// Inside a transaction that is the transaction's own catalog, taken here the first time it is
+    /// Inside a transaction that is the transaction's own state, taken here the first time it is
     /// asked for.
-    pub(crate) fn read(&self) -> ReadGuard<'_, Catalog> {
-        self.catalog().read()
+    pub(crate) fn read(&self) -> ReadGuard<'_, DatabaseState> {
+        self.state().read()
     }
 }
 
 impl Shared {
-    /// The catalog, for writing. The transaction's own inside one, as [`Shared::read`] says.
-    pub(crate) fn write(&self) -> WriteGuard<'_, Catalog> {
-        self.catalog().write()
+    /// The database state, for writing. The transaction's own inside one, as [`Shared::read`] says.
+    pub(crate) fn write(&self) -> WriteGuard<'_, DatabaseState> {
+        self.state().write()
     }
 }
 
 impl Shared {
-    /// The committed catalog, whatever transaction is open, for what writes the file.
-    pub(crate) fn committed(&self) -> WriteGuard<'_, Catalog> {
-        self.inner.catalog.write()
+    /// The committed state, whatever transaction is open, for what writes the file.
+    pub(crate) fn committed(&self) -> WriteGuard<'_, DatabaseState> {
+        self.instance.state.write()
     }
 }
 
 impl Shared {
-    /// The log of the committed catalog, whatever transaction is open.
+    /// The log of the committed state, whatever transaction is open.
     pub(crate) fn committed_journal(&self) -> MutexGuard<'_, Option<Journal>> {
-        self.inner.journal.lock().unwrap_or_else(PoisonError::into_inner)
+        self.instance.journal.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Shared {
-    /// The catalog this connection's statements run against, taking the transaction's snapshot
+    /// The state this connection's statements run against, taking the transaction's snapshot
     /// when one is open and has not taken it yet.
-    pub(crate) fn catalog(&self) -> &ReadMostly<Catalog> {
+    pub(crate) fn state(&self) -> &ReadMostly<DatabaseState> {
         if !self.conn.private.load(Ordering::Acquire) {
             self.snapshot();
         }
         if self.conn.private.load(Ordering::Acquire) {
-            &self.conn.catalog
+            &self.conn.state
         } else {
-            &self.inner.catalog
+            &self.instance.state
         }
     }
 }
 
 impl Shared {
-    /// The right to write the file and change the catalog, taken before the catalog lock. See
-    /// `Inner::writer`. Poisoning is ignored for the reason [`Shared::read`] gives for the catalog.
+    /// The right to write the file and change the state, taken before the state lock. See
+    /// `DatabaseInstance::writer`. Poisoning is ignored for the reason [`Shared::read`] gives.
     pub(crate) fn writing(&self) -> MutexGuard<'_, ()> {
-        self.inner.writer.lock().unwrap_or_else(PoisonError::into_inner)
+        self.instance.writer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -629,34 +686,34 @@ mod tests {
         let database = Database::new();
         let cloned = database.clone();
         let another = database.shared.another();
-        assert!(std::sync::Arc::ptr_eq(&database.shared.inner, &another.inner));
+        assert!(std::sync::Arc::ptr_eq(&database.shared.instance, &another.instance));
         assert!(std::sync::Arc::ptr_eq(&database.shared.conn, &cloned.shared.conn));
         assert!(!std::sync::Arc::ptr_eq(&database.shared.conn, &another.conn));
         assert!(std::sync::Weak::ptr_eq(&database.shared.conn.database, &another.conn.database));
-        let held = database.shared.inner.memory.reserve(17).unwrap();
-        assert_eq!(another.inner.memory.used(), 17);
-        assert!(std::ptr::eq(&database.shared.inner.pool, &another.inner.pool));
-        assert!(std::sync::Arc::ptr_eq(&database.shared.inner.pages, &another.inner.pages));
+        let held = database.shared.instance.memory.reserve(17).unwrap();
+        assert_eq!(another.instance.memory.used(), 17);
+        assert!(std::ptr::eq(&database.shared.instance.pool, &another.instance.pool));
+        assert!(std::sync::Arc::ptr_eq(&database.shared.instance.pages, &another.instance.pages));
         drop(held);
-        assert_eq!(another.inner.memory.used(), 0);
+        assert_eq!(another.instance.memory.used(), 0);
     }
 
     #[test]
     fn detached_session_cleanup_does_not_keep_the_database_alive() {
         let database = Database::new();
-        let instance = std::sync::Arc::downgrade(&database.shared.inner);
+        let instance = std::sync::Arc::downgrade(&database.shared.instance);
         let session = std::sync::Arc::clone(&database.shared.conn);
         drop(database);
         assert!(instance.upgrade().is_none());
         assert!(session.database.upgrade().is_none());
-        // Conn can still release its registry and temporary-object state after Inner has gone.
+        // Conn can still release its registry and temporary-object state after DatabaseInstance has gone.
         drop(session);
     }
 
     #[test]
     fn result_clones_keep_one_reservation_after_the_instance_closes() {
         let database = Database::new();
-        let instance = std::sync::Arc::downgrade(&database.shared.inner);
+        let instance = std::sync::Arc::downgrade(&database.shared.instance);
         let memory = database.memory().clone();
         let result = database.query("SELECT range FROM range(1000)").unwrap();
         let charged = memory.used();
@@ -781,7 +838,7 @@ mod tests {
         let database = Database::open(path.to_str().expect("a UTF-8 temporary path")).unwrap();
         database.execute("CREATE TABLE small AS SELECT 7 AS a").unwrap();
         let (told, loading) = mpsc::channel();
-        *database.shared.inner.loading.lock().unwrap() = Some(told);
+        *database.shared.instance.loading.lock().unwrap() = Some(told);
 
         // An aggregate over a range that does not end in any time a test has, so the load is still
         // running when the query goes in, and it hands the sink nothing until it is stopped.
@@ -949,7 +1006,7 @@ mod tests {
 
     #[test]
     fn catalog_snapshot_manager_exposes_memory_and_native_table_storage() {
-        use brew_catalog::entry::EntryKind;
+        use brew_catalog::{CatalogSnapshot, EntryKind, QualifiedName};
         use brew_common::Value;
         use brew_storage::datasource::{ScanHints, ScanRequest, SourceStatus};
         use brew_storage::engine::{ExactAggregateOp, TxnContext, TxnId};
@@ -968,36 +1025,55 @@ mod tests {
         database.execute("CREATE TABLE t (id BIGINT, label VARCHAR)").unwrap();
         database.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')").unwrap();
 
+        let snap = CatalogSnapshot::read_only(0);
         let txn = TxnContext::read_only(TxnId(1), 0);
-        // An in-memory database exposes MemoryTableStorage.
+        // An in-memory database exposes pure catalog metadata via CatalogManager and memory storage
+        // via Database::with_table_storage.
         let mem_db = Database::open(":memory:").expect("open memory db");
         mem_db.execute("CREATE TABLE m (id BIGINT)").unwrap();
         mem_db.execute("INSERT INTO m VALUES (10), (20)").unwrap();
         let mgr_mem = mem_db.catalog_snapshot_manager().expect("snapshot manager");
         let cat = mgr_mem.get("memory").expect("memory catalog");
-        let schema = cat.get_schema(&txn, "main").unwrap().expect("main schema");
-        let entry = schema.lookup(&txn, EntryKind::Table, "m").unwrap().expect("table m");
+        let schema = cat.get_schema(snap, "main").unwrap().expect("main schema");
+        let entry = schema.lookup(snap, EntryKind::Table, "m").unwrap().expect("table m");
         let tbl = entry.as_table().expect("table entry");
-        assert_eq!(tbl.storage().backend_name(), "memory");
-
-        // File-backed database exposes NativeTableStorage with exact aggregates and scan.
-        database.execute("CHECKPOINT").unwrap();
-        let default_name = database.shared.read().default_catalog().to_owned();
-        let mgr_native = database.catalog_snapshot_manager().expect("snapshot manager");
-        let cat = mgr_native.get(&default_name).expect("default catalog");
-        let schema = cat.get_schema(&txn, "main").unwrap().expect("main schema");
-        let entry = schema.lookup(&txn, EntryKind::Table, "t").unwrap().expect("table t");
-        let tbl = entry.as_table().expect("table entry");
-        assert_eq!(tbl.storage().backend_name(), "native");
+        assert_eq!(tbl.schema().len(), 1);
+        assert_eq!(tbl.schema()[0].name, "id");
+        let m_name = QualifiedName::new("memory", "main", "m");
         assert_eq!(
-            tbl.storage().exact_aggregate().and_then(|a| a.evaluate(ExactAggregateOp::CountStar)),
-            Some(Value::BigInt(3))
+            mem_db.with_table_storage(&m_name, |s| s.backend_name()).unwrap(),
+            "memory"
         );
 
-        let scan = tbl
-            .storage()
-            .create_scan(&txn, &ScanRequest { columns: vec![0], ..ScanRequest::default() })
+        // File-backed database exposes pure catalog metadata via CatalogManager and native storage
+        // with exact aggregates and scan via Database::with_table_storage.
+        database.execute("CHECKPOINT").unwrap();
+        let default_name = database.shared.read().catalog.default_catalog().to_owned();
+        let mgr_native = database.catalog_snapshot_manager().expect("snapshot manager");
+        let cat = mgr_native.get(&default_name).expect("default catalog");
+        let schema = cat.get_schema(snap, "main").unwrap().expect("main schema");
+        let entry = schema.lookup(snap, EntryKind::Table, "t").unwrap().expect("table t");
+        let tbl = entry.as_table().expect("table entry");
+        assert_eq!(tbl.schema().len(), 2);
+        assert_eq!(tbl.schema()[0].name, "id");
+        assert_eq!(tbl.schema()[1].name, "label");
+
+        let t_name = QualifiedName::new(&default_name, "main", "t");
+        let (backend, count_star, scan) = database
+            .with_table_storage(&t_name, |storage| {
+                let backend = storage.backend_name();
+                let count_star = storage
+                    .exact_aggregate()
+                    .and_then(|a| a.evaluate(ExactAggregateOp::CountStar));
+                let scan = storage
+                    .create_scan(&txn, &ScanRequest { columns: vec![0], ..ScanRequest::default() })
+                    .unwrap();
+                (backend, count_star, scan)
+            })
             .unwrap();
+        assert_eq!(backend, "native");
+        assert_eq!(count_star, Some(Value::BigInt(3)));
+
         scan.prepare(&ScanHints::default()).unwrap();
         let mut cursor = scan.init_local().unwrap();
         let mut out = Chunk::empty(&[]);
@@ -1013,5 +1089,41 @@ mod tests {
 
         drop(database);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn custom_table_storage_supports_insert_select_and_checkpoint() {
+        use std::sync::Arc;
+
+        use brew_catalog::QualifiedName;
+        use brew_common::{Field, LogicalType, Value};
+        use brew_storage::memory_engine::{InMemoryStorageEngine, MemoryTableStorage};
+
+        let database = Database::new();
+        database.register_storage_engine(Arc::new(InMemoryStorageEngine::new()));
+        let name = QualifiedName::new("memory", "main", "ext");
+        let storage = Arc::new(MemoryTableStorage::new(vec![
+            Field::new("id", LogicalType::BigInt),
+            Field::new("name", LogicalType::Varchar),
+        ]));
+        database.register_table_storage(name.clone(), storage).expect("registers table storage");
+
+        assert_eq!(
+            database.with_table_storage(&name, |storage| storage.backend_name()).unwrap(),
+            "memory"
+        );
+        assert!(database.with_catalog(|catalog| catalog.table(&name).is_ok()));
+
+        database.execute("INSERT INTO ext VALUES (2, 'beta'), (1, 'alpha')").expect("inserts");
+        assert_eq!(database.table_len("ext").unwrap(), 2);
+
+        let result = database.query("SELECT id, name FROM ext ORDER BY id").expect("queries");
+        assert_eq!(result.len(), 2);
+        assert_eq!(result.value_at(0, 0), Value::BigInt(1));
+        assert_eq!(result.value_at(0, 1), Value::Varchar("alpha".into()));
+        assert_eq!(result.value_at(1, 0), Value::BigInt(2));
+        assert_eq!(result.value_at(1, 1), Value::Varchar("beta".into()));
+
+        database.execute("CHECKPOINT").expect("checkpoints cleanly with external storage");
     }
 }

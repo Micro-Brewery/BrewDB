@@ -30,7 +30,7 @@ use brew_common::{
     Error, Field, LogicalType, Memory, PhysicalType, Reservation, Result, Session, Stage, Value,
     stage,
 };
-use brew_pipeline::legacy::Sink;
+use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_functions::aggregate::{
     Accumulator, NOWHERE, PlaceSums, coded_run, finish_run, group_tally, holds_codes,
@@ -9387,7 +9387,7 @@ mod tests {
     use std::sync::Arc;
 
     use brew_common::{Field, LogicalType, Memory, Value};
-    use brew_pipeline::legacy::Sink;
+    use brew_pipeline::Sink;
     use brew_functions::aggregate::{Accumulator, NOWHERE};
     use brew_logical_planner::{Plan, Slice};
     use brew_vector::{Chunk, Data, Selection, Vector};

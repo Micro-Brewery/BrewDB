@@ -25,7 +25,7 @@ use brew_storage::Rows;
 use brew_storage::engine::TableStorage;
 use brew_common::{Error, Field, LogicalType, Result, Session};
 use brew_pipeline::Progress;
-use brew_pipeline::legacy::Stream;
+use brew_pipeline::Stream;
 use brew_storage::format::{ParquetFileReader, default_format_inspector};
 use brew_functions::common::cast;
 use brew_common::metrics::Counters;
@@ -98,9 +98,8 @@ impl<'a> TableFetch<'a> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let rows = table
-            .rows()
-            .ok_or_else(|| Error::not_implemented("TableFetch requires row-backed TableStorage"))?;
+        let rows = crate::cask_rows(table)
+            .ok_or_else(|| Error::not_implemented("TableFetch requires CaskTable storage"))?;
         let types = fields.iter().map(|field| field.ty.clone()).collect();
         let fetched = Schema::numbered(fields, index);
         let schema = if keep_input { Schema::concat(input, &fetched) } else { fetched };

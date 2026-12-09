@@ -31,7 +31,6 @@
 
 mod feed;
 mod finish;
-pub mod host;
 mod merge;
 mod tier;
 
@@ -50,8 +49,8 @@ pub use crate::rt::Ablate;
 use crate::rt::Rt;
 use brew_vector::Chunk;
 
+pub use brew_physical_planner::{ColumnStats, ScanDriver, ScanHandoff, TopCutoff};
 use crate::driver::feed::Feed;
-pub use crate::driver::host::{ColumnStats, CompiledHost, ScanHandoff, TopCutoff};
 use crate::driver::tier::Tiers;
 pub use crate::driver::tier::{Options, Report, Switch, Switches, Tier, moved_up};
 
@@ -89,12 +88,12 @@ pub struct Answer {
 pub fn compile_physical(
     physical: &PhysicalPlan,
     expressions: &dyn ExprAccess,
-    host: Option<&dyn CompiledHost>,
+    host: Option<&dyn ScanDriver>,
     cancel: &Cancel,
     options: Options,
 ) -> std::result::Result<Compiled, Refusal> {
     let started = Instant::now();
-    if options.walks && host.is_some_and(CompiledHost::walks_siblings) {
+    if options.walks && host.is_some_and(ScanDriver::walks_siblings) {
         return Err(Refusal::new(
             "Siblings",
             "the vectorized engine walks a semi or anti join to each row's siblings through a link, \
@@ -117,7 +116,7 @@ pub fn compile_physical(
 
 /// For each stage, what the statistics say about each column it scans, in the form
 /// [`crate::codegen::generate_with`] takes.
-fn known(graph: &Graph, host: &dyn CompiledHost, options: Options) -> Vec<Vec<Known>> {
+fn known(graph: &Graph, host: &dyn ScanDriver, options: Options) -> Vec<Vec<Known>> {
     let stored = |stage: &Stage| -> Option<Vec<Known>> {
         let Stage::Pipeline(p) = stage else { return None };
         let Source::Scan { table_ref, columns, .. } = &p.source else { return None };
@@ -229,8 +228,8 @@ pub struct Under<'a> {
     pub execution: brew_pipeline::Execution<'a>,
     /// The seam settings.
     pub seams: &'a brew_common::seam::Settings,
-    /// Host bridge for running base scans and reading storage summaries.
-    pub host: &'a dyn CompiledHost,
+    /// Scan driver for running base scans and reading storage summaries.
+    pub host: &'a dyn ScanDriver,
 }
 
 impl std::fmt::Debug for Under<'_> {

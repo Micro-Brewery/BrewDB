@@ -107,7 +107,10 @@ fn full_optimization_rewrites_extension_expressions_and_preserves_opaque_boundar
         "an unknown operator's input layout must not be narrowed"
     );
     assert!(plan.to_string().contains("Opaque expression="));
-    let explained = brew_logical_planner::optimizer::explain::explain(&plan, &brew_logical_planner::optimizer::pass::Context::new());
+    let explained = brew_logical_planner::explain::explain(
+        &plan,
+        &brew_logical_planner::optimizer::pass::Context::new(),
+    );
     assert!(explained.contains("Opaque"), "{explained}");
     let zone = brew_pgtypes::FixedZone::utc();
     let settings = brew_pgtypes::OutputSettings {
@@ -123,7 +126,7 @@ fn full_optimization_rewrites_extension_expressions_and_preserves_opaque_boundar
         ..Default::default()
     };
     let facts = brew_logical_planner::optimizer::estimate::Facts::new();
-    let pg = brew_logical_planner::optimizer::pgexplain::Explain {
+    let pg = brew_logical_planner::explain::pg::Explain {
         plan: &plan,
         facts: &facts,
         options: &options,

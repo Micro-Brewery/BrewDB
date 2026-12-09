@@ -6,13 +6,9 @@ use brew_common::Result;
 use brew_logical_planner as logical;
 use brew_logical_planner::Plan;
 
-use crate::{PhysicalOperator, Schema, SourceResolver, TableReference, TableScan};
+use crate::{PhysicalOperator, Schema, TableReference, TableScan};
 
-pub(super) fn plan_get(
-    plan: &Plan,
-    op: &logical::Get,
-    resolver: &mut dyn SourceResolver,
-) -> Result<Arc<dyn PhysicalOperator>> {
+pub(super) fn plan_get(plan: &Plan, op: &logical::Get) -> Result<Arc<dyn PhysicalOperator>> {
     let logical::Get { catalog, schema, table, index, columns, .. } = *op;
     let table = TableReference {
         catalog: plan.string(catalog).to_owned(),
@@ -20,7 +16,6 @@ pub(super) fn plan_get(
         table: plan.string(table).to_owned(),
     };
     let fields = plan.field_list(columns).to_vec();
-    let binding = resolver.resolve(&table, &fields)?;
     let output = Schema::numbered(fields, index);
-    Ok(Arc::new(TableScan::catalog(output, binding, table, index)))
+    Ok(Arc::new(TableScan::catalog(output, table, index)))
 }

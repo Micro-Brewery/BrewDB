@@ -50,12 +50,14 @@ impl Database {
     /// An empty database with the default catalog and schema, held in memory.
     #[must_use]
     pub fn new() -> Self {
+        crate::ensure_cask_store_registered();
         Self { engine: brew_engine::Database::new() }
     }
 
     /// An empty database held in memory, opened with these settings.
     #[must_use]
     pub fn with_config(config: Config) -> Self {
+        crate::ensure_cask_store_registered();
         Self { engine: brew_engine::Database::with_config(config) }
     }
 
@@ -156,6 +158,7 @@ impl Database {
     ///
     /// When the file exists and is not a native database this build can read.
     pub fn open(path: &str) -> Result<Self> {
+        crate::ensure_cask_store_registered();
         brew_engine::Database::open(path).map(|engine| Self { engine })
     }
 
@@ -165,6 +168,7 @@ impl Database {
     ///
     /// When the file exists and is not a native database this build can read.
     pub fn open_with(path: &str, config: Config) -> Result<Self> {
+        crate::ensure_cask_store_registered();
         brew_engine::Database::open_with(path, config).map(|engine| Self { engine })
     }
 
@@ -233,6 +237,42 @@ impl Database {
     /// A checkpoint that fails is tried again by the next commit.
     pub fn with_catalog_mut<T>(&self, write: impl FnOnce(&mut Catalog) -> T) -> T {
         self.engine.with_catalog_mut(write)
+    }
+
+    /// Registers a pluggable [`brew_storage::engine::StorageEngine`] factory on this database.
+    pub fn register_storage_engine(
+        &self,
+        engine: std::sync::Arc<dyn brew_storage::engine::StorageEngine>,
+    ) {
+        self.engine.register_storage_engine(engine);
+    }
+
+    /// Registers an external [`brew_storage::engine::TableStorage`] under `name`, creating matching
+    /// catalog metadata from `storage.schema()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a catalog error if the target catalog/schema does not exist or a table with the same
+    /// name already exists.
+    pub fn register_table_storage(
+        &self,
+        name: QualifiedName,
+        storage: std::sync::Arc<dyn brew_storage::engine::TableStorage>,
+    ) -> Result<()> {
+        self.engine.register_table_storage(name, storage)
+    }
+
+    /// Reads the [`brew_storage::engine::TableStorage`] backing `name` under the database read lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns a catalog error if `name` does not exist.
+    pub fn with_table_storage<T>(
+        &self,
+        name: &QualifiedName,
+        read: impl FnOnce(&dyn brew_storage::engine::TableStorage) -> T,
+    ) -> Result<T> {
+        self.engine.with_table_storage(name, read)
     }
 
     /// Defines a table.

@@ -29,7 +29,7 @@ use brew_vector::Chunk;
 
 use crate::Lease;
 use crate::Morsel;
-use crate::legacy::Sink;
+use crate::Sink;
 use crate::{Blocked, BufferId, Progress};
 
 /// The queue between the last operator and whoever is pulling.

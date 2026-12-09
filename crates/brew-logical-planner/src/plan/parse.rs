@@ -143,6 +143,38 @@ impl Reader<'_> {
         let plan = &mut self.plan;
         match keyword {
             "Dummy" => Ok(Built::leaf(Box::new(logical::Dummy) as Box<dyn crate::plan::LogicalOperator>)),
+            "Explain" => {
+                let index = read_table_index(c)?;
+                let mut analyze = false;
+                let mut statistics = false;
+                let mut codegen = false;
+                let mut postgres = None;
+                loop {
+                    if c.eat_word("analyze") {
+                        analyze = true;
+                    } else if c.eat_word("statistics") {
+                        statistics = true;
+                    } else if c.eat_word("codegen") {
+                        codegen = true;
+                    } else if c.eat_word("pg") {
+                        let pg = read_pg_explain_options(c)?;
+                        analyze = analyze || pg.analyze;
+                        postgres = Some(pg);
+                    } else {
+                        break;
+                    }
+                }
+                Ok(Built::unary(move |input| {
+                    Box::new(logical::Explain {
+                        input,
+                        index,
+                        analyze,
+                        statistics,
+                        codegen,
+                        postgres,
+                    }) as Box<dyn crate::plan::LogicalOperator>
+                }))
+            }
             "CrossProduct" => Ok(Built {
                 arity: 2,
                 assemble: Box::new(|left, right| {
@@ -565,6 +597,84 @@ fn read_cte_index(c: &mut Cursor<'_>) -> Result<u32> {
 fn read_table_index(c: &mut Cursor<'_>) -> Result<u32> {
     c.expect("#")?;
     read_number(c)
+}
+
+fn read_pg_explain_options(c: &mut Cursor<'_>) -> Result<crate::explain::Options> {
+    use crate::explain::{Format, Options, Serialize};
+    c.expect("(")?;
+    let mut opts = Options::default();
+    if !c.eat_space_then(")") {
+        loop {
+            if c.eat_word("format") {
+                c.expect("=")?;
+                if c.eat_word("text") {
+                    opts.format = Format::Text;
+                } else if c.eat_word("xml") {
+                    opts.format = Format::Xml;
+                } else if c.eat_word("json") {
+                    opts.format = Format::Json;
+                } else if c.eat_word("yaml") {
+                    opts.format = Format::Yaml;
+                } else {
+                    return Err(c.error("expected text, xml, json, or yaml"));
+                }
+            } else if c.eat_word("analyze") {
+                opts.analyze = read_optional_bool(c, true)?;
+            } else if c.eat_word("verbose") {
+                opts.verbose = read_optional_bool(c, true)?;
+            } else if c.eat_word("costs") {
+                opts.costs = read_optional_bool(c, true)?;
+            } else if c.eat_word("buffers") {
+                opts.buffers = read_optional_bool(c, true)?;
+            } else if c.eat_word("wal") {
+                opts.wal = read_optional_bool(c, true)?;
+            } else if c.eat_word("settings") {
+                opts.settings = read_optional_bool(c, true)?;
+            } else if c.eat_word("generic") {
+                opts.generic = read_optional_bool(c, true)?;
+            } else if c.eat_word("timing") {
+                opts.timing = read_optional_bool(c, true)?;
+            } else if c.eat_word("summary") {
+                opts.summary = read_optional_bool(c, true)?;
+            } else if c.eat_word("memory") {
+                opts.memory = read_optional_bool(c, true)?;
+            } else if c.eat_word("serialize") {
+                c.expect("=")?;
+                if c.eat_word("none") {
+                    opts.serialize = Serialize::None;
+                } else if c.eat_word("text") {
+                    opts.serialize = Serialize::Text;
+                } else if c.eat_word("binary") {
+                    opts.serialize = Serialize::Binary;
+                } else {
+                    return Err(c.error("expected none, text, or binary"));
+                }
+            } else if c.eat_word("io") {
+                opts.io = read_optional_bool(c, true)?;
+            } else {
+                return Err(c.error("expected a PostgreSQL explain option"));
+            }
+            if !c.eat_space_then(",") {
+                break;
+            }
+        }
+        c.expect(")")?;
+    }
+    Ok(opts)
+}
+
+fn read_optional_bool(c: &mut Cursor<'_>, default: bool) -> Result<bool> {
+    if c.eat_space_then("=") {
+        if c.eat_word("true") {
+            Ok(true)
+        } else if c.eat_word("false") {
+            Ok(false)
+        } else {
+            Err(c.error("expected true or false"))
+        }
+    } else {
+        Ok(default)
+    }
 }
 
 fn read_count(c: &mut Cursor<'_>) -> Result<u64> {
