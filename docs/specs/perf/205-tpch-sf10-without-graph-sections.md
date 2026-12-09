@@ -18,7 +18,7 @@ RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3 -C llvm-args=--x86-branches-withi
 
 Pipeline metrics (`--metrics`) and hardware sampling profiles (`perf.py record` on Q1, Q3, Q9, Q10, Q16, Q18, Q21 stored under `target/querybrew/tpch-sf10-no-graph/wave4-profiles/`) revealed five dominant bottlenecks that multiplied together at 40 threads:
 
-1. **Amdahl serialization in join build, sideways bitmap construction, and `Extents` / `Build` assembly**: On 40 cores, single-threaded work in `Probe::prepare_once` and `Keep::finalize` represented only 1–2% of total CPU samples in `perf` yet dominated 25–55% of wall time (`split.build_ns` and `pipeline.wall_ns - slowest_ns - finalize_ns`). Specifically:
+1. **Amdahl serialization in join build, sideways bitmap construction, and `Extents` / `Build` assembly**: On 40 cores, single-threaded work in `Probe::prepare_once` and `Keep::finalize` represented only 1-2% of total CPU samples in `perf` yet dominated 25-55% of wall time (`split.build_ns` and `pipeline.wall_ns - slowest_ns - finalize_ns`). Specifically:
    - `sideways::found_for` / `dense` built 7.5 MiB (`60M`-bit) orderkey bitmaps single-threadedly (`Q3`, `Q4`, `Q5`, `Q7`, `Q9`, `Q10`, `Q21`).
    - `Lookup::direct`, `Ranked`, `side::Build`, `Extents::new`, and `assemble::tiled`/`shared_views` pre-zeroed multi-megabyte buffers single-threadedly (`vec![0; N]`, hitting cached blocks in `heap.rs` with synchronous `memset(0)`), scheduled fine-grained per-chunk work through a `Mutex` in `in_parallel`, and rebuilt bitmaps that `own_sideways` had already materialized.
    - Multi-key equijoins like Q9 (`partsupp ⋈ lineitem` on `(partkey, suppkey)`) hashed into a wide generic `Table` rather than a compact packed-integer map.
@@ -36,7 +36,7 @@ Pipeline metrics (`--metrics`) and hardware sampling profiles (`perf.py record` 
 
 ## The change
 
-The optimizations were developed and verified incrementally across Waves 1–10 on branch `codex/optimize-tpch-sf10-no-graph-sections` (base `2499f89`):
+The optimizations were developed and verified incrementally across Waves 1-10 on branch `codex/optimize-tpch-sf10-no-graph-sections` (base `2499f89`):
 
 1. **Parallel, zero-memset join build and assembly** (`crates/brew-vector/src/assemble.rs`, `crates/brew-exec-vectorized/src/aggregate/pairs.rs`, `join/lookup.rs`, `join/side.rs`, `join/sideways.rs`, `join/join.rs`, `system/extents.rs`):
    - Coarsened `in_parallel` into `<= 4 * workers` contiguous slices and added `in_parallel_void` to eliminate per-item `Mutex` contention.
@@ -96,8 +96,8 @@ Candidate binary: `target/release/brew` (working tree on `codex/optimize-tpch-sf
 | 20.sql | 25.54 | 0.49 | 24.44 | 1.50 | 1.05x | 32.08 | 30.64 | 1.05x |
 | 21.sql | 163.32 | 3.71 | 80.12 | 1.28 | 2.04x | 43.52 | 44.21 | 0.98x |
 | 22.sql | 33.41 | 4.54 | 18.64 | 0.79 | 1.79x | 10.14 | 9.70 | 1.05x |
-| **SUM** | **1,168.00** | — | **578.32** | — | **2.02x** | **755.76** | **616.17** | **1.23x** |
-| **GEOMEAN** | **38.59** | — | **22.64** | — | **1.71x** | **26.55** | **22.69** | **1.17x** |
+| **SUM** | **1,168.00** | - | **578.32** | - | **2.02x** | **755.76** | **616.17** | **1.23x** |
+| **GEOMEAN** | **38.59** | - | **22.64** | - | **1.71x** | **26.55** | **22.69** | **1.17x** |
 
 All 22 TPC-H SF10 query answers match the baseline reference JSON outputs exactly (`eval_candidate.py`).
 
@@ -130,8 +130,8 @@ Artifacts: `target/querybrew/tpch-sf10-no-graph/final-clickbench-head-to-head/re
 ## Validation
 
 - **TPC-H SF10 correctness**: All 22 queries verified exact against baseline (`2499f89`) JSON outputs at 40 threads (`eval_candidate.py`).
-- **Crate tests (8 modified crates)**: `cargo test -p brew-vector -p brew-logical-planner -p brew-physical-planner -p brew-exec-compiled -p brew-exec-vectorized -p brew-engine -p brew -p brew-cli` with Linux x86-64 workflow `RUSTFLAGS` — **4,497 passed, 0 failed, 2 ignored** (`target/querybrew/tpch-sf10-no-graph/tests-modified.log`).
-- **MSRV (`1.88.0`)**: `cargo +1.88.0 check --all-targets` across all 8 modified crates with `-D warnings` — **passed** (`target/querybrew/tpch-sf10-no-graph/msrv-modified.log`).
-- **Compatibility corpus (`../brewdb-testing`)**: `cargo xtask conform` linking this checkout's `brew` and `brew-cli` — **7/7 passed** (`every_file_in_the_committed_corpus_passes`, `the_corpus_answers_the_same_with_every_optimizer_pass_turned_off`, `every_optimizer_pass_on_its_own_answers_the_corpus_the_same_way`, `the_shell_matches_the_library_on_single_connection_records`; `target/querybrew/tpch-sf10-no-graph/conform.log`).
+- **Crate tests (8 modified crates)**: `cargo test -p brew-vector -p brew-logical-planner -p brew-physical-planner -p brew-exec-compiled -p brew-exec-vectorized -p brew-engine -p brew -p brew-cli` with Linux x86-64 workflow `RUSTFLAGS`: **4,497 passed, 0 failed, 2 ignored** (`target/querybrew/tpch-sf10-no-graph/tests-modified.log`).
+- **MSRV (`1.88.0`)**: `cargo +1.88.0 check --all-targets` across all 8 modified crates with `-D warnings`: **passed** (`target/querybrew/tpch-sf10-no-graph/msrv-modified.log`).
+- **Compatibility corpus (`../brewdb-testing`)**: `cargo xtask conform` linking this checkout's `brew` and `brew-cli`: **7/7 passed** (`every_file_in_the_committed_corpus_passes`, `the_corpus_answers_the_same_with_every_optimizer_pass_turned_off`, `every_optimizer_pass_on_its_own_answers_the_corpus_the_same_way`, `the_shell_matches_the_library_on_single_connection_records`; `target/querybrew/tpch-sf10-no-graph/conform.log`).
 - **Pre-existing untouched-file gate blockers observed on `main` (`2499f89`)**: `cargo xtask ci --full` stops in `row loops` on 6 untouched files (`brew-formats/src/registry.rs`, `brew-functions/src/common/cast.rs`, `brew-functions/src/table_functions.rs`, `brew-functions/tests/table_function_registry.rs`, `brew-storage-native/src/engine.rs`); Rust 1.98.0 `clippy` / `doc` also flag pre-existing lints in untouched files (`brew-common/src/seam/mod.rs`, `brew-logical-planner/src/bind/*`), and `1.88.0` fails on untouched `brew-functions/tests/aggregate_contracts.rs`. Zero issues were reported in any file modified by this branch.
 
