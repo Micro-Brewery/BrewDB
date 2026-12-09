@@ -18,10 +18,12 @@ pub mod pgexplain;
 pub mod plan;
 pub mod planner;
 
+pub use bind::{BindContext, BindEnv, StatementBinder};
 pub use explain_format::{
     BrewExplainFormatter, ExplainColumns, ExplainFormatter, ExplainInput, ExplainOutput,
     ExplainRun, TableColumns,
 };
+pub use optimizer::pass::Context as OptimizeContext;
 pub use pgexplain::PgExplainFormatter;
 pub use plan::*;
 pub use planner::LogicalPlanner;

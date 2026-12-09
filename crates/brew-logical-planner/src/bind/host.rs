@@ -1,6 +1,7 @@
-//! Abstract binder host contract ([`BinderHost`]) and unified [`StatementBinder`] entry point.
+//! Abstract bind-time environment contract ([`BindContext`]), default borrowed implementation
+//! ([`BindEnv`]), and unified [`StatementBinder`] entry point.
 //!
-//! Decouples SQL binding from concrete database/engine structs by exposing every external
+//! Decouples SQL binding from concrete database/engine structs by exposing every read-only
 //! dependency of the binder layer — catalog, session, scalar/aggregate/window [`FunctionView`],
 //! [`TableFunctionView`], [`SqlDialect`], and [`ScopedStatementDispatcher`] — behind one cohesive
 //! trait boundary.
@@ -71,12 +72,12 @@ pub(crate) fn tokenize_sql(sql: &str) -> Result<Vec<LexToken>> {
     default_dialect().tokenize(sql)
 }
 
-/// Abstract host environment required by the binder layer.
+/// Read-only bind-time environment required by SQL name, type, and overload resolution.
 ///
 /// Implementations supply read-only snapshots of catalog metadata, function and table-function
 /// registries, active session settings, SQL dialect parsing, and statement dispatch without
 /// coupling the binder to engine internals.
-pub trait BinderHost: Debug + Send + Sync {
+pub trait BindContext: Debug + Send + Sync {
     /// Catalog snapshot used for table, view, schema, macro, type, and sequence resolution.
     fn catalog(&self) -> &Catalog;
 
@@ -123,10 +124,10 @@ pub trait BinderHost: Debug + Send + Sync {
     }
 }
 
-/// Zero-overhead borrowed [`BinderHost`] bundling a catalog, session, and optional registry,
+/// Zero-overhead borrowed [`BindContext`] bundling a catalog, session, and optional registry,
 /// dialect, or dispatcher overrides.
 #[derive(Debug)]
-pub struct DefaultBinderHost<'a> {
+pub struct BindEnv<'a> {
     catalog: &'a Catalog,
     session: &'a Session,
     functions: FunctionView,
@@ -138,9 +139,10 @@ pub struct DefaultBinderHost<'a> {
     outlined: bool,
 }
 
-impl<'a> DefaultBinderHost<'a> {
-    /// Creates a host backed by `catalog` and `session` with built-in table functions and an empty
-    /// exact-function view (call [`Self::with_functions`] to attach an instance's [`FunctionView`]).
+impl<'a> BindEnv<'a> {
+    /// Creates a bind environment backed by `catalog` and `session` with built-in table functions
+    /// and an empty exact-function view (call [`Self::with_functions`] to attach an instance's
+    /// [`FunctionView`]).
     #[must_use]
     pub fn new(catalog: &'a Catalog, session: &'a Session) -> Self {
         Self {
@@ -212,7 +214,7 @@ impl<'a> DefaultBinderHost<'a> {
     }
 }
 
-impl BinderHost for DefaultBinderHost<'_> {
+impl BindContext for BindEnv<'_> {
     fn catalog(&self) -> &Catalog {
         self.catalog
     }
@@ -259,26 +261,26 @@ impl BinderHost for DefaultBinderHost<'_> {
     }
 }
 
-/// Unified binder facade operating strictly against a [`BinderHost`].
+/// Unified binder facade operating strictly against a [`BindContext`].
 #[derive(Debug, Clone, Copy)]
 pub struct StatementBinder<'a> {
-    host: &'a dyn BinderHost,
+    context: &'a dyn BindContext,
 }
 
 impl<'a> StatementBinder<'a> {
-    /// Creates a statement binder over `host`.
+    /// Creates a statement binder over `context`.
     #[must_use]
-    pub fn new(host: &'a dyn BinderHost) -> Self {
-        Self { host }
+    pub fn new(context: &'a dyn BindContext) -> Self {
+        Self { context }
     }
 
-    /// Returns the underlying host environment.
+    /// Returns the underlying bind environment.
     #[must_use]
-    pub fn host(&self) -> &'a dyn BinderHost {
-        self.host
+    pub fn context(&self) -> &'a dyn BindContext {
+        self.context
     }
 
-    /// Binds one open [`SqlStatement`] through the host's statement dispatcher.
+    /// Binds one open [`SqlStatement`] through the context's statement dispatcher.
     ///
     /// # Errors
     ///
@@ -290,28 +292,28 @@ impl<'a> StatementBinder<'a> {
     ) -> Result<Bound> {
         let context = BindingContext::with_tables(
             parameters,
-            self.host.functions(),
-            self.host.table_functions(),
+            self.context.functions(),
+            self.context.table_functions(),
         )
-        .with_replacement_scans(self.host.replacement_scans())
-        .with_expr_dispatcher(self.host.expr_dispatcher());
+        .with_replacement_scans(self.context.replacement_scans())
+        .with_expr_dispatcher(self.context.expr_dispatcher());
         let mut req = BindRequest {
-            catalog: self.host.catalog(),
+            catalog: self.context.catalog(),
             parameters: &context,
-            session: self.host.session(),
-            outlined: self.host.outlined(),
+            session: self.context.session(),
+            outlined: self.context.outlined(),
         };
-        bind_statement_with_visitor(stmt, &mut req, Some(self.host.statement_dispatcher()))
+        bind_statement_with_visitor(stmt, &mut req, Some(self.context.statement_dispatcher()))
     }
 
-    /// Parses one SQL statement using the host's [`SqlDialect`] and binds it.
+    /// Parses one SQL statement using the context's [`SqlDialect`] and binds it.
     ///
     /// # Errors
     ///
     /// Returns a parse error if SQL parsing fails, a binder error if the script is empty, or
     /// `NotImplemented` if more than one statement is present.
     pub fn bind_sql(&self, sql: &str, parameters: &Parameters) -> Result<Bound> {
-        let parsed = self.host.dialect().parse_statements(sql, ParseMode::Strict)?;
+        let parsed = self.context.dialect().parse_statements(sql, ParseMode::Strict)?;
         match parsed.statements.as_slice() {
             [] => Err(Error::binder("no statement to bind")),
             [only] => self.bind_statement(only.as_ref(), parameters),
@@ -333,13 +335,14 @@ impl<'a> StatementBinder<'a> {
         };
         let context = BindingContext::with_tables(
             parameters,
-            self.host.functions(),
-            self.host.table_functions(),
+            self.context.functions(),
+            self.context.table_functions(),
         )
-        .with_replacement_scans(self.host.replacement_scans())
-        .with_expr_dispatcher(self.host.expr_dispatcher());
-        let mut binder = Binder::with_context(self.host.catalog(), &context, self.host.session());
-        binder.outlined = self.host.outlined();
+        .with_replacement_scans(self.context.replacement_scans())
+        .with_expr_dispatcher(self.context.expr_dispatcher());
+        let mut binder =
+            Binder::with_context(self.context.catalog(), &context, self.context.session());
+        binder.outlined = self.context.outlined();
         let (root, _) = binder.bind_query(ast, query)?;
         let mut plan = binder.into_plan();
         plan.set_root(root);

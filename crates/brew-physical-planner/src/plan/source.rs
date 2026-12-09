@@ -1,15 +1,12 @@
-//! Resolved source identities and pushed predicate descriptions.
+//! Table references and pushed predicate descriptions.
 
 use crate::InputBindings;
 use brew_common::bounds::{Bound, Op};
 use brew_expr::ExprRef;
 use brew_logical_planner::NodeRef;
 
-/// A source in one preparation context, not a durable table or global snapshot identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SourceId(pub usize);
-
-/// SQL spelling used by the temporary catalog resolver; R12 introduces source/snapshot identities.
+/// SQL three-part table reference retained on physical [`crate::TableScan`] operators until
+/// execution lowering resolves it via `brew_storage::TableResolver`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableReference {
     /// Database name.
@@ -18,15 +15,6 @@ pub struct TableReference {
     pub schema: String,
     /// Table name.
     pub table: String,
-}
-
-/// A source already resolved by the planning context, in output-column order.
-#[derive(Debug, Clone)]
-pub struct SourceBinding {
-    /// Context-local source handle, acquired once by the planner.
-    pub source: SourceId,
-    /// Stored column for each output, or None for the existing file-row-number pseudo-column.
-    pub columns: Vec<Option<usize>>,
 }
 
 /// A predicate applied by the chosen stored-table scan.

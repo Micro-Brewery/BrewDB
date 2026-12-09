@@ -3,9 +3,7 @@ use brew_expr::{ColumnBinding, ColumnExpr, ExprAccess, ExprArena, InputExpr};
 use std::sync::Arc;
 
 use crate::{InputBindings, Operator, Schema};
-use crate::{
-    PhysicalPlan, Project, SourceBinding, SourceId, TableReference, TableScan, TableScanSource,
-};
+use crate::{PhysicalPlan, Project, TableReference, TableScan};
 
 fn layout(bindings: &[ColumnBinding]) -> Schema {
     Schema::new(
@@ -59,7 +57,6 @@ fn a_layout_rewrite_must_update_its_executable_slots() {
         logical: 0,
         node: Arc::new(TableScan::catalog(
             layout(&[b, a]),
-            SourceBinding { source: SourceId(0), columns: vec![Some(1), Some(0)] },
             TableReference {
                 catalog: "memory".into(),
                 schema: "main".into(),
@@ -90,7 +87,6 @@ fn replacing_a_scan_layout_rebinds_downstream_projection_slots() {
     let expr = arena.add_expression(ColumnExpr::new(a), LogicalType::Integer);
     let scan = TableScan::catalog(
         layout(&[a, b]),
-        SourceBinding { source: SourceId(0), columns: vec![Some(0), Some(1)] },
         TableReference {
             catalog: "memory".into(),
             schema: "main".into(),
@@ -118,9 +114,6 @@ fn replacing_a_scan_layout_rebinds_downstream_projection_slots() {
             if let Some(scan) = node.downcast_ref::<TableScan>() {
                 let mut scan = scan.clone();
                 scan.output = layout(&[b, a]);
-                if let TableScanSource::Catalog { binding, .. } = &mut scan.source {
-                    binding.columns = vec![Some(1), Some(0)];
-                }
                 Ok(Arc::new(scan))
             } else {
                 node.with_new_expressions(node.expressions(), context)
@@ -148,7 +141,6 @@ fn forward_inputs_and_unreachable_operators_are_rejected() {
     let output = layout(&[column]);
     let scan = TableScan::catalog(
         output.clone(),
-        SourceBinding { source: SourceId(0), columns: vec![Some(0)] },
         TableReference {
             catalog: "memory".into(),
             schema: "main".into(),

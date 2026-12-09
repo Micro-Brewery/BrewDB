@@ -6,21 +6,22 @@
 use super::*;
 use brew_physical_planner::TableScan;
 use brew_physical_planner::{Operator, OperatorStates};
-use brew_storage::engine::TableStorage;
 
 pub(super) fn try_prepare<'a>(
     building: &mut Building<'a, '_>,
     operator: &Operator,
-    tables: &[&'a dyn TableStorage],
     counters: Option<Arc<Counters>>,
 ) -> Result<Option<OperatorStates<'a>>> {
     let erased: Arc<dyn std::any::Any + Send + Sync> = operator.node.clone();
     let Ok(scan) = erased.downcast::<TableScan>() else {
         return Ok(None);
     };
-    let Some((binding, _)) = scan.catalog_source() else {
+    let Some(table_ref) = scan.catalog_source() else {
         return Ok(None);
     };
+    let table =
+        building.catalog.resolve_table(&table_ref.catalog, &table_ref.schema, &table_ref.table)?;
+    let columns = crate::scan::source::scan_columns(table, scan.output.fields())?;
     #[cfg(test)]
     pipeline_builder::record_cursor_open();
     for aside in &building.above {
@@ -55,14 +56,11 @@ pub(super) fn try_prepare<'a>(
         also: std::mem::take(&mut building.above),
         cutoff: building.cutoff.take(),
     };
-    let table = tables.get(binding.source.0).copied().ok_or_else(|| {
-        Error::internal("physical scan source is absent from its preparation context")
-    })?;
     let cursor = NativeScanCursor::physical(
         building.plan,
         table,
         scan.index,
-        binding.columns.clone(),
+        columns,
         &scan.output,
         filters,
         building.seams,

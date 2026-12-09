@@ -52,6 +52,7 @@ pub mod zones;
 
 pub use count::{Counting, Counts, Partial};
 pub use deletes::{DeleteVector, Refusal, Write};
+pub use engine::TableResolver;
 pub use freezer::{Encoder, Freezer, Pass};
 pub use gone::Gone;
 pub use grams::Grams;

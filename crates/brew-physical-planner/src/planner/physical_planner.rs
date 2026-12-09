@@ -10,7 +10,7 @@
 use std::fmt::Debug;
 use std::sync::{Arc, OnceLock};
 
-use brew_common::{Error, Field, Result};
+use brew_common::{Error, Result};
 use brew_logical_planner as logical;
 use brew_logical_planner::{LogicalOperator, LogicalOperatorVisitor, NodeRef, Plan};
 
@@ -30,21 +30,7 @@ use super::plan_sort::{plan_sort, plan_top_n};
 use super::plan_table_function::{plan_lateral_function, plan_table_function};
 use super::plan_values::plan_values;
 use super::plan_window::plan_window;
-use crate::{
-    Boundedness, Operator, PhysicalOperator, PhysicalPlan, Properties, SourceBinding,
-    TableReference,
-};
-
-/// Resolves a table reference and projected fields to a backend-defined source binding.
-///
-/// Planning resolves sources only after the whole requested subtree has been admitted.
-pub trait SourceResolver {
-    /// Resolve `name` and `fields` to an opaque source handle and projected column indices.
-    ///
-    /// # Errors
-    /// If the table or any projected column is absent or invalid.
-    fn resolve(&mut self, name: &TableReference, fields: &[Field]) -> Result<SourceBinding>;
-}
+use crate::{Boundedness, Operator, PhysicalOperator, PhysicalPlan, Properties};
 
 /// Pluggable rule converting a matching logical node into a [`PhysicalOperator`].
 ///
@@ -68,7 +54,6 @@ pub trait PhysicalPlannerRule: Debug + Send + Sync {
         node: NodeRef,
         inputs: &[usize],
         operators: &mut Vec<Operator>,
-        resolver: &mut dyn SourceResolver,
     ) -> Result<Arc<dyn PhysicalOperator>>;
 }
 
@@ -120,12 +105,7 @@ impl PhysicalPlanner {
     /// # Errors
     /// If logical expression validation fails, any node is unmapped (checked before any source is
     /// resolved), source resolution fails, or physical plan validation fails.
-    pub fn plan(
-        &self,
-        plan: &Plan,
-        root: NodeRef,
-        resolver: &mut dyn SourceResolver,
-    ) -> Result<PhysicalPlan> {
+    pub fn plan(&self, plan: &Plan, root: NodeRef) -> Result<PhysicalPlan> {
         plan.validate_logical_expressions()?;
         let mut post_order = Vec::new();
         self.admit_subtree(plan, root, &mut post_order)?;
@@ -141,9 +121,9 @@ impl PhysicalPlanner {
             let inputs: Vec<usize> = child_stack.drain(split..).collect();
             let node = match dispatch {
                 Dispatch::ExtensionRule(rule_index) => self.extension_rules[rule_index]
-                    .plan_node(plan, logical_ref, &inputs, &mut operators, resolver)?,
+                    .plan_node(plan, logical_ref, &inputs, &mut operators)?,
                 Dispatch::BuiltinVisitor => {
-                    plan_builtin_with_visitor(plan, logical_ref, &inputs, &mut operators, resolver)?
+                    plan_builtin_with_visitor(plan, logical_ref, &inputs, &mut operators)?
                 }
             };
             let id = operators.len();
@@ -280,20 +260,18 @@ fn plan_builtin_with_visitor(
     reference: NodeRef,
     inputs: &[usize],
     operators: &mut [Operator],
-    resolver: &mut dyn SourceResolver,
 ) -> Result<Arc<dyn PhysicalOperator>> {
     struct PhysicalPlanVisitor<'a> {
         plan: &'a Plan,
         reference: NodeRef,
         inputs: &'a [usize],
         operators: &'a mut [Operator],
-        resolver: &'a mut dyn SourceResolver,
         out: Option<Result<Arc<dyn PhysicalOperator>>>,
     }
 
     impl LogicalOperatorVisitor for PhysicalPlanVisitor<'_> {
         fn visit_get(&mut self, op: &logical::Get) {
-            self.out = Some(plan_get(self.plan, op, self.resolver));
+            self.out = Some(plan_get(self.plan, op));
         }
         fn visit_filter(&mut self, op: &logical::Filter) {
             self.out = Some(plan_filter(self.plan, self.reference, op, self.inputs, self.operators));
@@ -381,7 +359,7 @@ fn plan_builtin_with_visitor(
         }
     }
 
-    let mut visitor = PhysicalPlanVisitor { plan, reference, inputs, operators, resolver, out: None };
+    let mut visitor = PhysicalPlanVisitor { plan, reference, inputs, operators, out: None };
     plan.node(reference).accept(&mut visitor);
     visitor.out.expect("LogicalOperatorVisitor sets out")
 }
@@ -395,14 +373,9 @@ fn default_physical_planner() -> &'static PhysicalPlanner {
 /// [`PhysicalPlanner`].
 ///
 /// # Errors
-/// If any node has no registered rule, or if source resolution, input binding or output layout
-/// verification fails.
-pub fn plan_physical(
-    plan: &Plan,
-    root: NodeRef,
-    resolver: &mut impl SourceResolver,
-) -> Result<PhysicalPlan> {
-    default_physical_planner().plan(plan, root, resolver)
+/// If any node has no registered rule, or if input binding or output layout verification fails.
+pub fn plan_physical(plan: &Plan, root: NodeRef) -> Result<PhysicalPlan> {
+    default_physical_planner().plan(plan, root)
 }
 
 pub(super) fn combine_properties(left: Properties, right: Properties) -> Properties {

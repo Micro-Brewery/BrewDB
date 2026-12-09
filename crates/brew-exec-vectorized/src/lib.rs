@@ -27,9 +27,10 @@ mod tests;
 
 pub use brew_physical_planner::{Prepared, Scratch, evaluate, evaluate_all, written};
 pub use build::{
-    ExplainHost, ExplainRequest, Handoff, TableResolver, TopCut, build, build_cut_into,
-    build_execution, build_handed_into, build_measured, build_measured_into, build_pruned_into,
-    build_with, physical_explain, sibling_reads, summarized, walks_siblings,
+    BuildContext, ExplainHost, ExplainRequest, Handoff, TableResolver, TopCut, build,
+    build_cut_into, build_execution, build_handed_into, build_measured, build_measured_into,
+    build_pruned_into, build_with, build_with_context, physical_explain, sibling_reads, summarized,
+    walks_siblings,
 };
 pub use lowerer::{LoweredStage, ScanLowerer, VectorizedLowerer, VectorizedOperatorLowerer};
 pub use query::Query;

@@ -2,26 +2,10 @@
 //! `brew_physical_planner`.
 
 use super::*;
-use brew_common::Field;
 use brew_physical_planner::{
     ExecutionCapabilities, OperatorStates, PhysicalOperator, PhysicalOperatorVisitor, PhysicalPlan,
-    PrepareContext, SourceBinding, SourceId, SourceResolver, TableReference,
+    PrepareContext,
 };
-use brew_storage::engine::TableStorage;
-
-struct CatalogSources<'a, 'b> {
-    catalog: &'b dyn TableResolver<'a>,
-    tables: Vec<&'a dyn TableStorage>,
-}
-impl<'a> SourceResolver for CatalogSources<'a, '_> {
-    fn resolve(&mut self, name: &TableReference, fields: &[Field]) -> Result<SourceBinding> {
-        let table = self.catalog.resolve_table(&name.catalog, &name.schema, &name.table)?;
-        let columns = crate::scan::source::scan_columns(table, fields)?;
-        let source = SourceId(self.tables.len());
-        self.tables.push(table);
-        Ok(SourceBinding { source, columns })
-    }
-}
 
 impl<'a> Building<'a, '_> {
     pub(super) fn prepare_root(&mut self, reference: NodeRef) -> Result<Segment<'a>> {
@@ -45,9 +29,8 @@ impl<'a> Building<'a, '_> {
     }
 
     pub(super) fn prepare_physical(&mut self, reference: NodeRef) -> Result<Segment<'a>> {
-        let mut sources = CatalogSources { catalog: self.catalog, tables: Vec::new() };
-        let physical = brew_physical_planner::plan_physical(self.plan, reference, &mut sources)?;
-        let segment = self.prepare_plan(&physical, &sources)?;
+        let physical = brew_physical_planner::plan_physical(self.plan, reference)?;
+        let segment = self.prepare_plan(&physical)?;
         #[cfg(test)]
         tests::record_prepared_plan(reference);
         Ok(segment)
@@ -56,7 +39,6 @@ impl<'a> Building<'a, '_> {
     fn prepare_plan(
         &mut self,
         physical: &PhysicalPlan,
-        sources: &CatalogSources<'a, '_>,
     ) -> Result<Segment<'a>> {
         // Admit the complete graph before a cursor opens or any execution program is prepared.
         let mut consumers = vec![0_usize; physical.operators().len()];
@@ -95,7 +77,7 @@ impl<'a> Building<'a, '_> {
             .len()
             .checked_sub(1)
             .ok_or_else(|| Error::internal("physical plan produced no root"))?;
-        let segment = self.lower_physical_node(physical, root_idx, sources)?;
+        let segment = self.lower_physical_node(physical, root_idx)?;
         self.pruning.clear();
         self.needles.clear();
         self.pushing = None;
@@ -106,7 +88,6 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        sources: &CatalogSources<'a, '_>,
     ) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
@@ -133,18 +114,17 @@ impl<'a> Building<'a, '_> {
             self.cutoff = None;
         }
 
-        struct LowerVisitor<'b, 'a, 's, 'c> {
+        struct LowerVisitor<'b, 'a, 's> {
             builder: &'b mut Building<'a, 's>,
             physical: &'b PhysicalPlan,
             at: usize,
-            sources: &'b CatalogSources<'a, 'c>,
             reference: NodeRef,
             id: u32,
             pipeline: u32,
             out: Option<Result<Segment<'a>>>,
         }
 
-        impl<'a> PhysicalOperatorVisitor for LowerVisitor<'_, 'a, '_, '_> {
+        impl<'a> PhysicalOperatorVisitor for LowerVisitor<'_, 'a, '_> {
             fn visit_dummy(&mut self, _: &brew_physical_planner::Dummy) {
                 let dummy = Dummy::new();
                 let schema = dummy.schema().clone();
@@ -155,9 +135,9 @@ impl<'a> Building<'a, '_> {
 
             fn visit_explain(&mut self, explain_op: &brew_physical_planner::Explain) {
                 self.out = Some((|| {
-                    let host = self.builder.catalog.explain_host().ok_or_else(|| {
+                    let host = self.builder.explain.clone().ok_or_else(|| {
                         Error::not_implemented(
-                            "Explain operator requires an ExplainHost on TableResolver",
+                            "Explain operator requires an ExplainHost on BuildContext",
                         )
                     })?;
                     let physical_plan = (!explain_op.analyze
@@ -210,7 +190,6 @@ impl<'a> Building<'a, '_> {
                 self.out = Some(self.builder.lower_physical_lateral_function(
                     self.physical,
                     self.at,
-                    self.sources,
                     lat_op,
                 ));
             }
@@ -218,7 +197,7 @@ impl<'a> Building<'a, '_> {
             fn visit_fetch(&mut self, fetch_op: &brew_physical_planner::Fetch) {
                 self.out = Some((|| {
                     let below =
-                        self.builder.lower_physical_node(self.physical, fetch_op.input, self.sources)?;
+                        self.builder.lower_physical_node(self.physical, fetch_op.input)?;
                     let counters =
                         self.builder.watch(self.reference, self.id, self.pipeline, "Fetch", None);
                     let fetch = Fetch::new(
@@ -239,7 +218,7 @@ impl<'a> Building<'a, '_> {
             fn visit_table_fetch(&mut self, tf_op: &brew_physical_planner::TableFetch) {
                 self.out = Some((|| {
                     let below =
-                        self.builder.lower_physical_node(self.physical, tf_op.input, self.sources)?;
+                        self.builder.lower_physical_node(self.physical, tf_op.input)?;
                     let plan = self.builder.plan;
                     let counters = self.builder.watch(
                         self.reference,
@@ -271,7 +250,6 @@ impl<'a> Building<'a, '_> {
                     self.out = Some(self.builder.lower_executable_operator(
                         self.physical,
                         self.at,
-                        self.sources,
                     ));
                     return;
                 }
@@ -302,7 +280,6 @@ impl<'a> Building<'a, '_> {
                         self.builder.lower_physical_aggregate(
                             self.physical,
                             input_idx,
-                            self.sources,
                             AggregateBound {
                                 max_groups: None,
                                 top_counts: None,
@@ -322,7 +299,6 @@ impl<'a> Building<'a, '_> {
                         self.builder.lower_physical_aggregate(
                             self.physical,
                             input_idx,
-                            self.sources,
                             AggregateBound {
                                 max_groups: None,
                                 top_counts: None,
@@ -331,7 +307,7 @@ impl<'a> Building<'a, '_> {
                             },
                         )?
                     } else {
-                        self.builder.lower_physical_node(self.physical, input_idx, self.sources)?
+                        self.builder.lower_physical_node(self.physical, input_idx)?
                     };
                     self.builder.pruning.clear();
                     self.builder.needles.clear();
@@ -373,7 +349,6 @@ impl<'a> Building<'a, '_> {
                 self.out = Some(self.builder.lower_physical_aggregate(
                     self.physical,
                     self.at,
-                    self.sources,
                     AggregateBound {
                         max_groups: None,
                         top_counts,
@@ -401,7 +376,6 @@ impl<'a> Building<'a, '_> {
                         self.builder.lower_physical_aggregate(
                             self.physical,
                             limit_op.input,
-                            self.sources,
                             AggregateBound {
                                 max_groups: Some(max_groups),
                                 top_counts: None,
@@ -410,7 +384,7 @@ impl<'a> Building<'a, '_> {
                             },
                         )?
                     } else {
-                        self.builder.lower_physical_node(self.physical, limit_op.input, self.sources)?
+                        self.builder.lower_physical_node(self.physical, limit_op.input)?
                     };
                     let schema = below.schema.clone();
                     let limit = Limit::new(
@@ -428,7 +402,7 @@ impl<'a> Building<'a, '_> {
                 self.out = Some((|| {
                     let plan = self.builder.plan;
                     let below =
-                        self.builder.lower_physical_node(self.physical, ties_op.input, self.sources)?;
+                        self.builder.lower_physical_node(self.physical, ties_op.input)?;
                     let schema = below.schema.clone();
                     let exprs: Vec<ExprRef> =
                         plan.sort_key_list(ties_op.keys).iter().map(|key| key.expr).collect();
@@ -448,7 +422,7 @@ impl<'a> Building<'a, '_> {
                 self.out = Some((|| {
                     let plan = self.builder.plan;
                     let below =
-                        self.builder.lower_physical_node(self.physical, pct_op.input, self.sources)?;
+                        self.builder.lower_physical_node(self.physical, pct_op.input)?;
                     let schema = below.schema.clone();
                     let (limit, out) = LimitPercent::new(
                         portion(plan, pct_op.percent, &schema)?,
@@ -476,7 +450,7 @@ impl<'a> Building<'a, '_> {
             fn visit_sort(&mut self, sort_op: &brew_physical_planner::Sort) {
                 self.out = Some((|| {
                     let below =
-                        self.builder.lower_physical_node(self.physical, sort_op.input, self.sources)?;
+                        self.builder.lower_physical_node(self.physical, sort_op.input)?;
                     let schema = below.schema.clone();
                     let (sort, out) = Sort::new(
                         self.builder.plan,
@@ -512,7 +486,7 @@ impl<'a> Building<'a, '_> {
                     let cutoff = Cutoff::new();
                     self.builder.cutoff = Some(Arc::clone(&cutoff));
                     let below =
-                        self.builder.lower_physical_node(self.physical, top_op.input, self.sources)?;
+                        self.builder.lower_physical_node(self.physical, top_op.input)?;
                     self.builder.cutoff = None;
                     let _ = cutoff::arm(&cutoff, plan, input_logical, top_op.keys);
                     let schema = below.schema.clone();
@@ -542,7 +516,6 @@ impl<'a> Building<'a, '_> {
                     let below = self.builder.lower_physical_node(
                         self.physical,
                         distinct_op.input,
-                        self.sources,
                     )?;
                     let schema = below.schema.clone();
                     let (distinct, out) = Distinct::new(
@@ -572,14 +545,13 @@ impl<'a> Building<'a, '_> {
                 self.out = Some(self.builder.lower_physical_link_join(
                     self.physical,
                     self.at,
-                    self.sources,
                     link_op,
                 ));
             }
 
             fn visit_join(&mut self, _: &brew_physical_planner::Join) {
                 self.out =
-                    Some(self.builder.lower_physical_join(self.physical, self.at, self.sources));
+                    Some(self.builder.lower_physical_join(self.physical, self.at));
             }
 
             fn visit_cross_product(&mut self, cross_op: &brew_physical_planner::CrossProduct) {
@@ -590,7 +562,6 @@ impl<'a> Building<'a, '_> {
                     let right = self.builder.lower_physical_node(
                         self.physical,
                         cross_op.inputs[1],
-                        self.sources,
                     )?;
                     let right_schema = right.schema.clone();
                     let (keep, kept) = Keep::new(self.builder.memory);
@@ -599,7 +570,6 @@ impl<'a> Building<'a, '_> {
                     let mut left = self.builder.lower_physical_node(
                         self.physical,
                         cross_op.inputs[0],
-                        self.sources,
                     )?;
                     let cross = CrossProduct::new(&left.schema, &right_schema, kept);
                     let schema = cross.schema().clone();
@@ -623,7 +593,6 @@ impl<'a> Building<'a, '_> {
                     let right = self.builder.lower_physical_node(
                         self.physical,
                         setop_op.inputs[1],
-                        self.sources,
                     )?;
                     let (gather, gathered) = Gather::new(self.builder.memory);
                     let kept =
@@ -632,7 +601,6 @@ impl<'a> Building<'a, '_> {
                     let mut left = self.builder.lower_physical_node(
                         self.physical,
                         setop_op.inputs[0],
-                        self.sources,
                     )?;
                     let (setop, out) = SetOp::new(
                         &left.schema,
@@ -665,7 +633,7 @@ impl<'a> Building<'a, '_> {
             fn visit_window(&mut self, win_op: &brew_physical_planner::Window) {
                 self.out = Some((|| {
                     let below =
-                        self.builder.lower_physical_node(self.physical, win_op.input, self.sources)?;
+                        self.builder.lower_physical_node(self.physical, win_op.input)?;
                     let written = Written {
                         index: win_op.index,
                         partition: win_op.partition,
@@ -699,7 +667,6 @@ impl<'a> Building<'a, '_> {
                     let held = self.builder.lower_physical_node(
                         self.physical,
                         mat_op.inputs[0],
-                        self.sources,
                     )?;
                     let (keep, chunks) = Keep::new(self.builder.memory);
                     let counters = self.builder.watch(
@@ -718,7 +685,6 @@ impl<'a> Building<'a, '_> {
                     let segment = self.builder.lower_physical_node(
                         self.physical,
                         mat_op.inputs[1],
-                        self.sources,
                     );
                     self.builder.held.pop();
                     segment
@@ -729,7 +695,6 @@ impl<'a> Building<'a, '_> {
                 self.out = Some(self.builder.lower_physical_recursive_cte(
                     self.physical,
                     self.at,
-                    self.sources,
                     rec_op,
                 ));
             }
@@ -769,7 +734,6 @@ impl<'a> Building<'a, '_> {
                 self.out = Some(self.builder.lower_executable_operator(
                     self.physical,
                     self.at,
-                    self.sources,
                 ));
             }
 
@@ -777,7 +741,6 @@ impl<'a> Building<'a, '_> {
                 self.out = Some(self.builder.lower_executable_operator(
                     self.physical,
                     self.at,
-                    self.sources,
                 ));
             }
 
@@ -785,13 +748,12 @@ impl<'a> Building<'a, '_> {
                 self.out = Some(self.builder.lower_executable_operator(
                     self.physical,
                     self.at,
-                    self.sources,
                 ));
             }
         }
 
         let mut visitor =
-            LowerVisitor { builder: self, physical, at, sources, reference, id, pipeline, out: None };
+            LowerVisitor { builder: self, physical, at, reference, id, pipeline, out: None };
         operator.node.accept(&mut visitor);
         visitor.out.expect("PhysicalOperatorVisitor sets out")
     }
@@ -800,7 +762,6 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        sources: &CatalogSources<'a, '_>,
     ) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
@@ -810,7 +771,7 @@ impl<'a> Building<'a, '_> {
         let kind = operator.node.execution_capabilities()?;
         let below = match operator.node.inputs() {
             [] => None,
-            [child] => Some(self.lower_physical_node(physical, *child, sources)?),
+            [child] => Some(self.lower_physical_node(physical, *child)?),
             _ => {
                 return Err(Error::internal(
                     "physical execution role has incompatible input arity",
@@ -840,7 +801,7 @@ impl<'a> Building<'a, '_> {
             session: self.session,
             marking: self.marking == Some(reference),
         };
-        let role = match native_scan::try_prepare(self, operator, &sources.tables, counters.clone())?
+        let role = match native_scan::try_prepare(self, operator, counters.clone())?
         {
             Some(state) => state,
             None => operator.node.clone().create_state(&context)?,
@@ -879,14 +840,13 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        sources: &CatalogSources<'a, '_>,
         lat_op: &brew_physical_planner::LateralFunction,
     ) -> Result<Segment<'a>> {
         let reference = physical.operators()[at].logical;
         let id = self.shape.operator(reference);
         let pipeline = self.shape.pipeline(reference);
         let plan = self.plan;
-        let below = self.lower_physical_node(physical, lat_op.input, sources)?;
+        let below = self.lower_physical_node(physical, lat_op.input)?;
         let name = plan.string(lat_op.function);
         if TableFunction::lookup(name) == Some(TableFunction::Unnest) {
             let unnest = LateralUnnest::new(
@@ -942,7 +902,6 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        sources: &CatalogSources<'a, '_>,
         link_op: &brew_physical_planner::LinkJoin,
     ) -> Result<Segment<'a>> {
         let reference = physical.operators()[at].logical;
@@ -953,7 +912,7 @@ impl<'a> Building<'a, '_> {
         let parent_logical = physical.operators()[link_op.inputs[1]].logical;
         let found =
             self.linked(reference, child_logical, parent_logical, link_op.conditions, link_op.keyed)?;
-        let below = self.lower_physical_node(physical, link_op.inputs[0], sources)?;
+        let below = self.lower_physical_node(physical, link_op.inputs[0])?;
         let child_types = below.schema.types();
         let parent_types = found.parent_schema.types();
         let keys: Vec<(usize, usize)> = found
@@ -990,7 +949,6 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        sources: &CatalogSources<'a, '_>,
     ) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
@@ -1021,7 +979,7 @@ impl<'a> Building<'a, '_> {
                     && first.fuses_with(plan, &found)
                 {
                     let below =
-                        self.lower_physical_node(physical, inner_join.inputs[0], sources)?;
+                        self.lower_physical_node(physical, inner_join.inputs[0])?;
                     let operator =
                         Siblings::new(plan, first, &below.schema, self.seams, self.cancel.clone())?
                             .also(plan, found, &below.schema)?
@@ -1031,7 +989,7 @@ impl<'a> Building<'a, '_> {
                     return Ok(below.then(Arc::new(Watched::new(operator, counters)), schema));
                 }
             }
-            let below = self.lower_physical_node(physical, left_idx, sources)?;
+            let below = self.lower_physical_node(physical, left_idx)?;
             let operator =
                 Siblings::new(plan, found, &below.schema, self.seams, self.cancel.clone())?
                     .in_session(self.session);
@@ -1060,7 +1018,7 @@ impl<'a> Building<'a, '_> {
         let gathering = self.shape.pipeline(held_logical);
         let parent = held_logical;
         let above = std::mem::take(&mut self.above);
-        let held = self.lower_physical_node(physical, held_idx, sources)?;
+        let held = self.lower_physical_node(physical, held_idx)?;
         self.above = above;
         let held_schema = held.schema.clone();
         let sideways = Sideways::new();
@@ -1070,7 +1028,7 @@ impl<'a> Building<'a, '_> {
         self.close(held, gathering, Arc::new(Watched::new(gather, watched)));
         self.sideways = Some(Arc::clone(&sideways));
         let from = self.armed.len();
-        let mut left = self.lower_physical_node(physical, driving_idx, sources)?;
+        let mut left = self.lower_physical_node(physical, driving_idx)?;
         self.sideways = None;
         self.above.clear();
         let below: Vec<Arc<Sideways<'a>>> = self.armed[from..].to_vec();
@@ -1180,7 +1138,6 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        sources: &CatalogSources<'a, '_>,
         bound: AggregateBound,
     ) -> Result<Segment<'a>> {
         self.sideways = None;
@@ -1228,7 +1185,7 @@ impl<'a> Building<'a, '_> {
             return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
         }
         self.marking = marks_through(self.plan, input, groups, aggregates).then_some(input);
-        let below = self.lower_physical_node(physical, agg_op.input, sources);
+        let below = self.lower_physical_node(physical, agg_op.input);
         self.marking = None;
         let below = below?;
         let (aggregate, out) =
@@ -1374,7 +1331,6 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        sources: &CatalogSources<'a, '_>,
         rec_op: &brew_physical_planner::RecursiveCte,
     ) -> Result<Segment<'a>> {
         let reference = physical.operators()[at].logical;
@@ -1382,7 +1338,7 @@ impl<'a> Building<'a, '_> {
         let pipeline = self.shape.pipeline(reference);
         let plan = self.plan;
         let recursive = physical.operators()[rec_op.inputs[1]].logical;
-        let mut below = self.lower_physical_node(physical, rec_op.inputs[0], sources)?;
+        let mut below = self.lower_physical_node(physical, rec_op.inputs[0])?;
         below.after.extend(self.held.iter().filter_map(|held| held.filling));
         let schema = Schema::numbered(plan.field_list(rec_op.columns).to_vec(), rec_op.index);
         let recurring = reads_cte(plan, recursive, rec_op.recurring).then_some(rec_op.recurring);
@@ -1613,10 +1569,9 @@ pub(super) fn record_cursor_open() {
 /// # Errors
 /// If a source, operator, or executable input layout is invalid; no execution or backend
 /// preparation occurs.
-pub fn explain(plan: &Plan, catalog: &dyn TableResolver<'_>) -> Result<String> {
+pub fn explain(plan: &Plan, _catalog: &dyn TableResolver<'_>) -> Result<String> {
     plan.validate_logical_expressions()?;
-    let mut sources = CatalogSources { catalog, tables: Vec::new() };
-    let physical = brew_physical_planner::plan_physical(plan, plan.root(), &mut sources)?;
+    let physical = brew_physical_planner::plan_physical(plan, plan.root())?;
     let mut out = String::from("Vectorized physical plans\n");
     out.push_str(&physical.explain());
     Ok(out)
@@ -1823,9 +1778,8 @@ mod tests {
             .rows_mut()
             .append_rows(&[vec![Value::Integer(7)], vec![Value::Integer(9)]])?;
         let resolver = TestCatalog(&catalog);
-        let mut sources = CatalogSources { catalog: &resolver, tables: vec![] };
         let input = plan.node(plan.root()).inputs().next().expect("limit input");
-        let scan = brew_physical_planner::plan_physical(&plan, input, &mut sources)?;
+        let scan = brew_physical_planner::plan_physical(&plan, input)?;
         let mut operators = scan.operators().to_vec();
         let output = operators[0].output().clone();
         let provided = operators[0].node.properties();
@@ -1838,13 +1792,12 @@ mod tests {
         let physical = physical.rewrite(&plan, &mut |node, context| {
             node.with_new_expressions(node.expressions(), context)
         })?;
-        run_reused_plan(&plan, &resolver, &sources, &physical, concurrent)
+        run_reused_plan(&plan, &resolver, &physical, concurrent)
     }
 
     fn run_reused_plan<'a>(
         plan: &'a Plan,
         catalog: &dyn TableResolver<'a>,
-        sources: &CatalogSources<'a, '_>,
         physical: &PhysicalPlan,
         concurrent: bool,
     ) -> Result<Vec<Vec<Value>>> {
@@ -1862,6 +1815,7 @@ mod tests {
                 seams: &seams,
                 session: &session,
                 report: &report,
+                explain: None,
                 shape: Shape::under(plan, plan.root()),
                 done: vec![],
                 reads: false,
@@ -1878,7 +1832,7 @@ mod tests {
                 pruning_only: None,
                 held: vec![],
             };
-            let segment = building.prepare_plan(physical, sources)?;
+            let segment = building.prepare_plan(physical)?;
             // Each binding holds the exact same Arc as the reusable plan. A config-to-operator
             // conversion (even one returning identical rows) would leave these counts at one.
             for operator in physical.operators() {
@@ -1949,8 +1903,7 @@ mod tests {
             .append_rows(&[vec![Value::Integer(7)], vec![Value::Integer(9)]])
             .expect("rows");
         let resolver = TestCatalog(&catalog);
-        let mut sources = CatalogSources { catalog: &resolver, tables: vec![] };
-        let physical = brew_physical_planner::plan_physical(&plan, plan.root(), &mut sources)
+        let physical = brew_physical_planner::plan_physical(&plan, plan.root())
             .expect("physical plan");
         assert_eq!(physical.operators().len(), 3);
         assert_eq!(
@@ -1959,7 +1912,7 @@ mod tests {
         );
         for concurrent in [false, true] {
             assert_eq!(
-                run_reused_plan(&plan, &resolver, &sources, &physical, concurrent)
+                run_reused_plan(&plan, &resolver, &physical, concurrent)
                     .expect("execution"),
                 vec![vec![Value::Integer(10)], vec![Value::Integer(10)]]
             );

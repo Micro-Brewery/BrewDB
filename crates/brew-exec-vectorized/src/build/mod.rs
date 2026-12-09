@@ -51,7 +51,7 @@ use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
 use brew_storage::engine::TableStorage;
-use brew_storage::{CodedRows, Parent, Rows, SystemTableContext, SystemTableProvider};
+use brew_storage::{CodedRows, Parent, Rows, SystemTableContext};
 use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result, Rule, Session, Value};
 use brew_pipeline::{BufferId, PipelineId};
 use brew_pipeline::{GlobalOperatorState, GlobalSinkState, GlobalSourceState};
@@ -139,31 +139,45 @@ pub trait ExplainHost: std::fmt::Debug + Send + Sync {
     fn explain(&self, request: &ExplainRequest<'_>) -> Result<brew_logical_planner::ExplainOutput>;
 }
 
-/// Execution-time table and virtual system-table lookup supplied by the coordinating engine.
-pub trait TableResolver<'a>: std::fmt::Debug + Send + Sync {
-    /// Resolves a three-part table identifier `(catalog, schema, table)` to its [`TableStorage`].
-    ///
-    /// # Errors
-    /// Returns a catalog error if the database, schema, or table does not exist.
-    fn resolve_table(
-        &self,
-        catalog: &str,
-        schema: &str,
-        table: &str,
-    ) -> Result<&'a dyn TableStorage>;
+pub use brew_storage::TableResolver;
 
-    /// Optional [`SystemTableProvider`] serving catalog-backed virtual metadata tables.
-    fn system_tables(&self) -> Option<&dyn SystemTableProvider> {
-        None
+/// Execution-time context passed to [`build_with_context`] when lowering a logical/physical plan
+/// into vectorized pipelines.
+///
+/// Keeps table resolution ([`TableResolver`]) cleanly separated from statement-level runtime
+/// hooks such as [`ExplainHost`], cancellation, memory budgets, and seam settings.
+#[derive(Debug)]
+pub struct BuildContext<'a, 'b> {
+    /// Table and virtual system-table resolver.
+    pub resolver: &'b dyn TableResolver<'a>,
+    /// Cancellation, memory budget, and session snapshot shared with the compiled backend.
+    pub execution: brew_pipeline::Execution<'b>,
+    /// Operator seam settings controlling execution strategies.
+    pub seams: &'b Settings,
+    /// Per-query operator timing and pipeline report.
+    pub report: &'b Report,
+    /// Optional [`ExplainHost`] used only when lowering `physical::Explain` operators.
+    pub explain: Option<Arc<dyn ExplainHost + 'a>>,
+}
+
+impl<'a, 'b> BuildContext<'a, 'b> {
+    /// Creates a build context with no `EXPLAIN` host attached.
+    #[must_use]
+    pub fn new(
+        resolver: &'b dyn TableResolver<'a>,
+        execution: brew_pipeline::Execution<'b>,
+        seams: &'b Settings,
+        report: &'b Report,
+    ) -> Self {
+        Self { resolver, execution, seams, report, explain: None }
     }
 
-    /// Optional [`ExplainHost`] executing and formatting `physical::Explain` operators.
-    fn explain_host(&self) -> Option<Arc<dyn ExplainHost + 'a>> {
-        None
+    /// Attaches an [`ExplainHost`] for lowering `physical::Explain` operators.
+    #[must_use]
+    pub fn with_explain(mut self, host: Option<Arc<dyn ExplainHost + 'a>>) -> Self {
+        self.explain = host;
+        self
     }
-
-    /// Clones a shared handle for recursive CTE rounds executed after query construction.
-    fn share(&self) -> Arc<dyn TableResolver<'a> + 'a>;
 }
 
 /// Vectorized pipeline source executing a `physical::Explain` operator through [`ExplainHost`].
@@ -369,7 +383,30 @@ pub fn build_measured<'a>(
     build_measured_with_sink(
         plan,
         catalog,
-        BuildUnder { cancel, memory, seams, session, report, cutoff: None },
+        BuildUnder { cancel, memory, seams, session, report, cutoff: None, explain: None },
+        None,
+        None,
+        Vec::new(),
+    )
+}
+
+/// Builds vectorized pipelines from `plan` using an explicit [`BuildContext`].
+///
+/// # Errors
+/// The same errors as [`build_measured`].
+pub fn build_with_context<'a>(plan: &'a Plan, ctx: BuildContext<'a, '_>) -> Result<Query<'a>> {
+    build_measured_with_sink(
+        plan,
+        ctx.resolver,
+        BuildUnder {
+            cancel: ctx.execution.cancel,
+            memory: ctx.execution.budget.memory,
+            seams: ctx.seams,
+            session: ctx.execution.session,
+            report: ctx.report,
+            cutoff: None,
+            explain: ctx.explain,
+        },
         None,
         None,
         Vec::new(),
@@ -387,15 +424,7 @@ pub fn build_execution<'a>(
     seams: &Settings,
     report: &Report,
 ) -> Result<Query<'a>> {
-    build_measured(
-        plan,
-        catalog,
-        execution.cancel,
-        execution.budget.memory,
-        seams,
-        execution.session,
-        report,
-    )
+    build_with_context(plan, BuildContext::new(catalog, execution, seams, report))
 }
 
 /// Builds the pipelines with their root connected to a caller supplied sink.
@@ -420,7 +449,7 @@ pub fn build_measured_into<'a>(
     build_measured_with_sink(
         plan,
         catalog,
-        BuildUnder { cancel, memory, seams, session, report: &report, cutoff: None },
+        BuildUnder { cancel, memory, seams, session, report: &report, cutoff: None, explain: None },
         Some(sink),
         None,
         Vec::new(),
@@ -455,7 +484,7 @@ pub fn build_pruned_into<'a>(
     build_measured_with_sink(
         plan,
         catalog,
-        BuildUnder { cancel, memory, seams, session, report: &report, cutoff: None },
+        BuildUnder { cancel, memory, seams, session, report: &report, cutoff: None, explain: None },
         Some(sink),
         Some(plan.root()),
         Vec::new(),
@@ -488,7 +517,7 @@ pub fn build_cut_into<'a>(
     build_measured_with_sink(
         plan,
         catalog,
-        BuildUnder { cancel, memory, seams, session, report: &report, cutoff },
+        BuildUnder { cancel, memory, seams, session, report: &report, cutoff, explain: None },
         Some(sink),
         pruned.then(|| plan.root()),
         Vec::new(),
@@ -527,7 +556,7 @@ pub fn build_handed_into<'a>(
     build_measured_with_sink(
         plan,
         catalog,
-        BuildUnder { cancel, memory, seams, session, report: &report, cutoff },
+        BuildUnder { cancel, memory, seams, session, report: &report, cutoff, explain: None },
         Some(sink),
         pruned.then(|| plan.root()),
         handoffs.iter().map(|handoff| Arc::clone(&handoff.0)).collect(),
@@ -652,14 +681,16 @@ impl TopCut {
     }
 }
 
-struct BuildUnder<'a> {
-    cancel: &'a Cancel,
-    memory: &'a Memory,
-    seams: &'a Settings,
-    session: &'a Session,
-    report: &'a Report,
+struct BuildUnder<'a, 'b> {
+    cancel: &'b Cancel,
+    memory: &'b Memory,
+    seams: &'b Settings,
+    session: &'b Session,
+    report: &'b Report,
     /// A cutoff from a top N the caller runs, for the scan at the bottom of the plan.
     cutoff: Option<Arc<Cutoff>>,
+    /// Optional statement-level `EXPLAIN` host for `physical::Explain` operators.
+    explain: Option<Arc<dyn ExplainHost + 'a>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -676,7 +707,7 @@ struct AggregateBound {
 fn build_measured_with_sink<'a>(
     plan: &'a Plan,
     catalog: &dyn TableResolver<'a>,
-    under: BuildUnder<'_>,
+    under: BuildUnder<'a, '_>,
     sink: Option<Arc<dyn GlobalSinkState + 'a>>,
     pruning_only: Option<NodeRef>,
     handoffs: Vec<Arc<Sideways<'a>>>,
@@ -702,6 +733,7 @@ pub(crate) fn build_round<'a>(
         session: &round.session,
         report,
         cutoff: None,
+        explain: None,
     };
     let held = held.into_iter().map(|(cte, chunks)| Held { cte, chunks, filling: None }).collect();
     let (plan, catalog, top) = (round.plan, round.catalog.as_ref(), round.recursive);
@@ -743,14 +775,14 @@ pub(crate) struct Round<'a> {
 fn build_from<'a>(
     plan: &'a Plan,
     catalog: &dyn TableResolver<'a>,
-    under: BuildUnder<'_>,
+    under: BuildUnder<'a, '_>,
     sink: Option<Arc<dyn GlobalSinkState + 'a>>,
     pruning_only: Option<NodeRef>,
     handoffs: Vec<Arc<Sideways<'a>>>,
     top: NodeRef,
     held: Vec<Held>,
 ) -> Result<Query<'a>> {
-    let BuildUnder { cancel, memory, seams, session, report, cutoff } = under;
+    let BuildUnder { cancel, memory, seams, session, report, cutoff, explain } = under;
     let shape = Shape::under(plan, top);
     for pipeline in shape.all() {
         report.pipeline(pipeline);
@@ -767,6 +799,7 @@ fn build_from<'a>(
         seams,
         session,
         report,
+        explain,
         shape,
         done: Vec::new(),
         reads: false,
@@ -2629,6 +2662,7 @@ struct Building<'a, 'b> {
     /// What `SET` has left the settings at, which only `duckdb_settings()` reads.
     session: &'b Session,
     report: &'b Report,
+    explain: Option<Arc<dyn ExplainHost + 'a>>,
     shape: Shape,
     /// The pipelines closed so far, in the order they have to run.
     done: Vec<Pipeline<'a>>,

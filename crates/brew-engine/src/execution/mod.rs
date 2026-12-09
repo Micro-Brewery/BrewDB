@@ -413,35 +413,6 @@ pub(crate) struct Built<'a> {
     pub(crate) cpu: u64,
 }
 
-#[derive(Debug)]
-struct ExplainTableResolver<'a> {
-    catalog: crate::system::EngineCatalog<'a>,
-    explain: Arc<dyn brew_exec_vectorized::ExplainHost + 'a>,
-}
-
-impl<'a> brew_exec_vectorized::TableResolver<'a> for ExplainTableResolver<'a> {
-    fn resolve_table(
-        &self,
-        catalog: &str,
-        schema: &str,
-        table: &str,
-    ) -> Result<&'a dyn brew_storage::engine::TableStorage> {
-        self.catalog.resolve_table(catalog, schema, table)
-    }
-
-    fn system_tables(&self) -> Option<&dyn brew_storage::SystemTableProvider> {
-        self.catalog.system_tables()
-    }
-
-    fn explain_host(&self) -> Option<Arc<dyn brew_exec_vectorized::ExplainHost + 'a>> {
-        Some(Arc::clone(&self.explain))
-    }
-
-    fn share(&self) -> Arc<dyn brew_exec_vectorized::TableResolver<'a> + 'a> {
-        Arc::new(Self { catalog: self.catalog, explain: Arc::clone(&self.explain) })
-    }
-}
-
 /// Builds `plan` on the vectorized engine under `under`'s budget and settings.
 pub(crate) fn built<'a>(
     plan: &'a Plan,
@@ -461,28 +432,15 @@ pub(crate) fn built<'a>(
     memory.forget_peak();
     let report = Report::new();
     let building = Span::start();
-    let base_resolver;
-    let explain_resolver;
-    let resolver: &dyn brew_exec_vectorized::TableResolver<'a> = match under.explain.as_ref() {
-        Some(explain) => {
-            explain_resolver = ExplainTableResolver {
-                catalog: crate::system::EngineCatalog(catalog),
-                explain: Arc::clone(explain),
-            };
-            &explain_resolver
-        }
-        None => {
-            base_resolver = crate::system::EngineCatalog(catalog);
-            &base_resolver
-        }
-    };
-    let query = brew_exec_vectorized::build_execution(
-        plan,
-        resolver,
+    let resolver = crate::system::EngineCatalog(catalog);
+    let ctx = brew_exec_vectorized::BuildContext::new(
+        &resolver,
         cancel.execution(under.budget, session),
         seams,
         &report,
-    )?;
+    )
+    .with_explain(under.explain.clone());
+    let query = brew_exec_vectorized::build_with_context(plan, ctx)?;
     let (wall, cpu) = building.stop();
     Ok(Built { query, report, wall, cpu })
 }

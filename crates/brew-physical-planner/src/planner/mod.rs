@@ -20,4 +20,4 @@ pub(crate) mod plan_values;
 pub(crate) mod plan_window;
 
 pub use compaction_policy::{later_passes, marking_pays};
-pub use physical_planner::{PhysicalPlanner, PhysicalPlannerRule, SourceResolver, plan_physical};
+pub use physical_planner::{PhysicalPlanner, PhysicalPlannerRule, plan_physical};

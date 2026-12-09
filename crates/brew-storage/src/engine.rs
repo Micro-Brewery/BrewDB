@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use brew_common::{Field, Result, Value};
 use crate::datasource::{DataSource, ScanCapabilities, ScanRequest, TableStatistics};
+use crate::system_table::SystemTableProvider;
 use brew_io::vfs::Location;
 use brew_vector::Chunk;
 
@@ -199,6 +200,29 @@ pub trait TableStorage: Debug + Send + Sync {
     fn key_relation(&self, _name: &str) -> Option<Arc<dyn KeyRelation>> {
         None
     }
+}
+
+/// Read-only table and virtual system-table lookup contract implemented by the coordinating
+/// engine and shared across binding and execution backends.
+pub trait TableResolver<'a>: Debug + Send + Sync {
+    /// Resolves a three-part table identifier `(catalog, schema, table)` to its [`TableStorage`].
+    ///
+    /// # Errors
+    /// Returns a catalog error if the database, schema, or table does not exist.
+    fn resolve_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<&'a dyn TableStorage>;
+
+    /// Optional [`SystemTableProvider`] serving catalog-backed virtual metadata tables.
+    fn system_tables(&self) -> Option<&dyn SystemTableProvider> {
+        None
+    }
+
+    /// Clones a shared handle for recursive CTE rounds executed after query construction.
+    fn share(&self) -> Arc<dyn TableResolver<'a> + 'a>;
 }
 
 /// One opened database storage container (memory or persisted native file).

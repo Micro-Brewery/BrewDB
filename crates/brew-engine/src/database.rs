@@ -71,11 +71,11 @@ impl Shared {
         parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
     ) -> Result<brew_logical_planner::bind::Bound> {
-        let host = brew_logical_planner::bind::DefaultBinderHost::new(catalog, session)
+        let env = brew_logical_planner::bind::BindEnv::new(catalog, session)
             .with_functions(self.function_view())
             .with_table_functions(self.table_function_view())
             .with_replacement_scans(self.replacement_scans());
-        brew_logical_planner::bind::StatementBinder::new(&host).bind_statement(stmt, parameters)
+        brew_logical_planner::bind::StatementBinder::new(&env).bind_statement(stmt, parameters)
     }
     pub(crate) fn bind_sql_statement_outlined(
         &self,
@@ -84,12 +84,12 @@ impl Shared {
         parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
     ) -> Result<brew_logical_planner::bind::Bound> {
-        let host = brew_logical_planner::bind::DefaultBinderHost::new(catalog, session)
+        let env = brew_logical_planner::bind::BindEnv::new(catalog, session)
             .with_functions(self.function_view())
             .with_table_functions(self.table_function_view())
             .with_replacement_scans(self.replacement_scans())
             .with_outlined(true);
-        brew_logical_planner::bind::StatementBinder::new(&host).bind_statement(stmt, parameters)
+        brew_logical_planner::bind::StatementBinder::new(&env).bind_statement(stmt, parameters)
     }
 
     /// A handle on a new database, speaking for its first connection.

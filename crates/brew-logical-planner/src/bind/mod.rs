@@ -70,7 +70,7 @@ pub use expr_dispatcher::{
     new_expr_dispatcher,
 };
 pub use host::{
-    BinderHost, DefaultBinderHost, StatementBinder, default_dialect, default_format_inspector,
+    BindContext, BindEnv, StatementBinder, default_dialect, default_format_inspector,
 };
 pub use kept::Kept;
 pub use macros::kept_macro;

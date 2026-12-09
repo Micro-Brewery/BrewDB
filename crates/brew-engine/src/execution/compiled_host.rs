@@ -7,14 +7,14 @@ use std::any::Any;
 use std::sync::Arc;
 
 use brew_catalog::{Catalog, QualifiedName};
-use brew_common::{Cancel, Error, Field, LogicalType, Result, Value};
+use brew_common::{Cancel, Error, LogicalType, Result, Value};
 use brew_exec_compiled::{
     ColumnStats, Compiled, CompiledHost, Options, Refusal, ScanHandoff, TopCutoff, compile_physical,
 };
 use brew_exec_vectorized::{Handoff, TopCut};
 use brew_logical_planner as logical;
 use brew_logical_planner::{NodeRef, Plan};
-use brew_physical_planner::{SourceBinding, SourceId, SourceResolver, TableReference};
+use brew_physical_planner::TableReference;
 use brew_vector::Chunk;
 
 #[derive(Debug)]
@@ -27,16 +27,6 @@ impl TopCutoff for VectorizedTopCutoff {
 
     fn as_any(&self) -> &dyn Any {
         self
-    }
-}
-
-/// Identity source resolver used when building a [`brew_physical_planner::PhysicalPlan`] for
-/// `brew-exec-compiled`.
-struct IdentitySources;
-
-impl SourceResolver for IdentitySources {
-    fn resolve(&mut self, _name: &TableReference, fields: &[Field]) -> Result<SourceBinding> {
-        Ok(SourceBinding { source: SourceId(0), columns: (0..fields.len()).map(Some).collect() })
     }
 }
 
@@ -64,10 +54,9 @@ pub fn compile_plan(
     cancel: &Cancel,
     options: Options,
 ) -> std::result::Result<Compiled, Refusal> {
-    let physical =
-        brew_physical_planner::plan_physical(plan, plan.root(), &mut IdentitySources).map_err(
-            |err| Refusal::new(plan.node(plan.root()).keyword(), err.message().to_owned()),
-        )?;
+    let physical = brew_physical_planner::plan_physical(plan, plan.root()).map_err(|err| {
+        Refusal::new(plan.node(plan.root()).keyword(), err.message().to_owned())
+    })?;
     let host = catalog.map(|cat| compiled_host(plan, cat));
     let host_ref = host.as_ref().map(|h| h as &dyn CompiledHost);
     compile_physical(&physical, plan, host_ref, cancel, options)

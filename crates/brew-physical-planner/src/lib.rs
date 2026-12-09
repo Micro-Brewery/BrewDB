@@ -38,9 +38,8 @@ pub use operators::{
 pub use plan::{
     Boundedness, ExecutionCapabilities, ExpressionBinder, FilterMode, Operator, OperatorContext,
     OperatorStates, PhysicalOperator, PhysicalOperatorVisitor, PhysicalPlan, PhysicalRole,
-    PrepareContext, Properties, ScanCursor, ScanPredicate, Schema, SourceBinding, SourceId,
-    TableReference,
+    PrepareContext, Properties, ScanCursor, ScanPredicate, Schema, TableReference,
 };
 pub use planner::{
-    PhysicalPlanner, PhysicalPlannerRule, SourceResolver, later_passes, marking_pays, plan_physical,
+    PhysicalPlanner, PhysicalPlannerRule, later_passes, marking_pays, plan_physical,
 };
