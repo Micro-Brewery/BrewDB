@@ -70,7 +70,8 @@ brew-exec-compiled = core
 
 brew-parser-duckdb = dialect
 brew-parser-pg = dialect
-brew-pgtypes = dialect
+# Pure Rank-2 value/type library (`brew-common` only): `Value::Numeric` math + PG type/OID rules.
+brew-pgtypes = core
 
 brew-storage-native = storage-impl
 brew-formats = format-impl
@@ -98,25 +99,23 @@ format-impl = dialect, storage-impl, protocol
 surface = core, dialect, storage-impl, format-impl, assembly, protocol
 
 [forbid_edges]
-# Core internal boundary inversions and dead/concrete facade leaks.
+# Core internal boundary inversions, dead/concrete facade leaks, and brew-pgtypes containment.
+brew-parser-duckdb = brew-pgtypes
+brew-parser-pg = brew-pgtypes
+brew-expr = brew-pgtypes
 brew-functions = brew-parser
-brew-pipeline = brew-expr
-brew-storage = brew-expr
+brew-pipeline = brew-expr, brew-pgtypes
+brew-storage = brew-expr, brew-pgtypes
 brew-catalog = brew-expr, brew-functions, brew-parser, brew-pgtypes
-brew-storage-native = brew-expr, brew-functions
-brew-formats = brew-expr
+brew-storage-native = brew-expr, brew-functions, brew-pgtypes
+brew-formats = brew-expr, brew-pgtypes
 brew-pgtypes = brew-vector
-brew-physical-planner = brew-catalog
-brew-exec-vectorized = brew-parser, brew-catalog
-brew-exec-compiled = brew-catalog, brew-logical-planner
+brew-physical-planner = brew-catalog, brew-pgtypes
+brew-exec-vectorized = brew-parser, brew-catalog, brew-pgtypes
+brew-exec-compiled = brew-catalog, brew-logical-planner, brew-pgtypes
 brew-engine = brew-pgtypes
-brew = brew-parser, brew-parser-duckdb, brew-storage-native, brew-formats, brew-exec-compiled, brew-logical-planner
+brew = brew-parser, brew-parser-duckdb, brew-pgtypes, brew-storage-native, brew-formats, brew-exec-compiled, brew-logical-planner
 brew-protocol-pg = brew-functions
 
 [allow_legacy]
-# One-way ratchet for pre-existing production violations scheduled for removal in Phases 2-6.
-# Removing a dependency from Cargo.toml requires deleting its entry here in the same PR.
-# Phase 3: logical planner and binder decoupling.
-brew-logical-planner = brew-pgtypes
-# Phase 6: dialect, server, and protocol decoupling.
-brew-functions = brew-pgtypes
+# All legacy violations cleared (0 remaining). Do not add entries here.

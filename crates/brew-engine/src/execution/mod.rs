@@ -759,112 +759,73 @@ pub(crate) fn explaining(
     sql: &str,
     planning: Planning,
 ) -> Result<QueryResult> {
-    if let Some(options) = asked.postgres {
-        let internal = cancel.internal();
-        let run = Run { catalog, cancel: &internal, budget, seams: seams.settings(), session, sql };
-        return explained_postgres(plan, context, &options, run, planning);
-    }
-    let facts = context.facts();
-    let statistics = asked.statistics();
-    if !asked.analyze {
-        let mut text = brew_logical_planner::optimizer::explain::explain_with(plan, context, seams, statistics);
-        text.push('\n');
-        text.push_str(&brew_exec_vectorized::physical_explain(
-            plan,
-            &crate::system::EngineCatalog(catalog),
-        )?);
-        return explained("logical_plan", &text);
-    }
-    // `EXPLAIN ANALYZE` is the one place a person reads these numbers with their own eyes rather
-    // than through the harness, so the planning that produced the plan being printed has to reach
-    // the document. It is the planning of the inner query and not of the `EXPLAIN`: the bind above
-    // is what turned the statement into this plan and the optimize above is what ran on it.
-    // Somebody is about to read a CPU number per operator with their own eyes, so this run is the
-    // one that pays for them. The shim only reads the thread clock when the statement asked, and
-    // asking is this setting, so the run is given a session that has it on. The copy goes away with
-    // the rows, which means a connection that never turned profiling on does not find it turned on
-    // after an `EXPLAIN ANALYZE`. The word is the same one `PRAGMA enable_profiling` writes.
-    let mut profiled = session.clone();
-    profiled.set("enable_profiling", "query_tree");
-    let under =
-        Under::new(budget, facts, seams.settings(), &profiled, Rows::ForACaller).after(planning);
-    let result = run(sql, plan, catalog, &cancel.internal(), under)?;
-    let measured = result.metrics().expect("a query that ran reports what it did");
-    let text = brew_logical_planner::optimizer::explain::analyzed(plan, context, seams, measured, statistics);
-    explained("analyzed_plan", &text)
-}
-
-/// What running the query of an `EXPLAIN ANALYZE` needs.
-pub(crate) struct Run<'a> {
-    pub(crate) catalog: &'a Catalog,
-    pub(crate) cancel: &'a crate::query::Query<'a>,
-    pub(crate) budget: Budget<'a>,
-    pub(crate) seams: &'a brew_common::seam::Settings,
-    pub(crate) session: &'a Session,
-    pub(crate) sql: &'a str,
-}
-
-/// A PostgreSQL `EXPLAIN`, in the format its options ask for (document 08 section 8.13).
-///
-/// The result is the one column `QUERY PLAN`. The text and YAML formats are one row a line, which
-/// is what `ExplainQuery` sends, and JSON and XML are one row of the type `json` or `xml`.
-pub(crate) fn explained_postgres(
-    plan: &Plan,
-    context: &brew_logical_planner::optimizer::pass::Context,
-    options: &brew_logical_planner::explain::Options,
-    run: Run<'_>,
-    planning: Planning,
-) -> Result<QueryResult> {
-    use brew_logical_planner::explain::Format;
-    let measured = if options.analyze {
-        let mut profiled = run.session.clone();
+    use brew_logical_planner::{
+        BrewExplainFormatter, ExplainColumns, ExplainFormatter, ExplainInput, ExplainRun,
+        PgExplainFormatter,
+    };
+    let analyze = asked.postgres.map_or(asked.analyze, |options| options.analyze);
+    let measured = if analyze {
+        let mut profiled = session.clone();
         profiled.set("enable_profiling", "query_tree");
-        let under = Under::new(run.budget, context.facts(), run.seams, &profiled, Rows::ForACaller)
+        let under = Under::new(budget, context.facts(), seams.settings(), &profiled, Rows::ForACaller)
             .after(planning);
         let started = Instant::now();
-        let result = self::run(run.sql, plan, run.catalog, run.cancel, under)?;
+        let result = run(sql, plan, catalog, &cancel.internal(), under)?;
         Some((result, nanos(started.elapsed())))
     } else {
         None
     };
-    let columns = |catalog: &str, schema: &str, table: &str| {
-        let name = QualifiedName::new(catalog, schema, table);
-        let table = run.catalog.table(&name).ok()?;
+    let physical = if !analyze && asked.postgres.is_none() {
+        Some(brew_exec_vectorized::physical_explain(plan, &crate::system::EngineCatalog(catalog))?)
+    } else {
+        None
+    };
+    let table_columns = |cat: &str, schema: &str, table: &str| {
+        let name = QualifiedName::new(cat, schema, table);
+        let table = catalog.table(&name).ok()?;
         Some(table.columns().iter().map(|field| field.ty.clone()).collect())
     };
-    let analyzed = measured.as_ref().map(|(result, execution_ns)| brew_logical_planner::optimizer::pgexplain::Run {
+    let analyzed = measured.as_ref().map(|(result, execution_ns)| ExplainRun {
         document: result.metrics().expect("a query that ran reports what it did"),
         execution_ns: *execution_ns,
-        output_bytes: sent_bytes(result),
+        output_bytes: if asked.postgres.is_some() { sent_bytes(result) } else { 0 },
     });
-    let (text, xml_declared) = brew_logical_planner::optimizer::pgexplain::Explain::render_default(
+    let input = ExplainInput {
         plan,
-        context.facts(),
-        options,
-        &columns,
-        planning.parse_ns + planning.bind_ns + planning.rewrite_ns + planning.optimize_ns,
-        analyzed,
-    );
-    let (ty, declared, values) = match options.format {
-        Format::Json => (LogicalType::Json, None, vec![Value::Varchar(text)]),
-        Format::Xml => (LogicalType::Varchar, xml_declared, vec![Value::Varchar(text)]),
-        Format::Text | Format::Yaml => (
-            LogicalType::Varchar,
-            None,
-            text.lines().map(|line| Value::Varchar(line.to_owned())).collect(),
-        ),
+        context,
+        table_columns: &table_columns,
+        planning_ns: planning.parse_ns + planning.bind_ns + planning.rewrite_ns + planning.optimize_ns,
+        run: analyzed,
+        physical_plan: physical.as_deref(),
     };
-    let vector = Vector::from_values(ty.clone(), &values)?;
-    let result = QueryResult::new(
-        vec!["QUERY PLAN".to_owned()],
-        vec![ty],
-        vec![Chunk::new(vec![vector])?],
-        Memory::unlimited().reservation(),
-    );
-    Ok(match declared {
-        Some(declared) => result.with_origins(&[Some(Origin::column(0, 0, Some(declared)))]),
-        None => result,
-    })
+    let pg_formatter = asked.postgres.map(PgExplainFormatter::new);
+    let brew_formatter = BrewExplainFormatter::new(seams, asked.statistics());
+    let formatter: &dyn ExplainFormatter = match &pg_formatter {
+        Some(pg) => pg,
+        None => &brew_formatter,
+    };
+    let output = formatter.format(&input);
+    match output.columns {
+        ExplainColumns::KeyValue { key } => explained(key, &output.text),
+        ExplainColumns::SingleColumn { column_name, ty, declared, split_lines } => {
+            let values = if split_lines {
+                output.text.lines().map(|line| Value::Varchar(line.to_owned())).collect()
+            } else {
+                vec![Value::Varchar(output.text)]
+            };
+            let vector = Vector::from_values(ty.clone(), &values)?;
+            let result = QueryResult::new(
+                vec![column_name.to_owned()],
+                vec![ty],
+                vec![Chunk::new(vec![vector])?],
+                Memory::unlimited().reservation(),
+            );
+            Ok(match declared {
+                Some(declared) => result.with_origins(&[Some(Origin::column(0, 0, Some(declared)))]),
+                None => result,
+            })
+        }
+    }
 }
 
 /// The bytes of the data rows of a result as the wire protocol sends them in text, which is what

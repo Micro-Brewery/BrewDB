@@ -26,7 +26,7 @@ const POLICY_FREE_PATHS: [&str; 7] = [
     "brew-exec-vectorized/src",
     "brew-exec-compiled/src",
 ];
-const POLICY_TYPES: [&str; 2] = ["Dialect", "Semantics"];
+const POLICY_TYPES: [&str; 3] = ["Dialect", "Semantics", "brew_pgtypes"];
 
 struct LayersConfig {
     ranks: BTreeMap<String, u32>,
