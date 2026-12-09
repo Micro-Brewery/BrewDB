@@ -3,13 +3,14 @@
 //! Coordinates SQL dialect parsing, binding, and logical optimization inside `brew-logical-planner`
 //! rather than splitting planning entry points across `brew-engine`.
 
-use brew_catalog::{Catalog, Table};
+use brew_catalog::{Catalog, TableMeta};
 use brew_common::{Result, Session};
 use brew_expr::function::FunctionView;
 use brew_parser::ast::Ast;
 use brew_parser::dialect::{ParseMode, SqlDialect};
 use brew_storage::graph_model::{self, Edge, Relationship, Side, columns_of, key_of, parse_links};
 use brew_storage::persisted::PersistedTable;
+use brew_storage::TableResolver;
 
 use crate::bind::{Parameters, bind_with};
 use crate::optimizer::link::{Linked, Span};
@@ -59,12 +60,29 @@ impl LogicalPlanner {
     }
 }
 
+fn persisted_of<'a>(
+    tables: Option<&dyn TableResolver<'a>>,
+    meta: &TableMeta,
+) -> Option<&'a dyn PersistedTable> {
+    let name = meta.name();
+    tables?
+        .resolve_table(&name.catalog, &name.schema, &name.table)
+        .ok()?
+        .row_storage()?
+        .rows()
+        .stored()
+}
+
 /// Discovers all declared and persisted graph relationships in `catalog` (combining `graph_links`
 /// declarations and stored relationship metadata) and builds the optimizer's [`Linked`] facts.
 #[must_use]
-pub fn related(catalog: &Catalog, declared: &str) -> Vec<Linked> {
+pub fn related(
+    catalog: &Catalog,
+    declared: &str,
+    tables: Option<&dyn TableResolver<'_>>,
+) -> Vec<Linked> {
     let mut found = Vec::new();
-    for link in known_relationships(catalog, declared) {
+    for link in known_relationships(catalog, declared, tables) {
         let (child_keys, parent_keys) = (&link.child.columns, &link.parent.columns);
         let (Some(child_key), Some(parent_key)) = (child_keys.first(), parent_keys.first()) else {
             continue;
@@ -76,12 +94,18 @@ pub fn related(catalog: &Catalog, declared: &str) -> Vec<Linked> {
         };
         let built = stored_link(
             catalog,
+            tables,
             (&link.child.table, child_keys),
             (&link.parent.table, parent_keys),
         );
         let sides = (&link.child.table, child_key, &link.parent.table, parent_key);
         let counted = if built.is_none() && second.is_none() {
-            measured_link(catalog, (&link.child.table, child_keys), (&link.parent.table, parent_keys))
+            measured_link(
+                catalog,
+                tables,
+                (&link.child.table, child_keys),
+                (&link.parent.table, parent_keys),
+            )
         } else {
             None
         };
@@ -102,6 +126,7 @@ pub fn related(catalog: &Catalog, declared: &str) -> Vec<Linked> {
         let linked = if built.is_some() && second.is_none() {
             linked.spanned(stored_spans(
                 catalog,
+                tables,
                 (&link.child.table, child_key),
                 (&link.parent.table, parent_key),
             ))
@@ -110,8 +135,12 @@ pub fn related(catalog: &Catalog, declared: &str) -> Vec<Linked> {
         };
         found.push(match second {
             Some((child, parent)) => linked.and(child, parent),
-            None if parent_identity(catalog, &link.parent.table, parent_keys) => linked.identity(),
-            None if parent_keyed(catalog, &link.parent.table, parent_keys) => linked.keyed(),
+            None if parent_identity(catalog, tables, &link.parent.table, parent_keys) => {
+                linked.identity()
+            }
+            None if parent_keyed(catalog, tables, &link.parent.table, parent_keys) => {
+                linked.keyed()
+            }
             None => linked,
         });
     }
@@ -121,13 +150,17 @@ pub fn related(catalog: &Catalog, declared: &str) -> Vec<Linked> {
 /// Returns every declared foreign-key / `graph_links` relationship plus any stored relationship
 /// recorded in persisted table metadata.
 #[must_use]
-pub fn known_relationships(catalog: &Catalog, setting: &str) -> Vec<Relationship> {
+pub fn known_relationships(
+    catalog: &Catalog,
+    setting: &str,
+    tables: Option<&dyn TableResolver<'_>>,
+) -> Vec<Relationship> {
     let mut known = declared_relationships(catalog, setting);
     for table in catalog.tables() {
-        let Some(rows) = table.rows().stored() else { continue };
+        let Some(rows) = persisted_of(tables, table) else { continue };
         for (child_key, parent, parent_key) in rows.stored_relationships() {
             let Some(parent) = table_named(catalog, &parent) else { continue };
-            let names = |on: &Table, key: usize| {
+            let names = |on: &TableMeta, key: usize| {
                 columns_of(key)
                     .into_iter()
                     .map(|at| on.columns().get(at).map(|field| field.name.clone()))
@@ -215,25 +248,28 @@ fn same_relationship_listed(list: &[Relationship], candidate: &Relationship) -> 
 #[must_use]
 pub fn stored_link(
     catalog: &Catalog,
+    tables: Option<&dyn TableResolver<'_>>,
     child: (&str, &[String]),
     parent: (&str, &[String]),
 ) -> Option<graph_model::Counts> {
-    on_edge(catalog, child, parent, PersistedTable::stored_link_counts)
+    on_edge(catalog, tables, child, parent, PersistedTable::stored_link_counts)
 }
 
 /// Measured `(children, matched_children)` counts for a relationship whose link was not kept.
 #[must_use]
 pub fn measured_link(
     catalog: &Catalog,
+    tables: Option<&dyn TableResolver<'_>>,
     child: (&str, &[String]),
     parent: (&str, &[String]),
 ) -> Option<(u64, u64)> {
-    on_edge(catalog, child, parent, PersistedTable::measured_link_counts)
+    on_edge(catalog, tables, child, parent, PersistedTable::measured_link_counts)
 }
 
 /// Executes `read` against the persisted storage handles for both sides of a relationship edge.
 pub fn on_edge<T>(
     catalog: &Catalog,
+    tables: Option<&dyn TableResolver<'_>>,
     child: (&str, &[String]),
     parent: (&str, &[String]),
     read: impl FnOnce(&dyn PersistedTable, &dyn PersistedTable, &Edge) -> Option<T>,
@@ -241,7 +277,7 @@ pub fn on_edge<T>(
     let child_table = table_named(catalog, child.0)?;
     let parent_table = table_named(catalog, parent.0)?;
     let (Some(child_rows), Some(parent_rows)) =
-        (child_table.rows().stored(), parent_table.rows().stored())
+        (persisted_of(tables, child_table), persisted_of(tables, parent_table))
     else {
         return None;
     };
@@ -263,6 +299,7 @@ pub fn on_edge<T>(
 #[must_use]
 pub fn stored_spans(
     catalog: &Catalog,
+    tables: Option<&dyn TableResolver<'_>>,
     child: (&str, &String),
     parent: (&str, &String),
 ) -> Vec<Span> {
@@ -272,7 +309,7 @@ pub fn stored_spans(
         return Vec::new();
     };
     let (Some(child_rows), Some(parent_rows)) =
-        (child_table.rows().stored(), parent_table.rows().stored())
+        (persisted_of(tables, child_table), persisted_of(tables, parent_table))
     else {
         return Vec::new();
     };
@@ -300,29 +337,39 @@ pub fn stored_spans(
 
 /// Whether `table` holds a usable key map over `columns`.
 #[must_use]
-pub fn parent_keyed(catalog: &Catalog, table: &str, columns: &[String]) -> bool {
+pub fn parent_keyed(
+    catalog: &Catalog,
+    tables: Option<&dyn TableResolver<'_>>,
+    table: &str,
+    columns: &[String],
+) -> bool {
     let Some(table) = table_named(catalog, table) else { return false };
-    let Some(rows) = table.rows().stored() else { return false };
+    let Some(rows) = persisted_of(tables, table) else { return false };
     key_in(table, columns).is_some_and(|column| rows.holds_key_map(column))
 }
 
 /// Whether `table` holds a usable identity-form key map over `columns`.
 #[must_use]
-pub fn parent_identity(catalog: &Catalog, table: &str, columns: &[String]) -> bool {
+pub fn parent_identity(
+    catalog: &Catalog,
+    tables: Option<&dyn TableResolver<'_>>,
+    table: &str,
+    columns: &[String],
+) -> bool {
     let Some(table) = table_named(catalog, table) else { return false };
-    let Some(rows) = table.rows().stored() else { return false };
+    let Some(rows) = persisted_of(tables, table) else { return false };
     key_in(table, columns).is_some_and(|column| rows.holds_identity_key_map(column))
 }
 
 /// First table matching `name` (case-insensitive) across attached schemas.
 #[must_use]
-pub fn table_named<'a>(catalog: &'a Catalog, name: &str) -> Option<&'a Table> {
-    catalog.tables().into_iter().find(|table| table.name().table.eq_ignore_ascii_case(name))
+pub fn table_named<'a>(catalog: &'a Catalog, name: &str) -> Option<&'a TableMeta> {
+    catalog.tables().find(|table| table.name().table.eq_ignore_ascii_case(name))
 }
 
 /// Packed column key index for `columns` in `table`.
 #[must_use]
-pub fn key_in(table: &Table, columns: &[String]) -> Option<usize> {
+pub fn key_in(table: &TableMeta, columns: &[String]) -> Option<usize> {
     let at = columns.iter().map(|column| table.column_index(column)).collect::<Option<Vec<_>>>()?;
     key_of(&at)
 }

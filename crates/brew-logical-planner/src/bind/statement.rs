@@ -2636,7 +2636,7 @@ fn create_typed_index(
 fn in_foreign_key(
     catalog: &Catalog,
     name: &QualifiedName,
-    table: &brew_catalog::Table,
+    table: &brew_catalog::TableMeta,
     at: usize,
 ) -> bool {
     table.foreign().iter().any(|key| key.columns.contains(&at))
@@ -3607,7 +3607,7 @@ fn generate(
     binder: &mut Binder<'_>,
     (mut root, mut index): (crate::plan::NodeRef, u32),
     fields: &[Field],
-    table: &brew_catalog::Table,
+    table: &brew_catalog::TableMeta,
     extra: usize,
 ) -> Result<crate::plan::NodeRef> {
     if !table.has_generated() {
@@ -3686,7 +3686,7 @@ fn generate(
 
 /// The generated columns of a table in an order where each comes after every generated column it
 /// reads. The table refused a circle when it was made, so one is an internal error here.
-fn generated_order(table: &brew_catalog::Table) -> Result<Vec<usize>> {
+fn generated_order(table: &brew_catalog::TableMeta) -> Result<Vec<usize>> {
     let fields = table.columns();
     let mut waiting = Vec::new();
     for at in 0..fields.len() {
@@ -4141,9 +4141,15 @@ fn change(
     // A trigger reads every column of the rows it changed, so a statement that fires one keeps them.
     // A generated column is worked out again from the whole new row, so an update of a table with
     // one reads every column.
+    let takes_rows = parameters
+        .bind_context
+        .and_then(|ctx| ctx.table_storage(&name.catalog, &name.schema, &name.table))
+        .and_then(brew_storage::engine::TableStorage::row_storage)
+        .is_some_and(brew_storage::RowStorage::supports_masked_writes)
+        && !catalog.referenced(&name);
     let narrow = returning.is_none()
         && parameters.capture().is_none()
-        && catalog.takes_rows(&name)
+        && takes_rows
         && (delete || !table.has_generated());
     // An update that writes its rows beside the file reads the new values and not the old ones,
     // so a column it does not set is not read at all.

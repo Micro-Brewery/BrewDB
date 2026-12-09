@@ -59,16 +59,20 @@ use brew_vector::{
 };
 
 mod anchor;
+pub mod cask;
 mod distinct;
 pub mod engine;
 mod free;
+pub mod key_set;
 pub use brew_storage::graph_model;
 
 pub use brew_storage::persisted::{
     Constraints, FrequencyCodes, FrequencyOccurrences, FrequencyPrefix, GoneRows,
     PairFrequencyCounts, PatchedRows, StoredForeign, StoredIndex, StoredPart, ViewEntry,
 };
+pub use cask::CaskTable;
 pub use engine::{NativeAttachedStorage, NativeStorageEngine, NativeTableStorage, native_reader};
+pub use key_set::{KeyLog, KeySpec, encode_key_row, row_of};
 pub use store::NativePersistedStore;
 pub mod grams;
 pub mod graph;

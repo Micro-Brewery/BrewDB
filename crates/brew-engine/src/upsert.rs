@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use brew_catalog::Key;
 use brew_common::{LogicalType, Result, Value};
+use brew_storage_native::encode_key_row;
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
 /// What becomes of one row the statement brings.
@@ -39,7 +40,7 @@ pub(crate) fn arrivals(
     for key in &checked {
         let mut place = HashMap::with_capacity(held.len());
         for (at, row) in held.iter().enumerate() {
-            if let Some(encoded) = key.of_row(row) {
+            if let Some(encoded) = encode_key_row(&key.columns, row) {
                 place.insert(encoded, at);
             }
         }
@@ -48,7 +49,8 @@ pub(crate) fn arrivals(
     let mut seen: Vec<HashSet<Box<[u8]>>> = vec![HashSet::new(); checked.len()];
     let mut out = Vec::with_capacity(new.len());
     for row in new {
-        let encoded: Vec<Option<Box<[u8]>>> = checked.iter().map(|key| key.of_row(row)).collect();
+        let encoded: Vec<Option<Box<[u8]>>> =
+            checked.iter().map(|key| encode_key_row(&key.columns, row)).collect();
         let repeated = encoded
             .iter()
             .zip(&seen)

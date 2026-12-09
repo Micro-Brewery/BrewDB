@@ -41,7 +41,7 @@
 
 use std::collections::BTreeMap;
 
-use brew_catalog::{Catalog, Constraint, Database, Schema, TEMP_CATALOG, Table};
+use brew_catalog::{Catalog, Constraint, Database, Schema, TEMP_CATALOG, TableMeta};
 use brew_common::{LogicalType, Result, Value};
 use brew_functions::{
     DUCKDB, canonical, column_fields, constraint_fields, database_fields, dependency_fields,
@@ -51,6 +51,7 @@ use brew_functions::{
 use brew_common::identifier::quoted;
 
 use brew_common::Field;
+use crate::state::DatabaseState;
 use crate::system::text;
 
 /// Every attached database, in the columns the plan asked for.
@@ -117,11 +118,17 @@ pub(crate) fn schemanames(
 ///
 /// If the plan asks for a column this table does not have.
 pub(crate) fn tablenames(
-    catalog: &Catalog,
+    state: &DatabaseState,
 ) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
+    let catalog = &state.catalog;
     let mut rows = Vec::new();
     for (database, schema, table) in entries(catalog) {
         let count = i64::try_from(table.columns().len()).unwrap_or(i64::MAX);
+        let estimated_size = state
+            .table_storage_by_oid(table.oid())
+            .and_then(|storage| storage.statistics().row_count())
+            .and_then(|stat| stat.value().copied())
+            .unwrap_or(0);
         rows.push(vec![
             text(database.name()),
             Value::BigInt(database.oid()),
@@ -134,7 +141,7 @@ pub(crate) fn tablenames(
             Value::Boolean(entry_internal(database)),
             Value::Boolean(table.name().temporary()),
             Value::Boolean(table.keys().iter().any(|key| key.primary)),
-            Value::BigInt(i64::try_from(table.rows().len()).unwrap_or(i64::MAX)),
+            Value::BigInt(i64::try_from(estimated_size).unwrap_or(i64::MAX)),
             Value::BigInt(count),
             // The pin backs every key and every foreign key with an index of its own, and counts
             // those along with the ones `CREATE INDEX` made.
@@ -316,7 +323,7 @@ pub(crate) fn dependencies(
         }
         for sequence in sequences() {
             let Some(owner) = sequence.owner() else { continue };
-            let table = tables().find(|held| held.name() == owner).map(Table::oid);
+            let table = tables().find(|held| held.name() == owner).map(|held| held.oid());
             let views = || schemas.iter().flat_map(Schema::views);
             let view = || views().find(|held| held.name() == owner).map(|held| held.oid());
             if let Some(oid) = table.or_else(view) {
@@ -356,7 +363,7 @@ pub(crate) fn constraintnames(
     let mut rows = Vec::new();
     for database in catalog.databases() {
         for schema in database.schemas() {
-            let mut tables: Vec<&Table> = schema.tables().iter().collect();
+            let mut tables: Vec<&TableMeta> = schema.tables().iter().map(std::sync::Arc::as_ref).collect();
             tables.sort_by(|left, right| left.name().table.cmp(&right.name().table));
             for table in tables {
                 for held in table.constraints() {
@@ -379,7 +386,7 @@ pub(crate) fn constraintnames(
 }
 
 /// The `constraint_text` of one constraint, which is also how `duckdb_tables().sql` writes it.
-fn constraint_text(catalog: &Catalog, table: &Table, held: Constraint) -> String {
+fn constraint_text(catalog: &Catalog, table: &TableMeta, held: Constraint) -> String {
     match constraint_row(catalog, table, held).swap_remove(1) {
         Value::Varchar(text) => text,
         _ => String::new(),
@@ -387,7 +394,7 @@ fn constraint_text(catalog: &Catalog, table: &Table, held: Constraint) -> String
 }
 
 /// The columns of one constraint from `constraint_type` on.
-fn constraint_row(catalog: &Catalog, table: &Table, held: Constraint) -> Vec<Value> {
+fn constraint_row(catalog: &Catalog, table: &TableMeta, held: Constraint) -> Vec<Value> {
     let name_of = |at: usize| table.columns()[at].name.clone();
     let list = |names: &[String]| names.iter().map(|name| quoted(name)).collect::<Vec<_>>();
     let (kind, words, expression, places, referenced) = match held {
@@ -463,7 +470,7 @@ fn constraint_row(catalog: &Catalog, table: &Table, held: Constraint) -> Vec<Val
 ///
 /// Read off the tokens of its text: a word that names a column and is not followed by a `(`,
 /// which would make it a function.
-fn check_columns(table: &Table, expression: &str) -> Vec<usize> {
+fn check_columns(table: &TableMeta, expression: &str) -> Vec<usize> {
     let bytes = expression.as_bytes();
     let mut at = 0;
     let mut places = Vec::new();
@@ -836,10 +843,10 @@ fn names_of(values: impl Iterator<Item = String>) -> Value {
 }
 
 /// Every base table in the catalog with the database and schema it is in.
-fn entries(catalog: &Catalog) -> impl Iterator<Item = (&Database, &Schema, &Table)> {
+fn entries(catalog: &Catalog) -> impl Iterator<Item = (&Database, &Schema, &TableMeta)> {
     catalog.databases().iter().flat_map(|database| {
         database.schemas().iter().flat_map(move |schema| {
-            schema.tables().iter().map(move |table| (database, schema, table))
+            schema.tables().iter().map(move |table| (database, schema, table.as_ref()))
         })
     })
 }
@@ -855,7 +862,7 @@ fn entries(catalog: &Catalog) -> impl Iterator<Item = (&Database, &Schema, &Tabl
 /// on it, as `PRIMARY KEY` or `UNIQUE`. Every other key, check and foreign key goes after the
 /// columns in the order they were written. A `NOT NULL` is left off a column of a primary key,
 /// which has it anyway.
-fn create_table(catalog: &Catalog, table: &Table) -> String {
+fn create_table(catalog: &Catalog, table: &TableMeta) -> String {
     let width = table.columns().len();
     let mut not_null = vec![false; width];
     let mut primary = vec![false; width];

@@ -19,12 +19,12 @@
 //! encoding to report, since the encoder has not run on them and will not until a checkpoint, so
 //! the honest answer is to leave them out rather than to claim they are stored plain.
 
-use brew_catalog::{Catalog, StoredPart};
-use brew_common::{Result, Value};
-use brew_functions::table::storage_info_fields;
+use brew_common::{Field, Result, Value};
 use brew_common::identifier::identifier_parts;
+use brew_functions::table::storage_info_fields;
+use brew_storage::persisted::StoredPart;
 
-use brew_common::Field;
+use crate::state::DatabaseState;
 use crate::system::text;
 
 /// Every stored part of every column of one table, in the columns the plan asked for.
@@ -38,17 +38,20 @@ use crate::system::text;
 /// If the name does not resolve to a table, if a page or checksum the reader has to open is
 /// invalid, or if the plan asks for a column this table does not have.
 pub(crate) fn storage_info(
-    catalog: &Catalog,
+    state: &DatabaseState,
     written: &str,
 ) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let parts = identifier_parts(written);
     let spelled: Vec<&str> = parts.iter().map(String::as_str).collect();
-    let name = catalog.resolve(&spelled)?;
-    let table = catalog.table(&name)?;
+    let name = state.catalog.resolve(&spelled)?;
+    let table = state.catalog.table(&name)?;
+    let Ok(cask) = state.cask(&name) else {
+        return Ok((storage_info_fields(), Vec::new()));
+    };
     let mut rows = Vec::new();
     for (at, field) in table.columns().iter().enumerate() {
         let column = i64::try_from(at).unwrap_or(i64::MAX);
-        for stored in table.stored(at)? {
+        for stored in cask.stored(at)? {
             rows.push(vec![
                 Value::BigInt(i64::try_from(stored.stripe).unwrap_or(i64::MAX)),
                 text(&field.name),

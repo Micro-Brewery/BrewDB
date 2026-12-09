@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use brew_logical_planner::bind::{Bound, Parameters, Placeholders, Write};
-use brew_catalog::{Catalog, DEFAULT_CATALOG, DETACHED, Entry, QualifiedName};
+use brew_catalog::{Catalog, DEFAULT_CATALOG, DETACHED, Entry, QualifiedName, TableMeta};
 use brew_common::{DeclaredType, Error, LogicalType, Memory, Origin, Result, Session, Value};
 use brew_parser::statement::{SqlStatement, StatementKind};
 use brew_logical_planner::{NodeRef, Plan};
@@ -14,6 +14,7 @@ use brew_vector::{Chunk, Vector};
 use crate::journal::Journal;
 use crate::result::QueryResult;
 use crate::settings::Settings;
+use crate::state::DatabaseState;
 
 use crate::query::kept;
 use crate::database::*;
@@ -43,7 +44,7 @@ impl Shared {
         sql: &str,
         query: &crate::query::Query<'_>,
     ) -> Option<Result<QueryResult>> {
-        if !self.inner.writable {
+        if !self.instance.writable {
             return None;
         }
         // An aborted or read only transaction is refused by the plan, in its words.
@@ -52,13 +53,13 @@ impl Shared {
             open => open.is_some(),
         };
         let writing = (!transacting).then(|| self.writing());
-        let mut catalog = self.write();
-        let (name, targets) = match direct.found.take(catalog.generation()) {
+        let mut state = self.write();
+        let (name, targets) = match direct.found.take(state.catalog.generation()) {
             Some(found) => found,
-            None => direct_targets(&catalog, direct)?,
+            None => direct_targets(&state, direct)?,
         };
         let journals = self.journals(&name);
-        let table = catalog.table(&name).ok()?;
+        let table = state.catalog.table(&name).ok()?;
         // The values as they were given are the row when there is one row with one for each
         // column, in order, and each is already its column's type, and then the table reads them
         // where they are. Anything else is gathered into rows of their own, which copies every
@@ -86,21 +87,21 @@ impl Shared {
         let result = filled.and_then(|()| {
             kept(sql, 0, query, |_| {
                 if transacting {
-                    self.refuse_row_keys_since(&catalog, &name, &rows)?;
+                    self.refuse_row_keys_since(&state, &name, &rows)?;
                 }
-                let table = catalog.table_appending(&name)?;
+                let (meta, cask) = state.table_appending(&name)?;
                 // Several rows go in together, so a key the last one repeats leaves out the first.
                 match rows.as_slice() {
-                    [row] => table.append_row(row)?,
-                    many => table
+                    [row] => cask.append_row(row)?,
+                    many => cask
                         .append_rows(&many.iter().map(|row| row.to_vec()).collect::<Vec<_>>())?,
                 }
                 if journals && let Some(rows) = &staged {
-                    self.stage_rows(&name, table.columns(), rows);
+                    self.stage_rows(&name, meta.columns(), rows);
                 }
                 if transacting && let Some(rows) = staged {
-                    let fields = table.columns();
-                    self.wrote(table.oid(), |written, _| written.appended_values(fields, rows));
+                    let fields = meta.columns();
+                    self.wrote(meta.oid(), |written, _| written.appended_values(fields, rows));
                 }
                 match &targets.returning {
                     Some(target) => self.returned(target, &rows),
@@ -111,9 +112,9 @@ impl Shared {
         // A failure aborts an open transaction in `in_transaction`, which every prepared statement
         // runs under.
         if result.is_ok() {
-            direct.found.keep(catalog.generation(), name, targets);
+            direct.found.keep(state.catalog.generation(), name, targets);
         }
-        drop(catalog);
+        drop(state);
         let settled = writing.map_or(Ok(()), |writing| self.settle(writing));
         Some(result.and_then(|result| settled.map(|()| result)))
     }
@@ -156,7 +157,7 @@ impl Shared {
         &self,
         rows: &mut [Vec<Value>],
         fills: &[(usize, crate::prepared::Fill)],
-        table: &brew_catalog::Table,
+        table: &TableMeta,
         query: &crate::query::Query<'_>,
     ) -> Result<()> {
         use crate::prepared::Fill;
@@ -212,28 +213,29 @@ impl Shared {
     ) -> Option<Result<QueryResult>> {
         let values =
             lookup.equal.iter().map(|(_, item)| given.value(item)).collect::<Option<Vec<_>>>()?;
-        let catalog = self.read();
-        let target = match lookup.found.get(catalog.naming()) {
+        let state = self.read();
+        let target = match lookup.found.get(state.catalog.naming()) {
             Some(target) => target,
             None => {
-                let target = Arc::new(lookup_target(&catalog, lookup)?);
-                lookup.found.keep(catalog.naming(), Arc::clone(&target));
+                let target = Arc::new(lookup_target(&state.catalog, lookup)?);
+                lookup.found.keep(state.catalog.naming(), Arc::clone(&target));
                 target
             }
         };
-        let table = catalog.table(&target.name).ok()?;
+        let table = state.catalog.table(&target.name).ok()?;
         if !keys_fit(table, &target.key, &values) {
             return None;
         }
+        let storage = state.table_storage(&target.name).ok()?.point_lookup()?;
         let mut unanswered = false;
         let result = kept(sql, 0, query, |_| {
-            let Some(point) = table.point(&target.key, &values, &target.columns)? else {
+            let Some(point) = storage.point(&target.key, &values, &target.columns)? else {
                 unanswered = true;
                 return Err(Error::internal("a point read the table cannot answer by its key"));
             };
             let chunks = match point {
-                brew_catalog::Point::Absent => Vec::new(),
-                brew_catalog::Point::Found(chunk) => vec![chunk],
+                brew_storage::Point::Absent => Vec::new(),
+                brew_storage::Point::Found(chunk) => vec![chunk],
             };
             let reservation = Memory::unlimited().reservation();
             let result = QueryResult::new(
@@ -274,24 +276,26 @@ impl Shared {
         let descending = range
             .descending
             .unwrap_or_else(|| self.reading("default_order", Settings::default_descending));
-        let catalog = self.read();
-        let target = match range.lookup.found.get(catalog.naming()) {
+        let state = self.read();
+        let target = match range.lookup.found.get(state.catalog.naming()) {
             Some(target) => target,
             None => {
-                let target = Arc::new(lookup_target(&catalog, &range.lookup)?);
-                range.lookup.found.keep(catalog.naming(), Arc::clone(&target));
+                let target = Arc::new(lookup_target(&state.catalog, &range.lookup)?);
+                range.lookup.found.keep(state.catalog.naming(), Arc::clone(&target));
                 target
             }
         };
-        let table = catalog.table(&target.name).ok()?;
+        let table = state.catalog.table(&target.name).ok()?;
         let [key] = target.key.as_slice() else { return None };
         if !keys_fit(table, &target.key, std::slice::from_ref(&bound)) {
             return None;
         }
+        let storage = state.table_storage(&target.name).ok()?.point_lookup()?;
         let mut unanswered = false;
         let result = kept(sql, 0, query, |_| {
             let reach = (range.reach, &bound);
-            let Some(chunks) = table.range(*key, reach, descending, limit, &target.columns)? else {
+            let Some(chunks) = storage.range(*key, reach, descending, limit, &target.columns)?
+            else {
                 unanswered = true;
                 return Err(Error::internal("a range read the table cannot answer by its key"));
             };
@@ -341,30 +345,31 @@ impl Shared {
         }
         let descending = front
             .order
-            .map(|order| order.unwrap_or_else(|| self.inner.settings.default_descending()));
-        let catalog = self.read();
-        let target = match front.lookup.found.get(catalog.naming()) {
+            .map(|order| order.unwrap_or_else(|| self.instance.settings.default_descending()));
+        let state = self.read();
+        let target = match front.lookup.found.get(state.catalog.naming()) {
             Some(target) => target,
             None => {
-                let target = Arc::new(lookup_target(&catalog, &front.lookup)?);
-                front.lookup.found.keep(catalog.naming(), Arc::clone(&target));
+                let target = Arc::new(lookup_target(&state.catalog, &front.lookup)?);
+                front.lookup.found.keep(state.catalog.naming(), Arc::clone(&target));
                 target
             }
         };
-        let table = catalog.table(&target.name).ok()?;
+        let table = state.catalog.table(&target.name).ok()?;
         let equal = front.equal;
         // A value that the normalized form of its column does not hold as the column does, such
         // as a `char(n)` with trailing spaces, is left to the plan, as for a point read.
         if !keys_fit(table, &target.key, &values) {
             return None;
         }
+        let storage = state.table_storage(&target.name).ok()?.point_lookup()?;
         let next = target.key.get(equal).copied();
         let bound = front.reach.and_then(|reach| Some((next?, reach, values.get(equal)?)));
         let order = descending.and_then(|descending| Some((next?, descending)));
         let mut unanswered = false;
         let result = kept(sql, 0, query, |_| {
             let fronted = (&target.key[..equal], &values[..equal]);
-            let read = table.prefix(fronted, bound, order, (limit, most), &target.columns)?;
+            let read = storage.prefix(fronted, bound, order, (limit, most), &target.columns)?;
             let Some(chunks) =
                 read.filter(|chunks| chunks.iter().map(Chunk::len).sum::<usize>() <= RANGE_ROWS)
             else {
@@ -391,12 +396,6 @@ impl Shared {
 }
 
 impl Shared {
-    /// The point plan a prepared statement of one of the shapes [`crate::prepared`] takes the short
-    /// way with runs as against the catalog as it is now, for [`crate::Prepared::explain`], or
-    /// `None` when it would go through the plan.
-    ///
-    /// What depends on the values is left out: a value that is not of its column's type, or a write
-    /// that would not fit its column, goes through the plan whatever this says.
     pub(crate) fn point_plan(&self, shape: crate::prepared::Shape<'_>) -> Option<String> {
         use crate::prepared::Shape;
         // Inside a transaction everything skips the plan, but a write not in one that is read
@@ -413,45 +412,49 @@ impl Shared {
         if refused {
             return None;
         }
-        let catalog = self.read();
+        let state = self.read();
         let named = |name: &QualifiedName, key: &[usize]| {
-            let fields = catalog.table(name).ok()?.columns();
+            let fields = state.catalog.table(name).ok()?.columns();
             let key: Vec<&str> = key.iter().map(|&at| fields[at].name.as_str()).collect();
             Some(format!("{}({})", name.table, key.join(", ")))
         };
         match shape {
             Shape::Insert(direct) => {
-                if !self.inner.writable {
+                if !self.instance.writable {
                     return None;
                 }
-                let (name, _) = direct_targets(&catalog, direct)?;
+                let (name, _) = direct_targets(&state, direct)?;
                 let plan = if direct.rows.len() == 1 { "InsertOne" } else { "InsertRows" };
                 Some(format!("{plan} {}", name.table))
             }
             Shape::Lookup(lookup) => {
-                let target = lookup_target(&catalog, lookup)?;
-                if !catalog.table(&target.name).ok()?.finds_by(&target.key) {
+                let target = lookup_target(&state.catalog, lookup)?;
+                let finds = match state.cask(&target.name) {
+                    Ok(cask) => cask.finds_by(&target.key),
+                    Err(_) => state.table_storage(&target.name).ok()?.point_lookup().is_some(),
+                };
+                if !finds {
                     return None;
                 }
                 Some(format!("POINT Lookup {}", named(&target.name, &target.key)?))
             }
             Shape::Write(write) if write.delete => {
-                let target = point_write_target(&catalog, write)?;
-                let table = catalog.table(&target.name).ok()?;
-                if !self.inner.writable
-                    || !table.finds_by(&target.key)
-                    || catalog.referenced(&target.name)
+                let target = point_write_target(&state.catalog, write)?;
+                let cask = state.cask(&target.name).ok()?;
+                if !self.instance.writable
+                    || !cask.finds_by(&target.key)
+                    || state.catalog.referenced(&target.name)
                 {
                     return None;
                 }
                 Some(format!("DeleteOne {}", named(&target.name, &target.key)?))
             }
             Shape::Write(write) => {
-                let target = point_write_target(&catalog, write)?;
-                let table = catalog.table(&target.name).ok()?;
-                if !self.inner.writable
-                    || !table.finds_by(&target.key)
-                    || !writes_in_place(&catalog, &target)
+                let target = point_write_target(&state.catalog, write)?;
+                let (table, cask) = state.table_and_cask(&target.name).ok()?;
+                if !self.instance.writable
+                    || !cask.finds_by(&target.key)
+                    || !writes_in_place(&state.catalog, &target)
                 {
                     return None;
                 }
@@ -466,26 +469,26 @@ impl Shared {
                 Some(format!("{plan} {key} SET {}", sets.join(", ")))
             }
             Shape::Range(range) => {
-                let target = lookup_target(&catalog, &range.lookup)?;
+                let target = lookup_target(&state.catalog, &range.lookup)?;
                 let [key] = target.key.as_slice() else { return None };
-                if !catalog.table(&target.name).ok()?.ranges_by(*key) {
+                if !state.cask(&target.name).ok()?.ranges_by(*key) {
                     return None;
                 }
                 Some(format!("Range {}", named(&target.name, &target.key)?))
             }
             Shape::Front(front) => {
-                let target = lookup_target(&catalog, &front.lookup)?;
+                let target = lookup_target(&state.catalog, &front.lookup)?;
                 let (front, next) = target.key.split_at(front.equal);
-                if !catalog.table(&target.name).ok()?.reads_front(front, next.first().copied()) {
+                if !state.cask(&target.name).ok()?.reads_front(front, next.first().copied()) {
                     return None;
                 }
                 Some(format!("Range {}", named(&target.name, &target.key)?))
             }
             Shape::Upsert(upsert) => {
-                if !self.inner.writable {
+                if !self.instance.writable {
                     return None;
                 }
-                let (name, _, key) = upsert_target(&catalog, upsert)?;
+                let (name, _, key) = upsert_target(&state, upsert)?;
                 Some(format!("Upsert {}", named(&name, &key)?))
             }
         }
@@ -493,23 +496,6 @@ impl Shared {
 }
 
 impl Shared {
-    /// Runs a prepared upsert of one row without binding it, or says it cannot and leaves
-    /// everything as it was, for [`Shared::execute_ast`] to run, see [`crate::prepared::Upsert`].
-    ///
-    /// The table has to be one a [`crate::prepared::Direct`] row goes straight into, with one key
-    /// and no unique index beside it, which is the key the statement names if it names one, and no
-    /// foreign key pointing at it. The row is worked out as an insert's is and its key looked up.
-    /// A row the table does not hold goes in as [`Shared::insert_direct`] puts it in. A held row is
-    /// left alone for `DO NOTHING` and `OR IGNORE`, and otherwise takes its new values where it is,
-    /// as [`Shared::write_point`] writes it, as long as none of them is in the key. A value that is
-    /// not already its column's type or a widening of it, a sum that does not fit, or a null
-    /// anywhere the table refuses one goes the long way, so the plan says what it says about them.
-    ///
-    /// Inside a transaction the row is the transaction's own, as for [`Shared::write_point`], and
-    /// noted as an insert or an update for the commit to rebase. A held row is claimed first
-    /// whenever a transaction is open anywhere, and one somebody else holds goes the long way. So
-    /// does a new key another transaction committed since the snapshot, which the plan's upsert
-    /// does not see and its commit refuses.
     pub(crate) fn upsert_point(
         &self,
         upsert: &crate::prepared::Upsert,
@@ -518,7 +504,7 @@ impl Shared {
         query: &crate::query::Query<'_>,
     ) -> Option<Result<QueryResult>> {
         use crate::prepared::{Action, Change, Source};
-        if !self.inner.writable {
+        if !self.instance.writable {
             return None;
         }
         // An aborted or read only transaction is refused by the plan, in its words.
@@ -527,9 +513,9 @@ impl Shared {
             open => open.is_some(),
         };
         let writing = (!transacting).then(|| self.writing());
-        let mut catalog = self.write();
-        let (name, targets, key) = upsert_target(&catalog, upsert)?;
-        let table = catalog.table(&name).ok()?;
+        let mut state = self.write();
+        let (name, targets, key) = upsert_target(&state, upsert)?;
+        let (table, cask) = state.table_and_cask(&name).ok()?;
         let fields = table.columns();
         let [items] = upsert.insert.rows.as_slice() else { return None };
         let row = typed_row(items, given, &targets, table)?;
@@ -538,29 +524,29 @@ impl Shared {
         }
         let values: Vec<Value> = key.iter().map(|&at| row[at].clone()).collect();
         let all: Vec<usize> = (0..fields.len()).collect();
-        let spotted = table.spot(&key, &values, &all).ok()??;
+        let spotted = cask.spot(&key, &values, &all).ok()??;
         query.reads().note_key(table, &key, &values);
         let Some((spot, held)) = spotted else {
             // Nobody holds the key, so the row goes in.
             let staged = self.journals(&name).then(|| vec![row.clone()]);
             if transacting {
-                self.refuse_row_keys_since(&catalog, &name, &[row.as_slice()]).ok()?;
+                self.refuse_row_keys_since(&state, &name, &[row.as_slice()]).ok()?;
             }
             let result = kept(sql, 0, query, |_| {
-                let table = catalog.table_appending(&name)?;
-                table.append_row(&row)?;
+                let (meta, cask) = state.table_appending(&name)?;
+                cask.append_row(&row)?;
                 if let Some(rows) = &staged {
-                    self.stage_rows(&name, table.columns(), rows);
+                    self.stage_rows(&name, meta.columns(), rows);
                 }
                 if transacting {
-                    let fields = table.columns();
-                    self.wrote(table.oid(), |written, _| {
+                    let fields = meta.columns();
+                    self.wrote(meta.oid(), |written, _| {
                         written.appended_values(fields, vec![row])
                     });
                 }
                 QueryResult::changed(1)
             });
-            drop(catalog);
+            drop(state);
             let settled = writing.map_or(Ok(()), |writing| self.settle(writing));
             return Some(result.and_then(|result| settled.map(|()| result)));
         };
@@ -584,7 +570,7 @@ impl Shared {
         let mut written = Vec::new();
         match &upsert.action {
             Action::Nothing => {
-                drop(catalog);
+                drop(state);
                 drop(writing);
                 return Some(kept(sql, 0, query, |_| QueryResult::changed(0)));
             }
@@ -628,7 +614,7 @@ impl Shared {
         }
         let watched = transacting || self.registry().watched();
         let claim = if watched {
-            self.claim(table, false, (&[spot.number], table.rows().len()), None).ok()?
+            self.claim(table, cask, false, (&[spot.number], cask.rows().len()), None).ok()?
         } else {
             None
         };
@@ -652,7 +638,7 @@ impl Shared {
         });
         let mut unanswered = false;
         let result = kept(sql, 0, query, |_| {
-            if !catalog.put_row(&name, spot, &sets, &written, &image)? {
+            if !state.put_row(&name, spot, &sets, &written, &image)? {
                 unanswered = true;
                 return Err(Error::internal("an upsert the row cannot take where it is"));
             }
@@ -672,30 +658,13 @@ impl Shared {
         if unanswered {
             return None;
         }
-        drop(catalog);
+        drop(state);
         let settled = writing.map_or(Ok(()), |writing| self.settle(writing));
         Some(result.and_then(|result| settled.map(|()| result)))
     }
 }
 
 impl Shared {
-    /// Runs a prepared write by key without binding it, or says it cannot and leaves everything as
-    /// it was, for [`Shared::execute_ast`] to run, see [`crate::prepared::PointWrite`].
-    ///
-    /// Everything that could make the plan's answer differ is checked before anything is touched:
-    /// a table with checks, a declared order or a foreign key either way, a column the `SET` names
-    /// in a key or a unique index, a value that is not already its column's type or a widening of
-    /// it, a sum that does not fit its column, and a null for a `NOT NULL` column. The row is read
-    /// by its key, written where it is, logged the way the plan's update of it would be, and
-    /// committed.
-    ///
-    /// Inside a transaction the row is the one in the transaction's own catalog, written without
-    /// the writer lock and noted for the commit, as the plan's update does there. Whenever a
-    /// transaction is open anywhere the row is claimed first, against what the other transactions
-    /// claimed and what was committed since this one's snapshot. A row somebody else holds goes
-    /// the long way, which fails it in the pin's words or waits for the holder under
-    /// `lock_timeout`. A page a snapshot still shares is copied before it is written, so nobody
-    /// else sees the write before it commits.
     pub(crate) fn write_point(
         &self,
         write: &crate::prepared::PointWrite,
@@ -704,7 +673,7 @@ impl Shared {
         query: &crate::query::Query<'_>,
     ) -> Option<Result<QueryResult>> {
         use crate::prepared::Set;
-        if !self.inner.writable {
+        if !self.instance.writable {
             return None;
         }
         let keys = write
@@ -719,26 +688,26 @@ impl Shared {
             open => open.is_some(),
         };
         let writing = (!transacting).then(|| self.writing());
-        let mut catalog = self.write();
-        let target = match write.lookup.found.get(catalog.naming()) {
+        let mut state = self.write();
+        let target = match write.lookup.found.get(state.catalog.naming()) {
             Some(target) => target,
             None => {
-                let target = Arc::new(point_write_target(&catalog, write)?);
-                write.lookup.found.keep(catalog.naming(), Arc::clone(&target));
+                let target = Arc::new(point_write_target(&state.catalog, write)?);
+                write.lookup.found.keep(state.catalog.naming(), Arc::clone(&target));
                 target
             }
         };
         let name = &target.name;
         let sets = target.sets.as_slice();
-        let table = catalog.table(name).ok()?;
-        if !writes_in_place(&catalog, &target) || !keys_fit(table, &target.key, &keys) {
+        let (table, cask) = state.table_and_cask(name).ok()?;
+        if !writes_in_place(&state.catalog, &target) || !keys_fit(table, &target.key, &keys) {
             return None;
         }
-        let spotted = table.spot(&target.key, &keys, &target.columns).ok()??;
+        let spotted = cask.spot(&target.key, &keys, &target.columns).ok()??;
         query.reads().note_key(table, &target.key, &keys);
         let Some((spot, row)) = spotted else {
             // No row holds the key, so nothing changes and there is nothing to commit.
-            drop(catalog);
+            drop(state);
             drop(writing);
             return Some(kept(sql, 0, query, |_| QueryResult::changed(0)));
         };
@@ -747,9 +716,9 @@ impl Shared {
             // Only added to, which another writer adding to the row does not meet, unless waiting
             // is off and every write of a row is to fail as the pin's does.
             let delta = write.sets.iter().all(|(_, set)| matches!(set, Set::Add(..)))
-                && !self.inner.settings.lock_timeout().is_zero();
-            let at = (&[spot.number][..], table.rows().len());
-            self.claim(table, false, at, Some((sets, delta))).ok()?
+                && !self.instance.settings.lock_timeout().is_zero();
+            let at = (&[spot.number][..], cask.rows().len());
+            self.claim(table, cask, false, at, Some((sets, delta))).ok()?
         } else {
             None
         };
@@ -801,7 +770,7 @@ impl Shared {
         });
         let mut unanswered = false;
         let result = kept(sql, 0, query, |_| {
-            if !catalog.put_row(name, spot, sets, &values, &row)? {
+            if !state.put_row(name, spot, sets, &values, &row)? {
                 unanswered = true;
                 return Err(Error::internal("a write by key the row cannot take where it is"));
             }
@@ -821,22 +790,13 @@ impl Shared {
         if unanswered {
             return None;
         }
-        drop(catalog);
+        drop(state);
         let settled = writing.map_or(Ok(()), |writing| self.settle(writing));
         Some(result.and_then(|result| settled.map(|()| result)))
     }
 }
 
 impl Shared {
-    /// Runs a prepared delete by key without binding it, or says it cannot and leaves everything
-    /// as it was, for [`Shared::execute_ast`] to run, see [`crate::prepared::PointWrite`].
-    ///
-    /// The row is found by its key and taken out where it is, see
-    /// [`brew_catalog::Table::remove_rows`], rather than by a scan of every row that flags the one,
-    /// and logged and committed the way the plan's delete of it would be. A table some foreign key
-    /// points into goes the long way, because the plan checks that no row is left without its
-    /// parent. Inside a transaction the row is the one in the transaction's own catalog and is
-    /// claimed first, as for [`Shared::write_point`].
     pub(crate) fn delete_point(
         &self,
         write: &crate::prepared::PointWrite,
@@ -844,7 +804,7 @@ impl Shared {
         sql: &str,
         query: &crate::query::Query<'_>,
     ) -> Option<Result<QueryResult>> {
-        if !self.inner.writable {
+        if !self.instance.writable {
             return None;
         }
         let keys = write
@@ -858,41 +818,41 @@ impl Shared {
             open => open.is_some(),
         };
         let writing = (!transacting).then(|| self.writing());
-        let mut catalog = self.write();
-        let target = match write.lookup.found.get(catalog.naming()) {
+        let mut state = self.write();
+        let target = match write.lookup.found.get(state.catalog.naming()) {
             Some(target) => target,
             None => {
-                let target = Arc::new(point_write_target(&catalog, write)?);
-                write.lookup.found.keep(catalog.naming(), Arc::clone(&target));
+                let target = Arc::new(point_write_target(&state.catalog, write)?);
+                write.lookup.found.keep(state.catalog.naming(), Arc::clone(&target));
                 target
             }
         };
         let name = &target.name;
-        if catalog.referenced(name) {
+        if state.catalog.referenced(name) {
             return None;
         }
-        let table = catalog.table(name).ok()?;
-        let spotted = table.spot(&target.key, &keys, &target.key).ok()??;
+        let (table, cask) = state.table_and_cask(name).ok()?;
+        let spotted = cask.spot(&target.key, &keys, &target.key).ok()??;
         query.reads().note_key(table, &target.key, &keys);
         let Some((spot, _)) = spotted else {
-            drop(catalog);
+            drop(state);
             drop(writing);
             return Some(kept(sql, 0, query, |_| QueryResult::changed(0)));
         };
         let number = [spot.number];
-        let len = table.rows().len();
+        let len = cask.rows().len();
         let watched = transacting || self.registry().watched();
         let claim =
-            if watched { self.claim(table, true, (&number, len), None).ok()? } else { None };
+            if watched { self.claim(table, cask, true, (&number, len), None).ok()? } else { None };
         let oid = table.oid();
         let logs = self.journal().as_ref().is_some_and(Journal::logs);
         let staged = logs.then(|| {
             let journal = self.journal();
             journal.as_ref()?.encode_delete(&name.schema, &name.table, &number)
         });
-        let workers = self.inner.pool.threads();
+        let workers = self.instance.pool.threads();
         let result = kept(sql, 0, query, |_| {
-            catalog.table_appending(name)?.remove_rows(&number, workers)?;
+            state.table_appending(name)?.1.remove_rows(&number, workers)?;
             if let Some(marks) = claim {
                 self.claimed(oid, marks);
             }
@@ -904,7 +864,7 @@ impl Shared {
             }
             QueryResult::changed(1)
         });
-        drop(catalog);
+        drop(state);
         let settled = writing.map_or(Ok(()), |writing| self.settle(writing));
         Some(result.and_then(|result| settled.map(|()| result)))
     }
@@ -974,32 +934,21 @@ impl Shared {
     /// What a description of a statement depends on: the catalog, the database settings and the
     /// session. Two equal stamps describe a statement the same way.
     pub(crate) fn stamp(&self) -> (u64, u64, Session) {
-        let generation = self.read().generation();
-        (generation, self.inner.settings_revision.load(Ordering::Relaxed), self.session())
+        let generation = self.read().catalog.generation();
+        (generation, self.instance.settings_revision.load(Ordering::Relaxed), self.session())
     }
 }
 
-/// The table a [`crate::prepared::Direct`] insert names and the column each of its items lands in,
-/// or `None` when the table needs the plan: it is not a plain table of the default database, it
-/// has a constraint, a default the row leaves out, or a column list that does not match.
-/// The values a [`Shared::insert_direct`] was given, when they are its row as they are: given by
-/// position, one for each column of `fields` in order, each landing on its own column, and each a
-/// null its column takes or a value of its column's type.
-/// The table a [`crate::prepared::Upsert`] writes, where its row's items land, and the columns of
-/// the one key the table has, or `None` when the table is not one a short upsert can write: not
-/// one a [`crate::prepared::Direct`] row goes into, more than one key or unique index, a key the
-/// statement names that is not that one, a key the table cannot find a row by, a `DO UPDATE` of
-/// a column of the key, or a foreign key of another table pointing at it.
 pub(crate) fn upsert_target(
-    catalog: &Catalog,
+    state: &DatabaseState,
     upsert: &crate::prepared::Upsert,
 ) -> Option<(QualifiedName, Vec<usize>, Vec<usize>)> {
-    let (name, targets) = direct_targets(catalog, &upsert.insert)?;
+    let (name, targets) = direct_targets(state, &upsert.insert)?;
     if !targets.fills.is_empty() {
         return None;
     }
     let targets = targets.at;
-    let table = catalog.table(&name).ok()?;
+    let (table, cask) = state.table_and_cask(&name).ok()?;
     let guards = table.guards();
     let [guard] = guards.as_slice() else { return None };
     if !upsert.key.is_empty() {
@@ -1042,7 +991,10 @@ pub(crate) fn upsert_target(
             return None;
         }
     }
-    let pointed = catalog.tables().any(|held| held.foreign().iter().any(|key| key.table == name));
+    let pointed = state
+        .catalog
+        .tables()
+        .any(|held| held.foreign().iter().any(|key| key.table == name));
     // A `DO UPDATE` of a column of the key moves the row to another key, which is the plan's.
     let rekeys = match &upsert.action {
         crate::prepared::Action::Update(changes) => changes.iter().any(|(column, _)| {
@@ -1053,7 +1005,7 @@ pub(crate) fn upsert_target(
         }),
         _ => false,
     };
-    if pointed || rekeys || !table.finds_by(&guard.columns) {
+    if pointed || rekeys || !cask.finds_by(&guard.columns) {
         return None;
     }
     Some((name, targets, guard.columns.clone()))
@@ -1065,7 +1017,7 @@ pub(crate) fn typed_row(
     items: &[crate::prepared::Item],
     given: crate::prepared::Given<'_>,
     targets: &[usize],
-    table: &brew_catalog::Table,
+    table: &TableMeta,
 ) -> Option<Vec<Value>> {
     let fields = table.columns();
     let mut row = vec![Value::Null; fields.len()];
@@ -1095,7 +1047,7 @@ pub(crate) fn as_given<'a>(
     direct: &crate::prepared::Direct,
     given: crate::prepared::Given<'a>,
     targets: &[usize],
-    table: &brew_catalog::Table,
+    table: &TableMeta,
 ) -> Option<&'a [Value]> {
     let fields = table.columns();
     use crate::prepared::{Given, Item};
@@ -1136,7 +1088,7 @@ pub(crate) fn fits_declared(value: &Value, declared: Option<DeclaredType>) -> bo
 
 /// Whether the key values of a point read or a point write fit the key columns as
 /// [`fits_declared`] has it.
-pub(crate) fn keys_fit(table: &brew_catalog::Table, key: &[usize], values: &[Value]) -> bool {
+pub(crate) fn keys_fit(table: &TableMeta, key: &[usize], values: &[Value]) -> bool {
     key.iter().zip(values).all(|(&at, value)| fits_declared(value, table.declared_type(at)))
 }
 
@@ -1144,9 +1096,10 @@ pub(crate) fn keys_fit(table: &brew_catalog::Table, key: &[usize], values: &[Val
 /// the table is not a plain one, a column is named twice or not at all, or a column the insert
 /// leaves out has a default that [`fill_of`] does not know.
 pub(crate) fn direct_targets(
-    catalog: &Catalog,
+    state: &DatabaseState,
     direct: &crate::prepared::Direct,
 ) -> Option<(QualifiedName, crate::prepared::Targets)> {
+    let catalog = &state.catalog;
     let parts: Vec<&str> = direct.name.iter().map(String::as_str).collect();
     let name = catalog.resolve(&parts).ok()?;
     if !name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)
@@ -1155,6 +1108,10 @@ pub(crate) fn direct_targets(
         return None;
     }
     let table = catalog.table(&name).ok()?;
+    // External (non-CaskTable) storages route through the statement writer path (`create_writer`).
+    if state.cask(&name).is_err() {
+        return None;
+    }
     if !table.checks().is_empty()
         || !table.foreign().is_empty()
         || table.clustering().is_some()
@@ -1212,7 +1169,7 @@ pub(crate) fn direct_targets(
 /// gives `None` and the plan reads the default.
 pub(crate) fn fill_of(
     catalog: &Catalog,
-    table: &brew_catalog::Table,
+    table: &TableMeta,
     at: usize,
     text: &str,
 ) -> Option<crate::prepared::Fill> {

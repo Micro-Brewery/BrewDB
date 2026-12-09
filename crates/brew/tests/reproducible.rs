@@ -16,7 +16,7 @@
 
 use brew::Database;
 use brew_catalog::QualifiedName;
-use brew_catalog::table::Rows;
+use brew_storage::Rows;
 use brew_storage_native::Reads;
 
 /// Queries with enough shape in them that a cardinality estimate could move a plan if anything let
@@ -57,18 +57,21 @@ fn plans(database: &Database) -> Vec<String> {
 
 /// What the file behind the one table in this database has been read for.
 fn reads(database: &Database) -> Reads {
-    database.with_catalog(|catalog| {
-        let name = QualifiedName::new("memory".to_owned(), "main".to_owned(), "t".to_owned());
-        let table = catalog.table(&name).expect("the one table");
-        match table.rows() {
-            Rows::Native(reader) => {
-                brew_storage_native::native_reader(reader.as_ref()).expect("native reader").reads()
+    let name = QualifiedName::new("memory".to_owned(), "main".to_owned(), "t".to_owned());
+    database
+        .with_table_storage(&name, |storage| {
+            match storage.row_storage().expect("row storage").rows() {
+                Rows::Native(reader) => {
+                    brew_storage_native::native_reader(reader.as_ref())
+                        .expect("native reader")
+                        .reads()
+                }
+                Rows::Memory(_) | Rows::Grown(_, _) | Rows::Masked(..) => {
+                    panic!("the table has rows in memory, so this test is not testing a file")
+                }
             }
-            Rows::Memory(_) | Rows::Grown(_, _) | Rows::Masked(..) => {
-                panic!("the table has rows in memory, so this test is not testing a file")
-            }
-        }
-    })
+        })
+        .expect("the one table")
 }
 
 #[test]

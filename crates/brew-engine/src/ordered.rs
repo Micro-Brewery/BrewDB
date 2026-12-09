@@ -20,10 +20,13 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use brew_catalog::{Catalog, QualifiedName, Rows};
+use brew_catalog::QualifiedName;
 use brew_common::value::{civil_from_days, days_from_civil};
 use brew_common::{Clustering, Error, Field, LogicalType, Result, Value, Width};
+use brew_storage::Rows;
 use brew_vector::{Chunk, Vector};
+
+use crate::state::DatabaseState;
 
 /// Rows a part holds, the same number the plain write cuts at.
 const PART_ROWS: usize = 8_192;
@@ -50,14 +53,14 @@ impl Orders {
     /// and its children are ordered by that.
     pub(crate) fn of(
         &mut self,
-        catalog: &Catalog,
+        state: &DatabaseState,
         name: &QualifiedName,
         whole: &dyn Fn(&QualifiedName) -> bool,
     ) -> Result<Option<Arc<Vec<u32>>>> {
         if let Some(known) = self.known(name) {
             return Ok(known);
         }
-        let worked = self.work_out(catalog, name, whole, 0)?;
+        let worked = self.work_out(state, name, whole, 0)?;
         self.known.push((name.clone(), worked.clone()));
         Ok(worked)
     }
@@ -70,27 +73,27 @@ impl Orders {
 
     fn work_out(
         &mut self,
-        catalog: &Catalog,
+        state: &DatabaseState,
         name: &QualifiedName,
         whole: &dyn Fn(&QualifiedName) -> bool,
         depth: usize,
     ) -> Result<Option<Arc<Vec<u32>>>> {
-        let table = catalog.table(name)?;
+        let Ok((table, cask)) = state.table_and_cask(name) else { return Ok(None) };
         let Some(clustering) = table.clustering() else { return Ok(None) };
-        if !whole(name) || table.rows().is_empty() {
+        if !whole(name) || cask.rows().is_empty() {
             return Ok(None);
         }
         let Some(parent) = clustering.parent() else {
-            if table.clustering_is_stored() {
+            if cask.clustering_is_stored() {
                 return Ok(None);
             }
-            return Ok(Some(Arc::new(by_own(table.rows(), clustering)?)));
+            return Ok(Some(Arc::new(by_own(cask.rows(), clustering)?)));
         };
         // A parent dropped since the declaration orders nothing, and neither does a chain of
         // parents that comes back round on itself, which the setting cannot stop since each step
         // of it is a separate entry.
         let Ok(parent_name) =
-            catalog.resolve(&[name.catalog.as_str(), name.schema.as_str(), parent.table()])
+            state.catalog.resolve(&[name.catalog.as_str(), name.schema.as_str(), parent.table()])
         else {
             return Ok(None);
         };
@@ -100,15 +103,17 @@ impl Orders {
         let moved = match self.known(&parent_name) {
             Some(known) => known,
             None => {
-                let worked = self.work_out(catalog, &parent_name, whole, depth + 1)?;
+                let worked = self.work_out(state, &parent_name, whole, depth + 1)?;
                 self.known.push((parent_name.clone(), worked.clone()));
                 worked
             }
         };
-        if moved.is_none() && table.clustering_is_stored() {
+        if moved.is_none() && cask.clustering_is_stored() {
             return Ok(None);
         }
-        let parent_table = catalog.table(&parent_name)?;
+        let Ok((parent_table, parent_cask)) = state.table_and_cask(&parent_name) else {
+            return Ok(None);
+        };
         let mut theirs = Vec::with_capacity(parent.columns().len());
         for column in parent.columns() {
             let Some(at) = parent_table
@@ -122,9 +127,9 @@ impl Orders {
         }
         let own = clustering.columns().iter().map(|&at| at as usize).collect::<Vec<_>>();
         let order = through(
-            table.rows(),
+            cask.rows(),
             &own,
-            parent_table.rows(),
+            parent_cask.rows(),
             &theirs,
             moved.as_ref().map(|order| order.as_slice()),
         )?;

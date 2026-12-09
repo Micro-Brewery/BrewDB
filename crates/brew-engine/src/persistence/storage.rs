@@ -5,19 +5,23 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use brew_catalog::{Catalog, DEFAULT_CATALOG, Key, KeyLog, QualifiedName};
+use brew_catalog::{Catalog, DEFAULT_CATALOG, Key, QualifiedName, TableMeta};
 use brew_common::{Clustering, Error, Field, LogicalType, Result, Value};
 use brew_pipeline::legacy::Sink;
 use brew_pipeline::{Lease, Morsel, Progress};
+use brew_storage::Rows;
 use brew_storage::graph_model::{Edge, Relationship};
 use brew_storage::persisted::{
     Constraints, GoneRows, KEY_RUNS_SECTION, LogAnchor, PersistedBatchWriter, PersistedPageCache,
     PersistedStreamLane, PersistedStreamWriter, SectionAttachment, StreamWriteSpec, ViewEntry,
 };
+use brew_storage_native::{CaskTable, KeyLog, KeySpec};
 use brew_vector::{Chunk, Data, Form, Selection, Vector};
 
+use super::codec::stored_constraints;
 use super::{dropped, held_rows};
 use crate::database::*;
+use crate::state::{DatabaseState, key_specs};
 
 pub(crate) use brew_storage::persisted::check_block_size;
 
@@ -35,9 +39,9 @@ pub(crate) fn option_flag(value: &Value) -> Result<bool> {
 
 /// Whether `database` is written to a file, which is the database the session opened when it has
 /// one and any attached database with a file behind it that is not read only.
-pub(crate) fn holds_a_file(inner: &Inner, catalog: &Catalog, database: &str) -> bool {
+pub(crate) fn holds_a_file(instance: &DatabaseInstance, catalog: &Catalog, database: &str) -> bool {
     if database.eq_ignore_ascii_case(DEFAULT_CATALOG) {
-        return inner.path.is_some() && inner.writable;
+        return instance.path.is_some() && instance.writable;
     }
     catalog.attached(database).is_some_and(|held| held.path().is_some() && !held.read_only())
 }
@@ -89,25 +93,29 @@ pub(crate) fn same_views(held: &[ViewEntry], wanted: &[ViewEntry]) -> bool {
 /// run either way and only the time is different. What did and did not get built is `brew_links()`.
 pub(crate) fn index(
     path: &Path,
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     links: &str,
     pages: &Arc<dyn PersistedPageCache>,
     only: Option<&BTreeSet<String>>,
 ) -> Result<()> {
     let store = crate::persisted_store();
-    let declared = crate::system::links::declared(catalog, links);
+    let declared = crate::system::links::declared(&state.catalog, links);
     if declared.is_empty() {
         return Ok(());
     }
     let mut wanted: Vec<(QualifiedName, Vec<usize>)> = Vec::new();
     for link in &declared {
         let [column] = &link.parent.columns[..] else { continue };
-        let Some(table) = catalog
+        let Some(table) = state
+            .catalog
             .stored_tables_in(DEFAULT_CATALOG)
             .find(|table| table.name().table.eq_ignore_ascii_case(&link.parent.table))
         else {
             continue;
         };
+        if state.cask_by_oid(table.oid()).is_none() {
+            continue;
+        }
         let Some(at) = table.column_index(column) else { continue };
         if !store.is_mappable_key_type(&table.columns()[at].ty) {
             continue;
@@ -122,7 +130,7 @@ pub(crate) fn index(
             None => wanted.push((name, vec![at])),
         }
     }
-    let mut edges = edges_of(catalog, &declared);
+    let mut edges = edges_of(&state.catalog, &declared);
     if let Some(only) = only {
         let touched = edges
             .iter()
@@ -141,7 +149,8 @@ pub(crate) fn index(
     if !edges.is_empty() {
         store.build_links(path, &edges)?;
         for edge in &edges {
-            let Some(name) = catalog
+            let Some(name) = state
+                .catalog
                 .stored_tables_in(DEFAULT_CATALOG)
                 .find(|table| table.name().table == edge.child)
                 .map(|table| table.name().clone())
@@ -153,25 +162,23 @@ pub(crate) fn index(
             }
         }
     }
-    rebind(path, catalog, &names, pages)
+    rebind(path, state, &names, pages)
 }
 
-/// Sketches the long text columns of every table in the file that has no current sketch, and
-/// records the rows of each value of its coded text columns.
 pub(crate) fn sketch(
     path: &Path,
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     pages: &Arc<dyn PersistedPageCache>,
-    beside: impl FnOnce(&mut Catalog) -> Result<()>,
+    beside: impl FnOnce(&mut DatabaseState) -> Result<()>,
 ) -> Result<()> {
     let pending = crate::persisted_store().prepare_text_sketches(path, pages.as_ref())?;
     let tables = pending.tables().to_vec();
     let (sketched, linked) = if tables.is_empty() {
-        (Ok(()), beside(catalog))
+        (Ok(()), beside(state))
     } else {
         std::thread::scope(|scope| {
             let sketching = scope.spawn(move || pending.build());
-            let linked = beside(catalog);
+            let linked = beside(state);
             let sketched = sketching
                 .join()
                 .unwrap_or_else(|_| Err(Error::internal("the text sections' thread panicked")));
@@ -182,7 +189,8 @@ pub(crate) fn sketch(
     sketched?;
     let mut names = Vec::new();
     for table in &tables {
-        if let Some(name) = catalog
+        if let Some(name) = state
+            .catalog
             .tables()
             .find(|held| held.name().table == *table)
             .map(|held| held.name().clone())
@@ -193,7 +201,7 @@ pub(crate) fn sketch(
     if names.is_empty() {
         return Ok(());
     }
-    rebind(path, catalog, &names, pages)
+    rebind(path, state, &names, pages)
 }
 
 /// The declared relationships whose four names all resolve, as the link builder wants them.
@@ -226,7 +234,7 @@ pub(crate) fn edges_of(catalog: &Catalog, declared: &[Relationship]) -> Vec<Edge
 }
 
 /// The number the graph sections name a key over these columns by, when there is one.
-pub(crate) fn key_in(table: &brew_catalog::Table, columns: &[String]) -> Option<usize> {
+pub(crate) fn key_in(table: &TableMeta, columns: &[String]) -> Option<usize> {
     let store = crate::persisted_store();
     let at = columns.iter().map(|column| table.column_index(column)).collect::<Option<Vec<_>>>()?;
     if !at.iter().all(|&at| store.is_mappable_key_type(&table.columns()[at].ty)) {
@@ -236,18 +244,20 @@ pub(crate) fn key_in(table: &brew_catalog::Table, columns: &[String]) -> Option<
 }
 
 /// Seals the keys of every table of the file into a run each, for the keys and unique indexes
-/// whose run is missing or covers too little of the table now. See `brew_catalog::sealed`.
+/// whose run is missing or covers too little of the table now. See `brew_storage::sealed`.
 pub(crate) fn seal(
     path: &Path,
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     pages: &Arc<dyn PersistedPageCache>,
 ) -> Result<()> {
     let store = crate::persisted_store();
-    let wanted = catalog
+    let wanted = state
+        .catalog
         .stored_tables_in(DEFAULT_CATALOG)
-        .map(|table| {
-            let keys = table.point_keys().into_iter().map(<[usize]>::to_vec).collect::<Vec<_>>();
-            (table.name().clone(), keys)
+        .filter_map(|table| {
+            let cask = state.cask_by_oid(table.oid())?;
+            let keys = cask.point_keys().into_iter().map(<[usize]>::to_vec).collect::<Vec<_>>();
+            Some((table.name().clone(), keys))
         })
         .filter(|(_, keys)| !keys.is_empty())
         .collect::<Vec<_>>();
@@ -260,11 +270,11 @@ pub(crate) fn seal(
         let Ok(reader) = native.table(&name.table) else { continue };
         let mut payloads = Vec::new();
         for key in keys {
-            if brew_catalog::sealed::current(reader.as_ref(), key) {
+            if brew_storage::sealed::current(reader.as_ref(), key) {
                 continue;
             }
-            if let Some(payload) = brew_catalog::sealed::seal(reader.as_ref(), key)? {
-                payloads.push((key.len(), brew_catalog::sealed::id(key), payload));
+            if let Some(payload) = brew_storage::sealed::seal(reader.as_ref(), key)? {
+                payloads.push((key.len(), brew_storage::sealed::id(key), payload));
             }
         }
         if payloads.is_empty() {
@@ -276,7 +286,7 @@ pub(crate) fn seal(
                 kind: *KEY_RUNS_SECTION,
                 id,
                 flags: 0,
-                header_bytes: u32::try_from(brew_catalog::sealed::head_bytes(columns))
+                header_bytes: u32::try_from(brew_storage::sealed::head_bytes(columns))
                     .unwrap_or(u32::MAX),
                 bytes,
             })
@@ -288,52 +298,30 @@ pub(crate) fn seal(
     if names.is_empty() {
         return Ok(());
     }
-    rebind(path, catalog, &names, pages)
+    rebind(path, state, &names, pages)
 }
 
 /// Points every table at the generation the file now holds.
 pub(crate) fn rebind(
     path: &Path,
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     names: &[QualifiedName],
     pages: &Arc<dyn PersistedPageCache>,
 ) -> Result<()> {
     let native = crate::persisted_store().open_catalog(path, Some(pages.as_ref()))?;
     for name in names {
+        if state.cask(name).is_err() {
+            continue;
+        }
         let reader = native.table(&name.table)?;
-        catalog.table_mut(name)?.rebind_native(reader)?;
+        state.cask_mut(name)?.rebind_native(reader)?;
     }
     Ok(())
 }
 
-/// Writes the tables that changed into a new generation over the committed file, if it can.
-///
-/// It can when the file exists and names exactly the tables the catalog says are already native.
-/// Then the ones it names are carried forward untouched and the rest are appended, and the cost of
-/// the checkpoint is the size of what changed rather than the size of the database. That is the
-/// difference between loading eight TPC-H tables one statement at a time and loading one of them
-/// eight times over.
-///
-/// A table the file holds with no rows counts as one of the ones that changed rather than as a
-/// disagreement, when the catalog has rows for it now. That is what a loading script leaves behind:
-/// the schema is committed empty by one statement and each table is filled by the next. A table
-/// with a primary key cannot stream into the file, because the sink does not check keys, so it
-/// fills in memory and arrives here. Before this, it arrived as a disagreement, and every one of
-/// those statements rewrote the whole database, which made loading the 21 tables of the JOB schema
-/// one at a time cost more than twenty times what loading them took.
-///
-/// A table the file holds with rows, which rows were appended to since, is extended rather than
-/// written again: its stripes stay where they are and only the rows since are written after them,
-/// see [`brew_storage::persisted::PersistedDatabaseStore::begin_extend`]. Before this, one row inserted into a table of a hundred
-/// million made the next checkpoint write all hundred million again.
-///
-/// It cannot when the file is not there, when nothing in the catalog is native yet, or when the two
-/// disagree about which tables exist, and the caller writes the whole file instead. A file that is
-/// there but is not a native file this build can read is an error either way, so the error from
-/// reading it is returned rather than swallowed into a rewrite that would overwrite it.
 pub(crate) fn appended(
     path: &Path,
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     names: &[QualifiedName],
     views: &[ViewEntry],
     anchor: Option<&LogAnchor>,
@@ -348,19 +336,19 @@ pub(crate) fn appended(
     let growing = |name: &str| {
         names.iter().any(|held| {
             held.table == name
-                && catalog.table(held).is_ok_and(|table| table.rows().grown_from().is_some())
+                && state.cask(held).is_ok_and(|cask| cask.rows().grown_from().is_some())
         })
     };
     let declared = |name: &str| {
         names.iter().any(|held| {
             held.table == name
-                && catalog.table(held).is_ok_and(|table| table.file_declares_clustering())
+                && state.cask(held).is_ok_and(|cask| cask.file_declares_clustering())
         })
     };
     let native = names
         .iter()
         .filter(|name| !stale.contains(&name.table))
-        .filter(|name| catalog.table(name).is_ok_and(|table| table.rows().is_stored()))
+        .filter(|name| state.cask(name).is_ok_and(|cask| cask.rows().is_stored()))
         .map(|name| name.table.clone())
         .chain(marks.iter().filter(|(name, _)| !growing(name)).map(|(name, _)| name.clone()))
         .filter(|name| declared(name))
@@ -369,9 +357,9 @@ pub(crate) fn appended(
         names.iter().filter(|name| !native.contains(&name.table)).cloned().collect::<Vec<_>>();
     let mut extended = BTreeMap::new();
     for name in dirty.iter().filter(|name| !stale.contains(&name.table)) {
-        let table = catalog.table(name)?;
-        let Some((rows, parts)) = table.rows().grown_from() else { continue };
-        if !table.file_declares_clustering() {
+        let (table, cask) = state.table_and_cask(name)?;
+        let Some((rows, parts)) = cask.rows().grown_from() else { continue };
+        if !cask.file_declares_clustering() {
             continue;
         }
         let marked = marks.iter().any(|(marked, _)| *marked == name.table);
@@ -395,10 +383,10 @@ pub(crate) fn appended(
     if !carried || !native.iter().all(|name| held.contains_key(name)) {
         return Ok(None);
     }
-    if rewritten && !mostly_live(path, catalog, names, &extended)? {
+    if rewritten && !mostly_live(path, state, names, &extended)? {
         return Ok(None);
     }
-    if emptied && !outweighs_dropped(path, catalog, names, &extended, &dropped)? {
+    if emptied && !outweighs_dropped(path, state, names, &extended, &dropped)? {
         return Ok(None);
     }
     let mut writer: Option<Box<dyn PersistedBatchWriter>> = None;
@@ -407,7 +395,7 @@ pub(crate) fn appended(
         dirty.iter().any(|d| d == name) && !extended.contains_key(&name.table)
     };
     for name in &dirty {
-        let table = catalog.table(name)?;
+        let (table, cask) = state.table_and_cask(name)?;
         let fields = table.columns().to_vec();
         let kept = extended.get(&name.table).copied();
         let copy = fields.clone();
@@ -432,11 +420,11 @@ pub(crate) fn appended(
         if let Some(clustering) = table.clustering() {
             open.declare(clustering.clone())?;
         }
-        open.constrain(table.stored_constraints()?)?;
-        let order = if kept.is_none() { orders.of(catalog, name, &whole)? } else { None };
+        open.constrain(stored_constraints(table)?)?;
+        let order = if kept.is_none() { orders.of(state, name, &whole)? } else { None };
         match order {
-            Some(order) => crate::ordered::write(open.as_mut(), table.rows(), &order, &fields)?,
-            None => write_parts(open.as_mut(), table.rows(), kept.unwrap_or(0), &fields)?,
+            Some(order) => crate::ordered::write(open.as_mut(), cask.rows(), &order, &fields)?,
+            None => write_parts(open.as_mut(), cask.rows(), kept.unwrap_or(0), &fields)?,
         }
         writer = Some(open);
     }
@@ -452,54 +440,34 @@ pub(crate) fn appended(
     Ok(Some(whole.map(|name| name.table).collect()))
 }
 
-/// The rows deleted from each table since its file last said, for the tables whose file is still
-/// the one they were read from, see `brew_catalog::Rows::marks`. A checkpoint writes these down
-/// beside the tables rather than write the rows they kept again.
 pub(crate) fn marks(
-    catalog: &Catalog,
+    state: &DatabaseState,
     names: &[QualifiedName],
     stale: &BTreeSet<String>,
 ) -> Result<Vec<(String, GoneRows)>> {
     let mut marks = Vec::new();
     for name in names.iter().filter(|name| !stale.contains(&name.table)) {
-        if let Some(gone) = catalog.table(name)?.rows().marks()? {
+        let Ok(cask) = state.cask(name) else { continue };
+        if let Some(gone) = cask.rows().marks()? {
             marks.push((name.table.clone(), gone));
         }
     }
     Ok(marks)
 }
 
-/// Whether the tables a checkpoint keeps where they are, the native ones and the ones it extends,
-/// hold at least half of the file. Below that, a checkpoint that writes a table again rather than
-/// the whole file would leave a file that is mostly space nothing names, and writing the whole
-/// file costs at most twice what the tables being written cost anyway.
-///
-/// So the space a table written again leaves behind is given back by the first checkpoint after
-/// it reaches half the file, and a database whose small tables take updates and deletes does not
-/// write its large tables again at every checkpoint.
 pub(crate) fn mostly_live(
     path: &Path,
-    catalog: &Catalog,
+    state: &DatabaseState,
     names: &[QualifiedName],
     extended: &BTreeMap<String, usize>,
 ) -> Result<bool> {
     let size = std::fs::metadata(path)?.len();
-    Ok(live_bytes(catalog, names, extended)?.saturating_mul(2) >= size)
+    Ok(live_bytes(state, names, extended)?.saturating_mul(2) >= size)
 }
 
-/// Whether the tables a checkpoint keeps hold at least as much of the file as the tables of
-/// `dropped` held before they were dropped, so leaving those out leaves a file at least half live
-/// as far as tables go.
-///
-/// This is not [`mostly_live`], which weighs the tables kept against the whole file, because a
-/// small file is mostly statistics, sketches and catalogs, and those count as dead there. A load
-/// that sorts each table through a staging table drops one the size of the table it just filled,
-/// and weighed against the file that was a rewrite of the database for a table that was a small
-/// share of it. The space a drop gives back goes on the free list and the next tables are written into
-/// it, so what has to stay bounded is how much a single drop leaves dead, not the file's overhead.
 pub(crate) fn outweighs_dropped(
     path: &Path,
-    catalog: &Catalog,
+    state: &DatabaseState,
     names: &[QualifiedName],
     extended: &BTreeMap<String, usize>,
     dropped: &[String],
@@ -509,31 +477,30 @@ pub(crate) fn outweighs_dropped(
     for name in dropped {
         dead = dead.saturating_add(held.held_bytes(name)?);
     }
-    Ok(live_bytes(catalog, names, extended)? >= dead)
+    Ok(live_bytes(state, names, extended)? >= dead)
 }
 
-/// The bytes the tables a checkpoint keeps where they are take in the file, the share of each a
-/// table with rows gone from it still reads, see [`mostly_live`].
 pub(crate) fn live_bytes(
-    catalog: &Catalog,
+    state: &DatabaseState,
     names: &[QualifiedName],
     extended: &BTreeMap<String, usize>,
 ) -> Result<u64> {
     let mut live = 0u64;
     for name in names {
-        let reader = match catalog.table(name)?.rows() {
-            brew_catalog::Rows::Native(reader) => reader,
-            brew_catalog::Rows::Masked(reader, _, tail)
+        let Ok(cask) = state.cask(name) else { continue };
+        let reader = match cask.rows() {
+            Rows::Native(reader) => reader,
+            Rows::Masked(reader, _, tail)
                 if tail.is_empty() || extended.contains_key(&name.table) =>
             {
                 reader
             }
-            brew_catalog::Rows::Grown(reader, _) if extended.contains_key(&name.table) => reader,
+            Rows::Grown(reader, _) if extended.contains_key(&name.table) => reader,
             _ => continue,
         };
         let (mut held, directory) = reader.storage_footprint();
         // Rows gone from a table still take their space, so only the share left counts as live.
-        if let Some(gone) = catalog.table(name)?.rows().gone() {
+        if let Some(gone) = cask.rows().gone() {
             let rows = reader.row_count().max(1) as u128;
             let left = rows.saturating_sub(gone.total() as u128);
             held = u64::try_from(u128::from(held) * left / rows).unwrap_or(held);
@@ -546,16 +513,9 @@ pub(crate) fn live_bytes(
 /// How many rows a checkpoint gathers small chunks into before writing them as one part.
 pub(crate) const PART_ROWS: usize = 8_192;
 
-/// Writes a table's chunks from `from` on, with runs of small ones joined into parts of about
-/// [`PART_ROWS`] rows.
-///
-/// Each chunk handed to the writer is a part of its own in the file. A table filled by single row
-/// inserts holds a chunk for every one, and written one for one that was a thousand parts of one
-/// row for a thousand inserts, which cost the checkpoint a second and every scan after it a
-/// thousand part headers to walk.
 pub(crate) fn write_parts(
     open: &mut dyn PersistedBatchWriter,
-    rows: &brew_catalog::Rows,
+    rows: &Rows,
     from: usize,
     fields: &[Field],
 ) -> Result<()> {
@@ -608,10 +568,7 @@ pub(crate) fn joined(held: &[Chunk], fields: &[Field], rows: usize) -> Result<Ch
 }
 
 /// The rows of a table at the given numbers, which are in order, with every column of each.
-pub(crate) fn numbered_rows(
-    table: &brew_catalog::Table,
-    numbers: &[u64],
-) -> Result<Vec<Vec<Value>>> {
+pub(crate) fn numbered_rows(table: &CaskTable, numbers: &[u64]) -> Result<Vec<Vec<Value>>> {
     let rows = table.rows();
     let columns: Vec<usize> = (0..table.columns().len()).collect();
     let mut found = Vec::with_capacity(numbers.len());
@@ -705,31 +662,31 @@ pub(crate) type Split = (Vec<Chunk>, Vec<Chunk>, usize, Vec<u64>, usize);
 ///
 /// The target is counted out of both sides rather than assumed to be in the catalog, because a
 /// `CREATE TABLE AS SELECT` asks this before it has made the entry.
-pub(crate) fn appendable(path: &Path, catalog: &Catalog, target: &QualifiedName) -> Result<bool> {
+pub(crate) fn appendable(
+    path: &Path,
+    state: &DatabaseState,
+    target: &QualifiedName,
+) -> Result<bool> {
     let Some(held) = held_rows(path)? else { return Ok(false) };
-    // A committed table of this name with rows in it is one the writer would collide with, because
-    // carrying those rows forward means reading and rewriting its pages. One with no rows is not:
-    // the generation being written takes its place. That is what lets a schema created and
-    // committed by an earlier statement still be loaded by a stream instead of through memory.
     if held.get(&target.table).is_some_and(|rows| *rows > 0) {
         return Ok(false);
     }
-    // Everything the new generation carries forward, which is the file's tables without the one
-    // being written. It has to match the catalog's other tables exactly for the same reason it
-    // always did: a table in one and not the other is rows this generation would not carry.
     let carried =
         held.keys().filter(|name| *name != &target.table).cloned().collect::<BTreeSet<_>>();
-    let others = catalog.stored_tables().filter(|table| table.name() != target).count();
-    let native = catalog
+    let others = state
+        .catalog
         .stored_tables()
-        .filter(|table| table.name() != target && table.rows().is_stored())
+        .filter(|table| table.name() != target && state.cask_by_oid(table.oid()).is_some())
+        .count();
+    let native = state
+        .catalog
+        .stored_tables()
+        .filter(|table| {
+            table.name() != target
+                && state.cask_by_oid(table.oid()).is_some_and(|cask| cask.rows().is_stored())
+        })
         .map(|table| table.name().table.clone())
         .collect::<BTreeSet<_>>();
-    // The count as well as the set, because a table that is in neither is a table with rows in
-    // memory that this generation would not carry.
-    // Views are not asked about, because the writer that follows this carries forward whatever the
-    // committed generation says about them and does not have to be told. A view made or dropped
-    // since then is settled by the checkpoint after it, which sees the two lists differ.
     Ok(carried == native && others == native.len())
 }
 
@@ -772,7 +729,7 @@ pub(crate) struct NativeSink {
     stream: Arc<dyn PersistedStreamWriter>,
     name: QualifiedName,
     fields: Vec<Field>,
-    keys: Vec<Key>,
+    keys: Vec<KeySpec>,
     logged: Mutex<Vec<KeyLog>>,
     pub(crate) repeated: AtomicBool,
 }
@@ -802,7 +759,7 @@ impl NativeSink {
             stream,
             name,
             fields,
-            keys,
+            keys: key_specs(&keys),
             logged: Mutex::default(),
             repeated: AtomicBool::new(false),
         })
@@ -839,7 +796,7 @@ impl NativeSink {
             };
             if null {
                 let row = (0..vector.len()).find(|&row| vector.is_null_at(row)).unwrap_or(0);
-                let row = brew_catalog::row_of(&chunk, row)?;
+                let row = brew_storage_native::row_of(&chunk, row)?;
                 return Err(brew_catalog::null_in(&self.name, &field.name, &row));
             }
         }

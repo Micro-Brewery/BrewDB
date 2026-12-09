@@ -1,4 +1,5 @@
-//! Query-scoped native read preparation; removed when R12 provides owned read handles.
+//! Query-scoped table scan preparation supporting both [`CaskTable`] fast paths and arbitrary
+//! [`TableStorage`] implementations via [`TableStorage::create_scan`].
 //!
 //! Only this boundary knows catalog borrows. It creates state for the same Scan, never another
 //! relation operator, and is called in topology order after the whole plan has been admitted.
@@ -56,16 +57,36 @@ pub(super) fn try_prepare<'a>(
         also: std::mem::take(&mut building.above),
         cutoff: building.cutoff.take(),
     };
-    let cursor = NativeScanCursor::physical(
-        building.plan,
-        table,
-        scan.index,
-        columns,
-        &scan.output,
-        filters,
-        building.seams,
-        building.session,
-    )?
-    .watched(counters.ok_or_else(|| Error::internal("scan state has no counters"))?);
-    Ok(Some(OperatorStates::source(scan.prepare_source_state(Box::new(cursor)))))
+    let counters = counters.ok_or_else(|| Error::internal("scan state has no counters"))?;
+    let cursor: Box<dyn brew_physical_planner::ScanCursor + 'a> =
+        if crate::cask_rows(table).is_some() {
+            Box::new(
+                CaskScanCursor::physical(
+                    building.plan,
+                    table,
+                    scan.index,
+                    columns,
+                    &scan.output,
+                    filters,
+                    building.seams,
+                    building.session,
+                )?
+                .watched(counters),
+            )
+        } else {
+            Box::new(
+                DataSourceScanCursor::physical(
+                    building.plan,
+                    table,
+                    scan.index,
+                    columns,
+                    &scan.output,
+                    filters,
+                    building.seams,
+                    building.session,
+                )?
+                .watched(counters),
+            )
+        };
+    Ok(Some(OperatorStates::source(scan.prepare_source_state(cursor))))
 }

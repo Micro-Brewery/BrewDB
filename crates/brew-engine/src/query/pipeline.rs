@@ -6,7 +6,6 @@ use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use brew_logical_planner::bind::{Bound, Parameters};
-use brew_catalog::Catalog;
 use brew_common::stat::Provenance;
 use brew_common::{Error, LogicalType, Result, Rule, Session};
 use brew_common::metrics::Span;
@@ -15,6 +14,7 @@ use brew_logical_planner::Plan;
 
 use crate::result::QueryResult;
 use crate::settings::COMPILED_ENGINE;
+use crate::state::DatabaseState;
 
 use crate::command::{mentions_pivot, names_prepared, several, writes_in_with};
 use crate::execution::{
@@ -45,7 +45,7 @@ impl Shared {
     /// place that runs it on purpose, so it says no there rather than doing nothing. The caller
     /// holds the catalog, which is what `CHECKPOINT` holds to write the file too.
     pub(crate) fn refresh_device_card(&self) -> Result<()> {
-        let Some(path) = self.inner.path.as_ref().filter(|_| self.inner.writable) else {
+        let Some(path) = self.instance.path.as_ref().filter(|_| self.instance.writable) else {
             return Err(Error::invalid_input(
                 "PRAGMA device_card_refresh measures the device a database file is on, and this \
                  database has no file it can write",
@@ -67,11 +67,11 @@ impl Shared {
     /// The tier and the switching the compiled engine is set to.
     pub(crate) fn qc_options(&self) -> brew_exec_compiled::Options {
         brew_exec_compiled::Options {
-            tier: self.inner.settings.tier(),
-            switch: self.inner.settings.switch(),
-            morsel: self.inner.settings.morsel(),
-            ablate: self.inner.settings.ablate(),
-            walks: self.inner.settings.rules().enabled(Rule::GraphReduction),
+            tier: self.instance.settings.tier(),
+            switch: self.instance.settings.switch(),
+            morsel: self.instance.settings.morsel(),
+            ablate: self.instance.settings.ablate(),
+            walks: self.instance.settings.rules().enabled(Rule::GraphReduction),
             ..brew_exec_compiled::Options::default()
         }
     }
@@ -80,7 +80,7 @@ impl Shared {
 impl Shared {
     /// The memory and the threads this database will lend a query.
     pub(crate) fn budget(&self) -> Budget<'_> {
-        Budget { memory: &self.inner.memory, pool: &self.inner.pool }
+        Budget { memory: &self.instance.memory, pool: &self.instance.pool }
     }
 }
 
@@ -124,26 +124,26 @@ impl Shared {
         if self.has_local() {
             return Ok(None);
         }
-        let catalog = self.read();
-        let revision = self.inner.settings_revision.load(Ordering::Relaxed);
+        let state = self.read();
+        let revision = self.instance.settings_revision.load(Ordering::Relaxed);
         let cached = self
-            .inner
+            .instance
             .native_aggregate_plan
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .filter(|cached| {
                 cached.sql == sql
-                    && cached.catalog_generation == catalog.generation()
+                    && cached.catalog_generation == state.catalog.generation()
                     && cached.settings_revision == revision
             })
             .map(|cached| Arc::clone(&cached.plan));
         let Some(plan) = cached else { return Ok(None) };
         let seams = self.seams(sql)?;
-        let context = self.optimizer(&catalog)?;
+        let context = self.optimizer(&state)?;
         let session = cancel.session(self.session());
         let under = Under::new(self.budget(), context.facts(), &seams, &session, Rows::ForACaller);
-        run(sql, &plan, &catalog, cancel, under).map(Some)
+        run(sql, &plan, &state, cancel, under).map(Some)
     }
 }
 
@@ -157,48 +157,44 @@ impl Shared {
         &self,
         sql: &str,
         plan: &Plan,
-        catalog: &Catalog,
+        state: &DatabaseState,
         cancel: &crate::query::Query<'_>,
         under: Under<'_>,
     ) -> Result<QueryResult> {
         if is_explain(plan) {
-            return run(sql, plan, catalog, cancel, under);
+            return run(sql, plan, state, cancel, under);
         }
-        let walked = brew_exec_vectorized::sibling_reads(
-            plan,
-            &crate::system::EngineCatalog(catalog),
-            under.session,
-        );
-        self.inner.pages.rereads(&columns_read_twice(plan, &walked));
-        if self.inner.settings.engine() == COMPILED_ENGINE {
+        let walked = brew_exec_vectorized::sibling_reads(plan, &state, under.session);
+        self.instance.pages.rereads(&columns_read_twice(plan, &walked));
+        if self.instance.settings.engine() == COMPILED_ENGINE {
             // A query the vectorized engine answers out of the statistics kept about its tables,
             // without reading a row, has nothing for compiled code to make faster.
             if aggregates_a_table(plan, plan.root()) {
-                let first = built(plan, catalog, cancel, &under)?;
+                let first = built(plan, state, cancel, &under)?;
                 if !first.query.reads_tables() {
                     return finish(sql, plan, cancel, under, first);
                 }
             }
             let compiling = Span::start();
-            let compiled = compiled_host::compile_plan(plan, Some(catalog), cancel, self.qc_options());
+            let compiled = compiled_host::compile_plan(plan, Some(state), cancel, self.qc_options());
             let (codegen_ns, _) = compiling.stop();
             match compiled {
                 Ok(compiled) => {
-                    let switches = &self.inner.switches;
+                    let switches = &self.instance.switches;
                     let compiled = Codegen { compiled, codegen_ns, switches };
-                    return run_compiled(sql, plan, catalog, cancel, compiled, under);
+                    return run_compiled(sql, plan, state, cancel, compiled, under);
                 }
                 Err(refusal) => self.refused(sql, &refusal),
             }
         }
-        run(sql, plan, catalog, cancel, under)
+        run(sql, plan, state, cancel, under)
     }
 }
 
 impl Shared {
     /// Notes a query the compiled engine handed back, before the vectorized engine runs it.
     pub(crate) fn refused(&self, sql: &str, refusal: &brew_exec_compiled::Refusal) {
-        let mut log = self.inner.refusals.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut log = self.instance.refusals.lock().unwrap_or_else(PoisonError::into_inner);
         if log.len() == REFUSALS_KEPT {
             log.remove(0);
         }
@@ -213,19 +209,19 @@ impl Shared {
         sql: &str,
         stmt: &dyn SqlStatement,
         plan: &Plan,
-        catalog: &Catalog,
+        state: &DatabaseState,
     ) {
-        if !is_native_summary_aggregate(stmt, plan, catalog)
+        if !is_native_summary_aggregate(stmt, plan, state)
             || brew_common::notice::raised()
             || self.has_local()
         {
             return;
         }
-        *self.inner.native_aggregate_plan.lock().unwrap_or_else(PoisonError::into_inner) =
+        *self.instance.native_aggregate_plan.lock().unwrap_or_else(PoisonError::into_inner) =
             Some(CachedNativeAggregate {
                 sql: sql.to_string(),
-                catalog_generation: catalog.generation(),
-                settings_revision: self.inner.settings_revision.load(Ordering::Relaxed),
+                catalog_generation: state.catalog.generation(),
+                settings_revision: self.instance.settings_revision.load(Ordering::Relaxed),
                 plan: Arc::new(plan.clone()),
             });
     }
@@ -249,19 +245,19 @@ impl Shared {
             };
             Arc::clone(held)
         };
-        let catalog = self.read();
+        let state = self.read();
         let session = cancel.session(self.session());
-        if plan.catalog_generation != catalog.generation()
-            || plan.settings_revision != self.inner.settings_revision.load(Ordering::Relaxed)
+        if plan.catalog_generation != state.catalog.generation()
+            || plan.settings_revision != self.instance.settings_revision.load(Ordering::Relaxed)
             || plan.plan.function_version() != Some(self.function_view().version())
             || plan.session != session
         {
             return Ok(None);
         }
         let seams = self.seams(sql)?;
-        let context = self.optimizer(&catalog)?;
+        let context = self.optimizer(&state)?;
         let under = Under::new(self.budget(), context.facts(), &seams, &session, Rows::ForACaller);
-        let result = self.answer(sql, &plan.plan, &catalog, cancel, under)?;
+        let result = self.answer(sql, &plan.plan, &state, cancel, under)?;
         Ok(Some(result.with_origins(plan.plan.origins())))
     }
 }
@@ -274,18 +270,18 @@ impl Shared {
         sql: &str,
         stmt: &dyn SqlStatement,
         plan: &Plan,
-        catalog: &Catalog,
+        state: &DatabaseState,
         session: &Session,
     ) {
         // A hit does not parse, so a statement with notices of the parse is parsed each time.
-        if !simple_cacheable(stmt, plan, catalog, session) || brew_common::notice::raised() {
+        if !simple_cacheable(stmt, plan, &state.catalog, session) || brew_common::notice::raised() {
             return;
         }
 
         let held = Arc::new(Simple {
             sql: sql.to_string(),
-            catalog_generation: catalog.generation(),
-            settings_revision: self.inner.settings_revision.load(Ordering::Relaxed),
+            catalog_generation: state.catalog.generation(),
+            settings_revision: self.instance.settings_revision.load(Ordering::Relaxed),
             session: session.clone(),
             plan: Arc::new(plan.clone()),
         });
@@ -334,27 +330,30 @@ impl Shared {
         noted: &mut Noted,
     ) -> Result<QueryResult> {
         let stmt = single_statement(stmts)?;
-        let catalog = self.read();
+        let state = self.read();
         let seams = self.seams(sql)?;
-        let context = self.optimizer(&catalog)?;
+        let context = self.optimizer(&state)?;
         let session = cancel.session(self.session());
-        let outlined = mirror && self.inner.settings.config().parquet_mirror();
+        let outlined = mirror && self.instance.settings.config().parquet_mirror();
         // A prepared statement keeps its plan under the names it resolved and the settings it was
         // bound with, and sets the values of the next execution into it, as `execute_mirrored`
         // does for the statements that write.
         let kept = parameters.kept();
-        let at = (catalog.naming(), self.inner.settings_revision.load(Ordering::Relaxed));
+        let at = (state.catalog.naming(), self.instance.settings_revision.load(Ordering::Relaxed));
         let (mut bound, bind_ns) = timed(|| {
             if let Some(plan) = kept
-                .and_then(|kept| kept.take(at, parameters, &catalog))
+                .and_then(|kept| {
+                    let resolver: &DatabaseState = &*state;
+                    kept.take(at, parameters, &state.catalog, Some(&resolver))
+                })
                 .filter(|p| p.function_version() == Some(self.function_view().version()))
             {
                 return Ok(Bound::Query(plan));
             }
             if outlined {
-                self.bind_sql_statement_outlined(stmt, &catalog, parameters, &session)
+                self.bind_sql_statement_outlined(stmt, &state, parameters, &session)
             } else {
-                self.bind_sql_statement(stmt, &catalog, parameters, &session)
+                self.bind_sql_statement(stmt, &state, parameters, &session)
             }
         })?;
         noted.bind_ns = bind_ns;
@@ -366,7 +365,7 @@ impl Shared {
                 // The plan goes first. It holds the bounds of the footer it was bound against, which
                 // on a file of eighty row groups is two megabytes the rebound plan does not use.
                 drop(bound);
-                drop(catalog);
+                drop(state);
                 self.mirror(&wanted);
                 return self.read_mirrored(stmts, sql, parameters, cancel, parse_ns, false, noted);
             }
@@ -380,8 +379,8 @@ impl Shared {
             Bound::Query(mut plan) => {
                 let (optimize_ns, rewrite_ns) = optimized(&mut plan, &context)?;
                 if parameters.is_empty() {
-                    self.remember_native_aggregate(sql, stmt, &plan, &catalog);
-                    self.remember_simple(sql, stmt, &plan, &catalog, &session);
+                    self.remember_native_aggregate(sql, stmt, &plan, &state);
+                    self.remember_simple(sql, stmt, &plan, &state, &session);
                 }
                 let budget = self.budget();
                 let planning = Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns };
@@ -389,7 +388,7 @@ impl Shared {
                     .after(planning);
                 if is_explain(&plan) {
                     under = under.with_explain(Arc::new(EngineExplainHost::new(
-                        &catalog,
+                        &state,
                         cancel,
                         budget,
                         &context,
@@ -403,17 +402,17 @@ impl Shared {
                 // A plan with parameters in it is left to the vectorized engine, which the compiled one
                 // has never been asked to take.
                 let result = if parameters.is_empty() {
-                    self.answer(sql, &plan, &catalog, cancel, under)?
+                    self.answer(sql, &plan, &state, cancel, under)?
                 } else {
-                    run(sql, &plan, &catalog, cancel, under)?
+                    run(sql, &plan, &state, cancel, under)?
                 };
                 Ok(result.with_origins(plan.origins()))
             }
             // `CALL enable_logging()` parses as the query it is short for, so it can arrive here
             // and is run the way the statement path runs it.
             Bound::Call(call) => {
-                self.inner.settings.call(&call)?;
-                self.inner.settings_revision.fetch_add(1, Ordering::Relaxed);
+                self.instance.settings.call(&call)?;
+                self.instance.settings_revision.fetch_add(1, Ordering::Relaxed);
                 Ok(QueryResult::empty())
             }
             _ => Err(Error::not_implemented("a statement that is not a query, on the query path")),
@@ -432,11 +431,11 @@ impl Shared {
         if is_explain(plan) || plan.wanted_mirrors().is_empty() {
             return Vec::new();
         }
-        let config = self.inner.settings.config();
+        let config = self.instance.settings.config();
         if !config.parquet_mirror() {
             return Vec::new();
         }
-        let declined = self.inner.declined.lock().unwrap_or_else(PoisonError::into_inner);
+        let declined = self.instance.declined.lock().unwrap_or_else(PoisonError::into_inner);
         plan.wanted_mirrors()
             .iter()
             .filter(|(_, _, rows)| *rows >= config.mirror_rows())
@@ -452,17 +451,21 @@ impl Shared {
     /// Nothing here fails the statement. A file that cannot be mirrored is read as it always was,
     /// and it is remembered so that the next statement does not try again.
     pub(crate) fn mirror(&self, wanted: &[(String, bool)]) {
-        let config = self.inner.settings.config();
+        let config = self.instance.settings.config();
         for (path, binary_as_string) in wanted {
-            let added =
-                crate::mirror::ensure(path, *binary_as_string, config, self.inner.pages.as_ref())
-                    .and_then(|found| {
-                        let Some((stamp, reader)) = found else { return Ok(false) };
-                        self.write().add_mirror(path, *binary_as_string, stamp, reader)?;
-                        Ok(true)
-                    });
+            let added = crate::mirror::ensure(
+                path,
+                *binary_as_string,
+                config,
+                self.instance.pages.as_ref(),
+            )
+            .and_then(|found| {
+                let Some((stamp, reader)) = found else { return Ok(false) };
+                self.write().add_mirror(path, *binary_as_string, stamp, reader)?;
+                Ok(true)
+            });
             if !matches!(added, Ok(true)) {
-                self.inner
+                self.instance
                     .declined
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -481,7 +484,7 @@ impl Shared {
     /// `EXPLAIN`, which is the half of the behaviour worth having before the other half arrives: a
     /// hint that is quietly ignored is a measurement of the wrong thing.
     pub(crate) fn seams(&self, sql: &str) -> Result<brew_common::seam::Settings> {
-        let mut seams = self.inner.settings.seams();
+        let mut seams = self.instance.settings.seams();
         for hint in crate::dialects::duckdb().hints(sql)? {
             seams.hint(hint)?;
         }
@@ -490,32 +493,17 @@ impl Shared {
 }
 
 impl Shared {
-    /// The passes this database's queries run, as `SET disabled_optimizers` has left them, with
-    /// the row counts the catalog holds.
-    ///
-    /// The passes are rebuilt for each statement, because the statement before this one may have
-    /// been the `SET`. It cannot fail: the names were checked when they were set, and the `?` is
-    /// here because nothing stops a later version from having a pass that goes away.
-    ///
-    /// The counts are not rebuilt for each statement. They were, and on a catalog of two hundred
-    /// tables of twenty columns that was about forty five microseconds a statement spent walking every
-    /// table and asking every column for a distinct count, whether or not the query named any of
-    /// them. What replaces it is the catalog's own generation: a set of counts carries the version
-    /// it was read at, and a statement that finds that version still current plans from the set the
-    /// last one built. Anything that can change what a query would read moves the generation on, so
-    /// a stale set is replaced rather than used, and a plan is a function of exactly one generation.
-    ///
-    /// The catalog comes in as an argument rather than being read from the lock here, because
-    /// every caller is already holding that lock and one of them is holding it for writing. This
-    /// is also the seam that stops the optimizer from reaching the catalog on its own: what it
-    /// gets is a set of counts, which is the whole of what estimation reads today.
-    pub(crate) fn optimizer(&self, catalog: &Catalog) -> Result<brew_logical_planner::optimizer::pass::Context> {
-        let mut context =
-            brew_logical_planner::optimizer::pass::Context::without(&self.inner.settings.disabled_optimizers())?;
-        context.measure(self.estimates(catalog));
-        context.relate(self.relationships(catalog));
-        context.size(self.inner.settings.sizes());
-        context.govern(self.inner.settings.rules());
+    pub(crate) fn optimizer(
+        &self,
+        state: &DatabaseState,
+    ) -> Result<brew_logical_planner::optimizer::pass::Context> {
+        let mut context = brew_logical_planner::optimizer::pass::Context::without(
+            &self.instance.settings.disabled_optimizers(),
+        )?;
+        context.measure(self.estimates(state));
+        context.relate(self.relationships(state));
+        context.size(self.instance.settings.sizes());
+        context.govern(self.instance.settings.rules());
         context.unread_queries(self.session().semantics().unread_queries());
         context.skipped_rows(self.session().semantics().skipped_rows());
         Ok(context)
@@ -523,51 +511,35 @@ impl Shared {
 }
 
 impl Shared {
-    /// The relationships this catalog's files hold a readable forward link for.
-    ///
-    /// The seam the graph layer reaches the optimizer through, and the place the difference between
-    /// a declaration and a measurement is enforced. What is declared is a setting, which is what
-    /// somebody believes. What goes in here is the subset of it the child's file actually holds a
-    /// link for, and a link is only written once the build has read the parent side and found it
-    /// unique, so a plan that reads one is relying on something that was checked rather than on
-    /// something that was said.
-    ///
-    /// A poisoned lock is a cache that is not there, for the reason [`Self::facts`] says.
-    ///
-    /// `graph.sections` is read here and nowhere else, because this is the only place a stored
-    /// section reaches a plan. `docs/specs/graph/09-measurement.md` section 9.2 asks for the whole layer
-    /// to be turnable off from a setting so that the suite can be run both ways and the two runs
-    /// compared byte for byte, and a switch that reached half the layer would make that comparison
-    /// say nothing. Returning nothing here is the whole of off: the optimizer is handed no
-    /// relationship, so no rewrite has anything to fire on, so no plan reads a link, so the
-    /// executor never opens one. The sections stay in the file and the checkpoint still writes
-    /// them, which is what section 3.1 says they are for, being ignorable rather than absent.
     pub(crate) fn relationships(
         &self,
-        catalog: &Catalog,
+        state: &DatabaseState,
     ) -> Arc<Vec<brew_logical_planner::optimizer::link::Linked>> {
-        if !self.inner.settings.rules().enabled(Rule::GraphSections) {
+        if !self.instance.settings.rules().enabled(Rule::GraphSections) {
             return Arc::default();
         }
-        let declared = self.inner.settings.links();
+        let declared = self.instance.settings.links();
         // The common case by a long way, and the one worth not taking a lock for: no relationship
         // is declared, either by the setting or by a foreign key, and no file holds a link from an
         // earlier declaration, so there is nothing to look for and nothing to cache.
         if declared.is_empty()
-            && catalog.tables().all(|table| {
+            && state.catalog.tables().all(|table| {
                 table.foreign().is_empty()
-                    && !table.rows().stored().is_some_and(|rows| rows.carries_links())
+                    && !state
+                        .cask_by_oid(table.oid())
+                        .and_then(|cask| cask.rows().stored())
+                        .is_some_and(|rows| rows.carries_links())
             })
         {
             return Arc::default();
         }
-        let generation = catalog.generation();
-        let mut held = match self.inner.relationships.lock() {
+        let generation = state.catalog.generation();
+        let mut held = match self.instance.relationships.lock() {
             Ok(held) => held,
             Err(poisoned) => poisoned.into_inner(),
         };
         if held.0 != generation || held.1 != declared {
-            let found = Arc::new(Self::related(catalog, &declared));
+            let found = Arc::new(Self::related(state, &declared));
             *held = (generation, declared, found);
         }
         Arc::clone(&held.2)
@@ -575,56 +547,38 @@ impl Shared {
 }
 
 impl Shared {
-    /// Every declared relationship and every one a file kept a link for, with whether the files
-    /// answer for it, read once.
-    ///
-    /// The ones no file answers for are kept rather than dropped. Only a built one licenses a
-    /// rewrite, and the planner is careful about that, but a declaration whose link was never built
-    /// is exactly the case somebody wants explained: it looks from the outside like a relationship
-    /// nobody declared, and `docs/specs/graph/06-the-optimizer.md` section 6.7 asks for the two to be told
-    /// apart in the plan output.
-    ///
-    /// A declaration this cannot parse contributes nothing, which is the same silence
-    /// `brew_links()` gives it: a setting the parser refused is one no build acted on either, so
-    /// there is no link to find for it whatever this did.
-    pub(crate) fn related(catalog: &Catalog, declared: &str) -> Vec<brew_logical_planner::optimizer::link::Linked> {
-        brew_logical_planner::planner::related(catalog, declared)
+    pub(crate) fn related(
+        state: &DatabaseState,
+        declared: &str,
+    ) -> Vec<brew_logical_planner::optimizer::link::Linked> {
+        brew_logical_planner::planner::related(&state.catalog, declared, Some(&state))
     }
 }
 
 impl Shared {
-    /// The counts for this catalog, built if the ones in hand are out of date and reused if not.
-    ///
-    /// A poisoned lock is treated as a cache that is not there rather than as a failure, because
-    /// what is behind it is a set of numbers that can always be built again and a statement that
-    /// refused to run over it would be refusing for no reason.
-    pub(crate) fn facts(&self, catalog: &Catalog) -> Arc<brew_logical_planner::optimizer::estimate::Facts> {
-        let generation = catalog.generation();
-        let mut held = match self.inner.facts.lock() {
+    pub(crate) fn facts(
+        &self,
+        state: &DatabaseState,
+    ) -> Arc<brew_logical_planner::optimizer::estimate::Facts> {
+        let generation = state.catalog.generation();
+        let mut held = match self.instance.facts.lock() {
             Ok(held) => held,
             Err(poisoned) => poisoned.into_inner(),
         };
         if held.generation() != generation {
-            *held = Arc::new(Self::measured(catalog, generation));
+            *held = Arc::new(Self::measured(state, generation));
         }
         Arc::clone(&held)
     }
 }
 
 impl Shared {
-    /// Everything the optimizer is told about that catalog, read once.
-    /// The counts the optimizer is allowed to plan from, which is all of them unless `statistics` is
-    /// off.
-    ///
-    /// The same shape [`Self::relationships`] has and for the same reason. A switch that reached half
-    /// the layer would make the comparison the ablation runs say nothing, and the honest way to turn a
-    /// statistic off is to not hand it over rather than to ask every reader to remember to check.
-    ///
-    /// Off leaves the row counts, because a row count is the length of the table rather than something
-    /// a store measured. `brew_logical_planner::optimizer::estimate::Facts::without_distincts` says why at more length.
-    pub(crate) fn estimates(&self, catalog: &Catalog) -> Arc<brew_logical_planner::optimizer::estimate::Facts> {
-        let held = self.facts(catalog);
-        if self.inner.settings.rules().enabled(Rule::StatsAll) {
+    pub(crate) fn estimates(
+        &self,
+        state: &DatabaseState,
+    ) -> Arc<brew_logical_planner::optimizer::estimate::Facts> {
+        let held = self.facts(state);
+        if self.instance.settings.rules().enabled(Rule::StatsAll) {
             return held;
         }
         Arc::new(held.without_distincts())
@@ -632,49 +586,57 @@ impl Shared {
 }
 
 impl Shared {
-    pub(crate) fn measured(catalog: &Catalog, generation: u64) -> brew_logical_planner::optimizer::estimate::Facts {
+    pub(crate) fn measured(
+        state: &DatabaseState,
+        generation: u64,
+    ) -> brew_logical_planner::optimizer::estimate::Facts {
         let mut facts = brew_logical_planner::optimizer::estimate::Facts::at(generation);
-        for table in catalog.tables().chain(catalog.mirrored_tables()) {
+        for table in state.catalog.tables().chain(state.catalog.mirrored_tables()) {
             let name = table.name();
-            let rows = u64::try_from(table.rows().len()).unwrap_or(u64::MAX);
-            facts.record(&name.catalog, &name.schema, &name.table, rows);
-            // Where a distinct count comes from here, which is a property of the table and not of
-            // the column. A file counts the entries of a dictionary, or for an integer column the set
-            // its writer kept on the frequency pass, and a table in memory reads the sketch
-            // `brew-storage`'s `count.rs` built as the rows arrived.
-            // Named the long way round because this file has a `Rows` of its own, which is the
-            // shape a result set comes back in and has nothing to do with where a table keeps its
-            // rows.
-            let provenance = match table.rows() {
-                brew_catalog::table::Rows::Memory(_) => Provenance::Sketch,
-                brew_catalog::table::Rows::Native(_) => Provenance::Dictionary,
-                // A table with rows in memory beside the file answers no distinct count at all, so
-                // the loop below leaves every one of its columns out and this is never read. It is
-                // the sketch rather than the dictionary because the rows nobody has counted are the
-                // ones in memory.
-                brew_catalog::table::Rows::Grown(_, _) | brew_catalog::table::Rows::Masked(..) => {
-                    Provenance::Sketch
-                }
-            };
-            for (at, column) in table.columns().iter().enumerate() {
-                // A table that cannot answer leaves the column out, which is a column of a native
-                // table that has no dictionary and a column of a memory table with more distinct
-                // values in it than its sketch holds. The estimate falls back to the shape it used
-                // before there were any of these. Only an exact count is asked for, because this
-                // goes into `Facts` and everything in there is read back as exact. The estimate a
-                // wider column does have reaches the optimizer the other way, through the plan,
-                // where it carries the class that says what it is.
-                let Ok(Some(distinct)) = table.rows().distinct_values(at) else {
-                    continue;
+            if let Some(cask) = state.cask_by_oid(table.oid()) {
+                let rows = u64::try_from(cask.rows().len()).unwrap_or(u64::MAX);
+                facts.record(&name.catalog, &name.schema, &name.table, rows);
+                let provenance = match cask.rows() {
+                    brew_storage::Rows::Memory(_) => Provenance::Sketch,
+                    brew_storage::Rows::Native(_) => Provenance::Dictionary,
+                    brew_storage::Rows::Grown(_, _) | brew_storage::Rows::Masked(..) => {
+                        Provenance::Sketch
+                    }
                 };
-                facts.record_distinct(
-                    &name.catalog,
-                    &name.schema,
-                    &name.table,
-                    &column.name,
-                    distinct,
-                    provenance,
-                );
+                for (at, column) in table.columns().iter().enumerate() {
+                    let Ok(Some(distinct)) = cask.rows().distinct_values(at) else {
+                        continue;
+                    };
+                    facts.record_distinct(
+                        &name.catalog,
+                        &name.schema,
+                        &name.table,
+                        &column.name,
+                        distinct,
+                        provenance,
+                    );
+                }
+            } else if let Some(storage) = state.table_storage_by_oid(table.oid()) {
+                let stats = storage.statistics();
+                if let Some(rows) = stats.row_count().and_then(|s| s.value().copied()) {
+                    facts.record(&name.catalog, &name.schema, &name.table, rows);
+                }
+                for column in table.columns() {
+                    if let Some(col_stats) = stats.column_statistics(&column.name)
+                        && let Some(stat) = col_stats.distinct_count
+                        && let Some(&distinct) = stat.value()
+                        && let Some(provenance) = stat.provenance()
+                    {
+                        facts.record_distinct(
+                            &name.catalog,
+                            &name.schema,
+                            &name.table,
+                            &column.name,
+                            distinct,
+                            provenance,
+                        );
+                    }
+                }
             }
         }
         facts
@@ -684,17 +646,25 @@ impl Shared {
 impl Shared {
     /// The plan a query runs.
     pub(crate) fn plan(&self, sql: &str) -> Result<String> {
-        let catalog = self.read();
-        let context = self.optimizer(&catalog)?;
-        Ok(brew_logical_planner::LogicalPlanner::plan_sql(
+        let state = self.read();
+        let context = self.optimizer(&state)?;
+        let session = self.session();
+        let dialect = crate::dialects::duckdb();
+        let parsed = dialect.parse_with_case(
             sql,
-            crate::dialects::duckdb().as_ref(),
-            &catalog,
-            &context,
-            &self.session(),
-            self.function_view(),
-        )?
-        .to_string())
+            brew_parser::dialect::ParseMode::Strict,
+            session.semantics().identifier_case(),
+        )?;
+        let resolver: &DatabaseState = &*state;
+        let env = brew_logical_planner::bind::BindEnv::new(&state.catalog, &session)
+            .with_table_resolver(&resolver)
+            .with_functions(self.function_view())
+            .with_table_functions(self.table_function_view())
+            .with_replacement_scans(self.replacement_scans());
+        let mut plan = brew_logical_planner::bind::StatementBinder::new(&env)
+            .bind_query(&parsed.ast, &Parameters::new())?;
+        brew_logical_planner::optimizer::optimize_with(&mut plan, &context)?;
+        Ok(plan.to_string())
     }
 }
 

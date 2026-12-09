@@ -1,17 +1,27 @@
-//! Storage trait implementations and statistics facades on [`Table`].
+//! Storage trait implementations (`TableStorage`, `TableStatistics`, `PointLookup`) and statistics
+//! facades on [`CaskTable`].
 
+use std::any::Any;
 use std::sync::Arc;
 
-use brew_common::bounds::Frequencies;
+use brew_common::bounds::{Frequencies, Zones};
 use brew_common::stat::{Provenance, Stat};
-use brew_common::{ColumnFacts, Field, Result};
-use brew_storage::engine::TableStorage;
+use brew_common::{ColumnFacts, Field, Result, Value};
+use brew_vector::Chunk;
+
+use brew_storage::datasource::{DataSource, ScanCapabilities, ScanRequest, TableStatistics};
+use brew_storage::engine::{
+    ExactAggregate, KeyRelation, PointLookup, RowLookup, RowStorage, TableStorage, TableWriter,
+    TxnContext,
+};
 use brew_storage::memory_engine::MemoryTableStorage;
-use brew_storage::persisted::StoredPart;
+use brew_storage::persisted::{Constraints, StoredPart};
+use brew_storage::points::{Point, Reach, Spot};
+use brew_storage::rows::Rows;
 
-use super::{Rows, Table};
+use super::CaskTable;
 
-impl Table {
+impl CaskTable {
     /// Returns a trait-based [`TableStorage`] handle backed by this table's current rows.
     ///
     /// Pure persisted tables delegate directly to [`brew_storage::persisted::PersistedTable::to_table_storage`];
@@ -30,11 +40,6 @@ impl Table {
     /// What every stored part of one column is encoded as, which is what `pragma_storage_info`
     /// reports.
     ///
-    /// Empty for a table with no file behind it, and for the memory half of a table that has both.
-    /// A chunk that has not been written yet has no encoding to report, because the encoder has not
-    /// run on it and will not until a checkpoint, so the honest answer is no rows rather than a row
-    /// claiming the chunk is stored plain.
-    ///
     /// # Errors
     ///
     /// If the column is outside the schema, or a page the reader has to open is invalid.
@@ -43,34 +48,17 @@ impl Table {
     }
 
     /// How many rows hold each value of each column, named, for the planner to ask.
-    ///
-    /// Here rather than on [`Rows`] for the reason [`Table::distincts`] is: half of it needs the
-    /// column names and a table in memory keeps only its types.
-    ///
-    /// A file answers out of the synopsis its writer stored, which for a wide column is the leading
-    /// values and a bound on the rest. A table in memory answers out of the tally `brew_storage`
-    /// built as the rows arrived, which is every value of a narrow column and nothing for a wide one.
-    /// The two are different shapes of the same fact and the estimator reads them through one trait.
     #[must_use]
     pub fn frequencies(&self) -> Option<Arc<dyn Frequencies>> {
         self.rows.frequencies_named(&self.columns)
     }
 
     /// Whether the declaration this table holds is the one its stored file already records.
-    ///
-    /// False for a table in memory, which has nothing stored to agree with. What a checkpoint asks
-    /// before deciding it has nothing to do: a table whose rows are all already in the file still
-    /// needs rewriting if somebody declared an order since it was written, and comparing the table
-    /// names alone would miss that and lose the declaration without a word.
     #[must_use]
     pub fn clustering_is_stored(&self) -> bool {
         match &self.rows {
-            // A table with rows in memory has rows the file does not, so the file is going to be
-            // written again whatever the declaration says, and answering false here says so once.
             Rows::Memory(_) | Rows::Grown(_, _) => false,
             Rows::Masked(_, _, rows) if !rows.is_empty() => false,
-            // Rows taken out of an order leave the rest in it, so a table with rows gone keeps the
-            // declaration its file was written under. Rows an update wrote need not.
             Rows::Masked(reader, gone, _) if gone.is_patched() => {
                 reader.clustering().is_none() && self.clustering.is_none()
             }
@@ -82,10 +70,6 @@ impl Table {
 
     /// Whether the entry the file has for this table records the declaration the table holds, with
     /// no regard to rows that came since.
-    ///
-    /// What a checkpoint asks before it carries an entry forward or extends it, since either keeps
-    /// the declaration the entry has. Not [`Self::clustering_is_stored`], which is false for any
-    /// table with rows the file does not have, and would write every such table again whole.
     #[must_use]
     pub fn file_declares_clustering(&self) -> bool {
         match &self.rows {
@@ -116,31 +100,34 @@ impl Table {
     }
 
     /// How many distinct values each column holds, named, for the columns something can say.
-    ///
-    /// Here rather than on [`Rows`] because half of it needs the column names and only this type has
-    /// them for both kinds of table: a file keeps its own schema and a table in memory keeps only
-    /// its types, so the names of a memory table's columns are in the catalog entry and nowhere
-    /// else.
-    ///
-    /// A file answers from a dictionary or, failing that, from the span between the two ends of an
-    /// integer column, which is a ceiling and comes back certified. A table in memory answers from
-    /// the sketch `count.rs` built as the rows arrived, exact for a column under the sketch's k and
-    /// estimated at about one and a half percent above it. A column neither of them can say anything
-    /// about is left out, and a column left out is the estimator's `Unknown`.
     #[must_use]
     pub fn distincts(&self) -> Vec<(String, Stat<u64>)> {
         self.rows.distincts_named(&self.columns)
     }
+
+    /// Whether the persisted file behind this table records the same `NOT NULL` flags and
+    /// `stored_constraints`. True for a pure in-memory table, which a checkpoint writes whole.
+    #[must_use]
+    pub fn declared_is_stored(&self, stored_constraints: &Constraints) -> bool {
+        match &self.rows {
+            Rows::Memory(_) => true,
+            Rows::Native(reader) | Rows::Grown(reader, _) | Rows::Masked(reader, ..) => {
+                let stored = reader.fields().iter().map(|field| field.not_null);
+                stored.eq(self.columns.iter().map(|column| column.not_null))
+                    && reader.constraints() == stored_constraints
+            }
+        }
+    }
 }
 
-impl brew_storage::datasource::TableStatistics for Table {
+impl TableStatistics for CaskTable {
     fn row_count(&self) -> Option<Stat<u64>> {
         u64::try_from(self.rows.len())
             .ok()
             .map(|value| Stat::exact(value, Provenance::RowCount))
     }
 
-    fn zones(&self) -> Option<Arc<dyn brew_common::bounds::Zones>> {
+    fn zones(&self) -> Option<Arc<dyn Zones>> {
         self.rows.zones()
     }
 
@@ -151,9 +138,76 @@ impl brew_storage::datasource::TableStatistics for Table {
     fn column_facts(&self) -> Option<Arc<ColumnFacts>> {
         self.rows.facts()
     }
+
+    fn distincts(&self) -> Vec<(String, Stat<u64>)> {
+        CaskTable::distincts(self)
+    }
+
+    fn ascending(&self) -> Vec<String> {
+        CaskTable::ascending(self)
+    }
+
+    fn widths(&self) -> Vec<(String, u64)> {
+        CaskTable::widths(self)
+    }
 }
 
-impl TableStorage for Table {
+impl RowStorage for CaskTable {
+    fn rows(&self) -> &Rows {
+        &self.rows
+    }
+
+    fn supports_masked_writes(&self) -> bool {
+        self.takes_rows()
+    }
+}
+
+impl PointLookup for CaskTable {
+    fn point(&self, key: &[usize], values: &[Value], columns: &[usize]) -> Result<Option<Point>> {
+        CaskTable::point(self, key, values, columns)
+    }
+
+    fn range(
+        &self,
+        key: usize,
+        bound: (Reach, &Value),
+        descending: bool,
+        limit: usize,
+        columns: &[usize],
+    ) -> Result<Option<Vec<Chunk>>> {
+        CaskTable::range(self, key, bound, descending, limit, columns)
+    }
+
+    fn prefix(
+        &self,
+        front: (&[usize], &[Value]),
+        bound: Option<(usize, Reach, &Value)>,
+        order: Option<(usize, bool)>,
+        limits: (usize, usize),
+        columns: &[usize],
+    ) -> Result<Option<Vec<Chunk>>> {
+        CaskTable::prefix(self, front, bound, order, limits, columns)
+    }
+
+    fn spot(
+        &self,
+        key: &[usize],
+        values: &[Value],
+        columns: &[usize],
+    ) -> Result<Option<Option<(Spot, Chunk)>>> {
+        CaskTable::spot(self, key, values, columns)
+    }
+}
+
+impl TableStorage for CaskTable {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
     fn backend_name(&self) -> &'static str {
         match &self.rows {
             Rows::Memory(_) => "memory",
@@ -162,15 +216,15 @@ impl TableStorage for Table {
     }
 
     fn catalog_name(&self) -> &str {
-        &self.name.catalog
+        &self.catalog
     }
 
     fn schema_name(&self) -> &str {
-        &self.name.schema
+        &self.schema
     }
 
     fn table_name(&self) -> &str {
-        &self.name.table
+        &self.table
     }
 
     fn schema(&self) -> &[Field] {
@@ -178,49 +232,46 @@ impl TableStorage for Table {
     }
 
     fn column_index(&self, name: &str) -> Option<usize> {
-        self.column_index(name)
-    }
-
-    fn rows(&self) -> Option<&Rows> {
-        Some(self.rows())
+        CaskTable::column_index(self, name)
     }
 
     fn revision(&self) -> u64 {
         self.revision
     }
 
-    fn statistics(&self) -> &dyn brew_storage::datasource::TableStatistics {
+    fn statistics(&self) -> &dyn TableStatistics {
         self
     }
 
-    fn capabilities(&self) -> brew_storage::datasource::ScanCapabilities {
+    fn capabilities(&self) -> ScanCapabilities {
         self.as_storage().capabilities()
     }
 
-    fn create_scan(
-        &self,
-        txn: &brew_storage::engine::TxnContext,
-        request: &brew_storage::datasource::ScanRequest,
-    ) -> Result<Arc<dyn brew_storage::datasource::DataSource>> {
+    fn create_scan(&self, txn: &TxnContext, request: &ScanRequest) -> Result<Arc<dyn DataSource>> {
         self.as_storage().create_scan(txn, request)
     }
 
-    fn create_writer(
-        &self,
-        txn: &brew_storage::engine::TxnContext,
-    ) -> Result<Box<dyn brew_storage::engine::TableWriter>> {
+    fn create_writer(&self, txn: &TxnContext) -> Result<Box<dyn TableWriter>> {
         self.as_storage().create_writer(txn)
     }
 
-    fn row_lookup(&self) -> Option<Arc<dyn brew_storage::engine::RowLookup>> {
+    fn row_lookup(&self) -> Option<Arc<dyn RowLookup>> {
         self.as_storage().row_lookup()
     }
 
-    fn exact_aggregate(&self) -> Option<Arc<dyn brew_storage::engine::ExactAggregate>> {
+    fn exact_aggregate(&self) -> Option<Arc<dyn ExactAggregate>> {
         self.as_storage().exact_aggregate()
     }
 
-    fn key_relation(&self, name: &str) -> Option<Arc<dyn brew_storage::engine::KeyRelation>> {
+    fn key_relation(&self, name: &str) -> Option<Arc<dyn KeyRelation>> {
         self.as_storage().key_relation(name)
+    }
+
+    fn point_lookup(&self) -> Option<&dyn PointLookup> {
+        Some(self)
+    }
+
+    fn row_storage(&self) -> Option<&dyn RowStorage> {
+        Some(self)
     }
 }

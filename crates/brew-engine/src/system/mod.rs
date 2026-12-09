@@ -1,5 +1,5 @@
 //! Catalog-backed virtual system metadata tables (`duckdb_*`, `pragma_*`, `brew_links`)
-//! implementing [`brew_storage::SystemTableProvider`] and [`brew_exec_vectorized::TableResolver`].
+//! implementing [`brew_storage::SystemTableProvider`] directly on [`crate::state::DatabaseState`].
 
 pub(crate) mod entrynames;
 pub(crate) mod functionnames;
@@ -7,11 +7,12 @@ pub(crate) mod links;
 pub(crate) mod storagenames;
 pub(crate) mod typenames;
 
-use brew_catalog::{Catalog, QualifiedName};
+use brew_catalog::Catalog;
 use brew_common::{Error, Field, Memory, Result, Value, human};
 use brew_functions::database_size_fields;
-use brew_storage::engine::TableStorage;
 use brew_storage::{SystemTableContext, SystemTableProvider};
+
+use crate::state::DatabaseState;
 
 /// Helper converting a string slice into a [`Value::Varchar`].
 #[must_use]
@@ -19,21 +20,7 @@ pub(crate) fn text(value: &str) -> Value {
     Value::Varchar(value.to_owned())
 }
 
-/// Engine-owned catalog view bridging `brew-catalog::Catalog` into `brew-exec-vectorized` via
-/// [`TableStorage`] and [`SystemTableProvider`], keeping `brew-exec-vectorized` completely free of
-/// `brew-catalog`.
-#[derive(Debug, Clone, Copy)]
-pub struct EngineCatalog<'a>(pub &'a Catalog);
-
-impl<'a> EngineCatalog<'a> {
-    /// Wraps a catalog reference for vectorized execution.
-    #[must_use]
-    pub const fn new(catalog: &'a Catalog) -> Self {
-        Self(catalog)
-    }
-}
-
-impl SystemTableProvider for EngineCatalog<'_> {
+impl SystemTableProvider for DatabaseState {
     fn query_rows(
         &self,
         name: &str,
@@ -45,49 +32,28 @@ impl SystemTableProvider for EngineCatalog<'_> {
                 let written = arg.ok_or_else(|| {
                     Error::internal("pragma_storage_info() requires a table name argument")
                 })?;
-                storagenames::storage_info(self.0, written)?
+                storagenames::storage_info(self, written)?
             }
-            "brew_links" => links::links(context.session, self.0)?,
-            "duckdb_types" => typenames::typenames(self.0)?,
-            "duckdb_functions" => functionnames::functionnames(self.0)?,
-            "duckdb_databases" => entrynames::databasenames(self.0)?,
-            "duckdb_schemas" => entrynames::schemanames(self.0)?,
-            "duckdb_tables" => entrynames::tablenames(self.0)?,
-            "duckdb_views" => entrynames::viewnames(self.0)?,
-            "duckdb_triggers" => entrynames::triggernames(self.0)?,
-            "duckdb_sequences" => entrynames::sequencenames(self.0)?,
-            "duckdb_indexes" => entrynames::indexnames(self.0)?,
-            "duckdb_dependencies" => entrynames::dependencies(self.0)?,
-            "duckdb_constraints" => entrynames::constraintnames(self.0)?,
-            "duckdb_columns" => entrynames::columnnames(self.0)?,
-            "pragma_database_size" => database_size(self.0, context.memory)?,
-            "pragma_show_tables" => entrynames::showtables(self.0)?,
-            "pragma_show_databases" => entrynames::showdatabases(self.0)?,
-            "pragma_show_tables_expanded" => entrynames::showtablesexpanded(self.0)?,
+            "brew_links" => links::links(context.session, self)?,
+            "duckdb_types" => typenames::typenames(&self.catalog)?,
+            "duckdb_functions" => functionnames::functionnames(&self.catalog)?,
+            "duckdb_databases" => entrynames::databasenames(&self.catalog)?,
+            "duckdb_schemas" => entrynames::schemanames(&self.catalog)?,
+            "duckdb_tables" => entrynames::tablenames(self)?,
+            "duckdb_views" => entrynames::viewnames(&self.catalog)?,
+            "duckdb_triggers" => entrynames::triggernames(&self.catalog)?,
+            "duckdb_sequences" => entrynames::sequencenames(&self.catalog)?,
+            "duckdb_indexes" => entrynames::indexnames(&self.catalog)?,
+            "duckdb_dependencies" => entrynames::dependencies(&self.catalog)?,
+            "duckdb_constraints" => entrynames::constraintnames(&self.catalog)?,
+            "duckdb_columns" => entrynames::columnnames(&self.catalog)?,
+            "pragma_database_size" => database_size(&self.catalog, context.memory)?,
+            "pragma_show_tables" => entrynames::showtables(&self.catalog)?,
+            "pragma_show_databases" => entrynames::showdatabases(&self.catalog)?,
+            "pragma_show_tables_expanded" => entrynames::showtablesexpanded(&self.catalog)?,
             _ => return Ok(None),
         };
         Ok(Some(rows))
-    }
-}
-
-impl<'a> brew_exec_vectorized::TableResolver<'a> for EngineCatalog<'a> {
-    fn resolve_table(
-        &self,
-        catalog: &str,
-        schema: &str,
-        table: &str,
-    ) -> Result<&'a dyn TableStorage> {
-        self.0
-            .table(&QualifiedName::new(catalog, schema, table))
-            .map(|table| table as &'a dyn TableStorage)
-    }
-
-    fn system_tables(&self) -> Option<&dyn SystemTableProvider> {
-        Some(self)
-    }
-
-    fn share(&self) -> std::sync::Arc<dyn brew_exec_vectorized::TableResolver<'a> + 'a> {
-        std::sync::Arc::new(*self)
     }
 }
 
@@ -118,24 +84,25 @@ fn database_size(catalog: &Catalog, memory: &Memory) -> Result<(Vec<Field>, Vec<
 
 #[cfg(test)]
 mod tests {
-    use brew_catalog::{Catalog, QualifiedName, View};
+    use brew_catalog::{QualifiedName, View};
     use brew_common::{Cancel, Field, LogicalType, Value};
     use brew_logical_planner::Plan;
     use brew_pipeline::Pool;
 
-    use super::{EngineCatalog, text};
+    use super::text;
+    use crate::state::DatabaseState;
 
-    fn test_catalog() -> Catalog {
-        let mut catalog = Catalog::new();
+    fn test_state() -> DatabaseState {
+        let mut state = DatabaseState::new();
         let t = QualifiedName::new("memory", "main", "t");
-        catalog
+        state
             .create_table(
                 t.clone(),
                 vec![Field::new("x", LogicalType::Integer), Field::new("s", LogicalType::Varchar)],
             )
             .expect("a fresh table");
-        catalog
-            .table_mut(&t)
+        state
+            .cask_mut(&t)
             .expect("the table just created")
             .rows_mut()
             .append_rows(&[
@@ -146,10 +113,11 @@ mod tests {
             ])
             .expect("four rows of the table's own types");
         let empty = QualifiedName::new("memory", "main", "empty");
-        catalog
+        state
             .create_table(empty, vec![Field::new("x", LogicalType::Integer)])
             .expect("a fresh table");
-        catalog
+        state
+            .catalog
             .create_view(View::new(
                 QualifiedName::new("memory", "main", "v"),
                 "SELECT x, s FROM t".to_string(),
@@ -158,15 +126,15 @@ mod tests {
                 vec![Field::new("x", LogicalType::Integer), Field::new("s", LogicalType::Varchar)],
             ))
             .expect("a fresh view");
-        catalog
+        state
     }
 
     fn run(plan_text: &str) -> Vec<Vec<Value>> {
-        let catalog = test_catalog();
+        let state = test_state();
         let plan = Plan::parse(plan_text).expect("a well formed plan");
         plan.validate().expect("the plan holds together");
-        let query = brew_exec_vectorized::build(&plan, &EngineCatalog(&catalog))
-            .expect("the query builds");
+        let resolver = &state;
+        let query = brew_exec_vectorized::build(&plan, &resolver).expect("the query builds");
         let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("the query runs");
         let mut rows = Vec::new();
         for chunk in &chunks {
@@ -181,7 +149,7 @@ mod tests {
     fn the_types_table_is_one_row_per_name_and_modifier_signature() {
         let rows =
             run("TableFunction duckdb_types args=[] #0 [type_name::VARCHAR, type_oid::BIGINT]");
-        assert_eq!(rows.len(), 99 * test_catalog().databases().len());
+        assert_eq!(rows.len(), 99 * test_state().catalog.databases().len());
         assert!(rows[99..].iter().all(|row| row[1] == Value::Null), "one database has the oids");
         let rows = &rows[..99];
         let mut names: Vec<&Value> = rows.iter().map(|row| &row[0]).collect();
@@ -355,7 +323,8 @@ mod tests {
         assert_eq!(own[0][6], Value::Null);
         assert_eq!(own[1][2], text("s"));
         assert_eq!(own[1][3], Value::Integer(2));
-        let oid = test_catalog()
+        let oid = test_state()
+            .catalog
             .view(&QualifiedName::new("memory", "main", "v"))
             .expect("the view the harness built")
             .oid();

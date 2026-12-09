@@ -737,7 +737,7 @@ pub(crate) struct RangeRead {
     /// The table and the select list, with the key's column set equal to the bound.
     pub(crate) lookup: Lookup,
     /// The side of the bound the rows' keys are on.
-    pub(crate) reach: brew_catalog::Reach,
+    pub(crate) reach: brew_storage::Reach,
     /// The order the `ORDER BY` wrote, and `None` when it wrote none and the session's applies.
     pub(crate) descending: Option<bool>,
     /// How many rows at most.
@@ -851,7 +851,7 @@ pub(crate) struct FrontRead {
     /// How many of the lookup's columns are set equal.
     pub(crate) equal: usize,
     /// The side of the bound the rows are on, when there is one.
-    pub(crate) reach: Option<brew_catalog::Reach>,
+    pub(crate) reach: Option<brew_storage::Reach>,
     /// The order the `ORDER BY` wrote, when there is one, and `None` in it when it wrote none and
     /// the session's applies.
     pub(crate) order: Option<Option<bool>>,
@@ -861,8 +861,8 @@ pub(crate) struct FrontRead {
 
 /// The side of a bound `column op parameter` puts a column on, with `flipped` when the parameter
 /// is written first.
-fn reach_of(op: ast::BinaryOp, flipped: bool) -> Option<brew_catalog::Reach> {
-    use brew_catalog::Reach;
+fn reach_of(op: ast::BinaryOp, flipped: bool) -> Option<brew_storage::Reach> {
+    use brew_storage::Reach;
     Some(match (op, flipped) {
         (ast::BinaryOp::GtEq, false) | (ast::BinaryOp::LtEq, true) => Reach::AtLeast,
         (ast::BinaryOp::Gt, false) | (ast::BinaryOp::Lt, true) => Reach::Above,

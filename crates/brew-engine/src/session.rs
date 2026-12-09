@@ -24,6 +24,7 @@ use crate::journal::Journal;
 use crate::result::QueryResult;
 use crate::txn::serial::Reads;
 use crate::settings::{Local, Settings};
+use crate::state::DatabaseState;
 use crate::txn::{Board, Open};
 
 use crate::database::*;
@@ -35,9 +36,9 @@ pub(crate) struct Conn {
     random: Arc<brew_common::random::Generator>,
     /// The transaction a `BEGIN` opened, until a `COMMIT` or a `ROLLBACK` closes it.
     pub(crate) open: Mutex<Option<Open>>,
-    /// The transaction's own catalog once it has touched the database, and an empty one otherwise.
-    pub(crate) catalog: ReadMostly<Catalog>,
-    /// Whether the statements read and write [`Conn::catalog`] rather than the committed catalog.
+    /// The transaction's own database state once it has touched the database, and an empty one otherwise.
+    pub(crate) state: ReadMostly<DatabaseState>,
+    /// Whether the statements read and write [`Conn::state`] rather than the committed state.
     pub(crate) private: AtomicBool,
     /// The log records the transaction staged for its commit, when the database has a log.
     pub(crate) staged: Mutex<Option<Journal>>,
@@ -87,7 +88,7 @@ pub(crate) struct Conn {
     pub(crate) temporary: Mutex<Vec<(QualifiedName, i64)>>,
     /// The database, so a connection that closes can remove its temporary objects. Weak, so that
     /// the connection alone does not keep the database open.
-    pub(crate) database: Weak<Inner>,
+    pub(crate) database: Weak<DatabaseInstance>,
     /// The settings this connection set for itself, which it reads in front of the database's.
     /// See [`crate::settings::Local`].
     pub(crate) local: Mutex<Option<Box<Local>>>,
@@ -127,13 +128,13 @@ pub(crate) struct Named {
 }
 
 impl Conn {
-    pub(crate) fn new(inner: &Arc<Inner>, worker: usize) -> Self {
-        let registry = Arc::clone(&inner.registry);
+    pub(crate) fn new(instance: &Arc<DatabaseInstance>, worker: usize) -> Self {
+        let registry = Arc::clone(&instance.registry);
         Self {
             random: Arc::default(),
             open: Mutex::default(),
             // Only the thread of the connection reads it, so one reader slot is enough.
-            catalog: ReadMostly::narrow(Catalog::bare()),
+            state: ReadMostly::narrow(DatabaseState::bare()),
             private: AtomicBool::new(false),
             staged: Mutex::default(),
             registry,
@@ -151,7 +152,7 @@ impl Conn {
             received: AtomicI64::new(0),
             making: Mutex::default(),
             temporary: Mutex::default(),
-            database: Arc::downgrade(inner),
+            database: Arc::downgrade(instance),
             reads: Reads::default(),
         }
     }
@@ -164,19 +165,19 @@ impl Conn {
         if made.is_empty() {
             return;
         }
-        let Some(inner) = self.database.upgrade() else { return };
-        let _writing = inner.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut catalog = inner.catalog.write();
+        let Some(instance) = self.database.upgrade() else { return };
+        let _writing = instance.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = instance.state.write();
         for (name, oid) in made.iter().rev() {
             // A failure leaves the object where it is, which is what the session had before.
-            let _ = match temporary_oid(&catalog, name) {
+            let _ = match temporary_oid(&state.catalog, name) {
                 Some((Some(Entry::Table), found)) if found == *oid => {
-                    catalog.trigger_dependents(name, true).and_then(|()| catalog.drop_table(name))
+                    state.catalog.trigger_dependents(name, true).and_then(|()| state.drop_table(name))
                 }
                 Some((Some(Entry::View), found)) if found == *oid => {
-                    catalog.trigger_dependents(name, true).and_then(|()| catalog.drop_view(name))
+                    state.catalog.trigger_dependents(name, true).and_then(|()| state.catalog.drop_view(name))
                 }
-                Some((None, found)) if found == *oid => catalog.drop_sequence(name, true),
+                Some((None, found)) if found == *oid => state.drop_sequence(name, true),
                 _ => Ok(()),
             };
         }
@@ -240,7 +241,7 @@ impl Shared {
     /// special case is gone. [`crate::settings::Settings::session`] takes two locks for it.
     pub(crate) fn session(&self) -> Session {
         let local = self.conn.local.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut session = self.inner.settings.session_for(local.as_deref());
+        let mut session = self.instance.settings.session_for(local.as_deref());
         drop(local);
         session.set_random(self.conn.random.clone());
         let postgres = self.conn.postgres.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -269,7 +270,7 @@ impl Shared {
         let local = self.conn.local.lock().unwrap_or_else(PoisonError::into_inner);
         match local.as_deref() {
             Some(local) if local.wrote(name) => read(local.settings()),
-            _ => read(&self.inner.settings),
+            _ => read(&self.instance.settings),
         }
     }
 }
@@ -305,7 +306,7 @@ impl Shared {
             })
         });
         drop(postgres);
-        if off { CommitSync::None } else { self.inner.settings.commit_sync() }
+        if off { CommitSync::None } else { self.instance.settings.commit_sync() }
     }
 }
 
@@ -367,7 +368,7 @@ impl Shared {
             let limit = Duration::from_millis(millis.unsigned_abs());
             return cancel.restart(Some(limit)).from_setting();
         }
-        cancel.restart(self.inner.settings.config().query_timeout())
+        cancel.restart(self.instance.settings.config().query_timeout())
     }
 }
 
@@ -570,7 +571,7 @@ impl Shared {
     pub(crate) fn keep_temporary(&self, done: bool) {
         let made = self.conn.making.lock().unwrap_or_else(PoisonError::into_inner).take();
         let Some(name) = made.filter(|_| done) else { return };
-        let found = temporary_oid(&self.read(), &name);
+        let found = temporary_oid(&self.read().catalog, &name);
         if let Some((_, oid)) = found {
             self.conn.temporary.lock().unwrap_or_else(PoisonError::into_inner).push((name, oid));
         }

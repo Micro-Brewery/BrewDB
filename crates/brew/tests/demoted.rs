@@ -13,7 +13,7 @@
 
 use brew::Database;
 use brew_catalog::QualifiedName;
-use brew_catalog::table::Rows;
+use brew_storage::Rows;
 
 /// Rows in the table, a few stripes' worth.
 const ROWS: u64 = 600_000;
@@ -80,19 +80,21 @@ fn rows(database: &Database, sql: &str) -> Vec<String> {
 
 /// Whether the writer demoted a column of `t`, read off the file's directory.
 fn demoted(database: &Database, column: usize) -> bool {
-    database.with_catalog(|catalog| {
-        let name = QualifiedName::new("memory".to_owned(), "main".to_owned(), "t".to_owned());
-        match catalog.table(&name).expect("the table").rows() {
-            Rows::Native(reader) => {
-                brew_storage_native::native_reader(reader.as_ref())
-                    .expect("native reader")
-                    .demoted(column)
+    let name = QualifiedName::new("memory".to_owned(), "main".to_owned(), "t".to_owned());
+    database
+        .with_table_storage(&name, |storage| {
+            match storage.row_storage().expect("row storage").rows() {
+                Rows::Native(reader) => {
+                    brew_storage_native::native_reader(reader.as_ref())
+                        .expect("native reader")
+                        .demoted(column)
+                }
+                Rows::Memory(_) | Rows::Grown(_, _) | Rows::Masked(..) => {
+                    panic!("the table is not in a file")
+                }
             }
-            Rows::Memory(_) | Rows::Grown(_, _) | Rows::Masked(..) => {
-                panic!("the table is not in a file")
-            }
-        }
-    })
+        })
+        .expect("the table")
 }
 
 #[test]

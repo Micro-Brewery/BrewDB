@@ -63,7 +63,13 @@ impl Kept {
     /// A plan bound before under `at` with values of the types of `parameters`, holding their
     /// values and the facts `catalog` has now, or `None` when there is none to take.
     #[must_use]
-    pub fn take(&self, at: (u64, u64), parameters: &Parameters, catalog: &Catalog) -> Option<Plan> {
+    pub fn take(
+        &self,
+        at: (u64, u64),
+        parameters: &Parameters,
+        catalog: &Catalog,
+        tables: Option<&dyn brew_storage::TableResolver<'_>>,
+    ) -> Option<Plan> {
         if !parameters.plain() {
             return None;
         }
@@ -85,9 +91,13 @@ impl Kept {
         }
         for (index, [catalog_name, schema, table], ascending) in &entry.watched.tables {
             let name = QualifiedName::new(catalog_name, schema, table);
-            let table = catalog.table(&name).ok()?;
+            let _ = catalog.table(&name).ok()?;
             plan.forget_facts(*index);
-            attach_facts(&mut plan, *index, table, *ascending);
+            if let Some(resolver) = tables
+                && let Ok(storage) = resolver.resolve_table(catalog_name, schema, table)
+            {
+                attach_facts(&mut plan, *index, storage, *ascending);
+            }
         }
         Some(plan)
     }

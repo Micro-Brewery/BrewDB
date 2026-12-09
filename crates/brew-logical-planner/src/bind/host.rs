@@ -122,6 +122,17 @@ pub trait BindContext: Debug + Send + Sync {
     fn outlined(&self) -> bool {
         false
     }
+
+    /// Optional bind-time lookup for a table's [`brew_storage::engine::TableStorage`] used to
+    /// attach table statistics and inspect storage capabilities (such as masked deletes).
+    fn table_storage(
+        &self,
+        _catalog: &str,
+        _schema: &str,
+        _table: &str,
+    ) -> Option<&dyn brew_storage::engine::TableStorage> {
+        None
+    }
 }
 
 /// Zero-overhead borrowed [`BindContext`] bundling a catalog, session, and optional registry,
@@ -137,6 +148,7 @@ pub struct BindEnv<'a> {
     dispatcher: Option<&'a ScopedStatementDispatcher<BindDispatchContext, Bound>>,
     expr_dispatcher: Option<&'a ExprBinderDispatcher>,
     outlined: bool,
+    table_resolver: Option<&'a dyn brew_storage::TableResolver<'a>>,
 }
 
 impl<'a> BindEnv<'a> {
@@ -155,6 +167,7 @@ impl<'a> BindEnv<'a> {
             dispatcher: None,
             expr_dispatcher: None,
             outlined: false,
+            table_resolver: None,
         }
     }
 
@@ -212,6 +225,17 @@ impl<'a> BindEnv<'a> {
         self.outlined = outlined;
         self
     }
+
+    /// Attaches a [`brew_storage::TableResolver`] for bind-time statistics and storage capability
+    /// lookup.
+    #[must_use]
+    pub fn with_table_resolver(
+        mut self,
+        resolver: &'a dyn brew_storage::TableResolver<'a>,
+    ) -> Self {
+        self.table_resolver = Some(resolver);
+        self
+    }
 }
 
 impl BindContext for BindEnv<'_> {
@@ -259,6 +283,15 @@ impl BindContext for BindEnv<'_> {
     fn outlined(&self) -> bool {
         self.outlined
     }
+
+    fn table_storage(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Option<&dyn brew_storage::engine::TableStorage> {
+        self.table_resolver.and_then(|resolver| resolver.resolve_table(catalog, schema, table).ok())
+    }
 }
 
 /// Unified binder facade operating strictly against a [`BindContext`].
@@ -296,7 +329,8 @@ impl<'a> StatementBinder<'a> {
             self.context.table_functions(),
         )
         .with_replacement_scans(self.context.replacement_scans())
-        .with_expr_dispatcher(self.context.expr_dispatcher());
+        .with_expr_dispatcher(self.context.expr_dispatcher())
+        .with_bind_context(Some(self.context));
         let mut req = BindRequest {
             catalog: self.context.catalog(),
             parameters: &context,
@@ -339,7 +373,8 @@ impl<'a> StatementBinder<'a> {
             self.context.table_functions(),
         )
         .with_replacement_scans(self.context.replacement_scans())
-        .with_expr_dispatcher(self.context.expr_dispatcher());
+        .with_expr_dispatcher(self.context.expr_dispatcher())
+        .with_bind_context(Some(self.context));
         let mut binder =
             Binder::with_context(self.context.catalog(), &context, self.context.session());
         binder.outlined = self.context.outlined();

@@ -801,8 +801,8 @@ fn fetch(
     let types = std::slice::from_ref(ty);
     let batches: Vec<&[u64]> = places.chunks(FETCHED).collect();
     let widest = lease.map_or(1, Lease::degree).min(batches.len());
-    let Some(rows) = table.rows() else {
-        return Err(Error::not_implemented("Consistent fetch requires row-backed TableStorage"));
+    let Some(rows) = crate::cask_rows(table) else {
+        return Err(Error::not_implemented("Consistent fetch requires CaskTable storage"));
     };
     let built = spread(lease, widest, batches.len(), &|| fresh.clone(), &|folded, at| {
         let read = rows.rows_at(types, &[column], batches[at])?;

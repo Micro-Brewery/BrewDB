@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use brew::Database;
-use brew_catalog::table::Rows;
+use brew_storage::{Gone, Rows};
 
 fn path(tag: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("brew-gone-{tag}-{}.brew", std::process::id()));
@@ -74,19 +74,21 @@ fn both(file: &Database, memory: &Database, sql: &str) {
 }
 
 fn masked(db: &Database) -> bool {
-    db.with_catalog(|catalog| {
-        let name = catalog.resolve(&["t"]).expect("resolves");
-        matches!(catalog.table(&name).expect("the table is there").rows(), Rows::Masked(..))
+    let name = db.with_catalog(|catalog| catalog.resolve(&["t"]).expect("resolves"));
+    db.with_table_storage(&name, |storage| {
+        matches!(storage.row_storage().expect("row storage").rows(), Rows::Masked(..))
     })
+    .expect("the table is there")
 }
 
 /// The sum and non-null count of `v` as the table answers them without reading its rows, which
 /// for a table with rows gone is the file's sum less the one written down with those rows.
 fn summed(db: &Database) -> Option<(i128, u64)> {
-    db.with_catalog(|catalog| {
-        let name = catalog.resolve(&["t"]).expect("resolves");
-        catalog.table(&name).expect("the table is there").rows().exact_sum(3).expect("sums")
+    let name = db.with_catalog(|catalog| catalog.resolve(&["t"]).expect("resolves"));
+    db.with_table_storage(&name, |storage| {
+        storage.row_storage().expect("row storage").rows().exact_sum(3).expect("sums")
     })
+    .expect("the table is there")
 }
 
 fn loaded(tag: &str) -> (PathBuf, Database, Database) {
@@ -226,11 +228,11 @@ fn a_delete_that_returns_its_rows_or_is_logged_still_marks_them() {
 }
 
 fn patched(db: &Database) -> bool {
-    db.with_catalog(|catalog| {
-        let name = catalog.resolve(&["t"]).expect("resolves");
-        let table = catalog.table(&name).expect("the table is there");
-        table.rows().gone().is_some_and(brew_catalog::Gone::is_patched)
+    let name = db.with_catalog(|catalog| catalog.resolve(&["t"]).expect("resolves"));
+    db.with_table_storage(&name, |storage| {
+        storage.row_storage().expect("row storage").rows().gone().is_some_and(Gone::is_patched)
     })
+    .expect("the table is there")
 }
 
 #[test]
@@ -326,12 +328,14 @@ fn an_update_beside_a_file_is_replayed_and_rolled_back() {
     // file the way the statements did, with only the columns the update set marked as set.
     let file = open(&path);
     assert!(patched(&file) && masked(&file), "replay read the table into memory");
-    let set = file.with_catalog(|catalog| {
-        let name = catalog.resolve(&["t"]).expect("resolves");
-        let gone = catalog.table(&name).expect("the table is there").rows().gone().cloned();
-        let gone = gone.expect("rows gone");
-        (0..4).map(|column| gone.touched(column)).collect::<Vec<_>>()
-    });
+    let name = file.with_catalog(|catalog| catalog.resolve(&["t"]).expect("resolves"));
+    let set = file
+        .with_table_storage(&name, |storage| {
+            let gone = storage.row_storage().expect("row storage").rows().gone().cloned();
+            let gone = gone.expect("rows gone");
+            (0..4).map(|column| gone.touched(column)).collect::<Vec<_>>()
+        })
+        .expect("the table is there");
     assert_eq!(set, [false, false, true, true]);
     same(&file, &memory, "after the log was replayed");
     drop(file);
@@ -389,15 +393,16 @@ fn an_update_beside_a_file_keeps_to_the_table_constraints() {
 /// What holds table `k`: `"file"`, `"grown"` or `"masked"` with how many rows came since, or
 /// `"memory"`.
 fn shape(db: &Database) -> String {
-    db.with_catalog(|catalog| {
-        let name = catalog.resolve(&["k"]).expect("resolves");
-        match catalog.table(&name).expect("the table is there").rows() {
+    let name = db.with_catalog(|catalog| catalog.resolve(&["k"]).expect("resolves"));
+    db.with_table_storage(&name, |storage| {
+        match storage.row_storage().expect("row storage").rows() {
             Rows::Memory(_) => "memory".to_owned(),
             Rows::Native(_) => "file".to_owned(),
             Rows::Grown(_, tail) => format!("grown {}", tail.len()),
             Rows::Masked(_, _, tail) => format!("masked {}", tail.len()),
         }
     })
+    .expect("the table is there")
 }
 
 fn keyed(db: &Database) -> Vec<String> {

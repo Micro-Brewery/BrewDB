@@ -1,30 +1,22 @@
-//! Schema alterations (`ALTER TABLE`) on [`Table`].
+//! Pure metadata schema alterations (`ALTER TABLE`) on [`TableMeta`].
 
 use brew_common::{Error, Field, Result};
-use brew_vector::Chunk;
 
 use crate::keys::Key;
 
-use super::{Rows, Table};
+use super::TableMeta;
 
-impl Table {
-    /// Makes one change to the table, and with `rows` swaps every row for these, which is the
-    /// table as it reads after the change.
-    ///
-    /// Called on a copy by [`crate::Catalog::alter`], so a refusal part way leaves the table as it
-    /// was. The rows of a table read out of a file are brought into memory for a change to its name
-    /// or its columns, since the file says the old ones and the next checkpoint writes it again.
+impl TableMeta {
+    /// Applies one `ALTER TABLE` change to this metadata and returns whether the alteration moves
+    /// or reshapes row data (`true` for rename, column rename/add/drop, and type change; `false`
+    /// for default, `NOT NULL`, and key additions).
     ///
     /// # Errors
     ///
-    /// The pin's refusals: a name that is taken, the last column, a column a key or a foreign key
-    /// needs, a null in a column that is now `NOT NULL`, and a key the new rows repeat.
-    pub(crate) fn alter(
-        &mut self,
-        alteration: crate::Alteration,
-        rows: Option<Vec<Chunk>>,
-        workers: usize,
-    ) -> Result<()> {
+    /// The pin's metadata refusals: a duplicate column name, dropping the last column, dropping a
+    /// column referenced by a key or foreign key, dropping `NOT NULL` from a primary key column,
+    /// or adding a second primary key or duplicate unique key.
+    pub fn alter_meta(&mut self, alteration: crate::Alteration) -> Result<bool> {
         use crate::Alteration;
         // The binder checks a new name under the rule of the session. This is the check that
         // holds for every session: no two columns with the same bytes.
@@ -157,10 +149,6 @@ impl Table {
             }
             Alteration::NotNull { column, set: true } => {
                 self.columns[column].not_null = true;
-                let all: Vec<usize> = (0..self.columns.len()).collect();
-                for at in 0..self.rows.chunk_count() {
-                    self.refuse_nulls(&self.rows.read(at, &all)?)?;
-                }
                 moved = false;
             }
             Alteration::Type { column, ty, declared } => {
@@ -172,54 +160,23 @@ impl Table {
                 self.clustering = None;
             }
             Alteration::AddKey { columns, primary } => {
-                self.add_key(columns, primary)?;
+                self.add_key_meta(columns, primary)?;
                 moved = false;
             }
         }
-        let rows = match rows {
-            Some(rows) => rows,
-            None if moved && !matches!(self.rows, Rows::Memory(_)) => {
-                let all: Vec<usize> = (0..self.columns.len()).collect();
-                let mut held = Vec::with_capacity(self.rows.chunk_count());
-                for at in 0..self.rows.chunk_count() {
-                    held.push(self.rows.read(at, &all)?);
-                }
-                held
-            }
-            None => return Ok(()),
-        };
-        self.seen = vec![None; self.guards().len()];
-        self.replace_all(rows, workers)
+        Ok(moved)
     }
 
-    /// Adds a key to a table that already has rows, refusing it the way the pin does when the rows
-    /// already break it. No row moves: a checkpoint writes the key and the `NOT NULL` a primary
-    /// key brings into the table's directory, beside the rows it already has.
-    fn add_key(&mut self, columns: Vec<usize>, primary: bool) -> Result<()> {
+    /// Adds a primary key or unique constraint to this table's metadata.
+    ///
+    /// # Errors
+    ///
+    /// If the table already has a primary key, or already has a unique key over the same columns.
+    pub fn add_key_meta(&mut self, columns: Vec<usize>, primary: bool) -> Result<()> {
         let names = |columns: &[usize]| {
             columns.iter().map(|&at| self.columns[at].name.as_str()).collect::<Vec<_>>()
         };
-        // The pin looks at the rows before the keys the table has, so a second primary key over
-        // rows that repeat fails on the rows.
-        if primary {
-            for chunk in 0..self.rows.chunk_count() {
-                let chunk = self.rows.read(chunk, &columns)?;
-                for at in 0..columns.len() {
-                    let vector = chunk.column(at)?;
-                    if !vector.never_null() && (0..vector.len()).any(|row| vector.is_null_at(row)) {
-                        return Err(Error::constraint(format!(
-                            "NOT NULL constraint failed: \"PRIMARY_{}_{}\"",
-                            self.name.table,
-                            names(&columns).join("_")
-                        )));
-                    }
-                }
-            }
-        }
         let key = Key { columns, primary };
-        if self.stored_keys(&key).is_err() {
-            return Err(Error::constraint("Data contains duplicates on indexed column(s)"));
-        }
         if primary {
             if let Some(held) = self.keys.iter().find(|key| key.primary) {
                 return Err(Error::catalog(format!(
@@ -252,7 +209,6 @@ impl Table {
             }
         }
         self.keys.push(key);
-        self.seen = vec![None; self.guards().len()];
         Ok(())
     }
 }

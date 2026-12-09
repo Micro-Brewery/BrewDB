@@ -5,11 +5,14 @@
 //! paths (late materialization row lookup, certified metadata aggregation, foreign-key RID link
 //! joins) are exposed as optional capability traits so zero performance is lost behind the seam.
 
+use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
 use brew_common::{Field, Result, Value};
 use crate::datasource::{DataSource, ScanCapabilities, ScanRequest, TableStatistics};
+use crate::points::{Point, Reach, Spot};
+use crate::rows::Rows;
 use crate::system_table::SystemTableProvider;
 use brew_io::vfs::Location;
 use brew_vector::Chunk;
@@ -98,6 +101,65 @@ pub trait KeyRelation: Debug + Send + Sync {
     fn resolve_rids(&self, keys: &Chunk, out_rids: &mut Vec<u64>) -> Result<()>;
 }
 
+/// Optional capability exposing keyed point, range, prefix, and spot lookups on a [`TableStorage`].
+pub trait PointLookup: Debug + Send + Sync {
+    /// Looks up the single row matching `(key, values)`, projecting `columns`.
+    ///
+    /// # Errors
+    /// Returns an error if the backing rows cannot be read.
+    fn point(&self, key: &[usize], values: &[Value], columns: &[usize]) -> Result<Option<Point>>;
+
+    /// Reads up to `limit` rows in key order on the given side of `bound`, projecting `columns`.
+    ///
+    /// # Errors
+    /// Returns an error if the backing rows cannot be read.
+    fn range(
+        &self,
+        key: usize,
+        bound: (Reach, &Value),
+        descending: bool,
+        limit: usize,
+        columns: &[usize],
+    ) -> Result<Option<Vec<Chunk>>>;
+
+    /// Reads rows matching a leading key prefix `front`, with optional `bound` and `order`.
+    ///
+    /// # Errors
+    /// Returns an error if the backing rows cannot be read.
+    fn prefix(
+        &self,
+        front: (&[usize], &[Value]),
+        bound: Option<(usize, Reach, &Value)>,
+        order: Option<(usize, bool)>,
+        limits: (usize, usize),
+        columns: &[usize],
+    ) -> Result<Option<Vec<Chunk>>>;
+
+    /// Looks up the single row matching `(key, values)` together with its physical [`Spot`].
+    ///
+    /// # Errors
+    /// Returns an error if the backing rows cannot be read.
+    fn spot(
+        &self,
+        key: &[usize],
+        values: &[Value],
+        columns: &[usize],
+    ) -> Result<Option<Option<(Spot, Chunk)>>>;
+}
+
+/// Optional capability exposing Brew's columnar [`Rows`] handle (in-memory chunks, persisted
+/// stripes, grown tails, or masked deletes/updates) without coupling core planner or executor
+/// crates to concrete storage implementations.
+pub trait RowStorage: Debug + Send + Sync {
+    /// Returns the underlying columnar [`Rows`] representation.
+    fn rows(&self) -> &Rows;
+
+    /// Whether this storage supports masked in-place deletes and updates without reading full rows.
+    fn supports_masked_writes(&self) -> bool {
+        self.rows().is_native()
+    }
+}
+
 /// Transactional write handle for inserting, deleting, or updating rows in a [`TableStorage`].
 pub trait TableWriter: Debug + Send {
     /// Appends a batch of rows and returns the number of rows written.
@@ -133,6 +195,13 @@ pub trait TableWriter: Debug + Send {
 
 /// Unified table storage contract replacing concrete `enum Rows` branching in `brew-catalog`.
 pub trait TableStorage: Debug + Send + Sync {
+    /// Upcasts to [`Any`] for backend-specific downcasting.
+    fn as_any(&self) -> &dyn Any;
+
+    /// Mutably upcasts to [`Any`] for backend-specific in-place downcasting (e.g., COW mutation
+    /// via `Arc::get_mut`).
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+
     /// Storage backend name (for example `"memory"` or `"native"`).
     fn backend_name(&self) -> &'static str;
 
@@ -157,12 +226,6 @@ pub trait TableStorage: Debug + Send + Sync {
     /// Case-insensitive column index lookup by column name.
     fn column_index(&self, name: &str) -> Option<usize> {
         self.schema().iter().position(|field| field.name.eq_ignore_ascii_case(name))
-    }
-
-    /// Optional direct access to backing [`crate::rows::Rows`] storage for zero-overhead scans,
-    /// zone-map pruning, link joins, and certified aggregates.
-    fn rows(&self) -> Option<&crate::rows::Rows> {
-        None
     }
 
     /// Monotonic revision number incremented on committed mutations.
@@ -198,6 +261,16 @@ pub trait TableStorage: Debug + Send + Sync {
 
     /// Optional key-to-RID relation lookup capability for link joins.
     fn key_relation(&self, _name: &str) -> Option<Arc<dyn KeyRelation>> {
+        None
+    }
+
+    /// Optional keyed point, range, prefix, and spot lookup capability.
+    fn point_lookup(&self) -> Option<&dyn PointLookup> {
+        None
+    }
+
+    /// Optional columnar [`RowStorage`] capability for vectorized scan/fetch fast paths.
+    fn row_storage(&self) -> Option<&dyn RowStorage> {
         None
     }
 }

@@ -235,6 +235,42 @@ impl Database {
         self.engine.with_catalog_mut(write)
     }
 
+    /// Registers a pluggable [`brew_storage::engine::StorageEngine`] factory on this database.
+    pub fn register_storage_engine(
+        &self,
+        engine: std::sync::Arc<dyn brew_storage::engine::StorageEngine>,
+    ) {
+        self.engine.register_storage_engine(engine);
+    }
+
+    /// Registers an external [`brew_storage::engine::TableStorage`] under `name`, creating matching
+    /// catalog metadata from `storage.schema()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a catalog error if the target catalog/schema does not exist or a table with the same
+    /// name already exists.
+    pub fn register_table_storage(
+        &self,
+        name: QualifiedName,
+        storage: std::sync::Arc<dyn brew_storage::engine::TableStorage>,
+    ) -> Result<()> {
+        self.engine.register_table_storage(name, storage)
+    }
+
+    /// Reads the [`brew_storage::engine::TableStorage`] backing `name` under the database read lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns a catalog error if `name` does not exist.
+    pub fn with_table_storage<T>(
+        &self,
+        name: &QualifiedName,
+        read: impl FnOnce(&dyn brew_storage::engine::TableStorage) -> T,
+    ) -> Result<T> {
+        self.engine.with_table_storage(name, read)
+    }
+
     /// Defines a table.
     ///
     /// The name is `table`, `schema.table` or `catalog.schema.table`, and anything unqualified goes

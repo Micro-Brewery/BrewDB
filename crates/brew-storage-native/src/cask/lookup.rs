@@ -1,15 +1,15 @@
-//! Point, range, and prefix key lookups on [`Table`].
+//! Point, range, and prefix key lookups on [`CaskTable`].
 
 use brew_common::{LogicalType, Result, Value};
 use brew_vector::Chunk;
 
-use crate::points::{Edge, Order, Point, Reach, Spot, looks_up};
+use brew_storage::points::{Edge, Order, Point, Reach, Spot, looks_up};
 
-use super::Table;
+use super::CaskTable;
 
-impl Table {
+impl CaskTable {
     /// The row whose key over the columns `key` is `values`, with the columns `columns`, found
-    /// where the table noted the key rather than by reading the table, `13-the-point-path.md`.
+    /// where the table noted the key rather than by reading the table.
     ///
     /// `None` when that would not answer what the plan does: `key` is not the columns of one of the
     /// table's keys, or a value is not one [`looks_up`] takes for its column as it is.
@@ -55,7 +55,7 @@ impl Table {
             Value::Varchar(value) if field.ty == LogicalType::Varchar => Edge::Text(value),
             _ => return Ok(None),
         };
-        let Some((which, _)) = self.held(&[key]) else { return Ok(None) };
+        let Some((which, _)) = self.held_key(&[key]) else { return Ok(None) };
         if columns.iter().any(|&column| column >= self.columns.len()) {
             return Ok(None);
         }
@@ -65,40 +65,36 @@ impl Table {
             .map(Some)
     }
 
-    /// Which of the keys and plain unique indexes, in the order of [`Self::guards`], is over the
-    /// columns `key` in any order, and its columns in its own order.
-    fn held(&self, key: &[usize]) -> Option<(usize, &[usize])> {
-        // The same columns in any order, which with as many of them as the key has is each once.
+    /// Which of the guards (keys and plain unique indexes) is over the columns `key` in any order,
+    /// and its columns in its own order.
+    #[must_use]
+    pub fn held_key(&self, key: &[usize]) -> Option<(usize, &[usize])> {
         let same = |held: &[usize]| {
             held.len() == key.len() && held.iter().all(|column| key.contains(column))
         };
-        let unique = self.indexes.iter().filter(|index| index.unique && index.plain);
-        self.keys
+        self.guards
             .iter()
             .map(|held| held.columns.as_slice())
-            .chain(unique.map(|index| index.columns.as_slice()))
             .enumerate()
             .find(|(_, held)| same(held))
     }
 
     /// The keys and plain indexes a read of a range over the front of a key reads through: those of
-    /// [`Self::held`] in its order, then the plain indexes that are not unique. Each comes with its
-    /// place among them and whether it is a key or a unique index.
+    /// [`Self::held_key`] in its order, then the plain indexes that are not unique. Each comes with
+    /// its place among them and whether it is a key or a unique index.
     fn fronted(&self) -> impl Iterator<Item = (usize, &[usize], bool)> {
-        let unique = self.indexes.iter().filter(|index| index.unique && index.plain);
-        let other = self.indexes.iter().filter(|index| !index.unique && index.plain);
-        self.keys
+        self.guards
             .iter()
             .map(|held| (held.columns.as_slice(), true))
-            .chain(unique.map(|index| (index.columns.as_slice(), true)))
-            .chain(other.map(|index| (index.columns.as_slice(), false)))
+            .chain(self.non_unique_indexes.iter().map(|cols| (cols.as_slice(), false)))
             .enumerate()
             .map(|(which, (columns, unique))| (which, columns, unique))
     }
 
     /// The first of [`Self::fronted`] whose first columns are `front` in any order, followed by
     /// `next` when there is one, with its place, its columns and whether it is unique.
-    fn front_of(&self, front: &[usize], next: Option<usize>) -> Option<(usize, &[usize], bool)> {
+    #[must_use]
+    pub fn front_of(&self, front: &[usize], next: Option<usize>) -> Option<(usize, &[usize], bool)> {
         self.fronted().find(|&(_, held, _)| {
             let width = front.len() + usize::from(next.is_some());
             held.len() >= width
@@ -119,8 +115,7 @@ impl Table {
     }
 
     /// Whether the normalized form of a key sorts a column the way the plan does, for an order or
-    /// a bound on it: integers, dates, timestamps and text by its bytes. A float has two zeros and
-    /// any number of NaNs, and the rest are left to the plan.
+    /// a bound on it: integers, dates, timestamps and text by its bytes.
     fn orders_by(&self, column: usize) -> bool {
         self.columns.get(column).is_some_and(|field| {
             matches!(
@@ -138,11 +133,11 @@ impl Table {
     }
 
     /// The rows whose columns `front` hold `values`, read where a key or a plain index whose
-    /// first columns those are holds them rather than by reading the table,
-    /// `13-the-point-path.md` section 13.4. With `bound` only the rows whose next column of the key
-    /// is on its side of the value, and with `order` at most `limit` of them in the order of that
-    /// column, the highest first when it says so. Without `order` the rows come in the table's
-    /// order, the first `limit` of them, and only when no more than `most` hold the front.
+    /// first columns those are holds them rather than by reading the table. With `bound` only the
+    /// rows whose next column of the key is on its side of the value, and with `order` at most
+    /// `limit` of them in the order of that column, the highest first when it says so. Without
+    /// `order` the rows come in the table's order, the first `limit` of them, and only when no
+    /// more than `most` hold the front.
     ///
     /// `None` when that would not answer what the plan does: no key or plain index fits, a value
     /// is not one [`looks_up`] takes for its column as it is, or see `Points::prefix`.
@@ -176,7 +171,6 @@ impl Table {
             return Ok(None);
         }
         let Some((which, held, unique)) = self.front_of(front, next) else { return Ok(None) };
-        // In the key's own order.
         let values: Vec<Value> = held[..front.len()]
             .iter()
             .filter_map(|column| front.iter().position(|at| at == column))
@@ -198,7 +192,8 @@ impl Table {
 
     /// Every column of a key or a plain index, which a write where the row is leaves alone, since
     /// the keys held for the next read would be wrong.
-    pub(super) fn keyed(&self) -> Vec<usize> {
+    #[must_use]
+    pub fn keyed(&self) -> Vec<usize> {
         let mut keyed: Vec<usize> =
             self.fronted().flat_map(|(_, held, _)| held.iter().copied()).collect();
         keyed.sort_unstable();
@@ -210,18 +205,13 @@ impl Table {
     /// lookup finds rows by and a checkpoint seals into runs, see [`crate::sealed`].
     #[must_use]
     pub fn point_keys(&self) -> Vec<&[usize]> {
-        let unique = self.indexes.iter().filter(|index| index.unique && index.plain);
-        self.keys
-            .iter()
-            .map(|held| held.columns.as_slice())
-            .chain(unique.map(|index| index.columns.as_slice()))
-            .collect()
+        self.guards.iter().map(|held| held.columns.as_slice()).collect()
     }
 
     /// Whether [`Self::point`] can find a row by the columns `key`, given values of their types.
     #[must_use]
     pub fn finds_by(&self, key: &[usize]) -> bool {
-        self.held(key).is_some()
+        self.held_key(key).is_some()
     }
 
     /// Whether [`Self::range`] can read the rows in the order of the one column `key`, given a
@@ -231,7 +221,7 @@ impl Table {
         let ranged = self.columns.get(key).is_some_and(|field| {
             matches!(field.ty, LogicalType::Integer | LogicalType::BigInt | LogicalType::Varchar)
         });
-        ranged && self.held(&[key]).is_some_and(|(_, held)| held == [key])
+        ranged && self.held_key(&[key]).is_some_and(|(_, held)| held == [key])
     }
 
     /// [`Self::point`], with where the row is beside it, for a write to the row there.
@@ -249,11 +239,10 @@ impl Table {
             && key.iter().zip(values).all(|(&column, value)| {
                 self.columns.get(column).is_some_and(|field| looks_up(value, &field.ty))
             });
-        let Some((which, held)) = self.held(key) else { return Ok(None) };
+        let Some((which, held)) = self.held_key(key) else { return Ok(None) };
         if !fits || columns.iter().any(|&column| column >= self.columns.len()) {
             return Ok(None);
         }
-        // In the key's own order, so one key is always looked up by the same columns.
         let ordered: Vec<Value>;
         let values = if held == key {
             values

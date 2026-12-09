@@ -801,7 +801,7 @@ impl<'a> Building<'a, '_> {
             session: self.session,
             marking: self.marking == Some(reference),
         };
-        let role = match native_scan::try_prepare(self, operator, counters.clone())?
+        let role = match table_scan::try_prepare(self, operator, counters.clone())?
         {
             Some(state) => state,
             None => operator.node.clone().create_state(&context)?,
@@ -1579,12 +1579,12 @@ pub fn explain(plan: &Plan, _catalog: &dyn TableResolver<'_>) -> Result<String> 
 
 #[cfg(test)]
 mod tests {
-    use brew_catalog::{Catalog, QualifiedName};
+    use brew_catalog::QualifiedName;
     use brew_physical_planner::{Operator, PhysicalOperator};
 
     use std::cell::RefCell;
 
-    use super::super::TestCatalog;
+    use super::super::{TestCatalog, TestStore};
     use super::*;
 
     // Observe successful lowering, rather than EXPLAIN, so a legacy builder returning the same
@@ -1599,7 +1599,7 @@ mod tests {
 
     #[test]
     fn execution_prepares_physical_plans_for_every_query_root() {
-        let mut catalog = Catalog::new();
+        let mut catalog = TestStore::new();
         let name = QualifiedName::new("memory", "main", "t");
         catalog
             .create_table(name.clone(), vec![Field::new("x", LogicalType::Integer)])
@@ -1770,7 +1770,7 @@ mod tests {
         concurrent: bool,
     ) -> Result<Vec<Vec<Value>>> {
         let plan = Plan::parse("Limit 1 offset 0\n  Get memory.main.t AS t #0 [x::INTEGER]")?;
-        let mut catalog = Catalog::new();
+        let mut catalog = TestStore::new();
         let name = QualifiedName::new("memory", "main", "t");
         catalog.create_table(name.clone(), vec![Field::new("x", LogicalType::Integer)])?;
         catalog
@@ -1891,7 +1891,7 @@ mod tests {
     #[test]
     fn scan_project_and_stream_filter_share_only_immutable_configuration() {
         let plan = Plan::parse("Filter (#1.0::INTEGER > 8::INTEGER)::BOOLEAN\n  Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS x]\n    Get memory.main.t AS t #0 [x::INTEGER]").expect("logical plan");
-        let mut catalog = Catalog::new();
+        let mut catalog = TestStore::new();
         let name = QualifiedName::new("memory", "main", "t");
         catalog
             .create_table(name.clone(), vec![Field::new("x", LogicalType::Integer)])

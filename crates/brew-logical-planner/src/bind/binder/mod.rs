@@ -21,7 +21,7 @@ mod set_ops;
 use crate::plan as logical;
 use std::sync::Arc;
 
-use brew_catalog::{Catalog, DETACHED, Entry, FileStamp, QualifiedName, Table, same_name};
+use brew_catalog::{Catalog, DETACHED, Entry, FileStamp, QualifiedName, same_name};
 use brew_common::bounds::Zones;
 use brew_common::{
     AggregateTypes, Collations, CommonTypes, ConditionTypes, DeclaredType, DistinctOrder,
@@ -114,28 +114,34 @@ pub fn bind_with(
 /// footer does. A table with nothing to say records nothing and the estimate falls back to the
 /// constants it used before, which is what every table did until the file had a directory worth
 /// asking.
-pub(crate) fn attach_facts(plan: &mut Plan, index: u32, table: &Table, want_ascending: bool) {
-    if let Some(zones) = table.rows().zones() {
+pub(crate) fn attach_facts(
+    plan: &mut Plan,
+    index: u32,
+    storage: &dyn brew_storage::engine::TableStorage,
+    want_ascending: bool,
+) {
+    let stats = storage.statistics();
+    if let Some(zones) = stats.zones() {
         plan.set_zones(index, zones);
     }
-    if let Some(frequencies) = table.frequencies() {
+    if let Some(frequencies) = stats.frequencies() {
         plan.set_frequencies(index, frequencies);
     }
     // A stored table hands over what it gathered once for the whole plan to share. Only a table
     // whose rows can change is asked column by column.
-    if let Some(facts) = table.facts() {
+    if let Some(facts) = stats.column_facts() {
         plan.set_facts(index, facts, want_ascending);
         return;
     }
-    for (column, distinct) in table.distincts() {
+    for (column, distinct) in stats.distincts() {
         plan.measure_distinct(index, &column, distinct);
     }
     if want_ascending {
-        for column in table.ascending() {
+        for column in stats.ascending() {
             plan.mark_ascending(index, &column);
         }
     }
-    for (column, bytes) in table.widths() {
+    for (column, bytes) in stats.widths() {
         plan.measure_width(index, &column, bytes);
     }
 }
@@ -440,6 +446,8 @@ pub(crate) struct Binder<'a> {
     pub(crate) replacement_scans: Vec<Arc<dyn brew_storage::table_function::ReplacementScan>>,
     /// Open `TypeId`-indexed dispatcher binding each [`brew_parser::ParsedExpression`].
     pub(crate) expr_dispatcher: &'a crate::bind::expr_dispatcher::ExprBinderDispatcher,
+    /// Optional bind context for read-only storage metadata/statistics lookup.
+    pub(crate) bind_context: Option<&'a dyn crate::bind::BindContext>,
     /// What the settings are now, which is what `current_setting()` folds to.
     pub(crate) session: &'a Session,
     /// Meaning-changing choices copied once and resolved into the plan above execution.
@@ -646,6 +654,7 @@ impl<'a> Binder<'a> {
         binder.table_functions = context.table_functions.clone();
         binder.replacement_scans = context.replacement_scans.clone();
         binder.expr_dispatcher = context.expr_dispatcher;
+        binder.bind_context = context.bind_context;
         binder.plan.set_function_version(context.functions.version());
         binder
     }
@@ -669,6 +678,7 @@ impl<'a> Binder<'a> {
             table_functions: brew_functions::builtin_table_function_view(),
             replacement_scans: Vec::new(),
             expr_dispatcher: crate::bind::expr_dispatcher::default_expr_dispatcher(),
+            bind_context: None,
             session,
             semantics: session.semantics(),
             plan,

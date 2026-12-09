@@ -53,6 +53,21 @@ pub trait TableStatistics: Debug + Send + Sync {
     fn column_facts(&self) -> Option<Arc<ColumnFacts>> {
         None
     }
+
+    /// Named per-column distinct counts when whole-table [`Self::column_facts`] are unavailable.
+    fn distincts(&self) -> Vec<(String, Stat<u64>)> {
+        Vec::new()
+    }
+
+    /// Names of columns known to be stored in ascending order.
+    fn ascending(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Average encoded byte width per variable-width column, when known.
+    fn widths(&self) -> Vec<(String, u64)> {
+        Vec::new()
+    }
 }
 
 /// Capabilities declared by a [`DataSource`] or [`crate::engine::TableStorage`] for scan pushdown negotiation.

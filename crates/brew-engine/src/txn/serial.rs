@@ -23,12 +23,14 @@ use brew_logical_planner as logical;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use brew_catalog::{Catalog, QualifiedName, Table};
+use brew_catalog::{Catalog, QualifiedName, TableMeta};
 use brew_common::{Error, Field, Result, Value};
 use brew_exec_vectorized::Schema;
 use brew_logical_planner::{ExprRef, NodeRef, Plan};
+use brew_storage_native::CaskTable;
 use brew_vector::{Chunk, Selection};
 
+use crate::state::DatabaseState;
 use crate::txn::Marks;
 
 /// What a connection's serializable transaction has read so far, and nothing when the connection
@@ -76,8 +78,8 @@ impl Reads {
     }
 
     /// Notes a read of the rows of `table` whose columns `key` hold `values`, which a lookup by
-    /// key reads. The values are ones [`brew_catalog::looks_up`] takes for their columns.
-    pub(crate) fn note_key(&self, table: &Table, key: &[usize], values: &[Value]) {
+    /// key reads. The values are ones [`brew_storage::looks_up`] takes for their columns.
+    pub(crate) fn note_key(&self, table: &TableMeta, key: &[usize], values: &[Value]) {
         if let Some(reads) = self.held().as_mut() {
             let fields = key.iter().map(|&at| table.columns()[at].clone()).collect();
             let keyed = Keyed { fields, values: values.to_vec() };
@@ -255,16 +257,19 @@ fn scans_of(
 /// The serialization failure, or an error reading the rows.
 pub(crate) fn check(
     reads: &[Read],
-    base: &Catalog,
-    now: &Catalog,
+    base: &DatabaseState,
+    now: &DatabaseState,
     marks: impl Fn(i64) -> Vec<Marks>,
 ) -> Result<()> {
     for read in reads {
         // A table the transaction made itself, which nobody else could change.
-        let Some(before) = by_oid(base, read.oid) else { continue };
+        let Some(before_meta) = by_oid(base, read.oid) else { continue };
         let met = match by_oid(now, read.oid) {
-            Some(after) if after.revision() == before.revision() => false,
-            Some(after) => met(read, before, after, &marks(read.oid))?,
+            Some(after_meta) if after_meta.revision() == before_meta.revision() => false,
+            Some(_) => match (base.cask_by_oid(read.oid), now.cask_by_oid(read.oid)) {
+                (Some(before), Some(after)) => met(read, before, after, &marks(read.oid))?,
+                _ => true,
+            },
             None => true,
         };
         if met {
@@ -288,7 +293,7 @@ pub(crate) fn failure() -> Error {
 /// marks name and the ones added on the end, each as it was and as it is. Otherwise the rows moved
 /// and cannot be matched up one for one, and the rows the read picks from each table are compared
 /// whole.
-fn met(read: &Read, before: &Table, after: &Table, marks: &[Marks]) -> Result<bool> {
+fn met(read: &Read, before: &CaskTable, after: &CaskTable, marks: &[Marks]) -> Result<bool> {
     let frame = before.frame();
     let (old, new) = (before.rows().len() as u64, after.rows().len() as u64);
     let placed = after.frame() == frame
@@ -314,7 +319,7 @@ fn met(read: &Read, before: &Table, after: &Table, marks: &[Marks]) -> Result<bo
 }
 
 /// Whether `read` picks any of the rows of `table` numbered `rows`, which rise.
-fn picks_any(read: &Read, table: &Table, rows: &[u64]) -> Result<bool> {
+fn picks_any(read: &Read, table: &CaskTable, rows: &[u64]) -> Result<bool> {
     if rows.is_empty() {
         return Ok(false);
     }
@@ -328,7 +333,7 @@ fn picks_any(read: &Read, table: &Table, rows: &[u64]) -> Result<bool> {
 
 /// The rows of `table` that `read` picks, as text and sorted, for comparing two tables whose rows
 /// are not numbered alike. `None` stands for rows the filter could not be worked out over.
-fn rows_picked(read: &Read, table: &Table) -> Result<Option<Vec<String>>> {
+fn rows_picked(read: &Read, table: &CaskTable) -> Result<Option<Vec<String>>> {
     let columns = match read.picked.fields() {
         Some(fields) => match columns(fields, table) {
             Some(columns) => columns,
@@ -351,7 +356,7 @@ fn rows_picked(read: &Read, table: &Table) -> Result<Option<Vec<String>>> {
 
 /// Where the columns a read read are in `table`, or `None` when one of them is not there any more
 /// as it was.
-fn columns(fields: &[Field], table: &Table) -> Option<Vec<usize>> {
+fn columns(fields: &[Field], table: &CaskTable) -> Option<Vec<usize>> {
     fields
         .iter()
         .map(|field| {
@@ -434,6 +439,6 @@ impl Picked {
     }
 }
 
-fn by_oid(catalog: &Catalog, oid: i64) -> Option<&Table> {
-    catalog.tables().find(|table| table.oid() == oid)
+fn by_oid(state: &DatabaseState, oid: i64) -> Option<&TableMeta> {
+    state.catalog.tables().find(|table| table.oid() == oid)
 }

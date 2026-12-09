@@ -96,9 +96,8 @@ impl<'a> TableFetch<'a> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let rows = table
-            .rows()
-            .ok_or_else(|| Error::not_implemented("TableFetch requires row-backed TableStorage"))?;
+        let rows = crate::cask_rows(table)
+            .ok_or_else(|| Error::not_implemented("TableFetch requires CaskTable storage"))?;
         let types = fields.iter().map(|field| field.ty.clone()).collect();
         Ok(Self {
             rows,

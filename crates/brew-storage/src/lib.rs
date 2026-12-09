@@ -52,7 +52,7 @@ pub mod zones;
 
 pub use count::{Counting, Counts, Partial};
 pub use deletes::{DeleteVector, Refusal, Write};
-pub use engine::TableResolver;
+pub use engine::{PointLookup, RowStorage, TableResolver};
 pub use freezer::{Encoder, Freezer, Pass};
 pub use gone::Gone;
 pub use grams::Grams;
@@ -64,6 +64,7 @@ pub use memory::MemoryTable;
 pub use mostly::{ReadGuard, ReadMostly, WriteGuard};
 pub use parent::{Parent, Placement};
 pub use park::Wait;
+pub use points::{Order, Point, Reach, Spot, looks_up};
 pub use rows::{CodedRows, Rows, StablePairCodes};
 pub use sieve::{Blocked, Sieve};
 pub use stripes::{Freeze, FrozenStripe, Inserter, Rid, Stripe, StripeDirectory, to_freeze};

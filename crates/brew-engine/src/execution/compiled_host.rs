@@ -6,7 +6,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use brew_catalog::{Catalog, QualifiedName};
+use brew_catalog::QualifiedName;
 use brew_common::{Cancel, Error, LogicalType, Result, Value};
 use brew_exec_compiled::{
     ColumnStats, Compiled, CompiledHost, Options, Refusal, ScanHandoff, TopCutoff, compile_physical,
@@ -16,6 +16,8 @@ use brew_logical_planner as logical;
 use brew_logical_planner::{NodeRef, Plan};
 use brew_physical_planner::TableReference;
 use brew_vector::Chunk;
+
+use crate::state::DatabaseState;
 
 #[derive(Debug)]
 struct VectorizedTopCutoff(TopCut);
@@ -30,18 +32,18 @@ impl TopCutoff for VectorizedTopCutoff {
     }
 }
 
-/// Per-query [`CompiledHost`] binding the active logical [`Plan`] and [`Catalog`] so
+/// Per-query [`CompiledHost`] binding the active logical [`Plan`] and [`DatabaseState`] so
 /// `brew-exec-compiled` stays completely decoupled from both crates.
 #[derive(Debug, Clone, Copy)]
 pub struct VectorizedScanHost<'a> {
     plan: &'a Plan,
-    catalog: &'a Catalog,
+    state: &'a DatabaseState,
 }
 
 /// Constructs a per-query [`VectorizedScanHost`] for running compiled queries.
 #[must_use]
-pub fn compiled_host<'a>(plan: &'a Plan, catalog: &'a Catalog) -> VectorizedScanHost<'a> {
-    VectorizedScanHost { plan, catalog }
+pub fn compiled_host<'a>(plan: &'a Plan, state: &'a DatabaseState) -> VectorizedScanHost<'a> {
+    VectorizedScanHost { plan, state }
 }
 
 /// Plans `plan` through `brew-physical-planner` and compiles it with `brew-exec-compiled`.
@@ -50,32 +52,28 @@ pub fn compiled_host<'a>(plan: &'a Plan, catalog: &'a Catalog) -> VectorizedScan
 /// Returns [`Refusal`] when physical planning or compiled lowering/codegen declines the query.
 pub fn compile_plan(
     plan: &Plan,
-    catalog: Option<&Catalog>,
+    state: Option<&DatabaseState>,
     cancel: &Cancel,
     options: Options,
 ) -> std::result::Result<Compiled, Refusal> {
     let physical = brew_physical_planner::plan_physical(plan, plan.root()).map_err(|err| {
         Refusal::new(plan.node(plan.root()).keyword(), err.message().to_owned())
     })?;
-    let host = catalog.map(|cat| compiled_host(plan, cat));
+    let host = state.map(|state| compiled_host(plan, state));
     let host_ref = host.as_ref().map(|h| h as &dyn CompiledHost);
     compile_physical(&physical, plan, host_ref, cancel, options)
 }
 
 impl CompiledHost for VectorizedScanHost<'_> {
     fn walks_siblings(&self) -> bool {
-        brew_exec_vectorized::walks_siblings(self.plan, &crate::system::EngineCatalog(self.catalog))
+        brew_exec_vectorized::walks_siblings(self.plan, &self.state)
     }
 
     fn summarized_for_scan(&self, scan_node: NodeRef) -> Result<Option<Vec<Value>>> {
         let Some(aggregate) = summed(self.plan, scan_node) else {
             return Ok(None);
         };
-        brew_exec_vectorized::summarized(
-            self.plan,
-            &crate::system::EngineCatalog(self.catalog),
-            aggregate,
-        )
+        brew_exec_vectorized::summarized(self.plan, &self.state, aggregate)
     }
 
     fn scan_rows(&self, scan_node: NodeRef) -> Option<usize> {
@@ -86,7 +84,14 @@ impl CompiledHost for VectorizedScanHost<'_> {
             self.plan.string(schema),
             self.plan.string(table),
         );
-        self.catalog.table(&name).ok().map(|t| t.rows().len())
+        self.state
+            .table_storage(&name)
+            .ok()?
+            .statistics()
+            .row_count()?
+            .value()
+            .copied()
+            .and_then(|n| usize::try_from(n).ok())
     }
 
     fn top_cutoff_for_scan(&self, scan_node: NodeRef) -> Option<Box<dyn TopCutoff>> {
@@ -102,13 +107,13 @@ impl CompiledHost for VectorizedScanHost<'_> {
         want_frequencies: bool,
     ) -> ColumnStats {
         let name = QualifiedName::new(&table.catalog, &table.schema, &table.table);
-        let Ok(table) = self.catalog.table(&name) else {
+        let Ok((meta, cask)) = self.state.table_and_cask(&name) else {
             return ColumnStats::default();
         };
-        let Some(col_idx) = table.column_index(column) else {
+        let Some(col_idx) = meta.column_index(column) else {
             return ColumnStats::default();
         };
-        let rows = table.rows();
+        let rows = cask.rows();
         ColumnStats {
             dictionary_rows: rows
                 .dictionary_rows(col_idx)
@@ -131,17 +136,28 @@ impl CompiledHost for VectorizedScanHost<'_> {
         row_ids: &[u64],
     ) -> Result<Chunk> {
         let name = QualifiedName::new(&table_ref.catalog, &table_ref.schema, &table_ref.table);
-        let table = self.catalog.table(&name)?;
+        let meta = self.state.catalog.table(&name)?;
         let positions = columns
             .iter()
             .map(|(col_name, _)| {
-                table
-                    .column_index(col_name)
+                meta.column_index(col_name)
                     .ok_or_else(|| Error::internal(format!("{name} has no column {col_name}")))
             })
             .collect::<Result<Vec<_>>>()?;
         let types: Vec<LogicalType> = columns.iter().map(|(_, ty)| ty.clone()).collect();
-        table.rows().rows_at(&types, &positions, row_ids)
+        if let Ok(cask) = self.state.cask(&name) {
+            return cask.rows().rows_at(&types, &positions, row_ids);
+        }
+        let storage = self.state.table_storage(&name)?;
+        let lookup = storage.row_lookup().ok_or_else(|| {
+            Error::not_implemented(format!(
+                "late materialization row fetch is not supported for {} storage",
+                storage.backend_name()
+            ))
+        })?;
+        let mut out = Chunk::empty(&types);
+        lookup.fetch(row_ids, &positions, &mut out)?;
+        Ok(out)
     }
 
     fn run_scan<'p>(
@@ -158,12 +174,11 @@ impl CompiledHost for VectorizedScanHost<'_> {
         scan.set_root(filter.unwrap_or(scan_node));
         let top_cut =
             cutoff.and_then(|cut| cut.as_any().downcast_ref::<VectorizedTopCutoff>()).map(|w| &w.0);
-        let resolver = crate::system::EngineCatalog(self.catalog);
         let mut built_handoffs = Vec::with_capacity(handoffs.len());
         for spec in handoffs {
             let handoff = Handoff::for_scan(
                 &scan,
-                &resolver,
+                &self.state,
                 execution.session,
                 spec.scan_node,
                 spec.column,
@@ -174,7 +189,7 @@ impl CompiledHost for VectorizedScanHost<'_> {
         }
         let query = brew_exec_vectorized::build_handed_into(
             &scan,
-            &resolver,
+            &self.state,
             execution.cancel,
             execution.budget.memory,
             seams,

@@ -8260,14 +8260,16 @@ fn a_table_built_from_a_query_keeps_the_dictionary_the_query_produced() {
     // A filter over a small distinct set is what leaves a dictionary behind, which is the same
     // thing a parquet scan of a dictionary encoded column hands up.
     db.execute("CREATE TABLE kept AS SELECT k FROM src WHERE k < 3").expect("kept builds");
-    let forms = db.with_catalog(|catalog| {
-        let name = brew_catalog::QualifiedName::new("memory", "main", "kept");
-        let table = catalog.table(&name).expect("the table is there");
-        (0..table.rows().chunk_count())
-            .filter_map(|at| table.rows().chunk(at))
-            .map(|chunk| chunk.column(0).expect("one column").form())
-            .collect::<Vec<_>>()
-    });
+    let name = brew_catalog::QualifiedName::new("memory", "main", "kept");
+    let forms = db
+        .with_table_storage(&name, |storage| {
+            let rows = storage.row_storage().expect("row storage").rows();
+            (0..rows.chunk_count())
+                .filter_map(|at| rows.chunk(at))
+                .map(|chunk| chunk.column(0).expect("one column").form())
+                .collect::<Vec<_>>()
+        })
+        .expect("the table is there");
     assert!(!forms.is_empty(), "the table has chunks");
     assert!(
         forms.iter().any(|&form| form != brew_vector::Form::Flat),
@@ -8295,10 +8297,14 @@ fn a_file_backed_insert_streams_into_a_snapshot_that_a_new_process_can_read() {
         .execute("INSERT INTO hits VALUES (1, 'one'), (2, NULL), (3, 'three')")
         .expect("the rows are inserted");
     assert!(path.exists(), "the insert publishes its snapshot");
-    assert!(database.with_catalog(|catalog| {
-        let name = brew_catalog::QualifiedName::new("memory", "main", "hits");
-        catalog.table(&name).expect("the table is there").rows().is_native()
-    }));
+    let name = brew_catalog::QualifiedName::new("memory", "main", "hits");
+    assert!(
+        database
+            .with_table_storage(&name, |storage| {
+                storage.row_storage().expect("row storage").rows().is_native()
+            })
+            .expect("the table is there")
+    );
     database.execute("CHECKPOINT").expect("checkpoint sees an already committed snapshot");
     drop(database);
 
@@ -8330,10 +8336,12 @@ fn a_keyed_insert_streams_and_a_repeated_key_is_refused_the_way_the_pin_does() {
     database.execute("CREATE TABLE kept (id INTEGER PRIMARY KEY, name VARCHAR UNIQUE)").unwrap();
     database.execute("CHECKPOINT").unwrap();
     let native = |name: &str| {
-        database.with_catalog(|catalog| {
-            let name = brew_catalog::QualifiedName::new("memory", "main", name);
-            catalog.table(&name).expect("the table is there").rows().is_native()
-        })
+        let name = brew_catalog::QualifiedName::new("memory", "main", name);
+        database
+            .with_table_storage(&name, |storage| {
+                storage.row_storage().expect("row storage").rows().is_native()
+            })
+            .expect("the table is there")
     };
     assert_eq!(
         refusal(&database, "INSERT INTO seen SELECT i % 5000, 'x' FROM range(10000) AS r(i)"),
@@ -8397,10 +8405,14 @@ fn an_insert_into_a_committed_empty_table_streams_into_the_file() {
     reopened
         .execute("INSERT INTO hits VALUES (1, 'one'), (2, NULL), (3, 'three')")
         .expect("the rows are inserted");
-    assert!(reopened.with_catalog(|catalog| {
-        let name = brew_catalog::QualifiedName::new("memory", "main", "hits");
-        catalog.table(&name).expect("the table is there").rows().is_native()
-    }));
+    let name = brew_catalog::QualifiedName::new("memory", "main", "hits");
+    assert!(
+        reopened
+            .with_table_storage(&name, |storage| {
+                storage.row_storage().expect("row storage").rows().is_native()
+            })
+            .expect("the table is there")
+    );
     drop(reopened);
 
     let again = Database::open(path.to_str().expect("a UTF-8 temporary path"))
@@ -8440,10 +8452,14 @@ fn a_committed_empty_table_streams_beside_a_table_that_holds_rows() {
     let reopened = Database::open(path.to_str().expect("a UTF-8 temporary path"))
         .expect("the committed pair reopens");
     reopened.execute("INSERT INTO hits VALUES (1, 'one'), (2, 'two')").expect("the rows go in");
-    assert!(reopened.with_catalog(|catalog| {
-        let name = brew_catalog::QualifiedName::new("memory", "main", "hits");
-        catalog.table(&name).expect("the table is there").rows().is_native()
-    }));
+    let name = brew_catalog::QualifiedName::new("memory", "main", "hits");
+    assert!(
+        reopened
+            .with_table_storage(&name, |storage| {
+                storage.row_storage().expect("row storage").rows().is_native()
+            })
+            .expect("the table is there")
+    );
     drop(reopened);
 
     let again = Database::open(path.to_str().expect("a UTF-8 temporary path"))

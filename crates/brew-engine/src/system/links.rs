@@ -15,7 +15,7 @@
 //! on rather than a silence. And what shape did it turn out to have, which is the degree columns
 //! and is the only group here that says something about the data rather than about the file.
 
-use brew_catalog::{Catalog, Table};
+use brew_catalog::{Catalog, TableMeta};
 use brew_common::{Result, Session, Value};
 use brew_functions::link_fields;
 use brew_storage::graph_model::{
@@ -23,6 +23,7 @@ use brew_storage::graph_model::{
 };
 
 use brew_common::Field;
+use crate::state::DatabaseState;
 use crate::system::text;
 
 /// Every declared relationship and what is stored for it, in the columns the plan asked for.
@@ -32,16 +33,16 @@ use crate::system::text;
 /// If the plan asks for a column this table does not have.
 pub(crate) fn links(
     session: &Session,
-    catalog: &Catalog,
+    state: &DatabaseState,
 ) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     // The setting was parsed once when it was set, so this cannot fail on anything a `SET` let
     // through. A session filled in by something other than the settings layer is the other caller,
     // and a declaration it could not parse is one no build will have acted on either, so the table
     // says nothing about it rather than refusing to be read.
-    let declared = known(catalog, session.links());
+    let declared = known(state, session.links());
     let mut rows = Vec::with_capacity(declared.len());
     for link in &declared {
-        rows.push(row(catalog, link));
+        rows.push(row(state, link));
     }
     Ok((link_fields(), rows))
 }
@@ -66,7 +67,7 @@ pub(crate) fn declared(catalog: &Catalog, setting: &str) -> Vec<Relationship> {
                 continue;
             }
             let Ok(parent) = catalog.table(&foreign.table) else { continue };
-            let named = |on: &Table, columns: &[usize]| {
+            let named = |on: &TableMeta, columns: &[usize]| {
                 columns
                     .iter()
                     .map(|&at| on.columns().get(at).map(|field| field.name.clone()))
@@ -108,7 +109,7 @@ pub(crate) fn declared(catalog: &Catalog, setting: &str) -> Vec<Relationship> {
 /// hash table on an ordered file where the plain one closed them in key order, a hundred times the
 /// work. So the declaration that orders a table declares the relationship too, and a checkpoint
 /// builds and verifies it like any other.
-fn ordered_through(catalog: &Catalog, table: &Table) -> Option<Relationship> {
+fn ordered_through(catalog: &Catalog, table: &TableMeta) -> Option<Relationship> {
     let clustering = table.clustering()?;
     let parent = clustering.parent()?;
     let held = table_named(catalog, parent.table())?;
@@ -136,13 +137,16 @@ fn ordered_through(catalog: &Catalog, table: &Table) -> Option<Relationship> {
 /// stored link has that link already, and building it again on every checkpoint would be work for
 /// nothing.
 #[must_use]
-pub(crate) fn known(catalog: &Catalog, setting: &str) -> Vec<Relationship> {
+pub(crate) fn known(state: &DatabaseState, setting: &str) -> Vec<Relationship> {
+    let catalog = &state.catalog;
     let mut known = declared(catalog, setting);
     for table in catalog.tables() {
-        let Some(rows) = table.rows().stored() else { continue };
+        let Some(rows) = state.cask_by_oid(table.oid()).and_then(|cask| cask.rows().stored()) else {
+            continue;
+        };
         for (child_key, parent, parent_key) in rows.stored_relationships() {
             let Some(parent) = table_named(catalog, &parent) else { continue };
-            let names = |on: &Table, key: usize| {
+            let names = |on: &TableMeta, key: usize| {
                 columns_of(key)
                     .into_iter()
                     .map(|at| on.columns().get(at).map(|field| field.name.clone()))
@@ -183,21 +187,21 @@ fn same_columns(left: &[String], right: &[String]) -> bool {
 }
 
 /// What one relationship reports.
-fn row(catalog: &Catalog, link: &Relationship) -> Vec<Value> {
-    let stored = key_map_of(catalog, &link.parent);
-    let held = forward_link_of(catalog, link);
-    let shape = degrees_of(catalog, link);
+fn row(state: &DatabaseState, link: &Relationship) -> Vec<Value> {
+    let stored = key_map_of(state, &link.parent);
+    let held = forward_link_of(state, link);
+    let shape = degrees_of(state, link);
     // A structure is stored, or it was measured and turned away, or nothing has looked at the
     // column. The first two both have a size and the third does not, so the size column falls back
     // to the budget record and only goes null for the third.
     let map_bytes = stored
         .as_ref()
         .map(|map| map.bytes as u64)
-        .or_else(|| refused_key_map_of(catalog, &link.parent));
+        .or_else(|| refused_key_map_of(state, &link.parent));
     let link_bytes =
-        held.as_ref().map(|held| held.bytes() as u64).or_else(|| refused_link_of(catalog, link));
+        held.as_ref().map(|held| held.bytes() as u64).or_else(|| refused_link_of(state, link));
     let (cardinality, note) = verdict(
-        catalog,
+        &state.catalog,
         link,
         stored.as_ref(),
         held.as_ref(),
@@ -246,13 +250,13 @@ struct Stored {
 /// One column only. A composite parent key is two key maps over a folded key and nothing folds one
 /// yet, so a composite relationship reports no map rather than the map of its first column, which
 /// would be a true statement about a column and a false one about the relationship.
-fn key_map_of(catalog: &Catalog, parent: &Side) -> Option<Stored> {
+fn key_map_of(state: &DatabaseState, parent: &Side) -> Option<Stored> {
     if parent.columns.len() != 1 {
         return None;
     }
-    let table = table_named(catalog, &parent.table)?;
+    let table = table_named(&state.catalog, &parent.table)?;
     let column = table.column_index(&parent.columns[0])?;
-    let Some(reader) = table.rows().stored() else { return None };
+    let reader = state.cask_by_oid(table.oid())?.rows().stored()?;
     let map = reader.key_map(column)?;
     Some(Stored { form: map.form(), bytes: map.bytes(), distinct: map.observed().distinct })
 }
@@ -264,13 +268,13 @@ fn key_map_of(catalog: &Catalog, parent: &Side) -> Option<Stored> {
 /// a form no join can read would be the one thing this table does not do, which is to mix what is
 /// believed with what is there. The size is different: it is a fact about a structure that does not
 /// exist, and it is the number somebody raising `graph_budget` needs.
-fn refused_key_map_of(catalog: &Catalog, parent: &Side) -> Option<u64> {
+fn refused_key_map_of(state: &DatabaseState, parent: &Side) -> Option<u64> {
     if parent.columns.len() != 1 {
         return None;
     }
-    let table = table_named(catalog, &parent.table)?;
+    let table = table_named(&state.catalog, &parent.table)?;
     let column = table.column_index(&parent.columns[0])?;
-    let Some(reader) = table.rows().stored() else { return None };
+    let reader = state.cask_by_oid(table.oid())?.rows().stored()?;
     reader.refused_key_map(column).map(|(_, bytes)| bytes)
 }
 
@@ -283,9 +287,9 @@ fn refused_key_map_of(catalog: &Catalog, parent: &Side) -> Option<u64> {
 /// link over this column would have cost and not which parent it was measured against. The record
 /// is keyed by the child column, the way a degree section is, so two declarations over the same
 /// column and different parents read the same size, which is the size of whichever was built last.
-fn refused_link_of(catalog: &Catalog, link: &Relationship) -> Option<u64> {
-    let child = table_named(catalog, &link.child.table)?;
-    let Some(rows) = child.rows().stored() else { return None };
+fn refused_link_of(state: &DatabaseState, link: &Relationship) -> Option<u64> {
+    let child = table_named(&state.catalog, &link.child.table)?;
+    let rows = state.cask_by_oid(child.oid())?.rows().stored()?;
     rows.refused_link(key_in(child, &link.child.columns)?).map(|(_, bytes)| bytes)
 }
 
@@ -297,11 +301,13 @@ fn refused_link_of(catalog: &Catalog, link: &Relationship) -> Option<u64> {
 /// them, so a link stored in one file that names a parent in another would be resolvable only by a
 /// reader that had both open and had checked that neither had moved since. Nothing declares one
 /// today and this reports nothing for one rather than guessing.
-fn forward_link_of(catalog: &Catalog, link: &Relationship) -> Option<Link> {
-    let child = table_named(catalog, &link.child.table)?;
-    let parent = table_named(catalog, &link.parent.table)?;
-    let (Some(child_rows), Some(parent_rows)) = (child.rows().stored(), parent.rows().stored())
-    else {
+fn forward_link_of(state: &DatabaseState, link: &Relationship) -> Option<Link> {
+    let child = table_named(&state.catalog, &link.child.table)?;
+    let parent = table_named(&state.catalog, &link.parent.table)?;
+    let (Some(child_rows), Some(parent_rows)) = (
+        state.cask_by_oid(child.oid()).and_then(|cask| cask.rows().stored()),
+        state.cask_by_oid(parent.oid()).and_then(|cask| cask.rows().stored()),
+    ) else {
         return None;
     };
     let edge = Edge {
@@ -319,15 +325,15 @@ fn forward_link_of(catalog: &Catalog, link: &Relationship) -> Option<Link> {
 /// parent binding to check. There is no separate check that the link is stored, and there does not
 /// need to be: the build attaches the two together under the same id and stamps them with the same
 /// generation, so a file cannot hold one of them current without the other.
-fn degrees_of(catalog: &Catalog, link: &Relationship) -> Option<Degrees> {
-    let child = table_named(catalog, &link.child.table)?;
-    let Some(rows) = child.rows().stored() else { return None };
+fn degrees_of(state: &DatabaseState, link: &Relationship) -> Option<Degrees> {
+    let child = table_named(&state.catalog, &link.child.table)?;
+    let rows = state.cask_by_oid(child.oid())?.rows().stored()?;
     rows.stored_degrees(key_in(child, &link.child.columns)?)
 }
 
 /// The number the graph sections name a key over these columns by: the column's index for one, and
 /// `brew_storage::graph_model::key_of`'s pair for two.
-fn key_in(table: &Table, columns: &[String]) -> Option<usize> {
+fn key_in(table: &TableMeta, columns: &[String]) -> Option<usize> {
     let at = columns.iter().map(|column| table.column_index(column)).collect::<Option<Vec<_>>>()?;
     key_of(&at)
 }
@@ -338,12 +344,13 @@ fn key_in(table: &Table, columns: &[String]) -> Option<usize> {
 /// dot in it and the tables of one benchmark are in one schema. A name that is ambiguous across two
 /// databases resolves to the first, which is the same order `duckdb_tables()` lists them in, and
 /// the day the grammar takes a qualified name this stops guessing.
-fn table_named<'a>(catalog: &'a Catalog, name: &str) -> Option<&'a Table> {
+fn table_named<'a>(catalog: &'a Catalog, name: &str) -> Option<&'a TableMeta> {
     catalog
         .databases()
         .iter()
         .flat_map(|database| database.schemas().iter().flat_map(brew_catalog::Schema::tables))
         .find(|table| table.name().table.eq_ignore_ascii_case(name))
+        .map(std::sync::Arc::as_ref)
 }
 
 /// What the build observed, and why it is not more than that.

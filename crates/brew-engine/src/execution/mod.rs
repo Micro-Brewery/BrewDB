@@ -16,6 +16,7 @@ use brew_parser::statement::{SelectStatement, SqlStatement};
 use brew_logical_planner::{AggregateExpr, ColumnExpr, NodeRef, Plan};
 
 use crate::result::QueryResult;
+use crate::state::DatabaseState;
 
 pub(crate) use brew_pipeline::Budget;
 
@@ -175,7 +176,7 @@ impl<'a> Under<'a> {
 pub(crate) fn is_native_summary_aggregate(
     stmt: &dyn SqlStatement,
     plan: &Plan,
-    catalog: &Catalog,
+    state: &DatabaseState,
 ) -> bool {
     let Some(logical::Project { input, exprs, .. }) =
         (plan.node(plan.root())).downcast_ref::<logical::Project>().copied()
@@ -261,7 +262,7 @@ pub(crate) fn is_native_summary_aggregate(
     }
     let source =
         QualifiedName::new(plan.string(source_catalog), plan.string(schema), plan.string(table));
-    catalog.table(&source).is_ok_and(|table| table.rows().is_native())
+    state.cask(&source).is_ok_and(|cask| cask.rows().is_native())
 }
 
 /// Whether the optimized plan of `ast` gives the same answer when it runs again in a later
@@ -396,11 +397,11 @@ pub(crate) fn simple_literal_filter(stmt: &dyn SqlStatement) -> bool {
 pub(crate) fn run(
     sql: &str,
     plan: &Plan,
-    catalog: &Catalog,
+    state: &DatabaseState,
     cancel: &crate::query::Query<'_>,
     under: Under<'_>,
 ) -> Result<QueryResult> {
-    let first = built(plan, catalog, cancel, &under)?;
+    let first = built(plan, state, cancel, &under)?;
     finish(sql, plan, cancel, under, first)
 }
 
@@ -416,13 +417,13 @@ pub(crate) struct Built<'a> {
 /// Builds `plan` on the vectorized engine under `under`'s budget and settings.
 pub(crate) fn built<'a>(
     plan: &'a Plan,
-    catalog: &'a Catalog,
+    state: &'a DatabaseState,
     cancel: &crate::query::Query<'_>,
     under: &Under<'a>,
 ) -> Result<Built<'a>> {
     let Under { budget: Budget { memory, .. }, seams, session, .. } = under;
     if under.track_reads && !is_explain(plan) {
-        cancel.note(plan, catalog);
+        cancel.note(plan, &state.catalog);
     }
     // The budget is shared by the database and its high-water mark survives a query. Reset it to
     // what is live now before measuring this execution, otherwise a metrics document either says
@@ -432,9 +433,8 @@ pub(crate) fn built<'a>(
     memory.forget_peak();
     let report = Report::new();
     let building = Span::start();
-    let resolver = crate::system::EngineCatalog(catalog);
     let ctx = brew_exec_vectorized::BuildContext::new(
-        &resolver,
+        &state,
         cancel.execution(under.budget, session),
         seams,
         &report,
@@ -687,7 +687,7 @@ pub(crate) fn streams(
 pub(crate) fn run_compiled(
     sql: &str,
     plan: &Plan,
-    catalog: &Catalog,
+    state: &DatabaseState,
     cancel: &crate::query::Query<'_>,
     compiled: Codegen<'_>,
     under: Under<'_>,
@@ -695,11 +695,11 @@ pub(crate) fn run_compiled(
     let Codegen { compiled, codegen_ns, switches } = compiled;
     let Under { budget: Budget { memory, pool }, seams, session, planning, .. } = under;
     if under.track_reads {
-        cancel.note(plan, catalog);
+        cancel.note(plan, &state.catalog);
     }
     memory.forget_peak();
     let driving = Span::start();
-    let host = compiled_host::compiled_host(plan, catalog);
+    let host = compiled_host::compiled_host(plan, state);
     let qc = brew_exec_compiled::Under {
         execution: cancel.execution(under.budget, session),
         seams,
@@ -759,7 +759,7 @@ pub(crate) fn run_compiled(
 
 /// Engine-owned [`brew_exec_vectorized::ExplainHost`] executing and formatting `EXPLAIN` plans.
 pub(crate) struct EngineExplainHost<'a> {
-    catalog: &'a Catalog,
+    state: &'a DatabaseState,
     cancel: &'a crate::query::Query<'a>,
     budget: Budget<'a>,
     context: &'a brew_logical_planner::optimizer::pass::Context,
@@ -782,7 +782,7 @@ impl std::fmt::Debug for EngineExplainHost<'_> {
 impl<'a> EngineExplainHost<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        catalog: &'a Catalog,
+        state: &'a DatabaseState,
         cancel: &'a crate::query::Query<'a>,
         budget: Budget<'a>,
         context: &'a brew_logical_planner::optimizer::pass::Context,
@@ -792,7 +792,7 @@ impl<'a> EngineExplainHost<'a> {
         planning: Planning,
         qc_options: brew_exec_compiled::Options,
     ) -> Self {
-        Self { catalog, cancel, budget, context, seams, session, sql, planning, qc_options }
+        Self { state, cancel, budget, context, seams, session, sql, planning, qc_options }
     }
 }
 
@@ -811,7 +811,7 @@ impl brew_exec_vectorized::ExplainHost for EngineExplainHost<'_> {
         if request.codegen {
             let text = match compiled_host::compile_plan(
                 &inner,
-                Some(self.catalog),
+                Some(self.state),
                 self.cancel,
                 self.qc_options,
             ) {
@@ -837,7 +837,7 @@ impl brew_exec_vectorized::ExplainHost for EngineExplainHost<'_> {
             )
             .after(self.planning);
             let started = Instant::now();
-            let result = run(self.sql, &inner, self.catalog, &self.cancel.internal(), under)?;
+            let result = run(self.sql, &inner, self.state, &self.cancel.internal(), under)?;
             Some((result, nanos(started.elapsed())))
         } else {
             None
@@ -845,7 +845,7 @@ impl brew_exec_vectorized::ExplainHost for EngineExplainHost<'_> {
 
         let table_columns = |cat: &str, schema: &str, table: &str| {
             let name = QualifiedName::new(cat, schema, table);
-            let table = self.catalog.table(&name).ok()?;
+            let table = self.state.catalog.table(&name).ok()?;
             Some(table.columns().iter().map(|field| field.ty.clone()).collect())
         };
         let analyzed = measured.as_ref().map(|(result, execution_ns)| ExplainRun {

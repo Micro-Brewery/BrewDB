@@ -560,7 +560,12 @@ impl<'a> Binder<'a> {
         let alias = self.plan.intern(&label);
         let columns = self.plan.add_fields(&fields);
         if !excluded {
-            attach_facts(&mut self.plan, index, table, self.want_ascending);
+            if let Some(storage) = self
+                .bind_context
+                .and_then(|ctx| ctx.table_storage(&resolved.catalog, &resolved.schema, &resolved.table))
+            {
+                attach_facts(&mut self.plan, index, storage, self.want_ascending);
+            }
             let names = [resolved.catalog.as_str(), &resolved.schema, &resolved.table];
             self.plan.note_table(index, names, self.want_ascending);
         }

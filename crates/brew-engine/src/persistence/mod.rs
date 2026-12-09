@@ -1,5 +1,6 @@
 //! Persisted database recovery, checkpointing, WAL replay, and ATTACH coordination.
 
+pub(crate) mod codec;
 pub(crate) mod storage;
 pub(crate) use storage::{
     NativeSink, appendable, appended, attached_files, check_block_size, holds_a_file, index,
@@ -7,9 +8,9 @@ pub(crate) use storage::{
     stored, write_parts,
 };
 
-/// Persisted catalog recovery into the instance's catalog and page cache.
+/// Persisted catalog recovery into the instance's state and page cache.
 pub(crate) fn restore_catalog(
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     path: &Path,
     pages: &Arc<dyn PersistedPageCache>,
 ) -> Result<Option<LogAnchor>> {
@@ -18,21 +19,21 @@ pub(crate) fn restore_catalog(
         let store = crate::persisted_store();
         let native = store.open_catalog(path, Some(pages.as_ref()))?;
         for name in native.names() {
-            catalog.create_native_table(native.table(&name)?)?;
+            state.create_native_table(native.table(&name)?)?;
         }
         // Tables precede views so catalog name validation keeps the same error order.
-        let database = catalog.default_catalog().to_string();
+        let database = state.catalog.default_catalog().to_string();
         for view in &native.views() {
-            create_native_entry(catalog, &database, view)?;
+            create_native_entry(state, &database, view)?;
         }
         anchor = native.log_anchor();
     }
     Ok(anchor)
 }
 
-/// Replay into the instance's catalog without changing its cleanup order on failure.
+/// Replay into the instance's state without changing its cleanup order on failure.
 pub(crate) fn recover_database(
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     path: &Path,
     anchor: Option<&LogAnchor>,
     writable: bool,
@@ -40,7 +41,7 @@ pub(crate) fn recover_database(
     // Retain replayed lanes until the next checkpoint. Opening must not checkpoint all replayed
     // rows, and a second crash must still replay commits before and after this open.
     let (journal, changes) = Journal::recover(path, anchor, writable)?;
-    replay_changes(catalog, changes)?;
+    replay_changes(state, changes)?;
     Ok(writable.then_some(journal))
 }
 
@@ -49,48 +50,32 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, MutexGuard};
 
 use brew_logical_planner::bind::{Bound, Write};
-use brew_catalog::{Catalog, DEFAULT_CATALOG, QualifiedName, same_name};
+use brew_catalog::{Catalog, DEFAULT_CATALOG, QualifiedName, TableMeta, same_name};
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_io::{Filesystem, RealFilesystem};
+use brew_storage::Rows;
 use brew_storage::persisted::{
     Filed, LogAnchor, PersistedBatchWriter, PersistedPageCache, ViewEntry, atomic_publish,
     scratch_path,
 };
+use brew_storage_native::CaskTable;
 use brew_vector::Chunk;
 
 use crate::config::Config;
 use crate::journal::{Change, Journal, Replayed};
+use crate::persistence::codec::{declared_is_stored, stored_constraints};
 use crate::settings::{Settings, Visibility};
+use crate::state::DatabaseState;
 
 use crate::database::*;
 
-/// Writes the whole catalog as a complete native snapshot and publishes it by rename.
-///
-/// Every table goes into one file under one generation, so the rename that publishes it publishes
-/// all of them at once and a reader never sees half a checkpoint.
-///
-/// A table already backed by the file is carried forward by its directory pointer rather than read
-/// back out and written again, which is what the two header slots are for. The tables that changed
-/// go on the end of the file in a new generation, and the slot write that publishes them is what
-/// makes the whole of it atomic. A checkpoint over a catalog where nothing changed still does
-/// nothing.
-///
-/// The rewrite below it is still there for the cases the append cannot answer. A generation that
-/// names a table the catalog dropped since leaves it out and gives its space to the free list, as
-/// long as the tables kept hold more than it did. One that does not name a table the catalog says
-/// is native is one where the file and the catalog disagree about which tables exist, and the
-/// honest answer is to write all of them again.
-///
-/// The tables are rebound afterwards. Without that the catalog would go on reading the generation
-/// before this one, which still answers correctly because its bytes are unchanged, but which would
-/// be kept alive by every checkpoint for as long as the database is open.
 pub(crate) fn persist(
     path: &Path,
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     pages: &Arc<dyn PersistedPageCache>,
     database: &str,
 ) -> Result<()> {
-    persist_anchored(path, catalog, pages, database, None, false, &BTreeSet::new())
+    persist_anchored(path, state, pages, database, None, false, &BTreeSet::new())
 }
 
 /// Whether a schema change is one a Ddl record carries, which replay runs again from its text.
@@ -134,16 +119,16 @@ pub(crate) fn stage_counters(catalog: &Catalog, journal: &mut Journal) {
 /// borrows the catalog for the statement. `runner` is that database, made at the first one.
 pub(crate) fn replay_statement(
     runner: &mut Option<Database>,
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     sql: &str,
 ) -> Result<()> {
     let runner = match runner {
         Some(runner) => runner,
         None => runner.insert(Database::with_config(Config::default().with_threads(1)?)),
     };
-    std::mem::swap(&mut *runner.shared.write(), catalog);
+    std::mem::swap(&mut *runner.shared.write(), state);
     let ran = runner.execute(sql);
-    std::mem::swap(&mut *runner.shared.write(), catalog);
+    std::mem::swap(&mut *runner.shared.write(), state);
     ran.map(drop)
 }
 
@@ -152,7 +137,7 @@ pub(crate) fn replay_statement(
 /// Appends go straight in. A table an update or a delete touches is read into memory once, takes
 /// that change and every one after it there, and is replaced at the end, or before the next
 /// schema change, which runs against the catalog as the changes before it left it.
-pub(crate) fn replay_changes(catalog: &mut Catalog, changes: Vec<Replayed>) -> Result<()> {
+pub(crate) fn replay_changes(state: &mut DatabaseState, changes: Vec<Replayed>) -> Result<()> {
     let mut pending = Pending::default();
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let mut runner = None;
@@ -164,17 +149,17 @@ pub(crate) fn replay_changes(catalog: &mut Catalog, changes: Vec<Replayed>) -> R
             span.push(next);
         }
         if !span.is_empty() {
-            replay_span(catalog, &span, workers, &mut pending)?;
+            replay_span(state, &span, workers, &mut pending)?;
         }
         let Some(replayed) = changes.next() else { break };
         let Some(sql) = replayed.statement()? else { continue };
-        pending.settle(catalog, workers)?;
-        replay_statement(&mut runner, catalog, &sql)?;
+        pending.settle(state, workers)?;
+        replay_statement(&mut runner, state, &sql)?;
     }
-    pending.settle(catalog, workers)
+    pending.settle(state, workers)
 }
 
-/// The row changes replay has taken and not yet put into the catalog.
+/// The row changes replay has taken and not yet put into the state.
 #[derive(Default)]
 pub(crate) struct Pending {
     /// The tables an update or a delete touched, read into memory with every change since.
@@ -189,7 +174,7 @@ impl Pending {
     /// Takes one decoded change to the table `name`, whose columns are `fields`.
     pub(crate) fn take(
         &mut self,
-        catalog: &mut Catalog,
+        state: &mut DatabaseState,
         name: &QualifiedName,
         fields: &[Field],
         change: Change,
@@ -209,7 +194,7 @@ impl Pending {
                     self.appends[at].1.extend(chunks);
                     if self.appends[at].1.len() >= APPEND_BATCH {
                         let (name, chunks) = self.appends.swap_remove(at);
-                        catalog.table_mut(&name)?.append_all(chunks, workers)?;
+                        state.cask_mut(&name)?.append_all(chunks, workers)?;
                     }
                     return Ok(());
                 }
@@ -217,14 +202,14 @@ impl Pending {
                     // The table's own appends go in first, because the change reads its rows.
                     if let Some(at) = self.appends.iter().position(|(pending, _)| pending == name) {
                         let (name, chunks) = self.appends.swap_remove(at);
-                        catalog.table_mut(&name)?.append_all(chunks, workers)?;
+                        state.cask_mut(&name)?.append_all(chunks, workers)?;
                     }
                     // A table still in its file takes the change beside the file, the way the
                     // statement did, rather than read every row into memory to take a few.
-                    if catalog.table(name)?.takes_rows() {
-                        return beside(catalog.table_mut(name)?, change);
+                    if state.cask(name)?.takes_rows() {
+                        return beside(state.cask_mut(name)?, change);
                     }
-                    let rows = catalog.table(name)?.rows();
+                    let rows = state.cask(name)?.rows();
                     let all = (0..fields.len()).collect::<Vec<_>>();
                     let chunks = (0..rows.chunk_count())
                         .map(|at| rows.read(at, &all).and_then(Chunk::settled))
@@ -240,25 +225,19 @@ impl Pending {
 }
 
 impl Pending {
-    /// Puts everything taken into the catalog.
-    pub(crate) fn settle(&mut self, catalog: &mut Catalog, workers: usize) -> Result<()> {
+    /// Puts everything taken into the state.
+    pub(crate) fn settle(&mut self, state: &mut DatabaseState, workers: usize) -> Result<()> {
         for (name, chunks) in self.appends.drain(..) {
-            catalog.table_mut(&name)?.append_all(chunks, workers)?;
+            state.cask_mut(&name)?.append_all(chunks, workers)?;
         }
         for (name, chunks) in self.held.drain(..) {
-            catalog.table_mut(&name)?.replace_all(chunks, 1)?;
+            state.cask_mut(&name)?.replace_all(chunks, 1)?;
         }
         Ok(())
     }
 }
 
-/// Puts a delete or an update into a table that is still in its file, marking the rows gone or
-/// writing the new ones beside the file, see [`brew_catalog::Table::takes_rows`].
-///
-/// The record of an update holds every column of the rows it wrote, and not which of them it
-/// set, so those are the columns whose values differ from the rows there now. A column it did not
-/// set keeps what the file says about it, which is what lets a filter on it still skip parts.
-pub(crate) fn beside(table: &mut brew_catalog::Table, change: Change) -> Result<()> {
+pub(crate) fn beside(table: &mut CaskTable, change: Change) -> Result<()> {
     let numbers = |runs: &[(u64, u64)]| {
         runs.iter().flat_map(|&(first, len)| first..first + len).collect::<Vec<_>>()
     };
@@ -325,7 +304,7 @@ pub(crate) fn same(one: &Value, two: &Value) -> bool {
 /// an open, one after the other, and the appends count their statistics on threads of their own,
 /// so the two overlap rather than wait on each other.
 pub(crate) fn replay_span(
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     span: &[Replayed],
     workers: usize,
     pending: &mut Pending,
@@ -341,7 +320,7 @@ pub(crate) fn replay_span(
         let at = match tables.iter().position(|(held, _)| *held == name) {
             Some(at) => at,
             None => {
-                let columns = catalog.table(&name)?.columns().to_vec();
+                let columns = state.catalog.table(&name)?.columns().to_vec();
                 tables.push((name, columns));
                 tables.len() - 1
             }
@@ -375,7 +354,7 @@ pub(crate) fn replay_span(
         for decoded in receive {
             for (table, change) in decoded? {
                 let (name, fields) = &tables[table];
-                pending.take(catalog, name, fields, change, workers)?;
+                pending.take(state, name, fields, change, workers)?;
             }
         }
         Ok(())
@@ -447,34 +426,35 @@ pub(crate) const APPEND_BATCH: usize = 256;
 /// since the last one.
 pub(crate) fn persist_main(
     path: &Path,
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     pages: &Arc<dyn PersistedPageCache>,
     journal: &mut Option<Journal>,
     closing: bool,
     upkeep: &Upkeep,
 ) -> Result<()> {
     let Some(journal) = journal.as_mut() else {
-        let refresh = drifted(catalog, DEFAULT_CATALOG);
-        reclustered(catalog, upkeep.depth, &refresh, |catalog| {
-            persist_anchored(path, catalog, pages, DEFAULT_CATALOG, None, false, &refresh)
+        let refresh = drifted(state, DEFAULT_CATALOG);
+        reclustered(state, upkeep.depth, &refresh, |state| {
+            persist_anchored(path, state, pages, DEFAULT_CATALOG, None, false, &refresh)
         })?;
-        return relink(path, catalog, pages, &upkeep.links, &refresh);
+        return relink(path, state, pages, &upkeep.links, &refresh);
     };
     // A checkpoint in flight lands first, since this one writes the file from where it left it.
-    land(catalog, journal, true)?;
+    land(state, journal, true)?;
     let anchor = journal.anchor();
     // What the file is about to say of each counter, read before it is written, so a value a
     // counter hands out while the file is written is logged at the next commit.
-    let counters: Vec<_> = catalog
+    let counters: Vec<_> = state
+        .catalog
         .sequences()
         .filter(|held| same_name(&held.name().catalog, DEFAULT_CATALOG))
         .map(|held| (Arc::clone(held.counter()), held.counter().snapshot().1))
         .collect();
-    let refresh = drifted(catalog, DEFAULT_CATALOG);
-    reclustered(catalog, upkeep.depth, &refresh, |catalog| {
-        persist_anchored(path, catalog, pages, DEFAULT_CATALOG, Some(&anchor), false, &refresh)
+    let refresh = drifted(state, DEFAULT_CATALOG);
+    reclustered(state, upkeep.depth, &refresh, |state| {
+        persist_anchored(path, state, pages, DEFAULT_CATALOG, Some(&anchor), false, &refresh)
     })?;
-    relink(path, catalog, pages, &upkeep.links, &refresh)?;
+    relink(path, state, pages, &upkeep.links, &refresh)?;
     for (counter, uses) in counters {
         counter.covered(uses);
     }
@@ -482,24 +462,20 @@ pub(crate) fn persist_main(
         return journal.close();
     }
     let tables =
-        catalog.stored_tables_in(DEFAULT_CATALOG).map(brew_catalog::Table::oid).collect::<Vec<_>>();
-    journal.checkpointed(&tables, catalog.generation())
+        state.catalog.stored_tables_in(DEFAULT_CATALOG).map(TableMeta::oid).collect::<Vec<_>>();
+    journal.checkpointed(&tables, state.catalog.generation())
 }
 
-/// `write` with every clustered table of the default database that decayed past `depth`, or that
-/// `whole` says is written whole anyway, put back in order first, see [`crate::recluster`]. A
-/// write that fails gets the tables back as they were, since the file and the log still number
-/// their rows the old way.
 pub(crate) fn reclustered(
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     depth: f64,
     whole: &BTreeSet<String>,
-    write: impl FnOnce(&mut Catalog) -> Result<()>,
+    write: impl FnOnce(&mut DatabaseState) -> Result<()>,
 ) -> Result<()> {
-    let before = crate::recluster::reorder(catalog, DEFAULT_CATALOG, depth, whole)?;
-    let written = write(catalog);
+    let before = crate::recluster::reorder(state, DEFAULT_CATALOG, depth, whole)?;
+    let written = write(state);
     if written.is_err() {
-        crate::recluster::restore(catalog, before);
+        crate::recluster::restore(state, before);
     }
     written
 }
@@ -520,50 +496,31 @@ impl Upkeep {
     }
 }
 
-/// The share of a table, in tenths, that may change before a checkpoint writes it again whole
-/// rather than extend it or mark rows gone, `engine-v4/10-freezing-and-checkpoint.md` section 10.10.
-///
-/// A table extended in place keeps its extremes and sums but loses its frequencies, distinct
-/// counts and sketches, and a table with rows marked gone loses all of them, since the file's
-/// numbers no longer say what the rows are. Its links and key maps go the same way. Only a table
-/// written whole gets them back, and writing a large table whole at every checkpoint is what
-/// extending is there to avoid. A tenth is where the planner's estimates from the old numbers
-/// stop being close enough to trust.
 pub(crate) const DRIFT_SHARE: usize = 10;
 
-/// The tables of `database` that changed by a tenth or more since a checkpoint last wrote them
-/// whole, counting what this checkpoint is about to write, see [`DRIFT_SHARE`].
-///
-/// A row appended counts once and a row deleted or updated counts once: the rows appended by the
-/// table's count and its tail, and the rows deleted or updated by its record of them, which holds
-/// every one since the table was written whole, the file's and the ones since. Only tables the
-/// file holds and rows were appended to or deleted from are asked, since one held whole in memory
-/// is written whole anyway and one nothing changed in is not written at all.
-pub(crate) fn drifted(catalog: &Catalog, database: &str) -> BTreeSet<String> {
-    catalog
+pub(crate) fn drifted(state: &DatabaseState, database: &str) -> BTreeSet<String> {
+    state
+        .catalog
         .stored_tables_in(database)
         .filter(|table| {
-            let (held, tail, gone) = match table.rows() {
-                brew_catalog::Rows::Grown(reader, tail) => (reader.row_count(), tail.len(), 0),
-                brew_catalog::Rows::Masked(reader, gone, tail) => {
+            let Some(cask) = state.cask_by_oid(table.oid()) else { return false };
+            let (held, tail, gone) = match cask.rows() {
+                Rows::Grown(reader, tail) => (reader.row_count(), tail.len(), 0),
+                Rows::Masked(reader, gone, tail) => {
                     (reader.row_count(), tail.len(), gone.total() + gone.patched_rows())
                 }
-                brew_catalog::Rows::Native(_) | brew_catalog::Rows::Memory(_) => return false,
+                Rows::Native(_) | Rows::Memory(_) => return false,
             };
-            let changed = table.drift().saturating_add(tail).saturating_add(gone);
+            let changed = cask.drift().saturating_add(tail).saturating_add(gone);
             held > 0 && changed.saturating_mul(DRIFT_SHARE) >= held.saturating_add(tail)
         })
         .map(|table| table.name().table.clone())
         .collect()
 }
 
-/// Builds again the key maps and links of the tables of `refresh`, which a checkpoint just wrote
-/// whole for [`drifted`], and the text sections and key runs the file is missing. A table written
-/// whole is written without them, and the links into it from a table that was not written name
-/// rows by a numbering the planner checks against the file, so those are built again too.
 pub(crate) fn relink(
     path: &Path,
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     pages: &Arc<dyn PersistedPageCache>,
     links: &str,
     refresh: &BTreeSet<String>,
@@ -571,22 +528,14 @@ pub(crate) fn relink(
     if refresh.is_empty() {
         return Ok(());
     }
-    sketch(path, catalog, pages, |catalog| {
-        index(path, catalog, links, pages, Some(refresh))?;
-        seal(path, catalog, pages)
+    sketch(path, state, pages, |state| {
+        index(path, state, links, pages, Some(refresh))?;
+        seal(path, state, pages)
     })
 }
 
-/// A checkpoint of the default database on a thread of its own, which a commit that takes the log
-/// past `checkpoint_threshold` starts rather than write the file before it returns,
-/// `engine-v4/10-freezing-and-checkpoint.md` section 10.6.
-///
-/// It writes a copy of the catalog as it was when it started, with the log's anchor as it was
-/// then, so the file says it holds every commit up to that cut. Commits go on meanwhile, logged as
-/// before, and the log keeps every one after the cut. [`land`] puts the file it wrote back into
-/// the catalog and recycles what the cut made redundant.
 pub(crate) struct Flight {
-    pub(crate) handle: std::thread::JoinHandle<Result<Catalog>>,
+    pub(crate) handle: std::thread::JoinHandle<Result<DatabaseState>>,
     /// The anchor the file is being written with.
     pub(crate) anchor: LogAnchor,
     /// What the log held when the copy was taken, which the file now covers.
@@ -608,12 +557,9 @@ impl std::fmt::Debug for Flight {
     }
 }
 
-/// Starts a [`Flight`] of the default database, under the writer, catalog and log locks of the
-/// commit that took the log past its threshold. Says whether one is in flight afterwards: false
-/// when the log is not one a later open replays over the file, and the caller checkpoints inline.
 pub(crate) fn launch(
     path: &Path,
-    catalog: &Catalog,
+    state: &DatabaseState,
     pages: &Arc<dyn PersistedPageCache>,
     journal: &mut Journal,
 ) -> bool {
@@ -624,16 +570,19 @@ pub(crate) fn launch(
         return false;
     }
     let anchor = journal.anchor();
-    let counters: Vec<_> = catalog
+    let counters: Vec<_> = state
+        .catalog
         .sequences()
         .filter(|held| same_name(&held.name().catalog, DEFAULT_CATALOG))
         .map(|held| (Arc::clone(held.counter()), held.counter().snapshot().1))
         .collect();
-    let tables = catalog
+    let tables = state
+        .catalog
         .stored_tables_in(DEFAULT_CATALOG)
+        .filter(|table| state.cask_by_oid(table.oid()).is_some())
         .map(|table| (table.name().clone(), table.oid(), table.revision()))
         .collect();
-    let mut copy = catalog.clone();
+    let mut copy = state.clone();
     let (file, written, pool) = (path.to_path_buf(), anchor.clone(), pages.clone());
     let spawned =
         std::thread::Builder::new().name("brew-checkpoint".to_string()).spawn(move || {
@@ -655,21 +604,7 @@ pub(crate) fn launch(
     true
 }
 
-/// Puts the file a [`Flight`] wrote back into `catalog`, once it is done, or with `wait` after
-/// waiting for it.
-///
-/// A table nothing changed since the copy was taken reads the file's version of it from here on. A
-/// changed one is played forward from that version by the records committed since, the way an open
-/// replays the log, when they say all of what changed and play back to the same rows. Any other is
-/// left reading what it read, and the next checkpoint writes it again whole, see [`stale`].
-///
-/// A checkpoint that failed lands as nothing: the file is as it was, the log keeps everything, and
-/// the next commit past the threshold starts another.
-///
-/// # Errors
-///
-/// If the log cannot recycle what the file now holds.
-pub(crate) fn land(catalog: &mut Catalog, journal: &mut Journal, wait: bool) -> Result<()> {
+pub(crate) fn land(state: &mut DatabaseState, journal: &mut Journal, wait: bool) -> Result<()> {
     let Some(flight) = journal.flight.take_if(|flight| wait || flight.handle.is_finished()) else {
         return Ok(());
     };
@@ -681,7 +616,7 @@ pub(crate) fn land(catalog: &mut Catalog, journal: &mut Journal, wait: bool) -> 
     let since = since.ok().flatten();
     let mut changed = Vec::new();
     for (name, oid, revision) in &flight.tables {
-        let Ok(table) = catalog.table(name) else { continue };
+        let Ok(table) = state.catalog.table(name) else { continue };
         if table.oid() != *oid {
             continue;
         }
@@ -689,42 +624,33 @@ pub(crate) fn land(catalog: &mut Catalog, journal: &mut Journal, wait: bool) -> 
             changed.push(name.clone());
             continue;
         }
-        let Ok(then) = written.table(name) else { continue };
+        let Ok(then) = written.cask(name) else { continue };
         let reader = match then.rows() {
-            brew_catalog::Rows::Native(reader) | brew_catalog::Rows::Masked(reader, ..) => {
-                reader.clone()
-            }
+            Rows::Native(reader) | Rows::Masked(reader, ..) => reader.clone(),
             _ => continue,
         };
-        if let Ok(table) = catalog.table_mut(name)
-            && table.rebind_native(reader).is_ok()
+        let drift = then.drift();
+        if let Ok(cask) = state.cask_mut(name)
+            && cask.rebind_native(reader).is_ok()
         {
-            table.set_drift(then.drift());
+            cask.set_drift(drift);
         }
     }
     if let Some(since) = since
         && !changed.is_empty()
     {
-        rebase(catalog, &written, &changed, since);
+        rebase(state, &written, &changed, since);
     }
     for (counter, uses) in flight.counters {
         counter.covered(uses);
     }
     let tables = flight.tables.iter().map(|(_, oid, _)| *oid).collect::<Vec<_>>();
-    journal.landed(&flight.anchor, flight.logged, &tables, written.generation())
+    journal.landed(&flight.anchor, flight.logged, &tables, written.catalog.generation())
 }
 
-/// Plays the tables `changed` forward from the version of them a [`Flight`] wrote, in `written`,
-/// by `since`, the records committed after it took its copy, and puts each one that comes out with
-/// the rows it has now in its place in `catalog`.
-///
-/// Only when the records hold no schema change, other than the `setval` a commit logs for its
-/// counters, since a replay that ran one again would run it on a copy of the catalog that has it
-/// already. The rows come out in the same order, so each table keeps the numbering it had and a
-/// transaction that read it still finds its rows by number.
 pub(crate) fn rebase(
-    catalog: &mut Catalog,
-    written: &Catalog,
+    state: &mut DatabaseState,
+    written: &DatabaseState,
     changed: &[QualifiedName],
     since: Vec<Replayed>,
 ) {
@@ -743,66 +669,65 @@ pub(crate) fn rebase(
         (records, since) = since
             .into_iter()
             .partition(|replayed| !replayed.is_statement() && named(replayed, name));
-        let Ok(now) = catalog.table(name) else { continue };
-        let Ok(then) = written.table(name) else { continue };
-        if now.columns() != then.columns() || now.oid() != then.oid() {
+        let Ok((now_meta, now_cask)) = state.table_and_cask(name) else { continue };
+        let Ok((then_meta, _)) = written.table_and_cask(name) else { continue };
+        if now_meta.columns() != then_meta.columns() || now_meta.oid() != then_meta.oid() {
             continue;
         }
-        let (now, frame) = (now.clone(), now.frame());
-        let Ok(slot) = catalog.table_mut(name) else { continue };
-        *slot = then.clone();
-        let played = replay_changes(catalog, records).is_ok()
-            && catalog.table(name).is_ok_and(|table| table.rows().len() == now.rows().len());
-        let Ok(slot) = catalog.table_mut(name) else { continue };
+        let now_len = now_cask.rows().len();
+        let frame = now_cask.frame();
+        let now_meta_cloned = now_meta.clone();
+        let Ok(now_storage) = state.table_storage_arc(name) else { continue };
+        let Ok(then_storage) = written.table_storage_arc(name) else { continue };
+        if state.replace_table(name, then_meta.clone(), then_storage).is_err() {
+            continue;
+        }
+        let played = replay_changes(state, records).is_ok()
+            && state.cask(name).is_ok_and(|cask| cask.rows().len() == now_len);
         if played {
-            slot.renumber_as(frame);
+            if let Ok(cask) = state.cask_mut(name) {
+                cask.renumber_as(frame);
+            }
         } else {
-            *slot = now;
+            let _ = state.replace_table(name, now_meta_cloned, now_storage);
         }
     }
 }
 
-/// A `VACUUM` of the default database: a checkpoint, and then the whole file written again when
-/// it holds space nothing reads, see [`wasted`]. The checkpoint first is what makes every table
-/// one the file holds, so that what is live can be told from the file alone, and it is cheap,
-/// since it only writes what changed.
 pub(crate) fn vacuum_main(
     path: &Path,
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     pages: &Arc<dyn PersistedPageCache>,
     journal: &mut Option<Journal>,
     upkeep: &Upkeep,
 ) -> Result<()> {
-    persist_main(path, catalog, pages, journal, false, upkeep)?;
-    let names = catalog
+    persist_main(path, state, pages, journal, false, upkeep)?;
+    let names = state
+        .catalog
         .stored_tables_in(DEFAULT_CATALOG)
+        .filter(|table| state.cask_by_oid(table.oid()).is_some())
         .map(|table| table.name().clone())
         .collect::<Vec<_>>();
-    if names.is_empty() || !wasted(path, catalog, &names)? {
+    if names.is_empty() || !wasted(path, state, &names)? {
         return Ok(());
     }
     let anchor = journal.as_ref().map(Journal::anchor);
-    persist_anchored(path, catalog, pages, DEFAULT_CATALOG, anchor.as_ref(), true, &BTreeSet::new())
+    persist_anchored(path, state, pages, DEFAULT_CATALOG, anchor.as_ref(), true, &BTreeSet::new())
 }
 
-/// How much of a file a `VACUUM` leaves to space nothing reads before it writes the file again: a
-/// tenth of it, and never less than this, so a small file is not written again for the few pages
-/// its headers take.
 pub(crate) const VACUUM_SLACK: u64 = 1 << 20;
 
-/// Whether a file every table of which it holds has rows deleted out of it, or more space than a
-/// tenth that no table reads, which a checkpoint leaves when it writes a table again and not the
-/// whole file, see [`mostly_live`].
-pub(crate) fn wasted(path: &Path, catalog: &Catalog, names: &[QualifiedName]) -> Result<bool> {
+pub(crate) fn wasted(path: &Path, state: &DatabaseState, names: &[QualifiedName]) -> Result<bool> {
     let size = std::fs::metadata(path)?.len();
     let mut live = 0u64;
     for name in names {
-        let rows = catalog.table(name)?.rows();
+        let Ok(cask) = state.cask(name) else { continue };
+        let rows = cask.rows();
         if rows.gone().is_some_and(|gone| gone.total() > 0) {
             return Ok(true);
         }
         let reader = match rows {
-            brew_catalog::Rows::Native(reader) | brew_catalog::Rows::Masked(reader, ..) => reader,
+            Rows::Native(reader) | Rows::Masked(reader, ..) => reader,
             _ => continue,
         };
         let (data_and_indexes, directory) = reader.storage_footprint();
@@ -812,46 +737,34 @@ pub(crate) fn wasted(path: &Path, catalog: &Catalog, names: &[QualifiedName]) ->
     Ok(dead > VACUUM_SLACK && dead.saturating_mul(10) > size)
 }
 
-/// [`persist`], writing `anchor` into the file when there is one, and carrying the file's own
-/// forward when there is not. With `whole` every table is written again into a new file, even
-/// those the file already holds, which drops the rows deleted from them and the space no table
-/// reads any more. The tables of `refresh` are written again whole whatever else happens to the
-/// file, see [`drifted`].
 pub(crate) fn persist_anchored(
     path: &Path,
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     pages: &Arc<dyn PersistedPageCache>,
     database: &str,
     anchor: Option<&LogAnchor>,
     whole: bool,
     refresh: &BTreeSet<String>,
 ) -> Result<()> {
-    let names =
-        catalog.stored_tables_in(database).map(|table| table.name().clone()).collect::<Vec<_>>();
-    let views = views(catalog, database);
-    // Nothing to write is every table already in the file and the file holding no other. The second
-    // half is what a drop leaves behind: every table that is left is still native, and without
-    // asking the file which tables it names the checkpoint would decide there was nothing to do and
-    // the dropped one would still be there on the next open.
-    // Every table already in the file, and every declaration in the file already the one the
-    // catalog holds. The second half is what stops a `CLUSTER BY` on a table that was checkpointed
-    // before the declaration existed from being decided as nothing to do and quietly lost.
+    let names = state
+        .catalog
+        .stored_tables_in(database)
+        .filter(|table| state.cask_by_oid(table.oid()).is_some())
+        .map(|table| table.name().clone())
+        .collect::<Vec<_>>();
+    let views = views(&state.catalog, database);
     let held = committed(path)?;
-    let mut stale = stale(catalog, &names, held.as_ref());
+    let mut stale = stale(state, &names, held.as_ref());
     stale.extend(refresh.iter().cloned());
-    let changes = changes(catalog, &names);
+    let changes = changes(state, &names);
     let mut clean = true;
-    for table in catalog.stored_tables_in(database) {
+    for table in state.catalog.stored_tables_in(database) {
+        let Some(cask) = state.cask_by_oid(table.oid()) else { continue };
         clean &= !stale.contains(&table.name().table)
-            && table.rows().is_stored()
-            && table.clustering_is_stored()
-            && table.declared_is_stored()?;
+            && cask.rows().is_stored()
+            && cask.clustering_is_stored()
+            && declared_is_stored(table, cask)?;
     }
-    // The views are compared by what they are rather than by their whole record, because the column
-    // list on a record is a cache the binder writes over every time somebody selects from the view.
-    // Comparing that too would make a plain `SELECT` from a view leave the file looking out of date,
-    // and the next checkpoint would write the whole database again to store a list that answers the
-    // same questions it already answered.
     let anchored = |held: &Held| anchor.is_none_or(|anchor| held.anchor.as_ref() == Some(anchor));
     if clean
         && !whole
@@ -861,51 +774,40 @@ pub(crate) fn persist_anchored(
     {
         return Ok(());
     }
-    // A database with no table in it is still a database, and the file has to say so or the tables
-    // that were dropped out of it are all still there the next time it is opened. There is nothing
-    // to append in that case and nothing to carry forward either, so it goes straight to the
-    // rewrite below it, written as an empty file and renamed over whatever was there.
     if names.is_empty() {
         let temporary = scratch(path)?;
         crate::persisted_store().write_empty(&temporary, &views, anchor)?;
         return rename(&temporary, path);
     }
-    // Only the views moved, or rows were deleted from tables the file holds and nothing else
-    // happened to them, so nothing has to be written again. Everything the file holds is still the
-    // right bytes in the right place and the commit is a new catalog naming the same pages, with
-    // the rows gone written down beside the tables they went from.
-    let restated = !whole && restate(path, catalog, &names, held.as_ref(), &stale)?;
-    let marks = marks(catalog, &names, &stale)?;
-    let marked = catalog.stored_tables_in(database).all(|table| {
+    let restated = !whole && restate(path, state, &names, held.as_ref(), &stale)?;
+    let marks = marks(state, &names, &stale)?;
+    let marked = state.catalog.stored_tables_in(database).all(|table| {
+        let Some(cask) = state.cask_by_oid(table.oid()) else { return true };
         !stale.contains(&table.name().table)
-            && (table.rows().is_stored() || table.rows().markable())
-            && table.clustering_is_stored()
+            && (cask.rows().is_stored() || cask.rows().markable())
+            && cask.clustering_is_stored()
     });
-    // A table dropped since the file was committed is left out of the new catalog and its runs go
-    // on the free list, which keeps a drop from costing the whole file written again. That is only
-    // done while what is left holds more than the dropped tables did, see [`outweighs_dropped`].
     let dropped = held.as_ref().map(|held| dropped(&held.tables, &names)).unwrap_or_default();
     if restated
         && marked
         && held.as_ref().is_some_and(|held| wanted(&names).is_subset(&held.tables))
         && (dropped.is_empty()
-            || outweighs_dropped(path, catalog, &names, &BTreeMap::new(), &dropped)?)
+            || outweighs_dropped(path, state, &names, &BTreeMap::new(), &dropped)?)
     {
         crate::persisted_store().restate_dropping(path, &views, anchor, &marks, &dropped)?;
-        rebind(path, catalog, &names, pages)?;
-        return settle(catalog, &names, &changes, |_| false);
+        rebind(path, state, &names, pages)?;
+        return settle(state, &names, &changes, |_| false);
     }
-    if restated && let Some(whole) = appended(path, catalog, &names, &views, anchor, marks, &stale)?
-    {
-        rebind(path, catalog, &names, pages)?;
-        return settle(catalog, &names, &changes, |name| whole.contains(name));
+    if restated && let Some(whole) = appended(path, state, &names, &views, anchor, marks, &stale)? {
+        rebind(path, state, &names, pages)?;
+        return settle(state, &names, &changes, |name| whole.contains(name));
     }
     let temporary = scratch(path)?;
     let store = crate::persisted_store();
     let mut writer: Option<Box<dyn PersistedBatchWriter>> = None;
     let mut orders = crate::ordered::Orders::default();
     for name in &names {
-        let table = catalog.table(name)?;
+        let (table, cask) = state.table_and_cask(name)?;
         let fields = table.columns().to_vec();
         let mut open = match writer.take() {
             None => store.begin_create(&temporary, name.table.clone(), fields.clone())?,
@@ -917,13 +819,13 @@ pub(crate) fn persist_anchored(
         if let Some(clustering) = table.clustering() {
             open.declare(clustering.clone())?;
         }
-        let constraints = table.stored_constraints()?;
+        let constraints = stored_constraints(table)?;
         if !constraints.is_empty() {
             open.constrain(constraints)?;
         }
-        match orders.of(catalog, name, &|_| true)? {
-            Some(order) => crate::ordered::write(open.as_mut(), table.rows(), &order, &fields)?,
-            None => write_parts(open.as_mut(), table.rows(), 0, &fields)?,
+        match orders.of(state, name, &|_| true)? {
+            Some(order) => crate::ordered::write(open.as_mut(), cask.rows(), &order, &fields)?,
+            None => write_parts(open.as_mut(), cask.rows(), 0, &fields)?,
         }
         writer = Some(open);
     }
@@ -934,78 +836,60 @@ pub(crate) fn persist_anchored(
     writer.set_views(views);
     writer.finish()?;
     rename(&temporary, path)?;
-    rebind(path, catalog, &names, pages)?;
-    settle(catalog, &names, &changes, |_| true)
+    rebind(path, state, &names, pages)?;
+    settle(state, &names, &changes, |_| true)
 }
 
-/// The rows appended to each table of `names` since the file last held it, for the tables a
-/// checkpoint is about to write something of. The rows deleted or updated are not counted here,
-/// since the file keeps every one of them since the table was written whole and the table reads
-/// them back from it, see [`drifted`].
-pub(crate) fn changes(catalog: &Catalog, names: &[QualifiedName]) -> BTreeMap<String, usize> {
+pub(crate) fn changes(state: &DatabaseState, names: &[QualifiedName]) -> BTreeMap<String, usize> {
     names
         .iter()
         .filter_map(|name| {
-            let changed = match catalog.table(name).ok()?.rows() {
-                brew_catalog::Rows::Grown(_, tail) | brew_catalog::Rows::Masked(_, _, tail) => {
-                    tail.len()
-                }
-                brew_catalog::Rows::Native(_) | brew_catalog::Rows::Memory(_) => return None,
+            let changed = match state.cask(name).ok()?.rows() {
+                Rows::Grown(_, tail) | Rows::Masked(_, _, tail) => tail.len(),
+                Rows::Native(_) | Rows::Memory(_) => return None,
             };
             Some((name.table.clone(), changed))
         })
         .collect()
 }
 
-/// Brings each table's count of rows changed since it was last written whole up to date once a
-/// checkpoint wrote the file, see [`drifted`]. A table `whole` says was written whole starts again
-/// from nought, and one extended adds the rows it was extended with, from [`changes`].
 pub(crate) fn settle(
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     names: &[QualifiedName],
     changes: &BTreeMap<String, usize>,
     whole: impl Fn(&str) -> bool,
 ) -> Result<()> {
     for name in names {
-        let table = catalog.table_mut(name)?;
+        let Ok(cask) = state.cask_mut(name) else { continue };
         if whole(&name.table) {
-            table.set_drift(0);
+            cask.set_drift(0);
         } else if let Some(changed) = changes.get(&name.table) {
-            table.set_drift(table.drift().saturating_add(*changed));
+            cask.set_drift(cask.drift().saturating_add(*changed));
         }
     }
     Ok(())
 }
 
-/// Writes into the file what each table it holds is now declared with, where that changed and the
-/// rows did not, so that the paths that carry a table forward by pointer carry the new declaration
-/// with it. A `CREATE INDEX` on a table of a hundred million rows is then a new directory rather
-/// than the table written again.
-///
-/// Returns false when a table could not be restated because the file is of a format this build
-/// writes no directory into, and the caller writes the whole file instead. The readers still hold
-/// the declarations they were opened with until the caller rebinds them, which every path after
-/// this one does.
 pub(crate) fn restate(
     path: &Path,
-    catalog: &Catalog,
+    state: &DatabaseState,
     names: &[QualifiedName],
     held: Option<&Held>,
     stale: &BTreeSet<String>,
 ) -> Result<bool> {
     let Some(held) = held else { return Ok(true) };
     for name in names {
-        let table = catalog.table(name)?;
+        let Ok((table, cask)) = state.table_and_cask(name) else { continue };
         let carried =
-            !stale.contains(&name.table) && (table.rows().is_stored() || table.rows().markable());
-        if !carried || table.declared_is_stored()? || !held.tables.contains(&name.table) {
+            !stale.contains(&name.table) && (cask.rows().is_stored() || cask.rows().markable());
+        if !carried || declared_is_stored(table, cask)? || !held.tables.contains(&name.table) {
             continue;
         }
         let not_null: Vec<bool> = table.columns().iter().map(|column| column.not_null).collect();
         if !crate::persisted_store().restate_constraints(
             path,
             &name.table,
-            table.stored_constraints()?,
+            stored_constraints(table)?,
             &not_null,
         )? {
             return Ok(false);
@@ -1071,19 +955,17 @@ pub(crate) fn committed(path: &Path) -> Result<Option<Held>> {
 /// before, and the file has the copy's version of it. What the checkpoint paths carry forward,
 /// extend or mark gone they do by the file's version, so such a table is written again whole.
 pub(crate) fn stale(
-    catalog: &Catalog,
+    state: &DatabaseState,
     names: &[QualifiedName],
     held: Option<&Held>,
 ) -> BTreeSet<String> {
     names
         .iter()
         .filter(|name| {
-            let Ok(table) = catalog.table(name) else { return false };
-            let reader = match table.rows() {
-                brew_catalog::Rows::Native(reader)
-                | brew_catalog::Rows::Grown(reader, _)
-                | brew_catalog::Rows::Masked(reader, ..) => reader,
-                brew_catalog::Rows::Memory(_) => return false,
+            let Ok(cask) = state.cask(name) else { return false };
+            let reader = match cask.rows() {
+                Rows::Native(reader) | Rows::Grown(reader, _) | Rows::Masked(reader, ..) => reader,
+                Rows::Memory(_) => return false,
             };
             let Some(filed) = reader.filed() else {
                 return false;
@@ -1274,22 +1156,22 @@ pub(crate) const KEPT: char = '\0';
 /// Puts an entry of a file's list of views back into `database`: a view as a view, and a macro
 /// kept there under a [`KEPT`] name as the macro its statement makes.
 pub(crate) fn create_native_entry(
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     database: &str,
     view: &ViewEntry,
 ) -> Result<()> {
     if !view.name.starts_with(KEPT) {
-        return catalog.create_native_view_in(database, view);
+        return state.create_native_view_in(database, view);
     }
     if let Some(name) = view.name[KEPT.len_utf8()..].strip_prefix(SEQUENCE) {
-        return create_kept_sequence(catalog, database, name, view);
+        return create_kept_sequence(&mut state.catalog, database, name, view);
     }
     if let Some(name) = view.name[KEPT.len_utf8()..].strip_prefix(TYPE) {
-        return create_kept_type(catalog, database, name, view);
+        return create_kept_type(&mut state.catalog, database, name, view);
     }
     let aggregating: Vec<bool> = view.sql.chars().map(|flag| flag == '1').collect();
     let made = brew_logical_planner::bind::kept_macro(&view.statement, database, &aggregating)?;
-    catalog.create_macro(made, false, false)
+    state.catalog.create_macro(made, false, false)
 }
 
 /// What kind of write a statement is and the database it writes, in the words the pin's read only
@@ -1322,7 +1204,7 @@ pub(crate) fn written_database(bound: &Bound) -> Option<(&'static str, &str)> {
 /// there yet is made empty now, the way the pin makes one.
 pub(crate) fn attach_database(
     attach: brew_logical_planner::bind::Attach,
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     pages: &Arc<dyn PersistedPageCache>,
 ) -> Result<()> {
     let memory = attach.path.is_empty() || attach.path == MEMORY;
@@ -1388,7 +1270,7 @@ pub(crate) fn attach_database(
             .map_or_else(|| attach.path.clone(), |stem| stem.to_string_lossy().into_owned()),
     };
     let read_only = access.unwrap_or(false);
-    if let Some(held) = catalog.attached(&name) {
+    if let Some(held) = state.catalog.attached(&name) {
         if (attach.if_not_exists || attach.or_replace)
             && access.is_some_and(|asked| asked != held.read_only())
         {
@@ -1413,16 +1295,16 @@ pub(crate) fn attach_database(
             let file = held.path().filter(|_| !held.read_only()).map(PathBuf::from);
             let held = held.name().to_string();
             if let Some(path) = file {
-                persist(&path, catalog, pages, &held)?;
+                persist(&path, state, pages, &held)?;
             }
-            catalog.detach(&held)?;
+            state.detach(&held)?;
         }
     }
     if memory {
         if read_only {
             return Err(Error::catalog("Cannot launch in-memory database in read-only mode!"));
         }
-        return catalog.attach_file(&name, None, false);
+        return state.catalog.attach_file(&name, None, false);
     }
     let path = PathBuf::from(&attach.path);
     let same = |held: &str| {
@@ -1433,7 +1315,9 @@ pub(crate) fn attach_database(
                 .zip(std::fs::canonicalize(&path).ok())
                 .is_some_and(|(held, path)| held == path)
     };
-    if let Some(holder) = catalog.databases().iter().find(|held| held.path().is_some_and(same)) {
+    if let Some(holder) =
+        state.catalog.databases().iter().find(|held| held.path().is_some_and(same))
+    {
         return Err(Error::resource_in_use(format!(
             "Unique file handle conflict: Cannot attach \"{name}\" - the database file \"{}\" is \
              already attached by database \"{}\"",
@@ -1453,15 +1337,15 @@ pub(crate) fn attach_database(
         crate::persisted_store().write_empty(&path, &[], None)?;
     }
     let native = crate::persisted_store().open_catalog(&path, Some(pages.as_ref()))?;
-    catalog.attach_file(&name, Some(attach.path.clone()), read_only)?;
+    state.catalog.attach_file(&name, Some(attach.path.clone()), read_only)?;
     if untyped_macros {
-        catalog.keep_untyped_macros(&name);
+        state.catalog.keep_untyped_macros(&name);
     }
     for table in native.names() {
-        catalog.create_native_table_in(&name, native.table(&table)?)?;
+        state.create_native_table_in(&name, native.table(&table)?)?;
     }
     for view in &native.views() {
-        create_native_entry(catalog, &name, view)?;
+        create_native_entry(state, &name, view)?;
     }
     Ok(())
 }
@@ -1479,7 +1363,7 @@ impl Shared {
     /// Whether the log has passed `checkpoint_threshold` since the last checkpoint, or four times
     /// that while a checkpoint is in flight, see [`Self::checkpoint`].
     pub(crate) fn over(&self, journal: &Journal) -> bool {
-        let threshold = self.inner.settings.checkpoint_threshold();
+        let threshold = self.instance.settings.checkpoint_threshold();
         match journal.flight {
             Some(_) => journal.over(threshold.saturating_mul(4)),
             None => journal.over(threshold),
@@ -1493,132 +1377,113 @@ impl Shared {
         self.committed_journal().as_ref().is_some_and(|held| self.over(held))
     }
 
-    /// Makes what the statement that just ran committed durable, which outside a transaction is
-    /// every statement and inside one is the `COMMIT`.
-    ///
-    /// Appends the log can carry go to it as one block. Anything else checkpoints the default
-    /// database, which writes what changed into the file along with the new cut. A statement that
-    /// failed comes here too, because what it did before it failed is not undone.
-    ///
-    /// Takes the writer lock the statement ran under, so nothing commits between the statement and
-    /// this. Under `visibility = committed` the lock is let go once the block is queued and before
-    /// the wait, so the next statement's block can join the same sync.
-    ///
-    /// A commit that takes the log past `checkpoint_threshold` checkpoints once its block is
-    /// durable, so what an open after a crash has to replay stays under that size.
     pub(crate) fn settle(&self, writing: MutexGuard<'_, ()>) -> Result<()> {
         if self.transacting() {
             return Ok(());
         }
-        let Some(path) = self.inner.path.as_ref().filter(|_| self.inner.writable) else {
+        let Some(path) = self.instance.path.as_ref().filter(|_| self.instance.writable) else {
             return Ok(());
         };
-        let mut catalog = self.committed();
+        let mut state = self.committed();
         let mut journal = self.committed_journal();
         let Some(held) = journal.as_mut() else { return Ok(()) };
         // A checkpoint in flight that is done lands here, so the commit after it finds the log
         // short again.
-        land(&mut catalog, held, false)?;
-        stage_counters(&catalog, held);
+        land(&mut state, held, false)?;
+        stage_counters(&state.catalog, held);
         // A block the lane refused is followed by the checkpoint, which makes the same rows
         // durable the slow way.
         if !held.needs_checkpoint() {
             match held.enqueue(
                 self.commit_sync(),
                 self.conn.worker,
-                self.inner.settings.log_lanes(),
+                self.instance.settings.log_lanes(),
             ) {
                 Ok(None) if !self.over(held) => return Ok(()),
-                Ok(None) => return self.checkpoint(path, &mut catalog, &mut journal),
+                Ok(None) => return self.checkpoint(path, &mut state, &mut journal),
                 Ok(Some(pending)) => {
-                    if self.inner.settings.visibility() == Visibility::Committed {
+                    if self.instance.settings.visibility() == Visibility::Committed {
                         drop(journal);
-                        drop(catalog);
+                        drop(state);
                         drop(writing);
                         let waited = pending.wait();
                         if waited.is_ok() && !self.log_full() {
                             return Ok(());
                         }
                         let _writing = self.writing();
-                        let mut catalog = self.committed();
+                        let mut state = self.committed();
                         let mut journal = self.committed_journal();
                         // Another commit may have checkpointed while this one waited.
                         if waited.is_ok() && !journal.as_ref().is_some_and(|held| self.over(held)) {
                             return Ok(());
                         }
                         if waited.is_ok() {
-                            return self.checkpoint(path, &mut catalog, &mut journal);
+                            return self.checkpoint(path, &mut state, &mut journal);
                         }
                         return persist_main(
                             path,
-                            &mut catalog,
-                            &self.inner.pages,
+                            &mut state,
+                            &self.instance.pages,
                             &mut journal,
                             false,
-                            &Upkeep::of(&self.inner.settings),
+                            &Upkeep::of(&self.instance.settings),
                         );
                     }
                     if pending.wait().is_ok() {
                         if !journal.as_ref().is_some_and(|held| self.over(held)) {
                             return Ok(());
                         }
-                        return self.checkpoint(path, &mut catalog, &mut journal);
+                        return self.checkpoint(path, &mut state, &mut journal);
                     }
                 }
                 Err(_) => {}
             }
         }
-        let upkeep = Upkeep::of(&self.inner.settings);
-        persist_main(path, &mut catalog, &self.inner.pages, &mut journal, false, &upkeep)
+        let upkeep = Upkeep::of(&self.instance.settings);
+        persist_main(path, &mut state, &self.instance.pages, &mut journal, false, &upkeep)
     }
 }
 
 impl Shared {
-    /// The checkpoint a commit makes once the log it wrote passed `checkpoint_threshold`: started
-    /// on a thread of its own under `background_checkpoint`, see [`Flight`], and written before it
-    /// returns otherwise.
-    ///
-    /// A log that grows to four times the threshold while one is in flight waits for it, so a
-    /// checkpoint slower than the commits does not leave the log to grow without end.
     pub(crate) fn checkpoint(
         &self,
         path: &Path,
-        catalog: &mut Catalog,
+        state: &mut DatabaseState,
         journal: &mut Option<Journal>,
     ) -> Result<()> {
-        let upkeep = Upkeep::of(&self.inner.settings);
-        if self.inner.settings.background_checkpoint()
+        let upkeep = Upkeep::of(&self.instance.settings);
+        if self.instance.settings.background_checkpoint()
             && let Some(held) = journal.as_mut()
         {
             if held.flight.is_some() {
-                land(catalog, held, true)?;
+                land(state, held, true)?;
                 if !self.over(held) {
                     return Ok(());
                 }
             }
             // A table to put back in order or to write whole for its statistics is written before
             // the commit returns, see `crate::recluster` and [`drifted`].
-            if !crate::recluster::any_decayed(catalog, DEFAULT_CATALOG, upkeep.depth)
-                && drifted(catalog, DEFAULT_CATALOG).is_empty()
-                && launch(path, catalog, &self.inner.pages, held)
+            if !crate::recluster::any_decayed(state, DEFAULT_CATALOG, upkeep.depth)
+                && drifted(state, DEFAULT_CATALOG).is_empty()
+                && launch(path, state, &self.instance.pages, held)
             {
                 return Ok(());
             }
         }
-        persist_main(path, catalog, &self.inner.pages, journal, false, &upkeep)
+        persist_main(path, state, &self.instance.pages, journal, false, &upkeep)
     }
 }
 
 impl Shared {
     /// Lands the checkpoint in flight, if there is one, for a write of the file that does not go
-    /// through [`persist_main`]. `catalog` is the committed one, held.
+    /// through [`persist_main`]. `state` is the committed one, held.
     ///
     /// # Errors
     ///
     /// If the log cannot recycle what the file now holds.
-    pub(crate) fn land_flight(&self, catalog: &mut Catalog) -> Result<()> {
+    pub(crate) fn land_flight(&self, state: &mut DatabaseState) -> Result<()> {
         match self.committed_journal().as_mut() {
-            Some(journal) => land(catalog, journal, true),
+            Some(journal) => land(state, journal, true),
             None => Ok(()),
         }
     }

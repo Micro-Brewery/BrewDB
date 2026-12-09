@@ -1,19 +1,19 @@
 use brew_common::{Field, IdentifierCompare, LogicalType, Value};
 use brew_vector::{Chunk, Vector};
 
-use crate::keys::Key;
-use crate::name::QualifiedName;
-use crate::points::{Point, Reach};
+use brew_storage::engine::TableStorage;
+use brew_storage::points::{Point, Reach};
 
-use super::{Table, duplicate_check, null_in};
+use crate::key_set::{KeySpec, null_in};
+
+use super::{CaskTable, duplicate_check};
 
 /// A null in a `NOT NULL` column carries the row and the fields a PostgreSQL session sends,
 /// with each value as PostgreSQL writes it.
 #[test]
 fn a_refused_null_names_its_row() {
-    let table = QualifiedName::new("memory", "main", "n");
     let row = [Value::Integer(3), Value::Boolean(true), Value::Null, Value::Double(3.0)];
-    let error = null_in(&table, "t", &row);
+    let error = null_in("main", "n", "t", &row);
     assert_eq!(error.reported_state().as_str(), "23502");
     let fields = error.fields().expect("fields were set");
     assert_eq!(fields.detail.as_deref(), Some("Failing row contains (3, t, null, 3)."));
@@ -26,9 +26,11 @@ fn a_refused_null_names_its_row() {
 /// A key column of the tests below, with the value each row number gives it.
 type KeyColumn = (LogicalType, fn(i64) -> Value);
 
-fn hits() -> Table {
-    Table::new(
-        QualifiedName::new("memory", "main", "hits"),
+fn hits() -> CaskTable {
+    CaskTable::new(
+        "memory",
+        "main",
+        "hits",
         vec![
             Field::new("UserID", LogicalType::BigInt),
             Field::new("SearchPhrase", LogicalType::Varchar),
@@ -51,15 +53,14 @@ fn two_columns_with_one_name_is_caught() {
         vec![Field::new("a", LogicalType::Integer), Field::new("A", LogicalType::Varchar)];
     let error = duplicate_check(&columns, IdentifierCompare::CaseInsensitive)
         .expect_err("two columns called a");
-    // Named after the second of the two and spelled the way it was written there, which is what
-    // duckdb v1.4.1 says for `CREATE TABLE t (a INTEGER, A VARCHAR)`.
     assert_eq!(error.to_string(), "Catalog Error: Column with name A already exists!");
     assert_eq!(error.reported_state().as_str(), "42701");
-    // The bytes differ, so a PostgreSQL session and the table itself take the two names.
     duplicate_check(&columns, IdentifierCompare::Exact).expect("two names");
-    Table::new(QualifiedName::new("memory", "main", "t"), columns).expect("two names");
-    let error = Table::new(
-        QualifiedName::new("memory", "main", "t"),
+    CaskTable::new("memory", "main", "t", columns).expect("two names");
+    let error = CaskTable::new(
+        "memory",
+        "main",
+        "t",
         vec![Field::new("a", LogicalType::Integer), Field::new("a", LogicalType::Varchar)],
     )
     .expect_err("two columns called a");
@@ -79,9 +80,11 @@ fn a_new_table_is_empty_and_typed() {
 }
 
 /// A table whose first column refuses nulls and whose second does not.
-fn required() -> Table {
-    Table::new(
-        QualifiedName::new("memory", "main", "hits"),
+fn required() -> CaskTable {
+    CaskTable::new(
+        "memory",
+        "main",
+        "hits",
         vec![
             Field::required("UserID", LogicalType::BigInt),
             Field::new("SearchPhrase", LogicalType::Varchar),
@@ -164,7 +167,7 @@ fn a_null_behind_a_dictionary_code_is_found() {
 }
 
 /// Whether the table finds a row by its key, after a lookup has built where its keys are.
-fn finds(table: &Table, key: Value) -> bool {
+fn finds(table: &CaskTable, key: Value) -> bool {
     match table.point(&[0], &[key], &[0, 1]).expect("readable rows") {
         Some(Point::Found(_)) => true,
         Some(Point::Absent) => false,
@@ -181,7 +184,7 @@ fn rows_taken_out_by_number_leave_the_reads_and_the_keys() {
         (LogicalType::BigInt, Value::BigInt),
         (LogicalType::Varchar, |at| Value::Varchar(format!("user{at}"))),
     ];
-    let read = |table: &Table| {
+    let read = |table: &CaskTable| {
         let rows = table.rows();
         let mut keys = Vec::new();
         for at in 0..rows.chunk_count() {
@@ -192,12 +195,17 @@ fn rows_taken_out_by_number_leave_the_reads_and_the_keys() {
         keys
     };
     for (ty, key) in keys {
-        let mut table = Table::new(
-            QualifiedName::new("memory", "main", "t"),
+        let mut table = CaskTable::new(
+            "memory",
+            "main",
+            "t",
             vec![Field::new("k", ty), Field::new("v", LogicalType::Varchar)],
         )
         .expect("two columns");
-        table.set_keys(vec![Key { columns: vec![0], primary: true }]).expect("an empty table");
+        let cols = table.columns().to_vec();
+        table
+            .set_guards(cols, vec![KeySpec { columns: vec![0], primary: true }], Vec::new())
+            .expect("an empty table");
         let rows = |from: i64, to: i64| {
             (from..to)
                 .map(|at| vec![key(at), Value::Varchar(format!("v{at}"))])
@@ -260,18 +268,23 @@ fn rows_taken_out_leave_where_the_keys_are_built() {
         _ => panic!("keys of one type"),
     };
     for (ty, key) in keys {
-        let mut table = Table::new(
-            QualifiedName::new("memory", "main", "t"),
+        let mut table = CaskTable::new(
+            "memory",
+            "main",
+            "t",
             vec![Field::new("k", ty), Field::new("v", LogicalType::Varchar)],
         )
         .expect("two columns");
-        table.set_keys(vec![Key { columns: vec![0], primary: true }]).expect("an empty table");
+        let cols = table.columns().to_vec();
+        table
+            .set_guards(cols, vec![KeySpec { columns: vec![0], primary: true }], Vec::new())
+            .expect("an empty table");
         let rows = |from: i64, to: i64| {
             (from..to)
                 .map(|at| vec![key(at), Value::Varchar(format!("v{at}"))])
                 .collect::<Vec<_>>()
         };
-        let first = |table: &Table, descending: bool| {
+        let first = |table: &CaskTable, descending: bool| {
             let (reach, bound) =
                 if descending { (Reach::AtMost, key(9999)) } else { (Reach::AtLeast, key(0)) };
             let chunks = table
@@ -337,12 +350,17 @@ fn a_copy_notes_the_keys_it_appends_apart_from_the_original() {
         (LogicalType::Varchar, |at| Value::Varchar(format!("user{at}"))),
     ];
     for (ty, key) in keys {
-        let mut table = Table::new(
-            QualifiedName::new("memory", "main", "t"),
+        let mut table = CaskTable::new(
+            "memory",
+            "main",
+            "t",
             vec![Field::new("k", ty), Field::new("v", LogicalType::Varchar)],
         )
         .expect("two columns");
-        table.set_keys(vec![Key { columns: vec![0], primary: true }]).expect("an empty table");
+        let cols = table.columns().to_vec();
+        table
+            .set_guards(cols, vec![KeySpec { columns: vec![0], primary: true }], Vec::new())
+            .expect("an empty table");
         let rows = |from: i64, to: i64| {
             (from..to)
                 .map(|at| vec![key(at), Value::Varchar(format!("v{at}"))])
@@ -383,12 +401,17 @@ fn a_copy_reads_a_range_of_the_keys_it_appends_beside_the_original() {
         _ => panic!("keys of one type"),
     };
     for (ty, key) in keys {
-        let mut table = Table::new(
-            QualifiedName::new("memory", "main", "t"),
+        let mut table = CaskTable::new(
+            "memory",
+            "main",
+            "t",
             vec![Field::new("k", ty), Field::new("v", LogicalType::Varchar)],
         )
         .expect("two columns");
-        table.set_keys(vec![Key { columns: vec![0], primary: true }]).expect("an empty table");
+        let cols = table.columns().to_vec();
+        table
+            .set_guards(cols, vec![KeySpec { columns: vec![0], primary: true }], Vec::new())
+            .expect("an empty table");
         // Keys out of order, so that no append adds only keys after every key there is.
         let scattered = |at: i64| key(at * 7919 % 10_007);
         let rows = |from: i64, to: i64| {
@@ -396,7 +419,7 @@ fn a_copy_reads_a_range_of_the_keys_it_appends_beside_the_original() {
                 .map(|at| vec![scattered(at), Value::Varchar(format!("v{at}"))])
                 .collect::<Vec<_>>()
         };
-        let check = |table: &Table, count: i64| {
+        let check = |table: &CaskTable, count: i64| {
             let mut all: Vec<Value> = (0..count).map(scattered).collect();
             all.sort_by(order);
             for (bound, descending) in [(key(0), false), (key(5003), false), (key(5003), true)] {
@@ -435,5 +458,40 @@ fn a_copy_reads_a_range_of_the_keys_it_appends_beside_the_original() {
         check(&copy, 6040);
         copy.append_rows(&rows(6040, 6100)).expect("new keys");
         check(&copy, 6100);
+    }
+}
+
+#[test]
+fn cask_table_exposes_table_storage_as_any_and_point_lookup() {
+    let mut table = CaskTable::new(
+        "memory",
+        "main",
+        "items",
+        vec![Field::new("id", LogicalType::BigInt), Field::new("name", LogicalType::Varchar)],
+    )
+    .expect("valid columns");
+    let cols = table.columns().to_vec();
+    table
+        .set_guards(cols, vec![KeySpec { columns: vec![0], primary: true }], Vec::new())
+        .expect("valid guard");
+    table
+        .append_rows(&[
+            vec![Value::BigInt(1), Value::Varchar("alpha".into())],
+            vec![Value::BigInt(2), Value::Varchar("beta".into())],
+        ])
+        .expect("append");
+
+    let storage: &dyn TableStorage = &table;
+    assert_eq!(storage.backend_name(), "memory");
+    assert_eq!(storage.catalog_name(), "memory");
+    assert_eq!(storage.schema_name(), "main");
+    assert_eq!(storage.table_name(), "items");
+    assert!(storage.as_any().downcast_ref::<CaskTable>().is_some());
+
+    let lookup = storage.point_lookup().expect("point lookup capability");
+    let found = lookup.point(&[0], &[Value::BigInt(2)], &[1]).expect("point").expect("supported");
+    match found {
+        Point::Found(chunk) => assert_eq!(chunk.value_at(0, 0), Value::Varchar("beta".into())),
+        Point::Absent => panic!("expected row 2"),
     }
 }

@@ -70,8 +70,6 @@ name = "brew-catalog"
 version = "0.10.16"
 dependencies = [
  "brew-common",
- "brew-storage",
- "brew-vector",
 ]
 
 [[package]]

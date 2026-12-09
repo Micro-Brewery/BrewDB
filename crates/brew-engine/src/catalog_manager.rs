@@ -1,16 +1,18 @@
-//! Transactional catalog entry, schema, and catalog traits and live handles decoupling metadata
-//! from physical storage (`brew_storage::engine::TableStorage`).
+//! Transactional catalog entry, schema, and catalog traits and live handles backed by
+//! [`DatabaseState`] and [`brew_storage::engine::TableStorage`].
 
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::{Arc, RwLock};
 
+use brew_catalog::{Index, Macro, QualifiedName, Sequence, TableMeta, View, same_name};
 use brew_common::sequence::Counter;
 use brew_common::{Error, Field, Result};
 use brew_storage::engine::{TableStorage, TxnContext};
+use brew_storage::system_table::SystemTableProvider;
 
-use crate::name::{QualifiedName, same_name};
-use crate::{Catalog as RawCatalog, Index, Macro, Sequence, Table, View};
+use crate::state::DatabaseState;
 
 /// Category of an entry stored inside a [`SchemaEntry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -197,7 +199,7 @@ pub trait CatalogStore: Debug + Send + Sync {
 
 /// Live [`TableCatalogEntry`] backed by a [`TableStorage`] handle.
 #[derive(Debug)]
-pub struct TableHandle {
+pub(crate) struct TableHandle {
     name: String,
     oid: i64,
     schema: Vec<Field>,
@@ -206,15 +208,15 @@ pub struct TableHandle {
 }
 
 impl TableHandle {
-    /// Builds a [`TableHandle`] from a catalog [`Table`].
+    /// Builds a [`TableHandle`] from table metadata and its backing [`TableStorage`].
     #[must_use]
-    pub fn from_table(table: &Table) -> Self {
+    pub(crate) fn from_parts(meta: &TableMeta, storage: Arc<dyn TableStorage>) -> Self {
         Self {
-            name: table.name().table.clone(),
-            oid: table.oid(),
-            schema: table.columns().to_vec(),
-            revision: table.revision(),
-            storage: table.as_storage(),
+            name: meta.name().table.clone(),
+            oid: meta.oid(),
+            schema: meta.columns().to_vec(),
+            revision: meta.revision(),
+            storage,
         }
     }
 }
@@ -253,7 +255,7 @@ impl TableCatalogEntry for TableHandle {
 
 /// Live [`ViewCatalogEntry`] wrapping a catalog [`View`].
 #[derive(Debug)]
-pub struct ViewHandle {
+pub(crate) struct ViewHandle {
     name: String,
     oid: i64,
     sql: String,
@@ -263,7 +265,7 @@ pub struct ViewHandle {
 impl ViewHandle {
     /// Builds a [`ViewHandle`] from a catalog [`View`].
     #[must_use]
-    pub fn from_view(view: &View) -> Self {
+    pub(crate) fn from_view(view: &View) -> Self {
         Self {
             name: view.name().table.clone(),
             oid: view.oid(),
@@ -303,7 +305,7 @@ impl ViewCatalogEntry for ViewHandle {
 
 /// Live [`SequenceCatalogEntry`] wrapping a catalog [`Sequence`].
 #[derive(Debug)]
-pub struct SequenceHandle {
+pub(crate) struct SequenceHandle {
     name: String,
     oid: i64,
     counter: Arc<Counter>,
@@ -312,7 +314,7 @@ pub struct SequenceHandle {
 impl SequenceHandle {
     /// Builds a [`SequenceHandle`] from a catalog [`Sequence`].
     #[must_use]
-    pub fn from_sequence(sequence: &Sequence) -> Self {
+    pub(crate) fn from_sequence(sequence: &Sequence) -> Self {
         Self {
             name: sequence.name().table.clone(),
             oid: sequence.oid(),
@@ -347,7 +349,7 @@ impl SequenceCatalogEntry for SequenceHandle {
 
 /// Live [`MacroCatalogEntry`] wrapping a catalog [`Macro`].
 #[derive(Debug)]
-pub struct MacroHandle {
+pub(crate) struct MacroHandle {
     name: String,
     oid: i64,
     is_table_macro: bool,
@@ -356,7 +358,7 @@ pub struct MacroHandle {
 impl MacroHandle {
     /// Builds a [`MacroHandle`] from a catalog [`Macro`].
     #[must_use]
-    pub fn from_macro(mac: &Macro) -> Self {
+    pub(crate) fn from_macro(mac: &Macro) -> Self {
         Self { name: mac.name.table.clone(), oid: mac.oid, is_table_macro: mac.table }
     }
 }
@@ -387,7 +389,7 @@ impl MacroCatalogEntry for MacroHandle {
 
 /// Live [`IndexCatalogEntry`] wrapping a catalog [`Index`].
 #[derive(Debug)]
-pub struct IndexHandle {
+pub(crate) struct IndexHandle {
     name: String,
     oid: i64,
     table_name: String,
@@ -397,7 +399,7 @@ pub struct IndexHandle {
 impl IndexHandle {
     /// Builds an [`IndexHandle`] from a catalog [`Index`] and its owning table name.
     #[must_use]
-    pub fn from_index(index: &Index, table_name: impl Into<String>) -> Self {
+    pub(crate) fn from_index(index: &Index, table_name: impl Into<String>) -> Self {
         Self {
             name: index.name.clone(),
             oid: index.oid,
@@ -435,22 +437,22 @@ impl IndexCatalogEntry for IndexHandle {
     }
 }
 
-/// Live [`SchemaEntry`] handle backed by a shared [`crate::Catalog`].
+/// Live [`SchemaEntry`] handle backed by a shared [`DatabaseState`].
 #[derive(Debug)]
-pub struct SchemaHandle {
-    catalog: Arc<RwLock<RawCatalog>>,
+pub(crate) struct SchemaHandle {
+    state: Arc<RwLock<DatabaseState>>,
     database_name: String,
     schema_name: String,
     oid: i64,
 }
 
 impl SchemaHandle {
-    fn read_catalog(&self) -> Result<std::sync::RwLockReadGuard<'_, RawCatalog>> {
-        self.catalog.read().map_err(|_| Error::internal("catalog lock poisoned"))
+    fn read_state(&self) -> Result<std::sync::RwLockReadGuard<'_, DatabaseState>> {
+        self.state.read().map_err(|_| Error::internal("catalog lock poisoned"))
     }
 
-    fn write_catalog(&self) -> Result<std::sync::RwLockWriteGuard<'_, RawCatalog>> {
-        self.catalog.write().map_err(|_| Error::internal("catalog lock poisoned"))
+    fn write_state(&self) -> Result<std::sync::RwLockWriteGuard<'_, DatabaseState>> {
+        self.state.write().map_err(|_| Error::internal("catalog lock poisoned"))
     }
 }
 
@@ -469,8 +471,9 @@ impl SchemaEntry for SchemaHandle {
         kind: EntryKind,
         name: &str,
     ) -> Result<Option<Arc<dyn CatalogEntry>>> {
-        let guard = self.read_catalog()?;
-        let Some(db) = guard.databases().iter().find(|d| same_name(d.name(), &self.database_name))
+        let guard = self.read_state()?;
+        let Some(db) =
+            guard.catalog.databases().iter().find(|d| same_name(d.name(), &self.database_name))
         else {
             return Ok(None);
         };
@@ -483,7 +486,10 @@ impl SchemaEntry for SchemaHandle {
                 .tables()
                 .iter()
                 .find(|t| same_name(&t.name().table, name))
-                .map(|t| Arc::new(TableHandle::from_table(t)) as Arc<dyn CatalogEntry>),
+                .and_then(|t| {
+                    let storage = guard.table_storage_arc_by_oid(t.oid())?;
+                    Some(Arc::new(TableHandle::from_parts(t, storage)) as Arc<dyn CatalogEntry>)
+                }),
             EntryKind::View => schema
                 .views()
                 .iter()
@@ -511,8 +517,9 @@ impl SchemaEntry for SchemaHandle {
     }
 
     fn list(&self, _txn: &TxnContext, kind: EntryKind) -> Result<Vec<Arc<dyn CatalogEntry>>> {
-        let guard = self.read_catalog()?;
-        let Some(db) = guard.databases().iter().find(|d| same_name(d.name(), &self.database_name))
+        let guard = self.read_state()?;
+        let Some(db) =
+            guard.catalog.databases().iter().find(|d| same_name(d.name(), &self.database_name))
         else {
             return Ok(Vec::new());
         };
@@ -524,7 +531,10 @@ impl SchemaEntry for SchemaHandle {
             EntryKind::Table => schema
                 .tables()
                 .iter()
-                .map(|t| Arc::new(TableHandle::from_table(t)) as Arc<dyn CatalogEntry>)
+                .filter_map(|t| {
+                    let storage = guard.table_storage_arc_by_oid(t.oid())?;
+                    Some(Arc::new(TableHandle::from_parts(t, storage)) as Arc<dyn CatalogEntry>)
+                })
                 .collect(),
             EntryKind::View => schema
                 .views()
@@ -568,13 +578,13 @@ impl SchemaEntry for SchemaHandle {
                 "cannot drop catalog entry in a read-only transaction",
             ));
         }
-        let mut guard = self.write_catalog()?;
+        let mut guard = self.write_state()?;
         let qname = QualifiedName::new(&self.database_name, &self.schema_name, name);
         let res = match kind {
             EntryKind::Table => guard.drop_table(&qname),
-            EntryKind::View => guard.drop_view(&qname),
+            EntryKind::View => guard.catalog.drop_view(&qname),
             EntryKind::Sequence => guard.drop_sequence(&qname, false),
-            EntryKind::Macro => guard.drop_macro(&qname, None),
+            EntryKind::Macro => guard.catalog.drop_macro(&qname, None),
             EntryKind::Index => {
                 guard.drop_index(&[&self.database_name, &self.schema_name, name], if_exists)?;
                 Ok(())
@@ -591,10 +601,10 @@ impl SchemaEntry for SchemaHandle {
     }
 }
 
-/// Live [`CatalogStore`] handle exposing one attached database of a shared [`crate::Catalog`].
+/// Live [`CatalogStore`] handle exposing one attached database of a shared [`DatabaseState`].
 #[derive(Debug)]
 pub struct CatalogHandle {
-    catalog: Arc<RwLock<RawCatalog>>,
+    state: Arc<RwLock<DatabaseState>>,
     database_name: String,
     oid: i64,
     internal: bool,
@@ -602,19 +612,20 @@ pub struct CatalogHandle {
 }
 
 impl CatalogHandle {
-    /// Opens a [`CatalogHandle`] for an attached database in `catalog`.
+    /// Opens a [`CatalogHandle`] for an attached database in `state`.
     ///
     /// # Errors
     /// Returns an error if `database_name` is not attached or the catalog lock is poisoned.
     pub fn open(
-        catalog: Arc<RwLock<RawCatalog>>,
+        state: Arc<RwLock<DatabaseState>>,
         database_name: &str,
         internal: bool,
         read_only: bool,
     ) -> Result<Self> {
         let oid = {
-            let guard = catalog.read().map_err(|_| Error::internal("catalog lock poisoned"))?;
+            let guard = state.read().map_err(|_| Error::internal("catalog lock poisoned"))?;
             let db = guard
+                .catalog
                 .databases()
                 .iter()
                 .find(|d| same_name(d.name(), database_name))
@@ -624,7 +635,7 @@ impl CatalogHandle {
             db.oid()
         };
         Ok(Self {
-            catalog,
+            state,
             database_name: database_name.to_owned(),
             oid,
             internal,
@@ -651,8 +662,9 @@ impl CatalogStore for CatalogHandle {
     }
 
     fn get_schema(&self, _txn: &TxnContext, name: &str) -> Result<Option<Arc<dyn SchemaEntry>>> {
-        let guard = self.catalog.read().map_err(|_| Error::internal("catalog lock poisoned"))?;
-        let Some(db) = guard.databases().iter().find(|d| same_name(d.name(), &self.database_name))
+        let guard = self.state.read().map_err(|_| Error::internal("catalog lock poisoned"))?;
+        let Some(db) =
+            guard.catalog.databases().iter().find(|d| same_name(d.name(), &self.database_name))
         else {
             return Ok(None);
         };
@@ -660,7 +672,7 @@ impl CatalogStore for CatalogHandle {
             return Ok(None);
         };
         Ok(Some(Arc::new(SchemaHandle {
-            catalog: Arc::clone(&self.catalog),
+            state: Arc::clone(&self.state),
             database_name: self.database_name.clone(),
             schema_name: schema.name().to_owned(),
             oid: schema.oid(),
@@ -668,8 +680,9 @@ impl CatalogStore for CatalogHandle {
     }
 
     fn list_schemas(&self, _txn: &TxnContext) -> Result<Vec<Arc<dyn SchemaEntry>>> {
-        let guard = self.catalog.read().map_err(|_| Error::internal("catalog lock poisoned"))?;
-        let Some(db) = guard.databases().iter().find(|d| same_name(d.name(), &self.database_name))
+        let guard = self.state.read().map_err(|_| Error::internal("catalog lock poisoned"))?;
+        let Some(db) =
+            guard.catalog.databases().iter().find(|d| same_name(d.name(), &self.database_name))
         else {
             return Ok(Vec::new());
         };
@@ -678,7 +691,7 @@ impl CatalogStore for CatalogHandle {
             .iter()
             .map(|schema| {
                 Arc::new(SchemaHandle {
-                    catalog: Arc::clone(&self.catalog),
+                    state: Arc::clone(&self.state),
                     database_name: self.database_name.clone(),
                     schema_name: schema.name().to_owned(),
                     oid: schema.oid(),
@@ -700,8 +713,8 @@ impl CatalogStore for CatalogHandle {
         }
         {
             let mut guard =
-                self.catalog.write().map_err(|_| Error::internal("catalog lock poisoned"))?;
-            if let Err(err) = guard.create_schema(&self.database_name, name)
+                self.state.write().map_err(|_| Error::internal("catalog lock poisoned"))?;
+            if let Err(err) = guard.catalog.create_schema(&self.database_name, name)
                 && !if_not_exists
             {
                 return Err(err);
@@ -717,8 +730,7 @@ impl CatalogStore for CatalogHandle {
                 "cannot drop schema in a read-only catalog/transaction",
             ));
         }
-        let mut guard =
-            self.catalog.write().map_err(|_| Error::internal("catalog lock poisoned"))?;
+        let mut guard = self.state.write().map_err(|_| Error::internal("catalog lock poisoned"))?;
         match guard.drop_schema(&self.database_name, name, false) {
             Ok(()) => Ok(()),
             Err(_) if if_exists => Ok(()),
@@ -727,29 +739,91 @@ impl CatalogStore for CatalogHandle {
     }
 }
 
+/// Thread-safe manager tracking attached catalogs and registered system table providers.
+#[derive(Debug, Default)]
+pub struct CatalogManager {
+    catalogs: RwLock<BTreeMap<String, Arc<dyn CatalogStore>>>,
+    system_tables: RwLock<Vec<Arc<dyn SystemTableProvider>>>,
+}
+
+impl CatalogManager {
+    /// Creates an empty catalog manager.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attaches a catalog under its lowercase name.
+    ///
+    /// # Panics
+    /// Panics if the internal lock is poisoned.
+    pub fn attach(&self, catalog: Arc<dyn CatalogStore>) {
+        let mut guard = self.catalogs.write().expect("catalog manager lock poisoned");
+        guard.insert(catalog.name().to_ascii_lowercase(), catalog);
+    }
+
+    /// Detaches a catalog by name, returning it if present.
+    ///
+    /// # Panics
+    /// Panics if the internal lock is poisoned.
+    #[must_use]
+    pub fn detach(&self, name: &str) -> Option<Arc<dyn CatalogStore>> {
+        let mut guard = self.catalogs.write().expect("catalog manager lock poisoned");
+        guard.remove(&name.to_ascii_lowercase())
+    }
+
+    /// Looks up an attached catalog case-insensitively.
+    ///
+    /// # Panics
+    /// Panics if the internal lock is poisoned.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<Arc<dyn CatalogStore>> {
+        let guard = self.catalogs.read().expect("catalog manager lock poisoned");
+        guard.get(&name.to_ascii_lowercase()).cloned()
+    }
+
+    /// Registers a virtual system table provider.
+    ///
+    /// # Panics
+    /// Panics if the internal lock is poisoned.
+    pub fn register_system_table(&self, provider: Arc<dyn SystemTableProvider>) {
+        let mut guard = self.system_tables.write().expect("system tables lock poisoned");
+        guard.push(provider);
+    }
+
+    /// Returns a snapshot of all registered system table providers.
+    ///
+    /// # Panics
+    /// Panics if the internal lock is poisoned.
+    #[must_use]
+    pub fn system_tables(&self) -> Vec<Arc<dyn SystemTableProvider>> {
+        let guard = self.system_tables.read().expect("system tables lock poisoned");
+        guard.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use brew_catalog::{DEFAULT_CATALOG, DEFAULT_SCHEMA};
     use brew_common::{LogicalType, Value};
     use brew_storage::datasource::{ScanHints, ScanRequest, SourceStatus};
     use brew_storage::engine::TxnId;
     use brew_vector::{Chunk, Vector};
 
     use super::*;
-    use crate::manager::CatalogManager;
-    use crate::{DEFAULT_CATALOG, DEFAULT_SCHEMA};
 
     #[test]
     fn catalog_handle_exposes_tables_behind_table_storage() -> Result<()> {
-        let mut catalog = RawCatalog::new();
+        let mut state = DatabaseState::new();
         let name = QualifiedName::new(DEFAULT_CATALOG, DEFAULT_SCHEMA, "items");
-        catalog.create_table(
+        state.create_table(
             name.clone(),
             vec![
                 Field::new("id", LogicalType::BigInt),
                 Field::new("label", LogicalType::Varchar),
             ],
         )?;
-        catalog.table_mut(&name)?.append(Chunk::new(vec![
+        state.cask_mut(&name)?.append(Chunk::new(vec![
             Vector::from_values(LogicalType::BigInt, &[Value::BigInt(1), Value::BigInt(2)])?,
             Vector::from_values(
                 LogicalType::Varchar,
@@ -757,7 +831,7 @@ mod tests {
             )?,
         ])?)?;
 
-        let shared = Arc::new(RwLock::new(catalog));
+        let shared = Arc::new(RwLock::new(state));
         let handle = Arc::new(CatalogHandle::open(shared, DEFAULT_CATALOG, false, false)?);
         let manager = CatalogManager::new();
         manager.attach(handle);
