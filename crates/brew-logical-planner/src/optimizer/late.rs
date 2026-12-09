@@ -52,9 +52,9 @@
 use brew_common::{Field, LogicalType, Result, Value};
 use brew_functions::FILE_ROW_NUMBER;
 use crate::plan as logical;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::plan::{ColumnBinding, ColumnExpr, ConstantExpr, NodeRef, Plan, Slice, SortKey};
+use crate::plan::{ColumnBinding, ColumnExpr, ConstantExpr, JoinKind, NodeRef, Plan, Slice, SortKey};
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::walk;
@@ -98,7 +98,9 @@ impl Pass for LateMaterialization {
 /// columns are the ordering ones and there is nothing left to defer.
 pub fn defer(plan: &mut Plan) {
     let mut deferred = false;
-    let root = walk::restack(plan, plan.root(), &mut deferred, &mut fetch);
+    let root = walk::restack(plan, plan.root(), &mut deferred, &mut |plan, at| {
+        fetch(plan, at).or_else(|| fetch_through_joins(plan, at))
+    });
     if !deferred {
         return;
     }
@@ -204,6 +206,7 @@ fn fetch(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
                     table,
                     columns: deferred,
                     row: ordinal,
+                    keep_input: false,
                 },
                 span,
             )
@@ -217,6 +220,322 @@ fn fetch(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
         }
         None => Some(fetched),
     }
+}
+
+/// Defers wide non-key columns of a catalog table scan sitting beneath inner joins under a small
+/// `TopN`, fetching them by `file_row_number` after the `TopN` via `TableFetch { keep_input: true }`.
+///
+/// Unlike [`crate::optimizer::toplink::TopNThroughLinks`], this requires no foreign-key link
+/// certificate and preserves exact SQL semantics even when join keys do not match or repeat.
+fn fetch_through_joins(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
+    let span = plan.node_span(at);
+    let logical::TopN { input, keys, count, offset } =
+        plan.node(at).downcast_ref::<logical::TopN>().copied()?;
+    if count.saturating_add(offset) > WORTH_FETCHING {
+        return None;
+    }
+    let logical::Project { input: proj_under, index: top_proj_idx, exprs: top_exprs_slice, names: top_names_slice } =
+        plan.node(input).downcast_ref::<logical::Project>().copied()?;
+    let top_exprs: Vec<u32> = plan.expr_list(top_exprs_slice).to_vec();
+    let top_names: Vec<u32> = plan.name_list(top_names_slice).to_vec();
+    let ordering: Vec<SortKey> = plan.sort_key_list(keys).to_vec();
+
+    // Every TopN sort key must be a bare column of the top projection so we can rewrite it onto
+    // the narrowed projection cleanly.
+    let mut sort_slots: HashSet<usize> = HashSet::new();
+    for key in &ordering {
+        let &ColumnExpr { binding } = plan.expr_as::<ColumnExpr>(key.expr)?;
+        if binding.table != top_proj_idx {
+            return None;
+        }
+        sort_slots.insert(binding.column as usize);
+    }
+
+    // Walk through leading Projections below `input` until we reach an Inner Join.
+    let mut projs: Vec<NodeRef> = vec![input];
+    let mut cur = proj_under;
+    while let Some(logical::Project { input: next, .. }) =
+        plan.node(cur).downcast_ref::<logical::Project>().copied()
+    {
+        projs.push(cur);
+        cur = next;
+    }
+    let join_root = cur;
+    if !matches!(
+        plan.node(join_root).downcast_ref::<logical::Join>().copied(),
+        Some(logical::Join { kind: JoinKind::Inner, .. })
+    ) {
+        return None;
+    }
+
+    // Trace each top projection slot down through `projs` as a bare ColumnExpr, if possible.
+    let trace_slot = |plan: &Plan, mut expr: u32, projs: &[NodeRef]| -> Option<ColumnBinding> {
+        let mut binding = plan.expr_as::<ColumnExpr>(expr)?.binding;
+        for &p in &projs[1..] {
+            let logical::Project { index, exprs, .. } =
+                plan.node(p).downcast_ref::<logical::Project>().copied()?;
+            if binding.table != index {
+                return Some(binding);
+            }
+            expr = *plan.expr_list(exprs).get(binding.column as usize)?;
+            binding = plan.expr_as::<ColumnExpr>(expr)?.binding;
+        }
+        Some(binding)
+    };
+
+    // Collect every candidate path from `join_root` through inner joins/filters/projects to a Get.
+    let mut paths: Vec<Vec<NodeRef>> = Vec::new();
+    let mut stack: Vec<(NodeRef, Vec<NodeRef>)> = vec![(join_root, vec![join_root])];
+    while let Some((node, path)) = stack.pop() {
+        let rel = plan.node(node);
+        if rel.is::<logical::Get>() {
+            paths.push(path);
+        } else if let Some(logical::Join { left, right, kind: JoinKind::Inner, .. }) =
+            rel.downcast_ref::<logical::Join>().copied()
+        {
+            // If TopNThroughLinks already pushed a small TopN onto the sibling branch, skip.
+            let small_topn = |n: NodeRef| {
+                plan.node(n)
+                    .downcast_ref::<logical::TopN>()
+                    .is_some_and(|t| t.count.saturating_add(t.offset) <= WORTH_FETCHING)
+            };
+            if !small_topn(right) {
+                let mut lp = path.clone();
+                lp.push(left);
+                stack.push((left, lp));
+            }
+            if !small_topn(left) {
+                let mut rp = path;
+                rp.push(right);
+                stack.push((right, rp));
+            }
+        } else if let Some(logical::Filter { input: child, .. }) =
+            rel.downcast_ref::<logical::Filter>().copied()
+        {
+            let mut p = path;
+            p.push(child);
+            stack.push((child, p));
+        } else if let Some(logical::Project { input: child, .. }) =
+            rel.downcast_ref::<logical::Project>().copied()
+        {
+            let mut p = path;
+            p.push(child);
+            stack.push((child, p));
+        }
+    }
+
+    // Evaluate each candidate Get path and pick the first one with enough deferrable wide columns.
+    for path in paths {
+        let scan = *path.last()?;
+        let logical::Get { index: scan_idx, catalog, schema, table, columns: scan_cols, .. } =
+            plan.node(scan).downcast_ref::<logical::Get>().copied()?;
+        let scan_fields = plan.field_list(scan_cols).to_vec();
+        if scan_fields.iter().any(|f| f.name == FILE_ROW_NUMBER) {
+            continue;
+        }
+        // Trace each top projection slot through `projs` AND any Projects on `path`.
+        let mut path_projs: Vec<NodeRef> = projs.clone();
+        for &node in &path {
+            if plan.node(node).is::<logical::Project>() {
+                path_projs.push(node);
+            }
+        }
+        let traced: Vec<Option<ColumnBinding>> = top_exprs
+            .iter()
+            .map(|&e| trace_slot(plan, e, &path_projs))
+            .collect();
+
+        // Collect all columns of `scan_idx` required below TopN.
+        let mut required: HashSet<u32> = HashSet::new();
+        for &node in &path {
+            let rel = plan.node(node);
+            if let Some(logical::Join { conditions, .. }) =
+                rel.downcast_ref::<logical::Join>().copied()
+            {
+                for &cond in plan.expr_list(conditions) {
+                    walk::columns(plan, cond, &mut |b| {
+                        if b.table == scan_idx {
+                            required.insert(b.column);
+                        }
+                    });
+                }
+            } else if let Some(logical::Filter { predicate, .. }) =
+                rel.downcast_ref::<logical::Filter>().copied()
+            {
+                walk::columns(plan, predicate, &mut |b| {
+                    if b.table == scan_idx {
+                        required.insert(b.column);
+                    }
+                });
+            }
+        }
+        // Any column of `scan_idx` referenced inside a computed (non-passthrough) expression in
+        // any intervening Project must stay available below TopN.
+        for &p in &path_projs {
+            if let Some(logical::Project { exprs, .. }) =
+                plan.node(p).downcast_ref::<logical::Project>().copied()
+            {
+                for &expr in plan.expr_list(exprs) {
+                    if plan.expr_as::<ColumnExpr>(expr).is_none() {
+                        walk::columns(plan, expr, &mut |b| {
+                            if b.table == scan_idx {
+                                required.insert(b.column);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        // Also mark any column of `scan_idx` referenced by TopN sort keys.
+        for &slot in &sort_slots {
+            if let Some(b) = traced.get(slot).copied().flatten()
+                && b.table == scan_idx
+            {
+                required.insert(b.column);
+            }
+        }
+
+        // Determine which top projection slots can be deferred to TableFetch.
+        let mut deferred_cols: Vec<u32> = Vec::new();
+        let mut slot_to_fetch_pos: HashMap<usize, usize> = HashMap::new();
+        for (slot, b) in traced.iter().enumerate() {
+            if sort_slots.contains(&slot) {
+                continue;
+            }
+            if let Some(b) = b
+                && b.table == scan_idx
+                && !required.contains(&b.column)
+            {
+                let pos = match deferred_cols.iter().position(|&c| c == b.column) {
+                    Some(pos) => pos,
+                    None => {
+                        let pos = deferred_cols.len();
+                        deferred_cols.push(b.column);
+                        pos
+                    }
+                };
+                slot_to_fetch_pos.insert(slot, pos);
+            }
+        }
+        let deferred_varchars = deferred_cols
+            .iter()
+            .filter(|&&c| {
+                scan_fields.get(c as usize).is_some_and(|f| f.ty == LogicalType::Varchar)
+            })
+            .count();
+        if deferred_cols.len() < 2
+            || (deferred_varchars < 2 && deferred_cols.len() < WORTH_DEFERRING)
+            || deferred_cols.len() >= scan_fields.len()
+        {
+            continue;
+        }
+
+        // Perform the rewrite!
+        let mut carried = number(plan, scan)?;
+        for &node in path.iter().rev().skip(1) {
+            carried = carry(plan, node, carried);
+        }
+        for &node in projs.iter().rev().take(projs.len() - 1) {
+            carried = carry(plan, node, carried);
+        }
+
+        // Narrow top projection: keep only non-deferred slots + carried file_row_number.
+        let narrow_idx = walk::fresh_index(plan);
+        let mut narrow_exprs: Vec<u32> = Vec::new();
+        let mut narrow_names: Vec<u32> = Vec::new();
+        let mut slot_to_narrow_pos: HashMap<usize, usize> = HashMap::new();
+        for (slot, (&expr, &name)) in top_exprs.iter().zip(&top_names).enumerate() {
+            if slot_to_fetch_pos.contains_key(&slot) {
+                continue;
+            }
+            slot_to_narrow_pos.insert(slot, narrow_exprs.len());
+            narrow_exprs.push(expr);
+            narrow_names.push(name);
+        }
+        let row_pos = narrow_exprs.len() as u32;
+        let row_expr = plan.add_expression_at(ColumnExpr::new(carried), LogicalType::BigInt, span);
+        narrow_exprs.push(row_expr);
+        narrow_names.push(plan.intern(FILE_ROW_NUMBER));
+        let narrow_exprs_slice = plan.add_expr_list(&narrow_exprs);
+        let narrow_names_slice = plan.add_name_list(&narrow_names);
+        let narrow_proj = plan.add_node_at(
+            logical::Project {
+                input: proj_under,
+                index: narrow_idx,
+                exprs: narrow_exprs_slice,
+                names: narrow_names_slice,
+            },
+            span,
+        );
+
+        // Rewrite TopN sort keys onto `narrow_idx`.
+        let mut new_keys = Vec::with_capacity(ordering.len());
+        for key in &ordering {
+            let &ColumnExpr { binding } = plan.expr_as::<ColumnExpr>(key.expr)?;
+            let new_col = *slot_to_narrow_pos.get(&(binding.column as usize))? as u32;
+            let ty = plan.expr_type(key.expr).clone();
+            let expr_span = plan.expr_span(key.expr);
+            let expr = plan.add_expression_at(
+                ColumnExpr::new(ColumnBinding::new(narrow_idx, new_col)),
+                ty,
+                expr_span,
+            );
+            new_keys.push(SortKey { expr, descending: key.descending, nulls_first: key.nulls_first });
+        }
+        let new_keys_slice = plan.add_sort_keys(&new_keys);
+        let new_topn = plan.add_node_at(
+            logical::TopN { input: narrow_proj, keys: new_keys_slice, count, offset },
+            span,
+        );
+
+        // TableFetch above TopN preserving input columns (`keep_input: true`).
+        let fetch_idx = walk::fresh_index(plan);
+        let fetched_cols = fields(plan, scan, &deferred_cols);
+        let ordinal = plan.add_expression_at(
+            ColumnExpr::new(ColumnBinding::new(narrow_idx, row_pos)),
+            LogicalType::BigInt,
+            span,
+        );
+        let fetched = plan.add_node_at(
+            logical::TableFetch {
+                input: new_topn,
+                index: fetch_idx,
+                catalog,
+                schema,
+                table,
+                columns: fetched_cols,
+                row: ordinal,
+                keep_input: true,
+            },
+            span,
+        );
+
+        // Final Project restoring the original `top_proj_idx`, column order, and names.
+        let mut final_exprs = Vec::with_capacity(top_exprs.len());
+        for (slot, &orig_expr) in top_exprs.iter().enumerate() {
+            let ty = plan.expr_type(orig_expr).clone();
+            let expr_span = plan.expr_span(orig_expr);
+            let binding = if let Some(&fpos) = slot_to_fetch_pos.get(&slot) {
+                ColumnBinding::new(fetch_idx, fpos as u32)
+            } else {
+                let npos = *slot_to_narrow_pos.get(&slot)?;
+                ColumnBinding::new(narrow_idx, npos as u32)
+            };
+            final_exprs.push(plan.add_expression_at(ColumnExpr::new(binding), ty, expr_span));
+        }
+        let final_exprs_slice = plan.add_expr_list(&final_exprs);
+        let final_proj = plan.add_node_at(
+            logical::Project {
+                input: fetched,
+                index: top_proj_idx,
+                exprs: final_exprs_slice,
+                names: top_names_slice,
+            },
+            span,
+        );
+        return Some(final_proj);
+    }
+    None
 }
 
 /// The table index of the raw file row.
@@ -292,7 +611,7 @@ fn projects(
 
 /// Whether every computed projection can be rebuilt from the file row below it.
 fn replayable(plan: &Plan, scan_index: u32, projects: &[(u32, Vec<u32>, Vec<u32>)]) -> bool {
-    let mut tables = std::collections::HashSet::from([scan_index]);
+    let mut tables = HashSet::from([scan_index]);
     for (index, exprs, _) in projects {
         for &expr in exprs {
             let mut missing = false;
@@ -765,5 +1084,26 @@ mod tests {
     fn running_it_twice_is_running_it_once() {
         let once = deferred(&wide(&TEN, "#3.0::INTEGER ASC NULLS LAST", ""));
         assert_eq!(deferred(&once), once);
+    }
+
+    #[test]
+    fn a_top_n_over_inner_joins_defers_wide_varchar_columns_with_keep_input() {
+        let text = concat!(
+            "TopN 20 offset 0 [#5.2::BIGINT DESC NULLS LAST]\n",
+            "  Project #5 [#4.0::BIGINT AS ck, #4.1::VARCHAR AS name, #4.4::BIGINT AS rev, #4.2::VARCHAR AS addr, #4.3::VARCHAR AS comment]\n",
+            "    Project #4 [#0.0::BIGINT AS c0, #0.1::VARCHAR AS c1, #0.2::VARCHAR AS c2, #0.3::VARCHAR AS c3, #1.1::BIGINT AS c4]\n",
+            "      Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
+            "        Get memory.main.customer AS customer #0 [ck::BIGINT, name::VARCHAR, addr::VARCHAR, comment::VARCHAR]\n",
+            "        Get memory.main.totals AS totals #1 [ck::BIGINT, rev::BIGINT]\n",
+        );
+        let once = deferred(text);
+        assert!(once.contains("TableFetch memory.main.customer"), "{once}");
+        assert!(once.contains("keep_input"), "{once}");
+        assert!(once.contains("file_row_number::BIGINT"), "{once}");
+        assert!(
+            once.contains("Get memory.main.customer AS customer #0 [ck::BIGINT, file_row_number::BIGINT]"),
+            "{once}"
+        );
+        assert_eq!(deferred(&once), once, "rewrite must be idempotent");
     }
 }

@@ -33,7 +33,7 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use brew_common::{Error, LogicalType, Memory, PhysicalType, Reservation, Result, Stage, stage};
 use brew_pipeline::Lease;
@@ -46,6 +46,15 @@ use crate::sort::signed::SignedBlock;
 const MERGE_PLACES_PER_WORKER: usize = 16_384;
 /// Smaller ranges keep merging as each local arrives so their arrays can be released immediately.
 const PARALLEL_MERGE_FROM: usize = 4 * MERGE_PLACES_PER_WORKER;
+/// Minimum range width for pure `COUNT(*)` to use range-partitioned L2-resident `u32` counters
+/// instead of per-worker `i64` arrays (e.g. 1.5M customers -> 64 x 128 KiB L2 partitions).
+const SHARED_COUNT_FROM: usize = 262_144;
+/// Number of contiguous range partitions for wide pure `COUNT(*)` aggregates.
+const RANGED_PARTS: usize = 64;
+/// Maximum range width handled by `u16`-offset range partitions (`64 * 65_536 = 4_194_304`).
+const MAX_PARTITIONED_WIDTH: usize = RANGED_PARTS << 16;
+/// Range width above which `finish` builds output chunks in parallel across worker threads.
+const PARALLEL_EMIT_FROM: usize = 32_768;
 
 /// What one call counts in a group.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +81,16 @@ struct Lane {
     sum: Option<usize>,
 }
 
+#[derive(Debug)]
+struct PartitionedCount {
+    shift: u32,
+    mask: usize,
+    part_size: usize,
+    parts: Vec<Mutex<Vec<Vec<u16>>>>,
+    null_count: Mutex<i64>,
+    outside: Mutex<HashMap<i64, i64>>,
+}
+
 /// The shared half. Large local arrays are merged by key range once every instance has finished.
 #[derive(Debug)]
 pub(crate) struct Exchange {
@@ -81,13 +100,19 @@ pub(crate) struct Exchange {
     calls: Vec<Counted>,
     lanes: Vec<Lane>,
     totals: Mutex<Vec<Tallies>>,
+    /// Range-partitioned L2-resident counters for large-range pure `COUNT(*)` aggregates.
+    partitioned: OnceLock<PartitionedCount>,
     held: Mutex<Vec<Reservation>>,
 }
 
 /// One instance's half.
 #[derive(Debug)]
 pub(crate) struct Local {
+    used: bool,
     tallies: Option<Tallies>,
+    buckets: Vec<Vec<u16>>,
+    null_count: i64,
+    outside: HashMap<i64, i64>,
     block: SignedBlock,
     argument: SignedBlock,
     places: Vec<u32>,
@@ -194,7 +219,11 @@ fn add_cells(into: &mut [i64], from: &[i64], stride: usize, sums: usize) -> Resu
 impl Local {
     pub(crate) fn new(memory: &Memory) -> Self {
         Self {
+            used: false,
             tallies: None,
+            buckets: Vec::new(),
+            null_count: 0,
+            outside: HashMap::new(),
             block: SignedBlock::default(),
             argument: SignedBlock::default(),
             places: Vec::new(),
@@ -203,7 +232,7 @@ impl Local {
     }
 
     pub(crate) fn used(&self) -> bool {
-        self.tallies.is_some()
+        self.used || self.tallies.is_some()
     }
 }
 
@@ -229,8 +258,78 @@ impl Exchange {
             calls,
             lanes,
             totals: Mutex::new(Vec::new()),
+            partitioned: OnceLock::new(),
             held: Mutex::new(Vec::new()),
         }
+    }
+
+    fn uses_partitioned_count(&self) -> bool {
+        self.width >= SHARED_COUNT_FROM
+            && self.width <= MAX_PARTITIONED_WIDTH
+            && self.calls.as_slice() == [Counted::Rows]
+    }
+
+    fn count_partitioned(
+        &self,
+        key: &Vector,
+        rows: usize,
+        local: &mut Local,
+    ) -> Result<()> {
+        let state = self.partitioned.get_or_init(|| {
+            let part_size = self.width.div_ceil(RANGED_PARTS).next_power_of_two().clamp(1, 1 << 16);
+            let num_parts = self.width.div_ceil(part_size);
+            PartitionedCount {
+                shift: part_size.trailing_zeros(),
+                mask: part_size - 1,
+                part_size,
+                parts: (0..num_parts).map(|_| Mutex::new(Vec::new())).collect(),
+                null_count: Mutex::new(0),
+                outside: Mutex::new(HashMap::new()),
+            }
+        });
+        if local.buckets.is_empty() {
+            local.buckets.resize_with(state.parts.len(), Vec::new);
+        }
+        let before: usize = local.buckets.iter().map(|b| b.capacity() * size_of::<u16>()).sum();
+        let timing = stage::Timing::start(Stage::Fold);
+        local.block.read(rows, key)?;
+        let values = local.block.cut(rows)?;
+        let nulled = local.block.nulled();
+        let (width, low, shift, mask) = (self.width as u64, self.low, state.shift, state.mask);
+        if !nulled {
+            for &value in values {
+                let place = value.wrapping_sub(low) as u64;
+                if place < width {
+                    let place = place as usize;
+                    local.buckets[place >> shift].push((place & mask) as u16);
+                } else {
+                    *local.outside.entry(value).or_insert(0) += 1;
+                }
+            }
+        } else {
+            for (row, &value) in values.iter().enumerate() {
+                if key.is_null_at(row) {
+                    local.null_count += 1;
+                } else {
+                    let place = value.wrapping_sub(low) as u64;
+                    if place < width {
+                        let place = place as usize;
+                        local.buckets[place >> shift].push((place & mask) as u16);
+                    } else {
+                        *local.outside.entry(value).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        timing.stop(0);
+        local.used = true;
+        let after: usize = local.buckets.iter().map(|b| b.capacity() * size_of::<u16>()).sum();
+        if let Some(delta) = after.checked_sub(before)
+            && delta > 0
+        {
+            local.memory.grow(u64::try_from(delta).unwrap_or(u64::MAX))?;
+        }
+        Ok(())
     }
 
     /// Counts one chunk into this instance's arrays.
@@ -245,13 +344,16 @@ impl Exchange {
         rows: usize,
         local: &mut Local,
     ) -> Result<()> {
+        if self.uses_partitioned_count() {
+            return self.count_partitioned(key, rows, local);
+        }
         let timing = stage::Timing::start(Stage::Fold);
         if local.tallies.is_none() {
             let tallies = Tallies::new(self.width, &self.calls);
             local.memory.grow(u64::try_from(tallies.footprint()).unwrap_or(u64::MAX))?;
             local.tallies = Some(tallies);
         }
-        let Local { tallies, block, argument: read, places, memory } = local;
+        let Local { tallies, block, argument: read, places, memory, .. } = local;
         let tallies = tallies.as_mut().expect("made above");
         block.read(rows, key)?;
         let values = block.cut(rows)?;
@@ -348,8 +450,33 @@ impl Exchange {
 
     /// Merges small arrays immediately and hands large ones over for the parallel finish.
     pub(crate) fn combine(&self, local: Local) -> Result<()> {
-        let Local { tallies, memory, .. } = local;
-        let Some(tallies) = tallies else { return Ok(()) };
+        let Local { tallies, buckets, null_count, outside, memory, .. } = local;
+        if let Some(state) = self.partitioned.get() {
+            for (part, run) in buckets.into_iter().enumerate() {
+                if !run.is_empty() {
+                    state.parts[part].lock().map_err(poisoned)?.push(run);
+                }
+            }
+            if null_count > 0 {
+                *state.null_count.lock().map_err(poisoned)? += null_count;
+            }
+            if !outside.is_empty() {
+                let mut dst = state.outside.lock().map_err(poisoned)?;
+                for (k, v) in outside {
+                    *dst.entry(k).or_insert(0) += v;
+                }
+            }
+            if memory.bytes() > 0 {
+                self.held.lock().map_err(poisoned)?.push(memory);
+            }
+            return Ok(());
+        }
+        let Some(tallies) = tallies else {
+            if memory.bytes() > 0 {
+                self.held.lock().map_err(poisoned)?.push(memory);
+            }
+            return Ok(());
+        };
         let mut totals = self.totals.lock().map_err(poisoned)?;
         if self.width < PARALLEL_MERGE_FROM
             && let Some(first) = totals.first_mut()
@@ -395,6 +522,9 @@ impl Exchange {
 
     /// The groups in key order, then the null key's, then any the range did not cover.
     pub(crate) fn finish(&self, memory: &Memory, threads: &Lease<'_>) -> Result<Vec<Chunk>> {
+        if let Some(state) = self.partitioned.get() {
+            return self.finish_partitioned(state, memory, threads);
+        }
         let merging = stage::Timing::start(Stage::Merge);
         let tallies = self.merge(threads)?;
         merging.stop(0);
@@ -403,31 +533,204 @@ impl Exchange {
             return Ok(Vec::new());
         };
         let mut charge = memory.reservation();
-        let mut chunks = Vec::new();
-        let mut out = Out::new(self.calls.len());
-        for place in 0..=self.width {
-            let rows = tallies.rows(place);
-            if rows == 0 {
-                continue;
+        let mut chunks = if threads.degree() > 1 && self.width >= PARALLEL_EMIT_FROM {
+            let total_places = self.width + 1;
+            let step = total_places.div_ceil(threads.degree());
+            let tasks = total_places.div_ceil(step);
+            let parts = in_parallel(threads, tasks, tasks, "ranged emit", |slice| {
+                let start = slice * step;
+                let end = (start + step).min(total_places);
+                let mut local_charge = memory.reservation();
+                let mut local_chunks = Vec::new();
+                let mut out = Out::new(self.calls.len());
+                for place in start..end {
+                    let rows = tallies.rows(place);
+                    if rows == 0 {
+                        continue;
+                    }
+                    let key = (place < self.width).then(|| self.low + place as i64);
+                    out.keys.push(key);
+                    for (call, lane) in self.lanes.iter().enumerate() {
+                        let count = lane.nulls.map_or(rows, |nulls| tallies.valid(nulls, place));
+                        let sum = lane.sum.map_or(0, |sum| tallies.sum(sum, place));
+                        out.counts[call].push((count, sum));
+                    }
+                    if out.keys.len() == VECTOR_SIZE {
+                        local_chunks.push(out.chunk(&self.key, &self.calls, &mut local_charge)?);
+                    }
+                }
+                if !out.keys.is_empty() {
+                    local_chunks.push(out.chunk(&self.key, &self.calls, &mut local_charge)?);
+                }
+                Ok((local_chunks, local_charge.bytes()))
+            })?;
+            let mut out_chunks = Vec::new();
+            let mut total_bytes = 0u64;
+            for (part_chunks, bytes) in parts {
+                total_bytes = total_bytes.saturating_add(bytes);
+                out_chunks.extend(part_chunks);
             }
-            let key = (place < self.width).then(|| self.low + place as i64);
-            out.keys.push(key);
-            for (call, lane) in self.lanes.iter().enumerate() {
-                let count = lane.nulls.map_or(rows, |nulls| tallies.valid(nulls, place));
-                let sum = lane.sum.map_or(0, |sum| tallies.sum(sum, place));
-                out.counts[call].push((count, sum));
+            charge.grow(total_bytes)?;
+            out_chunks
+        } else {
+            let mut local_chunks = Vec::new();
+            let mut out = Out::new(self.calls.len());
+            for place in 0..=self.width {
+                let rows = tallies.rows(place);
+                if rows == 0 {
+                    continue;
+                }
+                let key = (place < self.width).then(|| self.low + place as i64);
+                out.keys.push(key);
+                for (call, lane) in self.lanes.iter().enumerate() {
+                    let count = lane.nulls.map_or(rows, |nulls| tallies.valid(nulls, place));
+                    let sum = lane.sum.map_or(0, |sum| tallies.sum(sum, place));
+                    out.counts[call].push((count, sum));
+                }
+                if out.keys.len() == VECTOR_SIZE {
+                    local_chunks.push(out.chunk(&self.key, &self.calls, &mut charge)?);
+                }
             }
-            if out.keys.len() == VECTOR_SIZE {
+            if !out.keys.is_empty() {
+                local_chunks.push(out.chunk(&self.key, &self.calls, &mut charge)?);
+            }
+            local_chunks
+        };
+        let mut outside: Vec<(i64, Vec<(i64, i128)>)> = tallies.outside.into_iter().collect();
+        if !outside.is_empty() {
+            outside.sort_unstable_by_key(|(key, _)| *key);
+            let mut out = Out::new(self.calls.len());
+            for (key, counts) in outside {
+                out.keys.push(Some(key));
+                for (call, count) in counts.into_iter().enumerate() {
+                    out.counts[call].push(count);
+                }
+                if out.keys.len() == VECTOR_SIZE {
+                    chunks.push(out.chunk(&self.key, &self.calls, &mut charge)?);
+                }
+            }
+            if !out.keys.is_empty() {
                 chunks.push(out.chunk(&self.key, &self.calls, &mut charge)?);
             }
         }
-        let mut outside: Vec<(i64, Vec<(i64, i128)>)> = tallies.outside.into_iter().collect();
-        outside.sort_unstable_by_key(|(key, _)| *key);
-        for (key, counts) in outside {
-            out.keys.push(Some(key));
-            for (call, count) in counts.into_iter().enumerate() {
-                out.counts[call].push(count);
+        let mut held = self.held.lock().map_err(poisoned)?;
+        held.clear();
+        held.push(charge);
+        timing.stop(0);
+        Ok(chunks)
+    }
+
+    fn finish_partitioned(
+        &self,
+        state: &PartitionedCount,
+        memory: &Memory,
+        threads: &Lease<'_>,
+    ) -> Result<Vec<Chunk>> {
+        let timing = stage::Timing::start(Stage::Emit);
+        let num_parts = state.parts.len();
+        let part_size = state.part_size;
+        let parts = in_parallel(threads, num_parts, threads.degree(), "ranged part count", |part| {
+            let runs = std::mem::take(&mut *state.parts[part].lock().map_err(poisoned)?);
+            if runs.is_empty() {
+                return Ok((Vec::new(), 0u64));
             }
+            let base_place = part * part_size;
+            let len = part_size.min(self.width.saturating_sub(base_place));
+            let mut counts = vec![0u32; len];
+            let mut overflow: HashMap<usize, u64> = HashMap::new();
+            for run in runs {
+                for off in run {
+                    let idx = off as usize;
+                    let slot = &mut counts[idx];
+                    let (next, wrapped) = slot.overflowing_add(1);
+                    *slot = next;
+                    if wrapped {
+                        *overflow.entry(idx).or_insert(0) += 1u64 << 32;
+                    }
+                }
+            }
+            let has_overflow = !overflow.is_empty();
+            let mut local_chunks = Vec::new();
+            let mut keys: Vec<i64> = Vec::with_capacity(VECTOR_SIZE);
+            let mut vals: Vec<i64> = Vec::with_capacity(VECTOR_SIZE);
+            let mut total_bytes = 0u64;
+            let flush_batch = |keys: &mut Vec<i64>,
+                               vals: &mut Vec<i64>,
+                               chunks: &mut Vec<Chunk>,
+                               total_bytes: &mut u64|
+             -> Result<()> {
+                let rows = keys.len();
+                let data = match &self.key {
+                    LogicalType::TinyInt => {
+                        Data::Int8(keys.iter().map(|&v| v as i8).collect::<Vec<_>>().into())
+                    }
+                    LogicalType::SmallInt => {
+                        Data::Int16(keys.iter().map(|&v| v as i16).collect::<Vec<_>>().into())
+                    }
+                    LogicalType::Integer => {
+                        Data::Int32(keys.iter().map(|&v| v as i32).collect::<Vec<_>>().into())
+                    }
+                    LogicalType::BigInt => Data::Int64(std::mem::take(keys).into()),
+                    ty => return Err(Error::internal(format!("{ty} is not a ranged group key"))),
+                };
+                keys.clear();
+                let key_vec = Vector::flat(self.key.clone(), data)?;
+                let cnt_vec = Vector::flat(
+                    LogicalType::BigInt,
+                    Data::Int64(std::mem::take(vals).into()),
+                )?;
+                *total_bytes = total_bytes
+                    .saturating_add(u64::try_from(rows * 2 * size_of::<i64>()).unwrap_or(u64::MAX));
+                chunks.push(Chunk::with_rows(vec![key_vec, cnt_vec], rows)?);
+                Ok(())
+            };
+            let base_key = self.low + base_place as i64;
+            for (idx, &c) in counts.iter().enumerate() {
+                if c == 0 && !has_overflow {
+                    continue;
+                }
+                let full = if has_overflow {
+                    u64::from(c) + overflow.get(&idx).copied().unwrap_or(0)
+                } else {
+                    u64::from(c)
+                };
+                if full == 0 {
+                    continue;
+                }
+                keys.push(base_key + idx as i64);
+                vals.push(i64::try_from(full).map_err(|_| overflowed())?);
+                if keys.len() == VECTOR_SIZE {
+                    flush_batch(&mut keys, &mut vals, &mut local_chunks, &mut total_bytes)?;
+                }
+            }
+            if !keys.is_empty() {
+                flush_batch(&mut keys, &mut vals, &mut local_chunks, &mut total_bytes)?;
+            }
+            Ok((local_chunks, total_bytes))
+        })?;
+
+        let mut charge = memory.reservation();
+        let mut chunks = Vec::new();
+        let mut bytes = 0u64;
+        for (part, b) in parts {
+            bytes = bytes.saturating_add(b);
+            chunks.extend(part);
+        }
+        charge.grow(bytes)?;
+
+        // Null key group and outside keys.
+        let null_full = *state.null_count.lock().map_err(poisoned)?;
+        let mut out = Out::new(1);
+        if null_full > 0 {
+            out.keys.push(None);
+            out.counts[0].push((null_full, 0));
+        }
+        let mut outside: Vec<(i64, i64)> =
+            std::mem::take(&mut *state.outside.lock().map_err(poisoned)?).into_iter().collect();
+        outside.sort_unstable_by_key(|(key, _)| *key);
+        for (key, count) in outside {
+            out.keys.push(Some(key));
+            out.counts[0].push((count, 0));
             if out.keys.len() == VECTOR_SIZE {
                 chunks.push(out.chunk(&self.key, &self.calls, &mut charge)?);
             }

@@ -5,15 +5,23 @@
 //! partition. This avoids both a full-range array per instance and repeated hash-state merges.
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, TryLockError};
+#[cfg(test)]
+use std::sync::TryLockError;
+use std::sync::Mutex;
 
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Stage, stage};
 use brew_pipeline::Lease;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
-use crate::aggregate::pairs::{PARTITIONS, in_parallel};
+use crate::aggregate::pairs::in_parallel;
 use crate::sort::signed::SignedBlock;
+
+/// 128 range partitions keep each partition's accumulator array under ~200 KiB for 1.5M keys
+/// (100% private L2 resident on modern server cores) and let 40+ workers fold in parallel with
+/// zero per-chunk mutex contention.
+const SUM_PARTITIONS: usize = 128;
 
 #[derive(Clone, Copy, Debug)]
 struct Record {
@@ -41,9 +49,12 @@ pub(crate) struct Exchange {
     low: i64,
     width: usize,
     partitions: Vec<Mutex<Option<Totals>>>,
+    runs: Vec<Mutex<Vec<Vec<Record>>>>,
+    held_runs: Mutex<Vec<Reservation>>,
     outside: Mutex<Sparse>,
     outside_memory: Mutex<Reservation>,
     output: Mutex<Vec<Reservation>>,
+    #[cfg(test)]
     turn: AtomicUsize,
     memory: Memory,
 }
@@ -81,15 +92,19 @@ impl Exchange {
             returns,
             low,
             width,
-            partitions: (0..PARTITIONS).map(|_| Mutex::new(None)).collect(),
+            partitions: (0..SUM_PARTITIONS).map(|_| Mutex::new(None)).collect(),
+            runs: (0..SUM_PARTITIONS).map(|_| Mutex::new(Vec::new())).collect(),
+            held_runs: Mutex::new(Vec::new()),
             outside: Mutex::new(Sparse::default()),
             outside_memory: Mutex::new(memory.reservation()),
             output: Mutex::new(Vec::new()),
+            #[cfg(test)]
             turn: AtomicUsize::new(0),
             memory: memory.clone(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn count(
         &self,
         key: &Vector,
@@ -105,7 +120,7 @@ impl Exchange {
         let scratch = local.scratch.get_or_insert_with(|| Scratch {
             keys: SignedBlock::default(),
             values: SignedBlock::default(),
-            buckets: (0..PARTITIONS).map(|_| Vec::new()).collect(),
+            buckets: (0..SUM_PARTITIONS).map(|_| Vec::new()).collect(),
         });
         let before = scratch.buckets.iter().map(|b| b.capacity()).sum::<usize>();
         for bucket in &mut scratch.buckets {
@@ -122,10 +137,10 @@ impl Exchange {
             let valid_value = all_values || !argument.is_null_at(row);
             let place = key_value.wrapping_sub(self.low) as u64;
             if valid_key && place < self.width as u64 {
-                let partition = place as usize % PARTITIONS;
+                let partition = place as usize & (SUM_PARTITIONS - 1);
                 scratch.buckets[partition].push(Record {
                     value,
-                    place: (place as usize / PARTITIONS) as u32,
+                    place: (place as usize / SUM_PARTITIONS) as u32,
                     valid: valid_value,
                 });
             } else {
@@ -143,11 +158,11 @@ impl Exchange {
         }
         let after = scratch.buckets.iter().map(|b| b.capacity()).sum::<usize>();
         local.held.grow(((after - before) * size_of::<Record>()) as u64)?;
-        let start = self.turn.fetch_add(1, Ordering::Relaxed) % PARTITIONS;
-        let mut pending = [0; PARTITIONS];
+        let start = self.turn.fetch_add(1, Ordering::Relaxed) & (SUM_PARTITIONS - 1);
+        let mut pending = [0; SUM_PARTITIONS];
         let mut deferred = 0;
-        for step in 0..PARTITIONS {
-            let at = (start + step) % PARTITIONS;
+        for step in 0..SUM_PARTITIONS {
+            let at = (start + step) & (SUM_PARTITIONS - 1);
             if scratch.buckets[at].is_empty() {
                 continue;
             }
@@ -168,9 +183,104 @@ impl Exchange {
         Ok(())
     }
 
+    /// Lock-free buffered scatter into thread-local partition buckets, handed off once in
+    /// [`Self::combine`] and folded in parallel in L2 cache inside [`Self::finish`].
+    pub(crate) fn count_buffered(
+        &self,
+        key: &Vector,
+        argument: &Vector,
+        rows: usize,
+        local: &mut Local,
+    ) -> Result<()> {
+        let timing = stage::Timing::start(Stage::Fold);
+        if rows > local.decoded {
+            local.held.grow(((rows - local.decoded) * 32) as u64)?;
+            local.decoded = rows;
+        }
+        let scratch = local.scratch.get_or_insert_with(|| Scratch {
+            keys: SignedBlock::default(),
+            values: SignedBlock::default(),
+            buckets: (0..SUM_PARTITIONS).map(|_| Vec::new()).collect(),
+        });
+        let before = scratch.buckets.iter().map(|b| b.capacity()).sum::<usize>();
+        scratch.keys.read(rows, key)?;
+        scratch.values.read(rows, argument)?;
+        let keys = scratch.keys.cut(rows)?;
+        let values = scratch.values.cut(rows)?;
+        let all_keys = key.none_null();
+        let all_values = argument.none_null();
+        let width = self.width as u64;
+        let low = self.low;
+        if all_keys && all_values {
+            for (&key_value, &value) in keys.iter().zip(values) {
+                let place = key_value.wrapping_sub(low) as u64;
+                if place < width {
+                    let partition = (place as usize) & (SUM_PARTITIONS - 1);
+                    scratch.buckets[partition].push(Record {
+                        value,
+                        place: (place as usize / SUM_PARTITIONS) as u32,
+                        valid: true,
+                    });
+                } else {
+                    let mut sparse = self.outside.lock().map_err(poisoned)?;
+                    let group = Some(key_value);
+                    if !sparse.sums.contains_key(&group) {
+                        self.outside_memory.lock().map_err(poisoned)?.grow(128)?;
+                    }
+                    let into = sparse.sums.entry(group).or_insert((0, false));
+                    into.0 = into.0.checked_add(i128::from(value)).ok_or_else(overflowed)?;
+                    into.1 = true;
+                }
+            }
+        } else {
+            for (row, (&key_value, &value)) in keys.iter().zip(values).enumerate() {
+                let valid_key = all_keys || !key.is_null_at(row);
+                let valid_value = all_values || !argument.is_null_at(row);
+                let place = key_value.wrapping_sub(low) as u64;
+                if valid_key && place < width {
+                    let partition = (place as usize) & (SUM_PARTITIONS - 1);
+                    scratch.buckets[partition].push(Record {
+                        value,
+                        place: (place as usize / SUM_PARTITIONS) as u32,
+                        valid: valid_value,
+                    });
+                } else {
+                    let mut sparse = self.outside.lock().map_err(poisoned)?;
+                    let group = valid_key.then_some(key_value);
+                    if !sparse.sums.contains_key(&group) {
+                        self.outside_memory.lock().map_err(poisoned)?.grow(128)?;
+                    }
+                    let into = sparse.sums.entry(group).or_insert((0, false));
+                    if valid_value {
+                        into.0 = into.0.checked_add(i128::from(value)).ok_or_else(overflowed)?;
+                        into.1 = true;
+                    }
+                }
+            }
+        }
+        let after = scratch.buckets.iter().map(|b| b.capacity()).sum::<usize>();
+        local.held.grow(((after - before) * size_of::<Record>()) as u64)?;
+        timing.stop(0);
+        Ok(())
+    }
+
+    pub(crate) fn combine(&self, mut local: Local) -> Result<()> {
+        if let Some(mut scratch) = local.scratch.take() {
+            for (at, bucket) in scratch.buckets.iter_mut().enumerate() {
+                if !bucket.is_empty() {
+                    let run = std::mem::take(bucket);
+                    self.runs[at].lock().map_err(poisoned)?.push(run);
+                }
+            }
+            self.held_runs.lock().map_err(poisoned)?.push(local.held);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn fold(&self, at: usize, records: &[Record], into: &mut Option<Totals>) -> Result<()> {
         if into.is_none() {
-            let places = self.width.saturating_sub(at).div_ceil(PARTITIONS);
+            let places = self.width.saturating_sub(at).div_ceil(SUM_PARTITIONS);
             let mut held = self.memory.reservation();
             held.grow((places * (size_of::<i128>() + 1)) as u64)?;
             *into = Some(Totals { sums: vec![0; places], flags: vec![0; places], held });
@@ -191,21 +301,47 @@ impl Exchange {
     pub(crate) fn finish(&self, threads: &Lease<'_>) -> Result<Vec<Chunk>> {
         let parts = in_parallel(
             threads,
-            PARTITIONS,
-            threads.degree().min(16),
+            SUM_PARTITIONS,
+            threads.degree(),
             "finished sum partition",
             |at| {
                 let timing = stage::Timing::start(Stage::Emit);
                 let mut chunks = Vec::new();
                 let mut held = self.memory.reservation();
                 let mut out = Output::default();
-                if let Some(totals) = self.partitions[at].lock().map_err(poisoned)?.take() {
+                let mut totals_opt = self.partitions[at].lock().map_err(poisoned)?.take();
+                let buffered = std::mem::take(&mut *self.runs[at].lock().map_err(poisoned)?);
+                if !buffered.is_empty() {
+                    if totals_opt.is_none() {
+                        let places = self.width.saturating_sub(at).div_ceil(SUM_PARTITIONS);
+                        let mut part_held = self.memory.reservation();
+                        part_held.grow((places * (size_of::<i128>() + 1)) as u64)?;
+                        totals_opt = Some(Totals {
+                            sums: vec![0; places],
+                            flags: vec![0; places],
+                            held: part_held,
+                        });
+                    }
+                    let into = totals_opt.as_mut().expect("made above");
+                    for run in buffered {
+                        for record in &run {
+                            let place = record.place as usize;
+                            into.flags[place] |= if record.valid { 3 } else { 1 };
+                            if record.valid {
+                                into.sums[place] = into.sums[place]
+                                    .checked_add(i128::from(record.value))
+                                    .ok_or_else(overflowed)?;
+                            }
+                        }
+                    }
+                }
+                if let Some(totals) = totals_opt {
                     for (place, (&sum, &flags)) in totals.sums.iter().zip(&totals.flags).enumerate()
                     {
                         if flags == 0 {
                             continue;
                         }
-                        let key = self.low + (place * PARTITIONS + at) as i64;
+                        let key = self.low + (place * SUM_PARTITIONS + at) as i64;
                         out.push(Some(key), sum, flags & 2 != 0);
                         if out.keys.len() == VECTOR_SIZE {
                             chunks.push(out.chunk(&self.key, &self.returns, &mut held)?);
@@ -220,6 +356,7 @@ impl Exchange {
                 Ok((chunks, held))
             },
         )?;
+        self.held_runs.lock().map_err(poisoned)?.clear();
         let mut chunks = Vec::new();
         let mut held = self.output.lock().map_err(poisoned)?;
         for (mut part, memory) in parts {

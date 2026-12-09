@@ -33,7 +33,7 @@ use brew_common::{Error, LogicalType, Result, Spread, Value, serially};
 use brew_pipeline::Lease;
 use brew_vector::{Assembly, Chunk, Form, Validity, Vector};
 
-use crate::aggregate::pairs::in_parallel;
+use crate::aggregate::pairs::{in_parallel, in_parallel_void};
 
 /// The position that gathers as null, which is what an unmatched driving row is paired with.
 ///
@@ -66,13 +66,25 @@ impl Build {
         chunks: &[Chunk],
         threads: &Lease<'_>,
     ) -> Result<Self> {
+        Self::new_wanted(types, chunks, &[], threads)
+    }
+
+    /// Like [`Build::new`], laying out only columns where `wanted` is empty or `wanted[i]` is true.
+    /// Unread columns are stored as zero-cost null constants so join keys that are never read above
+    /// the join are neither decoded nor copied into a flat vector.
+    pub(crate) fn new_wanted(
+        types: &[LogicalType],
+        chunks: &[Chunk],
+        wanted: &[bool],
+        threads: &Lease<'_>,
+    ) -> Result<Self> {
         let rows: usize = chunks.iter().map(Chunk::len).sum();
         if rows >= PAD as usize {
             return Err(Error::out_of_range(format!(
                 "a join cannot gather {rows} rows, which is more than a position can name"
             )));
         }
-        let columns = laid_out(types, chunks, true, threads)?;
+        let columns = laid_out_wanted(types, chunks, true, wanted, threads)?;
         Ok(Self { columns, rows })
     }
 
@@ -169,11 +181,30 @@ pub(crate) fn laid_out(
     constants: bool,
     threads: &Lease<'_>,
 ) -> Result<Vec<Vector>> {
+    laid_out_wanted(types, chunks, constants, &[], threads)
+}
+
+fn laid_out_wanted(
+    types: &[LogicalType],
+    chunks: &[Chunk],
+    constants: bool,
+    wanted: &[bool],
+    threads: &Lease<'_>,
+) -> Result<Vec<Vector>> {
     let rows: usize = chunks.iter().map(Chunk::len).sum();
+    let keep = |index: usize| wanted.get(index).copied().unwrap_or(true);
     let held: Vec<Option<Vector>> = (0..types.len())
-        .map(|index| if constants { constant(&types[index], chunks, index) } else { Ok(None) })
+        .map(|index| {
+            if !keep(index) {
+                Ok(Some(Vector::constant(types[index].clone(), Value::Null, rows)))
+            } else if constants {
+                constant(&types[index], chunks, index)
+            } else {
+                Ok(None)
+            }
+        })
         .collect::<Result<_>>()?;
-    let decoded = decoded(types, chunks, &held, threads)?;
+    let decoded = decoded(types, chunks, &held, rows, threads)?;
     let one = |index: usize, spread: &Spread<'_>| -> Result<Vector> {
         if let Some(constant) = &held[index] {
             return Ok(constant.clone());
@@ -204,11 +235,10 @@ pub(crate) fn laid_out(
     // A long side lays a column at a time with each column's copy on every thread, because a side
     // of two columns laid a column a thread used two threads of eight for the longest step.
     let spread = |count: usize, task: &(dyn Fn(usize) + Sync)| -> Result<()> {
-        in_parallel(threads, count, threads.degree(), "laid piece", |at| {
+        in_parallel_void(threads, count, threads.degree(), |at| {
             task(at);
             Ok(())
         })
-        .map(drop)
     };
     (0..types.len()).map(|index| one(index, &spread)).collect()
 }
@@ -229,6 +259,7 @@ fn decoded(
     types: &[LogicalType],
     chunks: &[Chunk],
     held: &[Option<Vector>],
+    rows: usize,
     threads: &Lease<'_>,
 ) -> Result<Vec<Vec<Option<Vector>>>> {
     let mut pieces: Vec<(usize, usize)> = Vec::new();
@@ -236,9 +267,24 @@ fn decoded(
         if nested(ty) || held[index].is_some() {
             continue;
         }
+        // Columns that `concat_on` -> `tiled_packed` can unpack directly into the final destination
+        // page skip the intermediate per-chunk flat decode allocation and copy.
+        let direct_packed = rows >= SPREAD_ROWS
+            && matches!(
+                ty.physical(),
+                brew_common::PhysicalType::Int8
+                    | brew_common::PhysicalType::Int16
+                    | brew_common::PhysicalType::Int32
+                    | brew_common::PhysicalType::Int64
+            )
+            && chunks.iter().filter(|c| !c.is_empty()).all(|c| {
+                c.column(index)
+                    .is_ok_and(|col| matches!(col.form(), Form::Flat | Form::BitPacked))
+            });
         for (at, chunk) in chunks.iter().enumerate() {
             let column = chunk.column(index)?;
-            let laid = matches!(column.form(), Form::Flat | Form::StringView);
+            let laid = matches!(column.form(), Form::Flat | Form::StringView)
+                || (direct_packed && column.form() == Form::BitPacked);
             // A stable dictionary is left for `coded`, which keeps it as codes when every piece
             // shares its values.
             if !chunk.is_empty() && !laid && column.stable_dictionary_parts().is_none() {
@@ -301,7 +347,7 @@ fn end_to_end<'a>(
         let column = chunk.column(index)?;
         let piece = match (decoded, column.form()) {
             (Some(decoded), _) => Cow::Borrowed(decoded),
-            (None, Form::Flat | Form::StringView) => Cow::Borrowed(column),
+            (None, Form::Flat | Form::StringView | Form::BitPacked) => Cow::Borrowed(column),
             // flatten: a build side is probed by row, so a piece that is a dictionary, a constant or
             // packed is decoded once here rather than once per probe, the copy the assembly made.
             _ => Cow::Owned(column.flatten()?),
@@ -311,14 +357,14 @@ fn end_to_end<'a>(
         }
         pieces.push(piece);
     }
-    // Views over one shared arena lay without a copy, and anything else that lays is flat.
+    // Views over one shared arena lay without a copy, packed integer columns unpack straight into
+    // the destination page, and anything else that lays is flat.
     if let Some(laid) = brew_vector::concat_on(ty, &pieces, spread)? {
         return Ok(Some(laid));
     }
     for piece in &mut pieces {
-        if piece.form() == Form::StringView {
-            // flatten: views over different arenas cannot share one, so they are copied into a
-            // flat run, which is what the assembly this replaced did for every piece.
+        if matches!(piece.form(), Form::StringView | Form::BitPacked) {
+            // flatten: fallback when views/packed pieces could not lay directly.
             *piece = Cow::Owned(piece.flatten()?);
             if short(piece) {
                 return Ok(None);

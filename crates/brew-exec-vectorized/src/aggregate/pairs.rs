@@ -452,31 +452,112 @@ pub(crate) fn in_parallel<T: Send>(
     what: &str,
     run: impl Fn(usize) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let workers = degree.min(count).min(threads.degree()).max(1);
+    if workers <= 1 {
+        let mut out = Vec::with_capacity(count);
+        for at in 0..count {
+            out.push(run(at)?);
+        }
+        return Ok(out);
+    }
+    // Coarsen large task counts into at most `4 * workers` contiguous chunks so 40 cores do not
+    // contend on thousands of per-item Mutexes and `fetch_add(1)` cache-line bounces.
+    let chunks = count.min(workers.saturating_mul(4));
+    let step = count.div_ceil(chunks);
+    let chunks = count.div_ceil(step);
     let next = AtomicUsize::new(0);
-    let slots: Vec<Mutex<Option<Result<T>>>> = (0..count).map(|_| Mutex::new(None)).collect();
-    let step = || {
+    let slots: Vec<Mutex<Option<Result<Vec<T>>>>> = (0..chunks).map(|_| Mutex::new(None)).collect();
+    let step_fn = || {
         loop {
-            let at = next.fetch_add(1, Ordering::Relaxed);
-            if at >= count {
+            let chunk = next.fetch_add(1, Ordering::Relaxed);
+            if chunk >= chunks {
                 return;
             }
-            let done = run(at);
-            if let Ok(mut slot) = slots[at].lock() {
+            let start = chunk * step;
+            let end = (start + step).min(count);
+            let mut local = Vec::with_capacity(end - start);
+            let mut err = None;
+            for at in start..end {
+                match run(at) {
+                    Ok(v) => local.push(v),
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+            let done = match err {
+                Some(e) => Err(e),
+                None => Ok(local),
+            };
+            if let Ok(mut slot) = slots[chunk].lock() {
                 *slot = Some(done);
             }
         }
     };
-    together(threads, degree.min(count), &step)?;
+    together(threads, workers, &step_fn)?;
     let mut out = Vec::with_capacity(count);
-    for (at, slot) in slots.iter().enumerate() {
-        out.push(
-            slot.lock()
-                .map_err(poisoned)?
-                .take()
-                .unwrap_or_else(|| Err(Error::internal(format!("nothing {what} {at}"))))?,
-        );
+    for (chunk, slot) in slots.iter().enumerate() {
+        let part = slot
+            .lock()
+            .map_err(poisoned)?
+            .take()
+            .unwrap_or_else(|| Err(Error::internal(format!("nothing {what} {chunk}"))))?;
+        out.extend(part);
     }
     Ok(out)
+}
+
+/// Runs `0..count` across `threads` without allocating per-item `Mutex` result slots.
+pub(crate) fn in_parallel_void(
+    threads: &Lease<'_>,
+    count: usize,
+    degree: usize,
+    run: impl Fn(usize) -> Result<()> + Sync,
+) -> Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let workers = degree.min(count).min(threads.degree()).max(1);
+    if workers <= 1 {
+        for at in 0..count {
+            run(at)?;
+        }
+        return Ok(());
+    }
+    let chunks = count.min(workers.saturating_mul(4));
+    let step = count.div_ceil(chunks);
+    let chunks = count.div_ceil(step);
+    let next = AtomicUsize::new(0);
+    let failure: Mutex<Option<Error>> = Mutex::new(None);
+    let step_fn = || {
+        loop {
+            let chunk = next.fetch_add(1, Ordering::Relaxed);
+            if chunk >= chunks {
+                return;
+            }
+            let start = chunk * step;
+            let end = (start + step).min(count);
+            for at in start..end {
+                if let Err(err) = run(at) {
+                    if let Ok(mut held) = failure.lock()
+                        && held.is_none()
+                    {
+                        *held = Some(err);
+                    }
+                    return;
+                }
+            }
+        }
+    };
+    together(threads, workers, &step_fn)?;
+    if let Some(err) = failure.into_inner().map_err(poisoned)? {
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Run `work` on the lease's threads and on this one, and collect what the borrowed ones measured.

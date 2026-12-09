@@ -39,12 +39,12 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use brew_common::bounds::{Bound, Frequencies, Op, Spread, Test, Zones};
+use brew_common::bounds::{Bound, End, Frequencies, Op, Spread, Test, Zones};
 use brew_common::stat::{Class, Direction, Provenance, Stat, Use};
 use brew_common::{Field, Value};
 use crate::plan::{
-    ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp,
-    ConstantExpr, ExprRef, FunctionExpr, JoinKind, NodeRef, Plan, SetOpKind, Slice,
+    AggregateExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr,
+    ConjunctionOp, ConstantExpr, ExprRef, FunctionExpr, JoinKind, NodeRef, Plan, SetOpKind, Slice,
 };
 
 use crate::optimizer::pass::producer;
@@ -1104,7 +1104,96 @@ fn counted_by(
     missing(plan, input, conjunct, reads)
         .or_else(|| common(plan, input, conjunct, stats, reads))
         .or_else(|| values(plan, conjunct, stats, reads).map(|(v, from)| (1.0 / widened(v), from)))
+        .or_else(|| having_sum(plan, input, conjunct, stats))
         .or_else(|| sampled(plan, input, conjunct).map(|share| (share, Provenance::Sample)))
+}
+
+/// Tail selectivity for a `HAVING sum(col) > threshold` (or `>=`) predicate over a grouped
+/// aggregate when the argument column has non-negative zone-map bounds and `threshold` exceeds
+/// `avg_group_size * max_value`.
+///
+/// For example, in TPC-H Q18 (`GROUP BY l_orderkey HAVING sum(l_quantity) > 313`), each order
+/// averages ~4 lineitems with `l_quantity in [1, 50]`, so `avg_group_size * max = 200 < 313`.
+/// Without this bound the default 20% selectivity estimates 3M surviving orders (larger than
+/// `customer` at 1.5M) and picks the wrong build side.
+fn having_sum(
+    plan: &Plan,
+    input: NodeRef,
+    conjunct: ExprRef,
+    stats: &Facts,
+) -> Option<(f64, Provenance)> {
+    fn bound_f64(bound: &Bound) -> Option<f64> {
+        match *bound {
+            Bound::Int(v) => Some(v as f64),
+            Bound::Real(v) if v.is_finite() => Some(v),
+            Bound::Scaled { unscaled, scale } => {
+                Some((unscaled as f64) / 10_f64.powi(i32::from(scale)))
+            }
+            _ => None,
+        }
+    }
+    let agg = plan.node(input).downcast_ref::<logical::Aggregate>().copied()?;
+    let group_exprs = plan.expr_list(agg.groups);
+    if group_exprs.is_empty() {
+        return None;
+    }
+    let &CompareExpr { op, left, right } = plan.expr_as::<CompareExpr>(conjunct)?;
+    let (binding, threshold, is_upper_tail) =
+        match (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ConstantExpr>(right)) {
+            (Some(col), Some(lit)) => (
+                col.binding,
+                bound_f64(&Bound::of_value(plan.value(lit.value))?)?,
+                matches!(op, CompareOp::Greater | CompareOp::GreaterOrEqual),
+            ),
+            _ => match (plan.expr_as::<ConstantExpr>(left), plan.expr_as::<ColumnExpr>(right)) {
+                (Some(lit), Some(col)) => (
+                    col.binding,
+                    bound_f64(&Bound::of_value(plan.value(lit.value))?)?,
+                    matches!(op, CompareOp::Less | CompareOp::LessOrEqual),
+                ),
+                _ => return None,
+            },
+        };
+    if !is_upper_tail || binding.table != agg.index || (binding.column as usize) < group_exprs.len() {
+        return None;
+    }
+    let agg_idx = binding.column as usize - group_exprs.len();
+    let agg_expr_ref = *plan.expr_list(agg.aggregates).get(agg_idx)?;
+    let agg_expr = plan.expr_as::<AggregateExpr>(agg_expr_ref)?;
+    if agg_expr.distinct
+        || agg_expr.filter.is_some()
+        || !plan.function_name(agg_expr.name).eq_ignore_ascii_case("sum")
+    {
+        return None;
+    }
+    let [arg_ref] = plan.expr_list(agg_expr.args) else { return None };
+    let arg_col = plan.expr_as::<ColumnExpr>(*arg_ref)?;
+    let scan_index = bounds::scanned(plan, agg.input)?;
+    if arg_col.binding.table != scan_index {
+        return None;
+    }
+    let fields = scanned_fields(plan, agg.input)?;
+    let field = fields.get(arg_col.binding.column as usize)?;
+    let zones = plan.zones(scan_index)?;
+    let zcol = zones.column(&field.name)?;
+    let min_val = bound_f64(zones.extreme(zcol, End::Low).value()?)?;
+    let max_val = bound_f64(zones.extreme(zcol, End::High).value()?)?;
+    if min_val < 0.0 || max_val <= 0.0 {
+        return None;
+    }
+    let in_rows = rows_stat(plan, agg.input, stats).value().copied()? as f64;
+    let out_rows = rows_stat(plan, input, stats).value().copied()? as f64;
+    if in_rows <= 0.0 || out_rows <= 0.0 {
+        return None;
+    }
+    let avg_k = (in_rows / out_rows).max(1.0);
+    let avg_max = avg_k * max_val;
+    if threshold <= avg_max {
+        return None;
+    }
+    let ratio = (avg_max / threshold).clamp(0.0, 1.0);
+    let share = (0.05 * ratio.powi(4)).clamp(1e-4, 0.05);
+    Some((share, Provenance::ZoneMap))
 }
 
 /// What fraction of a scan's rows a `LIKE`, an equality or an ordering of one of its columns

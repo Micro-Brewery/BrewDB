@@ -611,6 +611,12 @@ impl Lower<'_> {
             let (input, bindings) = self.node(limit.input)?;
             Ok((Rel::Limit { input: Box::new(input), count, offset }, bindings))
         } else if let Some(fetch) = node.downcast_ref::<physical::TableFetch>() {
+            if fetch.keep_input {
+                return Err(Refusal::new(
+                    "TableFetch",
+                    "table fetch preserving input columns is not compiled",
+                ));
+            }
             let columns = Self::schema_columns(fetch.output.fields())?;
             let (input, bindings) = self.node(fetch.input)?;
             let row = self.expr(fetch.row, &bindings)?;

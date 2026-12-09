@@ -40,7 +40,9 @@
 //! its own function. What the two share is the typed append underneath both of them.
 
 use std::collections::{HashMap, HashSet};
+use std::mem::MaybeUninit;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use brew_common::{Error, LogicalType, Result, Spread, Value};
@@ -435,10 +437,19 @@ pub fn concat_on<V: AsRef<Vector>>(
     spread: &Spread<'_>,
 ) -> Result<Option<Vector>> {
     let pieces: Vec<&Vector> = pieces.iter().map(AsRef::as_ref).collect();
+    if let Some(shared) = shared_views_on(ty, &pieces, spread)? {
+        return Ok(Some(shared));
+    }
     if let Some(strung) = strung(ty, &pieces, spread)? {
         return Ok(Some(strung));
     }
+    if let Some(strung) = strung_views(ty, &pieces, spread)? {
+        return Ok(Some(strung));
+    }
     if let Some(tiled) = tiled(ty, &pieces, spread)? {
+        return Ok(Some(tiled));
+    }
+    if let Some(tiled) = tiled_packed(ty, &pieces, spread)? {
         return Ok(Some(tiled));
     }
     laid(ty, &pieces)
@@ -477,25 +488,57 @@ fn tiled(ty: &LogicalType, pieces: &[&Vector], spread: &Spread<'_>) -> Result<Op
         ($(($variant:ident, $native:ty, $zero:expr)),+ $(,)?) => {
             match pieces[0].data() {
                 $(Some(Data::$variant(_)) => {
-                    let mut page: Vec<$native> = vec![$zero; rows];
-                    // A slice of the page per piece, each taken exactly once by exactly one task,
-                    // which is the only way a shared closure can hand out a `&mut`.
-                    let mut rest: &mut [$native] = &mut page;
-                    let mut slots = Vec::with_capacity(pieces.len());
-                    for piece in pieces {
-                        let (head, tail) = rest.split_at_mut(piece.len());
-                        slots.push(Mutex::new(head));
+                    let mut page: Vec<$native> = Vec::with_capacity(rows);
+                    let batches = pieces.len().min(64);
+                    let step = pieces.len().div_ceil(batches);
+                    let batches = pieces.len().div_ceil(step);
+                    let mut rest: &mut [MaybeUninit<$native>] = &mut page.spare_capacity_mut()[..rows];
+                    let mut slots = Vec::with_capacity(batches);
+                    for b in 0..batches {
+                        let p_start = b * step;
+                        let p_end = (p_start + step).min(pieces.len());
+                        let span: usize = pieces[p_start..p_end].iter().map(|p| p.len()).sum();
+                        let (head, tail) = rest.split_at_mut(span);
+                        slots.push(Mutex::new((p_start, p_end, head)));
                         rest = tail;
                     }
+                    let written = AtomicUsize::new(0);
                     let task = |at: usize| {
-                        let Some(Data::$variant(values)) = pieces[at].data() else { return };
-                        let mut slot = slots[at].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if let Some(values) = values.as_slice().get(..slot.len()) {
-                            slot.copy_from_slice(values);
+                        let mut guard = slots[at].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let (p_start, p_end, dst) = &mut *guard;
+                        let mut off = 0usize;
+                        for piece in &pieces[*p_start..*p_end] {
+                            let len = piece.len();
+                            if let Some(Data::$variant(values)) = piece.data()
+                                && let Some(src) = values.as_slice().get(..len)
+                            {
+                                // SAFETY: `src` and `dst[off..off+len]` are non-overlapping,
+                                // valid for `len` elements, and `$native: Copy`.
+                                #[allow(unsafe_code)]
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        src.as_ptr(),
+                                        dst.as_mut_ptr().add(off).cast::<$native>(),
+                                        len,
+                                    );
+                                }
+                            } else {
+                                for slot in &mut dst[off..off + len] {
+                                    slot.write($zero);
+                                }
+                            }
+                            off += len;
                         }
+                        written.fetch_add(off, Ordering::Release);
                     };
-                    spread(pieces.len(), &task)?;
+                    spread(batches, &task)?;
                     drop(slots);
+                    assert_eq!(written.load(Ordering::Acquire), rows);
+                    // SAFETY: all `rows` elements were initialized across disjoint batch slices.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        page.set_len(rows);
+                    }
                     Data::$variant(Buffer::from_vec(page))
                 })+
                 _ => return Ok(None),
@@ -511,9 +554,378 @@ fn tiled(ty: &LogicalType, pieces: &[&Vector], spread: &Spread<'_>) -> Result<Op
     Ok(Some(Vector::flat(ty.clone(), data)?.with_validity(validity).into_pages()))
 }
 
+/// Fixed-width signed integer pieces (including `Date`/`Decimal`/`Timestamp` backed by
+/// `Int8`/`Int16`/`Int32`/`Int64`) where one or more pieces are `Form::BitPacked`, unpacked
+/// directly into the final destination page in parallel with zero intermediate flat buffers.
+fn tiled_packed(
+    ty: &LogicalType,
+    pieces: &[&Vector],
+    spread: &Spread<'_>,
+) -> Result<Option<Vector>> {
+    let rows: usize = pieces.iter().map(|piece| piece.len()).sum();
+    if pieces.len() < 2 || rows < TILED_ROWS {
+        return Ok(None);
+    }
+    let has_packed = pieces.iter().any(|p| p.form() == Form::BitPacked);
+    if !has_packed {
+        return Ok(None);
+    }
+    let layout = empty_data_for(ty)?;
+    macro_rules! unpack_signed {
+        ($variant:ident, $native:ty) => {{
+            let ok = pieces.iter().all(|piece| {
+                if piece.logical_type() != ty || piece.is_empty() {
+                    return false;
+                }
+                if piece.form() == Form::Flat {
+                    return matches!(piece.data(), Some(Data::$variant(v)) if v.len() == piece.len());
+                }
+                if let Some(packed) = piece.packed_parts() {
+                    if packed.width() > 63 {
+                        return false;
+                    }
+                    let max_code = if packed.width() == 0 { 0i128 } else { (1i128 << packed.width()) - 1 };
+                    let low = packed.base();
+                    let high = low.saturating_add(max_code);
+                    return low >= i128::from(<$native>::MIN) && high <= i128::from(<$native>::MAX);
+                }
+                false
+            });
+            if !ok {
+                return Ok(None);
+            }
+            let mut page: Vec<$native> = Vec::with_capacity(rows);
+            let batches = pieces.len().min(64);
+            let step = pieces.len().div_ceil(batches);
+            let batches = pieces.len().div_ceil(step);
+            let mut rest: &mut [MaybeUninit<$native>] = &mut page.spare_capacity_mut()[..rows];
+            let mut slots = Vec::with_capacity(batches);
+            for b in 0..batches {
+                let p_start = b * step;
+                let p_end = (p_start + step).min(pieces.len());
+                let span: usize = pieces[p_start..p_end].iter().map(|p| p.len()).sum();
+                let (head, tail) = rest.split_at_mut(span);
+                slots.push(Mutex::new((p_start, p_end, head)));
+                rest = tail;
+            }
+            let written = AtomicUsize::new(0);
+            let task = |at: usize| {
+                let mut guard = slots[at].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (p_start, p_end, dst) = &mut *guard;
+                let mut out_off = 0usize;
+                let mut buf = [0u64; 64];
+                for piece in &pieces[*p_start..*p_end] {
+                    let plen = piece.len();
+                    if let Some(Data::$variant(values)) = piece.data()
+                        && let Some(src) = values.as_slice().get(..plen)
+                    {
+                        // SAFETY: disjoint non-overlapping slices of `Copy` `$native`.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src.as_ptr(),
+                                dst.as_mut_ptr().add(out_off).cast::<$native>(),
+                                plen,
+                            );
+                        }
+                    } else if let Some(packed) = piece.packed_parts() {
+                        let base = packed.base() as i64;
+                        let mut off = 0usize;
+                        while off < plen {
+                            let len = (plen - off).min(64);
+                            packed.unpack(off, &mut buf[..len]);
+                            for (slot, &code) in
+                                dst[out_off + off..out_off + off + len].iter_mut().zip(&buf[..len])
+                            {
+                                slot.write(base.wrapping_add(code as i64) as $native);
+                            }
+                            off += len;
+                        }
+                    } else {
+                        for slot in &mut dst[out_off..out_off + plen] {
+                            slot.write(0);
+                        }
+                    }
+                    out_off += plen;
+                }
+                written.fetch_add(out_off, Ordering::Release);
+            };
+            spread(batches, &task)?;
+            drop(slots);
+            assert_eq!(written.load(Ordering::Acquire), rows);
+            // SAFETY: every element in `0..rows` was written across disjoint slices.
+            #[allow(unsafe_code)]
+            unsafe {
+                page.set_len(rows);
+            }
+            Data::$variant(Buffer::from_vec(page))
+        }};
+    }
+    let data = match layout {
+        Data::Int8(_) => unpack_signed!(Int8, i8),
+        Data::Int16(_) => unpack_signed!(Int16, i16),
+        Data::Int32(_) => unpack_signed!(Int32, i32),
+        Data::Int64(_) => unpack_signed!(Int64, i64),
+        _ => return Ok(None),
+    };
+    let validity = run_of(pieces, rows);
+    Ok(Some(Vector::flat(ty.clone(), data)?.with_validity(validity).into_pages()))
+}
+
 /// The layout of a piece's data, for telling that every piece of a column has the same one.
 fn layout_of_piece(piece: &Vector) -> Option<std::mem::Discriminant<Data>> {
     piece.data().map(std::mem::discriminant)
+}
+
+/// Parallel copy of string views that all reference the same shared arena (e.g., string columns
+/// gathered from a join's build side over many chunks).
+fn shared_views_on(
+    ty: &LogicalType,
+    pieces: &[&Vector],
+    spread: &Spread<'_>,
+) -> Result<Option<Vector>> {
+    if pieces.len() < 2 {
+        return Ok(None);
+    }
+    let rows: usize = pieces.iter().map(|piece| piece.len()).sum();
+    if rows < TILED_ROWS {
+        return Ok(None);
+    }
+    let Some((_, arena)) = pieces[0].shared_views() else {
+        return Ok(None);
+    };
+    if !pieces.iter().all(|piece| {
+        piece.logical_type() == ty
+            && !piece.is_empty()
+            && piece.shared_views().is_some_and(|(_, held)| Arc::ptr_eq(held, arena))
+    }) {
+        return Ok(None);
+    }
+    let mut views: Vec<StringView> = Vec::with_capacity(rows);
+    let batches = pieces.len().min(64);
+    let step = pieces.len().div_ceil(batches);
+    let batches = pieces.len().div_ceil(step);
+    let mut rest: &mut [MaybeUninit<StringView>] = &mut views.spare_capacity_mut()[..rows];
+    let mut slots = Vec::with_capacity(batches);
+    for b in 0..batches {
+        let p_start = b * step;
+        let p_end = (p_start + step).min(pieces.len());
+        let span: usize = pieces[p_start..p_end].iter().map(|p| p.len()).sum();
+        let (head, tail) = rest.split_at_mut(span);
+        slots.push(Mutex::new((p_start, p_end, head)));
+        rest = tail;
+    }
+    let written = AtomicUsize::new(0);
+    let task = |at: usize| {
+        let mut guard = slots[at].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (p_start, p_end, dst) = &mut *guard;
+        let mut off = 0usize;
+        for piece in &pieces[*p_start..*p_end] {
+            let len = piece.len();
+            if let Some((held, _)) = piece.shared_views()
+                && held.len() == len
+            {
+                // SAFETY: disjoint non-overlapping slices of `Copy` `StringView`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        held.as_ptr(),
+                        dst.as_mut_ptr().add(off).cast::<StringView>(),
+                        len,
+                    );
+                }
+            } else {
+                for slot in &mut dst[off..off + len] {
+                    slot.write(StringView::empty());
+                }
+            }
+            off += len;
+        }
+        written.fetch_add(off, Ordering::Release);
+    };
+    spread(batches, &task)?;
+    drop(slots);
+    assert_eq!(written.load(Ordering::Acquire), rows);
+    // SAFETY: all `rows` views were written across disjoint batch slices.
+    #[allow(unsafe_code)]
+    unsafe {
+        views.set_len(rows);
+    }
+    let validity = run_of(pieces, rows);
+    let page = Vector::string_views(ty.clone(), views, Arc::clone(arena))?;
+    Ok(Some(page.with_validity(validity)))
+}
+
+/// Parallel concatenation of multi-arena `StringView` and/or flat `Varlen` pieces.
+///
+/// Deduplicates arenas across pieces. When unique arenas are mostly referenced, copies each unique
+/// arena once in parallel and shifts views in parallel; when sparse (e.g. heavily filtered pages),
+/// compacts only the live indirect string bytes per piece in parallel without a serial flatten.
+fn strung_views(
+    ty: &LogicalType,
+    pieces: &[&Vector],
+    spread: &Spread<'_>,
+) -> Result<Option<Vector>> {
+    if pieces.len() < 2 {
+        return Ok(None);
+    }
+    let mut inputs: Vec<(&[StringView], &[u8])> = Vec::with_capacity(pieces.len());
+    let mut has_string_view = false;
+    let mut rows = 0usize;
+    for piece in pieces {
+        if piece.logical_type() != ty || piece.is_empty() {
+            return Ok(None);
+        }
+        if let Some((views, arena)) = piece.shared_views() {
+            has_string_view = true;
+            inputs.push((views, arena.as_slice()));
+            rows += views.len();
+        } else if piece.form() == Form::Flat
+            && let Some(Data::Varlen(col)) = piece.data()
+        {
+            inputs.push((col.views(), col.arena()));
+            rows += col.len();
+        } else {
+            return Ok(None);
+        }
+    }
+    // Single-arena `StringView` sets are handled by `shared_views_on` / `laid` without copying the arena.
+    if has_string_view
+        && let Some((_, first_arena)) = pieces[0].shared_views()
+        && pieces
+            .iter()
+            .all(|p| p.shared_views().is_some_and(|(_, a)| Arc::ptr_eq(a, first_arena)))
+    {
+        return Ok(None);
+    }
+    // For small flat-only varlen sides, `laid` is fast without extra setup.
+    if !has_string_view && rows < TILED_ROWS {
+        return Ok(None);
+    }
+
+    // Deduplicate source arenas and measure referenced indirect string bytes per piece.
+    let mut arena_map: HashMap<(usize, usize), usize> = HashMap::with_capacity(pieces.len());
+    let mut unique_arenas: Vec<&[u8]> = Vec::new();
+    let mut piece_arena_id: Vec<usize> = Vec::with_capacity(pieces.len());
+    let mut piece_live_bytes: Vec<usize> = Vec::with_capacity(pieces.len());
+    let mut total_live_bytes: usize = 0;
+
+    for &(views, arena) in &inputs {
+        let key = (arena.as_ptr() as usize, arena.len());
+        let id = *arena_map.entry(key).or_insert_with(|| {
+            let next = unique_arenas.len();
+            unique_arenas.push(arena);
+            next
+        });
+        piece_arena_id.push(id);
+        let mut live = 0usize;
+        for view in views {
+            if !view.is_inline() {
+                live += view.len();
+            }
+        }
+        piece_live_bytes.push(live);
+        total_live_bytes += live;
+    }
+
+    let total_unique_bytes: usize = unique_arenas.iter().map(|a| a.len()).sum();
+
+    if total_unique_bytes <= total_live_bytes.saturating_mul(2).saturating_add(65_536) {
+        // Dense arenas: copy each unique arena once in parallel, then shift views in parallel.
+        let mut arena_bases = Vec::with_capacity(unique_arenas.len());
+        let mut off = 0usize;
+        for a in &unique_arenas {
+            arena_bases.push(off);
+            off += a.len();
+        }
+        let mut out_arena = vec![0u8; total_unique_bytes];
+        let mut arena_rest: &mut [u8] = &mut out_arena;
+        let mut arena_slots = Vec::with_capacity(unique_arenas.len());
+        for a in &unique_arenas {
+            let (head, tail) = arena_rest.split_at_mut(a.len());
+            arena_slots.push(Mutex::new(head));
+            arena_rest = tail;
+        }
+        let copy_arena = |at: usize| {
+            let mut slot =
+                arena_slots[at].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.copy_from_slice(unique_arenas[at]);
+        };
+        spread(unique_arenas.len(), &copy_arena)?;
+        drop(arena_slots);
+
+        let mut out_views = vec![StringView::empty(); rows];
+        let mut views_rest: &mut [StringView] = &mut out_views;
+        let mut view_slots = Vec::with_capacity(inputs.len());
+        for &(views, _) in &inputs {
+            let (head, tail) = views_rest.split_at_mut(views.len());
+            view_slots.push(Mutex::new(head));
+            views_rest = tail;
+        }
+        let shift_views = |at: usize| {
+            let (views, _) = inputs[at];
+            let base = arena_bases[piece_arena_id[at]] as u64;
+            let mut slot = view_slots[at].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (dst, &view) in slot.iter_mut().zip(views) {
+                *dst = view.shifted(base);
+            }
+        };
+        spread(inputs.len(), &shift_views)?;
+        drop(view_slots);
+
+        let validity = run_of(pieces, rows);
+        let page = Vector::string_views(ty.clone(), out_views, Arc::new(Buffer::from(out_arena)))?;
+        return Ok(Some(page.with_validity(validity)));
+    }
+
+    // Sparse arenas: compact only the live indirect string bytes of each piece in parallel.
+    let mut piece_bases = Vec::with_capacity(inputs.len());
+    let mut off = 0usize;
+    for &live in &piece_live_bytes {
+        piece_bases.push(off);
+        off += live;
+    }
+    let mut out_arena = vec![0u8; total_live_bytes];
+    let mut out_views = vec![StringView::empty(); rows];
+    let mut arena_rest: &mut [u8] = &mut out_arena;
+    let mut views_rest: &mut [StringView] = &mut out_views;
+    let mut slots = Vec::with_capacity(inputs.len());
+    for (at, &(views, _)) in inputs.iter().enumerate() {
+        let (a_head, a_tail) = arena_rest.split_at_mut(piece_live_bytes[at]);
+        let (v_head, v_tail) = views_rest.split_at_mut(views.len());
+        slots.push(Mutex::new((a_head, v_head)));
+        arena_rest = a_tail;
+        views_rest = v_tail;
+    }
+    let compact_piece = |at: usize| {
+        let (views, src_arena) = inputs[at];
+        let base = piece_bases[at] as u64;
+        let mut slot = slots[at].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (into_arena, into_views) = &mut *slot;
+        let mut cursor = 0usize;
+        for (dst, &view) in into_views.iter_mut().zip(views) {
+            if view.is_inline() {
+                *dst = view;
+            } else if let Some(bytes) = view.bytes_in(src_arena) {
+                let end = cursor + bytes.len();
+                if end <= into_arena.len() {
+                    into_arena[cursor..end].copy_from_slice(bytes);
+                    *dst = StringView::over(bytes, base + cursor as u64);
+                    cursor = end;
+                } else {
+                    *dst = StringView::empty();
+                }
+            } else {
+                *dst = StringView::empty();
+            }
+        }
+    };
+    spread(inputs.len(), &compact_piece)?;
+    drop(slots);
+
+    let validity = run_of(pieces, rows);
+    let page = Vector::string_views(ty.clone(), out_views, Arc::new(Buffer::from(out_arena)))?;
+    Ok(Some(page.with_validity(validity)))
 }
 
 /// String pieces that each own an arena, laid into one page with a piece per task.
@@ -1369,6 +1781,92 @@ fn picked_codes(sources: &[&Vector], picks: &[(u32, u32)]) -> Result<Option<Vect
     } else {
         vector.with_validity(Validity::from_run(&live))
     }))
+}
+
+/// Allocates a `Vec<T>` of length `len` without single-threaded pre-zeroing and splits it into
+/// disjoint `&mut [MaybeUninit<T>]` partitions for parallel initialization by `dispatch`.
+///
+/// Soundness is enforced at runtime: `dispatch` receives a `written` counter that must be
+/// incremented only after initializing the corresponding slice via [`zero_uninit_slice`] or
+/// [`fill_uninit_slice`]; if `written != len` after `dispatch` returns, this returns an error
+/// without exposing uninitialized memory.
+///
+/// # Errors
+///
+/// Returns an internal error if `chunk_lens` do not sum to `len`, if `dispatch` fails, or if
+/// fewer than `len` elements were recorded as initialized.
+#[allow(unsafe_code)]
+pub fn build_par_vec<T: Copy + Send>(
+    len: usize,
+    chunk_lens: &[usize],
+    dispatch: impl FnOnce(&[Mutex<&mut [MaybeUninit<T>]>], &AtomicUsize) -> Result<()>,
+) -> Result<Vec<T>> {
+    let total: usize = chunk_lens.iter().sum();
+    if total != len {
+        return Err(Error::internal("parallel vector partition sizes do not sum to length"));
+    }
+    let mut buf: Vec<T> = Vec::with_capacity(len);
+    let written = AtomicUsize::new(0);
+    {
+        let spare = &mut buf.spare_capacity_mut()[..len];
+        let mut shares: Vec<Mutex<&mut [MaybeUninit<T>]>> = Vec::with_capacity(chunk_lens.len());
+        let mut rest = spare;
+        for &take in chunk_lens {
+            let (mine, after) = rest.split_at_mut(take);
+            shares.push(Mutex::new(mine));
+            rest = after;
+        }
+        dispatch(&shares, &written)?;
+    }
+    if written.load(Ordering::Acquire) != len {
+        return Err(Error::internal("parallel vector initialization did not cover all elements"));
+    }
+    // SAFETY: every partition slice is disjoint, sums to `len`, and `written == len` confirms all
+    // `len` elements were initialized before releasing `buf`.
+    unsafe {
+        buf.set_len(len);
+    }
+    Ok(buf)
+}
+
+/// Zero-initializes `dst` in place and returns it as `&mut [T]`, recording the initialized length.
+#[allow(unsafe_code)]
+pub fn zero_uninit_slice<'a, T: Copy + Default>(
+    dst: &'a mut [MaybeUninit<T>],
+    written: &AtomicUsize,
+) -> &'a mut [T] {
+    dst.fill(MaybeUninit::new(T::default()));
+    written.fetch_add(dst.len(), Ordering::Release);
+    // SAFETY: every element of `dst` was just initialized with `T::default()`.
+    unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<T>(), dst.len()) }
+}
+
+/// Initializes every element of `dst` from `iter` in place, recording the initialized length.
+pub fn fill_uninit_slice<T: Copy>(
+    dst: &mut [MaybeUninit<T>],
+    mut value_at: impl FnMut(usize) -> T,
+    written: &AtomicUsize,
+) {
+    for (i, slot) in dst.iter_mut().enumerate() {
+        slot.write(value_at(i));
+    }
+    written.fetch_add(dst.len(), Ordering::Release);
+}
+
+/// Allocates a zero-initialized `Vec<AtomicU32>` of length `len` using `vec![0u32; len]`,
+/// avoiding single-threaded element-by-element initialization when every live slot will be written.
+#[allow(unsafe_code)]
+#[must_use]
+pub fn atomic_u32_zeroed(len: usize) -> Vec<std::sync::atomic::AtomicU32> {
+    use std::sync::atomic::AtomicU32;
+    const {
+        assert!(size_of::<AtomicU32>() == size_of::<u32>());
+        assert!(align_of::<AtomicU32>() == align_of::<u32>());
+    }
+    let mut raw = std::mem::ManuallyDrop::new(vec![0_u32; len]);
+    // SAFETY: `AtomicU32` has the exact same layout as `u32` (`#[repr(transparent)]` over
+    // `UnsafeCell<u32>`), all-zero is a valid `AtomicU32(0)`, and `raw` will not be dropped.
+    unsafe { Vec::from_raw_parts(raw.as_mut_ptr().cast::<AtomicU32>(), raw.len(), raw.capacity()) }
 }
 
 #[cfg(test)]

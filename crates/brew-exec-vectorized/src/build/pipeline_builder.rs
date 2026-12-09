@@ -317,6 +317,7 @@ impl<'a> Building<'a, '_> {
                         )?,
                         tf_op.columns,
                         tf_op.row,
+                        tf_op.keep_input,
                     )?
                     .in_session(self.builder.session);
                     let schema = fetch.schema().clone();
@@ -1140,7 +1141,16 @@ impl<'a> Building<'a, '_> {
                     kind.keyword()
                 )));
             };
-            let mark = mark.in_session(self.session);
+            let mark = mark.in_session(self.session).with_sideways(Arc::clone(&sideways));
+            let mark = match brew_logical_planner::optimizer::eliminate::read_above(
+                plan, reference, parent,
+            ) {
+                Some(read) => {
+                    let flags = held_schema.bindings().iter().map(|at| read.contains(at)).collect();
+                    mark.read_above(flags)
+                }
+                None => mark,
+            };
             arm(mark.sideways());
             let schema = mark.schema().clone();
             let counters = self.watch(reference, id, pipeline, "Mark", None);
@@ -1172,7 +1182,7 @@ impl<'a> Building<'a, '_> {
         if let Some(probe) =
             Probe::new(plan, &left.schema, &side, kind, conditions, self.cancel, memory)
         {
-            let probe = probe.in_session(self.session);
+            let probe = probe.in_session(self.session).with_sideways(Arc::clone(&sideways));
             arm(probe.sideways());
             let narrowing = probe
                 .driving_columns()

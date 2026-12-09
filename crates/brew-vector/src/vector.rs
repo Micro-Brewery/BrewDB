@@ -5229,6 +5229,76 @@ impl Packed<'_> {
         kept
     }
 
+    /// Tests the 64 rows of each word of `words` against a dense bitmap `bits`: row `r` passes
+    /// when `code(r).wrapping_add(shift) < range` and that bit is set in `bits`.
+    ///
+    /// With `fresh` each word is replaced; otherwise each word is narrowed (`&=`) and empty words
+    /// are skipped. Caller must guarantee `64 * words.len()` rows exist in `self` and `bits` holds
+    /// a zero sentinel at bit `range`.
+    #[must_use]
+    pub fn in_bitmap_words(
+        &self,
+        words: &mut [u64],
+        fresh: bool,
+        bits: &[u64],
+        shift: u64,
+        range: u64,
+    ) -> usize {
+        #[cfg_attr(not(all(target_arch = "x86_64", target_feature = "avx2")), allow(unused_mut))]
+        let mut done = 0;
+        let mut kept = 0;
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            let width = self.width as usize;
+            #[expect(clippy::cast_possible_wrap, reason = "the shift is a wrapped difference")]
+            let fits = (u32::try_from(range), i32::try_from(shift as i64));
+            if self.offset.is_multiple_of(64)
+                && (1..=crate::lanes::LANE_WIDTH_MAX).contains(&width)
+                && let (Ok(top), Ok(by)) = fits
+                && top < 1 << 31
+                && (top as usize) < bits.len() * 64
+                && (bits[(top as usize) / 64] >> ((top as usize) % 64)) & 1 == 0
+                && by.unsigned_abs() < 1 << 30
+            {
+                let start = self.offset / 64 * width * size_of::<u64>();
+                let bytes = crate::lanes::bytes_of(self.words).get(start..).unwrap_or_default();
+                done = bytes
+                    .len()
+                    .checked_sub(crate::lanes::readable(width))
+                    .map_or(0, |room| room / (8 * width) + 1)
+                    .min(words.len());
+                if done > 0 {
+                    kept = crate::lanes::in_bitmap_words(
+                        bytes,
+                        width,
+                        bits,
+                        by,
+                        top,
+                        &mut words[..done],
+                        fresh,
+                    );
+                }
+            }
+        }
+        let mut codes = [0_u64; 64];
+        for (block, word) in words.iter_mut().enumerate().skip(done) {
+            if !fresh && *word == 0 {
+                continue;
+            }
+            self.unpack(64 * block, &mut codes);
+            let mut found = 0_u64;
+            for (bit, &code) in codes.iter().enumerate() {
+                let off = code.wrapping_add(shift);
+                if off < range && (bits[(off >> 6) as usize] >> (off & 63)) & 1 == 1 {
+                    found |= 1_u64 << bit;
+                }
+            }
+            *word = if fresh { found } else { *word & found };
+            kept += word.count_ones() as usize;
+        }
+        kept
+    }
+
     /// Keeps of `rows` the ones whose code plus `shift`, wrapping and then taken no higher than
     /// `range`, is a set bit of `bits`, moved down in place and still in order.
     ///

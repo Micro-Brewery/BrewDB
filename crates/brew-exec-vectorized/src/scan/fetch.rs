@@ -64,6 +64,7 @@ pub(crate) struct TableFetch<'a> {
     columns: Vec<usize>,
     types: Vec<LogicalType>,
     row: Prepared,
+    keep_input: bool,
     schema: Schema,
 }
 
@@ -82,6 +83,7 @@ impl<'a> TableFetch<'a> {
         table: &'a dyn TableStorage,
         columns: Slice,
         row: ExprRef,
+        keep_input: bool,
     ) -> Result<Self> {
         let fields = plan.field_list(columns).to_vec();
         let positions = fields
@@ -99,12 +101,15 @@ impl<'a> TableFetch<'a> {
         let rows = crate::cask_rows(table)
             .ok_or_else(|| Error::not_implemented("TableFetch requires CaskTable storage"))?;
         let types = fields.iter().map(|field| field.ty.clone()).collect();
+        let fetched = Schema::numbered(fields, index);
+        let schema = if keep_input { Schema::concat(input, &fetched) } else { fetched };
         Ok(Self {
             rows,
             columns: positions,
             types,
             row: Prepared::one(plan, row, input)?,
-            schema: Schema::numbered(fields, index),
+            keep_input,
+            schema,
         })
     }
 
@@ -149,7 +154,15 @@ impl Stream for TableFetch<'_> {
             taken[at] = u32::try_from(rows.len() - 1).unwrap_or(u32::MAX);
         }
         let fetched = self.rows.rows_at(&self.types, &self.columns, &rows)?;
-        let mut columns = Vec::with_capacity(fetched.width());
+        let mut columns = if self.keep_input {
+            let mut prev = Vec::with_capacity(chunk.width() + fetched.width());
+            for at in 0..chunk.width() {
+                prev.push(chunk.column(at)?.clone());
+            }
+            prev
+        } else {
+            Vec::with_capacity(fetched.width())
+        };
         for at in 0..fetched.width() {
             columns.push(fetched.column(at)?.gather(&taken)?);
         }

@@ -51,7 +51,7 @@ use crate::plan as logical;
 use std::collections::VecDeque;
 
 use brew_common::Result;
-use crate::plan::{BuildSide, ColumnExpr, JoinKind, NodeRef, Plan, Slice};
+use crate::plan::{BuildSide, ColumnExpr, CompareExpr, CompareOp, JoinKind, NodeRef, Plan, Slice};
 
 use crate::optimizer::estimate::{self, Facts};
 use crate::optimizer::pass::{Context, Pass, top_down};
@@ -379,15 +379,76 @@ fn expands(plan: &Plan, side: NodeRef, other: NodeRef, under: Under, stats: &Fac
     let Under::Join(conditions, _) = under else {
         return true;
     };
-    if plan.expr_list(conditions).is_empty() {
+    let conds = plan.expr_list(conditions);
+    if conds.is_empty() {
         return true;
     }
-    let (Some(side), Some(other)) =
+    let (Some(side_rows), Some(other_rows)) =
         (estimate::rows(plan, side, stats), estimate::rows(plan, other, stats))
     else {
         return false;
     };
-    other >= side
+    if other_rows >= side_rows {
+        return true;
+    }
+    // An unfiltered base table joined on a unique key (e.g. a dimension table like `customer`
+    // joined to `orders` on `c_custkey = o_custkey`) does not cut down `side`, so pushing a
+    // semi/anti join below it avoids building/probing the unfiltered dimension before filtering.
+    unfiltered_unique_parent(plan, other, other_rows, conds, stats)
+}
+
+/// Whether `other` is an unfiltered base table scan (optionally under projections) joined on a
+/// column whose stated distinct count covers its rows.
+fn unfiltered_unique_parent(
+    plan: &Plan,
+    mut other: NodeRef,
+    other_rows: u64,
+    conditions: &[crate::plan::ExprRef],
+    stats: &Facts,
+) -> bool {
+    if other_rows == 0 {
+        return false;
+    }
+    let other_tables = produced(plan, other);
+    for _ in 0..8 {
+        if plan.node(other).downcast_ref::<logical::Get>().is_some() {
+            break;
+        }
+        if let Some(project) = plan.node(other).downcast_ref::<logical::Project>() {
+            other = project.input;
+        } else {
+            return false;
+        }
+    }
+    if plan.node(other).downcast_ref::<logical::Get>().is_none() {
+        return false;
+    }
+    conditions.iter().any(|&cond| {
+        let Some(&CompareExpr { op: CompareOp::Equal, left, right }) =
+            plan.expr_as::<CompareExpr>(cond)
+        else {
+            return false;
+        };
+        let (Some(l), Some(r)) =
+            (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ColumnExpr>(right))
+        else {
+            return false;
+        };
+        let other_col = if other_tables.contains(l.binding.table)
+            && !other_tables.contains(r.binding.table)
+        {
+            l.binding
+        } else if other_tables.contains(r.binding.table)
+            && !other_tables.contains(l.binding.table)
+        {
+            r.binding
+        } else {
+            return false;
+        };
+        estimate::stated(plan, other_col, stats)
+            .value()
+            .is_some_and(|distinct| distinct.saturating_mul(10) >= other_rows.saturating_mul(9))
+    })
 }
 
 /// Whether `side` and the gathered side between them produce everything the conditions read.

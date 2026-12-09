@@ -132,19 +132,22 @@ fn densify(plan: &mut Plan, stats: &Facts) {
         // One column and one only, for the reason in the module doc.
         let &[key] = plan.expr_list(groups) else { continue };
         let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(key) else { continue };
-        let wide_sum = match plan.expr_list(aggregates) {
+        let wide_shared = match plan.expr_list(aggregates) {
             &[call] => match plan.expr_as::<AggregateExpr>(call) {
                 Some(&AggregateExpr { name, args, distinct: false, filter: None }) => {
-                    plan.string(name) == "sum"
+                    let is_sum = plan.string(name) == "sum"
                         && plan.expr_type(call).physical() == PhysicalType::Int128
                         && matches!(plan.expr_list(args), &[argument] if matches!(plan.expr_type(argument).physical(),
-                            PhysicalType::Int8 | PhysicalType::Int16 | PhysicalType::Int32 | PhysicalType::Int64))
+                            PhysicalType::Int8 | PhysicalType::Int16 | PhysicalType::Int32 | PhysicalType::Int64));
+                    let is_count_star =
+                        plan.string(name) == "count_star" && plan.expr_list(args).is_empty();
+                    is_sum || is_count_star
                 }
                 _ => false,
             },
             _ => false,
         };
-        let Some((low, values, holes)) = range(plan, binding, stats, wide_sum) else { continue };
+        let Some((low, values, holes)) = range(plan, binding, stats, wide_shared) else { continue };
         let rows = estimate::rows(plan, input, stats);
         let sparse = holes || rows.is_some_and(|rows| values > rows.saturating_mul(SPARSEST));
         // A sparse range is still the window the operator's own map would grow to, a chunk at a

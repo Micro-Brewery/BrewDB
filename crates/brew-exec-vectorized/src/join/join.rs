@@ -969,6 +969,9 @@ pub(crate) struct Probe<'a> {
     ///
     /// See [`Probe::settled_by`].
     settling: Option<Arc<Sideways<'a>>>,
+    /// This join's own runtime filter, retained so an ordered build can reuse its exact `Domain`
+    /// bitmap in `Ranked` without re-scanning the key column.
+    own_sideways: Option<Arc<Sideways<'a>>>,
     /// Whether the driving rows are known to match, decided once the table is built.
     settled: OnceLock<bool>,
     /// Which of the gathered side's columns something above reads, empty for all of them.
@@ -1349,6 +1352,7 @@ impl<'a> Probe<'a> {
             counters: None,
             narrowing: Vec::new(),
             settling: None,
+            own_sideways: None,
             settled: OnceLock::new(),
             read: Vec::new(),
         })
@@ -1367,6 +1371,12 @@ impl<'a> Probe<'a> {
     #[must_use]
     pub(crate) fn settled_by(mut self, sideways: Arc<Sideways<'a>>) -> Self {
         self.settling = Some(sideways);
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_sideways(mut self, sideways: Arc<Sideways<'a>>) -> Self {
+        self.own_sideways = Some(sideways);
         self
     }
 
@@ -1518,12 +1528,26 @@ impl<'a> Probe<'a> {
         &self,
         keying: Keying<'_>,
         mut chunks: Vec<Chunk>,
+        prove_if_sorted: bool,
         threads: &Lease<'_>,
-    ) -> Result<Vec<Chunk>> {
-        let ([_], [false]) = (keying.exprs, keying.nulls) else { return Ok(chunks) };
-        let Some(column) = self.integer_key(keying, 0) else { return Ok(chunks) };
-        if chunks.len() < 2 {
-            return Ok(chunks);
+    ) -> Result<(Vec<Chunk>, Option<usize>)> {
+        let ([_], [false]) = (keying.exprs, keying.nulls) else { return Ok((chunks, None)) };
+        let Some(column) = self.integer_key(keying, 0) else { return Ok((chunks, None)) };
+        if chunks.is_empty() {
+            return Ok((chunks, None));
+        }
+        if chunks.len() == 1 {
+            if !prove_if_sorted {
+                return Ok((chunks, None));
+            }
+            let chunk = &chunks[0];
+            let key = chunk.column(column)?;
+            let mut block = Vec::new();
+            let ascends = !key.validity().has_nulls(chunk.len())
+                && key.signed_block(&mut block)
+                && block.len() >= chunk.len()
+                && block[..chunk.len()].windows(2).all(|pair| pair[0] < pair[1]);
+            return Ok((chunks, ascends.then_some(column)));
         }
         // The first and last key of each chunk, which is enough to say whether the chunks are in
         // order already, as they are on one thread, and then nothing else is read. The direct form
@@ -1533,15 +1557,19 @@ impl<'a> Probe<'a> {
             let key = chunk.column(column)?;
             let at = |row: usize| key.signed_at(row).and_then(|value| i64::try_from(value).ok());
             let (Some(first), Some(last)) = (at(0), at(chunk.len().saturating_sub(1))) else {
-                return Ok(chunks);
+                return Ok((chunks, None));
             };
             ends.push((first, last));
         }
         let mut order: Vec<usize> = (0..chunks.len()).collect();
         order.sort_unstable_by_key(|&index| ends[index].0);
         let apart = order.windows(2).all(|pair| ends[pair[0]].1 < ends[pair[1]].0);
-        if !apart || order.iter().enumerate().all(|(at, &index)| at == index) {
-            return Ok(chunks);
+        if !apart {
+            return Ok((chunks, None));
+        }
+        let already_sorted = order.iter().enumerate().all(|(at, &index)| at == index);
+        if already_sorted && !prove_if_sorted {
+            return Ok((chunks, None));
         }
         // Moving chunks is only safe for keys that are distinct, so every chunk is read whole to
         // prove its keys ascend with no null among them before any of them moves.
@@ -1556,10 +1584,13 @@ impl<'a> Probe<'a> {
         };
         let proven = in_parallel(threads, chunks.len(), threads.degree(), "key order", ascends)?;
         if !proven.into_iter().all(|ascends| ascends) {
-            return Ok(chunks);
+            return Ok((chunks, None));
         }
-        let mut held: Vec<Option<Chunk>> = chunks.drain(..).map(Some).collect();
-        Ok(order.into_iter().filter_map(|index| held[index].take()).collect())
+        if !already_sorted {
+            let mut held: Vec<Option<Chunk>> = chunks.drain(..).map(Some).collect();
+            chunks = order.into_iter().filter_map(|index| held[index].take()).collect();
+        }
+        Ok((chunks, Some(column)))
     }
 
     /// Applies the session semantics to the key expressions.
@@ -1765,23 +1796,84 @@ impl<'a> Probe<'a> {
         // Before the side is laid out rather than inside the table, because a row that
         // cannot match costs its copy into every column and its hash and its deal as well,
         // and on q09 that is nineteen rows of `partsupp` in every twenty.
+        let payload_wanted: Vec<bool> = if self.read.is_empty() {
+            Vec::new()
+        } else {
+            (0..self.right_types.len())
+                .map(|i| {
+                    self.read.get(i).copied().unwrap_or(true)
+                        || self.wanted.get(self.left_width + i).copied().unwrap_or(false)
+                })
+                .collect()
+        };
+        let single_int_key = matches!((keying.exprs, keying.nulls), ([_], [false]))
+            && self.integer_key(keying, 0).is_some();
         let chunks = self.narrowed(keying, chunks, threads)?;
-        let chunks = self.in_key_order(keying, chunks, threads)?;
-        let rows = Build::new(&self.right_types, &chunks, threads)?;
-        charged.grow(rows.footprint())?;
-        // Laid before the table rather than after it, because a key that is a column of
-        // this side is already laid out in `rows` and the table reads it from there.
-        let index = match laid_keys(keying, &rows) {
-            Some(keys) => {
-                // Everything the table reads is in `rows` now, so the chunks go before
-                // the table is built rather than after the join is done.
-                drop(chunks);
-                drop(kept);
-                let index = Lookup::build(&keys, rows.rows(), keying.nulls, threads, &self.cancel)?;
-                charged.grow(index.footprint())?;
-                index
+        let (chunks, ordered_col) =
+            self.in_key_order(keying, chunks, single_int_key, threads)?;
+        let total_rows: usize = chunks.iter().map(Chunk::len).sum();
+        let existing_bitmap = if self.narrowing.is_empty() && single_int_key {
+            self.own_sideways
+                .as_ref()
+                .and_then(|s| s.kept())
+                .map(Domain::shared_bitmap)
+        } else {
+            None
+        };
+        let direct_ordered = match ordered_col {
+            Some(col) => Lookup::build_ordered_from_chunks(
+                &chunks,
+                col,
+                total_rows,
+                existing_bitmap.clone(),
+                threads,
+                &self.cancel,
+            )?,
+            None => None,
+        };
+        let (rows, index) = if let Some(index) = direct_ordered {
+            let rows = Build::new_wanted(&self.right_types, &chunks, &payload_wanted, threads)?;
+            charged.grow(rows.footprint())?;
+            charged.grow(index.footprint())?;
+            drop(chunks);
+            drop(kept);
+            (rows, index)
+        } else {
+            let mut build_wanted = payload_wanted;
+            if !build_wanted.is_empty() {
+                for &expr in keying.exprs {
+                    if let Some(&ColumnExpr { binding }) = keying.plan.expr_as::<ColumnExpr>(expr)
+                        && let Some(col) = keying.schema.position_of(binding)
+                        && let Some(slot) = build_wanted.get_mut(col)
+                    {
+                        *slot = true;
+                    }
+                }
             }
-            None => lookup(keying, &chunks, &self.cancel, threads, &mut charged)?,
+            let rows = Build::new_wanted(&self.right_types, &chunks, &build_wanted, threads)?;
+            charged.grow(rows.footprint())?;
+            // Laid before the table rather than after it, because a key that is a column of
+            // this side is already laid out in `rows` and the table reads it from there.
+            let index = match laid_keys(keying, &rows) {
+                Some(keys) => {
+                    // Everything the table reads is in `rows` now, so the chunks go before
+                    // the table is built rather than after the join is done.
+                    drop(chunks);
+                    drop(kept);
+                    let index = Lookup::build_with_bitmap(
+                        &keys,
+                        rows.rows(),
+                        keying.nulls,
+                        existing_bitmap,
+                        threads,
+                        &self.cancel,
+                    )?;
+                    charged.grow(index.footprint())?;
+                    index
+                }
+                None => lookup(keying, &chunks, &self.cancel, threads, &mut charged)?,
+            };
+            (rows, index)
         };
         if let Some(counters) = &self.counters {
             counters.joining(Joined {
@@ -2203,6 +2295,18 @@ impl<'a> Marking<'a> {
         self
     }
 
+    #[must_use]
+    pub(crate) fn with_sideways(mut self, sideways: Arc<Sideways<'a>>) -> Self {
+        self.probe = self.probe.with_sideways(sideways);
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn read_above(mut self, read: Vec<bool>) -> Self {
+        self.probe = self.probe.read_above(read);
+        self
+    }
+
     /// What this operator produces, which is the gathered side's columns and nothing else.
     ///
     /// The gathered side is the plan's left input here, because that is what turning the join
@@ -2229,11 +2333,15 @@ impl<'a> Marking<'a> {
     /// A reservation that says no is the same as a column that does not read as integers: the
     /// join answers pair by pair, which costs time rather than memory.
     fn extents(&self, built: &Built) -> Option<&Extents> {
+        self.extents_on(built, &Lease::alone())
+    }
+
+    fn extents_on(&self, built: &Built, threads: &Lease<'_>) -> Option<&Extents> {
         let spread = self.spread?;
         self.extents
             .get_or_init(|| {
                 let column = built.rows.column(spread.gathered)?;
-                let extents = Extents::new(built.index.slot_count(), column)?;
+                let extents = Extents::new_on(built.index.slot_count(), column, threads)?;
                 let mut held = self.held.lock().ok()?;
                 held.grow(extents.footprint()).ok()?;
                 Some(extents)
@@ -2263,7 +2371,8 @@ impl Sink for Marking<'_> {
     /// argument in this operator's documentation, but one thread building it while the rest of the
     /// lease sleeps on a lock is the same shape of waste whatever its size.
     fn prepare(&self, threads: &Lease<'_>) -> Result<()> {
-        self.probe.built_with(threads)?;
+        let built = self.probe.built_with(threads)?;
+        let _ = self.extents_on(&built, threads);
         Ok(())
     }
 
@@ -2352,6 +2461,10 @@ impl Sink for Marking<'_> {
         Ok(())
     }
 
+    fn finalize_degree(&self, ceiling: usize) -> usize {
+        ceiling
+    }
+
     /// The gathered rows the bits chose, in the order the gathered side holds them.
     ///
     /// A chunk at a time and gathered at positions, which is [`Build::gather`] doing exactly what
@@ -2359,37 +2472,74 @@ impl Sink for Marking<'_> {
     /// the promise [`Sink::parallel`] asks for.
     fn finalize(&self, threads: &Lease<'_>) -> Result<()> {
         let built = self.probe.built_with(threads)?;
+        let rows = built.rows.rows();
         let mut marked = std::mem::take(&mut *self.marked.lock().map_err(poisoned)?);
         if let (Some(spread), Some(Some(extents))) = (self.spread, self.extents.get()) {
-            marked.resize(built.rows.rows().div_ceil(u64::BITS as usize), 0);
-            extents.mark(spread, &built.index, &mut marked);
+            marked.resize(rows.div_ceil(u64::BITS as usize), 0);
+            extents.mark(spread, &built.index, &mut marked, threads)?;
         }
         // A semi join keeps the rows something matched and an anti join keeps the rest. That one
         // comparison is the whole difference between the two kinds here.
         let wanted = self.probe.kind == JoinKind::Semi;
-        let mut chunks = Vec::new();
-        let mut at: Vec<u32> = Vec::with_capacity(VECTOR_SIZE);
-        let mut charged = self.held.lock().map_err(poisoned)?;
-        for row in 0..built.rows.rows() {
-            let bit = marked
-                .get(row / u64::BITS as usize)
-                .is_some_and(|word| word >> (row % u64::BITS as usize) & 1 == 1);
-            if bit != wanted {
-                continue;
+        if rows == 0 {
+            return self.out.fill(Vec::new());
+        }
+        let words = rows.div_ceil(u64::BITS as usize);
+        let extract = |word_start: usize, word_end: usize| -> Result<(Vec<Chunk>, u64)> {
+            let mut local_chunks = Vec::new();
+            let mut at: Vec<u32> = Vec::with_capacity(VECTOR_SIZE);
+            let mut bytes = 0u64;
+            for w in word_start..word_end {
+                let mut word = marked.get(w).copied().unwrap_or(0);
+                if !wanted {
+                    word = !word;
+                }
+                let base = w * u64::BITS as usize;
+                let valid = (rows - base).min(u64::BITS as usize);
+                if valid < u64::BITS as usize {
+                    word &= (1_u64 << valid) - 1;
+                }
+                while word != 0 {
+                    let row = base + word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    at.push(u32::try_from(row).map_err(|_| unaddressable())?);
+                    if at.len() == VECTOR_SIZE {
+                        let chunk = built.rows.chunk(&at)?;
+                        bytes = bytes.saturating_add(chunk.footprint() as u64);
+                        local_chunks.push(chunk);
+                        at.clear();
+                    }
+                }
             }
-            at.push(u32::try_from(row).map_err(|_| unaddressable())?);
-            if at.len() == VECTOR_SIZE {
+            if !at.is_empty() {
                 let chunk = built.rows.chunk(&at)?;
-                charged.grow(chunk.footprint() as u64)?;
-                chunks.push(chunk);
-                at.clear();
+                bytes = bytes.saturating_add(chunk.footprint() as u64);
+                local_chunks.push(chunk);
             }
-        }
-        if !at.is_empty() {
-            let chunk = built.rows.chunk(&at)?;
-            charged.grow(chunk.footprint() as u64)?;
-            chunks.push(chunk);
-        }
+            Ok((local_chunks, bytes))
+        };
+        let mut charged = self.held.lock().map_err(poisoned)?;
+        let chunks = if threads.degree() <= 1 || words < 256 {
+            let (chunks, bytes) = extract(0, words)?;
+            charged.grow(bytes)?;
+            chunks
+        } else {
+            let step = words.div_ceil(threads.degree().min(words.div_ceil(64)));
+            let tasks = words.div_ceil(step);
+            let parts = in_parallel(threads, tasks, tasks, "marking finalize", |slice| {
+                let start = slice * step;
+                let end = (start + step).min(words);
+                extract(start, end)
+            })?;
+            let mut total_bytes = 0u64;
+            let mut chunks = Vec::new();
+            for (part_chunks, bytes) in parts {
+                total_bytes = total_bytes.saturating_add(bytes);
+                chunks.extend(part_chunks);
+            }
+            charged.grow(total_bytes)?;
+            chunks
+        };
         self.out.fill(chunks)
     }
 }

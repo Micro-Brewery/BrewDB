@@ -38,9 +38,15 @@ pub(super) fn plan_table_fetch(
     inputs: &[usize],
     operators: &[Operator],
 ) -> Result<Arc<dyn PhysicalOperator>> {
-    let logical::TableFetch { index, catalog, schema, table, columns, row, .. } = *op;
+    let logical::TableFetch { index, catalog, schema, table, columns, row, keep_input, .. } = *op;
     let input = *inputs.first().ok_or_else(|| Error::internal("table_fetch missing input"))?;
     let fields = plan.field_list(columns).to_vec();
+    let fetched = Schema::numbered(fields, index);
+    let output = if keep_input {
+        Schema::concat(operators[input].node.schema(), &fetched)
+    } else {
+        fetched
+    };
     Ok(Arc::new(TableFetch {
         input,
         index,
@@ -49,8 +55,9 @@ pub(super) fn plan_table_fetch(
         table,
         columns,
         row,
+        keep_input,
         exprs: vec![row],
-        output: Schema::numbered(fields, index),
+        output,
         provided: operators[input].node.properties(),
     }))
 }

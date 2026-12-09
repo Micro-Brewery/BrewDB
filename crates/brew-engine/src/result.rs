@@ -231,6 +231,77 @@ impl QueryResult {
         self.value_text(&self.value_at(row, column))
     }
 
+    /// Appends the formatted text of cell `(row, column)` from `chunk` into `out`, avoiding
+    /// intermediate `Value` boxing and per-cell `String` allocations for common flat/view/coded
+    /// string and integer columns.
+    pub fn write_cell_into(
+        &self,
+        chunk: &Chunk,
+        row: usize,
+        column: usize,
+        nullvalue: &str,
+        out: &mut String,
+    ) {
+        use std::fmt::Write as _;
+        let Ok(vec) = chunk.column(column) else {
+            out.push_str(nullvalue);
+            return;
+        };
+        if !vec.none_null() && vec.is_null_at(row) {
+            out.push_str(nullvalue);
+            return;
+        }
+        match vec.logical_type() {
+            LogicalType::Varchar => {
+                if let Some(s) = vec.text_at(row) {
+                    out.push_str(s);
+                    return;
+                }
+            }
+            LogicalType::TinyInt => {
+                if let Some(brew_vector::Data::Int8(vals)) = vec.data()
+                    && vec.form() == brew_vector::Form::Flat
+                    && let Some(&v) = vals.as_slice().get(row)
+                {
+                    let _ = write!(out, "{v}");
+                    return;
+                }
+            }
+            LogicalType::SmallInt => {
+                if let Some(brew_vector::Data::Int16(vals)) = vec.data()
+                    && vec.form() == brew_vector::Form::Flat
+                    && let Some(&v) = vals.as_slice().get(row)
+                {
+                    let _ = write!(out, "{v}");
+                    return;
+                }
+            }
+            LogicalType::Integer => {
+                if let Some(brew_vector::Data::Int32(vals)) = vec.data()
+                    && vec.form() == brew_vector::Form::Flat
+                    && let Some(&v) = vals.as_slice().get(row)
+                {
+                    let _ = write!(out, "{v}");
+                    return;
+                }
+            }
+            LogicalType::BigInt => {
+                if let Some(brew_vector::Data::Int64(vals)) = vec.data()
+                    && vec.form() == brew_vector::Form::Flat
+                    && let Some(&v) = vals.as_slice().get(row)
+                {
+                    let _ = write!(out, "{v}");
+                    return;
+                }
+            }
+            _ => {}
+        }
+        match vec.value_at(row) {
+            Value::Null => out.push_str(nullvalue),
+            other => out.push_str(&self.value_text(&other)),
+        }
+    }
+
     /// A result of no columns and no rows, which is what a statement that writes hands back.
     ///
     /// Distinct from a query that produced no rows only by its width. `RETURNING` is the shape that
