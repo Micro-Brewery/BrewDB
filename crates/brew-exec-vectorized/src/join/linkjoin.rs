@@ -49,7 +49,7 @@
 //!
 //! The link is taken from the file only when the file is the whole table and the generation stamp
 //! on the section matches the parent it was built against. [`brew_catalog::Rows::stored`] is the
-//! first of those and [`brew_storage_native::graph::stored_link`] is the second.
+//! first of those and [`brew_storage_cask::graph::stored_link`] is the second.
 //!
 //! And every row id this operator writes is checked against the length of the table it points
 //! into, by [`Parent::place`], on every chunk. That check is the only thing between a link built

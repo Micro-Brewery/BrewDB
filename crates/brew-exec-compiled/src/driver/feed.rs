@@ -29,10 +29,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use brew_common::{Cancel, Error, ErrorCode, LogicalType, Result};
-use crate::driver::host::{ScanHandoff, TopCutoff};
+use brew_physical_planner::{NodeRef, ScanHandoff, TopCutoff};
 use brew_pipeline::legacy::Sink;
 use brew_pipeline::{Lease, Morsel as Cut, Progress};
-use brew_physical_planner::NodeRef;
 use crate::codegen::{AccOp, Body, Grouping, Out};
 use crate::ir::status::{Kind, Status};
 use crate::ir::{ErrorKind, Module};

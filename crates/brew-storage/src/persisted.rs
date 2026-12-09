@@ -1,6 +1,6 @@
 //! Storage-agnostic contracts and metadata transfer types for persisted columnar tables.
 //!
-//! Living in `brew-storage` (Rank 3) allows `brew-catalog` (Rank 4) and `brew-storage-native`
+//! Living in `brew-storage` (Rank 3) allows `brew-catalog` (Rank 4) and `brew-storage-cask`
 //! (Rank 4) to remain equal sibling crates with zero dependency on each other, while preserving
 //! zero-overhead native fast paths (zone-map pruning, frequency synopses, sealed key runs, and
 //! sparse row reads) across the catalog seam.
@@ -23,6 +23,8 @@ use brew_vector::{Chunk, Vector};
 
 use crate::engine::TableStorage;
 use crate::graph_model::{self, Adjacency, Degrees, Edge, KeyMap, Link, Rids, Span};
+use crate::key_set::KeySpec;
+use crate::rows::Rows;
 use crate::zone::{Probe, Range};
 
 /// Section kind tag for sealed key-index runs (`BREWKI1\0`).
@@ -358,7 +360,7 @@ pub struct StoredPart {
 
 /// Storage-agnostic persisted columnar table contract consumed by `brew-catalog`.
 ///
-/// Implemented by `brew-storage-native::Reader` (and any future persisted columnar storage format).
+/// Implemented by `brew-storage-cask::Reader` (and any future persisted columnar storage format).
 pub trait PersistedTable: Any + Debug + Send + Sync {
     /// Upcasts to [`Any`] for zero-cost backend downcasting in higher layers (`brew-exec`, `brew-engine`).
     fn as_any(&self) -> &dyn Any;
@@ -726,7 +728,7 @@ pub trait PersistedTable: Any + Debug + Send + Sync {
 }
 
 impl dyn PersistedTable {
-    /// Downcasts to a concrete persisted backend (such as `brew_storage_native::Reader`).
+    /// Downcasts to a concrete persisted backend (such as `brew_storage_cask::Reader`).
     #[must_use]
     pub fn downcast_ref<T: PersistedTable>(&self) -> Option<&T> {
         self.as_any().downcast_ref::<T>()
@@ -911,7 +913,7 @@ pub trait PendingTextSketches: Debug + Send {
 
 /// Storage-agnostic database-file persistence backend contract.
 ///
-/// Implemented by concrete storage engines (such as `brew-storage-native`) and registered once at
+/// Implemented by concrete storage engines (such as `brew-storage-cask`) and registered once at
 /// composition time so `brew-engine` orchestrates recovery, checkpoints, maintenance, and loads
 /// strictly through `brew-storage` abstractions.
 pub trait PersistedDatabaseStore: Debug + Send + Sync {
@@ -1058,6 +1060,49 @@ pub trait PersistedDatabaseStore: Debug + Send + Sync {
     /// # Errors
     /// Returns an error if initializing the writer or scratch file fails.
     fn open_stream_writer(&self, spec: StreamWriteSpec) -> Result<Arc<dyn PersistedStreamWriter>>;
+
+    /// Creates a new empty in-memory row table storage.
+    ///
+    /// # Errors
+    /// Returns an error if the column schema contains duplicate column names.
+    fn create_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+        columns: Vec<Field>,
+    ) -> Result<Arc<dyn TableStorage>>;
+
+    /// Creates a row table storage initialized with the given [`Rows`].
+    ///
+    /// # Errors
+    /// Returns an error if the column schema contains duplicate column names.
+    fn table_from_rows(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+        columns: Vec<Field>,
+        rows: Rows,
+    ) -> Result<Arc<dyn TableStorage>>;
+
+    /// Opens a row table storage backed by a committed [`PersistedTable`] snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if the schema has duplicate columns or the persisted overlay cannot be
+    /// initialized.
+    #[allow(clippy::too_many_arguments)]
+    fn open_persisted_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+        reader: Arc<dyn PersistedTable>,
+        clustering: Option<Clustering>,
+        guards: Vec<KeySpec>,
+        non_unique_indexes: Vec<Vec<usize>>,
+        revision: u64,
+    ) -> Result<Arc<dyn TableStorage>>;
 }
 
 static DEFAULT_PERSISTED_STORE: OnceLock<Arc<dyn PersistedDatabaseStore>> = OnceLock::new();

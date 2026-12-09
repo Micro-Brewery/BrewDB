@@ -11,20 +11,20 @@
 //! rule, and a test that went through them would fail here when they changed. The SQL level tests
 //! live in the `brew` crate, which is where a query is a string.
 
-use brew_catalog::{Catalog, QualifiedName};
+use brew_catalog::QualifiedName;
 use brew_common::{Cancel, Field, LogicalType, Memory, Value};
 use brew_pipeline::Pool;
 use brew_logical_planner::Plan;
 use brew_common::seam::Settings;
 use brew_vector::VECTOR_SIZE;
 
-use crate::build::TestCatalog;
+use crate::build::{TestCatalog, TestStore};
 use crate::{build, build_with};
 
 /// `t` has a repeated value, a null and rows that are not in order, because the interesting cases
 /// in grouping, distinct and sorting are all about one of those three.
-fn catalog() -> Catalog {
-    let mut catalog = Catalog::new();
+fn catalog() -> TestStore {
+    let mut catalog = TestStore::new();
     let t = QualifiedName::new("memory", "main", "t");
     catalog
         .create_table(
@@ -717,7 +717,7 @@ fn a_group_is_charged_for_the_room_it_takes_and_not_only_for_what_it_holds() {
     // redo and it does not depend on the values: every group takes a slot in the table and a slot
     // per aggregate call beside it, whatever is in it.
     const GROUPS: i32 = 4096;
-    let mut catalog = Catalog::new();
+    let mut catalog = TestStore::new();
     let wide = QualifiedName::new("memory", "main", "wide");
     catalog
         .create_table(wide.clone(), vec![Field::new("x", LogicalType::Integer)])
@@ -785,8 +785,8 @@ fn a_budget_too_small_for_the_rows_stops_the_operator_that_buffers_them() {
 /// The string is there so that a spilled key has a buffer in it. A key of nothing but fixed width
 /// values is written and read back without the allocator being asked anything, and the path worth
 /// testing is the one where it is.
-fn crowd(groups: i32) -> Catalog {
-    let mut catalog = Catalog::new();
+fn crowd(groups: i32) -> TestStore {
+    let mut catalog = TestStore::new();
     let name = QualifiedName::new("memory", "main", "crowd");
     catalog
         .create_table(
@@ -814,7 +814,7 @@ fn crowd(groups: i32) -> Catalog {
 /// Sorted by the debug spelling of the row, which is not an order anybody would want to look at and
 /// is the only one available here, because a `Value` is not ordered and the point is to compare two
 /// runs of the same query rather than to read the answer.
-fn under(catalog: &Catalog, text: &str, memory: &Memory) -> Vec<Vec<Value>> {
+fn under(catalog: &TestStore, text: &str, memory: &Memory) -> Vec<Vec<Value>> {
     let plan = Plan::parse(text).expect("a well formed plan");
     plan.validate().expect("the plan holds together");
     let query = build_with(&plan, &TestCatalog(catalog), &Cancel::new(), memory, &Settings::new())
@@ -1108,4 +1108,283 @@ fn physical_empty_projection_preserves_cardinality_and_source_identity() {
     let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("execution");
     assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), 4);
     assert!(chunks.iter().all(|c| c.columns().is_empty()));
+}
+
+mod custom_table_storage {
+    use std::any::Any;
+    use std::sync::Arc;
+
+    use brew_catalog::QualifiedName;
+    use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result, Session, Value};
+    use brew_logical_planner::Plan;
+    use brew_pipeline::Pool;
+    use brew_common::metrics::{Document, Report};
+    use brew_common::seam::Settings;
+    use brew_storage::datasource::{
+        DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
+        SourceStatus, TableStatistics,
+    };
+    use brew_storage::engine::{TableStorage, TableWriter, TxnContext};
+    use brew_vector::{Chunk, Vector};
+
+    use super::rows_of;
+    use crate::build::{TestCatalog, TestStore};
+    use crate::{build, build_measured};
+
+    #[derive(Debug)]
+    struct CustomStats;
+    impl TableStatistics for CustomStats {}
+
+    /// Non-`CaskTable` custom [`TableStorage`] emitting multiple chunks including empty chunks.
+    #[derive(Debug)]
+    struct CustomTableStorage {
+        table_name: String,
+        schema: Vec<Field>,
+        chunks: Vec<Vec<Vec<Value>>>,
+        honor_projection: bool,
+        stats: CustomStats,
+    }
+
+    #[derive(Debug)]
+    struct CustomDataSource {
+        schema: Vec<Field>,
+        columns: Vec<usize>,
+        chunks: Vec<Vec<Vec<Value>>>,
+    }
+
+    #[derive(Debug)]
+    struct CustomCursor {
+        schema: Vec<Field>,
+        columns: Vec<usize>,
+        chunks: Vec<Vec<Vec<Value>>>,
+        pos: usize,
+    }
+
+    impl LocalScanCursor for CustomCursor {
+        fn next_chunk(&mut self, out: &mut Chunk) -> Result<SourceStatus> {
+            let Some(rows) = self.chunks.get(self.pos) else {
+                return Ok(SourceStatus::Finished);
+            };
+            self.pos += 1;
+            if rows.is_empty() {
+                let types: Vec<LogicalType> = self.schema.iter().map(|f| f.ty.clone()).collect();
+                *out = Chunk::empty(&types);
+                return Ok(SourceStatus::HaveMore);
+            }
+            if self.columns.is_empty() {
+                *out = Chunk::with_rows(Vec::new(), rows.len())?;
+                return Ok(SourceStatus::HaveMore);
+            }
+            let mut vectors = Vec::with_capacity(self.columns.len());
+            for (out_idx, &col_idx) in self.columns.iter().enumerate() {
+                let values: Vec<Value> = rows.iter().map(|row| row[col_idx].clone()).collect();
+                vectors.push(Vector::from_values(self.schema[out_idx].ty.clone(), &values)?);
+            }
+            *out = Chunk::with_rows(vectors, rows.len())?;
+            Ok(SourceStatus::HaveMore)
+        }
+    }
+
+    impl DataSource for CustomDataSource {
+        fn name(&self) -> &'static str {
+            "custom_scan"
+        }
+
+        fn schema(&self) -> &[Field] {
+            &self.schema
+        }
+
+        fn prepare(&self, _hints: &ScanHints) -> Result<MorselPlan> {
+            Ok(MorselPlan {
+                morsel_count: Some(self.chunks.len()),
+                estimated_rows: None,
+                max_threads: 1,
+            })
+        }
+
+        fn init_local(&self) -> Result<Box<dyn LocalScanCursor>> {
+            Ok(Box::new(CustomCursor {
+                schema: self.schema.clone(),
+                columns: self.columns.clone(),
+                chunks: self.chunks.clone(),
+                pos: 0,
+            }))
+        }
+    }
+
+    impl TableStorage for CustomTableStorage {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "custom"
+        }
+
+        fn catalog_name(&self) -> &str {
+            "memory"
+        }
+
+        fn schema_name(&self) -> &str {
+            "main"
+        }
+
+        fn table_name(&self) -> &str {
+            &self.table_name
+        }
+
+        fn schema(&self) -> &[Field] {
+            &self.schema
+        }
+
+        fn revision(&self) -> u64 {
+            1
+        }
+
+        fn statistics(&self) -> &dyn TableStatistics {
+            &self.stats
+        }
+
+        fn capabilities(&self) -> ScanCapabilities {
+            ScanCapabilities {
+                projection_pushdown: self.honor_projection,
+                ..ScanCapabilities::default()
+            }
+        }
+
+        fn create_scan(
+            &self,
+            _txn: &TxnContext,
+            request: &ScanRequest,
+        ) -> Result<Arc<dyn DataSource>> {
+            let columns = if !self.honor_projection {
+                (0..self.schema.len()).collect()
+            } else {
+                request.columns.clone()
+            };
+            let schema = columns.iter().map(|&idx| self.schema[idx].clone()).collect();
+            Ok(Arc::new(CustomDataSource { schema, columns, chunks: self.chunks.clone() }))
+        }
+
+        fn create_writer(&self, _txn: &TxnContext) -> Result<Box<dyn TableWriter>> {
+            Err(Error::not_implemented("read-only custom storage"))
+        }
+    }
+
+    fn custom_store(honor_projection: bool) -> TestStore {
+        let mut store = TestStore::new();
+        let storage = Arc::new(CustomTableStorage {
+            table_name: "custom".to_owned(),
+            schema: vec![
+                Field::new("id", LogicalType::Integer),
+                Field::new("label", LogicalType::Varchar),
+                Field::new("score", LogicalType::Integer),
+            ],
+            // Deliberately include empty chunks before, between, and after real chunks.
+            chunks: vec![
+                vec![],
+                vec![
+                    vec![Value::Integer(5), Value::Varchar("low".into()), Value::Integer(100)],
+                    vec![Value::Integer(15), Value::Varchar("skip".into()), Value::Integer(200)],
+                ],
+                vec![],
+                vec![
+                    vec![Value::Integer(25), Value::Varchar("keep_a".into()), Value::Integer(300)],
+                    vec![Value::Integer(35), Value::Varchar("keep_b".into()), Value::Integer(400)],
+                ],
+                vec![],
+            ],
+            honor_projection,
+            stats: CustomStats,
+        });
+        assert!(crate::cask_rows(storage.as_ref()).is_none(), "must not downcast to CaskTable");
+        store
+            .insert_storage(QualifiedName::new("memory", "main", "custom"), storage)
+            .expect("register custom table storage");
+        store
+    }
+
+    #[test]
+    fn custom_table_storage_projected_select_via_table_scan() {
+        for honor_projection in [true, false] {
+            let store = custom_store(honor_projection);
+            let plan = Plan::parse(
+                "Get memory.main.custom AS custom #0 [label::VARCHAR, id::INTEGER]",
+            )
+            .expect("projected plan");
+            let query = build(&plan, &TestCatalog(&store)).expect("query builds");
+            let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("query runs");
+            assert_eq!(
+                rows_of(&chunks),
+                vec![
+                    vec![Value::Varchar("low".into()), Value::Integer(5)],
+                    vec![Value::Varchar("skip".into()), Value::Integer(15)],
+                    vec![Value::Varchar("keep_a".into()), Value::Integer(25)],
+                    vec![Value::Varchar("keep_b".into()), Value::Integer(35)],
+                ],
+                "honor_projection={honor_projection}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_table_storage_filtered_select_with_fused_predicate() {
+        let store = custom_store(true);
+        let text = concat!(
+            "Filter ((#0.0::INTEGER > 10::INTEGER)::BOOLEAN AND (#0.1::VARCHAR <> 'skip'::VARCHAR)::BOOLEAN)::BOOLEAN\n",
+            "  Get memory.main.custom AS custom #0 [id::INTEGER, label::VARCHAR]",
+        );
+        let plan = Plan::parse(text).expect("filtered plan");
+        let explained =
+            crate::physical_explain(&plan, &TestCatalog(&store)).expect("physical explain");
+        assert!(
+            explained.contains("Filter") && explained.contains("Scan"),
+            "unexpected physical explain:\n{explained}"
+        );
+        let report = Report::new();
+        let query = build_measured(
+            &plan,
+            &TestCatalog(&store),
+            &Cancel::new(),
+            &Memory::unlimited(),
+            &Settings::new(),
+            &Session::new(),
+            &report,
+        )
+        .expect("query builds");
+        let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("query runs");
+        assert_eq!(
+            rows_of(&chunks),
+            vec![
+                vec![Value::Integer(25), Value::Varchar("keep_a".into())],
+                vec![Value::Integer(35), Value::Varchar("keep_b".into())],
+            ]
+        );
+        let mut doc = Document::new(text);
+        report.fill(&mut doc);
+        let scan_op = doc.operators.iter().find(|op| op.kind == "Scan").expect("scan metrics");
+        assert_eq!(scan_op.rows_out, 2, "scan counters must record filtered output rows");
+    }
+
+    #[test]
+    fn custom_table_storage_zero_column_count_star() {
+        for honor_projection in [true, false] {
+            let store = custom_store(honor_projection);
+            let plan = Plan::parse(
+                "Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n  Get memory.main.custom AS custom #0 []",
+            )
+            .expect("count(*) plan");
+            let query = build(&plan, &TestCatalog(&store)).expect("query builds");
+            let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("query runs");
+            assert_eq!(
+                rows_of(&chunks),
+                vec![vec![Value::BigInt(4)]],
+                "honor_projection={honor_projection}"
+            );
+        }
+    }
 }

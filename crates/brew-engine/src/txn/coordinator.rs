@@ -6,15 +6,17 @@ use std::sync::{MutexGuard, PoisonError};
 use std::time::Instant;
 
 use brew_logical_planner::bind::Parameters;
-use brew_catalog::{Catalog, DEFAULT_CATALOG, QualifiedName};
+use brew_catalog::{DEFAULT_CATALOG, QualifiedName, TableMeta};
 use brew_common::{Error, Field, Result, Value};
 use brew_parser::ast;
 use brew_parser::statement::{SqlStatement, StatementKind};
+use brew_storage::RowStorage;
 use brew_vector::{Chunk, Vector};
 
 use crate::journal::Journal;
 use crate::result::QueryResult;
 use crate::settings::Settings;
+use crate::state::DatabaseState;
 use crate::txn::{self, Open, Registry};
 
 use crate::query::{parse_statements, single_statement};
@@ -42,17 +44,17 @@ impl Shared {
             return;
         }
         let (base, at, id) = {
-            let committed = self.inner.catalog.read();
+            let committed = self.instance.state.read();
             let at = brew_catalog::revision_now();
             (committed.clone(), at, self.registry().begin(at))
         };
         let shadow = self.committed_journal().as_ref().map(Journal::shadow);
         let mut open = self.open();
         let Some(open) = open.as_mut().filter(|open| open.snapshot.is_none()) else {
-            self.inner.registry.end(id, false);
+            self.instance.registry.end(id, false);
             return;
         };
-        *self.conn.catalog.write() = base.clone();
+        *self.conn.state.write() = base.clone();
         *self.conn.staged.lock().unwrap_or_else(PoisonError::into_inner) = shadow;
         open.snapshot = Some(txn::Snapshot {
             id,
@@ -67,7 +69,7 @@ impl Shared {
 
 impl Shared {
     pub(crate) fn registry(&self) -> MutexGuard<'_, Registry> {
-        self.inner.registry.lock()
+        self.instance.registry.lock()
     }
 }
 
@@ -89,7 +91,7 @@ impl Shared {
         // `txid_current()` with the start, which goes up by two from one transaction to the next,
         // so the numbers here go up the same way.
         if self.open().is_none() {
-            let begun = self.inner.transactions.fetch_add(1, Ordering::Relaxed) + 1;
+            let begun = self.instance.transactions.fetch_add(1, Ordering::Relaxed) + 1;
             self.conn.transaction.store(begun * 2, Ordering::Relaxed);
         }
         let aborted = self.open().as_ref().is_some_and(|open| open.aborted);
@@ -118,7 +120,7 @@ impl Shared {
         // spec. Without waiting there is no retry, as on the pin. A statement outside a block is
         // the first statement of its own transaction, and it meets a row committed since its
         // snapshot when the holder commits between the snapshot and the write reaching the row.
-        let lock_timeout = self.inner.settings.lock_timeout();
+        let lock_timeout = self.instance.settings.lock_timeout();
         let first = !lock_timeout.is_zero()
             && self.open().as_ref().is_none_or(|open| open.snapshot.is_none());
         let deadline = first.then(|| Instant::now() + lock_timeout);
@@ -338,15 +340,15 @@ impl Shared {
     pub(crate) fn close_transaction(&self, closed: Open, commit: bool) -> Result<()> {
         let reads = self.conn.reads.take();
         let Some(mut snapshot) = closed.snapshot else { return Ok(()) };
-        let mine = std::mem::replace(&mut *self.conn.catalog.write(), Catalog::bare());
+        let mine = std::mem::replace(&mut *self.conn.state.write(), DatabaseState::bare());
         let staged = self.conn.staged.lock().unwrap_or_else(PoisonError::into_inner).take();
         self.conn.private.store(false, Ordering::Release);
         let mut committed = self.committed();
         let wrote = snapshot.written.keys().copied().collect::<Vec<_>>();
         // A transaction that changed nothing is serializable at its snapshot, see `crate::txn::serial`.
-        let reads = reads.filter(|_| mine.generation() != snapshot.base.generation());
+        let reads = reads.filter(|_| mine.catalog.generation() != snapshot.base.catalog.generation());
         let merged = if commit {
-            let workers = self.inner.pool.threads();
+            let workers = self.instance.pool.threads();
             let blend = self.registry().blends(snapshot.id);
             self.serialized(reads.as_deref(), &snapshot, &committed)
                 .and_then(|()| txn::merge(&mut committed, mine, &mut snapshot, workers, &blend))
@@ -368,25 +370,25 @@ impl Shared {
             // The rows as the commit put them together with what others committed since, after
             // the transaction's own records of them, so a replay ends where the commit did.
             for (name, numbers, rows) in blended {
-                let fields = committed.table(name).map(|table| table.columns().to_vec());
+                let fields = committed.catalog.table(name).map(|table| table.columns().to_vec());
                 let record = fields.ok().and_then(|fields| {
                     journal.encode_update(&name.schema, &name.table, &fields, numbers, rows)
                 });
                 journal.stage(record);
             }
         }
-        self.inner.registry.end(snapshot.id, commit && merged.is_ok());
+        self.instance.registry.end(snapshot.id, commit && merged.is_ok());
         if commit && merged.is_ok() {
             // The snapshot shared the key sets of the tables this transaction wrote, so the keys it
             // added are in runs of their own. With the snapshot gone they go back into one set.
             drop(snapshot);
             for oid in wrote {
-                let Some(table) = committed.tables().find(|table| table.oid() == oid) else {
+                let Some(table) = committed.catalog.tables().find(|table| table.oid() == oid) else {
                     continue;
                 };
                 let name = table.name().clone();
-                if let Ok(table) = committed.table_noting(&name) {
-                    table.settle_keys();
+                if let Ok((_, storage)) = committed.table_noting(&name) {
+                    storage.settle_keys();
                 }
             }
         }
@@ -397,15 +399,15 @@ impl Shared {
 impl Shared {
     /// Fails the commit of a serializable transaction that read a row committed since its snapshot,
     /// see [`crate::txn::serial`]. `reads` is what it read, and nothing for a transaction that is not
-    /// serializable. Called with the committed catalog held, so nothing commits in between.
+    /// serializable. Called with the committed state held, so nothing commits in between.
     pub(crate) fn serialized(
         &self,
         reads: Option<&[txn::serial::Read]>,
         snapshot: &txn::Snapshot,
-        committed: &Catalog,
+        committed: &DatabaseState,
     ) -> Result<()> {
         let Some(reads) = reads else { return Ok(()) };
-        if committed.generation() == snapshot.base.generation() {
+        if committed.catalog.generation() == snapshot.base.catalog.generation() {
             return Ok(());
         }
         let registry = self.registry();
@@ -418,14 +420,14 @@ impl Shared {
 impl Shared {
     /// Refuses rows the open transaction is adding to `name` when a key of theirs was committed
     /// by somebody else since its snapshot, which the pin finds at the statement rather than at
-    /// the commit. `mine` is the transaction's catalog.
+    /// the commit. `mine` is the transaction's state.
     pub(crate) fn refuse_keys_since(
         &self,
-        mine: &Catalog,
+        mine: &DatabaseState,
         name: &QualifiedName,
         chunks: &[Chunk],
     ) -> Result<()> {
-        let table = mine.table(name)?;
+        let table = mine.catalog.table(name)?;
         if table.keys().is_empty() && table.indexes().iter().all(|index| !index.unique) {
             return Ok(());
         }
@@ -434,13 +436,15 @@ impl Shared {
         let Some(snapshot) = open.as_ref().and_then(|open| open.snapshot.as_ref()) else {
             return Ok(());
         };
-        let Some(before) = snapshot.base.tables().find(|table| table.oid() == oid) else {
+        let Some(before) = snapshot.base.row_storage_by_oid(oid) else {
             return Ok(());
         };
         let mut committed = self.committed();
-        let Some(now) = committed.tables().find(|table| table.oid() == oid) else { return Ok(()) };
+        let Some(now) = committed.catalog.tables().find(|table| table.oid() == oid) else {
+            return Ok(());
+        };
         let now = now.name().clone();
-        committed.table_noting(&now)?.refuse_keys_since(before, chunks)
+        committed.table_noting(&now)?.1.refuse_keys_since(before, chunks)
     }
 }
 
@@ -451,11 +455,11 @@ impl Shared {
     /// statement here, a vector for each column of one row.
     pub(crate) fn refuse_row_keys_since(
         &self,
-        mine: &Catalog,
+        mine: &DatabaseState,
         name: &QualifiedName,
         rows: &[&[Value]],
     ) -> Result<()> {
-        let table = mine.table(name)?;
+        let table = mine.catalog.table(name)?;
         if table.keys().is_empty() && table.indexes().iter().all(|index| !index.unique) {
             return Ok(());
         }
@@ -465,11 +469,12 @@ impl Shared {
             let Some(snapshot) = open.as_ref().and_then(|open| open.snapshot.as_ref()) else {
                 return Ok(());
             };
-            let Some(before) = snapshot.base.tables().find(|table| table.oid() == oid) else {
+            let Some(before) = snapshot.base.catalog.tables().find(|table| table.oid() == oid)
+            else {
                 return Ok(());
             };
             let committed = self.committed();
-            let Some(now) = committed.tables().find(|table| table.oid() == oid) else {
+            let Some(now) = committed.catalog.tables().find(|table| table.oid() == oid) else {
                 return Ok(());
             };
             if now.revision() == before.revision() {
@@ -501,7 +506,8 @@ impl Shared {
     /// (see `txn::Marks`), and every column otherwise.
     pub(crate) fn claim(
         &self,
-        table: &brew_catalog::Table,
+        table: &TableMeta,
+        storage: &dyn RowStorage,
         delete: bool,
         (flagged, scanned): (&[u64], usize),
         columns: Option<(&[usize], bool)>,
@@ -514,7 +520,7 @@ impl Shared {
             marks
         };
         let oid = table.oid();
-        let whole = scanned != table.rows().len();
+        let whole = scanned != storage.rows().len();
         let open = self.open();
         let registry = self.registry();
         let marks = match open.as_ref().and_then(|open| open.snapshot.as_ref()) {
@@ -533,7 +539,7 @@ impl Shared {
             }
             None if registry.watched() => {
                 let rows = if whole { BTreeSet::new() } else { flagged.iter().copied().collect() };
-                let marks = written(txn::Marks::rows(table.frame(), rows, whole));
+                let marks = written(txn::Marks::rows(storage.frame(), rows, whole));
                 let clash = registry.clashes(None, oid, &marks, u64::MAX);
                 self.clashed(&registry, None, clash, delete)?;
                 marks
@@ -561,7 +567,7 @@ impl Shared {
         match clash {
             None => Ok(()),
             Some(txn::Clash::Open(holder))
-                if !self.inner.settings.lock_timeout().is_zero()
+                if !self.instance.settings.lock_timeout().is_zero()
                     && registry.may_wait(me, holder) =>
             {
                 self.conn.blocked.store(holder, Ordering::Release);
@@ -642,12 +648,12 @@ impl Shared {
 }
 
 impl Shared {
-    /// Whether this connection's transaction has written anything, `mine` being its catalog.
-    pub(crate) fn changed_locally(&self, mine: &Catalog) -> bool {
+    /// Whether this connection's transaction has written anything, `mine` being its state.
+    pub(crate) fn changed_locally(&self, mine: &DatabaseState) -> bool {
         self.open()
             .as_ref()
             .and_then(|open| open.snapshot.as_ref())
-            .is_some_and(|snapshot| mine.generation() != snapshot.base.generation())
+            .is_some_and(|snapshot| mine.catalog.generation() != snapshot.base.catalog.generation())
     }
 }
 
@@ -655,7 +661,7 @@ impl Shared {
     /// Whether a trigger was ever made here. A write that can fire one goes the long way, which
     /// runs the triggers.
     pub(crate) fn triggered(&self) -> bool {
-        self.inner.triggered.load(Ordering::Acquire)
+        self.instance.triggered.load(Ordering::Acquire)
     }
 }
 
@@ -697,7 +703,7 @@ impl Shared {
         // and they never hold the lock long enough to keep a reader waiting.
         let [statement] = stmts else { return false };
         matches!(statement.kind(), StatementKind::Update | StatementKind::Delete)
-            && self.inner.writable
+            && self.instance.writable
             && !self.transacting()
     }
 }

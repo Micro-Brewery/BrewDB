@@ -15,7 +15,7 @@
 use brew_common::{Error, LogicalType, Result, Value, parse_size};
 use brew_parser::ast;
 
-use crate::bind::statement::Written;
+use crate::bind::copy::Written;
 
 /// How a `COPY ... TO` splits its rows over files. With no columns it writes the one file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

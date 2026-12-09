@@ -17,7 +17,7 @@ impl Database {
     /// refusal and then the statement.
     #[must_use]
     pub fn refusals(&self) -> Vec<String> {
-        self.shared.inner.refusals.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.shared.instance.refusals.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
 
@@ -27,7 +27,7 @@ impl Database {
     /// The tier differential reads it to know its switches landed inside live state.
     #[must_use]
     pub fn tier_switches(&self) -> brew_exec_compiled::Switches {
-        *self.shared.inner.switches.lock().unwrap_or_else(PoisonError::into_inner)
+        *self.shared.instance.switches.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -55,11 +55,11 @@ impl Database {
         // because that is where they live. Handled here rather than a layer down for the plain
         // reason that a `Settings` cannot see a catalog and this can.
         if crate::settings::is_clustering(name) {
-            return Ok(self.shared.read().clustering());
+            return Ok(self.shared.read().catalog.clustering());
         }
         match crate::settings::search_setting(name) {
-            Some(true) => return Ok(self.shared.read().default_schema().to_string()),
-            Some(false) => return Ok(self.shared.read().search_path()),
+            Some(true) => return Ok(self.shared.read().catalog.default_schema().to_string()),
+            Some(false) => return Ok(self.shared.read().catalog.search_path()),
             None => {}
         }
         self.shared.reading(name, |settings| settings.value(name))
@@ -74,7 +74,7 @@ impl Database {
     /// query's own pins laid on top, which is [`Database::seams_for`].
     #[must_use]
     pub fn seams(&self) -> brew_common::seam::Settings {
-        self.shared.inner.settings.seams()
+        self.shared.instance.settings.seams()
     }
 }
 
@@ -115,7 +115,7 @@ impl Database {
     /// A closure rather than a returned reference, because the catalog is behind a lock and a
     /// reference out of it would outlive the guard. The lock is held for the call and no longer.
     pub fn with_catalog<T>(&self, read: impl FnOnce(&Catalog) -> T) -> T {
-        read(&self.shared.read())
+        read(&self.shared.read().catalog)
     }
 }
 
@@ -130,7 +130,12 @@ impl Database {
     pub fn with_catalog_mut<T>(&self, write: impl FnOnce(&mut Catalog) -> T) -> T {
         let writing = self.shared.writing();
         self.shared.unlogged();
-        let written = write(&mut self.shared.write());
+        let written = {
+            let mut state = self.shared.write();
+            let written = write(&mut state.catalog);
+            state.reconcile_after_catalog_mut();
+            written
+        };
         let _ = self.shared.settle(writing);
         written
     }
@@ -152,8 +157,11 @@ impl Database {
         let writing = self.shared.writing();
         self.shared.unlogged();
         let created = {
-            let mut catalog = self.shared.write();
-            catalog.resolve_for_create(&parts).and_then(|name| catalog.create_table(name, columns))
+            let mut state = self.shared.write();
+            state
+                .catalog
+                .resolve_for_create(&parts)
+                .and_then(|name| state.create_table(name, columns))
         };
         let settled = self.shared.settle(writing);
         created.and(settled)
@@ -171,8 +179,8 @@ impl Database {
         let writing = self.shared.writing();
         self.shared.unlogged();
         let dropped = {
-            let mut catalog = self.shared.write();
-            catalog.resolve(&parts).and_then(|name| catalog.drop_table(&name))
+            let mut state = self.shared.write();
+            state.catalog.resolve(&parts).and_then(|name| state.drop_table(&name))
         };
         let settled = self.shared.settle(writing);
         dropped.and(settled)
@@ -203,11 +211,10 @@ impl Database {
     /// [`Database::append`] with the writer lock held, up to the commit.
     pub(crate) fn append_held(&self, name: &str, rows: &[Vec<Value>]) -> Result<()> {
         let parts: Vec<&str> = name.split('.').collect();
-        let mut catalog = self.shared.write();
-        let resolved = catalog.resolve(&parts)?;
-        let table = catalog.table_mut(&resolved)?;
-        let types: Vec<LogicalType> =
-            table.columns().iter().map(|field| field.ty.clone()).collect();
+        let mut state = self.shared.write();
+        let resolved = state.catalog.resolve(&parts)?;
+        let (meta, cask) = state.table_mut(&resolved)?;
+        let types: Vec<LogicalType> = meta.columns().iter().map(|field| field.ty.clone()).collect();
         // Rows whose values already have their columns' types go in as they are, which is the
         // common case, and only a batch with something to convert is copied.
         let fits = |value: &Value, ty: &LogicalType| value.is_null() || &value.logical_type() == ty;
@@ -215,8 +222,8 @@ impl Database {
             .iter()
             .all(|row| row.len() == types.len() && row.iter().zip(&types).all(|(v, t)| fits(v, t)))
         {
-            table.append_rows(rows)?;
-            self.shared.stage_rows(&resolved, table.columns(), rows);
+            cask.append_rows(rows)?;
+            self.shared.stage_rows(&resolved, meta.columns(), rows);
             return Ok(());
         }
         let mut converted = Vec::with_capacity(rows.len());
@@ -235,8 +242,8 @@ impl Database {
                 .collect::<Result<Vec<Value>>>()?;
             converted.push(row);
         }
-        table.append_rows(&converted)?;
-        self.shared.stage_rows(&resolved, table.columns(), &converted);
+        cask.append_rows(&converted)?;
+        self.shared.stage_rows(&resolved, meta.columns(), &converted);
         Ok(())
     }
 }
@@ -246,12 +253,12 @@ impl Database {
     #[doc(hidden)]
     pub fn appender_target(&self, name: &str) -> Result<crate::connection::LoadTarget> {
         let parts: Vec<&str> = name.split('.').collect();
-        let catalog = self.shared.read();
-        let resolved = catalog.resolve(&parts)?;
-        let table = catalog.table(&resolved)?;
+        let state = self.shared.read();
+        let resolved = state.catalog.resolve(&parts)?;
+        let table = state.catalog.table(&resolved)?;
         let fields = table.columns().to_vec();
         let defaults = (0..fields.len()).map(|at| table.default(at).map(str::to_owned)).collect();
-        drop(catalog);
+        drop(state);
         Ok(crate::connection::LoadTarget::new(resolved, fields, defaults))
     }
 }
@@ -275,9 +282,16 @@ impl Database {
     /// If the name does not resolve or the table does not exist.
     pub fn table_len(&self, name: &str) -> Result<usize> {
         let parts: Vec<&str> = name.split('.').collect();
-        let catalog = self.shared.read();
-        let resolved = catalog.resolve(&parts)?;
-        Ok(catalog.table(&resolved)?.rows().len())
+        let state = self.shared.read();
+        let resolved = state.catalog.resolve(&parts)?;
+        let storage = state.table_storage(&resolved)?;
+        let count = storage
+            .statistics()
+            .row_count()
+            .and_then(|stat| stat.value().copied())
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0);
+        Ok(count)
     }
 }
 
@@ -289,7 +303,7 @@ impl Database {
     /// is the same thing DuckDB's `.tables` does.
     #[must_use]
     pub fn table_names(&self) -> Vec<String> {
-        self.shared.read().tables().map(|table| table.name().table.clone()).collect()
+        self.shared.read().catalog.tables().map(|table| table.name().table.clone()).collect()
     }
 }
 
@@ -307,9 +321,9 @@ impl Database {
     /// If the name does not resolve or the table does not exist.
     pub fn table_sql(&self, name: &str) -> Result<String> {
         let parts: Vec<&str> = name.split('.').collect();
-        let catalog = self.shared.read();
-        let resolved = catalog.resolve(&parts)?;
-        let table = catalog.table(&resolved)?;
+        let state = self.shared.read();
+        let resolved = state.catalog.resolve(&parts)?;
+        let table = state.catalog.table(&resolved)?;
         let columns: Vec<String> = table
             .columns()
             .iter()

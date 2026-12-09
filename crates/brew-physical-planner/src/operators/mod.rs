@@ -1,9 +1,10 @@
-//! Shared physical operators and per-execution operator states covering all 26 logical operators.
+//! Shared physical operators and per-execution operator states covering all 27 logical operators.
 
 pub(crate) mod aggregate;
 pub(crate) mod cte;
 pub(crate) mod distinct;
 pub(crate) mod dummy;
+pub(crate) mod explain;
 pub(crate) mod fetch;
 pub(crate) mod filter;
 pub(crate) mod join;
@@ -20,6 +21,7 @@ pub use aggregate::{Aggregate, Consistent};
 pub use cte::{CteScan, MaterializedCte, RecursiveCte};
 pub use distinct::Distinct;
 pub use dummy::Dummy;
+pub use explain::Explain;
 pub use fetch::{Fetch, TableFetch};
 pub use filter::{Filter, FilterState, Filtering};
 pub use join::{CrossProduct, DependentJoin, Join, LinkJoin};

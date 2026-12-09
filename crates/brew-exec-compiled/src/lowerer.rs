@@ -15,7 +15,7 @@ use brew_expr::ExprAccess;
 use brew_physical_planner::PhysicalPlan;
 use brew_pipeline::{ExecutableSink, MetaPipeline};
 
-use crate::driver::{Compiled, CompiledHost, Options, Tier, compile_physical};
+use crate::driver::{Compiled, Options, ScanDriver, Tier, compile_physical};
 
 /// Reason the compiled backend declined a physical plan or sub-pipeline, triggering clean fallback
 /// to `brew-exec-vectorized` without failing the query.
@@ -101,7 +101,7 @@ impl CompiledLowerer {
         &self,
         physical: &PhysicalPlan,
         expressions: &dyn ExprAccess,
-        host: Option<&dyn CompiledHost>,
+        host: Option<&dyn ScanDriver>,
         cancel: &Cancel,
     ) -> Result<Compiled, CompileRefusal> {
         let options = Options { tier: self.tier.into(), ..Options::default() };
@@ -134,10 +134,7 @@ mod tests {
     use brew_expr::ExprArena;
     use brew_storage::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
     use brew_logical_planner::Plan;
-    use brew_physical_planner::{
-        Operator, PhysicalPlan, SourceBinding, SourceId, SourceResolver, TableScan,
-        TableReference, plan_physical,
-    };
+    use brew_physical_planner::{Operator, PhysicalPlan, TableScan, plan_physical};
     use brew_pipeline::meta::GlobalSinkState;
     use brew_pipeline::{ExecutionContext, LocalSinkState, SinkStatus};
     use brew_vector::Chunk;
@@ -228,13 +225,6 @@ mod tests {
         }
     }
 
-    struct StubSources;
-    impl SourceResolver for StubSources {
-        fn resolve(&mut self, _: &TableReference, fields: &[Field]) -> Result<SourceBinding> {
-            Ok(SourceBinding { source: SourceId(0), columns: (0..fields.len()).map(Some).collect() })
-        }
-    }
-
     #[test]
     fn standalone_meta_pipeline_refuses_cleanly_to_vectorized() {
         let source = Arc::new(EmptySource { schema: vec![Field::new("x", LogicalType::BigInt)] });
@@ -253,8 +243,7 @@ mod tests {
             "Project #1 [\"+\"(#0.0::INTEGER, 10::INTEGER)::INTEGER AS out]\n  Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n    Values #0 [a::INTEGER] rows=[[1::INTEGER], [2::INTEGER], [3::INTEGER]]",
         )
         .expect("logical plan");
-        let physical =
-            plan_physical(&logical, logical.root(), &mut StubSources).expect("physical plan");
+        let physical = plan_physical(&logical, logical.root()).expect("physical plan");
         let cancel = Cancel::new();
         let lowerer = CompiledLowerer::new(CompileTier::Interp);
         let compiled =
@@ -269,8 +258,7 @@ mod tests {
         let logical =
             Plan::parse("Distinct on=[]\n  Values #0 [a::INTEGER] rows=[[1::INTEGER]]")
                 .expect("logical plan");
-        let physical =
-            plan_physical(&logical, logical.root(), &mut StubSources).expect("physical plan");
+        let physical = plan_physical(&logical, logical.root()).expect("physical plan");
         let cancel = Cancel::new();
         let lowerer = CompiledLowerer::new(CompileTier::Interp);
         let refusal = lowerer

@@ -6,6 +6,7 @@ pub(crate) mod plan_aggregate;
 pub(crate) mod plan_cte;
 pub(crate) mod plan_distinct;
 pub(crate) mod plan_dummy;
+pub(crate) mod plan_explain;
 pub(crate) mod plan_fetch;
 pub(crate) mod plan_filter;
 pub(crate) mod plan_get;
@@ -19,4 +20,4 @@ pub(crate) mod plan_values;
 pub(crate) mod plan_window;
 
 pub use compaction_policy::{later_passes, marking_pays};
-pub use physical_planner::{PhysicalPlanner, PhysicalPlannerRule, SourceResolver, plan_physical};
+pub use physical_planner::{PhysicalPlanner, PhysicalPlannerRule, plan_physical};

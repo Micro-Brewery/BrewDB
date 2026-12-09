@@ -38,12 +38,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use brew_catalog::{Catalog, QualifiedName, Table};
+use brew_catalog::{QualifiedName, TableMeta};
 use brew_common::{Error, Field, LogicalType, Result, Value};
+use brew_storage::RowStorage;
 use brew_vector::vector::VECTOR_SIZE;
 use brew_vector::{Chunk, Selection, Vector};
 
 use crate::journal::Change;
+use crate::state::DatabaseState;
 
 mod coordinator;
 pub(crate) mod serial;
@@ -71,8 +73,8 @@ impl Open {
 pub(crate) struct Snapshot {
     /// Its number in the [`Registry`].
     pub(crate) id: u64,
-    /// The committed catalog as it was when the transaction took its copy.
-    pub(crate) base: Catalog,
+    /// The committed database state as it was when the transaction took its copy.
+    pub(crate) base: DatabaseState,
     /// The last revision handed out when it did, so a change committed afterwards can be told from
     /// one committed before.
     pub(crate) at: u64,
@@ -87,13 +89,13 @@ impl Snapshot {
     /// What the transaction wrote to the table `oid`, and how many rows the table had in the
     /// snapshot, none for a table the transaction created.
     pub(crate) fn written(&mut self, oid: i64) -> (&mut Written, u64) {
-        let base = by_oid(&self.base, oid).map_or(0, |table| table.rows().len() as u64);
+        let base = self.base.row_storage_by_oid(oid).map_or(0, |rs| rs.rows().len() as u64);
         (self.written.entry(oid).or_default(), base)
     }
 
     /// The frame and the row count of the table `oid` in the snapshot, if it was there.
     pub(crate) fn before(&self, oid: i64) -> Option<(u64, u64)> {
-        by_oid(&self.base, oid).map(|table| (table.frame(), table.rows().len() as u64))
+        self.base.row_storage_by_oid(oid).map(|rs| (rs.frame(), rs.rows().len() as u64))
     }
 }
 
@@ -608,35 +610,35 @@ fn commit_conflict() -> Error {
     Error::transaction("Failed to commit: another transaction changed what this one changed")
 }
 
-fn by_oid(catalog: &Catalog, oid: i64) -> Option<&Table> {
-    catalog.tables().find(|table| table.oid() == oid)
+fn by_oid(state: &DatabaseState, oid: i64) -> Option<&TableMeta> {
+    state.catalog.tables().find(|table| table.oid() == oid)
 }
 
-/// Puts a committing transaction's catalog into the committed one. See the module comment for the
-/// three ways, and for what fails.
+/// Puts a committing transaction's database state into the committed one. See the module comment
+/// for the three ways, and for what fails.
 ///
 /// # Errors
 ///
 /// A conflict, or a key the transaction added that a commit since added too, in the pin's words for
-/// each. The committed catalog is left as it was.
+/// each. The committed state is left as it was.
 pub(crate) fn merge(
-    committed: &mut Catalog,
-    mine: Catalog,
+    committed: &mut DatabaseState,
+    mine: DatabaseState,
     snapshot: &mut Snapshot,
     workers: usize,
     blend: &HashSet<i64>,
 ) -> Result<Blended> {
     let base = &snapshot.base;
-    if committed.generation() == base.generation() {
+    if committed.catalog.generation() == base.catalog.generation() {
         committed.install(mine);
         return Ok(Vec::new());
     }
-    if mine.shape() == base.shape() {
-        // One table changed, which is what an autocommit write is, lands on the committed catalog
+    if mine.catalog.shape() == base.catalog.shape() {
+        // One table changed, which is what an autocommit write is, lands on the committed state
         // where it is: the table itself when nobody else changed it since, and the rows added to
         // it otherwise. Every check comes before the first row goes in, so there is no second
-        // table for a failure to leave half done and no copy of the catalog to take.
-        let mut changed = mine.tables().filter(|table| {
+        // table for a failure to leave half done and no copy of the state to take.
+        let mut changed = mine.catalog.tables().filter(|table| {
             by_oid(base, table.oid()).is_none_or(|before| table.revision() != before.revision())
         });
         if let (Some(table), None) = (changed.next(), changed.next())
@@ -646,24 +648,38 @@ pub(crate) fn merge(
         {
             let name = now.name().clone();
             if now.revision() == before.revision() {
-                *committed.table_mut(&name)? = table.clone();
+                let storage =
+                    mine.table_storage_arc_by_oid(table.oid()).ok_or_else(commit_conflict)?;
+                committed.replace_table(&name, table.clone(), storage)?;
                 return Ok(Vec::new());
             }
             if written.appends() {
+                let before_storage =
+                    base.row_storage_by_oid(table.oid()).ok_or_else(commit_conflict)?;
+                let mine_storage =
+                    mine.row_storage_by_oid(table.oid()).ok_or_else(commit_conflict)?;
                 let written = snapshot.written.remove(&table.oid()).expect("asked just above");
                 let changes = written.into_changes().ok_or_else(commit_conflict)?;
                 let blends = blend.contains(&table.oid());
                 let mut blended = Vec::new();
-                rebase(committed, &name, (before, table), changes, workers, blends, &mut blended)?;
+                rebase(
+                    committed,
+                    &name,
+                    (before_storage, mine_storage),
+                    changes,
+                    workers,
+                    blends,
+                    &mut blended,
+                )?;
                 return Ok(blended);
             }
         }
-        // Only rows changed here, so the committed catalog keeps its shape and takes this
+        // Only rows changed here, so the committed state keeps its shape and takes this
         // transaction's tables. Worked on a copy, so a conflict in the second table leaves the
         // first one as it was.
         let mut next = committed.clone();
         let mut blended = Vec::new();
-        for table in mine.tables() {
+        for table in mine.catalog.tables() {
             let Some(before) = by_oid(base, table.oid()) else { return Err(commit_conflict()) };
             // A table handed out to be changed and given back as it was, which is what a `CHECK`
             // and a `RETURNING` do, has a new revision and no record of anything written.
@@ -674,22 +690,34 @@ pub(crate) fn merge(
             let Some(now) = by_oid(&next, table.oid()) else { return Err(commit_conflict()) };
             let name = now.name().clone();
             if now.revision() == before.revision() {
-                *next.table_mut(&name)? = table.clone();
+                let storage =
+                    mine.table_storage_arc_by_oid(table.oid()).ok_or_else(commit_conflict)?;
+                next.replace_table(&name, table.clone(), storage)?;
                 continue;
             }
+            let before_storage =
+                base.row_storage_by_oid(table.oid()).ok_or_else(commit_conflict)?;
+            let mine_storage = mine.row_storage_by_oid(table.oid()).ok_or_else(commit_conflict)?;
             let changes = written.into_changes().ok_or_else(commit_conflict)?;
             let blends = blend.contains(&table.oid());
-            snapshot.renumbered |=
-                rebase(&mut next, &name, (before, table), changes, workers, blends, &mut blended)?;
+            snapshot.renumbered |= rebase(
+                &mut next,
+                &name,
+                (before_storage, mine_storage),
+                changes,
+                workers,
+                blends,
+                &mut blended,
+            )?;
         }
         *committed = next;
         return Ok(blended);
     }
-    if committed.shape() == base.shape() {
-        // The schema changed here and only rows changed there, so this transaction's catalog is
+    if committed.catalog.shape() == base.catalog.shape() {
+        // The schema changed here and only rows changed there, so this transaction's state is
         // the committed one from now on, with the committed rows of every table it did not write.
         let mut mine = mine;
-        for table in committed.tables() {
+        for table in committed.catalog.tables() {
             let Some(before) = by_oid(base, table.oid()) else { return Err(commit_conflict()) };
             if table.revision() == before.revision() {
                 continue;
@@ -699,7 +727,9 @@ pub(crate) fn merge(
                 return Err(commit_conflict());
             }
             let name = held.name().clone();
-            *mine.table_mut(&name)? = table.clone();
+            let storage =
+                committed.table_storage_arc_by_oid(table.oid()).ok_or_else(commit_conflict)?;
+            mine.replace_table(&name, table.clone(), storage)?;
         }
         committed.install(mine);
         return Ok(Vec::new());
@@ -713,35 +743,10 @@ pub(crate) fn merge(
 /// and the rows as the commit wrote them.
 pub(crate) type Blended = Vec<(QualifiedName, Vec<u64>, Vec<Chunk>)>;
 
-/// Does what a transaction did to one table again, on the committed table `name`, which others
-/// changed since the snapshot's `before`. `mine` is the transaction's copy of the table.
-///
-/// Appends go on the end. When nobody moved a row since, the snapshot's rows have the same numbers
-/// in the committed table as in the snapshot, and the copy's numbers for them follow from the rows
-/// the transaction took out. So the rows the transaction updated are written over where they are,
-/// the rows it took out are taken out, and the rows it added, which are the rows of the copy past
-/// the snapshot's, go on the end after whatever others added. None of it reads a row the
-/// transaction did not write, unless the table keeps its rows in memory and the transaction took
-/// one out. This is what lets a transaction commit while others append to the table, as long as
-/// it did not write or take out a row it added itself, since the log numbers that row as the copy
-/// did.
-///
-/// When others took rows out since, the rows have new numbers, and a table with a key finds each
-/// row the transaction updated or took out again by its key, see [`found_again`]. So does a
-/// transaction that wrote a row it added while others added rows. Then it says so, because the
-/// numbers in the records the transaction staged for the log are not the numbers of those rows
-/// any more.
-///
-/// Anything else is done again on every row of the table read into memory, as long as the table
-/// still has the snapshot's rows and no more.
-///
-/// With `blends` a commit since the snapshot wrote some of the rows the transaction did, and each
-/// of them is put together column by column, see [`blended`], and noted in `blended` for the log.
-/// Only the first way can tell which rows those are, so the second fails the commit then.
 fn rebase(
-    committed: &mut Catalog,
+    committed: &mut DatabaseState,
     name: &QualifiedName,
-    (before, mine): (&Table, &Table),
+    (before, mine): (&dyn RowStorage, &dyn RowStorage),
     changes: Vec<Change>,
     workers: usize,
     blends: bool,
@@ -757,11 +762,11 @@ fn rebase(
             })
             .flatten()
             .collect::<Vec<_>>();
-        let table = committed.table_appending(name)?;
+        let (_, table) = committed.table_appending(name)?;
         return table.append_committing(chunks, workers).map_err(failed_commit).map(|()| false);
     }
     let base = before.rows().len() as u64;
-    let now = committed.table(name)?;
+    let now = committed.row_storage(name)?;
     let others = now.rows().len() as u64 != base;
     if now.frame() == before.frame()
         && now.rows().len() as u64 >= base
@@ -783,8 +788,8 @@ fn rebase(
             rows = together;
         }
         let own = picked(mine, &(kept..mine.rows().len() as u64).collect::<Vec<_>>())?;
-        // Where the keys are stays built across all three, see `Table::remove_rows`.
-        let table = committed.table_appending(name)?;
+        // Where the keys are stays built across all three, see `RowStorageMut::remove_rows`.
+        let (_, table) = committed.table_appending(name)?;
         if !table.put_rows(&numbers, &rows)? {
             return Err(commit_conflict());
         }
@@ -805,7 +810,7 @@ fn rebase(
         let numbers = done.updated.iter().copied().collect::<Vec<_>>();
         let rows = picked(mine, &copied(&numbers, &done.deleted))?;
         let own = picked(mine, &(kept..mine.rows().len() as u64).collect::<Vec<_>>())?;
-        let table = committed.table_appending(name)?;
+        let (_, table) = committed.table_appending(name)?;
         if !table.put_rows(&updated, &rows)? {
             return Err(commit_conflict());
         }
@@ -830,7 +835,7 @@ fn rebase(
     for change in changes {
         change.apply(&fields, &mut chunks)?;
     }
-    let table = committed.table_mut(name)?;
+    let (_, table) = committed.table_mut(name)?;
     if moves { table.replace_all(chunks, workers) } else { table.update_all(chunks, workers) }
         .map(|()| false)
 }
@@ -842,11 +847,15 @@ fn rebase(
 /// The transaction holds the rows it wrote, so nobody can change them after it wrote them. A
 /// commit before that can, and then the row is not the snapshot's and the commit fails, as it
 /// would have for a write of that row at its own number.
-fn found_again(before: &Table, now: &Table, done: &Redone) -> Result<Option<(Vec<u64>, Vec<u64>)>> {
+fn found_again(
+    before: &dyn RowStorage,
+    now: &dyn RowStorage,
+    done: &Redone,
+) -> Result<Option<(Vec<u64>, Vec<u64>)>> {
     if now.columns() != before.columns() {
         return Ok(None);
     }
-    let Some(key) = now.guards().into_iter().map(|key| key.columns).find(|key| now.finds_by(key))
+    let Some(key) = now.guards().iter().map(|key| key.columns.clone()).find(|key| now.finds_by(key))
     else {
         return Ok(None);
     };
@@ -890,8 +899,8 @@ fn found_again(before: &Table, now: &Table, done: &Redone) -> Result<Option<(Vec
 /// A column both changed that cannot be added to, or a sum that does not fit its column, which
 /// fails the commit.
 fn blended(
-    before: &Table,
-    now: &Table,
+    before: &dyn RowStorage,
+    now: &dyn RowStorage,
     numbers: &[u64],
     mine: &[Chunk],
 ) -> Result<(Vec<Chunk>, bool)> {
@@ -1075,7 +1084,7 @@ fn failed_commit(error: Error) -> Error {
 
 /// Every column of the rows of `table` at `numbers`, which rise, a chunk for each chunk of the
 /// table they are in.
-fn picked(table: &Table, numbers: &[u64]) -> Result<Vec<Chunk>> {
+fn picked(table: &dyn RowStorage, numbers: &[u64]) -> Result<Vec<Chunk>> {
     let rows = table.rows();
     let all = (0..table.columns().len()).collect::<Vec<_>>();
     let mut out = Vec::new();

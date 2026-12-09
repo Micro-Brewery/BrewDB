@@ -5,11 +5,18 @@
 //! paths (late materialization row lookup, certified metadata aggregation, foreign-key RID link
 //! joins) are exposed as optional capability traits so zero performance is lost behind the seam.
 
+use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use brew_common::{Field, Result, Value};
+use brew_common::{Clustering, Field, Result, Value};
 use crate::datasource::{DataSource, ScanCapabilities, ScanRequest, TableStatistics};
+use crate::key_set::{KeySpec, Seen};
+use crate::memory::MemoryTable;
+use crate::persisted::{Constraints, PersistedTable, StoredPart};
+use crate::points::{Point, Reach, Spot};
+use crate::rows::Rows;
+use crate::system_table::SystemTableProvider;
 use brew_io::vfs::Location;
 use brew_vector::Chunk;
 
@@ -97,6 +104,344 @@ pub trait KeyRelation: Debug + Send + Sync {
     fn resolve_rids(&self, keys: &Chunk, out_rids: &mut Vec<u64>) -> Result<()>;
 }
 
+/// Optional capability exposing keyed point, range, prefix, and spot lookups on a [`TableStorage`].
+pub trait PointLookup: Debug + Send + Sync {
+    /// Looks up the single row matching `(key, values)`, projecting `columns`.
+    ///
+    /// # Errors
+    /// Returns an error if the backing rows cannot be read.
+    fn point(&self, key: &[usize], values: &[Value], columns: &[usize]) -> Result<Option<Point>>;
+
+    /// Reads up to `limit` rows in key order on the given side of `bound`, projecting `columns`.
+    ///
+    /// # Errors
+    /// Returns an error if the backing rows cannot be read.
+    fn range(
+        &self,
+        key: usize,
+        bound: (Reach, &Value),
+        descending: bool,
+        limit: usize,
+        columns: &[usize],
+    ) -> Result<Option<Vec<Chunk>>>;
+
+    /// Reads rows matching a leading key prefix `front`, with optional `bound` and `order`.
+    ///
+    /// # Errors
+    /// Returns an error if the backing rows cannot be read.
+    fn prefix(
+        &self,
+        front: (&[usize], &[Value]),
+        bound: Option<(usize, Reach, &Value)>,
+        order: Option<(usize, bool)>,
+        limits: (usize, usize),
+        columns: &[usize],
+    ) -> Result<Option<Vec<Chunk>>>;
+
+    /// Looks up the single row matching `(key, values)` together with its physical [`Spot`].
+    ///
+    /// # Errors
+    /// Returns an error if the backing rows cannot be read.
+    fn spot(
+        &self,
+        key: &[usize],
+        values: &[Value],
+        columns: &[usize],
+    ) -> Result<Option<Option<(Spot, Chunk)>>>;
+}
+
+/// Optional capability exposing Brew's columnar [`Rows`] handle (in-memory chunks, persisted
+/// stripes, grown tails, or masked deletes/updates) together with read-only metadata, key/index
+/// introspection, and constraint validation without coupling core planner, executor, or engine
+/// crates to concrete storage implementations.
+pub trait RowStorage: PointLookup + Debug + Send + Sync {
+    /// Returns the underlying columnar [`Rows`] representation.
+    fn rows(&self) -> &Rows;
+
+    /// Whether this storage supports masked in-place deletes and updates without reading full rows.
+    fn supports_masked_writes(&self) -> bool {
+        self.rows().is_native()
+    }
+
+    /// Unqualified table name owned by this storage.
+    fn table_name(&self) -> &str;
+
+    /// Column schema in order.
+    fn columns(&self) -> &[Field];
+
+    /// Finds a column index by name, preferring an exact byte match over a case-insensitive match.
+    fn column_index(&self, name: &str) -> Option<usize> {
+        self.columns()
+            .iter()
+            .position(|column| column.name == name)
+            .or_else(|| {
+                self.columns().iter().position(|column| column.name.eq_ignore_ascii_case(name))
+            })
+    }
+
+    /// Monotonic revision number stamped on mutations.
+    fn revision(&self) -> u64;
+
+    /// Current row-numbering frame; preserved by appends and in-place updates, changed when rows
+    /// shift.
+    fn frame(&self) -> u64;
+
+    /// Key-placing epoch; preserved when every key stays in its row, bumped when keys move.
+    fn placed(&self) -> u64;
+
+    /// Rows appended since the backing file was last written whole.
+    fn drift(&self) -> usize;
+
+    /// Declared physical clustering order, if any.
+    fn clustering(&self) -> Option<&Clustering>;
+
+    /// Whether the declared clustering matches the persisted file's recorded clustering.
+    fn clustering_is_stored(&self) -> bool;
+
+    /// Whether the persisted file records the table's declared clustering, ignoring tail appends.
+    fn file_declares_clustering(&self) -> bool;
+
+    /// Whether the persisted file records the same `NOT NULL` flags (`columns`) and `constraints`.
+    /// Returns `true` for pure in-memory tables, which a checkpoint writes whole.
+    fn declared_is_stored(&self, columns: &[Field], constraints: &Constraints) -> bool;
+
+    /// Storage part encoding and statistics metadata for one column (for `pragma_storage_info`).
+    ///
+    /// # Errors
+    /// Returns an error if `column` is out of bounds or a stored page cannot be read.
+    fn stored_parts(&self, column: usize) -> Result<Vec<StoredPart>>;
+
+    /// Active uniqueness guards (primary/unique keys followed by plain unique indexes).
+    fn guards(&self) -> &[KeySpec];
+
+    /// Plain non-unique indexes for prefix and keyed lookups.
+    fn non_unique_indexes(&self) -> &[Vec<usize>];
+
+    /// Whether a `DELETE` or patched `UPDATE` can mark/patch rows beside the backing file without
+    /// rewriting kept rows.
+    fn takes_rows(&self) -> bool;
+
+    /// The columns of each key and plain unique index, in guard order, used for sealed key runs.
+    fn point_keys(&self) -> Vec<&[usize]>;
+
+    /// Whether [`PointLookup::point`] can find a row by `key`.
+    fn finds_by(&self, key: &[usize]) -> bool;
+
+    /// Whether [`PointLookup::range`] can read rows in the order of single column `key`.
+    fn ranges_by(&self, key: usize) -> bool;
+
+    /// Whether [`PointLookup::prefix`] can read rows matching leading columns `front` (and optional
+    /// next column `next`).
+    fn reads_front(&self, front: &[usize], next: Option<usize>) -> bool;
+
+    /// Reads the rows named by `numbers` (strictly increasing) with `values` overlaid into
+    /// `targets`.
+    ///
+    /// # Errors
+    /// Returns an error if the table is not backed by a persisted file, a row number is out of
+    /// bounds, or reading a part fails.
+    fn patched_rows(
+        &self,
+        numbers: &[u64],
+        targets: &[usize],
+        values: &[Chunk],
+    ) -> Result<Vec<Chunk>>;
+
+    /// Validates that no existing row holds a `NULL` in `column`.
+    ///
+    /// # Errors
+    /// Returns a `NOT NULL` constraint error naming the first offending row, or an error if rows
+    /// cannot be read.
+    fn validate_not_null(&self, column: usize) -> Result<()>;
+
+    /// Validates existing rows before adding a new `PRIMARY KEY` or `UNIQUE` key/index over
+    /// `columns`.
+    ///
+    /// # Errors
+    /// Returns a constraint error if `primary` is true and any row has a `NULL` in `columns`, or
+    /// if existing rows contain duplicate keys.
+    fn validate_new_key(&self, columns: &[usize], primary: bool) -> Result<()>;
+
+    /// Returns the encoded key set (`Seen`) for guard index `guard_idx` (using the cached set if
+    /// already built, or scanning the key columns from rows otherwise).
+    ///
+    /// # Errors
+    /// Returns an error if `guard_idx` is out of bounds or scanning rows fails.
+    fn guard_seen(&self, guard_idx: usize) -> Result<Seen>;
+}
+
+/// Mutable columnar row-table capability supporting transactional writes, constraint validation,
+/// snapshot rebinding, and metadata synchronization without naming concrete storage types.
+pub trait RowStorageMut: RowStorage + PointLookup {
+    /// Returns the mutable in-memory append buffer backing this table.
+    fn rows_mut(&mut self) -> &mut MemoryTable;
+
+    /// Appends a single chunk, enforcing `NOT NULL` and uniqueness guards.
+    ///
+    /// # Errors
+    /// Returns an error if the chunk schema mismatches or a constraint is violated.
+    fn append(&mut self, chunk: Chunk) -> Result<()>;
+
+    /// Appends all chunks, computing statistics on up to `workers` threads.
+    ///
+    /// # Errors
+    /// Returns an error if any chunk violates `NOT NULL` or uniqueness constraints.
+    fn append_all(&mut self, chunks: Vec<Chunk>, workers: usize) -> Result<()>;
+
+    /// Appends rows added by a committing transaction into the committed table.
+    ///
+    /// # Errors
+    /// Returns an error if any chunk violates `NOT NULL` or uniqueness constraints.
+    fn append_committing(&mut self, chunks: Vec<Chunk>, workers: usize) -> Result<()>;
+
+    /// Appends a single row of values, enforcing `NOT NULL` and uniqueness guards.
+    ///
+    /// # Errors
+    /// Returns an error if the row width/types mismatch or a constraint is violated.
+    fn append_row(&mut self, row: &[Value]) -> Result<()>;
+
+    /// Appends multiple rows of values, enforcing `NOT NULL` and uniqueness guards.
+    ///
+    /// # Errors
+    /// Returns an error if any row mismatches or violates a constraint.
+    fn append_rows(&mut self, rows: &[Vec<Value>]) -> Result<()>;
+
+    /// Writes `values` over `targets` of the row at `spot` in place, returning whether the fast
+    /// in-place update succeeded.
+    ///
+    /// # Errors
+    /// Returns an error if `NOT NULL` is violated or `spot` is out of bounds.
+    fn put_row(
+        &mut self,
+        spot: Spot,
+        targets: &[usize],
+        values: &[Value],
+        row: &Chunk,
+    ) -> Result<bool>;
+
+    /// Writes replacement `rows` over the ascending row `numbers` in place, returning whether all
+    /// rows could be updated in place.
+    ///
+    /// # Errors
+    /// Returns an error if row counts mismatch, a number is out of bounds, or `NOT NULL` fails.
+    fn put_rows(&mut self, numbers: &[u64], rows: &[Chunk]) -> Result<bool>;
+
+    /// Marks the ascending row `numbers` as deleted beside a persisted file without rewriting kept
+    /// rows.
+    ///
+    /// # Errors
+    /// Returns an error if [`RowStorage::takes_rows`] is false or a row number is out of bounds.
+    fn take_rows(&mut self, numbers: &[u64]) -> Result<()>;
+
+    /// Removes the ascending row `numbers` regardless of backing storage, updating key guards and
+    /// point caches.
+    ///
+    /// # Errors
+    /// Returns an error if a row number is out of bounds or not strictly increasing.
+    fn remove_rows(&mut self, numbers: &[u64], workers: usize) -> Result<()>;
+
+    /// Patches the ascending row `numbers` with full replacement `rows` (`targets` being the
+    /// changed columns) beside a persisted file.
+    ///
+    /// # Errors
+    /// Returns an error if [`RowStorage::takes_rows`] is false, a number is out of bounds, or
+    /// `NOT NULL` is violated.
+    fn patch_rows(&mut self, numbers: &[u64], targets: &[usize], rows: &[Chunk]) -> Result<()>;
+
+    /// Replaces all rows of the table with `chunks`, validating constraints and advancing the row
+    /// frame.
+    ///
+    /// # Errors
+    /// Returns an error if any chunk violates `NOT NULL` or uniqueness constraints.
+    fn replace_all(&mut self, chunks: Vec<Chunk>, workers: usize) -> Result<()>;
+
+    /// Replaces all rows with `chunks` in the same order while preserving the current row frame.
+    ///
+    /// # Errors
+    /// Returns an error if `chunks` has fewer rows than the table or violates a constraint.
+    fn update_all(&mut self, chunks: Vec<Chunk>, workers: usize) -> Result<()>;
+
+    /// Temporarily swaps `chunks` in as the table's rows and returns the previous [`Rows`] handle
+    /// (used for `RETURNING` and `CHECK` evaluation).
+    ///
+    /// # Errors
+    /// Returns an error if any chunk does not match the table schema.
+    fn stand_in(&mut self, chunks: Vec<Chunk>, workers: usize) -> Result<Rows>;
+
+    /// Restores the [`Rows`] handle previously returned by [`Self::stand_in`].
+    fn put_back(&mut self, rows: Rows);
+
+    /// Replaces an empty mutable table with its newly committed persisted snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if rows are already present or the persisted schema differs.
+    fn commit_native(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()>;
+
+    /// Rebinds this table to a committed persisted snapshot holding the same schema and row count.
+    ///
+    /// # Errors
+    /// Returns an error if the persisted schema or row count differs.
+    fn rebind_native(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()>;
+
+    /// Refuses rows in `chunks` whose key exists in `self` (committed) and did not exist in
+    /// `before` (transaction snapshot).
+    ///
+    /// # Errors
+    /// Returns a duplicate-key constraint error, or an error if scanning rows fails.
+    fn refuse_keys_since(&mut self, before: &dyn RowStorage, chunks: &[Chunk]) -> Result<()>;
+
+    /// Consolidates split uniqueness key runs and point-lookup delta entries once snapshots drop.
+    fn settle_keys(&mut self);
+
+    /// Drops cached uniqueness key sets so they are rebuilt lazily on the next write.
+    fn reset_seen(&mut self);
+
+    /// Materializes a persisted table's rows into memory (for `ALTER TABLE` renames/rewrites).
+    ///
+    /// # Errors
+    /// Returns an error if reading persisted chunks or rebuilding in-memory rows fails.
+    fn materialize_if_persisted(&mut self, workers: usize) -> Result<()>;
+
+    /// Updates [`RowStorage::drift`] after a checkpoint.
+    fn set_drift(&mut self, drift: usize);
+
+    /// Adopts `frame` as the row-numbering frame for a rebased table preserving row positions.
+    fn renumber_as(&mut self, frame: u64);
+
+    /// Sets the revision number so catalog metadata and storage remain in lockstep.
+    fn set_revision(&mut self, revision: u64);
+
+    /// Renames the unqualified table name.
+    fn set_name(&mut self, table: String);
+
+    /// Updates the declared clustering order.
+    fn set_clustering(&mut self, clustering: Option<Clustering>);
+
+    /// Replaces the column schema metadata.
+    fn set_columns(&mut self, columns: Vec<Field>);
+
+    /// Synchronizes guard and non-unique index definitions, clearing cached key sets and points.
+    fn sync_indexes(&mut self, guards: Vec<KeySpec>, non_unique_indexes: Vec<Vec<usize>>);
+
+    /// Updates columns, guards, and non-unique indexes, marking primary key columns `NOT NULL` and
+    /// validating existing rows against every guard.
+    ///
+    /// # Errors
+    /// Returns an error if a key column is out of bounds or existing rows violate any guard.
+    fn set_guards(
+        &mut self,
+        columns: Vec<Field>,
+        guards: Vec<KeySpec>,
+        non_unique_indexes: Vec<Vec<usize>>,
+    ) -> Result<()>;
+
+    /// Sets `revision`, advances key placing, and drops cached point lookups.
+    fn touch(&mut self, revision: u64);
+
+    /// Sets `revision` while keeping the current key placing and point lookups.
+    fn touch_rows(&mut self, revision: u64);
+}
+
 /// Transactional write handle for inserting, deleting, or updating rows in a [`TableStorage`].
 pub trait TableWriter: Debug + Send {
     /// Appends a batch of rows and returns the number of rows written.
@@ -132,6 +477,13 @@ pub trait TableWriter: Debug + Send {
 
 /// Unified table storage contract replacing concrete `enum Rows` branching in `brew-catalog`.
 pub trait TableStorage: Debug + Send + Sync {
+    /// Upcasts to [`Any`] for backend-specific downcasting.
+    fn as_any(&self) -> &dyn Any;
+
+    /// Mutably upcasts to [`Any`] for backend-specific in-place downcasting (e.g., COW mutation
+    /// via `Arc::get_mut`).
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+
     /// Storage backend name (for example `"memory"` or `"native"`).
     fn backend_name(&self) -> &'static str;
 
@@ -156,12 +508,6 @@ pub trait TableStorage: Debug + Send + Sync {
     /// Case-insensitive column index lookup by column name.
     fn column_index(&self, name: &str) -> Option<usize> {
         self.schema().iter().position(|field| field.name.eq_ignore_ascii_case(name))
-    }
-
-    /// Optional direct access to backing [`crate::rows::Rows`] storage for zero-overhead scans,
-    /// zone-map pruning, link joins, and certified aggregates.
-    fn rows(&self) -> Option<&crate::rows::Rows> {
-        None
     }
 
     /// Monotonic revision number incremented on committed mutations.
@@ -199,6 +545,51 @@ pub trait TableStorage: Debug + Send + Sync {
     fn key_relation(&self, _name: &str) -> Option<Arc<dyn KeyRelation>> {
         None
     }
+
+    /// Optional keyed point, range, prefix, and spot lookup capability.
+    fn point_lookup(&self) -> Option<&dyn PointLookup> {
+        None
+    }
+
+    /// Optional columnar [`RowStorage`] capability for vectorized scan/fetch fast paths.
+    fn row_storage(&self) -> Option<&dyn RowStorage> {
+        None
+    }
+
+    /// Optional mutable columnar [`RowStorageMut`] capability for in-place and copy-on-write row
+    /// mutations.
+    fn row_storage_mut(&mut self) -> Option<&mut dyn RowStorageMut> {
+        None
+    }
+
+    /// Clones this storage handle into a fresh owned [`Arc<dyn TableStorage>`] for copy-on-write
+    /// snapshot isolation without naming concrete storage types.
+    fn clone_storage(&self) -> Option<Arc<dyn TableStorage>> {
+        None
+    }
+}
+
+/// Read-only table and virtual system-table lookup contract implemented by the coordinating
+/// engine and shared across binding and execution backends.
+pub trait TableResolver<'a>: Debug + Send + Sync {
+    /// Resolves a three-part table identifier `(catalog, schema, table)` to its [`TableStorage`].
+    ///
+    /// # Errors
+    /// Returns a catalog error if the database, schema, or table does not exist.
+    fn resolve_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<&'a dyn TableStorage>;
+
+    /// Optional [`SystemTableProvider`] serving catalog-backed virtual metadata tables.
+    fn system_tables(&self) -> Option<&dyn SystemTableProvider> {
+        None
+    }
+
+    /// Clones a shared handle for recursive CTE rounds executed after query construction.
+    fn share(&self) -> Arc<dyn TableResolver<'a> + 'a>;
 }
 
 /// One opened database storage container (memory or persisted native file).

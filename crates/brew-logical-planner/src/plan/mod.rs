@@ -100,8 +100,9 @@ pub type PipelineRef = u32;
 
 pub use arena::InsertOperator;
 pub use crate::operators::{
-    Aggregate, Consistent, CrossProduct, CteScan, DependentJoin, Distinct, Dummy, ExpressionRoot,
-    ExpressionScope, Fetch, Filter, Get, Join, LateralFunction, Limit, LimitPercent, LimitTies,
-    LinkJoin, LogicalOperator, LogicalOperatorVisitor, MaterializedCte, Project, RecursiveCte,
-    SetOp, Sort, TableFetch, TableFunction, TableVisibility, TopN, Values, Window,
+    Aggregate, Consistent, CrossProduct, CteScan, DependentJoin, Distinct, Dummy, Explain,
+    ExpressionRoot, ExpressionScope, Fetch, Filter, Get, Join, LateralFunction, Limit,
+    LimitPercent, LimitTies, LinkJoin, LogicalOperator, LogicalOperatorVisitor, MaterializedCte,
+    Project, RecursiveCte, SetOp, Sort, TableFetch, TableFunction, TableVisibility, TopN, Values,
+    Window,
 };

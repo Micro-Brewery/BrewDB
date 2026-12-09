@@ -17,6 +17,7 @@ use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, Stat, Valu
 use brew_io::glob::has_magic;
 use brew_io::{Filesystem, RealFilesystem, expand};
 use brew_vector::Chunk;
+use brew_vector::compress::Codec;
 
 /// The name of the setting the binder writes into a `COPY t FROM` plan to say the column types are
 /// the table's rather than the sniffer's, with the number of columns the table has as its value.
@@ -483,6 +484,187 @@ pub trait CsvFileReader: Debug + Send {
     fn into_split(self: Box<Self>, ranges: usize) -> Arc<dyn CsvFileSplit>;
 }
 
+/// Options for writing a CSV file (`COPY ... TO ... (FORMAT csv)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsvWriteOptions {
+    /// Whether the first line names the columns.
+    pub header: bool,
+    /// What goes between two values.
+    pub delimiter: String,
+    /// What a value is quoted with.
+    pub quote: String,
+    /// What comes before a quote inside a quoted value.
+    pub escape: String,
+    /// What a null is written as.
+    pub null: String,
+    /// The columns every value of which is quoted, by name.
+    pub force_quote: Vec<String>,
+    /// Whether every column is quoted (`FORCE_QUOTE *`).
+    pub force_quote_all: bool,
+}
+
+impl Default for CsvWriteOptions {
+    fn default() -> Self {
+        Self {
+            header: true,
+            delimiter: ",".to_string(),
+            quote: "\"".to_string(),
+            escape: "\"".to_string(),
+            null: String::new(),
+            force_quote: Vec::new(),
+            force_quote_all: false,
+        }
+    }
+}
+
+/// Options for writing a JSON file (`COPY ... TO ... (FORMAT json)`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JsonWriteOptions {
+    /// Whether the rows go in one JSON array rather than one object per line.
+    pub array: bool,
+    /// Optional `strftime` format a `DATE` is written with; `None` writes its cast to `VARCHAR`.
+    pub date_format: Option<String>,
+    /// Optional `strftime` format a timestamp of any precision or zone is written with.
+    pub timestamp_format: Option<String>,
+}
+
+/// Options for writing a Parquet file (`COPY ... TO ... (FORMAT parquet)`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParquetWriteOptions {
+    /// Page compression codec (`Snappy` by default).
+    pub compression: Codec,
+    /// Optional ZSTD compression level (`COMPRESSION_LEVEL`).
+    pub compression_level: Option<i64>,
+    /// Target number of rows per row group (`ROW_GROUP_SIZE`).
+    pub row_group_size: u64,
+    /// Key-value metadata pairs written into the footer (`KV_METADATA`), in order.
+    pub kv_metadata: Vec<(String, Vec<u8>)>,
+    /// Schema field IDs (`FIELD_IDS`), when specified.
+    pub field_ids: Vec<FieldId>,
+    /// Parquet format version (`1` for V1, `2` for V2).
+    pub parquet_version: i32,
+    /// Maximum dictionary entries (`DICTIONARY_SIZE_LIMIT`); `None` follows the row-group size.
+    pub dictionary_size_limit: Option<u64>,
+    /// Maximum string/blob dictionary page size (`STRING_DICTIONARY_PAGE_SIZE_LIMIT`).
+    pub string_dictionary_page_size_limit: u64,
+    /// Target maximum data page size (`DATA_PAGE_SIZE_LIMIT`).
+    pub data_page_size_limit: u64,
+    /// Bloom filter false-positive ratio, or `None` when `WRITE_BLOOM_FILTER false`.
+    pub bloom_filter_false_positive_ratio: Option<f64>,
+    /// Writer identification string stored in the Parquet footer (`created_by`).
+    pub created_by: String,
+}
+
+impl ParquetWriteOptions {
+    /// Default target rows per Parquet row group.
+    pub const DEFAULT_ROW_GROUP_SIZE: u64 = 122_880;
+    /// Largest `STRING_DICTIONARY_PAGE_SIZE_LIMIT`, which is also the default.
+    pub const MOST_STRING_DICTIONARY: u64 = 1 << 30;
+    /// Largest `DATA_PAGE_SIZE_LIMIT`, which is also the default.
+    pub const MOST_DATA_PAGE: u64 = 100 << 20;
+    /// Default `created_by` string written into Parquet footers.
+    pub const DEFAULT_CREATED_BY: &str = concat!("brew version ", env!("CARGO_PKG_VERSION"));
+}
+
+impl Default for ParquetWriteOptions {
+    fn default() -> Self {
+        Self {
+            compression: Codec::Snappy,
+            compression_level: None,
+            row_group_size: Self::DEFAULT_ROW_GROUP_SIZE,
+            kv_metadata: Vec::new(),
+            field_ids: Vec::new(),
+            parquet_version: 1,
+            dictionary_size_limit: None,
+            string_dictionary_page_size_limit: Self::MOST_STRING_DICTIONARY,
+            data_page_size_limit: Self::MOST_DATA_PAGE,
+            bloom_filter_false_positive_ratio: Some(0.01),
+            created_by: Self::DEFAULT_CREATED_BY.to_string(),
+        }
+    }
+}
+
+/// Typed format-specific write options for `COPY ... TO`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CopyFormatOptions {
+    /// Delimited text output (`FORMAT csv`).
+    Csv(CsvWriteOptions),
+    /// Line-delimited JSON or JSON array output (`FORMAT json`).
+    Json(JsonWriteOptions),
+    /// Apache Parquet columnar output (`FORMAT parquet`).
+    Parquet(ParquetWriteOptions),
+}
+
+impl CopyFormatOptions {
+    /// Minimum batch row count before file rotation may split output (`row_group_size` for
+    /// Parquet, `0` for CSV and JSON).
+    #[must_use]
+    pub const fn min_rotation_rows(&self) -> u64 {
+        match self {
+            Self::Parquet(options) => options.row_group_size,
+            Self::Csv(_) | Self::Json(_) => 0,
+        }
+    }
+}
+
+/// Per-column statistics reported by a finished [`FormatWriter`] (used by `RETURN_STATS`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WrittenColumnStats {
+    /// The name of the column and of each column it is in, outermost first, omitting the repeated
+    /// group of a list or map.
+    pub path: Vec<String>,
+    /// Total values stored (including nulls; under a list this counts its levels).
+    pub values: i64,
+    /// Number of null values.
+    pub nulls: i64,
+    /// Number of NaN values for a `FLOAT` or `DOUBLE` column, or `None` for any other type.
+    pub nans: Option<i64>,
+    /// Bytes occupied by this column's chunks in the file, page headers included.
+    pub size: i64,
+    /// Smallest non-null, non-NaN value, or `None` if unbounded across row groups.
+    pub min: Option<Value>,
+    /// Largest non-null, non-NaN value, or `None` if unbounded across row groups.
+    pub max: Option<Value>,
+    /// Whether [`WrittenColumnStats::min`] is exact rather than truncated.
+    pub min_exact: bool,
+    /// Whether [`WrittenColumnStats::max`] is exact rather than truncated and raised.
+    pub max_exact: bool,
+}
+
+/// Summary statistics produced when finalizing a [`FormatWriter`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WrittenFileStats {
+    /// Total rows written.
+    pub rows: usize,
+    /// Total bytes written (including headers, footers, and buffered output).
+    pub bytes: u64,
+    /// Footer metadata size in bytes (`0` for formats without a footer).
+    pub footer_bytes: u64,
+    /// Per-column statistics (populated for Parquet).
+    pub columns: Vec<WrittenColumnStats>,
+    /// Number of row groups written (populated for Parquet).
+    pub row_groups: usize,
+}
+
+/// Pure streaming chunk-level file-format encoder abstraction.
+pub trait FormatWriter: Debug + Send {
+    /// Encodes and writes one chunk of rows to the underlying stream.
+    ///
+    /// # Errors
+    /// Returns an error on type conversion, encoding, or I/O failure.
+    fn write_chunk(&mut self, chunk: &Chunk) -> Result<()>;
+
+    /// Total bytes written so far (buffered or flushed).
+    fn bytes_written(&self) -> u64;
+
+    /// Flushes any pending rows, writes trailers/footers, flushes the stream, and returns file
+    /// statistics.
+    ///
+    /// # Errors
+    /// Returns an error on encoding or I/O failure.
+    fn finish(self: Box<Self>) -> Result<WrittenFileStats>;
+}
+
 /// Bind-time and scan-time external format contract implemented by `brew-formats`.
 ///
 /// Decouples `brew-logical-planner` and `brew-exec-vectorized` from concrete Parquet, CSV,
@@ -625,6 +807,25 @@ pub trait FormatInspector: Debug + Send + Sync {
         probe: &Value,
         time_zone: SessionTimeZone,
     ) -> Result<Vec<Vec<Value>>>;
+
+    /// Opens a streaming [`FormatWriter`] targeting `path` with the given schema and options.
+    ///
+    /// # Errors
+    /// Returns an error if the output file cannot be created, options are invalid for `fields`, or
+    /// writing the format header fails.
+    fn open_writer(
+        &self,
+        path: &str,
+        fields: &[Field],
+        options: &CopyFormatOptions,
+        time_zone: SessionTimeZone,
+    ) -> Result<Box<dyn FormatWriter>>;
+
+    /// Percent-encodes one Hive partition key/segment name.
+    fn hive_encode_segment(&self, text: &str) -> String;
+
+    /// Percent-encodes one Hive partition value (`None` encodes as `__HIVE_DEFAULT_PARTITION__`).
+    fn hive_encode_value(&self, value: Option<&str>) -> String;
 }
 
 #[derive(Debug)]
@@ -742,6 +943,24 @@ impl FormatInspector for UnregisteredFormatInspector {
         _time_zone: SessionTimeZone,
     ) -> Result<Vec<Vec<Value>>> {
         Err(unregistered_inspector_error())
+    }
+
+    fn open_writer(
+        &self,
+        _path: &str,
+        _fields: &[Field],
+        _options: &CopyFormatOptions,
+        _time_zone: SessionTimeZone,
+    ) -> Result<Box<dyn FormatWriter>> {
+        Err(unregistered_inspector_error())
+    }
+
+    fn hive_encode_segment(&self, text: &str) -> String {
+        text.to_string()
+    }
+
+    fn hive_encode_value(&self, value: Option<&str>) -> String {
+        value.unwrap_or("__HIVE_DEFAULT_PARTITION__").to_string()
     }
 }
 

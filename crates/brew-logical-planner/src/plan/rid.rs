@@ -168,6 +168,9 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Carried]) -> Carried {
         fn visit_dummy(&mut self, _: &logical::Dummy) {
             self.out = Carried::none();
         }
+        fn visit_explain(&mut self, _: &logical::Explain) {
+            self.out = Carried::none();
+        }
         fn visit_values(&mut self, _: &logical::Values) {
             self.out = Carried::none();
         }
@@ -721,5 +724,21 @@ mod tests {
         let all = rids_of(&plan);
         assert_eq!(all[project as usize].tables().collect::<Vec<_>>(), vec![0]);
         assert_eq!(all[filter as usize].tables().collect::<Vec<_>>(), vec![0]);
+    }
+
+    #[test]
+    fn an_explain_produces_plan_text_and_carries_no_rid() {
+        let mut plan = Plan::new();
+        let input = scan(&mut plan, 0);
+        let node = plan.add_node(logical::Explain {
+            input,
+            index: 1,
+            analyze: false,
+            statistics: false,
+            codegen: false,
+            postgres: None,
+        });
+        plan.set_root(node);
+        assert!(root(&plan).is_empty(), "explain rows describe a plan, not base table rows");
     }
 }

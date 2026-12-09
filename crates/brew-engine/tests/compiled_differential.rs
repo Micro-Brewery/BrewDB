@@ -1,8 +1,9 @@
 //! Every test runs a plan through both engines and compares the rows, which is the differential
 //! check of `docs/specs/compiler/15-correctness.md` at its smallest.
 
-use brew_catalog::{Catalog, QualifiedName};
+use brew_catalog::QualifiedName;
 use brew_common::{Cancel, Error, ErrorCode, Field, LogicalType, Memory, Result, Session, Value};
+use brew_engine::DatabaseState;
 use brew_pipeline::Pool;
 use brew_logical_planner::Plan;
 use brew_exec_compiled::codegen::Out;
@@ -11,10 +12,13 @@ use brew_vector::Chunk;
 
 /// `t` has repeats, nulls, a long string and more rows than one chunk holds, so a pipeline sees
 /// more than one morsel.
-fn catalog() -> Catalog {
-    let mut catalog = Catalog::new();
+fn catalog() -> DatabaseState {
+    brew_storage::persisted::register_default_persisted_store(std::sync::Arc::new(
+        brew_storage_cask::CaskStore::new(),
+    ));
+    let mut state = DatabaseState::new();
     let t = QualifiedName::new("memory", "main", "t");
-    catalog
+    state
         .create_table(
             t.clone(),
             vec![Field::new("x", LogicalType::Integer), Field::new("s", LogicalType::Varchar)],
@@ -32,30 +36,30 @@ fn catalog() -> Catalog {
             vec![x, s]
         })
         .collect();
-    catalog
-        .table_mut(&t)
+    state
+        .row_storage_mut(&t)
         .expect("the table just created")
         .rows_mut()
         .append_rows(&rows)
         .expect("rows of the table's own types");
     let big = QualifiedName::new("memory", "main", "big");
-    catalog
+    state
         .create_table(big.clone(), vec![Field::new("x", LogicalType::Integer)])
         .expect("a fresh table");
-    catalog
-        .table_mut(&big)
+    state
+        .row_storage_mut(&big)
         .expect("the table just created")
         .rows_mut()
         .append_rows(&[vec![Value::Integer(i32::MAX)], vec![Value::Integer(1)]])
         .expect("two rows");
     // `clean` has no NULL and many chunks.
     let clean = QualifiedName::new("memory", "main", "clean");
-    catalog
+    state
         .create_table(clean.clone(), vec![Field::new("x", LogicalType::Integer)])
         .expect("a fresh table");
     let rows: Vec<Vec<Value>> = (0..40_000).map(|i| vec![Value::Integer(i)]).collect();
-    catalog
-        .table_mut(&clean)
+    state
+        .row_storage_mut(&clean)
         .expect("the table just created")
         .rows_mut()
         .append_rows(&rows)
@@ -63,7 +67,7 @@ fn catalog() -> Catalog {
     // `runs` holds its keys in runs, some of them NULL, the way a file sorted on them does. Its
     // `h` spans all of SMALLINT and is NULL in every row whose `k` is 5.
     let runs = QualifiedName::new("memory", "main", "runs");
-    catalog
+    state
         .create_table(
             runs.clone(),
             vec![
@@ -86,8 +90,8 @@ fn catalog() -> Catalog {
             vec![k, j, h]
         })
         .collect();
-    catalog
-        .table_mut(&runs)
+    state
+        .row_storage_mut(&runs)
         .expect("the table just created")
         .rows_mut()
         .append_rows(&rows)
@@ -95,7 +99,7 @@ fn catalog() -> Catalog {
     // `wide` has more keys than a worker's table holds before it forgets them, and every key is
     // new until the first five thousand come back.
     let wide = QualifiedName::new("memory", "main", "wide");
-    catalog
+    state
         .create_table(
             wide.clone(),
             vec![Field::new("k", LogicalType::BigInt), Field::new("j", LogicalType::Integer)],
@@ -104,8 +108,8 @@ fn catalog() -> Catalog {
     let rows: Vec<Vec<Value>> = (0..50_000i64)
         .map(|i| vec![Value::BigInt(i % 45_000), Value::Integer((i % 7) as i32)])
         .collect();
-    catalog
-        .table_mut(&wide)
+    state
+        .row_storage_mut(&wide)
         .expect("the table just created")
         .rows_mut()
         .append_rows(&rows)
@@ -114,7 +118,7 @@ fn catalog() -> Catalog {
     // whose price is too wide for a narrower decimal.
     let dec = QualifiedName::new("memory", "main", "dec");
     let money = LogicalType::Decimal { width: 15, scale: 2 };
-    catalog
+    state
         .create_table(
             dec.clone(),
             vec![
@@ -134,8 +138,8 @@ fn catalog() -> Catalog {
         })
         .chain([vec![Value::Integer(9), cents(99_999_999_999), cents(5)]])
         .collect();
-    catalog
-        .table_mut(&dec)
+    state
+        .row_storage_mut(&dec)
         .expect("the table just created")
         .rows_mut()
         .append_rows(&rows)
@@ -144,7 +148,7 @@ fn catalog() -> Catalog {
     // the statistics bound every product of them.
     let lines = QualifiedName::new("memory", "main", "lines");
     let money = LogicalType::Decimal { width: 15, scale: 2 };
-    catalog
+    state
         .create_table(
             lines.clone(),
             vec![
@@ -160,8 +164,8 @@ fn catalog() -> Catalog {
             vec![Value::Integer((i % 4) as i32), p, cents(i % 11)]
         })
         .collect();
-    catalog
-        .table_mut(&lines)
+    state
+        .row_storage_mut(&lines)
         .expect("the table just created")
         .rows_mut()
         .append_rows(&rows)
@@ -169,7 +173,7 @@ fn catalog() -> Catalog {
     // `names` holds strings on either side of the longest one a header holds whole, and long
     // ones that share their length and first four bytes, in runs and alone.
     let names = QualifiedName::new("memory", "main", "names");
-    catalog
+    state
         .create_table(
             names.clone(),
             vec![Field::new("s", LogicalType::Varchar), Field::new("k", LogicalType::Integer)],
@@ -195,15 +199,15 @@ fn catalog() -> Catalog {
             vec![s, Value::Integer((i % 3) as i32)]
         })
         .collect();
-    catalog
-        .table_mut(&names)
+    state
+        .row_storage_mut(&names)
         .expect("the table just created")
         .rows_mut()
         .append_rows(&rows)
         .expect("rows of the table's own types");
     // `huge` holds values near both ends of BIGINT, so that any sum of a few of them leaves it.
     let huge = QualifiedName::new("memory", "main", "huge");
-    catalog
+    state
         .create_table(
             huge.clone(),
             vec![Field::new("k", LogicalType::Integer), Field::new("v", LogicalType::BigInt)],
@@ -219,17 +223,17 @@ fn catalog() -> Catalog {
             vec![Value::Integer((i / 700 % 4) as i32), v]
         })
         .collect();
-    catalog
-        .table_mut(&huge)
+    state
+        .row_storage_mut(&huge)
         .expect("the table just created")
         .rows_mut()
         .append_rows(&rows)
         .expect("rows of the table's own types");
     let empty = QualifiedName::new("memory", "main", "empty");
-    catalog
+    state
         .create_table(empty, vec![Field::new("x", LogicalType::Integer)])
         .expect("a fresh table");
-    catalog
+    state
 }
 
 const SCAN: &str = "Get memory.main.t AS t #0 [x::INTEGER, s::VARCHAR]";
@@ -283,12 +287,13 @@ fn answer(text: &str, options: Options) -> Result<Answer> {
     let pool = Pool::default();
     // The rows are read even where the table's statistics answer, so it is the code that is tested.
     let options = Options { rows: true, ..options };
-    let compiled = brew_engine::compile_plan(&plan, Some(&catalog), &cancel, options)
+    let catalog_ref = &catalog;
+    let host = brew_exec_vectorized::scan_driver(&plan, &catalog_ref);
+    let compiled = brew_engine::compile_plan(&plan, Some(&host), &cancel, options)
         .expect("the compiled engine takes it");
     let memory = Memory::unlimited();
     let seams = brew_common::seam::Settings::new();
     let session = Session::new();
-    let host = brew_engine::compiled_host(&plan, &catalog);
     let under = Under {
         execution: brew_pipeline::Execution {
             query_id: 1,
@@ -313,7 +318,7 @@ fn answer(text: &str, options: Options) -> Result<Answer> {
 fn both(text: &str) -> (Vec<Vec<Value>>, Result<Vec<Vec<Value>>>) {
     let catalog = catalog();
     let plan = Plan::parse(text).expect("a well formed plan");
-    let first = brew_exec_vectorized::build(&plan, &brew_engine::EngineCatalog::new(&catalog))
+    let first = brew_exec_vectorized::build(&plan, &&catalog)
         .expect("the vectorized engine builds")
         .collect(&Cancel::new(), &Pool::default())
         .expect("the vectorized engine runs");
@@ -375,7 +380,8 @@ fn a_guard_that_fails_in_a_body_sends_the_morsel_back_and_is_given_up_after_thre
     let cancel = Cancel::new();
     let (pool, memory, seams, session) =
         (Pool::default(), Memory::unlimited(), brew_common::seam::Settings::new(), Session::new());
-    let host = brew_engine::compiled_host(&plan, &catalog);
+    let catalog_ref = &catalog;
+    let host = brew_exec_vectorized::scan_driver(&plan, &catalog_ref);
     let under = Under {
         execution: brew_pipeline::Execution {
             query_id: 1,
@@ -583,7 +589,7 @@ fn an_overflow_is_the_error_the_vectorized_engine_raises() {
     let text = "Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]\n  Get memory.main.big AS big #0 [x::INTEGER]";
     let plan = Plan::parse(text).expect("a well formed plan");
     let cat = catalog();
-    let first = brew_exec_vectorized::build(&plan, &brew_engine::EngineCatalog::new(&cat))
+    let first = brew_exec_vectorized::build(&plan, &&cat)
         .expect("the vectorized engine builds")
         .collect(&Cancel::new(), &Pool::default())
         .expect_err("the add overflows");
@@ -596,7 +602,7 @@ fn an_overflow_is_the_error_the_vectorized_engine_raises() {
 fn fails_the_same(text: &str) -> Error {
     let plan = Plan::parse(text).expect("a well formed plan");
     let cat = catalog();
-    let first = brew_exec_vectorized::build(&plan, &brew_engine::EngineCatalog::new(&cat))
+    let first = brew_exec_vectorized::build(&plan, &&cat)
         .expect("the vectorized engine builds")
         .collect(&Cancel::new(), &Pool::default())
         .expect_err("the vectorized engine fails");
@@ -696,8 +702,11 @@ fn arithmetic_the_statistics_bound_has_no_overflow_check_in_the_version_with_no_
     same(&text, false);
     let catalog = catalog();
     let plan = Plan::parse(&text).expect("a well formed plan");
-    let compiled = brew_engine::compile_plan(&plan, Some(&catalog), &Cancel::new(), Options::default())
-        .expect("it is taken");
+    let catalog_ref = &catalog;
+    let driver = brew_exec_vectorized::scan_driver(&plan, &catalog_ref);
+    let compiled =
+        brew_engine::compile_plan(&plan, Some(&driver), &Cancel::new(), Options::default())
+            .expect("it is taken");
     let body = compiled.query().bodies[0].as_ref().expect("a pipeline");
     let mut ranged: Vec<usize> = body.ranged.iter().map(|&(c, _)| c).collect();
     ranged.sort_unstable();
@@ -728,25 +737,29 @@ fn a_morsel_past_the_ranges_the_code_was_made_for_runs_the_version_that_checks()
     let cancel = Cancel::new();
     for tier in [Tier::Interp, Tier::Clif, Tier::Direct].into_iter().filter(|t| t.built()) {
         let options = Options { tier, rows: true, fresh: true, ..Options::default() };
-        let compiled = brew_engine::compile_plan(&plan, Some(&catalog), &cancel, options).expect("it is taken");
+        let base_ref = &catalog;
+        let base_driver = brew_exec_vectorized::scan_driver(&plan, &base_ref);
+        let compiled =
+            brew_engine::compile_plan(&plan, Some(&base_driver), &cancel, options).expect("it is taken");
         // A price the statistics did not see when the code was made, whose charge is past what
         // an i64 holds, so that only the checks catch it and leaving them out would wrap.
         let mut catalog = catalog.clone();
         let cents = |unscaled: i128| Value::Decimal { unscaled, width: 15, scale: 2 };
         let wide = vec![vec![Value::Integer(1), cents(999_999_999_999_999), cents(10)]];
         catalog
-            .table_mut(&QualifiedName::new("memory", "main", "lines"))
+            .row_storage_mut(&QualifiedName::new("memory", "main", "lines"))
             .expect("the table")
             .rows_mut()
             .append_rows(&wide)
             .expect("a row of the table's own types");
-        let first = brew_exec_vectorized::build(&plan, &brew_engine::EngineCatalog::new(&catalog))
+        let first = brew_exec_vectorized::build(&plan, &&catalog)
             .expect("the vectorized engine builds")
             .collect(&cancel, &Pool::default())
             .expect_err("the vectorized engine fails");
         let (pool, memory, seams, session) =
             (Pool::default(), Memory::unlimited(), brew_common::seam::Settings::new(), Session::new());
-        let host = brew_engine::compiled_host(&plan, &catalog);
+        let catalog_ref = &catalog;
+        let host = brew_exec_vectorized::scan_driver(&plan, &catalog_ref);
         let under = Under {
             execution: brew_pipeline::Execution {
                 query_id: 1,
@@ -780,7 +793,7 @@ fn a_decimal_cast_out_of_range_is_the_error_the_vectorized_engine_raises() {
     let text = format!("Project #1 [CAST(#0.1::DECIMAL(15,2))::DECIMAL(9,2) AS a]\n  {DEC}");
     let plan = Plan::parse(&text).expect("a well formed plan");
     let cat = catalog();
-    let first = brew_exec_vectorized::build(&plan, &brew_engine::EngineCatalog::new(&cat))
+    let first = brew_exec_vectorized::build(&plan, &&cat)
         .expect("the vectorized engine builds")
         .collect(&Cancel::new(), &Pool::default())
         .expect_err("the cast is out of range");
@@ -798,8 +811,10 @@ fn a_grouping_by_text_with_few_values_finds_its_rows_by_the_index_of_each_value(
     let catalog = catalog();
     let plan = Plan::parse(&text).expect("a well formed plan");
     let dense = |options: Options| {
+        let catalog_ref = &catalog;
+        let driver = brew_exec_vectorized::scan_driver(&plan, &catalog_ref);
         let compiled =
-            brew_engine::compile_plan(&plan, Some(&catalog), &Cancel::new(), options).expect("it is taken");
+            brew_engine::compile_plan(&plan, Some(&driver), &Cancel::new(), options).expect("it is taken");
         let body = compiled.query().bodies[0].clone().expect("a pipeline");
         let Out::Aggregate(grouping) = &body.sink else { panic!("an aggregate") };
         (body.domains.iter().map(|d| d.values.len()).collect::<Vec<_>>(), grouping.dense.is_some())
@@ -819,27 +834,31 @@ fn a_value_the_statistics_did_not_have_when_the_code_was_made_goes_through_the_h
     let cancel = Cancel::new();
     for tier in [Tier::Interp, Tier::Clif, Tier::Direct].into_iter().filter(|t| t.built()) {
         let options = Options { tier, rows: true, fresh: true, morsel: 333, ..Options::default() };
-        let compiled = brew_engine::compile_plan(&plan, Some(&catalog), &cancel, options).expect("it is taken");
+        let base_ref = &catalog;
+        let base_driver = brew_exec_vectorized::scan_driver(&plan, &base_ref);
+        let compiled =
+            brew_engine::compile_plan(&plan, Some(&base_driver), &cancel, options).expect("it is taken");
         let mut catalog = catalog.clone();
         let words = ["new", "a", "another string longer than twelve bytes", "new"];
         let more: Vec<Vec<Value>> = (0..800)
             .map(|i| vec![Value::Integer(i), Value::Varchar(words[i as usize % 4].to_string())])
             .collect();
         catalog
-            .table_mut(&QualifiedName::new("memory", "main", "t"))
+            .row_storage_mut(&QualifiedName::new("memory", "main", "t"))
             .expect("the table")
             .rows_mut()
             .append_rows(&more)
             .expect("rows of the table's own types");
         let mut first = rows(
-            &brew_exec_vectorized::build(&plan, &brew_engine::EngineCatalog::new(&catalog))
+            &brew_exec_vectorized::build(&plan, &&catalog)
                 .expect("the vectorized engine builds")
                 .collect(&cancel, &Pool::default())
                 .expect("the vectorized engine runs"),
         );
         let (pool, memory, seams, session) =
             (Pool::default(), Memory::unlimited(), brew_common::seam::Settings::new(), Session::new());
-        let host = brew_engine::compiled_host(&plan, &catalog);
+        let catalog_ref = &catalog;
+        let host = brew_exec_vectorized::scan_driver(&plan, &catalog_ref);
         let under = Under {
             execution: brew_pipeline::Execution {
                 query_id: 1,

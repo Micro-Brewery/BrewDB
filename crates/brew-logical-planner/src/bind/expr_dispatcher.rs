@@ -25,7 +25,7 @@ use crate::bind::expr::{method_call, set_function};
 use crate::bind::scope::Scope;
 use crate::plan::{ExprRef, Plan};
 
-/// Per-expression binding context passed into an [`ExprBinderRule`] or [`ExprBindVisitor`].
+/// Per-expression binding context passed into an [`ExprBinderRule`] or `ExprBindVisitor`.
 ///
 /// Gives both built-in visitor methods and out-of-crate extension rules controlled access to the
 /// source [`Ast`], the current [`ast::ExprRef`] and [`Span`], recursive child binding, and the
@@ -163,7 +163,7 @@ impl ExprBinderDispatcher {
         self.rules.is_empty()
     }
 
-    /// Binds `expr` via [`ExprBindVisitor`] (static double dispatch for all 26 built-in
+    /// Binds `expr` via `ExprBindVisitor` (static double dispatch for all 26 built-in
     /// expressions), consulting registered extension/override rules when present.
     ///
     /// # Errors

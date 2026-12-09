@@ -4,19 +4,17 @@ use std::fmt;
 use std::sync::Arc;
 
 use brew_common::sequence::Counter;
-use brew_common::{Error, Field, LogicalType, Result, SqlState, Value};
+use brew_common::{Error, Field, LogicalType, Result, SqlState};
 
 use crate::macros::Macro;
+use crate::mirror::{FileStamp, MIRROR_CATALOG, Mirror};
 use crate::name::{QualifiedName, same_name};
 use crate::system::{
     INFORMATION_SCHEMA, INTERNAL_VIEWS, PG_CATALOG, SYSTEM_CATALOG, TEMP_CATALOG, statement,
 };
-use crate::table::Table;
+use crate::table::TableMeta;
 use crate::trigger::Trigger;
 use crate::view::View;
-use brew_storage::persisted::{PersistedTable, ViewEntry};
-
-use crate::mirror::{FileStamp, MIRROR_CATALOG, Mirror};
 
 /// The default attached database, which is the one an in-memory session gets.
 pub const DEFAULT_CATALOG: &str = "memory";
@@ -26,9 +24,9 @@ pub const DEFAULT_SCHEMA: &str = "main";
 /// The oid of an entry that is not in a catalog.
 ///
 /// Every database, schema, table and view reachable from a [`Catalog`] has a real one, because the
-/// four calls that put an entry in are the four that stamp it. A [`Table`] or a [`View`] built with
-/// its own constructor and never handed over has this until it is, which is a thing the tests do and
-/// nothing else does.
+/// four calls that put an entry in are the four that stamp it. A [`TableMeta`] or a [`View`] built
+/// with its own constructor and never handed over has this until it is, which is a thing the tests
+/// do and nothing else does.
 pub const DETACHED: i64 = 0;
 
 /// One attached database.
@@ -211,7 +209,7 @@ impl UserType {
 #[derive(Debug, Clone)]
 pub struct Schema {
     name: String,
-    tables: Vec<Table>,
+    tables: Vec<Arc<TableMeta>>,
     views: Vec<View>,
     sequences: Vec<Sequence>,
     types: Vec<UserType>,
@@ -267,7 +265,7 @@ impl Schema {
 
     /// The tables in it.
     #[must_use]
-    pub fn tables(&self) -> &[Table] {
+    pub fn tables(&self) -> &[Arc<TableMeta>] {
         &self.tables
     }
 
@@ -481,6 +479,12 @@ impl Catalog {
         let oid = self.next;
         self.next += 1;
         oid
+    }
+
+    /// The catalog the session started with, ignoring any `SET search_path` or `USE`.
+    #[must_use]
+    pub fn base_catalog(&self) -> &str {
+        &self.default_catalog
     }
 
     /// The catalog an unqualified name resolves in, which is the first entry of the search path's
@@ -859,89 +863,33 @@ impl Catalog {
     /// If the database or the schema is missing, if a table or a view of that name is already
     /// there, or if two columns have the same name.
     pub fn create_table(&mut self, name: QualifiedName, columns: Vec<Field>) -> Result<()> {
+        let meta = TableMeta::new(name, columns)?;
+        self.insert_table_meta(meta)?;
+        Ok(())
+    }
+
+    /// Registers table metadata in its schema, stamping oids for the table and its indexes, and
+    /// returns the stamped table oid.
+    ///
+    /// # Errors
+    ///
+    /// If the database or the schema is missing, or if a table or a view of that name is already
+    /// there.
+    pub fn insert_table_meta(&mut self, mut meta: TableMeta) -> Result<i64> {
         self.changed();
-        let mut table = Table::new(name.clone(), columns)?;
         // Stamped before the name is checked, so a refused create burns an oid rather than handing
         // the next table the number the refused one would have had. A gap in the sequence costs
         // nothing and a number handed out twice costs a wrong join.
-        table.stamp(self.stamp());
+        let oid = self.stamp();
+        meta.stamp(oid);
+        meta.stamp_indexes(|| self.stamp());
+        let name = meta.name().clone();
         let schema = self.schema_mut(&name.catalog, &name.schema)?;
         if let Some(found) = schema.kind(&name.table) {
             return Err(taken(found, &name.table));
         }
-        schema.tables.push(table);
-        Ok(())
-    }
-
-    /// Registers the table committed in one native file in the default catalog and schema.
-    ///
-    /// # Errors
-    ///
-    /// If its name is already used or its stored schema is invalid.
-    pub fn create_native_table(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
-        let database = self.default_catalog.clone();
-        self.create_native_table_in(&database, reader)
-    }
-
-    /// Registers a table read back out of a native file in the `main` schema of `database`, which
-    /// is where an attached file's tables go.
-    ///
-    /// # Errors
-    ///
-    /// If the database is not attached or its name is already used by a table or a view.
-    pub fn create_native_table_in(
-        &mut self,
-        database: &str,
-        reader: Arc<dyn PersistedTable>,
-    ) -> Result<()> {
-        self.changed();
-        let name = QualifiedName::new(database, DEFAULT_SCHEMA, reader.table_name());
-        let mut table = Table::native(name.clone(), reader)?;
-        table.stamp(self.stamp());
-        table.stamp_indexes(|| self.stamp());
-        let schema = self.schema_mut(&name.catalog, &name.schema)?;
-        if let Some(found) = schema.kind(&name.table) {
-            return Err(taken(found, &name.table));
-        }
-        schema.tables.push(table);
-        Ok(())
-    }
-
-    /// Registers a view read back out of a native file in the default catalog and schema.
-    ///
-    /// The columns go in as the cache they were written as, which is the whole reason they are in
-    /// the file. Nothing has bound the body in this process, so a catalog that started the columns
-    /// empty would answer `is_bound` false until somebody selected from the view, and the pin
-    /// answers true straight after an open. Binding every view here instead would make opening a
-    /// database cost a bind per view and would fail on a view whose table is in a database that has
-    /// not been attached yet.
-    ///
-    /// # Errors
-    ///
-    /// If its name is already used by a table or another view.
-    pub fn create_native_view(&mut self, view: &ViewEntry) -> Result<()> {
-        let database = self.default_catalog.clone();
-        self.create_native_view_in(&database, view)
-    }
-
-    /// Registers a view read back out of a native file in the `main` schema of `database`.
-    ///
-    /// # Errors
-    ///
-    /// If the database is not attached or its name is already used by a table or another view.
-    pub fn create_native_view_in(
-        &mut self,
-        database: &str,
-        view: &ViewEntry,
-    ) -> Result<()> {
-        let name = QualifiedName::new(database, DEFAULT_SCHEMA, view.name.clone());
-        self.create_view(View::new(
-            name,
-            view.sql.clone(),
-            view.statement.clone(),
-            view.aliases.clone(),
-            view.columns.clone(),
-        ))
+        schema.tables.push(Arc::new(meta));
+        Ok(oid)
     }
 
     /// Creates a view.
@@ -1477,7 +1425,7 @@ impl Catalog {
 
     /// Refuses when a table's default uses the sequence, in the pin's sentence, newest first.
     fn sequence_dependents(&self, name: &QualifiedName) -> Result<()> {
-        let dependents: Vec<&Table> =
+        let dependents: Vec<&TableMeta> =
             self.tables().filter(|table| table.sequences().contains(name)).collect();
         if dependents.is_empty() {
             return Ok(());
@@ -1515,7 +1463,7 @@ impl Catalog {
         let found = held
             .tables
             .iter()
-            .map(Table::name)
+            .map(|table| table.name())
             .chain(held.views.iter().map(View::name))
             .find(|name| same_name(&name.table, table))
             .ok_or_else(missing)?;
@@ -1555,21 +1503,23 @@ impl Catalog {
         Ok(())
     }
 
-    /// Makes one `ALTER TABLE` change, or renames a view. `rows` is every row of the table as it
-    /// reads after the change, for the changes that move data.
+    /// Applies one `ALTER TABLE` metadata change, or renames a view.
+    ///
+    /// Runs every catalog-level dependency check (triggers, views, indexes, foreign keys, column
+    /// renames, sequence owners) and calls `validate(original, &alteration)?` before mutating table
+    /// metadata. Returns `(table_oid, moved)` for a table alteration, or `(DETACHED, false)` for a
+    /// view rename.
     ///
     /// # Errors
     ///
-    /// The refusals of the table's own alter, a new name that is taken, and any change but adding a
-    /// column or changing a default to a table another table's foreign key points at, which the
-    /// pin refuses after the table's own checks.
-    pub fn alter(
+    /// The refusals of the table's own metadata alter, `validate`, a new name that is taken, and
+    /// any dependent trigger, index, or foreign key check.
+    pub fn alter_meta_with(
         &mut self,
         name: &QualifiedName,
         alteration: crate::Alteration,
-        rows: Option<Vec<brew_vector::Chunk>>,
-        workers: usize,
-    ) -> Result<()> {
+        validate: impl FnOnce(&TableMeta, &crate::Alteration) -> Result<()>,
+    ) -> Result<(i64, bool)> {
         let renamed = match &alteration {
             crate::Alteration::Rename(to) => Some(to.clone()),
             _ => None,
@@ -1600,7 +1550,7 @@ impl Catalog {
             {
                 view.rename(&to);
             }
-            return Ok(());
+            return Ok((DETACHED, false));
         }
         let keeps = alteration.keeps_dependents();
         // The column a type change or a drop is about, with which of the two it is, for the
@@ -1614,6 +1564,7 @@ impl Catalog {
             _ => None,
         };
         let original = self.table(name)?;
+        let table_oid = original.oid();
         let indexed =
             |column: usize| original.indexes().iter().any(|index| index.columns.contains(&column));
         match changed {
@@ -1656,8 +1607,10 @@ impl Catalog {
             }
             _ => None,
         };
+        validate(original, &alteration)?;
         let mut table = original.clone();
-        table.alter(alteration, rows, workers)?;
+        let moved = table.alter_meta(alteration)?;
+        table.touch_revision();
         if let Some(to) = &renamed {
             self.rename_check(name, to)?;
         }
@@ -1668,7 +1621,7 @@ impl Catalog {
         else {
             return Err(missing_table(&name.table));
         };
-        *held = table;
+        *held = Arc::new(table);
         if let Some((from, to)) = moved_column {
             for trigger in &mut schema.triggers {
                 if !same_name(&trigger.table.table, &name.table) {
@@ -1681,15 +1634,15 @@ impl Catalog {
                 }
             }
         }
-        let Some(to) = renamed else { return Ok(()) };
-        let moved = QualifiedName::new(name.catalog.clone(), name.schema.clone(), to);
+        let Some(to) = renamed else { return Ok((table_oid, moved)) };
+        let renamed_to = QualifiedName::new(name.catalog.clone(), name.schema.clone(), to);
         // What points at the table by name points at the new one: its own foreign keys into
         // itself, and the sequences it owns.
-        let held = self.table_mut(&moved)?;
+        let held = self.table_mut(&renamed_to)?;
         let mut foreign = held.foreign().to_vec();
         for key in &mut foreign {
             if &key.table == name {
-                key.table = moved.clone();
+                key.table = renamed_to.clone();
             }
         }
         held.set_foreign(foreign);
@@ -1697,34 +1650,31 @@ impl Catalog {
             for schema in &mut database.schemas {
                 for sequence in &mut schema.sequences {
                     if sequence.owner.as_ref() == Some(name) {
-                        sequence.owner = Some(moved.clone());
+                        sequence.owner = Some(renamed_to.clone());
                     }
                 }
             }
         }
-        Ok(())
+        Ok((table_oid, moved))
     }
 
-    /// Adds an index over a table, stamping its oid. Gives false when `quiet` let a name that is
-    /// taken be, and the statement made nothing.
-    ///
-    /// `OR REPLACE` is no help with a name that is taken, which is the pin's rule as well: it
-    /// refuses the second index the same way it would without the clause.
+    /// Adds an index over a table's metadata, stamping its oid. Returns `Ok(Some(table_oid))`, or
+    /// `Ok(None)` when `quiet` let a name that is already taken be.
     ///
     /// # Errors
     ///
-    /// If another index in the table's schema has the name, unless `quiet` says to leave that one
-    /// be, and if a unique index finds a key the rows already repeat.
-    pub fn create_index(
+    /// If another index in the table's schema has the name and `quiet` is false, or if the table
+    /// does not exist.
+    pub fn create_index_meta(
         &mut self,
         table: &QualifiedName,
         mut index: crate::Index,
         quiet: bool,
-    ) -> Result<bool> {
+    ) -> Result<Option<i64>> {
         let schema = QualifiedName::new(table.catalog.clone(), table.schema.clone(), &index.name);
         if self.index_in(&schema).is_some() {
             if quiet {
-                return Ok(false);
+                return Ok(None);
             }
             return Err(Error::catalog(format!(
                 "Index with name \"{}\" already exists!",
@@ -1733,8 +1683,32 @@ impl Catalog {
         }
         index.oid = self.stamp();
         self.changed();
-        self.table_mut(table)?.add_index(index)?;
-        Ok(true)
+        let meta = self.table_mut(table)?;
+        let oid = meta.oid();
+        meta.push_index_meta(index);
+        Ok(Some(oid))
+    }
+
+    /// Removes an index by its written name and returns the owning table's oid, or `Ok(None)` when
+    /// `quiet` let a missing index be.
+    ///
+    /// # Errors
+    ///
+    /// If no index has the name, unless `quiet` says that is fine.
+    pub fn drop_index_returning(&mut self, parts: &[&str], quiet: bool) -> Result<Option<i64>> {
+        let found = self.candidates(parts)?.iter().find_map(|candidate| self.index_in(candidate));
+        let Some((holder, at)) = found else {
+            if quiet {
+                return Ok(None);
+            }
+            let name = parts.last().copied().unwrap_or_default();
+            return Err(Error::catalog(format!("Index with name {name} does not exist!")));
+        };
+        self.changed();
+        let meta = self.table_mut(&holder)?;
+        let oid = meta.oid();
+        meta.drop_index_meta(at);
+        Ok(Some(oid))
     }
 
     /// Removes an index by its written name. Gives false when `quiet` let a name that is not there
@@ -1744,17 +1718,7 @@ impl Catalog {
     ///
     /// If no index has the name, unless `quiet` says that is fine.
     pub fn drop_index(&mut self, parts: &[&str], quiet: bool) -> Result<bool> {
-        let found = self.candidates(parts)?.iter().find_map(|candidate| self.index_in(candidate));
-        let Some((holder, at)) = found else {
-            if quiet {
-                return Ok(false);
-            }
-            let name = parts.last().copied().unwrap_or_default();
-            return Err(Error::catalog(format!("Index with name {name} does not exist!")));
-        };
-        self.changed();
-        self.table_mut(&holder)?.drop_index(at);
-        Ok(true)
+        Ok(self.drop_index_returning(parts, quiet)?.is_some())
     }
 
     /// Whether a table, a view, a sequence or an index in the schema of `table` has the name. These
@@ -1847,12 +1811,12 @@ impl Catalog {
     /// # Errors
     ///
     /// If the database, the schema or the table is missing.
-    pub fn table(&self, name: &QualifiedName) -> Result<&Table> {
+    pub fn table(&self, name: &QualifiedName) -> Result<&TableMeta> {
         if name.catalog == MIRROR_CATALOG {
             return self
                 .mirrors
                 .iter()
-                .map(|mirror| &mirror.table)
+                .map(|mirror| mirror.table.as_ref())
                 .find(|held| held.name() == name)
                 .ok_or_else(|| missing_table(&name.table));
         }
@@ -1860,8 +1824,38 @@ impl Catalog {
         schema
             .tables
             .iter()
+            .map(Arc::as_ref)
             .find(|held| same_name(&held.name().table, &name.table))
             .ok_or_else(|| missing_table(&name.table))
+    }
+
+    /// A shared handle to a table's metadata by its full name.
+    ///
+    /// # Errors
+    ///
+    /// If the database, the schema or the table is missing.
+    pub fn table_arc(&self, name: &QualifiedName) -> Result<Arc<TableMeta>> {
+        if name.catalog == MIRROR_CATALOG {
+            return self
+                .mirrors
+                .iter()
+                .find(|mirror| mirror.table.name() == name)
+                .map(|mirror| Arc::clone(&mirror.table))
+                .ok_or_else(|| missing_table(&name.table));
+        }
+        let schema = self.schema(&name.catalog, &name.schema)?;
+        schema
+            .tables
+            .iter()
+            .find(|held| same_name(&held.name().table, &name.table))
+            .cloned()
+            .ok_or_else(|| missing_table(&name.table))
+    }
+
+    /// A table's metadata by its oid, including mirrored tables.
+    #[must_use]
+    pub fn table_by_oid(&self, oid: i64) -> Option<&TableMeta> {
+        self.tables().chain(self.mirrored_tables()).find(|held| held.oid() == oid)
     }
 
     /// A table by its full name, to change.
@@ -1869,7 +1863,7 @@ impl Catalog {
     /// # Errors
     ///
     /// If the database, the schema or the table is missing.
-    pub fn table_mut(&mut self, name: &QualifiedName) -> Result<&mut Table> {
+    pub fn table_mut(&mut self, name: &QualifiedName) -> Result<&mut TableMeta> {
         // The rows change and the shape does not, so the generation moves and the shape stays.
         self.generation = crate::table::next_revision();
         let schema = self.schema_mut(&name.catalog, &name.schema)?;
@@ -1878,22 +1872,18 @@ impl Catalog {
             .iter_mut()
             .find(|held| same_name(&held.name().table, &name.table))
             .ok_or_else(|| missing_table(&name.table))?;
-        table.touch();
-        Ok(table)
+        let meta = Arc::make_mut(table);
+        meta.touch_revision();
+        Ok(meta)
     }
 
     /// Table `name` to append rows to or take rows out of and change nothing else of, see
     /// [`Self::table_mut`].
     ///
-    /// The table draws a new revision and keeps where its keys are, and an append through
-    /// [`Table::append_all`] or the others like it notes the keys of the rows it adds, so a table
-    /// that takes one row at a time between lookups by key is not looked through again for each.
-    /// [`Table::remove_rows`] does the same for the rows it takes out.
-    ///
     /// # Errors
     ///
     /// If the table does not exist.
-    pub fn table_appending(&mut self, name: &QualifiedName) -> Result<&mut Table> {
+    pub fn table_appending(&mut self, name: &QualifiedName) -> Result<&mut TableMeta> {
         self.generation = crate::table::next_revision();
         let schema = self.schema_mut(&name.catalog, &name.schema)?;
         let table = schema
@@ -1901,52 +1891,24 @@ impl Catalog {
             .iter_mut()
             .find(|held| same_name(&held.name().table, &name.table))
             .ok_or_else(|| missing_table(&name.table))?;
-        table.touch_rows();
-        Ok(table)
+        let meta = Arc::make_mut(table);
+        meta.touch_revision();
+        Ok(meta)
     }
 
-    /// Table `name` to keep something it worked out about its own rows in, which changes nothing a
-    /// read of it answers. So neither the generation nor the table's revision moves, and a commit
-    /// does not take it for a write somebody else made, see [`Table::refuse_keys_since`].
+    /// Table `name` to note metadata without moving the catalog generation or table revision.
     ///
     /// # Errors
     ///
     /// If the table does not exist.
-    pub fn table_noting(&mut self, name: &QualifiedName) -> Result<&mut Table> {
-        let schema = self.schema_mut(&name.catalog, &name.schema)?;
-        schema
-            .tables
-            .iter_mut()
-            .find(|held| same_name(&held.name().table, &name.table))
-            .ok_or_else(|| missing_table(&name.table))
-    }
-
-    /// Writes `values` over the columns `targets` of the row of table `name` at `spot`, `row`
-    /// being every column of it afterwards, and says whether it could, see [`Table::put_row`].
-    ///
-    /// The generation moves as it does for [`Self::table_mut`]. The table draws a new revision and
-    /// keeps where its keys are, so the next lookup by key does not look for them again.
-    ///
-    /// # Errors
-    ///
-    /// If the table is missing, or as [`Table::put_row`] says.
-    pub fn put_row(
-        &mut self,
-        name: &QualifiedName,
-        spot: crate::Spot,
-        targets: &[usize],
-        values: &[Value],
-        row: &brew_vector::Chunk,
-    ) -> Result<bool> {
-        self.generation = crate::table::next_revision();
+    pub fn table_noting(&mut self, name: &QualifiedName) -> Result<&mut TableMeta> {
         let schema = self.schema_mut(&name.catalog, &name.schema)?;
         let table = schema
             .tables
             .iter_mut()
             .find(|held| same_name(&held.name().table, &name.table))
             .ok_or_else(|| missing_table(&name.table))?;
-        table.touch_rows();
-        table.put_row(spot, targets, values, row)
+        Ok(Arc::make_mut(table))
     }
 
     /// Turns the parts of a written name into the full name of a table or a view that exists.
@@ -2100,12 +2062,12 @@ impl Catalog {
     /// database closes, so writing it would leave rows in the file that the next open reports as a
     /// table nobody asked for, and the questions the checkpoint asks about whether the file is
     /// already up to date are asked over the same set or they would never agree.
-    pub fn stored_tables(&self) -> impl Iterator<Item = &Table> {
+    pub fn stored_tables(&self) -> impl Iterator<Item = &TableMeta> {
         self.tables().filter(|table| !table.name().temporary())
     }
 
     /// The tables in one database, which is what that database's file holds.
-    pub fn stored_tables_in<'s>(&'s self, database: &'s str) -> impl Iterator<Item = &'s Table> {
+    pub fn stored_tables_in<'s>(&'s self, database: &'s str) -> impl Iterator<Item = &'s TableMeta> {
         self.tables().filter(move |table| same_name(&table.name().catalog, database))
     }
 
@@ -2115,22 +2077,11 @@ impl Catalog {
     }
 
     /// Every table, in creation order within a schema.
-    pub fn tables(&self) -> impl Iterator<Item = &Table> {
+    pub fn tables(&self) -> impl Iterator<Item = &TableMeta> {
         self.databases
             .iter()
             .flat_map(|database| database.schemas.iter())
-            .flat_map(|schema| schema.tables.iter())
-    }
-
-    /// Whether a `DELETE` from `name` can mark its rows gone without reading the rows it keeps.
-    ///
-    /// The table has to say it can, see [`Table::takes_rows`], and no foreign key may point into
-    /// it, because checking that a delete left nobody's parent behind reads the rows that stay.
-    /// The binder asks this to read only the condition, and the statement asks it again to take
-    /// the rows, both under the same lock and so with the same answer.
-    #[must_use]
-    pub fn takes_rows(&self, name: &QualifiedName) -> bool {
-        self.table(name).is_ok_and(Table::takes_rows) && !self.referenced(name)
+            .flat_map(|schema| schema.tables.iter().map(Arc::as_ref))
     }
 
     /// Whether a foreign key of some table points into table `name`.
@@ -2161,42 +2112,48 @@ impl Catalog {
             .map(|mirror| mirror.table.name())
     }
 
-    /// Reads the Parquet file at `path` through `reader` from here on, while its stamp holds.
+    /// Registers metadata for a Parquet file mirror at `path` while `stamp` holds, replacing any
+    /// prior mirror for the same `(path, binary_as_string)` pair.
     ///
-    /// A mirror of the same file under the same options that is already here is replaced, since it
-    /// was made from the file before it last changed.
+    /// Returns `(new_oid, old_oid_if_replaced)`.
     ///
     /// # Errors
     ///
-    /// When the mirror's columns cannot be a table's, which a mirror written by the load path does
-    /// not produce.
-    pub fn add_mirror(
+    /// If `make` returns an error.
+    pub fn add_mirror_meta(
         &mut self,
         path: &str,
         binary_as_string: bool,
         stamp: FileStamp,
-        reader: Arc<dyn PersistedTable>,
-    ) -> Result<()> {
+        make: impl FnOnce(QualifiedName) -> Result<TableMeta>,
+    ) -> Result<(i64, Option<i64>)> {
         self.changed();
         let at = self
             .mirrors
             .iter()
             .position(|mirror| mirror.path == path && mirror.binary_as_string == binary_as_string)
             .unwrap_or(self.mirrors.len());
-        let table = Table::native(Mirror::name(at), reader)?;
-        let mirror = Mirror { path: path.to_string(), binary_as_string, stamp, table };
-        if at == self.mirrors.len() {
+        let mut meta = make(Mirror::name(at))?;
+        let oid = self.stamp();
+        meta.stamp(oid);
+        meta.stamp_indexes(|| self.stamp());
+        let mirror =
+            Mirror { path: path.to_string(), binary_as_string, stamp, table: Arc::new(meta) };
+        let replaced = if at == self.mirrors.len() {
             self.mirrors.push(mirror);
+            None
         } else {
+            let old_oid = self.mirrors[at].table.oid();
             self.mirrors[at] = mirror;
-        }
-        Ok(())
+            Some(old_oid)
+        };
+        Ok((oid, replaced))
     }
 
     /// The tables of every mirror, which the optimizer counts rows and distinct values in the way
     /// it does for the schemas' own.
-    pub fn mirrored_tables(&self) -> impl Iterator<Item = &Table> {
-        self.mirrors.iter().map(|mirror| &mirror.table)
+    pub fn mirrored_tables(&self) -> impl Iterator<Item = &TableMeta> {
+        self.mirrors.iter().map(|mirror| mirror.table.as_ref())
     }
 
     /// Every row order declaration the catalog holds, in the spelling `SET cluster_by` takes.
@@ -2545,7 +2502,7 @@ mod tests {
         let database = &catalog.databases()[0];
         let mut oids = vec![database.oid()];
         oids.extend(database.schemas().iter().map(Schema::oid));
-        oids.extend(catalog.tables().map(Table::oid));
+        oids.extend(catalog.tables().map(TableMeta::oid));
         let mut sorted = oids.clone();
         sorted.sort_unstable();
         sorted.dedup();
@@ -2832,7 +2789,7 @@ mod tests {
             .expect("a table");
         seen.push(catalog.generation());
         let name = catalog.resolve(&["hits"]).expect("the table");
-        catalog.table_mut(&name).expect("it is there").rows_mut();
+        let _ = catalog.table_mut(&name).expect("it is there");
         seen.push(catalog.generation());
         catalog
             .create_view(View::new(

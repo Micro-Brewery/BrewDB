@@ -754,7 +754,7 @@ fn marked(rows: usize, mut word_of: impl FnMut(usize, usize) -> u64) -> Kept {
 /// It is only made where the key the build side is hashed on is the parent's stored key column and
 /// the driving column is the child's stored link column, both read as they are with nothing
 /// computed over them. [`crate::build`] checks that, and the link it takes has already been checked
-/// against the parent's generation by [`brew_storage_native::graph::stored_link`].
+/// against the parent's generation by [`brew_storage_cask::graph::stored_link`].
 ///
 /// The key map and the link are read out of the file the first time a build side asks for them
 /// rather than when the join is built. Reading one is a checksum and a decode of the whole section,

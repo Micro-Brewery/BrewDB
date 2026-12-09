@@ -23,7 +23,7 @@ brew-exec-vectorized     brew-exec-compiled   (equal sibling backends, rank 13)
                    |
          brew-logical-planner   (plan/, operators/, bind/, optimizer/)
         /          |          \
-brew-catalog  brew-storage-native  brew-formats   (equal siblings, rank 4)
+brew-storage-cask  brew-formats  brew-system-tables   (equal siblings, rank 4)
         \          |          /
 brew-pipeline  brew-functions  brew-storage       (rank 3)
         |          |          |

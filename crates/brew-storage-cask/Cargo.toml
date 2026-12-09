@@ -1,0 +1,25 @@
+[package]
+name = "brew-storage-cask"
+description = "Brew's Cask single-file columnar storage engine, graph links, and StorageEngine/TableStorage implementation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+
+[dependencies]
+brew-common.workspace = true
+brew-io.workspace = true
+brew-vector.workspace = true
+brew-storage.workspace = true
+
+[dev-dependencies]
+brew-functions.workspace = true
+
+[lints]
+workspace = true

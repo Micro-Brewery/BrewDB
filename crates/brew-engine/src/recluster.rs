@@ -29,23 +29,32 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use brew_catalog::{Catalog, QualifiedName, Rows, Table};
+use brew_catalog::{QualifiedName, TableMeta};
 use brew_common::bounds::{Bound, scale_of};
 use brew_common::value::civil_from_days;
 use brew_common::{LogicalType, Result, Width};
+use brew_storage::engine::TableStorage;
+use brew_storage::{RowStorage, Rows};
 use brew_vector::{Chunk, VECTOR_SIZE};
+
+use crate::state::DatabaseState;
 
 /// How many times the rows out of place a table has to hold before it is written again, see the
 /// module doc.
 const SHARE: usize = 10;
 
 /// What a table was before [`reorder`] put it back in order, for a write of the file that failed.
-pub(crate) type Before = Vec<(QualifiedName, Table)>;
+pub(crate) type Before = Vec<(QualifiedName, TableMeta, Arc<dyn TableStorage>)>;
 
 /// Whether some clustered table of `database` has decayed past `depth`.
-pub(crate) fn any_decayed(catalog: &Catalog, database: &str, depth: f64) -> bool {
-    catalog.stored_tables_in(database).any(|table| decayed(table, depth, false).is_some())
+pub(crate) fn any_decayed(state: &DatabaseState, database: &str, depth: f64) -> bool {
+    state.catalog.stored_tables_in(database).any(|table| {
+        state
+            .row_storage_by_oid(table.oid())
+            .is_some_and(|storage| decayed(table, storage, depth, false).is_some())
+    })
 }
 
 /// Puts each clustered table of `database` that has decayed past `depth` back in the order its
@@ -57,28 +66,31 @@ pub(crate) fn any_decayed(catalog: &Catalog, database: &str, depth: f64) -> bool
 ///
 /// If the rows of one cannot be read or put back, which leaves every table as it was.
 pub(crate) fn reorder(
-    catalog: &mut Catalog,
+    state: &mut DatabaseState,
     database: &str,
     depth: f64,
     whole: &BTreeSet<String>,
 ) -> Result<Before> {
-    let due = catalog
+    let due = state
+        .catalog
         .stored_tables_in(database)
         .filter_map(|table| {
+            let storage = state.row_storage_by_oid(table.oid())?;
             let whole = whole.contains(&table.name().table);
-            Some((table.name().clone(), decayed(table, depth, whole)?))
+            Some((table.name().clone(), decayed(table, storage, depth, whole)?))
         })
         .collect::<Vec<_>>();
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let mut before = Vec::with_capacity(due.len());
     for (name, width) in due {
-        let table = catalog.table(&name)?;
-        let Some(clustering) = table.clustering() else { continue };
-        before.push((name.clone(), table.clone()));
-        let done = sorted(table, clustering.columns(), width)
-            .and_then(|chunks| catalog.table_mut(&name)?.replace_all(chunks, workers));
+        let Ok((table, storage_ref)) = state.table_and_storage(&name) else { continue };
+        let Some(clustering) = table.clustering().cloned() else { continue };
+        let storage = state.table_storage_arc(&name)?;
+        before.push((name.clone(), table.clone(), storage));
+        let done = sorted(storage_ref, clustering.columns(), width)
+            .and_then(|chunks| state.table_mut(&name)?.1.replace_all(chunks, workers));
         if let Err(error) = done {
-            restore(catalog, before);
+            restore(state, before);
             return Err(error);
         }
     }
@@ -87,18 +99,16 @@ pub(crate) fn reorder(
 
 /// Puts back what [`reorder`] took, after a write of the file that failed, so the catalog numbers
 /// the rows the way the file and the log still do.
-pub(crate) fn restore(catalog: &mut Catalog, before: Before) {
-    for (name, was) in before {
-        if let Ok(table) = catalog.table_mut(&name) {
-            *table = was;
-        }
+pub(crate) fn restore(state: &mut DatabaseState, before: Before) {
+    for (name, meta, storage) in before {
+        let _ = state.replace_table(&name, meta, storage);
     }
 }
 
 /// The width a decayed clustered table is sorted by, or `None` for a table that is fine as it is,
 /// is not clustered or is not in the file yet. With `whole` any decay is enough, as long as
 /// reordering is on at all.
-fn decayed(table: &Table, depth: f64, whole: bool) -> Option<Width> {
+fn decayed(table: &TableMeta, storage: &dyn RowStorage, depth: f64, whole: bool) -> Option<Width> {
     if depth.is_nan() || depth <= 0.0 {
         return None;
     }
@@ -111,7 +121,7 @@ fn decayed(table: &Table, depth: f64, whole: bool) -> Option<Width> {
     if clustering.parent().is_some() {
         return None;
     }
-    let rows = table.rows();
+    let rows = storage.rows();
     if matches!(rows, Rows::Memory(_)) {
         return None;
     }
@@ -317,7 +327,7 @@ fn day(bound: &Bound, ty: &LogicalType) -> Option<i64> {
 /// The rows of `table` in the order `columns` declares, the first of them bucketed by `width`, a
 /// vector's worth to a chunk. Rows with the same key keep the order they had, and nulls go last,
 /// the way the binder sorts a load.
-fn sorted(table: &Table, columns: &[u32], width: Width) -> Result<Vec<Chunk>> {
+fn sorted(table: &dyn RowStorage, columns: &[u32], width: Width) -> Result<Vec<Chunk>> {
     let rows = table.rows();
     let fields = table.columns();
     let every = (0..fields.len()).collect::<Vec<_>>();

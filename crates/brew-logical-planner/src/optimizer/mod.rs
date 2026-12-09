@@ -421,8 +421,24 @@ pub fn optimize_timed(plan: &mut Plan, context: &Context) -> Result<u64> {
     if !context.allows(Rule::StatsAll) {
         plan.forget_statistics();
     }
+    let explain = plan
+        .node(plan.root())
+        .downcast_ref::<logical::Explain>()
+        .copied()
+        .map(|node| (node, plan.node_span(plan.root())));
+    if let Some((explain_node, _)) = explain {
+        plan.set_root(explain_node.input);
+    }
     unnest::lower(plan)?;
     let rewritten = run(plan, context, &PASSES)?;
+    if let Some((mut explain_node, span)) = explain {
+        explain_node.input = plan.root();
+        let root = plan.add_node_at(explain_node, span);
+        plan.set_root(root);
+        if cfg!(debug_assertions) {
+            plan.validate()?;
+        }
+    }
     Ok(u64::try_from(rewritten.saturating_duration_since(started).as_nanos()).unwrap_or(u64::MAX))
 }
 
@@ -548,6 +564,8 @@ fn output_columns(plan: &Plan, reference: NodeRef) -> usize {
             output_columns(plan, input) + plan.field_list(columns).len()
         } else if matched_relation.is::<logical::Dummy>() {
             0
+        } else if let Some(explain) = matched_relation.downcast_ref::<logical::Explain>().copied() {
+            explain.output_fields().len()
         } else if let Some((input,)) = matched_relation
             .downcast_ref::<logical::Filter>()
             .copied()

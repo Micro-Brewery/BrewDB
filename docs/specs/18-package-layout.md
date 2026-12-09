@@ -40,7 +40,9 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 `brew-catalog` (rank 4), versioned schemas, tables, views, sequences, constraints, dependency tracking, and catalog snapshots. Depends on `brew-storage` traits rather than any concrete storage engine or format crate.
 
-`brew-storage-native` (rank 4), persistent columnar native storage engine, row-group stripes, graph links (`graph_model/`), checkpointing, and `NativeStorageEngine` implementing `brew-storage` contracts.
+`brew-storage-cask` (rank 4), persistent columnar Cask storage engine (`CaskTable`, `CaskStore`, `CaskStorageEngine`), row-group stripes, graph links, and checkpointing implementing `brew-storage` contracts.
+
+`brew-system-tables` (rank 4), catalog-backed virtual system metadata tables (`duckdb_*`, `pragma_*`, `brew_links`) implementing `brew-storage` system-table contracts.
 
 `brew-formats` (rank 4), standalone external file format readers, writers, table functions, and Arrow interop (`parquet/`, `csv/`, `arrow/`, `registry.rs`). Depends only on `brew-vector`, `brew-expr`, `brew-storage`, and foundation crates, with zero dependency on the execution engine.
 

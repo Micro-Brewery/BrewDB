@@ -10,20 +10,14 @@ use brew_storage::datasource::{DataSource, LocalScanCursor, ScanHints, SourceSta
 
 use crate::{
     Boundedness, ExecutionCapabilities, OperatorContext, OperatorStates, PhysicalOperator,
-    PhysicalRole, PrepareContext, Properties, ScanCursor, ScanPredicate, Schema, SourceBinding,
-    TableReference,
+    PhysicalRole, PrepareContext, Properties, ScanCursor, ScanPredicate, Schema, TableReference,
 };
 
 /// Backing source of a unified [`TableScan`] physical operator.
 #[derive(Debug, Clone)]
 pub enum TableScanSource {
-    /// A catalog table resolved during physical planning.
-    Catalog {
-        /// Resolved source and stored projection.
-        binding: SourceBinding,
-        /// Name retained for diagnostics, never resolved again by lowering.
-        table: TableReference,
-    },
+    /// A catalog table reference resolved during execution lowering via `brew_storage::TableResolver`.
+    Catalog(TableReference),
     /// Any abstract storage-level [`DataSource`] (registered table function, replacement scan, or
     /// external data source).
     DataSource(Arc<dyn DataSource>),
@@ -51,17 +45,12 @@ pub struct TableScan {
 }
 
 impl TableScan {
-    /// Creates a physical scan over a resolved catalog table.
+    /// Creates a physical scan over a catalog table reference.
     #[must_use]
-    pub fn catalog(
-        output: Schema,
-        binding: SourceBinding,
-        table: TableReference,
-        index: u32,
-    ) -> Self {
+    pub fn catalog(output: Schema, table: TableReference, index: u32) -> Self {
         Self {
             output,
-            source: TableScanSource::Catalog { binding, table },
+            source: TableScanSource::Catalog(table),
             index,
             pruning: Vec::new(),
             needles: Vec::new(),
@@ -91,11 +80,11 @@ impl TableScan {
         })
     }
 
-    /// Returns the catalog binding and table reference if this scan reads a catalog table.
+    /// Returns the catalog table reference if this scan reads a catalog table.
     #[must_use]
-    pub fn catalog_source(&self) -> Option<(&SourceBinding, &TableReference)> {
+    pub fn catalog_source(&self) -> Option<&TableReference> {
         match &self.source {
-            TableScanSource::Catalog { binding, table } => Some((binding, table)),
+            TableScanSource::Catalog(table) => Some(table),
             TableScanSource::DataSource(_) => None,
         }
     }
@@ -150,7 +139,7 @@ impl PhysicalOperator for TableScan {
                 let cursor = DataSourceScanCursor::new(Arc::clone(source), self.output.types())?;
                 Ok(OperatorStates::source(self.prepare_source_state(Box::new(cursor))))
             }
-            TableScanSource::Catalog { .. } => Err(Error::internal(
+            TableScanSource::Catalog(_) => Err(Error::internal(
                 "scan state must be initialized with its resolved read resources",
             )),
         }
@@ -162,14 +151,14 @@ impl PhysicalOperator for TableScan {
 
     fn explain_detail(&self) -> Option<String> {
         match &self.source {
-            TableScanSource::Catalog { .. } => None,
+            TableScanSource::Catalog(_) => None,
             TableScanSource::DataSource(source) => Some(source.name().to_owned()),
         }
     }
 
     fn source_name(&self) -> Option<&str> {
         match &self.source {
-            TableScanSource::Catalog { table, .. } => Some(&table.table),
+            TableScanSource::Catalog(table) => Some(&table.table),
             TableScanSource::DataSource(source) => Some(source.name()),
         }
     }
@@ -196,11 +185,7 @@ impl PhysicalOperator for TableScan {
 
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         match &self.source {
-            TableScanSource::Catalog { binding, .. } => {
-                if binding.columns.len() != self.output.width() {
-                    return Err(Error::internal("physical scan layout does not match its source"));
-                }
-            }
+            TableScanSource::Catalog(_) => {}
             TableScanSource::DataSource(source) => {
                 if self.output.width() != source.schema().len() {
                     return Err(Error::internal(

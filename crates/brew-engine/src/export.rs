@@ -1,42 +1,20 @@
-//! `COPY ... TO` a CSV, a JSON or a Parquet file.
+//! Runtime orchestration for `COPY ... TO`: single-file temporary-file replacement, directory
+//! layout, Hive partitioning, file-size / batch / per-thread rotation, and `RETURN_STATS`
+//! reporting.
 //!
-//! In CSV, every value is written as its cast to VARCHAR, under the session's time zone, which is
-//! what the pin writes: a list is `[1, 2]`, a double is `1e+20`, a blob is `\x00\xFF`. A value
-//! is quoted when it holds the delimiter, the quote or a line break, or when it reads the same as a
-//! null would, so an empty string beside an empty null is `""` and a null is nothing at all. An
-//! escape character alone does not quote a value. Spaces at either end are left bare, the way the
-//! pin leaves them.
-//!
-//! In JSON, a row is one object keyed by the column names, with no spaces, which is what the pin's
-//! `to_json` of the row writes. A number or a bool is bare, a decimal is written as the double it
-//! casts to, a list is an array, a struct and a map are objects, and anything else is the string its
-//! cast to VARCHAR reads. The rows go one to a line, or with `ARRAY` into one array with a row a
-//! line after a tab, where no rows at all is an array holding one empty line.
-//!
-//! A Parquet file is written by `brew-parquet`, a row group at a time, with the columns cast first
-//! to the types that crate stores: an enum as its text, a coarse timestamp in microseconds.
-//!
-//! With `PARTITION_BY`, the rows are split by the values of the partition columns into a directory
-//! a value, laid out the way Hive lays them out, with a file of the chosen format in each.
-//!
-//! With `FILE_SIZE_BYTES` or `ROW_GROUPS_PER_FILE`, the path is a directory and a file is closed
-//! once it is big enough, the next rows going to the next one, numbered on. `PER_THREAD_OUTPUT`
-//! makes it a directory too, with the rows shared out over a file for each thread.
+//! Format-specific encoding (CSV, JSON, Parquet) and Hive key/value percent-encoding live in
+//! `brew-formats` and are invoked through [`brew_storage::format::default_format_inspector`].
 
-use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::rc::Rc;
 
-use brew_logical_planner::bind::{CopyTo, Existing, NamePiece};
 use brew_common::{Error, Field, LogicalType, Memory, Result, SessionTimeZone, Value};
-use brew_vector::compress::Codec;
 use brew_functions::common::cast::{cast_in_time_zone, cast_value};
 use brew_functions::common::compare::order_with_nulls;
-use brew_functions::kernels::strftime::Format;
+use brew_logical_planner::bind::{CopyTo, Existing, NamePiece};
+use brew_storage::format::{FormatWriter, WrittenColumnStats, default_format_inspector};
 use brew_vector::{Chunk, Vector};
 
 use crate::QueryResult;
@@ -54,10 +32,10 @@ pub(crate) struct Wrote {
     /// How many bytes a Parquet file's footer metadata takes, and 0 for the other formats.
     pub(crate) footer: u64,
     /// For a Parquet file, what each column holds.
-    pub(crate) columns: Vec<brew_formats::parquet::ColumnStatistics>,
+    pub(crate) columns: Vec<WrittenColumnStats>,
     /// For a Parquet file, how many row groups it has.
     pub(crate) row_groups: usize,
-    /// The partition columns and their values cast to VARCHAR, for a partitioned `COPY`.
+    /// The partition columns and their values cast to `VARCHAR`, for a partitioned `COPY`.
     pub(crate) partition: Option<Vec<(String, Value)>>,
 }
 
@@ -320,7 +298,7 @@ fn write_files(
         sink.write(result.chunks())?;
         return sink.finish(files);
     }
-    let least = if copy.parquet { copy.row_group_size } else { 0 };
+    let least = copy.format.min_rotation_rows();
     let (mut rows, mut number, mut held) = (0, first, 0);
     for batch in batches(result.chunks(), least)? {
         let full = held > 0
@@ -402,11 +380,8 @@ fn batches(chunks: &[Chunk], least: u64) -> Result<Vec<Vec<Chunk>>> {
     Ok(out)
 }
 
-/// What a directory is called for a NULL partition value, which is the name Hive gave it.
-const NULL_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
-
 /// A partition being written: its directory, the values of its columns, the rows it takes from
-/// each chunk, and its values as text, which RETURN_STATS names it by.
+/// each chunk, and its values as text, which `RETURN_STATS` names it by.
 type Partition = (String, Vec<Value>, Vec<Vec<u32>>, Vec<Value>);
 
 /// Writes the rows of `result` split by the values of the partition columns, a directory a
@@ -426,6 +401,7 @@ fn write_partitioned(
     let split = &copy.partitioned;
     let names = result.names();
     let chunks = result.chunks();
+    let inspector = default_format_inspector();
     let mut found: HashMap<String, usize> = HashMap::new();
     let mut partitions: Vec<Partition> = Vec::new();
     for (at, chunk) in chunks.iter().enumerate() {
@@ -443,13 +419,18 @@ fn write_partitioned(
                 if !directory.is_empty() {
                     directory.push('/');
                 }
-                encode(&mut directory, &names[column]);
+                directory.push_str(&inspector.hive_encode_segment(&names[column]));
                 directory.push('=');
                 let text = key.try_value_at(row)?;
                 match &text {
-                    Value::Null => directory.push_str(NULL_PARTITION),
-                    Value::Varchar(text) => encode_value(&mut directory, text),
-                    other => encode_value(&mut directory, &other.to_string()),
+                    Value::Null => directory.push_str(&inspector.hive_encode_value(None)),
+                    Value::Varchar(text) => {
+                        directory.push_str(&inspector.hive_encode_value(Some(text)));
+                    }
+                    other => {
+                        let rendered = other.to_string();
+                        directory.push_str(&inspector.hive_encode_value(Some(&rendered)));
+                    }
                 }
                 texts.push(text);
             }
@@ -545,29 +526,6 @@ fn remove_files(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Appends `text` percent encoded, where everything but a letter, a digit and `_-~.` is a `%`
-/// and two upper case hex digits a byte.
-fn encode(out: &mut String, text: &str) {
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'~' | b'.') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-}
-
-/// Appends a partition value percent encoded, where a value that would read as the NULL
-/// directory has its first character encoded as well so that it gets a directory of its own.
-fn encode_value(out: &mut String, text: &str) {
-    let start = out.len();
-    encode(out, text);
-    if out[start..].eq_ignore_ascii_case(NULL_PARTITION) {
-        let first = out.as_bytes()[start];
-        out.replace_range(start..=start, &format!("%{first:02X}"));
-    }
-}
-
 /// The name of a file before its extension, from the pieces of a `FILENAME_PATTERN`.
 fn file_name(pattern: &[NamePiece], number: usize, context: FileNames<'_>) -> Result<String> {
     let zone = context.zone;
@@ -579,592 +537,62 @@ fn file_name(pattern: &[NamePiece], number: usize, context: FileNames<'_>) -> Re
             NamePiece::Uuid | NamePiece::Uuid7 => {
                 let kind = if *piece == NamePiece::Uuid { "uuidv4" } else { "uuidv7" };
                 let drawn = brew_functions::kernels::drawn(context.random, kind, 1)?;
-                let value = drawn.try_value_at(0)?;
-                out.push_str(&text(&value, &LogicalType::Uuid, zone)?.unwrap_or_default());
+                let text = cast_in_time_zone(&drawn, &LogicalType::Varchar, false, Some(zone))?;
+                if let Value::Varchar(rendered) = text.try_value_at(0)? {
+                    out.push_str(&rendered);
+                }
             }
         }
     }
     Ok(out)
 }
 
-/// One file of the format a `COPY` names, written a batch of rows at a time.
-struct Sink<'a> {
-    copy: &'a CopyTo,
+/// One output file backed by a streaming [`FormatWriter`] from the registered format inspector.
+struct Sink {
     path: String,
-    zone: SessionTimeZone,
-    names: &'a [String],
-    types: &'a [LogicalType],
-    /// How many bytes have gone to the file so far, buffered or not.
-    size: Rc<Cell<u64>>,
-    rows: usize,
-    body: Body,
+    writer: Box<dyn FormatWriter>,
 }
 
-/// What a [`Sink`] holds for its format.
-enum Body {
-    Csv {
-        out: Counted,
-        /// Whether every value of a column is quoted.
-        forced: Vec<bool>,
-    },
-    Json {
-        out: Counted,
-        moments: Moments,
-    },
-    Parquet {
-        writer: Box<brew_formats::parquet::Writer<Counted>>,
-        /// The type each column is cast to before it is stored.
-        stored: Vec<LogicalType>,
-        /// The chunks of the row group not written yet, and how many rows they hold.
-        group: Vec<Chunk>,
-        waiting: usize,
-    },
-}
-
-/// A buffered file that counts the bytes written to it.
-struct Counted {
-    out: BufWriter<File>,
-    size: Rc<Cell<u64>>,
-}
-
-impl Write for Counted {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let written = self.out.write(bytes)?;
-        self.size.set(self.size.get() + written as u64);
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.out.flush()
-    }
-}
-
-impl<'a> Sink<'a> {
-    /// Makes the file at `path` for rows of the columns of `result`, and writes what comes before
-    /// the first row: the header of a CSV file, or the opening of a JSON array.
-    fn open(
-        copy: &'a CopyTo,
-        path: &str,
-        result: &'a QueryResult,
-        zone: SessionTimeZone,
-    ) -> Result<Self> {
-        let file = File::create(path)
-            .map_err(|error| Error::io(format!("Cannot open file \"{path}\": {error}")))?;
-        let size = Rc::new(Cell::new(0));
-        let mut out = Counted { out: BufWriter::new(file), size: Rc::clone(&size) };
-        let (names, types) = (result.names(), result.types());
-        let written = failed(path);
-        let body = if copy.parquet {
-            let mut stored = Vec::with_capacity(types.len());
-            let mut fields = Vec::with_capacity(types.len());
-            for (name, ty) in names.iter().zip(types) {
-                fields.push(Field::new(name.clone(), ty.clone()));
-                stored.push(brew_formats::parquet::storage(ty)?);
-            }
-            let codec = match copy.compression.as_str() {
-                "snappy" => Codec::Snappy,
-                "gzip" => Codec::Gzip,
-                "brotli" => Codec::Brotli,
-                "lz4_raw" => Codec::Lz4Raw,
-                "zstd" => Codec::Zstd,
-                _ => Codec::Uncompressed,
-            };
-            let mut writer = brew_formats::parquet::Writer::new(out, &fields, codec, CREATED_BY)?;
-            writer.set_key_values(copy.kv_metadata.clone());
-            writer.set_limits(brew_formats::parquet::Limits {
-                dictionary: copy.dictionary_size_limit,
-                string_dictionary: copy.string_dictionary_page_size_limit,
-                data_page: copy.data_page_size_limit,
-                bloom: copy.bloom_filter_false_positive_ratio,
-            });
-            writer.set_field_ids(&copy.field_ids);
-            writer.set_version(copy.parquet_version);
-            if let Some(level) = copy.compression_level {
-                writer.set_compression_level(level);
-            }
-            Body::Parquet { writer: Box::new(writer), stored, group: Vec::new(), waiting: 0 }
-        } else if copy.json {
-            let moments = Moments {
-                zone,
-                date: copy.date_format.as_deref().map(Format::parse).transpose()?,
-                timestamp: copy.timestamp_format.as_deref().map(Format::parse).transpose()?,
-            };
-            if copy.array {
-                out.write_all(b"[\n").map_err(written)?;
-            }
-            Body::Json { out, moments }
-        } else {
-            let forced = names
-                .iter()
-                .map(|name| {
-                    copy.force_quote_all
-                        || copy.force_quote.iter().any(|column| column.eq_ignore_ascii_case(name))
-                })
-                .collect::<Vec<_>>();
-            for column in &copy.force_quote {
-                if !names.iter().any(|name| name.eq_ignore_ascii_case(column)) {
-                    return Err(Error::binder(format!(
-                        "\"force_quote\" expected to find {column}, but it was not found in the \
-                         table"
-                    )));
-                }
-            }
-            if copy.header {
-                let mut line = String::new();
-                for (column, name) in names.iter().enumerate() {
-                    if column > 0 {
-                        line.push_str(&copy.delimiter);
-                    }
-                    field(&mut line, name, false, copy);
-                }
-                line.push('\n');
-                out.write_all(line.as_bytes()).map_err(written)?;
-            }
-            Body::Csv { out, forced }
-        };
-        Ok(Self { copy, path: path.to_string(), zone, names, types, size, rows: 0, body })
+impl Sink {
+    /// Opens a streaming writer at `path` for rows with the schema of `result`.
+    fn open(copy: &CopyTo, path: &str, result: &QueryResult, zone: SessionTimeZone) -> Result<Self> {
+        let fields: Vec<Field> = result
+            .names()
+            .iter()
+            .zip(result.types())
+            .map(|(name, ty)| Field::new(name.clone(), ty.clone()))
+            .collect();
+        let writer = default_format_inspector().open_writer(path, &fields, &copy.format, zone)?;
+        Ok(Self { path: path.to_string(), writer })
     }
 
     /// How many bytes the file holds so far.
     fn size(&self) -> u64 {
-        self.size.get()
+        self.writer.bytes_written()
     }
 
     /// Writes the rows of `chunks`.
     fn write(&mut self, chunks: &[Chunk]) -> Result<()> {
-        let Self { copy, path, zone, names, types, rows, body, .. } = self;
-        let (copy, zone) = (*copy, *zone);
-        let written = failed(path);
-        match body {
-            Body::Csv { out, forced } => {
-                let mut line = String::new();
-                for chunk in chunks {
-                    let mut columns = Vec::with_capacity(chunk.width());
-                    for column in 0..chunk.width() {
-                        columns.push(cast_in_time_zone(
-                            chunk.column(column)?,
-                            &LogicalType::Varchar,
-                            false,
-                            Some(zone),
-                        )?);
-                    }
-                    // row at a time: a CSV file is written a line per row, and every column is
-                    // already text.
-                    for row in 0..chunk.len() {
-                        line.clear();
-                        for (column, vector) in columns.iter().enumerate() {
-                            if column > 0 {
-                                line.push_str(&copy.delimiter);
-                            }
-                            match vector.try_value_at(row)? {
-                                Value::Null => line.push_str(&copy.null),
-                                Value::Varchar(text) => {
-                                    field(&mut line, &text, forced[column], copy);
-                                }
-                                other => {
-                                    field(&mut line, &other.to_string(), forced[column], copy);
-                                }
-                            }
-                        }
-                        line.push('\n');
-                        out.write_all(line.as_bytes()).map_err(written)?;
-                    }
-                    *rows += chunk.len();
-                }
-            }
-            Body::Json { out, moments } => {
-                let mut line = String::new();
-                for chunk in chunks {
-                    let mut columns = Vec::with_capacity(chunk.width());
-                    for (column, ty) in types.iter().enumerate() {
-                        let vector = chunk.column(column)?;
-                        columns.push(if quoted(ty) && !moments.formats(ty) {
-                            cast_in_time_zone(vector, &LogicalType::Varchar, false, Some(zone))?
-                        } else {
-                            vector.clone()
-                        });
-                    }
-                    for row in 0..chunk.len() {
-                        line.clear();
-                        if copy.array {
-                            line.push_str(if *rows == 0 { "\t" } else { ",\n\t" });
-                        }
-                        line.push('{');
-                        for (column, vector) in columns.iter().enumerate() {
-                            if column > 0 {
-                                line.push(',');
-                            }
-                            string(&mut line, &names[column]);
-                            line.push(':');
-                            json(&mut line, &vector.try_value_at(row)?, &types[column], moments)?;
-                        }
-                        line.push('}');
-                        if !copy.array {
-                            line.push('\n');
-                        }
-                        out.write_all(line.as_bytes()).map_err(written)?;
-                        *rows += 1;
-                    }
-                }
-            }
-            Body::Parquet { writer, stored, group, waiting } => {
-                for chunk in chunks {
-                    let mut columns = Vec::with_capacity(chunk.width());
-                    for (column, ty) in types.iter().enumerate() {
-                        let vector = chunk.column(column)?;
-                        columns.push(if *ty == stored[column] {
-                            vector.clone()
-                        } else {
-                            cast_in_time_zone(vector, &stored[column], false, None)?
-                        });
-                    }
-                    group.push(Chunk::new(columns)?);
-                    *waiting += chunk.len();
-                    *rows += chunk.len();
-                    // A group ends at the end of the chunk that fills it, so it holds
-                    // `ROW_GROUP_SIZE` rows or a little more.
-                    if *waiting as u64 >= copy.row_group_size {
-                        writer.write_group(group)?;
-                        group.clear();
-                        *waiting = 0;
-                    }
-                }
-            }
+        for chunk in chunks {
+            self.writer.write_chunk(chunk)?;
         }
         Ok(())
     }
 
-    /// Writes what comes after the last row and closes the file, adds it to `files` and answers
-    /// how many rows it holds.
+    /// Finalizes the writer, records the written file metadata in `files`, and returns its row
+    /// count.
     fn finish(self, files: &mut Vec<Wrote>) -> Result<usize> {
-        let written = failed(&self.path);
-        let (mut footer, mut columns, mut row_groups) = (0, Vec::new(), 0);
-        match self.body {
-            Body::Csv { mut out, .. } => out.flush().map_err(written)?,
-            Body::Json { mut out, .. } => {
-                if self.copy.array {
-                    let end: &[u8] = if self.rows == 0 { b"\t\n]\n" } else { b"\n]\n" };
-                    out.write_all(end).map_err(written)?;
-                }
-                out.flush().map_err(written)?;
-            }
-            Body::Parquet { mut writer, group, .. } => {
-                writer.write_group(&group)?;
-                columns = writer.statistics().to_vec();
-                row_groups = writer.row_groups();
-                footer = writer.finish_sized()?.1;
-            }
-        }
+        let stats = self.writer.finish()?;
+        let rows = stats.rows;
         files.push(Wrote {
             path: self.path,
-            rows: self.rows,
-            size: self.size.get(),
-            footer,
-            columns,
-            row_groups,
+            rows,
+            size: stats.bytes,
+            footer: stats.footer_bytes,
+            columns: stats.columns,
+            row_groups: stats.row_groups,
             partition: None,
         });
-        Ok(self.rows)
-    }
-}
-
-/// The error a failed write to the file at `path` is reported as.
-fn failed(path: &str) -> impl Fn(std::io::Error) -> Error + Copy + '_ {
-    move |error| Error::io(format!("Could not write file \"{path}\": {error}"))
-}
-
-/// Appends one value, quoted if it has to be or was asked to be.
-fn field(line: &mut String, text: &str, forced: bool, copy: &CopyTo) {
-    // An empty quote writes every value as it is, with nothing escaped either, whatever the escape
-    // is. The pin does, and the corpus writes JSON lines that way through `quote ''`.
-    if copy.quote.is_empty() {
-        line.push_str(text);
-        return;
-    }
-    let quoted = forced
-        || text == copy.null
-        || text.contains(copy.delimiter.as_str())
-        || (!copy.quote.is_empty() && text.contains(copy.quote.as_str()))
-        || text.contains(['\n', '\r']);
-    if !quoted {
-        line.push_str(text);
-        return;
-    }
-    line.push_str(&copy.quote);
-    let mut rest = text;
-    while !rest.is_empty() {
-        let special = [copy.quote.as_str(), copy.escape.as_str()]
-            .into_iter()
-            .filter(|mark| !mark.is_empty())
-            .find(|mark| rest.starts_with(mark));
-        if let Some(mark) = special {
-            line.push_str(&copy.escape);
-            line.push_str(mark);
-            rest = &rest[mark.len()..];
-        } else {
-            let next = rest.chars().next().map_or(1, char::len_utf8);
-            line.push_str(&rest[..next]);
-            rest = &rest[next..];
-        }
-    }
-    line.push_str(&copy.quote);
-}
-
-/// What a Parquet file written here says wrote it.
-const CREATED_BY: &str = concat!("brew version ", env!("CARGO_PKG_VERSION"));
-
-/// Whether a value of `ty` is written as a JSON string, the text of its cast to VARCHAR.
-fn quoted(ty: &LogicalType) -> bool {
-    !matches!(
-        ty,
-        LogicalType::Null
-            | LogicalType::Boolean
-            | LogicalType::TinyInt
-            | LogicalType::SmallInt
-            | LogicalType::Integer
-            | LogicalType::BigInt
-            | LogicalType::HugeInt
-            | LogicalType::UTinyInt
-            | LogicalType::USmallInt
-            | LogicalType::UInteger
-            | LogicalType::UBigInt
-            | LogicalType::UHugeInt
-            | LogicalType::Float
-            | LogicalType::Double
-            | LogicalType::Decimal { .. }
-            | LogicalType::List(_)
-            | LogicalType::Array(..)
-            | LogicalType::Struct(_)
-            | LogicalType::Map(..)
-            | LogicalType::Union(_)
-    )
-}
-
-/// Appends one value of type `ty`. A whole column of a quoted type arrives already cast to VARCHAR,
-/// and what is nested in a list, a struct or a map is cast here, one value at a time.
-fn json(line: &mut String, value: &Value, ty: &LogicalType, moments: &Moments) -> Result<()> {
-    match value {
-        Value::Null => line.push_str("null"),
-        Value::Boolean(value) => line.push_str(if *value { "true" } else { "false" }),
-        Value::TinyInt(value) => line.push_str(&value.to_string()),
-        Value::SmallInt(value) => line.push_str(&value.to_string()),
-        Value::Integer(value) => line.push_str(&value.to_string()),
-        Value::BigInt(value) if !quoted(ty) => line.push_str(&value.to_string()),
-        Value::HugeInt(value) if !quoted(ty) => line.push_str(&value.to_string()),
-        Value::UTinyInt(value) => line.push_str(&value.to_string()),
-        Value::USmallInt(value) => line.push_str(&value.to_string()),
-        Value::UInteger(value) => line.push_str(&value.to_string()),
-        Value::UBigInt(value) => line.push_str(&value.to_string()),
-        Value::UHugeInt(value) => line.push_str(&value.to_string()),
-        Value::Float(value) => double(line, f64::from(*value)),
-        Value::Double(value) => double(line, *value),
-        Value::Decimal { .. } => match cast_value(value, &LogicalType::Double, false)? {
-            Value::Double(value) => double(line, value),
-            other => line.push_str(&other.to_string()),
-        },
-        Value::Varchar(text) => string(line, text),
-        Value::List { values, .. } => {
-            let element = match ty {
-                LogicalType::List(element) | LogicalType::Array(element, _) => element.as_ref(),
-                _ => &LogicalType::Null,
-            };
-            line.push('[');
-            for (at, value) in values.iter().enumerate() {
-                if at > 0 {
-                    line.push(',');
-                }
-                json(line, value, element, moments)?;
-            }
-            line.push(']');
-        }
-        Value::Struct(fields) => {
-            let types = match ty {
-                LogicalType::Struct(types) => types.as_slice(),
-                _ => &[],
-            };
-            line.push('{');
-            for (at, (name, value)) in fields.iter().enumerate() {
-                if at > 0 {
-                    line.push(',');
-                }
-                string(line, name);
-                line.push(':');
-                let ty = types.get(at).map_or(&LogicalType::Null, |field| &field.ty);
-                json(line, value, ty, moments)?;
-            }
-            line.push('}');
-        }
-        Value::Map { key, value: value_type, entries } => {
-            line.push('{');
-            for (at, (name, value)) in entries.iter().enumerate() {
-                if at > 0 {
-                    line.push(',');
-                }
-                match moments.text(name, key)? {
-                    Some(name) => string(line, &name),
-                    None => line.push_str("null"),
-                }
-                line.push(':');
-                json(line, value, value_type, moments)?;
-            }
-            line.push('}');
-        }
-        // A union is an object of the one member it holds, under the member's name.
-        Value::Union { members, tag, value } => {
-            let Some(member) = members.get(usize::from(*tag)) else {
-                return Err(Error::internal("a union tag names no member"));
-            };
-            line.push('{');
-            string(line, &member.name);
-            line.push(':');
-            json(line, value, &member.ty, moments)?;
-            line.push('}');
-        }
-        other => match moments.text(other, ty)? {
-            Some(text) => string(line, &text),
-            None => line.push_str("null"),
-        },
-    }
-    Ok(())
-}
-
-/// What the JSON writer needs to write a moment: the session's time zone, and the `dateformat`
-/// and the `timestampformat` the `COPY` was given, if it was.
-struct Moments {
-    zone: SessionTimeZone,
-    date: Option<Format>,
-    timestamp: Option<Format>,
-}
-
-impl Moments {
-    /// The text a value that is not a JSON number, a list or an object is written as: a moment
-    /// through its format, and anything else as its cast to VARCHAR under the session's zone.
-    fn text(&self, value: &Value, ty: &LogicalType) -> Result<Option<String>> {
-        match self.formatted(value)? {
-            Some(text) => Ok(Some(text)),
-            None => text(value, ty, self.zone),
-        }
-    }
-
-    /// Whether a value of `ty` is written through one of the formats rather than its cast.
-    fn formats(&self, ty: &LogicalType) -> bool {
-        match ty {
-            LogicalType::Date => self.date.is_some(),
-            LogicalType::Timestamp
-            | LogicalType::TimestampS
-            | LogicalType::TimestampMs
-            | LogicalType::TimestampNs
-            | LogicalType::TimestampTz => self.timestamp.is_some(),
-            _ => false,
-        }
-    }
-
-    /// The text of a date or a timestamp written through its format, or `None` for any other
-    /// value and for a moment there is no format for. A timestamp in seconds or milliseconds is
-    /// written as a timestamp in microseconds, and one with a time zone as the wall clock it shows
-    /// in the session's zone, which are the pin's answers.
-    fn formatted(&self, value: &Value) -> Result<Option<String>> {
-        let written = match (value, &self.date, &self.timestamp) {
-            (Value::Date(_), Some(format), _) => format.write(value)?,
-            (Value::Timestamp(_) | Value::TimestampNs(_), _, Some(format)) => {
-                format.write(value)?
-            }
-            (Value::TimestampS(_) | Value::TimestampMs(_), _, Some(format)) => {
-                format.write(&cast_value(value, &LogicalType::Timestamp, false)?)?
-            }
-            (Value::TimestampTz(micros), _, Some(format)) => {
-                format.write_zoned(*micros, self.zone)?
-            }
-            _ => return Ok(None),
-        };
-        Ok(match written {
-            Value::Null => None,
-            Value::Varchar(text) => Some(text),
-            other => Some(other.to_string()),
-        })
-    }
-}
-
-/// A value's cast to VARCHAR under the session's time zone, or `None` for a null.
-fn text(value: &Value, ty: &LogicalType, zone: SessionTimeZone) -> Result<Option<String>> {
-    let ty = if matches!(ty, LogicalType::Null) { value.logical_type() } else { ty.clone() };
-    let vector = Vector::from_values(ty, std::slice::from_ref(value))?;
-    let cast = cast_in_time_zone(&vector, &LogicalType::Varchar, false, Some(zone))?;
-    Ok(match cast.try_value_at(0)? {
-        Value::Null => None,
-        Value::Varchar(text) => Some(text),
-        other => Some(other.to_string()),
-    })
-}
-
-/// Appends `text` as a JSON string, escaped the way the pin's writer escapes it.
-fn string(line: &mut String, text: &str) {
-    line.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => line.push_str("\\\""),
-            '\\' => line.push_str("\\\\"),
-            '\n' => line.push_str("\\n"),
-            '\t' => line.push_str("\\t"),
-            '\r' => line.push_str("\\r"),
-            '\u{8}' => line.push_str("\\b"),
-            '\u{c}' => line.push_str("\\f"),
-            control if u32::from(control) < 0x20 => {
-                line.push_str(&format!("\\u{:04X}", u32::from(control)));
-            }
-            other => line.push(other),
-        }
-    }
-    line.push('"');
-}
-
-/// Appends a double the way the pin's JSON writer does: the shortest digits that read back the
-/// same, laid out plainly with a `.0` on a whole number when the exponent is from -6 to 20, and as
-/// `1.5e-7` or `1e21` outside that, with `Infinity`, `-Infinity` and `NaN` bare.
-fn double(line: &mut String, value: f64) {
-    if value.is_nan() {
-        line.push_str("NaN");
-        return;
-    }
-    if value.is_infinite() {
-        line.push_str(if value > 0.0 { "Infinity" } else { "-Infinity" });
-        return;
-    }
-    if value == 0.0 {
-        line.push_str(if value.is_sign_negative() { "-0.0" } else { "0.0" });
-        return;
-    }
-    let scientific = format!("{:e}", value.abs());
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((scientific.as_str(), "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let digits = mantissa.replace('.', "");
-    if value < 0.0 {
-        line.push('-');
-    }
-    if !(-6..=20).contains(&exponent) {
-        line.push_str(mantissa);
-        line.push('e');
-        line.push_str(&exponent.to_string());
-        return;
-    }
-    if exponent < 0 {
-        line.push_str("0.");
-        for _ in 0..(-exponent - 1) {
-            line.push('0');
-        }
-        line.push_str(&digits);
-        return;
-    }
-    let whole = usize::try_from(exponent).unwrap_or(0) + 1;
-    if digits.len() <= whole {
-        line.push_str(&digits);
-        for _ in digits.len()..whole {
-            line.push('0');
-        }
-        line.push_str(".0");
-    } else {
-        line.push_str(&digits[..whole]);
-        line.push('.');
-        line.push_str(&digits[whole..]);
+        Ok(rows)
     }
 }

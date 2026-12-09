@@ -1,4 +1,4 @@
-//! Unified external format readers, writers, and interchange types (Parquet, CSV, Arrow)
+//! Unified external format readers, writers, and interchange types (Parquet, CSV, JSON, Arrow)
 //! behind [`brew_storage::table_function::TableFunction`] and [`brew_storage::datasource::DataSource`].
 
 #![forbid(unsafe_code)]
@@ -7,6 +7,7 @@ pub mod arrow;
 pub mod csv;
 pub mod file;
 pub mod hive;
+pub mod json;
 pub mod parquet;
 pub mod registry;
 
@@ -17,7 +18,10 @@ pub use file::{
     open_parquet, parquet_bloom_excludes, parquet_footer, parquet_footers, parquet_outline,
     union_fields,
 };
-pub use hive::{Extras, add_extras, extras, filename_column, hive_value, partitions};
+pub use hive::{
+    DEFAULT_PARTITION, Extras, add_extras, encode, encode_value, extras, filename_column,
+    hive_value, partitions,
+};
 pub use registry::{
     CsvBindData, CsvDataSource, CsvTableFunction, ParquetBindData, ParquetDataSource,
     ParquetTableFunction, register_builtins,

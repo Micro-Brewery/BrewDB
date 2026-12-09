@@ -2,15 +2,17 @@
 //!
 //! Rank 5 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
 //!
-//! This crate separates logical planning into four explicit modules:
-//! - [`operators`]: [`LogicalOperator`] trait and all 26 concrete bound logical operators.
+//! This crate separates logical planning into five explicit modules:
+//! - [`operators`]: [`LogicalOperator`] trait and all 27 concrete bound logical operators.
 //! - [`plan`]: immutable bound logical plan IR, arena, annotations, validation, and textual round-trip.
 //! - [`bind`]: SQL name, type, overload, and subquery binding from parsed ASTs into bound plans.
 //! - [`optimizer`]: fixed-sequence logical rewrite passes, cardinality estimation, and join ordering.
+//! - [`direct`]: AST shape recognition for direct keyed execution fast paths.
 
 #![forbid(unsafe_code)]
 
 pub mod bind;
+pub mod direct;
 pub mod explain_format;
 pub mod operators;
 pub mod optimizer;
@@ -18,10 +20,12 @@ pub mod pgexplain;
 pub mod plan;
 pub mod planner;
 
+pub use bind::{BindContext, BindEnv, StatementBinder};
 pub use explain_format::{
     BrewExplainFormatter, ExplainColumns, ExplainFormatter, ExplainInput, ExplainOutput,
     ExplainRun, TableColumns,
 };
+pub use optimizer::pass::Context as OptimizeContext;
 pub use pgexplain::PgExplainFormatter;
 pub use plan::*;
 pub use planner::LogicalPlanner;
