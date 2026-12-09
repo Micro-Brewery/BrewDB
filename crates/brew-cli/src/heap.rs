@@ -169,14 +169,14 @@ const PAGE: usize = 4096;
 /// resident until a block takes it.
 /// A parallel grouped query can free more than 64 MiB between statements even after it is warm;
 /// keep a bounded 128 MiB working set so those mappings can be taken again without new faults.
-const KEPT_BYTES: usize = 128 << 20;
+const KEPT_BYTES: usize = 256 << 20;
 
 /// How many ranges are kept at most, which bounds the walk a big allocation makes.
 ///
 /// The byte bound alone is not enough: independently allocated aggregate partitions can fill a
-/// sixteen-range cache while most of its byte budget is still free. Keep up to sixty-four ranges
-/// so a parallel query's partitions can survive the next query boundary together.
-const KEPT_BLOCKS: usize = 64;
+/// sixteen-range cache while most of its byte budget is still free. Keep up to 256 ranges
+/// so a 40-thread parallel query's partitions can survive the next query boundary together.
+const KEPT_BLOCKS: usize = 256;
 
 /// A size rounded up to whole pages, which is the length of the mapping a block of that size is.
 const fn paged(size: usize) -> usize {

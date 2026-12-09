@@ -49,6 +49,7 @@ pub mod compress;
 pub mod encoding;
 pub mod fsst;
 mod lanes;
+pub use lanes::in_bitmap_i64;
 mod layout;
 pub mod members;
 pub mod selection;

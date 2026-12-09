@@ -30,12 +30,14 @@
 //! A float has `NaN`, which the orderings do not place where the smallest and the largest would
 //! need it, and a string would be the same argument over bytes that nothing here needs yet.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use brew_common::{LogicalType, Result};
 use brew_logical_planner::{ColumnExpr, CompareExpr, CompareOp, ExprRef, Plan};
-use brew_vector::Vector;
+use brew_pipeline::Lease;
+use brew_vector::{Data, Form, Vector};
 
+use crate::aggregate::pairs::in_parallel;
 use crate::join::lookup::{Lookup, MISS};
 use crate::schema::Schema;
 
@@ -135,45 +137,86 @@ fn flipped(op: CompareOp) -> Option<CompareOp> {
 /// thread and the gathered side can hold millions of keys. The updates are a load and a compare,
 /// and an atomic write only when the value moves the range, which after the first few rows of a
 /// key it rarely does, so two instances almost never write the same place.
+/// Chunk size (16,384 slots = 256 KiB) for [`Extents::bounds`], allowing parallel zero-copy
+/// initialization across worker threads without single-threaded allocation or copying.
+const CHUNK_SHIFT: u32 = 14;
+const CHUNK_LEN: usize = 1 << CHUNK_SHIFT;
+const CHUNK_MASK: usize = CHUNK_LEN - 1;
+
 #[derive(Debug)]
 pub(crate) struct Extents {
-    low: Vec<AtomicI64>,
-    high: Vec<AtomicI64>,
-    /// The gathered column, read once up front so that the answer never depends on a read that
-    /// could fail after the driving side has been spent on this.
+    /// `(low, high)` pairs interleaved in chunked allocations so each slot touches one cache line
+    /// and large tables initialize in parallel with zero copy.
+    bounds: Vec<Vec<(AtomicI64, AtomicI64)>>,
+    slots: usize,
+    /// Zero-copy handle when the gathered column is already flat `Int64`.
+    flat_values: Option<Vector>,
+    /// Owned widened copy when the gathered column is a narrower integer or non-flat.
     values: Vec<i64>,
     /// Which gathered rows are null, empty when none are.
     nulls: Vec<bool>,
 }
 
 impl Extents {
-    /// Nothing seen, for a table of `slots` keys over the gathered column `column`.
+    /// Parallel constructor for a table of `slots` keys over the gathered column `column`,
+    /// initializing `bounds` chunks across `threads`.
     ///
     /// Nothing when that column does not read as a run of integers.
-    pub(crate) fn new(slots: usize, column: &Vector) -> Option<Self> {
-        let mut values = Vec::new();
-        if !column.signed_block(&mut values) {
-            return None;
-        }
+    pub(crate) fn new_on(slots: usize, column: &Vector, threads: &Lease<'_>) -> Option<Self> {
+        let (flat_values, values, len) = if column.form() == Form::Flat
+            && let Some(Data::Int64(v)) = column.data()
+        {
+            (Some(column.clone()), Vec::new(), v.len())
+        } else {
+            let mut values = Vec::new();
+            if !column.signed_block(&mut values) {
+                return None;
+            }
+            let len = values.len();
+            (None, values, len)
+        };
         let nulls = if column.none_null() {
             Vec::new()
         } else {
-            (0..values.len()).map(|row| column.is_null_at(row)).collect()
+            (0..len).map(|row| column.is_null_at(row)).collect()
         };
-        Some(Self {
-            low: (0..slots).map(|_| AtomicI64::new(i64::MAX)).collect(),
-            high: (0..slots).map(|_| AtomicI64::new(i64::MIN)).collect(),
-            values,
-            nulls,
-        })
+        let chunks = slots.div_ceil(CHUNK_LEN);
+        let init_chunk = |ci: usize| -> Result<Vec<(AtomicI64, AtomicI64)>> {
+            let start = ci * CHUNK_LEN;
+            let len = (slots - start).min(CHUNK_LEN);
+            let mut part = Vec::with_capacity(len);
+            part.resize_with(len, || (AtomicI64::new(i64::MAX), AtomicI64::new(i64::MIN)));
+            Ok(part)
+        };
+        let bounds = if threads.degree() <= 1 || chunks <= 1 {
+            (0..chunks).map(init_chunk).collect::<Result<Vec<_>>>().ok()?
+        } else {
+            in_parallel(threads, chunks, threads.degree(), "extents init", init_chunk).ok()?
+        };
+        Some(Self { bounds, slots, flat_values, values, nulls })
+    }
+
+    #[inline]
+    fn gathered_slice(&self) -> &[i64] {
+        if let Some(ref vec) = self.flat_values
+            && let Some(Data::Int64(v)) = vec.data()
+        {
+            return v.as_slice();
+        }
+        &self.values
     }
 
     /// What this holds, for the reservation.
     pub(crate) fn footprint(&self) -> u64 {
-        let bytes = self.low.len() * 2 * size_of::<AtomicI64>()
+        let bytes = self.slots * size_of::<(AtomicI64, AtomicI64)>()
             + self.values.len() * size_of::<i64>()
             + self.nulls.len();
         u64::try_from(bytes).unwrap_or(u64::MAX)
+    }
+
+    #[inline]
+    fn get_bounds(&self, slot: usize) -> Option<&(AtomicI64, AtomicI64)> {
+        self.bounds.get(slot >> CHUNK_SHIFT)?.get(slot & CHUNK_MASK)
     }
 
     /// Widens each key's range by the driving column's values, `slots` being the key of each row.
@@ -210,7 +253,7 @@ impl Extents {
             if slot == MISS || nullable && column.is_null_at(row) {
                 continue;
             }
-            let (Some(low), Some(high)) = (self.low.get(slot), self.high.get(slot)) else {
+            let Some((low, high)) = self.get_bounds(slot) else {
                 continue;
             };
             if value < low.load(Ordering::Relaxed) {
@@ -226,24 +269,67 @@ impl Extents {
     /// Sets the bit of every gathered row whose value meets its key's range.
     ///
     /// Every instance has finished by now, so the relaxed loads read every write.
-    pub(crate) fn mark(&self, spread: Spread, index: &Lookup, bits: &mut [u64]) {
-        let mut chain = Vec::new();
-        for (slot, (low, high)) in self.low.iter().zip(&self.high).enumerate() {
-            let (low, high) = (low.load(Ordering::Relaxed), high.load(Ordering::Relaxed));
-            if low > high {
-                continue;
-            }
-            index.matches(slot, &mut chain);
-            for &row in &chain {
-                let at = row as usize;
-                let Some(&g) = self.values.get(at) else { continue };
-                if self.nulls.get(at).copied().unwrap_or(false) || !spread.meets(g, low, high) {
+    pub(crate) fn mark(
+        &self,
+        spread: Spread,
+        index: &Lookup,
+        bits: &mut [u64],
+        threads: &Lease<'_>,
+    ) -> Result<()> {
+        let slots = self.slots;
+        let gathered = self.gathered_slice();
+        if threads.degree() <= 1 || slots < 4096 {
+            let mut chain = Vec::new();
+            for slot in 0..slots {
+                let Some((low, high)) = self.get_bounds(slot) else { continue };
+                let (low, high) = (low.load(Ordering::Relaxed), high.load(Ordering::Relaxed));
+                if low > high {
                     continue;
                 }
-                if let Some(word) = bits.get_mut(at / u64::BITS as usize) {
-                    *word |= 1 << (at % u64::BITS as usize);
+                index.matches(slot, &mut chain);
+                for &row in &chain {
+                    let at = row as usize;
+                    let Some(&g) = gathered.get(at) else { continue };
+                    if self.nulls.get(at).copied().unwrap_or(false) || !spread.meets(g, low, high) {
+                        continue;
+                    }
+                    if let Some(word) = bits.get_mut(at / u64::BITS as usize) {
+                        *word |= 1 << (at % u64::BITS as usize);
+                    }
                 }
             }
+            return Ok(());
         }
+        let atomic_bits: Vec<AtomicU64> = bits.iter().map(|&w| AtomicU64::new(w)).collect();
+        let step = slots.div_ceil(threads.degree().min(slots.div_ceil(1024)));
+        let tasks = slots.div_ceil(step);
+        in_parallel(threads, tasks, tasks, "extents mark", |slice| {
+            let start = slice * step;
+            let end = (start + step).min(slots);
+            let mut chain = Vec::new();
+            for slot in start..end {
+                let Some((low, high)) = self.get_bounds(slot) else { continue };
+                let (low, high) = (low.load(Ordering::Relaxed), high.load(Ordering::Relaxed));
+                if low > high {
+                    continue;
+                }
+                index.matches(slot, &mut chain);
+                for &row in &chain {
+                    let at = row as usize;
+                    let Some(&g) = gathered.get(at) else { continue };
+                    if self.nulls.get(at).copied().unwrap_or(false) || !spread.meets(g, low, high) {
+                        continue;
+                    }
+                    if let Some(word) = atomic_bits.get(at / u64::BITS as usize) {
+                        word.fetch_or(1 << (at % u64::BITS as usize), Ordering::Relaxed);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        for (dst, src) in bits.iter_mut().zip(atomic_bits) {
+            *dst = src.into_inner();
+        }
+        Ok(())
     }
 }

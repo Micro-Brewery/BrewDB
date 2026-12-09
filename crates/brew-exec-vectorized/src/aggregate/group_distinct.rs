@@ -26,12 +26,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Stage, Value, stage};
 use brew_pipeline::Lease;
-use brew_vector::{Chunk, Vector};
+use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
 use crate::aggregate::group::signed_value;
 use crate::aggregate::pairs::{
     self, Counted, Grouped, Held, PARTITIONS, Repeat, Run, distinct_pairs, in_parallel, scatter,
 };
+use crate::sort::key::{mix, spread};
 use crate::sort::rows;
 use crate::sort::signed::SignedBlock;
 
@@ -985,6 +986,475 @@ fn width(value: usize) -> u64 {
 
 fn poisoned<T>(_: T) -> Error {
     Error::internal("a grouped distinct radix lock was poisoned")
+}
+
+/// Radix-partitioned grouped `COUNT(DISTINCT BIGINT)` using a lossless 64-bit composite group key
+/// for 1..=3 integer/dictionary columns without requiring a `TopN` parent.
+///
+/// Partitions `(group_key: u64, value: i64)` pairs by `group_key` across 64 radix buckets, then
+/// sorts and deduplicates each bucket in L2 cache on worker threads with zero per-group heap
+/// allocations, emitting columnar dictionary/flat chunks directly.
+#[derive(Debug)]
+struct WideComposite {
+    columns: Vec<Column>,
+    lows: Vec<i64>,
+    spans: Vec<u64>,
+    strides: Vec<u64>,
+    total_span: u64,
+}
+
+impl WideComposite {
+    fn plan(keys: &[Key<'_>]) -> Option<Self> {
+        let mut columns = Vec::with_capacity(keys.len());
+        for key in keys {
+            columns.push(match key.codes {
+                Codes::Loose => return None,
+                Codes::Signed => Column::Signed(key.kind.clone()),
+                Codes::Dictionary(_, dictionary) => Column::Dictionary(Arc::clone(dictionary)),
+            });
+        }
+        let lows = columns.iter().map(Column::low).collect::<Option<Vec<_>>>()?;
+        let mut spans = Vec::with_capacity(columns.len());
+        for col in &columns {
+            let w = col.width()?;
+            let s = u64::try_from(w).ok()?.checked_add(1)?;
+            spans.push(s);
+        }
+        let mut strides = vec![1_u64; spans.len()];
+        let mut total: u128 = 1;
+        for at in (0..spans.len()).rev() {
+            strides[at] = u64::try_from(total).ok()?;
+            total = total.checked_mul(u128::from(spans[at]))?;
+        }
+        if total > u128::from(u64::MAX) {
+            return None;
+        }
+        Some(Self { columns, lows, spans, strides, total_span: total as u64 })
+    }
+
+    fn emit_chunk(&self, groups: &[(u64, i64)]) -> Result<Chunk> {
+        let rows = groups.len();
+        let mut cols = Vec::with_capacity(self.columns.len() + 1);
+        for (at, column) in self.columns.iter().enumerate() {
+            let stride = self.strides[at];
+            let span = self.spans[at];
+            let low = self.lows[at];
+            let mut any_null = false;
+            match column {
+                Column::Dictionary(dict) => {
+                    let mut codes = Vec::with_capacity(rows);
+                    let mut valid = Vec::with_capacity(rows);
+                    for &(code, _) in groups {
+                        let here = (code / stride) % span;
+                        if here == 0 {
+                            any_null = true;
+                            codes.push(0u32);
+                            valid.push(false);
+                        } else {
+                            codes.push((here - 1) as u32);
+                            valid.push(true);
+                        }
+                    }
+                    let mut vec = Vector::stable_dictionary(codes, Arc::clone(dict))?;
+                    if any_null {
+                        vec = vec.with_validity(Validity::from_run(&valid));
+                    }
+                    cols.push(vec);
+                }
+                Column::Signed(kind) => {
+                    let mut valid = Vec::with_capacity(rows);
+                    let mut vals = Vec::with_capacity(rows);
+                    for &(code, _) in groups {
+                        let here = (code / stride) % span;
+                        if here == 0 {
+                            any_null = true;
+                            vals.push(0i64);
+                            valid.push(false);
+                        } else {
+                            let v = (here - 1) as i128 + i128::from(low);
+                            vals.push(v as i64);
+                            valid.push(true);
+                        }
+                    }
+                    let data = match kind {
+                        LogicalType::TinyInt => {
+                            Data::Int8(vals.iter().map(|&v| v as i8).collect::<Vec<_>>().into())
+                        }
+                        LogicalType::SmallInt => {
+                            Data::Int16(vals.iter().map(|&v| v as i16).collect::<Vec<_>>().into())
+                        }
+                        LogicalType::Integer => {
+                            Data::Int32(vals.iter().map(|&v| v as i32).collect::<Vec<_>>().into())
+                        }
+                        _ => Data::Int64(vals.into()),
+                    };
+                    let mut vec = Vector::flat(kind.clone(), data)?;
+                    if any_null {
+                        vec = vec.with_validity(Validity::from_run(&valid));
+                    }
+                    cols.push(vec);
+                }
+            }
+        }
+        let counts = Vector::flat(
+            LogicalType::BigInt,
+            Data::Int64(groups.iter().map(|&(_, c)| c).collect::<Vec<_>>().into()),
+        )?;
+        cols.push(counts);
+        Chunk::with_rows(cols, rows)
+    }
+}
+
+#[derive(Debug, Default)]
+struct WideRun {
+    pairs: Vec<(u64, i64)>,
+    null_groups: Vec<u64>,
+}
+
+impl WideRun {
+    fn is_empty(&self) -> bool {
+        self.pairs.is_empty() && self.null_groups.is_empty()
+    }
+
+    fn footprint(&self) -> usize {
+        self.pairs.capacity() * size_of::<(u64, i64)>()
+            + self.null_groups.capacity() * size_of::<u64>()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct WideLocal {
+    used: bool,
+    partitions: Vec<WideRun>,
+    memory: Reservation,
+    blocks: Vec<SignedBlock>,
+    user: SignedBlock,
+    codes: Vec<u64>,
+}
+
+impl WideLocal {
+    pub(crate) fn new(memory: &Memory) -> Self {
+        Self {
+            used: false,
+            partitions: (0..PARTITIONS).map(|_| WideRun::default()).collect(),
+            memory: memory.reservation(),
+            blocks: Vec::new(),
+            user: SignedBlock::default(),
+            codes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn used(&self) -> bool {
+        self.used
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct WideExchange {
+    composite: WideComposite,
+    partitions: Vec<Mutex<Vec<WideRun>>>,
+    held: Mutex<Vec<Reservation>>,
+}
+
+impl WideExchange {
+    fn new(composite: WideComposite) -> Self {
+        Self {
+            composite,
+            partitions: (0..PARTITIONS).map(|_| Mutex::new(Vec::new())).collect(),
+            held: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn buffer(
+        slot: &OnceLock<Option<Self>>,
+        keys: &[Key<'_>],
+        user: &Vector,
+        rows: usize,
+        local: &mut WideLocal,
+    ) -> Result<bool> {
+        let state = slot.get_or_init(|| WideComposite::plan(keys).map(Self::new));
+        let Some(state) = state else { return Ok(false) };
+        let mut blocks = std::mem::take(&mut local.blocks);
+        let mut user_block = std::mem::take(&mut local.user);
+        let mut codes = std::mem::take(&mut local.codes);
+        let outcome =
+            state.scatter_chunk(keys, user, rows, &mut blocks, &mut user_block, &mut codes, local);
+        local.blocks = blocks;
+        local.user = user_block;
+        local.codes = codes;
+        outcome?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scatter_chunk(
+        &self,
+        keys: &[Key<'_>],
+        user: &Vector,
+        rows: usize,
+        blocks: &mut Vec<SignedBlock>,
+        user_block: &mut SignedBlock,
+        codes: &mut Vec<u64>,
+        local: &mut WideLocal,
+    ) -> Result<()> {
+        if keys.len() != self.composite.columns.len() {
+            return Err(Error::internal("wide distinct exchange received wrong key width"));
+        }
+        user_block.read(rows, user)?;
+        let user_nulled = user_block.nulled();
+        let user_vals = user_block.cut(rows)?;
+
+        blocks.resize_with(keys.len(), SignedBlock::default);
+        for ((key, col), block) in
+            keys.iter().zip(&self.composite.columns).zip(blocks.iter_mut())
+        {
+            if matches!(col, Column::Signed(_)) {
+                block.read(rows, key.vector)?;
+            }
+        }
+        let mut readers = Vec::with_capacity(keys.len());
+        for ((key, col), block) in keys.iter().zip(&self.composite.columns).zip(blocks.iter()) {
+            readers.push(column_reader(key, col, rows, block)?);
+        }
+
+        codes.clear();
+        codes.resize(rows, 0);
+        for (at, (reader, key)) in readers.iter().zip(keys).enumerate() {
+            let low = i128::from(self.composite.lows[at]);
+            let span = u128::from(self.composite.spans[at]);
+            let stride = self.composite.strides[at];
+            let nulls = nulls_of(key.vector, rows);
+            match (reader, nulls) {
+                (ColumnReader::Dictionary(dict_codes), None) => {
+                    for (slot, &c) in codes.iter_mut().zip(&dict_codes[..rows]) {
+                        *slot += (u64::from(c) + 1) * stride;
+                    }
+                }
+                (ColumnReader::Signed(vals), None) => {
+                    for (slot, &v) in codes.iter_mut().zip(&vals[..rows]) {
+                        let here = (i128::from(v) - low + 1) as u128;
+                        if here >= span {
+                            return Err(Error::internal("wide distinct key out of range"));
+                        }
+                        *slot += (here as u64) * stride;
+                    }
+                }
+                (reader, Some(null_vec)) => {
+                    for (row, slot) in codes.iter_mut().enumerate() {
+                        if null_vec.is_null_at(row) {
+                            continue;
+                        }
+                        let here = (i128::from(reader.at(row)) - low + 1) as u128;
+                        if here >= span {
+                            return Err(Error::internal("wide distinct key out of range"));
+                        }
+                        *slot += (here as u64) * stride;
+                    }
+                }
+            }
+        }
+
+        let before: usize = local.partitions.iter().map(WideRun::footprint).sum();
+        let dense_width = self.dense_part_width();
+        if let Some(part_w) = dense_width {
+            if !user_nulled {
+                for (&g, &u) in codes.iter().zip(user_vals) {
+                    let p = ((g / part_w) as usize).min(PARTITIONS - 1);
+                    local.partitions[p].pairs.push((g, u));
+                }
+            } else {
+                for (row, (&g, &u)) in codes.iter().zip(user_vals).enumerate() {
+                    let p = ((g / part_w) as usize).min(PARTITIONS - 1);
+                    if user.is_null_at(row) {
+                        local.partitions[p].null_groups.push(g);
+                    } else {
+                        local.partitions[p].pairs.push((g, u));
+                    }
+                }
+            }
+        } else {
+            let shift = u64::BITS - PARTITIONS.ilog2();
+            if !user_nulled {
+                for (&g, &u) in codes.iter().zip(user_vals) {
+                    let p = (spread(mix(0, g)) >> shift) as usize;
+                    local.partitions[p].pairs.push((g, u));
+                }
+            } else {
+                for (row, (&g, &u)) in codes.iter().zip(user_vals).enumerate() {
+                    let p = (spread(mix(0, g)) >> shift) as usize;
+                    if user.is_null_at(row) {
+                        local.partitions[p].null_groups.push(g);
+                    } else {
+                        local.partitions[p].pairs.push((g, u));
+                    }
+                }
+            }
+        }
+        let after: usize = local.partitions.iter().map(WideRun::footprint).sum();
+        local.memory.grow(width(after.saturating_sub(before)))?;
+        local.used = true;
+        Ok(())
+    }
+
+    /// When the total composite key space fits in `<= 4M` codes, partition by contiguous key
+    /// ranges so each partition owns a tiny dense local group range and can count-bucket instead
+    /// of sorting 128-bit `(group, value)` pairs.
+    fn dense_part_width(&self) -> Option<u64> {
+        const DENSE_MAX: u64 = 1 << 22;
+        if self.composite.total_span > 0 && self.composite.total_span <= DENSE_MAX {
+            Some(self.composite.total_span.div_ceil(PARTITIONS as u64).max(1))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn combine(&self, mut local: WideLocal) -> Result<()> {
+        for (at, run) in local.partitions.iter_mut().enumerate() {
+            if !run.is_empty() {
+                let run = std::mem::take(run);
+                self.partitions[at].lock().map_err(poisoned)?.push(run);
+            }
+        }
+        self.held.lock().map_err(poisoned)?.push(local.memory);
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self, threads: &Lease<'_>, memory: &Memory) -> Result<Vec<Chunk>> {
+        let timing = stage::Timing::start(Stage::Fold);
+        let dense_width = self.dense_part_width();
+        let parts = in_parallel(threads, PARTITIONS, threads.degree(), "wide distinct", |at| {
+            let runs = std::mem::take(&mut *self.partitions[at].lock().map_err(poisoned)?);
+            let total_pairs: usize = runs.iter().map(|r| r.pairs.len()).sum();
+            let total_nulls: usize = runs.iter().map(|r| r.null_groups.len()).sum();
+            if total_pairs == 0 && total_nulls == 0 {
+                return Ok((Vec::new(), 0u64));
+            }
+            let mut working = memory.reservation();
+            let mut groups: Vec<(u64, i64)> = Vec::new();
+            if let Some(part_w) = dense_width {
+                let base = (at as u64) * part_w;
+                let end = (base + part_w).min(self.composite.total_span);
+                let local_span = (end.saturating_sub(base)) as usize;
+                working.grow(width(
+                    total_pairs * size_of::<i64>()
+                        + (local_span + 1) * size_of::<u32>()
+                        + if total_nulls > 0 { local_span } else { 0 },
+                ))?;
+                let mut counts = vec![0u32; local_span + 1];
+                for run in &runs {
+                    for &(g, _) in &run.pairs {
+                        counts[(g - base) as usize + 1] += 1;
+                    }
+                }
+                for i in 1..=local_span {
+                    counts[i] += counts[i - 1];
+                }
+                let mut cursor = counts[..local_span].to_vec();
+                let mut values = vec![0i64; total_pairs];
+                let mut has_null = if total_nulls > 0 { vec![false; local_span] } else { Vec::new() };
+                for run in runs {
+                    for &(g, u) in &run.pairs {
+                        let lg = (g - base) as usize;
+                        let pos = cursor[lg] as usize;
+                        cursor[lg] = (pos + 1) as u32;
+                        values[pos] = u;
+                    }
+                    if !has_null.is_empty() {
+                        for &g in &run.null_groups {
+                            has_null[(g - base) as usize] = true;
+                        }
+                    }
+                }
+                for lg in 0..local_span {
+                    let s = counts[lg] as usize;
+                    let e = counts[lg + 1] as usize;
+                    if s == e {
+                        if !has_null.is_empty() && has_null[lg] {
+                            groups.push((base + lg as u64, 0));
+                        }
+                        continue;
+                    }
+                    let slice = &mut values[s..e];
+                    let count = match slice.len() {
+                        1 => 1i64,
+                        2 => 1 + i64::from(slice[0] != slice[1]),
+                        _ => {
+                            slice.sort_unstable();
+                            let mut c = 1i64;
+                            let mut prev = slice[0];
+                            for &v in &slice[1..] {
+                                if v != prev {
+                                    c += 1;
+                                    prev = v;
+                                }
+                            }
+                            c
+                        }
+                    };
+                    groups.push((base + lg as u64, count));
+                }
+                drop(values);
+            } else {
+                working.grow(width(
+                    total_pairs * size_of::<(u64, i64)>() + total_nulls * size_of::<u64>(),
+                ))?;
+                let mut pairs = Vec::with_capacity(total_pairs);
+                let mut nulls = Vec::with_capacity(total_nulls);
+                for mut run in runs {
+                    pairs.append(&mut run.pairs);
+                    nulls.append(&mut run.null_groups);
+                }
+                pairs.sort_unstable();
+                let mut i = 0;
+                while i < pairs.len() {
+                    let g = pairs[i].0;
+                    let mut count = 1i64;
+                    let mut prev_u = pairs[i].1;
+                    i += 1;
+                    while i < pairs.len() && pairs[i].0 == g {
+                        let u = pairs[i].1;
+                        if u != prev_u {
+                            count += 1;
+                            prev_u = u;
+                        }
+                        i += 1;
+                    }
+                    groups.push((g, count));
+                }
+                if !nulls.is_empty() {
+                    nulls.sort_unstable();
+                    nulls.dedup();
+                    for g in nulls {
+                        if groups.binary_search_by_key(&g, |&(key, _)| key).is_err() {
+                            groups.push((g, 0));
+                        }
+                    }
+                }
+                drop(pairs);
+            }
+            let mut out_chunks = Vec::with_capacity(groups.len().div_ceil(VECTOR_SIZE));
+            let mut bytes = 0u64;
+            for batch in groups.chunks(VECTOR_SIZE) {
+                let chunk = self.composite.emit_chunk(batch)?;
+                bytes = bytes.saturating_add(width(chunk.footprint()));
+                out_chunks.push(chunk);
+            }
+            Ok((out_chunks, bytes))
+        })?;
+        timing.stop(0);
+        let mut held = self.held.lock().map_err(poisoned)?;
+        held.clear();
+        let mut charge = memory.reservation();
+        let mut chunks = Vec::new();
+        let mut total_bytes = 0u64;
+        for (part_chunks, bytes) in parts {
+            total_bytes = total_bytes.saturating_add(bytes);
+            chunks.extend(part_chunks);
+        }
+        charge.grow(total_bytes)?;
+        held.push(charge);
+        Ok(chunks)
+    }
 }
 
 #[cfg(test)]

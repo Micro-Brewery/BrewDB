@@ -244,6 +244,15 @@ pub fn render(result: &QueryResult, settings: &Settings) -> String {
     if result.width() == 0 || result.changes().is_some() {
         return String::new();
     }
+    match settings.format {
+        Format::Trash => return String::new(),
+        Format::List | Format::Csv | Format::Tsv => return separated_direct(result, settings),
+        Format::Json => return json(result, settings, true),
+        Format::JsonLines => return json(result, settings, false),
+        Format::Quote => return quote(result, settings),
+        Format::Insert => return insert(result, settings),
+        _ => {}
+    }
     // `duckbox` is the only mode that leaves rows out, so it is the only mode that needs fewer cells
     // built than the result has rows. Everything else prints all of them and gets `None`.
     let dots = match settings.format {
@@ -257,15 +266,17 @@ pub fn render(result: &QueryResult, settings: &Settings) -> String {
         Format::Table => boxed(result, &cells, TABLE_GLYPHS),
         Format::Markdown => markdown(result, &cells),
         Format::Line => line(result, &cells),
-        Format::List | Format::Csv | Format::Tsv => separated(result, &cells, settings),
-        Format::Json => json(result, settings, true),
-        Format::JsonLines => json(result, settings, false),
-        Format::Quote => quote(result, settings),
-        Format::Insert => insert(result, settings),
         Format::Html => html(result, &cells, settings),
         Format::Ascii => ascii(result, &cells, settings),
         Format::Column => column(result, &cells),
-        Format::Trash => String::new(),
+        Format::List
+        | Format::Csv
+        | Format::Tsv
+        | Format::Json
+        | Format::JsonLines
+        | Format::Quote
+        | Format::Insert
+        | Format::Trash => unreachable!(),
     }
 }
 
@@ -749,45 +760,67 @@ fn line(result: &QueryResult, cells: &[Vec<String>]) -> String {
     out
 }
 
-/// `.mode list`, `.mode csv` and `.mode tabs`, which differ only in the separator and the quoting.
-fn separated(result: &QueryResult, cells: &[Vec<String>], settings: &Settings) -> String {
+/// `.mode list`, `.mode csv` and `.mode tabs`, streamed directly from result chunks without
+/// building an intermediate `Vec<Vec<String>>` matrix.
+fn separated_direct(result: &QueryResult, settings: &Settings) -> String {
     let quoted = settings.format == Format::Csv;
-    let mut out = String::new();
+    let width = result.width();
+    let sep = settings.separator.as_str();
+    let nl = settings.newline.as_str();
+    let nullvalue = settings.nullvalue.as_str();
+    let mut out = String::with_capacity(result.len().saturating_mul(width).saturating_mul(12));
     if settings.header {
-        let heads: Vec<String> = result
-            .names()
-            .iter()
-            .map(|name| if quoted { csv(name, settings) } else { name.clone() })
-            .collect();
-        out.push_str(&heads.join(&settings.separator));
-        out.push_str(&settings.newline);
+        for (col, name) in result.names().iter().enumerate() {
+            if col > 0 {
+                out.push_str(sep);
+            }
+            if quoted {
+                push_csv(&mut out, name, sep);
+            } else {
+                out.push_str(name);
+            }
+        }
+        out.push_str(nl);
     }
-    for values in cells {
-        let parts: Vec<String> = values
-            .iter()
-            .map(|value| if quoted { csv(value, settings) } else { value.clone() })
-            .collect();
-        out.push_str(&parts.join(&settings.separator));
-        out.push_str(&settings.newline);
+    let mut scratch = String::new();
+    for chunk in result.chunks() {
+        let rows = chunk.len();
+        for row in 0..rows {
+            for col in 0..width {
+                if col > 0 {
+                    out.push_str(sep);
+                }
+                if quoted {
+                    scratch.clear();
+                    result.write_cell_into(chunk, row, col, nullvalue, &mut scratch);
+                    push_csv(&mut out, &scratch, sep);
+                } else {
+                    result.write_cell_into(chunk, row, col, nullvalue, &mut out);
+                }
+            }
+            out.push_str(nl);
+        }
     }
     out
 }
 
-/// One CSV field, quoted when the shell would quote it.
-///
-/// Not RFC 4180, which asks for a quote around a field holding the separator, a quote or a line
-/// break and nothing else. The shell quotes a good deal more than that, and it has to be matched
-/// rather than improved on, because a diff of two CSV files is a byte comparison and a field that
-/// is correct under the standard and different from the reference is still a difference.
-///
-/// What it quotes on top of the separator is in [`AWKWARD`]. The one that matters is the top half
-/// of the byte range, which means every non-ASCII value in the output comes out quoted. Thirty two
-/// of the forty three ClickBench queries return Russian text and every one of them differs from the
-/// reference without this.
-fn csv(text: &str, settings: &Settings) -> String {
-    let awkward =
-        text.contains(&settings.separator) || text.bytes().any(|byte| AWKWARD[byte as usize]);
-    if awkward { format!("\"{}\"", text.replace('"', "\"\"")) } else { text.to_string() }
+/// Appends one CSV field to `out`, quoting only when required.
+#[inline]
+fn push_csv(out: &mut String, text: &str, sep: &str) {
+    let awkward = text.contains(sep) || text.bytes().any(|byte| AWKWARD[byte as usize]);
+    if !awkward {
+        out.push_str(text);
+        return;
+    }
+    out.push('"');
+    for ch in text.chars() {
+        if ch == '"' {
+            out.push_str("\"\"");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
 }
 
 /// The bytes that put quotes around a CSV field on their own, whatever the separator is.

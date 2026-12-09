@@ -345,6 +345,7 @@ fn node(plan: &mut Plan, at: NodeRef, pending: Vec<ExprRef>, tables: &mut Tables
             table,
             columns,
             row,
+            keep_input,
         }) = matched_relation.downcast_ref::<logical::TableFetch>().copied()
         {
             {
@@ -360,6 +361,7 @@ fn node(plan: &mut Plan, at: NodeRef, pending: Vec<ExprRef>, tables: &mut Tables
                         table,
                         columns,
                         row,
+                        keep_input,
                     })
                 };
                 filter(plan, above, pending)

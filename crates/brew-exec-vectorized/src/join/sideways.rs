@@ -68,10 +68,11 @@
 //! what an expression over it produces.
 
 use brew_logical_planner as logical;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use brew_common::bounds::{Bound, Op};
-use brew_common::{LogicalType, Result, SessionTimeZone};
+use brew_common::{Error, LogicalType, Result, SessionTimeZone};
+use brew_pipeline::Lease;
 use brew_storage::graph_model::link::Form;
 use brew_storage::graph_model::{Adjacency, Edge, KeyMap, Link, PART_ROWS, Pushed, Rids, Spans};
 use brew_storage::persisted::PersistedTable;
@@ -81,6 +82,7 @@ use brew_storage::{Blocked, Range};
 use brew_vector::members::Members;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
+use crate::aggregate::pairs::{in_parallel, in_parallel_void};
 use crate::join::lookup::has_nulls;
 use crate::schema::Schema;
 use crate::aggregate::table::{Across, hash};
@@ -94,8 +96,24 @@ use brew_physical_planner::evaluate_all_in_time_zone;
 const BUDGET: usize = 32 << 20;
 
 /// The bits of a bitmap small enough to take whatever it costs a key, which is one megabyte, inside
-/// the second level cache of any core this is built for. See [`dense`].
+/// the second level cache of any core this is built for. See [`dense_on`].
 const SMALL: u64 = 1 << 23;
+
+/// Larger exact bitmap limit (8 MiB = 64M bits, well inside [`BUDGET`]) when the build side has
+/// enough keys to amortize allocating and zeroing the bitmap (e.g. SF10 order keys spanning 60M
+/// values), avoiding a Bloom filter that would hash every driving row.
+const MEDIUM: u64 = 1 << 26;
+const MEDIUM_MIN_ROWS: usize = 256;
+
+#[inline]
+fn within_dense_budget(range: u64, rows: usize, bytes: usize) -> bool {
+    if bytes > BUDGET {
+        return false;
+    }
+    range <= (rows as u64).saturating_mul(64)
+        || range <= SMALL
+        || (rows >= MEDIUM_MIN_ROWS && range <= MEDIUM)
+}
 
 /// The edge one join's runtime filter crosses, shared between the join, its build side's sink and
 /// one scan.
@@ -275,7 +293,7 @@ pub(crate) struct Domain {
     base: i128,
     /// How many key values from `base` the bitmap covers.
     range: u64,
-    words: Vec<u64>,
+    words: Arc<Vec<u64>>,
 }
 
 /// The widest stretch of key values [`Domain::misses`] looks through for one part, which is a
@@ -294,7 +312,13 @@ impl Domain {
     pub(crate) fn from_words(mut words: Vec<u64>) -> Self {
         let range = words.len() as u64 * 64;
         words.push(0);
-        Self { base: 0, range, words }
+        Self { base: 0, range, words: Arc::new(words) }
+    }
+
+    /// Exposes the bitmap's `(base, range, words)` so a join lookup over the exact same build side
+    /// can reuse the bitmap in `Ranked` without re-scanning the key column.
+    pub(crate) fn shared_bitmap(&self) -> (i128, u64, Arc<Vec<u64>>) {
+        (self.base, self.range, Arc::clone(&self.words))
     }
 
     /// Whether no key the bitmap holds falls inside a part whose column spans `range`.
@@ -455,7 +479,36 @@ impl Domain {
                 Some(Data::Int8(values)) => flat!(values),
                 Some(Data::Int16(values)) => flat!(values),
                 Some(Data::Int32(values)) => flat!(values),
-                Some(Data::Int64(values)) => flat!(values),
+                Some(Data::Int64(values)) => {
+                    if none_null && !rows.is_empty() {
+                        // Fast path for non-null `i64` keys (e.g. `l_orderkey`): coalesce repeated
+                        // consecutive keys so multi-row orders touch the bitmap once per order.
+                        let slice = values.as_slice();
+                        if let Some(&first) = slice.get(rows[0] as usize) {
+                            let mut kept = 0;
+                            let mut last_key = first;
+                            let mut last_hit = self.bit(last_key.wrapping_sub(base) as u64);
+                            for at in 0..rows.len() {
+                                let row = rows[at];
+                                let Some(&key) = slice.get(row as usize) else {
+                                    continue;
+                                };
+                                let hit = if key == last_key {
+                                    last_hit
+                                } else {
+                                    last_key = key;
+                                    last_hit = self.bit(key.wrapping_sub(base) as u64);
+                                    last_hit
+                                };
+                                rows[kept] = row;
+                                kept += usize::from(hit);
+                            }
+                            rows.truncate(kept);
+                            return;
+                        }
+                    }
+                    flat!(values)
+                }
                 _ => {}
             }
         }
@@ -463,6 +516,331 @@ impl Domain {
             let key = keys.signed_at(row).and_then(|key| i64::try_from(key).ok());
             key.is_some_and(|key| self.holds(key))
         });
+    }
+
+    /// Narrows a 64-bit-word selection bitmask in place to rows whose key this bitmap holds,
+    /// returning the surviving row count. Avoids materializing and copying `Vec<u32>` indices when
+    /// a pushed filter already produced a bitmask, and reuses block word-bound skipping for dense
+    /// blocks while testing only set bits for sparse blocks.
+    pub(crate) fn retain_mask(&self, keys: &Vector, mask: &mut [u64], rows: usize) -> usize {
+        let none_null = keys.none_null();
+        let validity = keys.validity();
+        let armed = i64::try_from(self.base).ok().filter(|_| self.range < 1 << 62);
+        let words = self.words.as_slice();
+        let range = self.range;
+        let mut kept = 0usize;
+
+        if let Some(base) = armed {
+            if let Some(packed) = keys.packed_parts()
+                && let Ok(frame) = i64::try_from(packed.base())
+            {
+                let shift = frame.wrapping_sub(base) as u64;
+                let mut codes = [0_u64; 64];
+                if packed.width() <= 6 {
+                    let lut = (0..1_u64 << packed.width()).fold(0_u64, |lut, code| {
+                        lut | u64::from(self.bit(code.wrapping_add(shift))) << code
+                    });
+                    for (b, slot) in mask.iter_mut().enumerate() {
+                        let m = *slot;
+                        if m == 0 {
+                            continue;
+                        }
+                        let from = b * 64;
+                        let to = (from + 64).min(rows);
+                        if from >= to {
+                            *slot = 0;
+                            continue;
+                        }
+                        let block = &mut codes[..to - from];
+                        packed.unpack(from, block);
+                        let mut out = 0u64;
+                        let mut rem = m;
+                        while rem != 0 {
+                            let bit = rem.trailing_zeros() as usize;
+                            rem &= rem - 1;
+                            if (lut >> block[bit]) & 1 == 1
+                                && (none_null || validity.is_valid(from + bit))
+                            {
+                                out |= 1u64 << bit;
+                            }
+                        }
+                        *slot = out;
+                        kept += out.count_ones() as usize;
+                    }
+                    return kept;
+                }
+                let full_blocks = rows / 64;
+                if none_null
+                    && packed.width() > 6
+                    && full_blocks >= 2
+                    && (packed.code(0).abs_diff(packed.code(63)) > 512
+                        || packed.code(1).abs_diff(packed.code(62)) > 512)
+                {
+                    let total_live: usize =
+                        mask[..full_blocks].iter().map(|w| w.count_ones() as usize).sum();
+                    if total_live >= full_blocks * 8 {
+                        kept = packed.in_bitmap_words(
+                            &mut mask[..full_blocks],
+                            false,
+                            words,
+                            shift,
+                            range,
+                        );
+                        if let Some(slot) = mask.get_mut(full_blocks) {
+                            let m = *slot;
+                            let from = full_blocks * 64;
+                            let to = rows;
+                            if m == 0 || from >= to {
+                                *slot = 0;
+                            } else {
+                                let mut out = 0u64;
+                                let mut rem = m;
+                                while rem != 0 {
+                                    let bit = rem.trailing_zeros() as usize;
+                                    rem &= rem - 1;
+                                    if from + bit < to
+                                        && self.bit(packed.code(from + bit).wrapping_add(shift))
+                                    {
+                                        out |= 1u64 << bit;
+                                    }
+                                }
+                                *slot = out;
+                                kept += out.count_ones() as usize;
+                            }
+                        }
+                        if mask.len() > full_blocks + 1 {
+                            mask[full_blocks + 1..].fill(0);
+                        }
+                        return kept;
+                    }
+                }
+                for (b, slot) in mask.iter_mut().enumerate() {
+                    let m = *slot;
+                    if m == 0 {
+                        continue;
+                    }
+                    let from = b * 64;
+                    let to = (from + 64).min(rows);
+                    if from >= to {
+                        *slot = 0;
+                        continue;
+                    }
+                    let live = m.count_ones();
+                    if live <= 6 {
+                        let mut out = 0u64;
+                        let mut rem = m;
+                        while rem != 0 {
+                            let bit = rem.trailing_zeros() as usize;
+                            rem &= rem - 1;
+                            let row = from + bit;
+                            if (none_null || validity.is_valid(row))
+                                && self.bit(packed.code(row).wrapping_add(shift))
+                            {
+                                out |= 1u64 << bit;
+                            }
+                        }
+                        *slot = out;
+                        kept += out.count_ones() as usize;
+                        continue;
+                    }
+                    let block = &mut codes[..to - from];
+                    packed.unpack(from, block);
+                    let mut out = 0u64;
+                    let mut fast_done = false;
+                    if block.len() >= 2 && block[0].abs_diff(block[block.len() - 1]) <= 512 {
+                        let mut min_c = block[0];
+                        let mut max_c = block[0];
+                        for &c in &block[1..] {
+                            min_c = min_c.min(c);
+                            max_c = max_c.max(c);
+                        }
+                        let lo = min_c.wrapping_add(shift);
+                        let hi = max_c.wrapping_add(shift);
+                        if lo <= hi {
+                            if lo >= range {
+                                *slot = 0;
+                                continue;
+                            }
+                            let hi_clamped = hi.min(range - 1);
+                            let w_lo = (lo >> 6) as usize;
+                            let w_hi = (hi_clamped >> 6) as usize;
+                            if w_lo == w_hi {
+                                let w = words[w_lo];
+                                if w == 0 {
+                                    *slot = 0;
+                                    continue;
+                                }
+                                if hi < range {
+                                    let mut rem = m;
+                                    while rem != 0 {
+                                        let bit = rem.trailing_zeros() as usize;
+                                        rem &= rem - 1;
+                                        let off = block[bit].wrapping_add(shift);
+                                        out |= ((w >> (off & 63)) & 1) << bit;
+                                    }
+                                    fast_done = true;
+                                }
+                            } else if w_hi == w_lo + 1 {
+                                let w0 = words[w_lo];
+                                let w1 = words[w_hi];
+                                if (w0 | w1) == 0 {
+                                    *slot = 0;
+                                    continue;
+                                }
+                                if hi < range {
+                                    let pair = [w0, w1];
+                                    let mut rem = m;
+                                    while rem != 0 {
+                                        let bit = rem.trailing_zeros() as usize;
+                                        rem &= rem - 1;
+                                        let off = block[bit].wrapping_add(shift);
+                                        let idx = ((off >> 6) as usize) - w_lo;
+                                        out |= ((pair[idx] >> (off & 63)) & 1) << bit;
+                                    }
+                                    fast_done = true;
+                                }
+                            } else if w_hi - w_lo <= 7 {
+                                let slice = &words[w_lo..=w_hi];
+                                if slice.iter().fold(0u64, |acc, &w| acc | w) == 0 {
+                                    *slot = 0;
+                                    continue;
+                                }
+                                if hi < range {
+                                    let mut rem = m;
+                                    while rem != 0 {
+                                        let bit = rem.trailing_zeros() as usize;
+                                        rem &= rem - 1;
+                                        let off = block[bit].wrapping_add(shift);
+                                        let idx = ((off >> 6) as usize) - w_lo;
+                                        out |= ((slice[idx] >> (off & 63)) & 1) << bit;
+                                    }
+                                    fast_done = true;
+                                }
+                            }
+                        }
+                    }
+                    if !fast_done {
+                        let mut rem = m;
+                        while rem != 0 {
+                            let bit = rem.trailing_zeros() as usize;
+                            rem &= rem - 1;
+                            if self.bit(block[bit].wrapping_add(shift)) {
+                                out |= 1u64 << bit;
+                            }
+                        }
+                    }
+                    if !none_null && out != 0 {
+                        let mut rem = out;
+                        let mut valid_out = 0u64;
+                        while rem != 0 {
+                            let bit = rem.trailing_zeros() as usize;
+                            rem &= rem - 1;
+                            if validity.is_valid(from + bit) {
+                                valid_out |= 1u64 << bit;
+                            }
+                        }
+                        out = valid_out;
+                    }
+                    *slot = out;
+                    kept += out.count_ones() as usize;
+                }
+                return kept;
+            }
+            macro_rules! flat_mask {
+                ($values:expr) => {{
+                    let slice = $values.as_slice();
+                    for (b, slot) in mask.iter_mut().enumerate() {
+                        let mut rem = *slot;
+                        if rem == 0 {
+                            continue;
+                        }
+                        let from = b * 64;
+                        let mut out = 0u64;
+                        while rem != 0 {
+                            let bit = rem.trailing_zeros() as usize;
+                            rem &= rem - 1;
+                            let row = from + bit;
+                            if (none_null || validity.is_valid(row))
+                                && slice.get(row).is_some_and(|&key| {
+                                    self.bit(i64::from(key).wrapping_sub(base) as u64)
+                                })
+                            {
+                                out |= 1u64 << bit;
+                            }
+                        }
+                        *slot = out;
+                        kept += out.count_ones() as usize;
+                    }
+                    return kept;
+                }};
+            }
+            match keys.data() {
+                Some(Data::Int8(values)) => flat_mask!(values),
+                Some(Data::Int16(values)) => flat_mask!(values),
+                Some(Data::Int32(values)) => flat_mask!(values),
+                Some(Data::Int64(values)) => {
+                    let slice = values.as_slice();
+                    for (b, slot) in mask.iter_mut().enumerate() {
+                        let mut rem = *slot;
+                        if rem == 0 {
+                            continue;
+                        }
+                        let from = b * 64;
+                        let mut out = 0u64;
+                        let first_bit = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        let first_row = from + first_bit;
+                        if let Some(&first_key) = slice.get(first_row) {
+                            let mut last_key = first_key;
+                            let mut last_hit = self.bit(last_key.wrapping_sub(base) as u64);
+                            if last_hit && (none_null || validity.is_valid(first_row)) {
+                                out |= 1u64 << first_bit;
+                            }
+                            while rem != 0 {
+                                let bit = rem.trailing_zeros() as usize;
+                                rem &= rem - 1;
+                                let row = from + bit;
+                                let Some(&key) = slice.get(row) else { continue };
+                                let hit = if key == last_key {
+                                    last_hit
+                                } else {
+                                    last_key = key;
+                                    last_hit = self.bit(key.wrapping_sub(base) as u64);
+                                    last_hit
+                                };
+                                if hit && (none_null || validity.is_valid(row)) {
+                                    out |= 1u64 << bit;
+                                }
+                            }
+                        }
+                        *slot = out;
+                        kept += out.count_ones() as usize;
+                    }
+                    return kept;
+                }
+                _ => {}
+            }
+        }
+        for (b, slot) in mask.iter_mut().enumerate() {
+            let mut rem = *slot;
+            if rem == 0 {
+                continue;
+            }
+            let from = b * 64;
+            let mut out = 0u64;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let row = from + bit;
+                let key = keys.signed_at(row).and_then(|key| i64::try_from(key).ok());
+                if key.is_some_and(|key| self.holds(key)) {
+                    out |= 1u64 << bit;
+                }
+            }
+            *slot = out;
+            kept += out.count_ones() as usize;
+        }
+        kept
     }
 
     /// The two faster forms of [`Self::kept`], which read every row as if it held a key, and `None`
@@ -494,9 +872,118 @@ impl Domain {
                         .fold(0, |word, (bit, &code)| word | (lut >> code & 1) << bit)
                 }));
             }
+            let words = self.words.as_slice();
+            let range = self.range;
+            // For unsorted packed columns (e.g. `l_partkey`, `l_suppkey`, `o_custkey`), use the
+            // 8-lane AVX2 gather path across all full 64-row blocks. Sorted columns (`l_orderkey`)
+            // keep the block word-bound skip below.
+            if rows >= 64
+                && (packed.code(0).abs_diff(packed.code(63)) > 512
+                    || packed.code(1).abs_diff(packed.code(62)) > 512)
+            {
+                let full_blocks = rows / 64;
+                let mut bits = vec![0_u64; rows.div_ceil(64)];
+                let mut count = packed.in_bitmap_words(
+                    &mut bits[..full_blocks],
+                    true,
+                    words,
+                    shift,
+                    range,
+                );
+                let tail_from = full_blocks * 64;
+                if tail_from < rows {
+                    let block = &mut codes[..rows - tail_from];
+                    packed.unpack(tail_from, block);
+                    let word = block.iter().enumerate().fold(0_u64, |word, (bit, &code)| {
+                        word | u64::from(self.bit(code.wrapping_add(shift))) << bit
+                    });
+                    bits[full_blocks] = word;
+                    count += word.count_ones() as usize;
+                }
+                return Some(Kept { bits, count });
+            }
             return Some(marked(rows, |from, to| {
                 let block = &mut codes[..to - from];
                 packed.unpack(from, block);
+                // Only scan block min/max when endpoints suggest a tight/sorted block (e.g.
+                // `l_orderkey`); unsorted columns like `l_partkey` skip straight to the tight loop.
+                if block.len() >= 2 && block[0].abs_diff(block[block.len() - 1]) <= 512 {
+                    let mut min_c = block[0];
+                    let mut max_c = block[0];
+                    for &c in &block[1..] {
+                        min_c = min_c.min(c);
+                        max_c = max_c.max(c);
+                    }
+                    let lo = min_c.wrapping_add(shift);
+                    let hi = max_c.wrapping_add(shift);
+                    if lo <= hi {
+                        if lo >= range {
+                            return 0;
+                        }
+                        let hi_clamped = hi.min(range - 1);
+                        let w_lo = (lo >> 6) as usize;
+                        let w_hi = (hi_clamped >> 6) as usize;
+                        if w_lo == w_hi {
+                            let w = words[w_lo];
+                            if w == 0 {
+                                return 0;
+                            }
+                            if hi < range {
+                                let mut out = 0u64;
+                                for (bit, &code) in block.iter().enumerate() {
+                                    let off = code.wrapping_add(shift);
+                                    out |= ((w >> (off & 63)) & 1) << bit;
+                                }
+                                return out;
+                            }
+                        } else if w_hi == w_lo + 1 {
+                            let w0 = words[w_lo];
+                            let w1 = words[w_hi];
+                            if (w0 | w1) == 0 {
+                                return 0;
+                            }
+                            if hi < range {
+                                let pair = [w0, w1];
+                                let mut out = 0u64;
+                                for (bit, &code) in block.iter().enumerate() {
+                                    let off = code.wrapping_add(shift);
+                                    let idx = ((off >> 6) as usize) - w_lo;
+                                    out |= ((pair[idx] >> (off & 63)) & 1) << bit;
+                                }
+                                return out;
+                            }
+                        } else if w_hi - w_lo <= 7 {
+                            let slice = &words[w_lo..=w_hi];
+                            if slice.iter().fold(0u64, |acc, &w| acc | w) == 0 {
+                                return 0;
+                            }
+                            if hi < range {
+                                let mut out = 0u64;
+                                for (bit, &code) in block.iter().enumerate() {
+                                    let off = code.wrapping_add(shift);
+                                    let idx = ((off >> 6) as usize) - w_lo;
+                                    out |= ((slice[idx] >> (off & 63)) & 1) << bit;
+                                }
+                                return out;
+                            }
+                        }
+                    }
+                    if block.len() >= 4
+                        && (block[0] == block[1] || block[1] == block[2] || block[2] == block[3])
+                    {
+                        let mut last_c = block[0];
+                        let mut last_hit = u64::from(self.bit(last_c.wrapping_add(shift)));
+                        let mut out = last_hit;
+                        for (bit, &code) in block.iter().enumerate().skip(1) {
+                            if code != last_c {
+                                last_c = code;
+                                last_hit = u64::from(self.bit(code.wrapping_add(shift)));
+                            }
+                            out |= last_hit << bit;
+                        }
+                        return out;
+                    }
+                }
                 block.iter().enumerate().fold(0, |word, (bit, &code)| {
                     word | u64::from(self.bit(code.wrapping_add(shift))) << bit
                 })
@@ -546,6 +1033,120 @@ impl Domain {
                 if let Some(kept) = self.over_sorted(values, base) {
                     return Some(kept);
                 }
+                let words = self.words.as_slice();
+                let range = self.range;
+                // Clustered / sorted `Int64` keys (e.g. `l_orderkey` in `lineitem`, where 64 rows
+                // span ~16 orders = 1–2 bitmap words): test each 64-row block out of 1–8 loaded
+                // bitmap words with zero per-row L3 loads and zero branches, falling back to
+                // branchless AVX2 `in_bitmap_i64` for unsorted/wide columns.
+                let clustered = rows >= 64
+                    && (values[0].abs_diff(values[63]) <= 512
+                        || values[0] == values[1]
+                        || values[1] == values[2]);
+                if clustered {
+                    return Some(marked(rows, |from, to| {
+                        let block = &values[from..to];
+                        if block.len() >= 2 && block[0].abs_diff(block[block.len() - 1]) <= 512 {
+                            let mut min_v = block[0];
+                            let mut max_v = block[0];
+                            for &v in &block[1..] {
+                                min_v = min_v.min(v);
+                                max_v = max_v.max(v);
+                            }
+                            let lo = min_v.wrapping_sub(base) as u64;
+                            let hi = max_v.wrapping_sub(base) as u64;
+                            if lo <= hi {
+                                if lo >= range {
+                                    return 0;
+                                }
+                                let hi_clamped = hi.min(range - 1);
+                                let w_lo = (lo >> 6) as usize;
+                                let w_hi = (hi_clamped >> 6) as usize;
+                                if w_lo == w_hi {
+                                    let w = words[w_lo];
+                                    if w == 0 {
+                                        return 0;
+                                    }
+                                    if hi < range {
+                                        let mut out = 0_u64;
+                                        for (bit, &key) in block.iter().enumerate() {
+                                            let off = key.wrapping_sub(base) as u64;
+                                            out |= ((w >> (off & 63)) & 1) << bit;
+                                        }
+                                        return out;
+                                    }
+                                } else if w_hi == w_lo + 1 {
+                                    let w0 = words[w_lo];
+                                    let w1 = words[w_hi];
+                                    if (w0 | w1) == 0 {
+                                        return 0;
+                                    }
+                                    if hi < range {
+                                        let pair = [w0, w1];
+                                        let mut out = 0_u64;
+                                        for (bit, &key) in block.iter().enumerate() {
+                                            let off = key.wrapping_sub(base) as u64;
+                                            let idx = ((off >> 6) as usize) - w_lo;
+                                            out |= ((pair[idx] >> (off & 63)) & 1) << bit;
+                                        }
+                                        return out;
+                                    }
+                                } else if w_hi - w_lo <= 7 {
+                                    let slice = &words[w_lo..=w_hi];
+                                    if slice.iter().fold(0_u64, |acc, &w| acc | w) == 0 {
+                                        return 0;
+                                    }
+                                    if hi < range {
+                                        let mut out = 0_u64;
+                                        for (bit, &key) in block.iter().enumerate() {
+                                            let off = key.wrapping_sub(base) as u64;
+                                            let idx = ((off >> 6) as usize) - w_lo;
+                                            out |= ((slice[idx] >> (off & 63)) & 1) << bit;
+                                        }
+                                        return out;
+                                    }
+                                }
+                            }
+                        }
+                        if block.len() == 64 {
+                            let mut w = 0_u64;
+                            let _ = brew_vector::in_bitmap_i64(
+                                block,
+                                base,
+                                words,
+                                range,
+                                std::slice::from_mut(&mut w),
+                            );
+                            return w;
+                        }
+                        block.iter().enumerate().fold(0_u64, |word, (bit, &key)| {
+                            word | u64::from(self.bit(key.wrapping_sub(base) as u64)) << bit
+                        })
+                    }));
+                }
+                if rows >= 64 {
+                    let full_blocks = rows / 64;
+                    let mut bits = vec![0_u64; rows.div_ceil(64)];
+                    let mut count = brew_vector::in_bitmap_i64(
+                        values,
+                        base,
+                        words,
+                        range,
+                        &mut bits[..full_blocks],
+                    );
+                    let tail_from = full_blocks * 64;
+                    if tail_from < rows {
+                        let word = values[tail_from..rows]
+                            .iter()
+                            .enumerate()
+                            .fold(0_u64, |w, (bit, &key)| {
+                                w | u64::from(self.bit(key.wrapping_sub(base) as u64)) << bit
+                            });
+                        bits[full_blocks] = word;
+                        count += word.count_ones() as usize;
+                    }
+                    return Some(Kept { bits, count });
+                }
                 Some(marked(rows, |from, to| {
                     values[from..to].iter().enumerate().fold(0, |word, (bit, &key)| {
                         word | u64::from(self.bit(key.wrapping_sub(base) as u64)) << bit
@@ -586,7 +1187,7 @@ impl Domain {
             let (Ok(low), Ok(high)) = (usize::try_from(low), usize::try_from(high)) else {
                 return None;
             };
-            if high / 64 - low / 64 >= rows / 64 {
+            if high / 64 - low / 64 >= rows / 16 {
                 return None;
             }
             Some((low, high))
@@ -1342,6 +1943,18 @@ pub(crate) fn found_for(
     wanted: bool,
     placed: bool,
 ) -> Result<Found> {
+    found_for_on(keyed, exact, chunks, wanted, placed, &Lease::alone())
+}
+
+/// Like [`found_for`], running key extraction and dense bitmap construction across `threads`.
+pub(crate) fn found_for_on(
+    keyed: &Keyed<'_>,
+    exact: Option<&Exact>,
+    chunks: &[Chunk],
+    wanted: bool,
+    placed: bool,
+    threads: &Lease<'_>,
+) -> Result<Found> {
     let key_of = keyed;
     let rows: usize = chunks.iter().map(Chunk::len).sum();
     // A build side with as many rows as the parent has keys is every parent or close to it, and
@@ -1444,16 +2057,48 @@ pub(crate) fn found_for(
     let exact = pushed.filter(|pushed| !pushed.stopped).map(|pushed| pushed.rids);
     let mut extremes = Extremes::default();
     let settled = exact.is_some() || stopped || reduced.is_some_and(|reduced| reduced.by_key);
-    let mut keyed = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        keyed.push((key_of.keys(chunk)?, chunk.len()));
-    }
+    let keyed: Vec<(Option<Vector>, usize)> =
+        if threads.degree() > 1 && chunks.len() >= 16 && rows >= 32_768 {
+        let step = chunks.len().div_ceil(threads.degree());
+        let tasks = chunks.len().div_ceil(step);
+        let groups = in_parallel(threads, tasks, tasks, "sideways keys", |slice| {
+            let start = slice * step;
+            let end = (start + step).min(chunks.len());
+            let mut out = Vec::with_capacity(end - start);
+            for chunk in &chunks[start..end] {
+                out.push((key_of.keys(chunk)?, chunk.len()));
+            }
+            Ok(out)
+        })?;
+        let mut flat = Vec::with_capacity(chunks.len());
+        for group in groups {
+            flat.extend(group);
+        }
+        flat
+    } else {
+        let mut flat = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            flat.push((key_of.keys(chunk)?, chunk.len()));
+        }
+        flat
+    };
+    let mut dense_bounds: Option<(i64, i64)> = None;
     if !settled && domain.is_none() {
-        domain = dense(&keyed, rows);
+        if let Some((built, low, high)) = dense_on(&keyed, rows, threads)? {
+            domain = Some(built);
+            dense_bounds = Some((low, high));
+        }
     }
     // After the exact rows settled the scan's question, which leaves the join above that asked with
     // nothing, and the bitmap is one pass over a side that is usually the small one.
-    let held = if wanted && domain.is_none() { dense(&keyed, rows) } else { None };
+    let held = if wanted && domain.is_none() {
+        dense_on(&keyed, rows, threads)?.map(|(built, low, high)| {
+            dense_bounds = Some((low, high));
+            built
+        })
+    } else {
+        None
+    };
     let settled = settled || domain.is_some();
     let mut filter = if settled { None } else { Blocked::sized(rows, BUDGET) };
     // Lists left for the scan answer it as the exact rows would, and a sorted list beside them
@@ -1463,21 +2108,26 @@ pub(crate) fn found_for(
     } else {
         None
     };
-    let mut hashes = Vec::new();
-    for (keys, len) in &keyed {
-        let (Some(keys), len) = (keys, *len) else { continue };
-        extremes.widen(keys);
-        let Some(filter) = filter.as_mut() else { continue };
-        hash(std::slice::from_ref(keys), len, &mut hashes, Across::TwoInputs);
-        // A null key matches nothing under the rule this is armed for, so it is left out here and a
-        // driving row holding one is dropped by the filter it is missing from. That is the same
-        // answer the hash table gives and it is arrived at a scan earlier.
-        let nullable = has_nulls(keys, len);
-        for (row, &word) in hashes.iter().enumerate() {
-            if nullable && keys.is_null_at(row) {
-                continue;
+    if let (Some((low, high)), None) = (dense_bounds, filter.as_ref()) {
+        extremes.low = Some(Bound::Int(i128::from(low)));
+        extremes.high = Some(Bound::Int(i128::from(high)));
+    } else {
+        let mut hashes = Vec::new();
+        for (keys, len) in &keyed {
+            let (Some(keys), len) = (keys, *len) else { continue };
+            extremes.widen(keys);
+            let Some(filter) = filter.as_mut() else { continue };
+            hash(std::slice::from_ref(keys), len, &mut hashes, Across::TwoInputs);
+            // A null key matches nothing under the rule this is armed for, so it is left out here and a
+            // driving row holding one is dropped by the filter it is missing from. That is the same
+            // answer the hash table gives and it is arrived at a scan earlier.
+            let nullable = has_nulls(keys, len);
+            for (row, &word) in hashes.iter().enumerate() {
+                if nullable && keys.is_null_at(row) {
+                    continue;
+                }
+                filter.add(word);
             }
-            filter.add(word);
         }
     }
     let spare = spare.filter(|_| exact.is_some());
@@ -1492,6 +2142,282 @@ pub(crate) fn found_for(
         keys,
         listing,
     })
+}
+
+/// Scans integer key bounds for one chunk, returning `None` if the chunk is not a readable integer
+/// column. Empty / all-null chunks return `Some((i64::MAX, i64::MIN))`.
+fn chunk_int_bounds(keys: &Vector, len: usize, block: &mut Vec<i64>) -> Option<(i64, i64)> {
+    if !integer(keys.logical_type()) || !keys.signed_block(block) || block.len() < len {
+        return None;
+    }
+    let nullable = has_nulls(keys, len);
+    let mut low = i64::MAX;
+    let mut high = i64::MIN;
+    if !nullable {
+        for &key in &block[..len] {
+            low = low.min(key);
+            high = high.max(key);
+        }
+    } else {
+        for (row, &key) in block[..len].iter().enumerate() {
+            if !keys.is_null_at(row) {
+                low = low.min(key);
+                high = high.max(key);
+            }
+        }
+    }
+    Some((low, high))
+}
+
+/// Parallel version of [`dense`], returning the bitmap alongside its exact `(low, high)` bounds.
+fn dense_on(
+    keyed: &[(Option<Vector>, usize)],
+    rows: usize,
+    threads: &Lease<'_>,
+) -> Result<Option<(Domain, i64, i64)>> {
+    if threads.degree() <= 1 || keyed.len() < 4 || rows < 32_768 {
+        return Ok(dense(keyed, rows).map(|d| {
+            let low = d.base as i64;
+            let high = (d.base + i128::from(d.range) - 1) as i64;
+            (d, low, high)
+        }));
+    }
+    let step = keyed.len().div_ceil(threads.degree());
+    let tasks = keyed.len().div_ceil(step);
+    let bounds_by_task = in_parallel(threads, tasks, tasks, "dense bounds", |slice| {
+        let start = slice * step;
+        let end = (start + step).min(keyed.len());
+        let mut block = Vec::new();
+        let mut per_chunk = Vec::with_capacity(end - start);
+        let mut low = i64::MAX;
+        let mut high = i64::MIN;
+        for (keys, len) in &keyed[start..end] {
+            let Some(keys) = keys else {
+                per_chunk.push((i64::MAX, i64::MIN));
+                continue;
+            };
+            let Some((cl, ch)) = chunk_int_bounds(keys, *len, &mut block) else {
+                return Ok(None);
+            };
+            if cl <= ch {
+                low = low.min(cl);
+                high = high.max(ch);
+            }
+            per_chunk.push((cl, ch));
+        }
+        Ok(Some((low, high, per_chunk)))
+    })?;
+    let mut low = i64::MAX;
+    let mut high = i64::MIN;
+    let mut chunk_bounds = Vec::with_capacity(keyed.len());
+    for entry in bounds_by_task {
+        let Some((tl, th, per)) = entry else {
+            return Ok(None);
+        };
+        if tl <= th {
+            low = low.min(tl);
+            high = high.max(th);
+        }
+        chunk_bounds.extend(per);
+    }
+    if low > high {
+        return Ok(None);
+    }
+    let Some(range) = u64::try_from(i128::from(high) - i128::from(low) + 1).ok() else {
+        return Ok(None);
+    };
+    let Some(bytes) = usize::try_from(range.div_ceil(8)).ok() else {
+        return Ok(None);
+    };
+    if !within_dense_budget(range, rows, bytes) {
+        return Ok(None);
+    }
+    let Some(words_len) = words_for(range) else {
+        return Ok(None);
+    };
+
+    // Small bitmaps (<= 32 KiB): build one local bitmap per worker and OR-merge.
+    if words_len <= 4_096 {
+        let locals = in_parallel(threads, tasks, tasks, "dense local", |slice| {
+            let start = slice * step;
+            let end = (start + step).min(keyed.len());
+            let mut words = vec![0_u64; words_len];
+            let mut block = Vec::new();
+            for (keys, len) in &keyed[start..end] {
+                let Some(keys) = keys else { continue };
+                if !keys.signed_block(&mut block) {
+                    continue;
+                }
+                let nullable = has_nulls(keys, *len);
+                if !nullable {
+                    for &key in &block[..*len] {
+                        let offset = key.wrapping_sub(low) as u64;
+                        words[(offset / 64) as usize] |= 1 << (offset % 64);
+                    }
+                } else {
+                    for (row, &key) in block[..*len].iter().enumerate() {
+                        if !keys.is_null_at(row) {
+                            let offset = key.wrapping_sub(low) as u64;
+                            words[(offset / 64) as usize] |= 1 << (offset % 64);
+                        }
+                    }
+                }
+            }
+            Ok(words)
+        })?;
+        let mut words = vec![0_u64; words_len];
+        if words_len <= 2048 {
+            for local in &locals {
+                for (dst, &src) in words.iter_mut().zip(local) {
+                    *dst |= src;
+                }
+            }
+        } else {
+            let stripe_len = words_len.div_ceil(threads.degree().min(words_len.div_ceil(1024)));
+            let stripes = words_len.div_ceil(stripe_len);
+            let mut shares: Vec<Mutex<&mut [u64]>> = Vec::with_capacity(stripes);
+            let mut rest = words.as_mut_slice();
+            for _ in 0..stripes {
+                let take = stripe_len.min(rest.len());
+                let (mine, after) = rest.split_at_mut(take);
+                shares.push(Mutex::new(mine));
+                rest = after;
+            }
+            in_parallel(threads, stripes, stripes, "dense merge", |s| {
+                let base = s * stripe_len;
+                let mut mine =
+                    shares[s].lock().map_err(|_| Error::internal("a poisoned bitmap share"))?;
+                let end = base + mine.len();
+                for local in &locals {
+                    for (dst, &src) in mine.iter_mut().zip(&local[base..end]) {
+                        *dst |= src;
+                    }
+                }
+                Ok(())
+            })?;
+            drop(shares);
+        }
+        return Ok(Some((Domain { base: i128::from(low), range, words: Arc::new(words) }, low, high)));
+    }
+
+    // Large bitmaps (> 256 KiB, e.g. 7.5 MiB for 60M orderkeys): partition `words` into disjoint
+    // slices owned by workers with zero atomics and zero extra bitmap copies.
+    let parts = threads.degree().clamp(1, 64);
+    let run_words = words_len.div_ceil(parts);
+    let parts = words_len.div_ceil(run_words);
+    let mut part_chunks: Vec<Vec<usize>> = (0..parts).map(|_| Vec::new()).collect();
+    let mut total_assigned = 0usize;
+    for (ci, &(cl, ch)) in chunk_bounds.iter().enumerate() {
+        if cl > ch {
+            continue;
+        }
+        let first_w = ((cl.wrapping_sub(low) as u64) / 64) as usize;
+        let last_w = ((ch.wrapping_sub(low) as u64) / 64) as usize;
+        let first_p = (first_w / run_words).min(parts - 1);
+        let last_p = (last_w / run_words).min(parts - 1);
+        for bucket in &mut part_chunks[first_p..=last_p] {
+            bucket.push(ci);
+        }
+        total_assigned += last_p - first_p + 1;
+    }
+
+    let chunk_lens: Vec<usize> = (0..parts)
+        .map(|p| run_words.min(words_len.saturating_sub(p * run_words)))
+        .collect();
+
+    let words = if total_assigned <= keyed.len().saturating_mul(4) {
+        // Clustered / ordered chunks: zero each slice in parallel on its worker thread, then set
+        // bits from the overlapping chunks with zero atomics.
+        brew_vector::assemble::build_par_vec::<u64>(
+            words_len,
+            &chunk_lens,
+            |shares, written| {
+                in_parallel_void(threads, parts, threads.degree(), |part| {
+                    let start_w = part * run_words;
+                    let mut guard = shares[part]
+                        .lock()
+                        .map_err(|_| Error::internal("a poisoned bitmap share"))?;
+                    let mine = brew_vector::assemble::zero_uninit_slice(&mut guard, written);
+                    let end_w = start_w + mine.len();
+                    let mut block = Vec::new();
+                    for &ci in &part_chunks[part] {
+                        let (Some(keys), len) = &keyed[ci] else { continue };
+                        if !keys.signed_block(&mut block) {
+                            continue;
+                        }
+                        let nullable = has_nulls(keys, *len);
+                        let (cl, ch) = chunk_bounds[ci];
+                        let fully_inside = (((cl.wrapping_sub(low) as u64) / 64) as usize) >= start_w
+                            && (((ch.wrapping_sub(low) as u64) / 64) as usize) < end_w;
+                        if fully_inside && !nullable {
+                            for &key in &block[..*len] {
+                                let offset = key.wrapping_sub(low) as u64;
+                                mine[(offset / 64) as usize - start_w] |= 1 << (offset % 64);
+                            }
+                        } else {
+                            for (row, &key) in block[..*len].iter().enumerate() {
+                                if nullable && keys.is_null_at(row) {
+                                    continue;
+                                }
+                                let offset = key.wrapping_sub(low) as u64;
+                                let w = (offset / 64) as usize;
+                                if w >= start_w && w < end_w {
+                                    mine[w - start_w] |= 1 << (offset % 64);
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            },
+        )?
+    } else {
+        // Unsorted chunks spanning many partitions: deal compact offsets once in parallel, then
+        // zero and scatter each slice in parallel.
+        let dealt = in_parallel(threads, tasks, tasks, "dense deal", |slice| {
+            let start = slice * step;
+            let end = (start + step).min(keyed.len());
+            let mut buckets: Vec<Vec<u32>> = (0..parts).map(|_| Vec::new()).collect();
+            let mut block = Vec::new();
+            for (keys, len) in &keyed[start..end] {
+                let Some(keys) = keys else { continue };
+                if !keys.signed_block(&mut block) {
+                    continue;
+                }
+                let nullable = has_nulls(keys, *len);
+                for (row, &key) in block[..*len].iter().enumerate() {
+                    if nullable && keys.is_null_at(row) {
+                        continue;
+                    }
+                    let offset = key.wrapping_sub(low) as u64;
+                    let p = (((offset / 64) as usize) / run_words).min(parts - 1);
+                    buckets[p].push(offset as u32);
+                }
+            }
+            Ok(buckets)
+        })?;
+        brew_vector::assemble::build_par_vec::<u64>(
+            words_len,
+            &chunk_lens,
+            |shares, written| {
+                in_parallel_void(threads, parts, threads.degree(), |part| {
+                    let start_w = part * run_words;
+                    let mut guard = shares[part]
+                        .lock()
+                        .map_err(|_| Error::internal("a poisoned bitmap share"))?;
+                    let mine = brew_vector::assemble::zero_uninit_slice(&mut guard, written);
+                    for worker in &dealt {
+                        for &offset in &worker[part] {
+                            let offset = offset as usize;
+                            mine[offset / 64 - start_w] |= 1 << (offset % 64);
+                        }
+                    }
+                    Ok(())
+                })
+            },
+        )?
+    };
+    Ok(Some((Domain { base: i128::from(low), range, words: Arc::new(words) }, low, high)))
 }
 
 /// The build side's keys as a [`Domain`] over their own range, when that range is small enough.
@@ -1539,7 +2465,7 @@ fn dense(keyed: &[(Option<Vector>, usize)], rows: usize) -> Option<Domain> {
     }
     let range = u64::try_from(i128::from(high) - i128::from(low) + 1).ok()?;
     let bytes = usize::try_from(range.div_ceil(8)).ok()?;
-    if (range > (rows as u64).saturating_mul(64) && range > SMALL) || bytes > BUDGET {
+    if !within_dense_budget(range, rows, bytes) {
         return None;
     }
     let mut words = vec![0_u64; words_for(range)?];
@@ -1557,7 +2483,7 @@ fn dense(keyed: &[(Option<Vector>, usize)], rows: usize) -> Option<Domain> {
             words[(offset / 64) as usize] |= 1 << (offset % 64);
         }
     }
-    Some(Domain { base: i128::from(low), range, words })
+    Some(Domain { base: i128::from(low), range, words: Arc::new(words) })
 }
 
 /// How many words a [`Domain`] over `range` keys takes, or `None` for more than memory holds.
@@ -2063,7 +2989,7 @@ fn domain_of(keyed: &Keyed<'_>, exact: &Exact, chunks: &[Chunk]) -> Result<Optio
         }
     }
     let held = words.iter().map(|word| u64::from(word.count_ones())).sum();
-    Ok(Some((Domain { base, range, words }, held)))
+    Ok(Some((Domain { base, range, words: Arc::new(words) }, held)))
 }
 
 /// The smallest and largest key one side of a join holds, widened a chunk at a time.
@@ -2323,7 +3249,7 @@ mod tests {
         let mut plan = Plan::new();
         let (expr, schema) = key(&mut plan);
         let keyed = Keyed::new(&plan, expr, schema, SessionTimeZone::default());
-        let keys: Vec<Option<i32>> = (0..4_000).map(|value| Some(value * 10_000 + 11)).collect();
+        let keys: Vec<Option<i32>> = (0..4_000).map(|value| Some(value * 20_000 + 11)).collect();
 
         let found = found(&keyed, None, &chunks(&keys)).expect("a column of integers");
 
@@ -2339,7 +3265,7 @@ mod tests {
         let mut plan = Plan::new();
         let (expr, schema) = key(&mut plan);
         let keyed = Keyed::new(&plan, expr, schema, SessionTimeZone::default());
-        let keys: Vec<Option<i32>> = (0..4_000).map(|value| Some(value * 10_000 + 11)).collect();
+        let keys: Vec<Option<i32>> = (0..4_000).map(|value| Some(value * 20_000 + 11)).collect();
         let absent: Vec<Option<i32>> =
             (0..4_000).map(|value| Some(value * 7 + 100_000_000)).collect();
 

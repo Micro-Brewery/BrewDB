@@ -110,6 +110,8 @@ pub struct TableFetch {
     pub columns: Slice,
     /// Input expression holding the `BIGINT` row ordinal.
     pub row: ExprRef,
+    /// When true, input columns are preserved ahead of the fetched columns.
+    pub keep_input: bool,
     /// Owned expressions (`[row]`).
     pub exprs: Vec<ExprRef>,
     /// Output layout.
@@ -148,8 +150,13 @@ impl PhysicalOperator for TableFetch {
     }
 
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
-        let _ = context.input(self.input)?;
-        if self.output.width() != self.columns.len as usize {
+        let child = context.input(self.input)?;
+        let expected = if self.keep_input {
+            child.node.schema().width() + self.columns.len as usize
+        } else {
+            self.columns.len as usize
+        };
+        if self.output.width() != expected {
             return Err(Error::internal("physical TableFetch schema width disagrees with columns"));
         }
         Ok(())

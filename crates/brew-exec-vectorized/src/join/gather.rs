@@ -218,15 +218,16 @@ impl<'a> Keep<'a> {
     ///
     /// Here rather than in [`Sink::sink`] because the filter is sized from the exact row count, and
     /// the exact row count is what a side has only once it is finished.
-    fn fill(&self, chunks: &[Chunk]) -> Result<()> {
+    fn fill(&self, chunks: &[Chunk], threads: &Lease<'_>) -> Result<()> {
         let Some(sideways) = self.sideways.as_ref() else { return Ok(()) };
         let Some(keyed) = sideways.keyed() else { return Ok(()) };
-        sideways.found(sideways::found_for(
+        sideways.found(sideways::found_for_on(
             keyed,
             sideways.exact(),
             chunks,
             sideways.is_wanted(),
             sideways.placed(),
+            threads,
         )?);
         Ok(())
     }
@@ -273,11 +274,15 @@ impl Sink for Keep<'_> {
         Ok(())
     }
 
-    fn finalize(&self, _threads: &Lease<'_>) -> Result<()> {
+    fn finalize_degree(&self, ceiling: usize) -> usize {
+        if self.sideways.is_some() { ceiling } else { 1 }
+    }
+
+    fn finalize(&self, threads: &Lease<'_>) -> Result<()> {
         let chunks = std::mem::take(&mut *self.chunks.lock().map_err(poisoned)?);
         // Before the chunks are handed on, because handing them on is what lets the pipeline that
         // depends on this one start, and the scan in that pipeline reads the filter as it starts.
-        self.fill(&chunks)?;
+        self.fill(&chunks, threads)?;
         self.out.charge(std::mem::take(&mut *self.charged.lock().map_err(poisoned)?))?;
         self.out.fill(chunks)
     }

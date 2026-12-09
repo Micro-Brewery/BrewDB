@@ -253,6 +253,7 @@ impl Reader<'_> {
                 c.expect_word("row")?;
                 c.expect("=")?;
                 let row = read_expr(plan, c)?;
+                let keep_input = c.eat_word("keep_input");
                 let index = read_table_index(c)?;
                 let columns = read_schema(plan, c)?;
                 Ok(Built::unary(move |input| {
@@ -264,6 +265,7 @@ impl Reader<'_> {
                         table,
                         columns,
                         row,
+                        keep_input,
                     }) as Box<dyn crate::plan::LogicalOperator>
                 }))
             }

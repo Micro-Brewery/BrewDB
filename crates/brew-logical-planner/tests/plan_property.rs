@@ -818,7 +818,16 @@ impl Generator {
                 let count = self.random.count(1, 3);
                 let columns = self.fields(count);
                 let index = self.index();
-                Box::new(logical::TableFetch { input, index, catalog, schema, table, columns, row })
+                Box::new(logical::TableFetch {
+                    input,
+                    index,
+                    catalog,
+                    schema,
+                    table,
+                    columns,
+                    row,
+                    keep_input: false,
+                })
                     as Box<dyn brew_logical_planner::LogicalOperator>
             }
             9 | 10 => {

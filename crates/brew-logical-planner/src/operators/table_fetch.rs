@@ -15,6 +15,9 @@ pub struct TableFetch {
     pub table: StrRef,
     pub columns: Slice,
     pub row: ExprRef,
+    /// When true, the input columns are preserved ahead of the fetched columns (used when deferring
+    /// wide columns from one table below a `TopN` over joins).
+    pub keep_input: bool,
 }
 
 impl LogicalOperator for TableFetch {
@@ -67,7 +70,7 @@ impl LogicalOperator for TableFetch {
         Ok(())
     }
     fn print(&self, plan: &crate::plan::Plan, out: &mut dyn std::fmt::Write) -> std::fmt::Result {
-        let Self { index, catalog, schema, table, columns, row, .. } = *self;
+        let Self { index, catalog, schema, table, columns, row, keep_input, .. } = *self;
 
         write!(
             out,
@@ -77,6 +80,9 @@ impl LogicalOperator for TableFetch {
             plan.string(table)
         )?;
         write_expr(plan, out, row)?;
+        if keep_input {
+            write!(out, " keep_input")?;
+        }
         write!(out, " #{index} ")?;
         write_schema(plan, out, columns)
     }
@@ -95,12 +101,17 @@ impl LogicalOperator for TableFetch {
         self.row = rewrite(plan, self.row);
     }
     fn output_columns(&self, plan: &crate::plan::Plan) -> Vec<(crate::plan::ColumnBinding, LogicalType)> {
-        let TableFetch { index, columns, .. } = *self;
+        let TableFetch { input, index, columns, keep_input, .. } = *self;
 
-        plan.field_list(columns)
-            .iter()
-            .enumerate()
-            .map(|(position, field)| (crate::plan::schema::binding(index, position), field.ty.clone()))
-            .collect()
+        let mut out = if keep_input { plan.node(input).output_columns(plan) } else { Vec::new() };
+        out.extend(
+            plan.field_list(columns)
+                .iter()
+                .enumerate()
+                .map(|(position, field)| {
+                    (crate::plan::schema::binding(index, position), field.ty.clone())
+                }),
+        );
+        out
     }
 }

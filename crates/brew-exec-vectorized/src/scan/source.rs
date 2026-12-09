@@ -570,6 +570,12 @@ impl Paying {
         seen >= WARMUP && self.kept.load(Ordering::Relaxed).saturating_mul(TIGHT) < seen
     }
 
+    /// Whether the filter has been measured keeping under one row in `denom`.
+    fn under(&self, denom: usize) -> bool {
+        let seen = self.seen.load(Ordering::Relaxed);
+        seen >= WARMUP && self.kept.load(Ordering::Relaxed).saturating_mul(denom) < seen
+    }
+
     /// The share of the rows put through the filter that came out, or a half before any did.
     #[expect(clippy::cast_precision_loss, reason = "a count of rows is a share here")]
     fn passing(&self) -> f64 {
@@ -2081,19 +2087,47 @@ impl<'a> NativeScanCursor<'a> {
         let slot = reader();
         let mut working = pushed.take(slot);
         let rows = out.len();
-        let mut kept = self.passing(pushed, at, out, &mut working)?.indices().to_vec();
-        for (_, paying, column, domain) in tests {
-            if kept.is_empty() {
-                break;
-            }
-            let Ok(keys) = out.column(column) else { continue };
-            let before = kept.len();
-            domain.retain(keys, &mut kept);
-            paying.saw(before, kept.len());
+        let passed = self.passing(pushed, at, out, &mut working)?;
+        if passed.is_empty() {
+            *out = Chunk::empty(&out.types());
+            pushed.give(slot, working);
+            return Ok(());
         }
-        if kept.len() != rows {
-            let kept = Selection::from_indices(kept);
-            self.narrow_read_columns(pushed.compaction, out, &kept, &mut working.gauge)?;
+        if let Some(mask) = passed.mask() {
+            let mut words = mask.to_vec();
+            let mut before = passed.len();
+            for (_, paying, column, domain) in tests {
+                if before == 0 {
+                    break;
+                }
+                let Ok(keys) = out.column(column) else { continue };
+                let after = domain.retain_mask(keys, &mut words, rows);
+                paying.saw(before, after);
+                before = after;
+            }
+            if before == 0 {
+                *out = Chunk::empty(&out.types());
+            } else if before != rows {
+                let kept = Selection::from_mask(words, before);
+                self.narrow_read_columns(pushed.compaction, out, &kept, &mut working.gauge)?;
+            }
+        } else {
+            let mut kept = passed.into_indices();
+            for (_, paying, column, domain) in tests {
+                if kept.is_empty() {
+                    break;
+                }
+                let Ok(keys) = out.column(column) else { continue };
+                let before = kept.len();
+                domain.retain(keys, &mut kept);
+                paying.saw(before, kept.len());
+            }
+            if kept.is_empty() {
+                *out = Chunk::empty(&out.types());
+            } else if kept.len() != rows {
+                let kept = Selection::from_indices(kept);
+                self.narrow_read_columns(pushed.compaction, out, &kept, &mut working.gauge)?;
+            }
         }
         pushed.give(slot, working);
         if out.is_empty() {
@@ -2300,16 +2334,390 @@ impl<'a> NativeScanCursor<'a> {
         let joins = own.chain(self.also.iter().map(|(sideways, paying)| (sideways, paying)));
         let mut keys = Vec::new();
         let mut tight = false;
+        let mut best_tight: Option<(f64, &Arc<Sideways<'a>>, usize, usize, &Domain, &Paying)> = None;
+        let multi_col_loose_filter = self.pushed.is_some()
+            && self.passed.loose()
+            && self
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|&(place, col)| col.is_some() && !self.deferrable.contains(&place))
+                .count()
+                >= 2;
         for (sideways, paying) in joins {
             let before = keys.len();
-            keys.extend(
-                sideways
-                    .domain(self.index)
-                    .or_else(|| sideways.spare(self.index))
-                    .map(|(key, _)| key),
-            );
+            let own_join = self.sideways.as_ref().is_some_and(|own| Arc::ptr_eq(own, sideways));
+            let domain = sideways
+                .domain(self.index)
+                .or_else(|| if own_join { None } else { sideways.spare(self.index) });
+            let is_tight = paying.tight() || (multi_col_loose_filter && paying.under(8));
+            if let Some((key, dom)) = domain {
+                keys.push(key);
+                if is_tight
+                    && let Some(stored) = self.columns.get(key).copied().flatten()
+                {
+                    let rate = paying.passing();
+                    if best_tight.as_ref().is_none_or(|(best_rate, ..)| rate < *best_rate) {
+                        best_tight = Some((rate, sideways, key, stored, dom, paying));
+                    }
+                }
+            }
             keys.extend(sideways.sifting(self.index).map(|(key, _)| key));
-            tight |= keys.len() > before && paying.tight();
+            tight |= keys.len() > before && is_tight;
+        }
+        // Fast single-key bitmap-first path: when at least one join has a tight exact bitmap
+        // (`< 1/TIGHT`), read ONLY that single tightest key column first, test its bitmap directly
+        // without constructing dummy chunks or sequence vectors, and fetch all other columns (even
+        // other join keys and filter columns) only at the surviving positions.
+        if let Some((_, best_sideways, best_place, best_stored, best_domain, best_paying)) =
+            best_tight
+        {
+            let has_other_stored = self
+                .columns
+                .iter()
+                .enumerate()
+                .any(|(place, col)| place != best_place && col.is_some());
+            if has_other_stored {
+                let early_filter = self.pushed.is_some()
+                    && (0..self.columns.len()).any(|place| {
+                        place != best_place
+                            && self.columns[place].is_some()
+                            && !self.deferrable.contains(&place)
+                    });
+                // When the pushed filter is loose (>50% pass) while the bitmap is tight (<12.5%),
+                // running the tight 1-column bitmap before reading the filter's columns strictly
+                // dominates; skip the noisy `Order` race so high-thread runs never flip bimodal.
+                let (ahead, timed) = if early_filter && !self.passed.loose() {
+                    self.order.next()
+                } else {
+                    (false, false)
+                };
+                if !ahead {
+                    let start = timed.then(std::time::Instant::now);
+                    let key_chunk = self.rows.read(at, &[best_stored])?;
+                    let len = key_chunk.len();
+                    let key_col = key_chunk
+                        .into_columns()
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| Error::internal("tight key read returned no column"))?;
+                    let kept = best_domain.kept(&key_col, len, &mut Vec::new());
+                    let count = kept.count();
+                    best_paying.saw(len, count);
+                    self.deferring.saw(len, count);
+                    if count == 0 {
+                        if let Some(start) = start {
+                            let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            self.order.took(false, len, nanos);
+                        }
+                        *out = Chunk::empty(&self.schema.types());
+                        return Ok(true);
+                    }
+                    let mut columns: Vec<Option<Vector>> = vec![None; self.columns.len()];
+                    let mut final_count = count;
+                    let mut done_second: Option<&Arc<Sideways<'a>>> = None;
+                    let mut filtered_early = false;
+                    if count == len {
+                        let deferred_places: Vec<usize> = (0..self.columns.len())
+                            .filter(|&place| place != best_place && self.columns[place].is_some())
+                            .collect();
+                        let wanted: Vec<usize> = deferred_places
+                            .iter()
+                            .filter_map(|&place| self.columns[place])
+                            .collect();
+                        columns[best_place] = Some(key_col);
+                        let fetched = self.rows.read(at, &wanted)?;
+                        for (from, &place) in deferred_places.iter().enumerate() {
+                            columns[place] = Some(fetched.column(from)?.clone());
+                        }
+                        for (place, col) in self.columns.iter().enumerate() {
+                            if col.is_none() {
+                                columns[place] =
+                                    Some(Vector::sequence(self.offsets[at], 1, len));
+                            }
+                        }
+                    } else {
+                        let mut positions = kept.indices();
+                        // If a second worthwhile exact bitmap exists on another column (e.g. Q5 /
+                        // Q7 with both `l_suppkey` and `l_orderkey`), read and test that key column
+                        // at `positions` BEFORE fetching the remaining payload/filter columns.
+                        let second_bitmap = {
+                            let own2 = self.sideways.iter().map(|s| (s, &self.paying));
+                            let joins2 =
+                                own2.chain(self.also.iter().map(|(s, p)| (s, p)));
+                            let mut found: Option<(
+                                f64,
+                                &Arc<Sideways<'a>>,
+                                usize,
+                                usize,
+                                &Domain,
+                                &Paying,
+                            )> = None;
+                            for (sw, pay) in joins2 {
+                                if Arc::ptr_eq(sw, best_sideways) || !pay.worth() {
+                                    continue;
+                                }
+                                let own_j = self
+                                    .sideways
+                                    .as_ref()
+                                    .is_some_and(|o| Arc::ptr_eq(o, sw));
+                                let dom = sw
+                                    .domain(self.index)
+                                    .or_else(|| if own_j { None } else { sw.spare(self.index) });
+                                if let Some((kp, dom)) = dom
+                                    && kp != best_place
+                                    && let Some(st) = self.columns.get(kp).copied().flatten()
+                                {
+                                    let rate = pay.passing();
+                                    if found.as_ref().is_none_or(|(br, ..)| rate < *br) {
+                                        found = Some((rate, sw, kp, st, dom, pay));
+                                    }
+                                }
+                            }
+                            found
+                        };
+                        let mut second_col_ready: Option<(usize, Vector)> = None;
+                        if let Some((_, sw2, kp2, st2, dom2, pay2)) = second_bitmap {
+                            let has_more = self.columns.iter().enumerate().any(|(p, c)| {
+                                p != best_place && p != kp2 && c.is_some()
+                            });
+                            if has_more {
+                                let k2_chunk = self.rows.read_rows(at, &[st2], &positions)?;
+                                let k2_col = k2_chunk
+                                    .into_columns()
+                                    .into_iter()
+                                    .next()
+                                    .ok_or_else(|| {
+                                        Error::internal("second key read returned no column")
+                                    })?;
+                                let kept2 = dom2.kept(&k2_col, positions.len(), &mut Vec::new());
+                                let count2 = kept2.count();
+                                pay2.saw(positions.len(), count2);
+                                done_second = Some(sw2);
+                                if count2 == 0 {
+                                    if let Some(start) = start {
+                                        let nanos = u64::try_from(start.elapsed().as_nanos())
+                                            .unwrap_or(u64::MAX);
+                                        self.order.took(false, len, nanos);
+                                    }
+                                    *out = Chunk::empty(&self.schema.types());
+                                    return Ok(true);
+                                }
+                                if count2 < positions.len() {
+                                    let sub = kept2.indices();
+                                    positions =
+                                        sub.iter().map(|&idx| positions[idx as usize]).collect();
+                                    second_col_ready = Some((kp2, k2_col.gather(&sub)?));
+                                } else {
+                                    second_col_ready = Some((kp2, k2_col));
+                                }
+                            }
+                        }
+                        // If a selective pushed filter exists and there are payload columns not
+                        // read by the filter, narrow `positions` by the filter first.
+                        filtered_early = self.filter_first(at, &mut positions)?;
+                        if positions.is_empty() {
+                            if let Some(start) = start {
+                                let nanos =
+                                    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                                self.order.took(false, len, nanos);
+                            }
+                            *out = Chunk::empty(&self.schema.types());
+                            return Ok(true);
+                        }
+                        if filtered_early {
+                            // `filter_first` may have shrunk `positions`, so drop `second_col_ready`
+                            // if its length no longer matches and re-fetch at the smaller set.
+                            if second_col_ready
+                                .as_ref()
+                                .is_some_and(|(_, v)| v.len() != positions.len())
+                            {
+                                second_col_ready = None;
+                            }
+                        }
+                        final_count = positions.len();
+                        columns[best_place] = Some(key_col.gather(&positions)?);
+                        let ready_place = second_col_ready.as_ref().map(|(p, _)| *p);
+                        if let Some((kp2, vec2)) = second_col_ready {
+                            columns[kp2] = Some(vec2);
+                        }
+                        let deferred_places: Vec<usize> = (0..self.columns.len())
+                            .filter(|&place| {
+                                place != best_place
+                                    && ready_place != Some(place)
+                                    && self.columns[place].is_some()
+                            })
+                            .collect();
+                        let wanted: Vec<usize> = deferred_places
+                            .iter()
+                            .filter_map(|&place| self.columns[place])
+                            .collect();
+                        if !wanted.is_empty() {
+                            let fetched = self.rows.read_rows(at, &wanted, &positions)?;
+                            for (from, &place) in deferred_places.iter().enumerate() {
+                                columns[place] = Some(fetched.column(from)?.clone());
+                            }
+                        }
+                        for (place, col) in self.columns.iter().enumerate() {
+                            if col.is_none() {
+                                let first_off = self.offsets[at];
+                                let numbers: Vec<i64> = positions
+                                    .iter()
+                                    .map(|&row| first_off + i64::from(row))
+                                    .collect();
+                                columns[place] = Some(Vector::flat(
+                                    LogicalType::BigInt,
+                                    Data::Int64(numbers.into()),
+                                )?);
+                            }
+                        }
+                    }
+                    let held: Vec<Vector> = columns
+                        .into_iter()
+                        .map(|c| c.ok_or_else(|| Error::internal("a deferred column went missing")))
+                        .collect::<Result<_>>()?;
+                    *out = Chunk::with_rows(held, final_count)?;
+                    let remaining_tests: Bitmaps<'_> = self
+                        .exact_tests(out, Some(best_sideways))
+                        .into_iter()
+                        .filter(|(_, paying, _, _)| {
+                            done_second.is_none_or(|sw2| {
+                                let own_sw = self
+                                    .sideways
+                                    .as_ref()
+                                    .is_some_and(|o| Arc::ptr_eq(o, sw2));
+                                if own_sw {
+                                    !std::ptr::eq(*paying, &self.paying)
+                                } else {
+                                    self.also
+                                        .iter()
+                                        .find(|(s, _)| Arc::ptr_eq(s, sw2))
+                                        .is_none_or(|(_, p)| !std::ptr::eq(*paying, p))
+                                }
+                            })
+                        })
+                        .collect();
+                    self.sift_tests(out, remaining_tests)?;
+                    if !out.is_empty() {
+                        self.sift_hashed(out)?;
+                    }
+                    if !filtered_early && self.pushed.is_some() && !out.is_empty() {
+                        self.apply(at, out, false)?;
+                    }
+                    if let Some(start) = start {
+                        let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        self.order.took(false, len, nanos);
+                    }
+                    return Ok(true);
+                }
+                // `ahead == true`: time pushed filter first (reading filter columns + tight key)
+                // and deferring all remaining columns until after both filter and bitmap run.
+                let deferred: Vec<usize> = self
+                    .deferrable
+                    .iter()
+                    .copied()
+                    .filter(|&place| !keys.contains(&place))
+                    .collect();
+                let first: Vec<usize> = (0..self.columns.len())
+                    .filter(|place| !deferred.contains(place))
+                    .filter_map(|place| self.columns[place])
+                    .collect();
+                if !deferred.is_empty() && !first.is_empty() {
+                    let start = timed.then(std::time::Instant::now);
+                    let read = self.rows.read(at, &first)?;
+                    let len = read.len();
+                    let types = self.schema.types();
+                    let mut held = Vec::with_capacity(self.columns.len() + 1);
+                    let mut real = 0;
+                    for (place, column) in self.columns.iter().enumerate() {
+                        if deferred.contains(&place) {
+                            held.push(Vector::constant(types[place].clone(), Value::Null, len));
+                        } else if column.is_some() {
+                            held.push(read.column(real)?.clone());
+                            real += 1;
+                        } else {
+                            held.push(Vector::sequence(self.offsets[at], 1, len));
+                        }
+                    }
+                    held.push(Vector::sequence(0, 1, len));
+                    *out = Chunk::with_rows(held, len)?;
+                    let tests = self.exact_tests(out, None);
+                    self.pushed_first(at, out, tests)?;
+                    let kept = out.len();
+                    self.deferring.saw(len, kept);
+                    let mut columns = std::mem::replace(out, Chunk::empty(&[])).into_columns();
+                    let numbers = columns
+                        .pop()
+                        .ok_or_else(|| Error::internal("the row numbers went missing"))?;
+                    if kept > 0 {
+                        let wanted: Vec<usize> =
+                            deferred.iter().filter_map(|&place| self.columns[place]).collect();
+                        let fetched = if kept == len {
+                            self.rows.read(at, &wanted)?
+                        } else {
+                            let mut block = Vec::new();
+                            if !numbers.signed_block(&mut block) || block.len() < kept {
+                                block = (0..kept)
+                                    .map(|row| {
+                                        numbers
+                                            .signed_at(row)
+                                            .and_then(|at| i64::try_from(at).ok())
+                                    })
+                                    .collect::<Option<Vec<i64>>>()
+                                    .ok_or_else(|| {
+                                        Error::internal("a row number is not a row")
+                                    })?;
+                            }
+                            let positions = block[..kept]
+                                .iter()
+                                .map(|&number| u32::try_from(number))
+                                .collect::<std::result::Result<Vec<u32>, _>>()
+                                .map_err(|_| Error::internal("a row number is not a row"))?;
+                            self.rows.read_rows(at, &wanted, &positions)?
+                        };
+                        for (from, &place) in deferred.iter().enumerate() {
+                            columns[place] = fetched.column(from)?.clone();
+                        }
+                    }
+                    *out = Chunk::with_rows(columns, kept)?;
+                    if let Some(start) = start {
+                        let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        self.order.took(true, len, nanos);
+                    }
+                    return Ok(true);
+                }
+                // `ahead == true` with no remaining deferrable columns (all other columns are
+                // filter columns): read all columns, run `pushed_first`, and record the timing.
+                let start = timed.then(std::time::Instant::now);
+                let projected: Vec<usize> = self.columns.iter().flatten().copied().collect();
+                let read = self.rows.read(at, &projected)?;
+                let len = read.len();
+                if self.columns.iter().all(Option::is_some) {
+                    *out = read;
+                } else {
+                    let mut cols = read.into_columns().into_iter();
+                    let mut held = Vec::with_capacity(self.columns.len());
+                    for column in &self.columns {
+                        if column.is_some() {
+                            held.push(
+                                cols.next()
+                                    .ok_or_else(|| Error::internal("a column not read"))?,
+                            );
+                        } else {
+                            held.push(Vector::sequence(self.offsets[at], 1, len));
+                        }
+                    }
+                    *out = Chunk::with_rows(held, len)?;
+                }
+                let tests = self.exact_tests(out, None);
+                self.pushed_first(at, out, tests)?;
+                self.deferring.saw(len, out.len());
+                if let Some(start) = start {
+                    let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    self.order.took(true, len, nanos);
+                }
+                return Ok(true);
+            }
         }
         // A pushed filter that keeps few rows pays for the other columns a whole read decodes, which
         // on TPC-H q12 is the order key kept as runs of deltas and decoded whole for the half a

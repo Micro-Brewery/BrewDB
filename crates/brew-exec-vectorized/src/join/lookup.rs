@@ -55,14 +55,14 @@
 //! value and its nulls are stored and compared, which the table already does, because a group by
 //! puts every null in one group and that is the same question.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use brew_common::{Cancel, Error, LogicalType, Result};
 use brew_pipeline::Lease;
-use brew_vector::{Data, Form, Vector};
+use brew_vector::{Chunk, Data, Form, Vector};
 
-use crate::aggregate::pairs::in_parallel;
+use crate::aggregate::pairs::{in_parallel, in_parallel_void};
 use crate::aggregate::table::{BATCH, Probe, Table, Walk};
 
 /// The end of a chain, and the row a slot with nothing in it points at.
@@ -148,9 +148,333 @@ pub(crate) struct Lookup {
     ///
     /// A key's slot is then how many keys sit below it rather than its place. See [`Ranked`].
     ranked: Option<Ranked>,
+    /// Packed-`u64` flat hash map for 2-integer-key equijoins (e.g., `(partkey, suppkey)`),
+    /// bypassing generic `Table` hashing and row-wise key comparison.
+    pair: Option<PairMap>,
     /// Whether a slot is the gathered row it names, which is true when the side's keys ascend with
     /// no key twice and no row without one. `head` and `next` are then empty. See [`Lookup::ordered`].
     ordered: bool,
+}
+
+const PAIR_EMPTY: u64 = u64::MAX;
+
+#[inline]
+fn mix_pair(key: u64) -> u64 {
+    let mut x = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^ (x >> 27)
+}
+
+#[derive(Debug)]
+struct PairPart {
+    keys: Vec<u64>,
+    slots: Vec<u32>,
+    mask: usize,
+}
+
+#[derive(Debug)]
+struct FlatPair {
+    entries: Vec<u64>,
+    bits1: u32,
+    slot_bits: u32,
+    slot_mask: u64,
+    part_bits: u32,
+    part_mask: usize,
+}
+
+#[derive(Debug)]
+struct PairMap {
+    low0: i64,
+    span0: u64,
+    low1: i64,
+    span1: u64,
+    bits: u32,
+    flat: Option<FlatPair>,
+    parts: Vec<PairPart>,
+}
+
+impl PairMap {
+    fn footprint(&self) -> usize {
+        if let Some(flat) = &self.flat {
+            return flat.entries.capacity() * size_of::<u64>();
+        }
+        self.parts
+            .iter()
+            .map(|p| p.keys.capacity() * size_of::<u64>() + p.slots.capacity() * size_of::<u32>())
+            .sum()
+    }
+
+    fn probe(
+        &self,
+        keys: &[Vector],
+        rows: usize,
+        nulls: &[bool],
+        scratch: &mut Scratch,
+        into: &mut [usize],
+    ) {
+        let [k0_vec, k1_vec] = keys else { return };
+        let none_null = (nulls[0] || !has_nulls(k0_vec, rows))
+            && (nulls[1] || !has_nulls(k1_vec, rows));
+        if !none_null {
+            which_are_keyed(keys, rows, nulls, &mut scratch.keyed);
+        }
+        let s0: &[i64] = match k0_vec.data() {
+            Some(Data::Int64(v)) if k0_vec.form() == Form::Flat && v.len() >= rows => {
+                &v.as_slice()[..rows]
+            }
+            _ => {
+                if !k0_vec.signed_block(&mut scratch.block) || scratch.block.len() < rows {
+                    self.probe_slow(k0_vec, k1_vec, rows, none_null, &scratch.keyed, into);
+                    return;
+                }
+                &scratch.block[..rows]
+            }
+        };
+        let s1: &[i64] = match k1_vec.data() {
+            Some(Data::Int64(v)) if k1_vec.form() == Form::Flat && v.len() >= rows => {
+                &v.as_slice()[..rows]
+            }
+            _ => {
+                if !k1_vec.signed_block(&mut scratch.block2) || scratch.block2.len() < rows {
+                    self.probe_slow(k0_vec, k1_vec, rows, none_null, &scratch.keyed, into);
+                    return;
+                }
+                &scratch.block2[..rows]
+            }
+        };
+        let (low0, span0, low1, span1, bits) =
+            (self.low0, self.span0, self.low1, self.span1, self.bits);
+        if let Some(flat) = &self.flat {
+            let entries = flat.entries.as_slice();
+            let (bits1, slot_bits, slot_mask, part_bits, part_mask) =
+                (flat.bits1, flat.slot_bits, flat.slot_mask, flat.part_bits, flat.part_mask);
+            if none_null {
+                if bits == 0 {
+                    for row in 0..rows {
+                        let d0 = s0[row].wrapping_sub(low0) as u64;
+                        let d1 = s1[row].wrapping_sub(low1) as u64;
+                        if d0 < span0 && d1 < span1 {
+                            let key = (d0 << bits1) | d1;
+                            let mut pos = (mix_pair(key) as usize) & part_mask;
+                            loop {
+                                let entry = entries[pos];
+                                if entry == 0 {
+                                    break;
+                                }
+                                if (entry >> slot_bits) == key {
+                                    into[row] = ((entry & slot_mask) - 1) as usize;
+                                    break;
+                                }
+                                pos = (pos + 1) & part_mask;
+                            }
+                        }
+                    }
+                } else {
+                    let shift = 64 - bits;
+                    for row in 0..rows {
+                        let d0 = s0[row].wrapping_sub(low0) as u64;
+                        let d1 = s1[row].wrapping_sub(low1) as u64;
+                        if d0 < span0 && d1 < span1 {
+                            let key = (d0 << bits1) | d1;
+                            let h = mix_pair(key);
+                            let base = ((h >> shift) as usize) << part_bits;
+                            let mut pos = (h as usize) & part_mask;
+                            loop {
+                                let entry = entries[base | pos];
+                                if entry == 0 {
+                                    break;
+                                }
+                                if (entry >> slot_bits) == key {
+                                    into[row] = ((entry & slot_mask) - 1) as usize;
+                                    break;
+                                }
+                                pos = (pos + 1) & part_mask;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for row in 0..rows {
+                    if !scratch.keyed[row] {
+                        continue;
+                    }
+                    let d0 = s0[row].wrapping_sub(low0) as u64;
+                    let d1 = s1[row].wrapping_sub(low1) as u64;
+                    if d0 < span0 && d1 < span1 {
+                        let key = (d0 << bits1) | d1;
+                        let h = mix_pair(key);
+                        let base = if bits == 0 {
+                            0
+                        } else {
+                            ((h >> (64 - bits)) as usize) << part_bits
+                        };
+                        let mut pos = (h as usize) & part_mask;
+                        loop {
+                            let entry = entries[base | pos];
+                            if entry == 0 {
+                                break;
+                            }
+                            if (entry >> slot_bits) == key {
+                                into[row] = ((entry & slot_mask) - 1) as usize;
+                                break;
+                            }
+                            pos = (pos + 1) & part_mask;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let shift = 64 - bits;
+        if none_null {
+            if bits == 0 {
+                let part = &self.parts[0];
+                let pkeys = part.keys.as_slice();
+                let pslots = part.slots.as_slice();
+                let mask = part.mask;
+                for row in 0..rows {
+                    let d0 = s0[row].wrapping_sub(low0) as u64;
+                    let d1 = s1[row].wrapping_sub(low1) as u64;
+                    if d0 < span0 && d1 < span1 {
+                        let packed = (d0 << 32) | d1;
+                        let mut pos = (mix_pair(packed) as usize) & mask;
+                        loop {
+                            let k = pkeys[pos];
+                            if k == packed {
+                                into[row] = pslots[pos] as usize;
+                                break;
+                            }
+                            if k == PAIR_EMPTY {
+                                break;
+                            }
+                            pos = (pos + 1) & mask;
+                        }
+                    }
+                }
+            } else {
+                for row in 0..rows {
+                    let d0 = s0[row].wrapping_sub(low0) as u64;
+                    let d1 = s1[row].wrapping_sub(low1) as u64;
+                    if d0 < span0 && d1 < span1 {
+                        let packed = (d0 << 32) | d1;
+                        let h = mix_pair(packed);
+                        let part = &self.parts[(h >> shift) as usize];
+                        let pkeys = part.keys.as_slice();
+                        let mask = part.mask;
+                        let mut pos = (h as usize) & mask;
+                        loop {
+                            let k = pkeys[pos];
+                            if k == packed {
+                                into[row] = part.slots[pos] as usize;
+                                break;
+                            }
+                            if k == PAIR_EMPTY {
+                                break;
+                            }
+                            pos = (pos + 1) & mask;
+                        }
+                    }
+                }
+            }
+        } else {
+            for row in 0..rows {
+                if !scratch.keyed[row] {
+                    continue;
+                }
+                let d0 = s0[row].wrapping_sub(low0) as u64;
+                let d1 = s1[row].wrapping_sub(low1) as u64;
+                if d0 < span0 && d1 < span1 {
+                    let packed = (d0 << 32) | d1;
+                    let h = mix_pair(packed);
+                    let part = if bits == 0 { &self.parts[0] } else { &self.parts[(h >> shift) as usize] };
+                    let pkeys = part.keys.as_slice();
+                    let mask = part.mask;
+                    let mut pos = (h as usize) & mask;
+                    loop {
+                        let k = pkeys[pos];
+                        if k == packed {
+                            into[row] = part.slots[pos] as usize;
+                            break;
+                        }
+                        if k == PAIR_EMPTY {
+                            break;
+                        }
+                        pos = (pos + 1) & mask;
+                    }
+                }
+            }
+        }
+    }
+
+    fn probe_slow(
+        &self,
+        k0_vec: &Vector,
+        k1_vec: &Vector,
+        rows: usize,
+        none_null: bool,
+        keyed: &[bool],
+        into: &mut [usize],
+    ) {
+        let shift = 64 - self.bits;
+        for row in 0..rows {
+            if !none_null && !keyed[row] {
+                continue;
+            }
+            let (Some(v0), Some(v1)) = (
+                k0_vec.signed_at(row).and_then(|v| i64::try_from(v).ok()),
+                k1_vec.signed_at(row).and_then(|v| i64::try_from(v).ok()),
+            ) else {
+                continue;
+            };
+            let d0 = v0.wrapping_sub(self.low0) as u64;
+            let d1 = v1.wrapping_sub(self.low1) as u64;
+            if d0 < self.span0 && d1 < self.span1 {
+                if let Some(flat) = &self.flat {
+                    let key = (d0 << flat.bits1) | d1;
+                    let h = mix_pair(key);
+                    let base = if self.bits == 0 {
+                        0
+                    } else {
+                        ((h >> shift) as usize) << flat.part_bits
+                    };
+                    let mut pos = (h as usize) & flat.part_mask;
+                    loop {
+                        let entry = flat.entries[base | pos];
+                        if entry == 0 {
+                            break;
+                        }
+                        if (entry >> flat.slot_bits) == key {
+                            into[row] = ((entry & flat.slot_mask) - 1) as usize;
+                            break;
+                        }
+                        pos = (pos + 1) & flat.part_mask;
+                    }
+                } else {
+                    let packed = (d0 << 32) | d1;
+                    let h = mix_pair(packed);
+                    let part = if self.bits == 0 {
+                        &self.parts[0]
+                    } else {
+                        &self.parts[(h >> shift) as usize]
+                    };
+                    let mask = part.mask;
+                    let mut pos = (h as usize) & mask;
+                    loop {
+                        let k = part.keys[pos];
+                        if k == packed {
+                            into[row] = part.slots[pos] as usize;
+                            break;
+                        }
+                        if k == PAIR_EMPTY {
+                            break;
+                        }
+                        pos = (pos + 1) & mask;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The places that hold a key, one bit each, and how many keys sit before each word of them.
@@ -161,73 +485,320 @@ pub(crate) struct Lookup {
 /// too sparse for a place each in `head`: `head` stays one entry a key, and the places cost a bit.
 #[derive(Debug, Default)]
 struct Ranked {
-    words: Vec<u64>,
+    words: Arc<Vec<u64>>,
     before: Vec<u32>,
     /// How many keys there are, which is the count before any place past the last.
     keys: usize,
 }
 
 impl Ranked {
-    /// The bits for the keyed rows' places, and the counts beside them.
-    fn new(places: usize, rows: impl Iterator<Item = usize>) -> Self {
-        let mut words = vec![0u64; places.div_ceil(64)];
-        for place in rows {
-            words[place / 64] |= 1 << (place % 64);
+    /// Parallel version of [`Ranked`] construction over a flat slice of keys.
+    fn new_on(
+        places: usize,
+        block: &[i64],
+        low: i64,
+        keyed: Option<&[bool]>,
+        threads: &Lease<'_>,
+    ) -> Result<Self> {
+        let rows = block.len();
+        let nwords = places.div_ceil(64);
+        if threads.degree() <= 1 || rows < SPLIT {
+            let mut words = vec![0u64; nwords];
+            if let Some(keyed) = keyed {
+                for (&value, &ok) in block.iter().zip(keyed) {
+                    if ok {
+                        let place = value.wrapping_sub(low) as usize;
+                        words[place / 64] |= 1 << (place % 64);
+                    }
+                }
+            } else {
+                for &value in block {
+                    let place = value.wrapping_sub(low) as usize;
+                    words[place / 64] |= 1 << (place % 64);
+                }
+            }
+            return Self::counted_on(words, threads);
         }
-        Self::counted(words)
+        let parts = threads.degree().clamp(1, 64);
+        let run_words = nwords.div_ceil(parts);
+        let parts = nwords.div_ceil(run_words);
+        let step = rows.div_ceil(threads.degree());
+        let tasks = rows.div_ceil(step);
+        let dealt = in_parallel(threads, tasks, tasks, "ranked deal", |slice| {
+            let start = slice * step;
+            let end = (start + step).min(rows);
+            let mut buckets: Vec<Vec<u32>> = (0..parts).map(|_| Vec::new()).collect();
+            if let Some(keyed) = keyed {
+                for row in start..end {
+                    if keyed[row] {
+                        let place = block[row].wrapping_sub(low) as usize;
+                        let p = ((place / 64) / run_words).min(parts - 1);
+                        buckets[p].push(place as u32);
+                    }
+                }
+            } else {
+                for &value in &block[start..end] {
+                    let place = value.wrapping_sub(low) as usize;
+                    let p = ((place / 64) / run_words).min(parts - 1);
+                    buckets[p].push(place as u32);
+                }
+            }
+            Ok(buckets)
+        })?;
+        let chunk_lens: Vec<usize> = (0..parts)
+            .map(|p| run_words.min(nwords.saturating_sub(p * run_words)))
+            .collect();
+        let words = brew_vector::assemble::build_par_vec(
+            nwords,
+            &chunk_lens,
+            |shares, written| {
+                in_parallel_void(threads, parts, threads.degree(), |part| {
+                    let start_w = part * run_words;
+                    let mut guard = shares[part]
+                        .lock()
+                        .map_err(|_| Error::internal("a poisoned ranked share"))?;
+                    let mine = brew_vector::assemble::zero_uninit_slice(&mut guard, written);
+                    for worker in &dealt {
+                        for &place in &worker[part] {
+                            let place = place as usize;
+                            mine[place / 64 - start_w] |= 1 << (place % 64);
+                        }
+                    }
+                    Ok(())
+                })
+            },
+        )?;
+        Self::counted_on(words, threads)
     }
 
-    /// The same for keys that ascend, set a slice of them per thread.
-    ///
-    /// The places of one slice are a run of words that the next slice starts after, so two slices
-    /// can only meet in the word one ends and the other starts in. Each slice keeps the word it is
-    /// in and writes it once it moves past it, which is one atomic `or` per word rather than per key.
+    /// The same for keys that ascend, set directly into disjoint slices of `words` with zero atomics
+    /// and zero intermediate copy.
     fn ascending(
         places: usize,
         keys: &[i64],
         low: i64,
-        size: usize,
+        _size: usize,
         threads: &Lease<'_>,
     ) -> Result<Self> {
-        let words: Vec<AtomicU64> = (0..places.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
-        let slices = keys.len().div_ceil(size);
-        let set = |slice: usize| -> Result<()> {
-            let within = &keys[slice * size..((slice + 1) * size).min(keys.len())];
-            let (mut at, mut bits) = (usize::MAX, 0u64);
-            for &key in within {
+        let nwords = places.div_ceil(64);
+        if threads.degree() <= 1 || keys.len() < SPLIT {
+            let mut words = vec![0u64; nwords];
+            for &key in keys {
                 let place = key.wrapping_sub(low) as usize;
-                if place / 64 != at {
-                    if bits != 0 {
-                        words[at].fetch_or(bits, Ordering::Relaxed);
+                words[place / 64] |= 1 << (place % 64);
+            }
+            return Self::counted_on(words, threads);
+        }
+        let parts = threads.degree().clamp(1, 64);
+        let run_words = nwords.div_ceil(parts);
+        let parts = nwords.div_ceil(run_words);
+        let chunk_lens: Vec<usize> = (0..parts)
+            .map(|p| run_words.min(nwords.saturating_sub(p * run_words)))
+            .collect();
+        let words = brew_vector::assemble::build_par_vec(
+            nwords,
+            &chunk_lens,
+            |shares, written| {
+                in_parallel_void(threads, parts, threads.degree(), |part| {
+                    let start_w = part * run_words;
+                    let mut guard = shares[part]
+                        .lock()
+                        .map_err(|_| Error::internal("a poisoned ranked share"))?;
+                    let mine = brew_vector::assemble::zero_uninit_slice(&mut guard, written);
+                    let end_w = start_w + mine.len();
+                    let lo_place = (start_w * 64) as u64;
+                    let hi_place = (end_w * 64) as u64;
+                    let start =
+                        keys.partition_point(|&k| (k.wrapping_sub(low) as u64) < lo_place);
+                    let end = start
+                        + keys[start..]
+                            .partition_point(|&k| (k.wrapping_sub(low) as u64) < hi_place);
+                    for &key in &keys[start..end] {
+                        let place = key.wrapping_sub(low) as usize;
+                        mine[place / 64 - start_w] |= 1 << (place % 64);
                     }
-                    (at, bits) = (place / 64, 0);
-                }
-                bits |= 1 << (place % 64);
-            }
-            if bits != 0 {
-                words[at].fetch_or(bits, Ordering::Relaxed);
-            }
-            Ok(())
-        };
-        in_parallel(threads, slices, slices, "join index places", set)?;
-        Ok(Self::counted(words.into_iter().map(AtomicU64::into_inner).collect()))
+                    Ok(())
+                })
+            },
+        )?;
+        Self::counted_on(words, threads)
     }
 
-    /// The words with the count before each of them.
-    fn counted(words: Vec<u64>) -> Self {
-        let mut before = Vec::with_capacity(words.len());
-        let mut count = 0u32;
-        for word in &words {
-            before.push(count);
-            count += word.count_ones();
+    /// Builds [`Ranked`] directly from chunks whose key column `col` is strictly ascending with no
+    /// nulls, avoiding laying out a flat key vector.
+    fn ascending_chunks(
+        places: usize,
+        chunks: &[Chunk],
+        col: usize,
+        low: i64,
+        threads: &Lease<'_>,
+    ) -> Result<Self> {
+        let nwords = places.div_ceil(64);
+        let mut chunk_spans = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            if chunk.is_empty() {
+                chunk_spans.push((u64::MAX, 0u64));
+                continue;
+            }
+            let key = chunk.column(col)?;
+            let first = key
+                .signed_at(0)
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or_else(|| Error::internal("ordered chunk key is not an integer"))?;
+            let last = key
+                .signed_at(chunk.len() - 1)
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or_else(|| Error::internal("ordered chunk key is not an integer"))?;
+            chunk_spans.push((first.wrapping_sub(low) as u64, last.wrapping_sub(low) as u64));
         }
-        Self { words, before, keys: count as usize }
+        if threads.degree() <= 1 || chunks.len() < 4 {
+            let mut words = vec![0u64; nwords];
+            let mut block = Vec::new();
+            for chunk in chunks {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let key = chunk.column(col)?;
+                if !key.signed_block(&mut block) || block.len() < chunk.len() {
+                    return Err(Error::internal("ordered chunk key is not readable"));
+                }
+                for &k in &block[..chunk.len()] {
+                    let place = k.wrapping_sub(low) as usize;
+                    words[place / 64] |= 1 << (place % 64);
+                }
+            }
+            return Self::counted_on(words, threads);
+        }
+        let parts = threads.degree().clamp(1, 64);
+        let run_words = nwords.div_ceil(parts);
+        let parts = nwords.div_ceil(run_words);
+        let mut part_chunks: Vec<Vec<usize>> = (0..parts).map(|_| Vec::new()).collect();
+        for (ci, &(first_p_key, last_p_key)) in chunk_spans.iter().enumerate() {
+            if first_p_key > last_p_key {
+                continue;
+            }
+            let first_p = ((first_p_key / 64) as usize / run_words).min(parts - 1);
+            let last_p = ((last_p_key / 64) as usize / run_words).min(parts - 1);
+            for bucket in &mut part_chunks[first_p..=last_p] {
+                bucket.push(ci);
+            }
+        }
+        let chunk_lens: Vec<usize> = (0..parts)
+            .map(|p| run_words.min(nwords.saturating_sub(p * run_words)))
+            .collect();
+        let words = brew_vector::assemble::build_par_vec(
+            nwords,
+            &chunk_lens,
+            |shares, written| {
+                in_parallel_void(threads, parts, threads.degree(), |part| {
+                    let start_w = part * run_words;
+                    let mut guard = shares[part]
+                        .lock()
+                        .map_err(|_| Error::internal("a poisoned ranked share"))?;
+                    let mine = brew_vector::assemble::zero_uninit_slice(&mut guard, written);
+                    let end_w = start_w + mine.len();
+                    let mut block = Vec::new();
+                    for &ci in &part_chunks[part] {
+                        let chunk = &chunks[ci];
+                        let key = chunk.column(col)?;
+                        if !key.signed_block(&mut block) || block.len() < chunk.len() {
+                            return Err(Error::internal("ordered chunk key is not readable"));
+                        }
+                        let (fp, lp) = chunk_spans[ci];
+                        let fully_inside =
+                            ((fp / 64) as usize) >= start_w && ((lp / 64) as usize) < end_w;
+                        if fully_inside {
+                            for &k in &block[..chunk.len()] {
+                                let place = k.wrapping_sub(low) as usize;
+                                mine[place / 64 - start_w] |= 1 << (place % 64);
+                            }
+                        } else {
+                            for &k in &block[..chunk.len()] {
+                                let place = k.wrapping_sub(low) as usize;
+                                let w = place / 64;
+                                if w >= start_w && w < end_w {
+                                    mine[w - start_w] |= 1 << (place % 64);
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            },
+        )?;
+        Self::counted_on(words, threads)
+    }
+
+    /// Parallel two-pass prefix sum of `words.count_ones()`.
+    fn counted_on(words: Vec<u64>, threads: &Lease<'_>) -> Result<Self> {
+        let nwords = words.len();
+        Self::from_words(Arc::new(words), nwords, threads)
+    }
+
+    /// Builds a [`Ranked`] index over a pre-populated shared bitmap without allocating or scanning
+    /// the key column again, initializing `before` directly in parallel without pre-zeroing.
+    fn from_words(words: Arc<Vec<u64>>, nwords: usize, threads: &Lease<'_>) -> Result<Self> {
+        if threads.degree() <= 1 || nwords < 16_384 {
+            let mut before = Vec::with_capacity(nwords);
+            let mut count = 0u32;
+            for &word in &words[..nwords] {
+                before.push(count);
+                count += word.count_ones();
+            }
+            return Ok(Self { words, before, keys: count as usize });
+        }
+        let step = nwords.div_ceil(threads.degree());
+        let tasks = nwords.div_ceil(step);
+        let totals = in_parallel(threads, tasks, tasks, "ranked count", |slice| {
+            let start = slice * step;
+            let end = (start + step).min(nwords);
+            let sum: u32 = words[start..end].iter().map(|w| w.count_ones()).sum();
+            Ok(sum)
+        })?;
+        let mut offsets = Vec::with_capacity(tasks);
+        let mut total = 0u32;
+        for t in totals {
+            offsets.push(total);
+            total += t;
+        }
+        let chunk_lens: Vec<usize> = (0..tasks)
+            .map(|s| step.min(nwords.saturating_sub(s * step)))
+            .collect();
+        let before = brew_vector::assemble::build_par_vec(
+            nwords,
+            &chunk_lens,
+            |shares, written| {
+                in_parallel_void(threads, tasks, tasks, |slice| {
+                    let start = slice * step;
+                    let mut guard = shares[slice]
+                        .lock()
+                        .map_err(|_| Error::internal("a poisoned prefix share"))?;
+                    let mut count = offsets[slice];
+                    let src = &words[start..start + guard.len()];
+                    brew_vector::assemble::fill_uninit_slice(
+                        &mut guard,
+                        |i| {
+                            let cur = count;
+                            count += src[i].count_ones();
+                            cur
+                        },
+                        written,
+                    );
+                    Ok(())
+                })
+            },
+        )?;
+        Ok(Self { words, before, keys: total as usize })
     }
 
     /// The slot of the key at `place`, or nothing when no key is there.
+    #[inline]
     fn slot(&self, place: u64) -> Option<usize> {
         let word = usize::try_from(place / 64).ok()?;
-        let bits = *self.words.get(word)?;
+        if word >= self.before.len() {
+            return None;
+        }
+        let bits = self.words[word];
         let below = bits & ((1u64 << (place % 64)) - 1);
         (bits >> (place % 64) & 1 == 1)
             .then(|| self.before[word] as usize + below.count_ones() as usize)
@@ -282,16 +853,39 @@ impl Lookup {
         threads: &Lease<'_>,
         cancel: &Cancel,
     ) -> Result<Self> {
+        Self::build_with_bitmap(keys, rows, nulls, None, threads, cancel)
+    }
+
+    /// Like [`Self::build`], optionally reusing a pre-built `Domain` bitmap `(base, range, words)`
+    /// from the same build side's sideways filter to avoid rebuilding [`Ranked`].
+    pub(crate) fn build_with_bitmap(
+        keys: &[Vector],
+        rows: usize,
+        nulls: &[bool],
+        existing_bitmap: Option<(i128, u64, Arc<Vec<u64>>)>,
+        threads: &Lease<'_>,
+        cancel: &Cancel,
+    ) -> Result<Self> {
         if rows >= NONE as usize {
             return Err(too_many_rows());
         }
         if rows == 0 || keys.is_empty() {
             return Ok(Self::default());
         }
+        let all_keyed =
+            keys.iter().zip(nulls).all(|(column, &stored)| stored || !has_nulls(column, rows));
         let mut keyed = Vec::new();
-        which_are_keyed(keys, rows, nulls, &mut keyed);
-        if let Some(direct) = Self::direct(keys, rows, nulls, &keyed, threads, cancel)? {
+        if !all_keyed {
+            which_are_keyed(keys, rows, nulls, &mut keyed);
+        }
+        let keyed_opt = (!all_keyed).then_some(keyed.as_slice());
+        if let Some(direct) =
+            Self::direct(keys, rows, nulls, keyed_opt, existing_bitmap, threads, cancel)?
+        {
             return Ok(direct);
+        }
+        if let Some(paired) = Self::paired(keys, rows, nulls, keyed_opt, threads, cancel)? {
+            return Ok(paired);
         }
         let mut hashes = Vec::new();
         crate::aggregate::table::hash(keys, rows, &mut hashes, crate::aggregate::table::Across::TwoInputs);
@@ -300,8 +894,9 @@ impl Lookup {
         let count = 1usize << bits;
         let next: Vec<AtomicU32> = (0..rows).map(|_| AtomicU32::new(NONE)).collect();
         let types: Vec<LogicalType> = keys.iter().map(|key| key.logical_type().clone()).collect();
-        let dealt =
-            deal(rows, count, threads, |row| keyed[row].then(|| part_of(hashes[row], bits)))?;
+        let dealt = deal(rows, count, threads, |row| {
+            keyed_opt.is_none_or(|k| k[row]).then(|| part_of(hashes[row], bits))
+        })?;
         let one = |part: usize| -> Result<(Table, Vec<u32>, usize)> {
             let mine = dealt.iter().map(|slice| slice[part].as_slice());
             let held = dealt.iter().map(|slice| slice[part].len()).sum();
@@ -327,8 +922,357 @@ impl Lookup {
             distinct,
             low: None,
             ranked: None,
+            pair: None,
             ordered: false,
         })
+    }
+
+    /// Fast packed-`u64` flat hash map for 2-integer-key equijoins (`=` on both keys).
+    fn paired(
+        keys: &[Vector],
+        rows: usize,
+        nulls: &[bool],
+        keyed: Option<&[bool]>,
+        threads: &Lease<'_>,
+        cancel: &Cancel,
+    ) -> Result<Option<Self>> {
+        let ([k0_vec, k1_vec], [false, false]) = (keys, nulls) else { return Ok(None) };
+        if !integer(k0_vec.logical_type()) || !integer(k1_vec.logical_type()) {
+            return Ok(None);
+        }
+        let mut owned0 = Vec::new();
+        let s0: &[i64] = match k0_vec.data() {
+            Some(Data::Int64(v)) if k0_vec.form() == Form::Flat && v.len() >= rows => {
+                &v.as_slice()[..rows]
+            }
+            _ => {
+                if !k0_vec.signed_block(&mut owned0) || owned0.len() < rows {
+                    return Ok(None);
+                }
+                &owned0[..rows]
+            }
+        };
+        let mut owned1 = Vec::new();
+        let s1: &[i64] = match k1_vec.data() {
+            Some(Data::Int64(v)) if k1_vec.form() == Form::Flat && v.len() >= rows => {
+                &v.as_slice()[..rows]
+            }
+            _ => {
+                if !k1_vec.signed_block(&mut owned1) || owned1.len() < rows {
+                    return Ok(None);
+                }
+                &owned1[..rows]
+            }
+        };
+        let slices = slices_of(rows, threads.degree());
+        let size = rows.div_ceil(slices);
+        let slices = rows.div_ceil(size);
+        let bounds = in_parallel(threads, slices, slices, "pair key range", |slice| {
+            let start = slice * size;
+            let end = (start + size).min(rows);
+            let mut b0: Option<(i64, i64)> = None;
+            let mut b1: Option<(i64, i64)> = None;
+            if let Some(keyed) = keyed {
+                for row in start..end {
+                    if !keyed[row] {
+                        continue;
+                    }
+                    let (v0, v1) = (s0[row], s1[row]);
+                    b0 = Some(match b0 {
+                        Some((lo, hi)) => (lo.min(v0), hi.max(v0)),
+                        None => (v0, v0),
+                    });
+                    b1 = Some(match b1 {
+                        Some((lo, hi)) => (lo.min(v1), hi.max(v1)),
+                        None => (v1, v1),
+                    });
+                }
+            } else {
+                for row in start..end {
+                    let (v0, v1) = (s0[row], s1[row]);
+                    b0 = Some(match b0 {
+                        Some((lo, hi)) => (lo.min(v0), hi.max(v0)),
+                        None => (v0, v0),
+                    });
+                    b1 = Some(match b1 {
+                        Some((lo, hi)) => (lo.min(v1), hi.max(v1)),
+                        None => (v1, v1),
+                    });
+                }
+            }
+            Ok((b0, b1))
+        })?;
+        let mut r0: Option<(i64, i64)> = None;
+        let mut r1: Option<(i64, i64)> = None;
+        for (b0, b1) in bounds {
+            if let Some((lo, hi)) = b0 {
+                r0 = Some(match r0 {
+                    Some((a, b)) => (a.min(lo), b.max(hi)),
+                    None => (lo, hi),
+                });
+            }
+            if let Some((lo, hi)) = b1 {
+                r1 = Some(match r1 {
+                    Some((a, b)) => (a.min(lo), b.max(hi)),
+                    None => (lo, hi),
+                });
+            }
+        }
+        let (Some((low0, high0)), Some((low1, high1))) = (r0, r1) else {
+            return Ok(Some(Self::default()));
+        };
+        let span0 = (i128::from(high0) - i128::from(low0) + 1) as u128;
+        let span1 = (i128::from(high1) - i128::from(low1) + 1) as u128;
+        // Both spans strictly under `u32::MAX` guarantees `PAIR_EMPTY (u64::MAX)` is never produced.
+        if span0 >= u128::from(u32::MAX) || span1 >= u128::from(u32::MAX) {
+            return Ok(None);
+        }
+        let (span0, span1) = (span0 as u64, span1 as u64);
+        let bits = split_into(rows, threads.degree());
+        let count = 1usize << bits;
+        let shift = 64 - bits;
+
+        // Compact single-array 64-bit entry path when `(d0, d1, row + 1)` fits in 64 bits and keys
+        // are unique (e.g. `partsupp` `(ps_partkey, ps_suppkey)` in TPC-H Q9: 21+17+19 = 57 bits).
+        let bits0 = if span0 <= 1 { 0 } else { u64::BITS - (span0 - 1).leading_zeros() };
+        let bits1 = if span1 <= 1 { 0 } else { u64::BITS - (span1 - 1).leading_zeros() };
+        let slot_bits = if rows == 0 { 1 } else { usize::BITS - rows.leading_zeros() };
+        if bits0 + bits1 + slot_bits <= 64 {
+            let dealt_compact = in_parallel(threads, slices, slices, "pair deal", |slice| {
+                let start = slice * size;
+                let end = (start + size).min(rows);
+                let mut buckets: Vec<Vec<u64>> = (0..count).map(|_| Vec::new()).collect();
+                for row in start..end {
+                    if keyed.is_some_and(|k| !k[row]) {
+                        continue;
+                    }
+                    let d0 = s0[row].wrapping_sub(low0) as u64;
+                    let d1 = s1[row].wrapping_sub(low1) as u64;
+                    let key = (d0 << bits1) | d1;
+                    let entry = (key << slot_bits) | (row as u64 + 1);
+                    let p = if bits == 0 { 0 } else { (mix_pair(key) >> shift) as usize };
+                    buckets[p].push(entry);
+                }
+                Ok(buckets)
+            })?;
+            let max_held: usize = (0..count)
+                .map(|p| dealt_compact.iter().map(|s| s[p].len()).sum::<usize>())
+                .max()
+                .unwrap_or(0);
+            let part_cap = max_held.saturating_mul(2).next_power_of_two().max(16);
+            if count.saturating_mul(part_cap) <= rows.saturating_mul(8).max(1024) {
+                let part_bits = part_cap.trailing_zeros();
+                let part_mask = part_cap - 1;
+                let mut entries = vec![0u64; count * part_cap];
+                let mut shares: Vec<Mutex<&mut [u64]>> = Vec::with_capacity(count);
+                let mut rest = entries.as_mut_slice();
+                for _ in 0..count {
+                    let (mine, after) = rest.split_at_mut(part_cap);
+                    shares.push(Mutex::new(mine));
+                    rest = after;
+                }
+                let saw_dup = std::sync::atomic::AtomicBool::new(false);
+                let counts = in_parallel(
+                    threads,
+                    count,
+                    threads.degree(),
+                    "compact pair partition",
+                    |part| {
+                        cancel.check()?;
+                        let mut mine =
+                            shares[part].lock().map_err(|_| Error::internal("a poisoned share"))?;
+                        let mut held = 0usize;
+                        for slice in &dealt_compact {
+                            for &entry in &slice[part] {
+                                if saw_dup.load(Ordering::Relaxed) {
+                                    return Ok(0usize);
+                                }
+                                let key = entry >> slot_bits;
+                                let mut pos = (mix_pair(key) as usize) & part_mask;
+                                loop {
+                                    let existing = mine[pos];
+                                    if existing == 0 {
+                                        mine[pos] = entry;
+                                        held += 1;
+                                        break;
+                                    }
+                                    if (existing >> slot_bits) == key {
+                                        saw_dup.store(true, Ordering::Relaxed);
+                                        return Ok(0usize);
+                                    }
+                                    pos = (pos + 1) & part_mask;
+                                }
+                            }
+                        }
+                        Ok(held)
+                    },
+                )?;
+                drop(shares);
+                if !saw_dup.load(Ordering::Relaxed) {
+                    let kept: usize = counts.into_iter().sum();
+                    let slot_mask = (1u64 << slot_bits) - 1;
+                    return Ok(Some(Self {
+                        parts: Vec::new(),
+                        bits: 0,
+                        head: Vec::new(),
+                        next: Vec::new(),
+                        kept,
+                        distinct: kept,
+                        low: None,
+                        ranked: None,
+                        pair: Some(PairMap {
+                            low0,
+                            span0,
+                            low1,
+                            span1,
+                            bits,
+                            flat: Some(FlatPair {
+                                entries,
+                                bits1,
+                                slot_bits,
+                                slot_mask,
+                                part_bits,
+                                part_mask,
+                            }),
+                            parts: Vec::new(),
+                        }),
+                        ordered: true,
+                    }));
+                }
+            }
+        }
+
+        let dealt = in_parallel(threads, slices, slices, "pair deal", |slice| {
+            let start = slice * size;
+            let end = (start + size).min(rows);
+            let mut buckets: Vec<Vec<(u64, u32)>> = (0..count).map(|_| Vec::new()).collect();
+            for row in start..end {
+                if keyed.is_some_and(|k| !k[row]) {
+                    continue;
+                }
+                let d0 = s0[row].wrapping_sub(low0) as u64;
+                let d1 = s1[row].wrapping_sub(low1) as u64;
+                let packed = (d0 << 32) | d1;
+                let p = if bits == 0 { 0 } else { (mix_pair(packed) >> shift) as usize };
+                buckets[p].push((packed, row as u32));
+            }
+            Ok(buckets)
+        })?;
+
+        let next: Vec<AtomicU32> = (0..rows).map(|_| AtomicU32::new(NONE)).collect();
+        let built_parts =
+            in_parallel(threads, count, threads.degree(), "pair table partition", |part| {
+                cancel.check()?;
+                let held: usize = dealt.iter().map(|s| s[part].len()).sum();
+                let cap = held.saturating_mul(2).next_power_of_two().max(16);
+                let mask = cap - 1;
+                let mut tkeys = vec![PAIR_EMPTY; cap];
+                let mut tslots = vec![0u32; cap];
+                let mut head: Vec<u32> = Vec::new();
+                let mut distinct = 0usize;
+                let mut has_dups = false;
+                // First pass assumes unique keys (`tslots[pos] = row`); if any duplicate appears,
+                // lazily materialize `head` + `next` in reverse row order so chains stay ascending.
+                for slice in dealt.iter().rev() {
+                    for &(packed, row) in slice[part].iter().rev() {
+                        let mut pos = (mix_pair(packed) as usize) & mask;
+                        loop {
+                            let existing = tkeys[pos];
+                            if existing == PAIR_EMPTY {
+                                tkeys[pos] = packed;
+                                if has_dups {
+                                    tslots[pos] = head.len() as u32;
+                                    head.push(row + 1);
+                                } else {
+                                    tslots[pos] = row;
+                                }
+                                distinct += 1;
+                                break;
+                            }
+                            if existing == packed {
+                                if !has_dups {
+                                    has_dups = true;
+                                    head.reserve(distinct);
+                                    for idx in 0..cap {
+                                        if tkeys[idx] != PAIR_EMPTY {
+                                            let first_row = tslots[idx];
+                                            tslots[idx] = head.len() as u32;
+                                            head.push(first_row + 1);
+                                        }
+                                    }
+                                }
+                                let slot = tslots[pos] as usize;
+                                let prev = head[slot];
+                                next[row as usize].store(prev.wrapping_sub(1), Ordering::Relaxed);
+                                head[slot] = row + 1;
+                                break;
+                            }
+                            pos = (pos + 1) & mask;
+                        }
+                    }
+                }
+                Ok((PairPart { keys: tkeys, slots: tslots, mask }, head, held, distinct, has_dups))
+            })?;
+
+        let any_dups = built_parts.iter().any(|(_, _, _, _, d)| *d);
+        let mut parts = Vec::with_capacity(count);
+        let mut kept = 0usize;
+        let mut distinct = 0usize;
+        if !any_dups {
+            for (part, _, held, dist, _) in built_parts {
+                parts.push(part);
+                kept += held;
+                distinct += dist;
+            }
+            return Ok(Some(Self {
+                parts: Vec::new(),
+                bits: 0,
+                head: Vec::new(),
+                next: Vec::new(),
+                kept,
+                distinct,
+                low: None,
+                ranked: None,
+                pair: Some(PairMap { low0, span0, low1, span1, bits, flat: None, parts }),
+                ordered: true,
+            }));
+        }
+
+        let mut head = Vec::with_capacity(rows);
+        for (mut part, mut local_head, held, dist, has_dups) in built_parts {
+            let base = head.len() as u32;
+            if has_dups {
+                for idx in 0..part.keys.len() {
+                    if part.keys[idx] != PAIR_EMPTY {
+                        part.slots[idx] += base;
+                    }
+                }
+                head.append(&mut local_head);
+            } else {
+                for idx in 0..part.keys.len() {
+                    if part.keys[idx] != PAIR_EMPTY {
+                        let first_row = part.slots[idx];
+                        part.slots[idx] = head.len() as u32;
+                        head.push(first_row + 1);
+                    }
+                }
+            }
+            parts.push(part);
+            kept += held;
+            distinct += dist;
+        }
+        Ok(Some(Self {
+            parts: Vec::new(),
+            bits: 0,
+            head,
+            next,
+            kept,
+            distinct,
+            low: None,
+            ranked: None,
+            pair: Some(PairMap { low0, span0, low1, span1, bits, flat: None, parts }),
+            ordered: false,
+        }))
     }
 
     /// The direct form, when the key is one integer column compared with `=` and its keyed values
@@ -343,11 +1287,102 @@ impl Lookup {
     /// partitions end to end at the finish. A partition reads its rows last to first and puts each
     /// at the front of its chain, which leaves a key's rows in the order the side holds them with
     /// no tail to keep.
+    /// Builds the ordered direct form straight from `chunks` when column `col` was already proven
+    /// strictly ascending with no nulls, avoiding laying out a flat key vector. Returns `Ok(None)`
+    /// if the key range exceeds the direct/ranked budget so the caller can fall back.
+    pub(crate) fn build_ordered_from_chunks(
+        chunks: &[Chunk],
+        col: usize,
+        rows: usize,
+        existing: Option<(i128, u64, Arc<Vec<u64>>)>,
+        threads: &Lease<'_>,
+        cancel: &Cancel,
+    ) -> Result<Option<Self>> {
+        if rows >= NONE as usize {
+            return Err(too_many_rows());
+        }
+        if rows == 0 {
+            return Ok(Some(Self::default()));
+        }
+        let first_chunk = chunks.iter().find(|c| !c.is_empty());
+        let last_chunk = chunks.iter().rev().find(|c| !c.is_empty());
+        let (Some(first_chunk), Some(last_chunk)) = (first_chunk, last_chunk) else {
+            return Ok(Some(Self::default()));
+        };
+        let low = first_chunk
+            .column(col)?
+            .signed_at(0)
+            .and_then(|v| i64::try_from(v).ok());
+        let high = last_chunk
+            .column(col)?
+            .signed_at(last_chunk.len() - 1)
+            .and_then(|v| i64::try_from(v).ok());
+        let (Some(low), Some(high)) = (low, high) else {
+            return Ok(None);
+        };
+        if low > high {
+            return Ok(None);
+        }
+        let Ok(places) = u64::try_from(i128::from(high) - i128::from(low) + 1) else {
+            return Ok(None);
+        };
+        let max_places = (rows as u64).saturating_mul(RANKED).max(FEW);
+        if places > max_places || places >= u64::from(NONE) {
+            return Ok(None);
+        }
+        cancel.check()?;
+        let (low, places, ranked) = if places == rows as u64 {
+            (low, places as usize, None)
+        } else {
+            let reused = existing
+                .and_then(|(base, range, words)| {
+                    let eb_low = i64::try_from(base).ok()?;
+                    if base <= i128::from(low)
+                        && base + i128::from(range) > i128::from(high)
+                        && range <= max_places
+                        && range < u64::from(NONE)
+                        && words.len() >= (range as usize).div_ceil(64)
+                    {
+                        Some((eb_low, range as usize, words))
+                    } else {
+                        None
+                    }
+                })
+                .map(|(eb_low, eb_places, words)| {
+                    let nwords = eb_places.div_ceil(64);
+                    Ranked::from_words(words, nwords, threads).map(|r| (eb_low, eb_places, r))
+                })
+                .transpose()?
+                .filter(|(_, _, r)| r.keys == rows);
+            match reused {
+                Some((eb_low, eb_places, r)) => (eb_low, eb_places, Some(r)),
+                None => {
+                    let p = places as usize;
+                    (low, p, Some(Ranked::ascending_chunks(p, chunks, col, low, threads)?))
+                }
+            }
+        };
+        let _ = places;
+        Ok(Some(Self {
+            parts: Vec::new(),
+            bits: 0,
+            head: Vec::new(),
+            next: Vec::new(),
+            kept: rows,
+            distinct: rows,
+            low: Some(low),
+            ranked,
+            pair: None,
+            ordered: true,
+        }))
+    }
+
     fn direct(
         keys: &[Vector],
         rows: usize,
         nulls: &[bool],
-        keyed: &[bool],
+        keyed: Option<&[bool]>,
+        existing_bitmap: Option<(i128, u64, Arc<Vec<u64>>)>,
         threads: &Lease<'_>,
         cancel: &Cancel,
     ) -> Result<Option<Self>> {
@@ -372,6 +1407,7 @@ impl Lookup {
         };
         let slices = slices_of(rows, threads.degree());
         let size = rows.div_ceil(slices);
+        let slices = rows.div_ceil(size);
         // The smallest and largest key of each slice, and whether the slice's keys ascend with every
         // row keyed, which is asked in the same pass because it is one more compare a row.
         let range = |slice: usize| -> Result<(i64, i64, bool)> {
@@ -379,14 +1415,23 @@ impl Lookup {
             let within = slice * size..((slice + 1) * size).min(rows);
             let mut ascending = true;
             let mut last = None;
-            for (&value, &keyed) in block[within.clone()].iter().zip(&keyed[within]) {
-                if keyed {
+            if let Some(keyed) = keyed {
+                for (&value, &ok) in block[within.clone()].iter().zip(&keyed[within]) {
+                    if ok {
+                        low = low.min(value);
+                        high = high.max(value);
+                        ascending &= last.is_none_or(|last| last < value);
+                        last = Some(value);
+                    } else {
+                        ascending = false;
+                    }
+                }
+            } else {
+                for &value in &block[within] {
                     low = low.min(value);
                     high = high.max(value);
                     ascending &= last.is_none_or(|last| last < value);
                     last = Some(value);
-                } else {
-                    ascending = false;
                 }
             }
             Ok((low, high, ascending))
@@ -404,17 +1449,42 @@ impl Lookup {
         let Ok(places) = u64::try_from(i128::from(high) - i128::from(low) + 1) else {
             return Ok(None);
         };
-        if places > (rows as u64).saturating_mul(RANKED).max(FEW) || places >= u64::from(NONE) {
+        let max_places = (rows as u64).saturating_mul(RANKED).max(FEW);
+        if places > max_places || places >= u64::from(NONE) {
             return Ok(None);
         }
         cancel.check()?;
-        let places = places as usize;
+        let mut low = low;
+        let mut places = places as usize;
         if ordered {
             return Self::ordered(block, low, places, size, threads).map(Some);
         }
+        let ranked = if places as u64 > (rows as u64).saturating_mul(PLACES) {
+            let reused = existing_bitmap.and_then(|(eb_base, eb_range, eb_words)| {
+                let eb_low = i64::try_from(eb_base).ok()?;
+                if eb_base <= i128::from(low)
+                    && eb_base + i128::from(eb_range) > i128::from(high)
+                    && eb_range <= max_places
+                    && eb_range < u64::from(NONE)
+                    && eb_words.len() >= (eb_range as usize).div_ceil(64)
+                {
+                    Some((eb_low, eb_range as usize, eb_words))
+                } else {
+                    None
+                }
+            });
+            Some(match reused {
+                Some((eb_low, eb_places, words)) => {
+                    low = eb_low;
+                    places = eb_places;
+                    Ranked::from_words(words, eb_places.div_ceil(64), threads)?
+                }
+                None => Ranked::new_on(places, block, low, keyed, threads)?,
+            })
+        } else {
+            None
+        };
         let place_of = |row: usize| block[row].wrapping_sub(low) as usize;
-        let ranked = (places as u64 > (rows as u64).saturating_mul(PLACES))
-            .then(|| Ranked::new(places, (0..rows).filter(|&row| keyed[row]).map(place_of)));
         // A place's slot, which is the place itself in the direct form and its rank in the other,
         // and the first slot at a place, which a partition's share of `head` starts at.
         let slot_of = |row: usize| match &ranked {
@@ -426,47 +1496,52 @@ impl Lookup {
             Some(ranked) => ranked.keys,
             None => place.min(places),
         };
-        let next: Vec<AtomicU32> = (0..rows).map(|_| AtomicU32::new(NONE)).collect();
+        // Every keyed row has its `next[row]` written in the partition loop below (and unkeyed
+        // rows are never entered into `head` or any chain), so zero-initialized allocation suffices.
+        let next: Vec<AtomicU32> = brew_vector::assemble::atomic_u32_zeroed(rows);
         let count = 1usize << split_into(rows, threads.degree());
         // A power of two and a whole number of words, so that a row's partition is a shift and
         // where a partition starts is a count the ranked form keeps rather than one it works out.
         let run = places.div_ceil(count).next_power_of_two().max(64);
         let shift = run.trailing_zeros();
         let count = places.div_ceil(run);
-        let dealt = deal(rows, count, threads, |row| keyed[row].then(|| place_of(row) >> shift))?;
-        let mut head = vec![0u32; first_at(places)];
-        let mut shares: Vec<Mutex<&mut [u32]>> = Vec::with_capacity(count);
-        let mut rest = head.as_mut_slice();
-        for part in 0..count {
-            let (mine, after) =
-                rest.split_at_mut(first_at((part + 1) * run) - first_at(part * run));
-            shares.push(Mutex::new(mine));
-            rest = after;
-        }
-        let one = |part: usize| -> Result<usize> {
-            let base = first_at(part * run);
-            let mut mine = shares[part].lock().map_err(|_| Error::internal("a poisoned share"))?;
-            // Written before it is read, although it is zeroes already. A page of fresh memory that
-            // is read first is mapped to the one shared page of zeroes, and the write after that
-            // is a copy of it and a flush of every processor's view of this process. On q09 that
-            // flush was four percent of the query. Written first, a page is one fault.
-            mine.fill(0);
-            let mut distinct = 0;
-            for slice in dealt.iter().rev() {
-                for &row in slice[part].iter().rev() {
-                    let place = slot_of(row) - base;
-                    let first = mine[place];
-                    distinct += usize::from(first == 0);
-                    next[row].store(first.wrapping_sub(1), Ordering::Relaxed);
-                    mine[place] = row as u32 + 1;
-                }
-            }
-            Ok(distinct)
-        };
-        let distinct = in_parallel(threads, count, threads.degree(), "join index partition", one)?
-            .into_iter()
-            .sum();
-        drop(shares);
+        let dealt = deal_u32(rows, count, threads, |row| {
+            keyed.is_none_or(|k| k[row]).then(|| place_of(row) >> shift)
+        })?;
+        let head_len = first_at(places);
+        let head_lens: Vec<usize> = (0..count)
+            .map(|part| first_at((part + 1) * run) - first_at(part * run))
+            .collect();
+        let distinct_total = std::sync::atomic::AtomicUsize::new(0);
+        let head = brew_vector::assemble::build_par_vec::<u32>(
+            head_len,
+            &head_lens,
+            |shares, written| {
+                in_parallel_void(threads, count, threads.degree(), |part| {
+                    let base = first_at(part * run);
+                    let mut guard = shares[part]
+                        .lock()
+                        .map_err(|_| Error::internal("a poisoned share"))?;
+                    // Zero each partition's slice in parallel directly on its worker thread,
+                    // avoiding both a single-threaded `memset` and COW zero-page faults.
+                    let mine = brew_vector::assemble::zero_uninit_slice(&mut guard, written);
+                    let mut distinct = 0;
+                    for slice in dealt.iter().rev() {
+                        for &row_u32 in slice[part].iter().rev() {
+                            let row = row_u32 as usize;
+                            let place = slot_of(row) - base;
+                            let first = mine[place];
+                            distinct += usize::from(first == 0);
+                            next[row].store(first.wrapping_sub(1), Ordering::Relaxed);
+                            mine[place] = row_u32 + 1;
+                        }
+                    }
+                    distinct_total.fetch_add(distinct, Ordering::Relaxed);
+                    Ok(())
+                })
+            },
+        )?;
+        let distinct = distinct_total.into_inner();
         let kept = dealt.iter().flatten().map(Vec::len).sum();
         Ok(Some(Self {
             parts: Vec::new(),
@@ -477,6 +1552,7 @@ impl Lookup {
             distinct,
             low: Some(low),
             ranked,
+            pair: None,
             ordered: false,
         }))
     }
@@ -514,6 +1590,7 @@ impl Lookup {
             distinct: rows,
             low: Some(low),
             ranked,
+            pair: None,
             ordered: true,
         })
     }
@@ -540,7 +1617,8 @@ impl Lookup {
             self.parts.iter().map(|part| part.table.footprint() + part.table.owned()).sum();
         let chain = self.head.capacity() * size_of::<u32>()
             + self.next.capacity() * size_of::<AtomicU32>()
-            + self.ranked.as_ref().map_or(0, Ranked::footprint);
+            + self.ranked.as_ref().map_or(0, Ranked::footprint)
+            + self.pair.as_ref().map_or(0, PairMap::footprint);
         tables + u64::try_from(chain).unwrap_or(u64::MAX)
     }
 
@@ -569,6 +1647,10 @@ impl Lookup {
         into.resize(rows, MISS);
         if let Some(low) = self.low {
             self.places(low, keys, rows, nulls, scratch, into);
+            return;
+        }
+        if let Some(pair) = &self.pair {
+            pair.probe(keys, rows, nulls, scratch, into);
             return;
         }
         if rows == 0 || self.parts.is_empty() {
@@ -617,7 +1699,10 @@ impl Lookup {
         into: &mut [usize],
     ) {
         let [key] = keys else { return };
-        which_are_keyed(keys, rows, nulls, &mut scratch.keyed);
+        let none_null = nulls[0] || !has_nulls(key, rows);
+        if !none_null {
+            which_are_keyed(keys, rows, nulls, &mut scratch.keyed);
+        }
         let places = self.slot_count() as u64;
         let ranked = self.ranked.as_ref();
         let hit = |value: i64| {
@@ -629,16 +1714,41 @@ impl Lookup {
                     .then_some(place as usize),
             }
         };
-        if key.signed_block(&mut scratch.block) && scratch.block.len() >= rows {
-            for (row, &value) in scratch.block[..rows].iter().enumerate() {
-                if scratch.keyed[row] {
-                    into[row] = hit(value).unwrap_or(MISS);
+        let slice: Option<&[i64]> = match key.data() {
+            Some(Data::Int64(v)) if key.form() == Form::Flat && v.len() >= rows => {
+                Some(&v.as_slice()[..rows])
+            }
+            _ if key.signed_block(&mut scratch.block) && scratch.block.len() >= rows => {
+                Some(&scratch.block[..rows])
+            }
+            _ => None,
+        };
+        if let Some(values) = slice {
+            if none_null {
+                if let Some(&first) = values.first() {
+                    let mut last_val = first;
+                    let mut last_slot = hit(first).unwrap_or(MISS);
+                    into[0] = last_slot;
+                    for row in 1..values.len() {
+                        let value = values[row];
+                        if value != last_val {
+                            last_val = value;
+                            last_slot = hit(value).unwrap_or(MISS);
+                        }
+                        into[row] = last_slot;
+                    }
+                }
+            } else {
+                for (row, &value) in values.iter().enumerate() {
+                    if scratch.keyed[row] {
+                        into[row] = hit(value).unwrap_or(MISS);
+                    }
                 }
             }
             return;
         }
         for (row, slot) in into.iter_mut().enumerate().take(rows) {
-            if scratch.keyed[row] {
+            if none_null || scratch.keyed[row] {
                 let value = key.signed_at(row).and_then(|value| i64::try_from(value).ok());
                 *slot = value.and_then(hit).unwrap_or(MISS);
             }
@@ -883,6 +1993,29 @@ fn deal(
     in_parallel(threads, slices, slices, "join side slice", one)
 }
 
+/// Compact `u32` variant of [`deal`] for direct-indexed joins (halves memory footprint and cache
+/// traffic during partition dealing).
+fn deal_u32(
+    rows: usize,
+    count: usize,
+    threads: &Lease<'_>,
+    part_of: impl Fn(usize) -> Option<usize> + Sync,
+) -> Result<Vec<Vec<Vec<u32>>>> {
+    let slices = if count > 1 { slices_of(rows, threads.degree()) } else { 1 };
+    let size = rows.div_ceil(slices);
+    let one = |slice: usize| -> Result<Vec<Vec<u32>>> {
+        let share = size / count + size / count / 8 + 16;
+        let mut dealt: Vec<Vec<u32>> = (0..count).map(|_| Vec::with_capacity(share)).collect();
+        for row in slice * size..((slice + 1) * size).min(rows) {
+            if let Some(part) = part_of(row) {
+                dealt[part].push(row as u32);
+            }
+        }
+        Ok(dealt)
+    };
+    in_parallel(threads, slices, slices, "join side slice", one)
+}
+
 /// How many slices a pass over `rows` rows is split into, which is one below [`SPLIT`] rows.
 fn slices_of(rows: usize, threads: usize) -> usize {
     if rows < SPLIT { 1 } else { threads.max(1) }
@@ -919,8 +2052,9 @@ pub(crate) struct Scratch {
     by_part: Vec<Vec<usize>>,
     /// What one batch of one of those lists found, by place in the batch.
     found: Vec<usize>,
-    /// The chunk's keys widened, for the direct form.
+    /// The chunk's keys widened, for the direct and pair forms.
     block: Vec<i64>,
+    block2: Vec<i64>,
 }
 
 /// Whether a key of this type is a signed integer the direct form can use as a place.

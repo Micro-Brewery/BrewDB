@@ -514,6 +514,7 @@ mod tests {
             table: name,
             columns,
             row,
+            keep_input: false,
         });
         plan.set_root(node);
         assert_eq!(carried(&plan), vec![3], "a row read back by its ordinal is that row");

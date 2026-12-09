@@ -452,6 +452,9 @@ pub(crate) struct Aggregate<'a> {
     encoded_count: OnceLock<Option<EncodedExchange>>,
     /// Fixed group and BIGINT pairs exchanged for grouped distinct counts.
     grouped_distinct: OnceLock<Option<group_distinct::Exchange>>,
+    /// 64-bit composite group and BIGINT pairs exchanged for grouped distinct counts (1..=3 keys,
+    /// no TopN required).
+    wide_distinct: OnceLock<Option<group_distinct::WideExchange>>,
     /// Fixed rows exchanged for one mixed aggregate state per INTEGER group.
     mixed: OnceLock<group_mixed::Exchange>,
     /// Keys and run weights exchanged for a single signed integer key's `COUNT(*)`.
@@ -1718,6 +1721,7 @@ impl<'a> Aggregate<'a> {
             bigint_distinct: OnceLock::new(),
             encoded_count: OnceLock::new(),
             grouped_distinct: OnceLock::new(),
+            wide_distinct: OnceLock::new(),
             mixed: OnceLock::new(),
             counted: OnceLock::new(),
             ranged: OnceLock::new(),
@@ -1820,6 +1824,7 @@ impl<'a> Aggregate<'a> {
             && !self.fixed_top_count()
             && !self.encoded_top_count()
             && !self.grouped_distinct_top_count()
+            && !self.wide_distinct_count()
             && !self.mixed_top_count()
             && !self.counted_exchange()
     }
@@ -2176,6 +2181,24 @@ impl<'a> Aggregate<'a> {
             })
     }
 
+    fn wide_distinct_count(&self) -> bool {
+        self.distinct_count
+            && self.top_counts.is_none()
+            && self.having_count.is_none()
+            && self.max_groups.is_none()
+            && self.constants.iter().all(Option::is_none)
+            && (1..=3).contains(&self.keys.len())
+            && self.keys.iter().all(|&key| {
+                matches!(
+                    self.plan.expr_type(key),
+                    LogicalType::TinyInt
+                        | LogicalType::SmallInt
+                        | LogicalType::Integer
+                        | LogicalType::Varchar
+                )
+            })
+    }
+
     /// Whether the counted radix exchange can own this aggregate: a `COUNT(*)` grouped by one
     /// signed integer with no known range, under a TopN or with a large group-count ceiling.
     ///
@@ -2203,7 +2226,7 @@ impl<'a> Aggregate<'a> {
     fn shared_sum_exchange(&self) -> Option<&group_sum::Exchange> {
         self.shared_sum
             .get_or_init(|| {
-                let (low, values) = self.wide_sum_span?;
+                let (low, values) = self.wide_sum_span.or(self.span)?;
                 let [call] = self.calls.as_slice() else { return None };
                 let [key] = self.keys.as_slice() else { return None };
                 let [argument] = call.args.as_slice() else { return None };
@@ -2227,7 +2250,7 @@ impl<'a> Aggregate<'a> {
                             | PhysicalType::Int32
                             | PhysicalType::Int64
                     )
-                    || !(1 << 20..=1 << 22).contains(&values)
+                    || !(1 << 15..=1 << 22).contains(&values)
                     || !spare(&self.memory, values.saturating_mul(64))
                 {
                     return None;
@@ -2249,9 +2272,31 @@ impl<'a> Aggregate<'a> {
     ///
     /// Nothing that reads the groups afterwards is allowed, a TopN or a `HAVING` on the count or a
     /// limit on the groups, since those live in the table this goes around.
+    /// The key range usable by [`group_ranged`], including wide `COUNT(*)` ranges (up to 4M slots)
+    /// that run on a single shared `AtomicU32` array instead of per-instance tables.
+    fn ranged_span(&self) -> Option<(i128, u64)> {
+        if let Some(span) = self.span {
+            return Some(span);
+        }
+        let (low, values) = self.wide_sum_span?;
+        let [call] = self.calls.as_slice() else { return None };
+        if call.name == "count_star"
+            && call.args.is_empty()
+            && !call.distinct
+            && call.filter.is_none()
+            && call.returns == LogicalType::BigInt
+            && (1 << 20..=1 << 22).contains(&values)
+            && spare(&self.memory, values.saturating_mul(8))
+        {
+            Some((low, values))
+        } else {
+            None
+        }
+    }
+
     fn ranged_counts(&self) -> bool {
         !self.alone
-            && self.span.is_some()
+            && self.ranged_span().is_some()
             && self.top_counts.is_none()
             && self.having_count.is_none()
             && self.max_groups.is_none()
@@ -2290,7 +2335,7 @@ impl<'a> Aggregate<'a> {
             return Err(Error::internal("a ranged count received the wrong key width"));
         };
         let exchange = self.ranged.get_or_init(|| {
-            let (low, values) = self.span.expect("a ranged count has a range");
+            let (low, values) = self.ranged_span().expect("a ranged count has a range");
             let calls = self
                 .calls
                 .iter()
@@ -5076,34 +5121,112 @@ impl<'a> Aggregate<'a> {
         // into fresh pages, for the filter above to throw nearly all of it away.
         // The answers are only read here and are all written before that, so the buffer the thread
         // keeps is grown and never zeroed. Zeroing a fresh one every chunk was memset's share of q18.
+        let mut precomputed_call: Option<(usize, Vec<i128>)> = None;
         if let Some((call, minimum)) = self.having_total {
-            thread_local! {
-                static PASSING: std::cell::RefCell<(Vec<i128>, Vec<bool>)> =
-                    const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
-            }
-            let groups = starts.len();
-            let answered = PASSING.with_borrow_mut(|(answers, valid)| -> Result<bool> {
-                answers.resize(groups.max(answers.len()), 0);
-                valid.clear();
-                valid.resize(groups, true);
-                let answers = &mut answers[..groups];
-                if !self.run_answers(rows, call, &starts, &ends, answers, valid)? {
-                    return Ok(false);
-                }
-                let mut kept = 0;
-                for group in 0..groups {
-                    if valid[group] && answers[group] >= minimum {
-                        starts[kept] = starts[group];
-                        ends[kept] = ends[group];
-                        kept += 1;
+            // Fast path for non-null bit-packed SUM arguments (e.g. `l_quantity` in Q18):
+            // prune runs whose length alone cannot reach `minimum` (`len * max_val < minimum`),
+            // skip unpacking altogether when no run can pass, and retain passing sums so we
+            // never recompute them below.
+            let mut fast_handled = false;
+            if self.calls[call].name == "sum"
+                && let Some(packed) = rows.arguments[call][0].packed_parts()
+                && !rows.arguments[call][0].validity().has_nulls(rows.rows)
+                && packed.width() <= 60
+            {
+                let base = packed.base();
+                let max_code = if packed.width() == 0 { 0i128 } else { (1i128 << packed.width()) - 1 };
+                let max_val = base + max_code;
+                if base >= 0 && minimum > 0 {
+                    let min_len = if max_val <= 0 {
+                        u32::MAX
+                    } else {
+                        u32::try_from((minimum as u128).div_ceil(max_val as u128))
+                            .unwrap_or(u32::MAX)
+                    };
+                    let mut kept = 0usize;
+                    let mut kept_sums = Vec::new();
+                    let first_cand =
+                        starts.iter().zip(&ends).position(|(&s, &e)| e - s >= min_len);
+                    if let Some(first_group) = first_cand {
+                        let last_group = starts
+                            .iter()
+                            .zip(&ends)
+                            .rposition(|(&s, &e)| e - s >= min_len)
+                            .unwrap_or(first_group);
+                        let from = starts[first_group] as usize;
+                        let span = ends[last_group] as usize - from;
+                        thread_local! {
+                            static CODES: std::cell::RefCell<Vec<u64>> =
+                                const { std::cell::RefCell::new(Vec::new()) };
+                        }
+                        CODES.with_borrow_mut(|codes| {
+                            if codes.len() < span {
+                                codes.resize(span, 0);
+                            }
+                            let buf = &mut codes[..span];
+                            packed.unpack(from, buf);
+                            for group in first_group..=last_group {
+                                let s = starts[group];
+                                let e = ends[group];
+                                let len = e - s;
+                                if len < min_len {
+                                    continue;
+                                }
+                                let mut code_sum = 0u64;
+                                for &c in &buf[s as usize - from..e as usize - from] {
+                                    code_sum += c;
+                                }
+                                let sum = base * i128::from(len) + i128::from(code_sum);
+                                if sum >= minimum {
+                                    starts[kept] = s;
+                                    ends[kept] = e;
+                                    kept_sums.push(sum);
+                                    kept += 1;
+                                }
+                            }
+                        });
                     }
+                    starts.truncate(kept);
+                    ends.truncate(kept);
+                    precomputed_call = Some((call, kept_sums));
+                    fast_handled = true;
                 }
-                starts.truncate(kept);
-                ends.truncate(kept);
-                Ok(true)
-            })?;
-            if !answered {
-                return Ok(None);
+            }
+            if !fast_handled {
+                thread_local! {
+                    static PASSING: std::cell::RefCell<(Vec<i128>, Vec<bool>)> =
+                        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+                }
+                let groups = starts.len();
+                let answered = PASSING.with_borrow_mut(|(answers, valid)| -> Result<bool> {
+                    answers.resize(groups.max(answers.len()), 0);
+                    valid.clear();
+                    valid.resize(groups, true);
+                    let answers = &mut answers[..groups];
+                    if !self.run_answers(rows, call, &starts, &ends, answers, valid)? {
+                        return Ok(false);
+                    }
+                    let mut kept = 0;
+                    let mut kept_sums = Vec::new();
+                    for group in 0..groups {
+                        if valid[group] && answers[group] >= minimum {
+                            starts[kept] = starts[group];
+                            ends[kept] = ends[group];
+                            kept_sums.push(answers[group]);
+                            kept += 1;
+                        }
+                    }
+                    starts.truncate(kept);
+                    ends.truncate(kept);
+                    precomputed_call = Some((call, kept_sums));
+                    Ok(true)
+                })?;
+                if !answered {
+                    return Ok(None);
+                }
+            }
+            if starts.is_empty() {
+                return Ok(Some(Chunk::empty(&self.schema.types())));
             }
         }
         let groups = starts.len();
@@ -5122,6 +5245,13 @@ impl<'a> Aggregate<'a> {
         let mut answers = vec![0_i128; groups];
         let mut valid = vec![true; groups];
         for (at, ty) in types.iter().skip(width).enumerate() {
+            if let Some((pre_at, ref pre_sums)) = precomputed_call
+                && pre_at == at
+            {
+                valid.fill(true);
+                columns.push(whole_answers(pre_sums, &valid, ty)?);
+                continue;
+            }
             valid.fill(true);
             if !self.run_answers(rows, at, &starts, &ends, &mut answers, &mut valid)? {
                 return Ok(None);
@@ -5624,6 +5754,7 @@ pub(crate) struct Partitioned {
     ranged: group_ranged::Local,
     shared_sum: group_sum::Local,
     grouped_distinct: group_distinct::Local,
+    wide_distinct: group_distinct::WideLocal,
     encoded: bool,
     encoded_records: EncodedRecords,
     encoded_memory: Reservation,
@@ -6919,6 +7050,7 @@ impl Sink for Aggregate<'_> {
             ranged: group_ranged::Local::new(&self.memory),
             shared_sum: group_sum::Local::new(&self.memory),
             grouped_distinct: group_distinct::Local::new(&self.memory),
+            wide_distinct: group_distinct::WideLocal::new(&self.memory),
             encoded: false,
             encoded_records: EncodedRecords::new(self.keys.len()),
             encoded_memory: self.memory.reservation(),
@@ -6995,6 +7127,7 @@ impl Sink for Aggregate<'_> {
             ranged,
             shared_sum,
             grouped_distinct,
+            wide_distinct,
             encoded,
             encoded_records,
             encoded_memory,
@@ -7027,7 +7160,7 @@ impl Sink for Aggregate<'_> {
         let rows = self.read(chunk, expressions)?;
         if let Some(exchange) = self.shared_sum_exchange() {
             let rows = rows.settled()?;
-            exchange.count(&rows.keys[0], &rows.arguments[0][0], rows.rows, shared_sum)?;
+            exchange.count_buffered(&rows.keys[0], &rows.arguments[0][0], rows.rows, shared_sum)?;
             return Ok(Progress::More);
         }
         if self.ranged_counts() {
@@ -7115,6 +7248,52 @@ impl Sink for Aggregate<'_> {
                 user,
                 rows.rows,
                 grouped_distinct,
+            );
+            timing.stop(0);
+            if buffered? {
+                return Ok(Progress::More);
+            }
+        }
+        if self.wide_distinct_count() {
+            let rows = rows.settled()?;
+            if rows.keys.len() != self.keys.len() {
+                return Err(Error::internal(
+                    "a wide grouped distinct exchange received the wrong key width",
+                ));
+            }
+            let Some(user) = rows.arguments.first().and_then(|arguments| arguments.first()) else {
+                return Err(Error::internal(
+                    "a wide grouped distinct exchange received no argument",
+                ));
+            };
+            let keys: Vec<group_distinct::Key<'_>> = rows
+                .keys
+                .iter()
+                .zip(&self.keys)
+                .map(|(vector, &key)| {
+                    let kind = self.plan.expr_type(key);
+                    let codes = if kind == &LogicalType::Varchar {
+                        match vector.stable_dictionary_parts() {
+                            Some((codes, dictionary))
+                                if !dictionary.validity().has_nulls(dictionary.len()) =>
+                            {
+                                group_distinct::Codes::Dictionary(codes, dictionary)
+                            }
+                            _ => group_distinct::Codes::Loose,
+                        }
+                    } else {
+                        group_distinct::Codes::Signed
+                    };
+                    group_distinct::Key { vector, kind, codes }
+                })
+                .collect();
+            let timing = stage::Timing::start(Stage::Scatter);
+            let buffered = group_distinct::WideExchange::buffer(
+                &self.wide_distinct,
+                &keys,
+                user,
+                rows.rows,
+                wide_distinct,
             );
             timing.stop(0);
             if buffered? {
@@ -7219,8 +7398,10 @@ impl Sink for Aggregate<'_> {
                 let answered = self.close_runs(&rows, starts, to);
                 timing.stop(0);
                 if let Some(answered) = answered? {
-                    ran_memory.grow(width_of(answered.footprint()))?;
-                    ran.push(answered);
+                    if !answered.is_empty() {
+                        ran_memory.grow(width_of(answered.footprint()))?;
+                        ran.push(answered);
+                    }
                     self.open(&head, single, installed, spreading, own, folded)?;
                     self.open(&tail, single, installed, spreading, own, folded)?;
                     return Ok(Progress::More);
@@ -7275,7 +7456,8 @@ impl Sink for Aggregate<'_> {
     /// extra copying is small in absolute terms: an aggregate that reaches this line has fewer than
     /// [`PARTITION_FROM`] groups in total, so there is not much in any of the tables to carry.
     fn combine(&self, local: Partitioned) -> Result<()> {
-        if self.shared_sum_exchange().is_some() {
+        if let Some(exchange) = self.shared_sum_exchange() {
+            exchange.combine(local.shared_sum)?;
             self.built.lock().map_err(poisoned)?.instances += 1;
             return Ok(());
         }
@@ -7284,6 +7466,7 @@ impl Sink for Aggregate<'_> {
             counted,
             ranged,
             grouped_distinct,
+            wide_distinct,
             encoded,
             mut encoded_records,
             encoded_memory,
@@ -7352,6 +7535,16 @@ impl Sink for Aggregate<'_> {
                 .and_then(Option::as_ref)
                 .expect("a grouped distinct exchange exists after its sink buffered a chunk");
             state.combine(grouped_distinct)?;
+            self.built.lock().map_err(poisoned)?.instances += 1;
+            return Ok(());
+        }
+        if wide_distinct.used() {
+            let state = self
+                .wide_distinct
+                .get()
+                .and_then(Option::as_ref)
+                .expect("a wide distinct exchange exists after its sink buffered a chunk");
+            state.combine(wide_distinct)?;
             self.built.lock().map_err(poisoned)?.instances += 1;
             return Ok(());
         }
@@ -7539,6 +7732,10 @@ impl Sink for Aggregate<'_> {
             )?;
             return self.out.fill(chunks);
         }
+        if let Some(Some(wide)) = self.wide_distinct.get() {
+            let chunks = wide.finish(threads, &self.memory)?;
+            return self.out.fill(chunks);
+        }
         if let Some(Some(encoded)) = self.encoded_count.get() {
             return match encoded {
                 EncodedExchange::Two(encoded) => {
@@ -7678,8 +7875,28 @@ impl Sink for Aggregate<'_> {
             built.chunks.append(&mut chunks);
             built.held.push(held);
         }
-        let chunks = std::mem::take(&mut built.chunks);
+        let mut chunks = std::mem::take(&mut built.chunks);
         drop(built);
+        chunks.retain(|chunk| !chunk.is_empty());
+        // Coalesce many tiny chunks (e.g. from selective HAVING under run-based closing) so
+        // downstream single-threaded Filter/Project pipelines do not walk thousands of 1-row chunks.
+        let total_rows: usize = chunks.iter().map(Chunk::len).sum();
+        if chunks.len() > 16 && total_rows > 0 && total_rows <= 65_536 {
+            let types = chunks[0].types();
+            let laid = crate::join::side::laid_out(&types, &chunks, false, threads)?;
+            let mut coalesced = Vec::with_capacity(total_rows.div_ceil(VECTOR_SIZE));
+            let mut offset = 0;
+            while offset < total_rows {
+                let len = (total_rows - offset).min(VECTOR_SIZE);
+                let cols = laid
+                    .iter()
+                    .map(|col| col.slice(offset, len))
+                    .collect::<Result<Vec<_>>>()?;
+                coalesced.push(Chunk::with_rows(cols, len)?);
+                offset += len;
+            }
+            chunks = coalesced;
+        }
         self.out.fill(chunks)
     }
 }

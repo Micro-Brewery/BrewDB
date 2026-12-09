@@ -212,6 +212,200 @@ pub(crate) fn within_words(
     kept
 }
 
+/// Bit `i` of `words[block]` is set when code `i` of the 64 packed codes in `block` plus `shift`,
+/// clamped to `range`, is a set bit of `bits`, and returns how many bits are set across `words`.
+///
+/// Combines [`within_words`]'s 8-lane packed code extraction (`LANES[width]`) with
+/// [`retain_set`]'s `_mm256_i32gather_epi32` bitmap lookup. When `fresh` is false, empty words and
+/// empty 8-row groups are skipped without issuing gathers.
+///
+/// Caller guarantees:
+/// - `(1..=LANE_WIDTH_MAX).contains(&width)`
+/// - `bytes.len() >= last * 8 * width + readable(width)`
+/// - `range < 1 << 31 && (range as usize) < bits.len() * 64`
+/// - bit `range` in `bits` is `0` (so clamped out-of-range offsets test false)
+/// - `shift.unsigned_abs() < 1 << 30`
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+#[allow(unsafe_code)]
+pub(crate) fn in_bitmap_words(
+    bytes: &[u8],
+    width: usize,
+    bits: &[u64],
+    shift: i32,
+    range: u32,
+    words: &mut [u64],
+    fresh: bool,
+) -> usize {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm256_add_epi32, _mm256_and_si256, _mm256_castsi256_ps,
+        _mm256_i32gather_epi32, _mm256_loadu_si256, _mm256_min_epu32, _mm256_movemask_ps,
+        _mm256_set_m128i, _mm256_set1_epi32, _mm256_shuffle_epi8, _mm256_sllv_epi32,
+        _mm256_srli_epi32, _mm256_srlv_epi32, _mm256_sub_epi32,
+    };
+    assert!((1..=LANE_WIDTH_MAX).contains(&width));
+    let Some(last) = words.len().checked_sub(1) else { return 0 };
+    assert!(bytes.len() >= last * 8 * width + readable(width));
+    assert!(range < 1 << 31 && (range as usize) < bits.len() * 64);
+    assert!(shift.unsigned_abs() < 1 << 30);
+    let (shuffle, shifts) = &LANES[width];
+    let half = 4 * width / 8;
+    let mut kept = 0;
+    // SAFETY: the build enables AVX2, which the `cfg` on this function checks. Block `b` starts at
+    // `8 * b * width`, and group `g` reads 16 bytes at `g * width` and `g * width + half`, staying
+    // inside `bytes` per the `readable(width)` assert above. Each gathered 32-bit word index is
+    // `offset >> 5 <= range / 32 < bits.len() * 2`, staying inside `bits`.
+    #[expect(clippy::cast_possible_wrap, reason = "every lane is under 2^31")]
+    unsafe {
+        let shuffle = _mm256_loadu_si256(shuffle.as_ptr().cast());
+        let shifts = _mm256_loadu_si256(shifts.as_ptr().cast());
+        let mask = _mm256_set1_epi32(((1_u32 << width) - 1) as i32);
+        let shift_v = _mm256_set1_epi32(shift);
+        let range_v = _mm256_set1_epi32(range as i32);
+        let last_bit = _mm256_set1_epi32(31);
+        let bit_words = bits.as_ptr().cast::<i32>();
+        for (block, word) in words.iter_mut().enumerate() {
+            let live = *word;
+            if !fresh && live == 0 {
+                continue;
+            }
+            let at = bytes.as_ptr().add(8 * block * width);
+            let mut found = 0_u64;
+            for group in 0..8 {
+                if !fresh && ((live >> (group * 8)) & 0xFF) == 0 {
+                    continue;
+                }
+                let first = at.add(group * width);
+                let lanes = _mm256_set_m128i(
+                    _mm_loadu_si128(first.add(half).cast()),
+                    _mm_loadu_si128(first.cast()),
+                );
+                let codes = _mm256_and_si256(
+                    _mm256_srlv_epi32(_mm256_shuffle_epi8(lanes, shuffle), shifts),
+                    mask,
+                );
+                let offset = _mm256_min_epu32(_mm256_add_epi32(codes, shift_v), range_v);
+                let w = _mm256_i32gather_epi32::<4>(bit_words, _mm256_srli_epi32::<5>(offset));
+                let held = _mm256_sllv_epi32(
+                    w,
+                    _mm256_sub_epi32(last_bit, _mm256_and_si256(offset, last_bit)),
+                );
+                #[expect(clippy::cast_sign_loss, reason = "eight bits of a movemask")]
+                let hit = _mm256_movemask_ps(_mm256_castsi256_ps(held)) as u64;
+                found |= hit << (group * 8);
+            }
+            *word = if fresh { found } else { live & found };
+            kept += word.count_ones() as usize;
+        }
+    }
+    kept
+}
+
+/// Tests `64 * words.len()` flat `i64` keys against a dense bitmap `bits`: bit `i` of `words[b]`
+/// is set when `0 <= values[64*b + i] - base < range` and that bit is set in `bits`.
+///
+/// Uses branchless AVX2 8-wide gathers when available (`range < 2^31`, sentinel bit `range` == 0),
+/// falling back to a scalar loop otherwise. Returns the total count of set bits across `words`.
+///
+/// # Panics
+///
+/// Panics if `values.len() < words.len().saturating_mul(64)`.
+#[must_use]
+pub fn in_bitmap_i64(
+    values: &[i64],
+    base: i64,
+    bits: &[u64],
+    range: u64,
+    words: &mut [u64],
+) -> usize {
+    assert!(values.len() >= words.len().saturating_mul(64));
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        if let Ok(top) = u32::try_from(range)
+            && top < 1 << 31
+            && (top as usize) < bits.len() * 64
+            && (bits[(top as usize) / 64] >> ((top as usize) % 64)) & 1 == 0
+        {
+            return in_bitmap_i64_avx2(values, base, bits, top, words);
+        }
+    }
+    let mut kept = 0usize;
+    for (block, slot) in words.iter_mut().enumerate() {
+        let mut out = 0_u64;
+        let slice = &values[block * 64..block * 64 + 64];
+        for (bit, &key) in slice.iter().enumerate() {
+            let off = key.wrapping_sub(base) as u64;
+            if off < range && (bits[(off >> 6) as usize] >> (off & 63)) & 1 == 1 {
+                out |= 1_u64 << bit;
+            }
+        }
+        *slot = out;
+        kept += out.count_ones() as usize;
+    }
+    kept
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+#[allow(unsafe_code)]
+fn in_bitmap_i64_avx2(
+    values: &[i64],
+    base: i64,
+    bits: &[u64],
+    range: u32,
+    words: &mut [u64],
+) -> usize {
+    use std::arch::x86_64::{
+        _mm256_and_si256, _mm256_blendv_epi8, _mm256_castps_si256, _mm256_castsi256_ps,
+        _mm256_cmpeq_epi32, _mm256_i32gather_epi32, _mm256_loadu_si256, _mm256_min_epu32,
+        _mm256_movemask_ps, _mm256_permute4x64_epi64, _mm256_set1_epi32, _mm256_set1_epi64x,
+        _mm256_setzero_si256, _mm256_shuffle_ps, _mm256_sllv_epi32, _mm256_srli_epi32,
+        _mm256_sub_epi32, _mm256_sub_epi64,
+    };
+    let mut kept = 0usize;
+    // SAFETY: AVX2 is checked by `cfg`. Caller verified `values.len() >= words.len() * 64` and
+    // `(range as usize) < bits.len() * 64` with `range < 1 << 31` and bit `range` == 0.
+    // Every `offset` lane is clamped to `<= range` (both low 32 bits and any nonzero high 32 bits
+    // are replaced with `range`), so `offset >> 5 <= range / 32 < bits.len() * 2`.
+    #[expect(clippy::cast_possible_wrap, reason = "range < 2^31")]
+    unsafe {
+        let base_v = _mm256_set1_epi64x(base);
+        let range_v = _mm256_set1_epi32(range as i32);
+        let zero = _mm256_setzero_si256();
+        let last_bit = _mm256_set1_epi32(31);
+        let bit_words = bits.as_ptr().cast::<i32>();
+        let ptr = values.as_ptr();
+        for (block, slot) in words.iter_mut().enumerate() {
+            let base_ptr = ptr.add(block * 64);
+            let mut found = 0_u64;
+            for group in 0..8 {
+                let p = base_ptr.add(group * 8);
+                let d0 = _mm256_sub_epi64(_mm256_loadu_si256(p.cast()), base_v);
+                let d1 = _mm256_sub_epi64(_mm256_loadu_si256(p.add(4).cast()), base_v);
+                let d0_ps = _mm256_castsi256_ps(d0);
+                let d1_ps = _mm256_castsi256_ps(d1);
+                let lo_mix = _mm256_castps_si256(_mm256_shuffle_ps::<0b10_00_10_00>(d0_ps, d1_ps));
+                let hi_mix = _mm256_castps_si256(_mm256_shuffle_ps::<0b11_01_11_01>(d0_ps, d1_ps));
+                let lo_clamped = _mm256_min_epu32(lo_mix, range_v);
+                let hi_zero = _mm256_cmpeq_epi32(hi_mix, zero);
+                let off_mix = _mm256_blendv_epi8(range_v, lo_clamped, hi_zero);
+                let offset = _mm256_permute4x64_epi64::<0b11_01_10_00>(off_mix);
+                let w = _mm256_i32gather_epi32::<4>(bit_words, _mm256_srli_epi32::<5>(offset));
+                let held = _mm256_sllv_epi32(
+                    w,
+                    _mm256_sub_epi32(last_bit, _mm256_and_si256(offset, last_bit)),
+                );
+                #[expect(clippy::cast_sign_loss, reason = "eight bits of a movemask")]
+                let hit = _mm256_movemask_ps(_mm256_castsi256_ps(held)) as u64;
+                found |= hit << (group * 8);
+            }
+            *slot = found;
+            kept += found.count_ones() as usize;
+        }
+    }
+    kept
+}
+
 /// [`within_words`] for codes of a byte or of two, which are compared where they lie.
 ///
 /// Every other width has its codes shuffled, shifted and masked into lanes before the compare, and
@@ -1230,6 +1424,100 @@ mod tests {
     fn the_narrow_widths_are_the_ones_whose_codes_fit_two_bytes() {
         let widths: Vec<usize> = (0..=LANE_WIDTH_MAX).filter(|&width| narrow(width)).collect();
         assert_eq!(widths, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16]);
+    }
+
+    #[test]
+    fn in_bitmap_i64_agrees_with_scalar_including_extremes_and_high_bit_wraps() {
+        let range = 250_u64;
+        let mut bitmap = vec![0_u64; (range as usize) / 64 + 1];
+        for i in 0..range {
+            if (i * 29 + 7) % 3 == 0 {
+                bitmap[(i as usize) / 64] |= 1_u64 << (i % 64);
+            }
+        }
+        bitmap[(range as usize) / 64] &= !(1_u64 << (range % 64));
+
+        for base in [0_i64, 1, -100, 1_000_000_000_000] {
+            let mut values = Vec::with_capacity(192);
+            for i in 0..192_i64 {
+                let v = match i % 11 {
+                    0 => i64::MIN,
+                    1 => i64::MAX,
+                    2 => base.wrapping_sub(1),
+                    3 => base.wrapping_add(range as i64),
+                    // High 32 bits nonzero while low 32 bits fall inside [0, range)!
+                    4 => base.wrapping_add((1_i64 << 32) + (i % range as i64)),
+                    5 => base.wrapping_sub(1_i64 << 32),
+                    _ => base.wrapping_add((i * 13) % (range as i64 + 20)),
+                };
+                values.push(v);
+            }
+            let mut expected = [0_u64; 3];
+            for (i, &key) in values.iter().enumerate() {
+                let off = key.wrapping_sub(base) as u64;
+                if off < range && (bitmap[(off >> 6) as usize] >> (off & 63)) & 1 == 1 {
+                    expected[i / 64] |= 1_u64 << (i % 64);
+                }
+            }
+            let mut got = [0_u64; 3];
+            let kept = in_bitmap_i64(&values, base, &bitmap, range, &mut got);
+            assert_eq!(got, expected, "base={base}");
+            assert_eq!(kept, expected.iter().map(|w| w.count_ones() as usize).sum::<usize>());
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[test]
+    fn in_bitmap_words_agrees_with_scalar_across_widths_and_shifts() {
+        let range = 200_u32;
+        let mut bitmap = vec![0_u64; (range as usize) / 64 + 1];
+        for i in 0..range {
+            if (i.wrapping_mul(37) ^ (i >> 2)) % 5 == 0 {
+                bitmap[(i as usize) / 64] |= 1_u64 << (i % 64);
+            }
+        }
+        // Sentinel bit at `range` must be 0.
+        bitmap[(range as usize) / 64] &= !(1_u64 << (range % 64));
+
+        for width in 1..=LANE_WIDTH_MAX {
+            let top = (1_u64 << width) - 1;
+            let nblocks = 3;
+            let codes: Vec<u64> =
+                (0..(64 * nblocks) as u64).map(|i| (i * 2_654_435_761) & top).collect();
+            let mut bytes = vec![0_u8; (nblocks - 1) * 8 * width + readable(width)];
+            for (i, &code) in codes.iter().enumerate() {
+                for b in 0..width {
+                    let bit = i * width + b;
+                    bytes[bit / 8] |= u8::from(code >> b & 1 == 1) << (bit % 8);
+                }
+            }
+            for shift in [-50_i32, 0, 17] {
+                let mut expected = [0_u64; 3];
+                for (i, &code) in codes.iter().enumerate() {
+                    let off = code.wrapping_add(shift as i64 as u64);
+                    if off < u64::from(range)
+                        && (bitmap[(off as usize) / 64] >> (off % 64)) & 1 == 1
+                    {
+                        expected[i / 64] |= 1_u64 << (i % 64);
+                    }
+                }
+                let mut got = [0_u64; 3];
+                let kept = in_bitmap_words(&bytes, width, &bitmap, shift, range, &mut got, true);
+                assert_eq!(got, expected, "fresh width={width} shift={shift}");
+                assert_eq!(
+                    kept,
+                    expected.iter().map(|w| w.count_ones() as usize).sum::<usize>()
+                );
+
+                let masks = [u64::MAX, 0, 0x00FF_0F0F_5555_00AA];
+                let mut narrowed = masks;
+                let kept_n =
+                    in_bitmap_words(&bytes, width, &bitmap, shift, range, &mut narrowed, false);
+                let exp_n = [expected[0] & masks[0], expected[1] & masks[1], expected[2] & masks[2]];
+                assert_eq!(narrowed, exp_n, "narrow width={width} shift={shift}");
+                assert_eq!(kept_n, exp_n.iter().map(|w| w.count_ones() as usize).sum::<usize>());
+            }
+        }
     }
 
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
