@@ -26,7 +26,6 @@ pub mod eliminate;
 pub mod empty;
 pub mod estimate;
 pub mod exists;
-pub mod explain;
 pub mod extremes;
 pub mod factor;
 pub mod filter;

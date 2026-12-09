@@ -1,9 +1,9 @@
 //! `duckdb_keywords()`, every word the grammar knows and which class each one is in.
 //!
-//! The rows come out of `brew_parser::KEYWORDS`, which is generated from the vendored grammar by
-//! `cargo xtask gen-grammar` and checked against it in the gate. So this table is correct by
-//! construction rather than by somebody having transcribed a list: the day the pin moves and upstream
-//! adds a word, the generated table gains it and so does this.
+//! The rows come out of `brew_common::generated::keywords::KEYWORDS`, which is generated from the
+//! vendored grammar by `cargo xtask gen-grammar` and checked against it in the gate. So this table
+//! is correct by construction rather than by somebody having transcribed a list: the day the pin
+//! moves and upstream adds a word, the generated table gains it and so does this.
 //!
 //! Two things about the shape are not obvious and both were measured against the pinned binary. A
 //! word can be in two categories at once and six of them are, which is why 499 words produce 505
@@ -19,24 +19,19 @@
 //! corpus that reads this table is a `statement ok` that does not look at the rows, and a
 //! sqllogictest record that cares about order says so.
 
-use brew_common::Result;
-use brew_functions::{keyword_categories, keyword_fields};
 use brew_common::generated::keywords::KEYWORDS;
-use brew_logical_planner::{Plan, Slice};
+use brew_common::{Field, Result, Value};
+use brew_functions::{keyword_categories, keyword_fields};
 
-use crate::system::metadata::{Metadata, text};
+use crate::text;
 
-/// Every keyword and its category, in the columns the plan asked for.
-///
-/// # Errors
-///
-/// If the plan asks for a column this table does not have.
-pub(crate) fn keywords(plan: &Plan, index: u32, columns: Slice) -> Result<Metadata> {
+/// Every keyword and its category.
+pub(crate) fn keywords() -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut rows = Vec::with_capacity(KEYWORDS.len());
     for (word, classes) in KEYWORDS {
         for category in keyword_categories(classes) {
             rows.push(vec![text(word), text(category)]);
         }
     }
-    Metadata::new("duckdb_keywords", &keyword_fields(), &rows, plan, index, columns)
+    Ok((keyword_fields(), rows))
 }

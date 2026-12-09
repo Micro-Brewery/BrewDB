@@ -38,7 +38,7 @@
 use std::sync::Mutex;
 
 use brew_common::{Error, Memory, Reservation, Result, Session};
-use brew_pipeline::legacy::Sink;
+use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_functions::common::percentage;
 use brew_vector::{Chunk, Selection};

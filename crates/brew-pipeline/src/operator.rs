@@ -1,6 +1,9 @@
-//! Temporary typed protocols for operator families not yet migrated to physical state.
+//! Typed push-operator protocols for pipeline execution: [`Stream`] for in-place chunk
+//! transformation and [`Sink`] for per-instance accumulation, merging, and finalization.
 //!
-//! R20B-R20E remove these adapters as the corresponding physical families gain explicit state.
+//! Concrete physical operators implement these strongly typed traits with their own worker-local
+//! state (`Local`), which the pipeline runtime erases into [`crate::GlobalOperatorState`] and
+//! [`crate::GlobalSinkState`] automatically.
 use crate::{Lease, Morsel, Progress};
 use brew_common::Result;
 use brew_vector::Chunk;
@@ -157,7 +160,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
 
     /// Whether more than one instance of this operator may run at once.
     ///
-    /// A sink that says yes is promising two things. That [`crate::legacy::Sink::combine`] puts two instances
+    /// A sink that says yes is promising two things. That [`crate::operator::Sink::combine`] puts two instances
     /// together into the same state one instance would have reached, which is what the method is
     /// for. And that the order of what it finally produces does not depend on which instance got
     /// which morsel, either because it decides the order itself or because nothing downstream can
@@ -171,7 +174,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
         true
     }
 
-    /// How many threads this sink could use in [`crate::legacy::Sink::finalize`], given the chance.
+    /// How many threads this sink could use in [`crate::operator::Sink::finalize`], given the chance.
     ///
     /// A pipeline used to borrow as many threads as its source had morsels, and finishing the sink
     /// happens after every one of those has joined, on the same borrowed threads. So a scan that
@@ -204,7 +207,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
         0
     }
 
-    /// How much more than an ordinary operator this one spends on a row. See [`crate::legacy::Stream::weight`].
+    /// How much more than an ordinary operator this one spends on a row. See [`crate::operator::Stream::weight`].
     ///
     /// This is the end of a pipeline and is usually the expensive part of it, so it is the answer
     /// that matters most. A hash aggregate hashes a row's key, probes a table with it and compares
@@ -216,7 +219,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
 
     /// Do whatever this operator needs doing once, before any instance of it runs.
     ///
-    /// The same hook as [`crate::legacy::Stream::prepare`] and it is there for the same reason. A join that
+    /// The same hook as [`crate::operator::Stream::prepare`] and it is there for the same reason. A join that
     /// gathered the side it produces ends its pipeline rather than sitting in the middle of one,
     /// so it is a sink, and its table is still shared by every instance and still wants building
     /// on the whole lease rather than by whichever instance asked for it first.
@@ -236,7 +239,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
     /// Told which morsel the chunks that come next were read from.
     ///
     /// Called once per morsel, by the driver, on the instance that took it, before any
-    /// [`crate::legacy::Sink::sink`] carrying rows from it. A sink that does not care where a chunk came from
+    /// [`crate::operator::Sink::sink`] carrying rows from it. A sink that does not care where a chunk came from
     /// ignores this, which is the default and is every sink in the tree but one.
     ///
     /// The one that cares is the root. A parallel driver hands morsels out to whichever thread is
@@ -258,7 +261,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
     }
 
     /// Whether this sink can want no more rows before its input runs out. See
-    /// [`crate::legacy::Stream::stops_early`], which is the same question.
+    /// [`crate::operator::Stream::stops_early`], which is the same question.
     fn stops_early(&self) -> bool {
         false
     }
@@ -286,7 +289,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
     /// Take one chunk into the local state.
     ///
     /// [`Progress::Done`] means no more input is wanted, with the same meaning as on
-    /// [`crate::legacy::Stream::push`].
+    /// [`crate::operator::Stream::push`].
     ///
     /// # Errors
     ///
@@ -294,7 +297,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
     /// and never an abort.
     fn sink(&self, chunk: &Chunk, local: &mut Self::Local) -> Result<Progress>;
 
-    /// [`crate::legacy::Sink::sink`], for a chunk nothing will read again once the sink has it.
+    /// [`crate::operator::Sink::sink`], for a chunk nothing will read again once the sink has it.
     ///
     /// A sink that keeps the chunks it is given can take this one with `std::mem::take` rather than
     /// copying it. The driver calls this rather than `sink` when no operator above has more output
@@ -304,7 +307,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
     ///
     /// # Errors
     ///
-    /// As for [`crate::legacy::Sink::sink`].
+    /// As for [`crate::operator::Sink::sink`].
     fn sink_taking(&self, chunk: &mut Chunk, local: &mut Self::Local) -> Result<Progress> {
         self.sink(chunk, local)
     }
@@ -321,7 +324,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
     /// Whatever merging reports.
     fn combine(&self, local: Self::Local) -> Result<()>;
 
-    /// Called once, after every [`crate::legacy::Sink::combine`].
+    /// Called once, after every [`crate::operator::Sink::combine`].
     ///
     /// Produces whatever the next pipeline sources from. It is separate from that next source on
     /// purpose: a hash aggregate finalises into a structure and a separate source reads that

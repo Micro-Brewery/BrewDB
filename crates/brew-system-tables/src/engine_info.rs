@@ -1,58 +1,26 @@
 //! The tables that describe the engine itself rather than anything somebody stored in it.
 //!
-//! Six of them: `duckdb_extensions()`, `duckdb_optimizers()`, `pragma_version()`,
-//! `pragma_platform()`, `pragma_user_agent()` and `pragma_database_size()`. Every one is something a
-//! tool reads on connect to find out what it is talking to, and every one is a place where brew has
-//! to answer about itself rather than reproduce what the pin says. That is the rule this whole file
-//! is built on and the four pragmas argue it again where they are written: a client asking which
-//! engine this is deserves the answer, and compatibility means the same query gives the same answer,
-//! not that a version string is forged.
+//! Seven catalog-free tables live here: `duckdb_extensions()`, `duckdb_optimizers()`,
+//! `duckdb_dialects()`, `duckdb_grammar_extensions()`, `pragma_version()`, `pragma_platform()`,
+//! and `pragma_user_agent()`. Every one is something a tool reads on connect to find out what it
+//! is talking to, and every one is a place where brew has to answer about itself rather than
+//! reproduce what the pin says.
 //!
-//! The first two come out different ways round and it is worth saying why.
+//! `duckdb_optimizers()` reads the list passed through
+//! [`brew_storage::SystemTableContext::optimizers`] so `brew-system-tables` stays at Rank 4 with
+//! zero dependency on `brew-logical-planner`.
 //!
-//! `duckdb_optimizers()` is the whole of DuckDB's list, all forty four, because the table means "the
-//! names `SET disabled_optimizers` takes" and brew takes all forty four. `brew_logical_planner::optimizer::UPSTREAM` is
-//! already that list and already the thing the setting is checked against, so this table reads the
-//! same constant rather than a second copy of it. Accepting a name for a pass brew has not written
-//! is not a pretence: turning off a pass that does not exist is a request that has already been
-//! granted, and refusing it would fail a `SET` and end a corpus file over a pass whose absence
-//! changes no answer. `brew_logical_planner::optimizer::PASSES` is the ten that are actually written and it is not what
-//! this table returns, because a client reading this table is asking what it may name.
-//!
-//! `duckdb_extensions()` is the other way round. The names and the descriptions and the aliases are
-//! the pin's, because they are facts about the extensions rather than about the engine, and the two
-//! boolean columns are brew's own answer. `parquet` and `core_functions` are loaded and installed
-//! here, because `read_parquet` and `COPY TO` really do read and write Parquet and the function
-//! library really is there, and everything else is `NOT_INSTALLED`. That includes three the pin has
-//! statically linked. `icu` is false because there is no session time zone and no collation, which
-//! is a later box on the same milestone. `json` is false because `brew-json` is a scaffold. `shell`
-//! and `autocomplete` are false because they are the DuckDB shell's and brew's command line tool is
-//! not that shell.
-//!
-//! A row for an extension brew does not have is worth returning rather than leaving out. A tool that
-//! asks whether `spatial` is available gets false, which is the answer, where an empty table would
-//! make it guess.
-//!
-//! The empty strings are measured and are not nulls. An extension that is not installed reports an
-//! empty `install_path`, an empty `extension_version` and an empty `installed_from`, and only
-//! `signature_key_fingerprint` is null, on every row including the loaded ones.
-//!
-//! The extension rows come out in the pin's own order without anything being done about it, because
-//! the pin returns them sorted by name and the list is written sorted. The optimizer rows do not:
-//! the pin returns them in the order its pipeline runs the passes in and brew returns them sorted,
-//! which is the same divergence `crate::system::keywords` has and it is left for the same reason. The order
-//! a list happens to be built in is not a fact about the language, and a sqllogictest record that
-//! cares about order says so.
+//! `duckdb_extensions()` keeps the pin's extension names, descriptions, and aliases, while the two
+//! boolean columns report brew's own state (`core_functions` and `parquet` are loaded and
+//! installed; everything else is `NOT_INSTALLED`).
 
-use brew_common::{LogicalType, Result, Value};
+use brew_common::{Field, LogicalType, Result, Value};
 use brew_functions::{
     dialect_fields, extension_fields, grammar_extension_fields, optimizer_fields, platform_fields,
     user_agent_fields, version_fields,
 };
-use brew_logical_planner::optimizer::UPSTREAM;
-use brew_logical_planner::{Plan, Slice};
 
-use crate::system::metadata::{Metadata, text};
+use crate::text;
 
 /// What a built in extension reports as its `install_path`, which is the pin's spelling.
 const BUILT_IN: &str = "(BUILT-IN)";
@@ -121,12 +89,8 @@ const EXTENSIONS: &[(&str, bool, &[&str], &str)] = &[
     ("vss", false, &[], "Adds indexing support to accelerate Vector Similarity Search"),
 ];
 
-/// Every extension and whether this engine has it, in the columns the plan asked for.
-///
-/// # Errors
-///
-/// If the plan asks for a column this table does not have.
-pub(crate) fn extensions(plan: &Plan, index: u32, columns: Slice) -> Result<Metadata> {
+/// Every extension and whether this engine has it.
+pub(crate) fn extensions() -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut rows = Vec::with_capacity(EXTENSIONS.len());
     for (name, held, aliases, description) in EXTENSIONS {
         let version = if *held { env!("CARGO_PKG_VERSION") } else { "" };
@@ -146,72 +110,40 @@ pub(crate) fn extensions(plan: &Plan, index: u32, columns: Slice) -> Result<Meta
             Value::Null,
         ]);
     }
-    Metadata::new("duckdb_extensions", &extension_fields(), &rows, plan, index, columns)
+    Ok((extension_fields(), rows))
 }
 
-/// Every name `SET disabled_optimizers` takes, in the columns the plan asked for.
-///
-/// # Errors
-///
-/// If the plan asks for a column this table does not have.
-pub(crate) fn optimizers(plan: &Plan, index: u32, columns: Slice) -> Result<Metadata> {
-    let rows: Vec<Vec<Value>> = UPSTREAM.iter().map(|name| vec![text(name)]).collect();
-    Metadata::new("duckdb_optimizers", &optimizer_fields(), &rows, plan, index, columns)
+/// Every name `SET disabled_optimizers` takes, supplied via [`brew_storage::SystemTableContext`].
+pub(crate) fn optimizers(names: &[&str]) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
+    let rows: Vec<Vec<Value>> = names.iter().map(|name| vec![text(name)]).collect();
+    Ok((optimizer_fields(), rows))
 }
 
 /// Every installed SQL parser dialect, matching `brew_parser::dialect::DIALECTS`.
-pub(crate) fn dialects(plan: &Plan, index: u32, columns: Slice) -> Result<Metadata> {
-    let rows: Vec<Vec<Value>> = [vec![text("duckdb")]].into_iter().collect();
-    Metadata::new("duckdb_dialects", &dialect_fields(), &rows, plan, index, columns)
+pub(crate) fn dialects() -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
+    let rows = vec![vec![text("duckdb")]];
+    Ok((dialect_fields(), rows))
 }
 
 /// Every installed grammar extension. This build has none, which is also the pin's default answer.
-pub(crate) fn grammar_extensions(plan: &Plan, index: u32, columns: Slice) -> Result<Metadata> {
-    Metadata::new(
-        "duckdb_grammar_extensions",
-        &grammar_extension_fields(),
-        &[],
-        plan,
-        index,
-        columns,
-    )
+pub(crate) fn grammar_extensions() -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
+    Ok((grammar_extension_fields(), Vec::new()))
 }
 
 /// What this build calls itself, which is the crate version with the `v` the pin writes.
-///
-/// brew answers about brew here and does not report a DuckDB version, and that is a decision rather
-/// than an oversight. A client reading `library_version` is asking which engine it is talking to so
-/// it can decide what to send, and an engine that answers with somebody else's version number has
-/// made that decision impossible to get right for everybody who asks. The compatibility this project
-/// is after is that the same query gives the same answer, not that a fingerprint is forged.
 fn library_version() -> String {
     format!("v{}", env!("CARGO_PKG_VERSION"))
 }
 
 /// The revision this build was made from, or nothing when the build was not told.
-///
-/// The pin always has one because DuckDB's build system puts the git hash in. brew has no build
-/// script anywhere and is not getting one for this, so the value is read out of the environment at
-/// compile time and is empty in an ordinary `cargo build`. An empty string is the honest answer to
-/// "which commit is this" from a build that was never told, and it is better than a made up one,
-/// because a made up revision is worse than no revision to anybody trying to reproduce a bug.
 fn source_id() -> &'static str {
     option_env!("BREW_SOURCE_ID").unwrap_or("")
 }
 
 /// The name of this release, which is `Development Version` and will be for a while.
-///
-/// DuckDB names its releases after birds and calls a build between releases a development version.
-/// brew is pre 1.0 and every build of it is a development version, so the pin's own words for that
-/// state are the true ones here as well.
 const CODENAME: &str = "Development Version";
 
 /// The operating system and processor this build was made for, in DuckDB's spelling.
-///
-/// The spelling matters because it is what an extension is published under, so `osx` rather than
-/// `macos` and `amd64` rather than `x86_64` are not a preference, they are the names in the paths.
-/// A target neither list knows is written out as Rust spells it, because a wrong guess at a name
-/// somebody downloads from is worse than an unfamiliar one.
 fn platform_name() -> String {
     let os = match std::env::consts::OS {
         "macos" => "osx",
@@ -225,39 +157,27 @@ fn platform_name() -> String {
     format!("{os}_{arch}")
 }
 
-/// The version of the engine answering, in the columns the plan asked for.
-///
-/// # Errors
-///
-/// If the plan asks for a column this table does not have.
-pub(crate) fn version(plan: &Plan, index: u32, columns: Slice) -> Result<Metadata> {
+/// The version of the engine answering.
+pub(crate) fn version() -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let rows = vec![vec![text(&library_version()), text(source_id()), text(CODENAME)]];
-    Metadata::new("pragma_version", &version_fields(), &rows, plan, index, columns)
+    Ok((version_fields(), rows))
 }
 
-/// The platform this build was made for, in the columns the plan asked for.
-///
-/// # Errors
-///
-/// If the plan asks for a column this table does not have.
-pub(crate) fn platform(plan: &Plan, index: u32, columns: Slice) -> Result<Metadata> {
+/// The platform this build was made for.
+pub(crate) fn platform() -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let rows = vec![vec![text(&platform_name())]];
-    Metadata::new("pragma_platform", &platform_fields(), &rows, plan, index, columns)
+    Ok((platform_fields(), rows))
 }
 
-/// The line a client sends to say who it is, in the columns the plan asked for.
+/// The line a client sends to say who it is.
 ///
 /// The pin writes `duckdb/<version>(<platform>) cli` from its shell, where the last word is the
 /// client naming itself. brew has no way for a client to name itself yet, so the line stops after
 /// the platform, and the day there is one it goes on the end in the same place.
-///
-/// # Errors
-///
-/// If the plan asks for a column this table does not have.
-pub(crate) fn user_agent(plan: &Plan, index: u32, columns: Slice) -> Result<Metadata> {
+pub(crate) fn user_agent() -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let written = format!("brew/{}({})", library_version(), platform_name());
     let rows = vec![vec![text(&written)]];
-    Metadata::new("pragma_user_agent", &user_agent_fields(), &rows, plan, index, columns)
+    Ok((user_agent_fields(), rows))
 }
 
 #[cfg(test)]

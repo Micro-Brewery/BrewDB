@@ -38,8 +38,7 @@ use brew_vector::Chunk;
 use crate::Lease;
 use crate::Morsel;
 use crate::Progress;
-use crate::legacy::{Sink, Stream};
-use crate::{GlobalOperatorState, GlobalSourceState, OperatorState};
+use crate::{GlobalOperatorState, GlobalSourceState, OperatorState, Sink, Stream};
 
 /// One operator with a clock and a set of counters around it.
 #[derive(Debug)]

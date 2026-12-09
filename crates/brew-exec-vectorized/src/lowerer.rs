@@ -44,7 +44,7 @@ pub trait VectorizedOperatorLowerer: Debug + Send + Sync {
     fn try_lower(&self, operator: &dyn PhysicalOperator) -> Result<Option<LoweredStage>>;
 }
 
-/// Built-in lowerer translating [`TableScan`] backed by a [`DataSource`] directly into [`DataSourceAdapter`].
+/// Built-in lowerer translating [`TableScan`] backed by a [`brew_storage::datasource::DataSource`] directly into [`DataSourceAdapter`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ScanLowerer;
 

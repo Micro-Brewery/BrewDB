@@ -19,7 +19,7 @@
 
 use brew_common::{Cancel, Error, LogicalType, Result, Session, SessionTimeZone, Value};
 use brew_pipeline::Progress;
-use brew_pipeline::legacy::Stream;
+use brew_pipeline::Stream;
 use brew_functions::{TableFunction, series_length};
 use brew_functions::kernels::Stepping;
 use brew_logical_planner::{ExprRef, Plan, Slice};

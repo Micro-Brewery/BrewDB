@@ -60,7 +60,7 @@ use std::sync::{Arc, Mutex};
 
 use brew_storage::Parent;
 use brew_common::{Cancel, Error, LogicalType, Memory, Reservation, Result, Session, Value};
-use brew_pipeline::legacy::Stream;
+use brew_pipeline::Stream;
 use brew_pipeline::{Compaction, Gauge, narrow};
 use brew_pipeline::{Lease, Progress};
 use brew_storage::graph_model::{Link, NO_PARENT, Rid};
@@ -527,7 +527,7 @@ mod tests {
 
     use brew_storage::{Parent, Rows};
     use brew_common::{Cancel, Field, LogicalType, Memory, Session, Value};
-    use brew_pipeline::legacy::Stream;
+    use brew_pipeline::Stream;
     use brew_storage::graph_model::{Link, NO_PARENT};
     use brew_logical_planner::{ColumnBinding, ColumnExpr, CompareExpr, CompareOp, JoinKind, Plan};
     use brew_common::seam::Settings;

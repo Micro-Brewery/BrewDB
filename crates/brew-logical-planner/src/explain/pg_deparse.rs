@@ -184,7 +184,7 @@ impl Names {
                                     plan.string(name).to_owned(),
                                     column_names(columns),
                                 );
-                                for child in super::inputs(plan, definition) {
+                                for child in super::pg::inputs(plan, definition) {
                                     self.walk(plan, child, used);
                                 }
                             }
@@ -196,7 +196,7 @@ impl Names {
             } else {
                 {
                     {
-                        for child in super::inputs(plan, at) {
+                        for child in super::pg::inputs(plan, at) {
                             self.walk(plan, child, used);
                         }
                     }
@@ -257,7 +257,8 @@ impl Names {
                 matched_relation.downcast_ref::<logical::SetOp>().copied()
             {
                 {
-                    let renamed = super::outputs(plan, left).into_iter().map(|(b, _)| b).collect();
+                    let renamed =
+                        super::pg::outputs(plan, left).into_iter().map(|(b, _)| b).collect();
                     self.sources.insert(index, Source::Renamed(renamed));
                 }
             } else {

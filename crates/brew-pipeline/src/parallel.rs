@@ -9,7 +9,7 @@
 //! Three things, and all three were decided at F0 rather than here. A source is one object that
 //! every instance calls, so handing out work is an atomic on a counter and not a queue somebody has
 //! to own. A stream and a sink take `&self` with their mutable state passed in, so N instances are
-//! N local states and one operator. And [`Sink::combine`](crate::legacy::Sink::combine) takes that state by
+//! N local states and one operator. And [`Sink::combine`](crate::Sink::combine) takes that state by
 //! value, so putting one instance's work into the global state consumes it and cannot happen twice.
 //!
 //! # What is not here yet
@@ -248,7 +248,7 @@ fn keep(failure: &Mutex<Option<Error>>, ran: Result<()>) {
 /// built lets an operator put two instances together while a third pair is being put together
 /// beside it, and the aggregate does exactly that.
 ///
-/// It is safe for the same reason [`Sink::combine`](crate::legacy::Sink::combine) taking its state by value
+/// It is safe for the same reason [`Sink::combine`](crate::Sink::combine) taking its state by value
 /// is safe. A local state belongs to one instance and nothing else reads it, so combining one while
 /// another is still being filled touches nothing the other thread can see. What the combines share
 /// is the operator's own global state, and an operator that said it would run as more than one

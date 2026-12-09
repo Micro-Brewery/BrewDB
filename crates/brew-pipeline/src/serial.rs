@@ -117,7 +117,7 @@ pub(crate) fn instance(
 ///
 /// [`Progress::Done`] means somebody below wanted no more input at all, which a caller reading
 /// morsels should take as leave to stop reading them. The chunk that came with it has already been
-/// delivered, which is what [`Stream::push`](crate::legacy::Stream::push) promises.
+/// delivered, which is what [`Stream::push`](crate::Stream::push) promises.
 ///
 /// `start` is where to begin, and it is not always zero. A chunk that came out of a drain enters
 /// the pipeline below the operator that drained it rather than at the top, because the operators

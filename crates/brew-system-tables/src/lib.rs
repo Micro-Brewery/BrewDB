@@ -1,10 +1,16 @@
-//! Catalog-backed virtual system metadata tables (`duckdb_*`, `pragma_*`, `brew_links`).
+//! Virtual system metadata tables (`duckdb_*`, `pragma_*`, `brew_*`).
 #![forbid(unsafe_code)]
 
+mod device_card;
+mod engine_info;
 mod entries;
 mod functions;
+mod keywords;
 mod links;
+mod metrics;
+mod settings;
 mod storage_info;
+mod strategies;
 mod types;
 
 use brew_catalog::Catalog;
@@ -12,6 +18,7 @@ use brew_common::{Error, Field, Memory, Result, Value, human};
 use brew_functions::database_size_fields;
 use brew_storage::{SystemTableContext, SystemTableProvider, TableResolver};
 
+pub use device_card::{device_card, device_card_from_values};
 pub use links::{declared_links, known_links};
 
 /// Helper converting a string slice into a [`Value::Varchar`].
@@ -20,14 +27,53 @@ pub(crate) fn text(value: &str) -> Value {
     Value::Varchar(value.to_owned())
 }
 
-/// Evaluates a virtual system metadata table (`duckdb_*`, `pragma_*`, `brew_links`) against
-/// `catalog` and `resolver`, returning `Ok(None)` if `name` is not a recognized system table.
+/// Evaluates a catalog-free runtime/diagnostic virtual system table (`duckdb_settings`,
+/// `duckdb_keywords`, `duckdb_optimizers`, `brew_strategies`, `brew_device_card`,
+/// `brew_write_metrics`, `pragma_version`, etc.), returning `Ok(None)` if `name` is not
+/// a runtime system table.
+///
+/// # Errors
+///
+/// Returns an error if a required argument is missing or invalid (such as the directory path
+/// for `brew_device_card`), or if probing device metrics fails.
+#[expect(clippy::type_complexity, reason = "matches SystemTableProvider::query_rows")]
+pub fn query_runtime_rows(
+    name: &str,
+    arg: Option<&str>,
+    context: SystemTableContext<'_>,
+) -> Result<Option<(Vec<Field>, Vec<Vec<Value>>)>> {
+    let rows = match name {
+        "brew_device_card" => device_card::device_card_arg(arg)?,
+        "brew_strategies" => strategies::strategies(context.strategies)?,
+        "brew_write_metrics" => metrics::write_metrics()?,
+        "brew_codec_metrics" => metrics::codec_metrics()?,
+        "brew_statement_metrics" => metrics::statement_metrics()?,
+        "duckdb_keywords" => keywords::keywords()?,
+        "duckdb_settings" => settings::settings(context.session)?,
+        "duckdb_variables" => settings::variables(context.session)?,
+        "duckdb_prepared_statements" => settings::prepared_statements(context.session)?,
+        "duckdb_extensions" => engine_info::extensions()?,
+        "duckdb_optimizers" => engine_info::optimizers(context.optimizers)?,
+        "duckdb_dialects" => engine_info::dialects()?,
+        "duckdb_grammar_extensions" => engine_info::grammar_extensions()?,
+        "pragma_version" => engine_info::version()?,
+        "pragma_platform" => engine_info::platform()?,
+        "pragma_user_agent" => engine_info::user_agent()?,
+        _ => return Ok(None),
+    };
+    Ok(Some(rows))
+}
+
+/// Evaluates a virtual system metadata table (`duckdb_*`, `pragma_*`, `brew_*`) against
+/// `catalog`, `resolver`, and `context`, falling through to [`query_runtime_rows`] for
+/// catalog-free runtime/diagnostic tables, and returning `Ok(None)` if `name` is not a
+/// recognized system table.
 ///
 /// # Errors
 ///
 /// Returns an error if a required argument is missing (such as the table name for
-/// `pragma_storage_info`), if the named table cannot be resolved, or if reading stored metadata
-/// fails.
+/// `pragma_storage_info` or directory path for `brew_device_card`), if the named table cannot
+/// be resolved, or if reading stored or runtime metadata fails.
 #[expect(clippy::type_complexity, reason = "matches SystemTableProvider::query_rows")]
 pub fn query_rows<'a>(
     catalog: &Catalog,
@@ -60,7 +106,7 @@ pub fn query_rows<'a>(
         "pragma_show_tables" => entries::showtables(catalog)?,
         "pragma_show_databases" => entries::showdatabases(catalog)?,
         "pragma_show_tables_expanded" => entries::showtablesexpanded(catalog)?,
-        _ => return Ok(None),
+        _ => return query_runtime_rows(name, arg, context),
     };
     Ok(Some(rows))
 }
@@ -122,12 +168,13 @@ mod tests {
     use std::sync::Arc;
 
     use brew_catalog::{Catalog, QualifiedName, View};
+    use brew_common::seam::{Determinism, Provenance, SeamId, StrategyRow};
     use brew_common::{Error, Field, LogicalType, Memory, Result, Session, Value};
     use brew_storage::engine::TableStorage;
     use brew_storage::memory_engine::MemoryTableStorage;
     use brew_storage::{MemoryTable, SystemTableContext, SystemTableProvider, TableResolver};
 
-    use super::{SystemTables, query_rows, text};
+    use super::{SystemTables, query_rows, query_runtime_rows, text};
 
     #[derive(Debug, Default)]
     struct StubResolver {
@@ -227,7 +274,7 @@ mod tests {
         let (catalog, resolver) = test_fixture();
         let session = Session::new();
         let memory = Memory::default();
-        let context = SystemTableContext { session: &session, memory: &memory };
+        let context = SystemTableContext::new(&session, &memory);
         let resolver_ref = &resolver;
         let (fields, rows) = query_rows(&catalog, &resolver_ref, name, None, context)
             .expect("system table query succeeds")
@@ -398,7 +445,7 @@ mod tests {
         let (catalog, resolver) = test_fixture();
         let session = Session::new();
         let memory = Memory::default();
-        let context = SystemTableContext { session: &session, memory: &memory };
+        let context = SystemTableContext::new(&session, &memory);
         let resolver_ref = &resolver;
         let provider = SystemTables::new(&catalog, &resolver_ref);
 
@@ -414,5 +461,155 @@ mod tests {
             .expect("pragma_show_tables is recognized");
         assert_eq!(fields.len(), 1);
         assert_eq!(rows.len(), 3);
+
+        // Catalog-backed provider automatically falls through to runtime system tables.
+        let (ver_fields, ver_rows) = provider
+            .query_rows("pragma_version", None, context)
+            .expect("pragma_version fallthrough succeeds")
+            .expect("pragma_version is recognized");
+        assert_eq!(ver_fields.len(), 3);
+        assert_eq!(ver_rows.len(), 1);
+    }
+
+    #[test]
+    fn runtime_keywords_and_settings_and_session_tables() {
+        let mut session = Session::new();
+        session.set("threads", "4");
+        let memory = Memory::default();
+        let context = SystemTableContext::new(&session, &memory);
+
+        let (kw_fields, kw_rows) = query_runtime_rows("duckdb_keywords", None, context)
+            .expect("duckdb_keywords succeeds")
+            .expect("duckdb_keywords is recognized");
+        assert_eq!(kw_fields.len(), 2);
+        assert!(kw_rows.len() > 400);
+        assert!(kw_rows.iter().any(|row| row[0] == text("select")));
+
+        let (set_fields, set_rows) = query_runtime_rows("duckdb_settings", None, context)
+            .expect("duckdb_settings succeeds")
+            .expect("duckdb_settings is recognized");
+        assert_eq!(set_fields.len(), 7);
+        let threads =
+            set_rows.iter().find(|row| row[0] == text("threads")).expect("threads setting");
+        assert_eq!(threads[1], text("4"));
+        assert_eq!(threads[6], text("4"));
+
+        let (var_fields, var_rows) = query_runtime_rows("duckdb_variables", None, context)
+            .expect("duckdb_variables succeeds")
+            .expect("duckdb_variables is recognized");
+        assert_eq!(var_fields.len(), 3);
+        assert!(var_rows.is_empty());
+
+        let (prep_fields, prep_rows) =
+            query_runtime_rows("duckdb_prepared_statements", None, context)
+                .expect("duckdb_prepared_statements succeeds")
+                .expect("duckdb_prepared_statements is recognized");
+        assert_eq!(prep_fields.len(), 4);
+        assert!(prep_rows.is_empty());
+    }
+
+    #[test]
+    fn runtime_optimizers_and_strategies_read_context() {
+        let session = Session::new();
+        let memory = Memory::default();
+        let registered = [StrategyRow {
+            seam: SeamId::ALL[0],
+            name: "ref_impl",
+            describe: "reference implementation",
+            provenance: Provenance::Reference,
+            determinism: Determinism::Exact,
+            is_reference: true,
+            is_default: true,
+        }];
+        let context = SystemTableContext::new(&session, &memory)
+            .with_optimizers(&["filter_pushdown"])
+            .with_strategies(&registered);
+
+        let (opt_fields, opt_rows) = query_runtime_rows("duckdb_optimizers", None, context)
+            .expect("duckdb_optimizers succeeds")
+            .expect("duckdb_optimizers is recognized");
+        assert_eq!(opt_fields.len(), 1);
+        assert_eq!(opt_rows, vec![vec![text("filter_pushdown")]]);
+
+        let (strat_fields, strat_rows) = query_runtime_rows("brew_strategies", None, context)
+            .expect("brew_strategies succeeds")
+            .expect("brew_strategies is recognized");
+        assert_eq!(strat_fields.len(), 9);
+        assert_eq!(strat_rows.len(), SeamId::ALL.len());
+        assert_eq!(strat_rows[0][0], text(SeamId::ALL[0].name()));
+        assert_eq!(strat_rows[0][3], text("ref_impl"));
+        assert_eq!(strat_rows[0][7], Value::Boolean(true));
+        assert_eq!(strat_rows[0][8], Value::Boolean(true));
+        if SeamId::ALL.len() > 1 {
+            assert_eq!(strat_rows[1][3], Value::Null);
+        }
+    }
+
+    #[test]
+    fn runtime_engine_info_metrics_device_card_and_unknown() {
+        let session = Session::new();
+        let memory = Memory::default();
+        let context = SystemTableContext::new(&session, &memory);
+
+        let (ver_fields, ver_rows) = query_runtime_rows("pragma_version", None, context)
+            .expect("pragma_version succeeds")
+            .expect("pragma_version is recognized");
+        assert_eq!(ver_fields.len(), 3);
+        assert_eq!(ver_rows.len(), 1);
+        assert_eq!(ver_rows[0][0], text(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+
+        let (plat_fields, plat_rows) = query_runtime_rows("pragma_platform", None, context)
+            .expect("pragma_platform succeeds")
+            .expect("pragma_platform is recognized");
+        assert_eq!(plat_fields.len(), 1);
+        assert_eq!(plat_rows.len(), 1);
+
+        let (ua_fields, ua_rows) = query_runtime_rows("pragma_user_agent", None, context)
+            .expect("pragma_user_agent succeeds")
+            .expect("pragma_user_agent is recognized");
+        assert_eq!(ua_fields.len(), 1);
+        assert_eq!(ua_rows.len(), 1);
+
+        let (ext_fields, ext_rows) = query_runtime_rows("duckdb_extensions", None, context)
+            .expect("duckdb_extensions succeeds")
+            .expect("duckdb_extensions is recognized");
+        assert_eq!(ext_fields.len(), 10);
+        assert_eq!(ext_rows.len(), 31);
+
+        let (_, dialect_rows) = query_runtime_rows("duckdb_dialects", None, context)
+            .expect("duckdb_dialects succeeds")
+            .expect("duckdb_dialects is recognized");
+        assert_eq!(dialect_rows, vec![vec![text("duckdb")]]);
+
+        let (_, grammar_rows) = query_runtime_rows("duckdb_grammar_extensions", None, context)
+            .expect("duckdb_grammar_extensions succeeds")
+            .expect("duckdb_grammar_extensions is recognized");
+        assert!(grammar_rows.is_empty());
+
+        let (wm_fields, _) = query_runtime_rows("brew_write_metrics", None, context)
+            .expect("brew_write_metrics succeeds")
+            .expect("brew_write_metrics is recognized");
+        assert_eq!(wm_fields.len(), 13);
+
+        let (sm_fields, _) = query_runtime_rows("brew_statement_metrics", None, context)
+            .expect("brew_statement_metrics succeeds")
+            .expect("brew_statement_metrics is recognized");
+        assert!(!sm_fields.is_empty());
+
+        let (cm_fields, cm_rows) = query_runtime_rows("brew_codec_metrics", None, context)
+            .expect("brew_codec_metrics succeeds")
+            .expect("brew_codec_metrics is recognized");
+        assert_eq!(cm_fields.len(), 7);
+        assert!(!cm_rows.is_empty());
+
+        let err = query_runtime_rows("brew_device_card", None, context)
+            .expect_err("brew_device_card without path must error");
+        assert!(err.to_string().contains("brew_device_card() needs the path of a directory"));
+
+        assert!(
+            query_runtime_rows("not_a_runtime_table", None, context)
+                .expect("unknown table should not error")
+                .is_none()
+        );
     }
 }

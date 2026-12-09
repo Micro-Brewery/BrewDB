@@ -1,6 +1,5 @@
-//! Worker-state erasure for the remaining legacy operator families.
-use crate::legacy::{Sink, Stream};
-use crate::{GlobalOperatorState, GlobalSinkState, OperatorState};
+//! Worker-state erasure for typed push-operator families.
+use crate::{GlobalOperatorState, GlobalSinkState, OperatorState, Sink, Stream};
 use crate::{Lease, Morsel, Progress};
 use brew_common::Result;
 use brew_vector::Chunk;

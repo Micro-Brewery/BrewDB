@@ -27,7 +27,7 @@ use crate::databases::{self, Catalog, Databases, Row};
 use crate::db_role_settings::DbRoleSettings;
 use crate::hba::{self, Hba, Ident, ParseSettings};
 use crate::poll;
-use crate::protocol::{ProtocolHandler, ServerHost};
+use crate::protocol::{ProtocolHandler, ServerBackend};
 use crate::roles::{self, Role, Roles};
 use crate::stream::Stream;
 use crate::tls::{self, Tls};
@@ -241,7 +241,7 @@ pub struct Shared {
     shutdown: AtomicU8,
 }
 
-impl ServerHost for Shared {
+impl ServerBackend for Shared {
     fn database_names(&self) -> Vec<String> {
         self.databases.snapshot().rows.iter().map(|row| row.name.clone()).collect()
     }

@@ -2,16 +2,17 @@
 
 use brew_logical_planner as logical;
 use std::cell::RefCell;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use brew_logical_planner::bind::Bound;
 use brew_catalog::{Catalog, QualifiedName};
-use brew_common::{LogicalType, Memory, Origin, Result, Session};
+use brew_common::{LogicalType, Memory, Origin, Result, Session, Value};
 use brew_common::metrics::{Report, Span};
 use brew_parser::ast::{self, Ast};
 use brew_parser::statement::{SelectStatement, SqlStatement};
 use brew_logical_planner::{AggregateExpr, ColumnExpr, NodeRef, Plan};
+use brew_vector::{Chunk, Vector};
 
 use crate::result::QueryResult;
 use crate::state::DatabaseState;
@@ -118,7 +119,7 @@ pub(crate) struct Under<'a> {
     pub(crate) going: Rows,
     pub(crate) planning: Planning,
     pub(crate) track_reads: bool,
-    pub(crate) explain: Option<Arc<dyn brew_exec_vectorized::ExplainHost + 'a>>,
+    pub(crate) optimizer: Option<&'a brew_logical_planner::optimizer::pass::Context>,
 }
 
 impl<'a> Under<'a> {
@@ -137,7 +138,7 @@ impl<'a> Under<'a> {
             going,
             planning: Planning::default(),
             track_reads: true,
-            explain: None,
+            optimizer: None,
         }
     }
 
@@ -146,12 +147,12 @@ impl<'a> Under<'a> {
         self
     }
 
-    /// Attaches an [`brew_exec_vectorized::ExplainHost`] for executing `logical::Explain` plans.
-    pub(crate) fn with_explain(
+    /// Attaches read-only optimizer pass context for `logical::Explain` operators.
+    pub(crate) fn with_optimizer(
         mut self,
-        host: Arc<dyn brew_exec_vectorized::ExplainHost + 'a>,
+        context: &'a brew_logical_planner::optimizer::pass::Context,
     ) -> Self {
-        self.explain = Some(host);
+        self.optimizer = Some(context);
         self
     }
 
@@ -437,7 +438,13 @@ pub(crate) fn built<'a>(
         seams,
         &report,
     )
-    .with_explain(under.explain.clone());
+    .with_explain(under.optimizer.map(|context| brew_exec_vectorized::ExplainMetadata {
+        context,
+        parse_ns: under.planning.parse_ns,
+        bind_ns: under.planning.bind_ns,
+        rewrite_ns: under.planning.rewrite_ns,
+        optimize_ns: under.planning.optimize_ns,
+    }));
     let query = brew_exec_vectorized::build_with_context(plan, ctx)?;
     let (wall, cpu) = building.stop();
     Ok(Built { query, report, wall, cpu })
@@ -649,7 +656,7 @@ pub(crate) fn finish(
     metrics.resource.build_cpu_ns = built_cpu;
     metrics.resource.peak_bytes = memory.peak();
     report.fill(&mut metrics);
-    brew_logical_planner::optimizer::explain::record_estimates(plan, facts, &mut metrics);
+    brew_logical_planner::explain::record_estimates(plan, facts, &mut metrics);
     brew_common::metrics::remember(&metrics);
     let result = QueryResult::new(names, types, chunks, held).in_session(session.clone());
     Ok(result.measured(metrics).streaming(streamed))
@@ -673,7 +680,8 @@ pub(crate) fn streams(
     session: &Session,
     cancel: &crate::query::Query<'_>,
 ) -> bool {
-    session.postgres().is_some()
+    !is_explain(plan)
+        && session.postgres().is_some()
         && query.reads_tables()
         && cancel.waits()
         && brew_logical_planner::optimizer::estimate::rows(plan, plan.root(), facts)
@@ -772,144 +780,34 @@ pub(crate) fn run_compiled(
         .measured(metrics))
 }
 
-/// Engine-owned [`brew_exec_vectorized::ExplainHost`] executing and formatting `EXPLAIN` plans.
-pub(crate) struct EngineExplainHost<'a> {
-    state: &'a DatabaseState,
-    cancel: &'a crate::query::Query<'a>,
-    budget: Budget<'a>,
-    context: &'a brew_logical_planner::optimizer::pass::Context,
-    seams: &'a brew_common::seam::Settings,
-    session: &'a Session,
-    sql: &'a str,
-    planning: Planning,
+/// Compiles `input` through the compiled backend for `EXPLAIN (CODEGEN)` and returns the single
+/// `("codegen", text)` row directly without detouring through the vectorized pipeline executor.
+pub(crate) fn explain_codegen(
+    plan: &Plan,
+    input: NodeRef,
+    state: &DatabaseState,
+    cancel: &crate::query::Query<'_>,
+    session: &Session,
     qc_options: brew_exec_compiled::Options,
-}
-
-impl std::fmt::Debug for EngineExplainHost<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EngineExplainHost")
-            .field("sql", &self.sql)
-            .field("planning", &self.planning)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<'a> EngineExplainHost<'a> {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        state: &'a DatabaseState,
-        cancel: &'a crate::query::Query<'a>,
-        budget: Budget<'a>,
-        context: &'a brew_logical_planner::optimizer::pass::Context,
-        seams: &'a brew_common::seam::Settings,
-        session: &'a Session,
-        sql: &'a str,
-        planning: Planning,
-        qc_options: brew_exec_compiled::Options,
-    ) -> Self {
-        Self { state, cancel, budget, context, seams, session, sql, planning, qc_options }
-    }
-}
-
-impl brew_exec_vectorized::ExplainHost for EngineExplainHost<'_> {
-    fn explain(
-        &self,
-        request: &brew_exec_vectorized::ExplainRequest<'_>,
-    ) -> Result<brew_logical_planner::ExplainOutput> {
-        use brew_logical_planner::{
-            BrewExplainFormatter, ExplainColumns, ExplainFormatter, ExplainInput, ExplainOutput,
-            ExplainRun, PgExplainFormatter,
-        };
-        let mut inner = request.plan.clone();
-        inner.set_root(request.input);
-
-        if request.codegen {
-            let driver = brew_exec_vectorized::scan_driver(&inner, &self.state);
-            let text = match compile_plan(&inner, Some(&driver), self.cancel, self.qc_options) {
-                Ok(compiled) => compiled.explain(),
-                Err(refusal) => format!("refused: {refusal}"),
-            };
-            return Ok(ExplainOutput {
-                text,
-                columns: ExplainColumns::KeyValue { key: "codegen" },
-            });
-        }
-
-        let analyze = request.postgres.map_or(request.analyze, |options| options.analyze);
-        let measured = if analyze {
-            let mut profiled = self.session.clone();
-            profiled.set("enable_profiling", "query_tree");
-            let under = Under::new(
-                self.budget,
-                self.context.facts(),
-                self.seams,
-                &profiled,
-                Rows::ForACaller,
-            )
-            .after(self.planning);
-            let started = Instant::now();
-            let result = run(self.sql, &inner, self.state, &self.cancel.internal(), under)?;
-            Some((result, nanos(started.elapsed())))
-        } else {
-            None
-        };
-
-        let table_columns = |cat: &str, schema: &str, table: &str| {
-            let name = QualifiedName::new(cat, schema, table);
-            let table = self.state.catalog.table(&name).ok()?;
-            Some(table.columns().iter().map(|field| field.ty.clone()).collect())
-        };
-        let analyzed = measured.as_ref().map(|(result, execution_ns)| ExplainRun {
-            document: result.metrics().expect("a query that ran reports what it did"),
-            execution_ns: *execution_ns,
-            output_bytes: if request.postgres.is_some() { sent_bytes(result) } else { 0 },
-        });
-        let input = ExplainInput {
-            plan: &inner,
-            context: self.context,
-            table_columns: &table_columns,
-            planning_ns: self.planning.parse_ns
-                + self.planning.bind_ns
-                + self.planning.rewrite_ns
-                + self.planning.optimize_ns,
-            run: analyzed,
-            physical_plan: request.physical_plan.as_deref(),
-        };
-        let statistics = if request.statistics {
-            brew_logical_planner::optimizer::explain::Statistics::Asked
-        } else {
-            brew_logical_planner::optimizer::explain::Statistics::NotAsked
-        };
-        let seams = brew_logical_planner::optimizer::explain::Seams::new(
-            self.seams,
-            brew_exec_vectorized::registries(),
-        );
-        let pg_formatter = request.postgres.map(PgExplainFormatter::new);
-        let brew_formatter = BrewExplainFormatter::new(seams, statistics);
-        let formatter: &dyn ExplainFormatter = match &pg_formatter {
-            Some(pg) => pg,
-            None => &brew_formatter,
-        };
-        Ok(formatter.format(&input))
-    }
-}
-
-/// The bytes of the data rows of a result as the wire protocol sends them in text, which is what
-/// `SERIALIZE` counts: two bytes for the count of columns, and four for the length of each value
-/// and the text of it.
-pub(crate) fn sent_bytes(result: &QueryResult) -> u64 {
-    let mut bytes = 0;
-    // row at a time: EXPLAIN SERIALIZE counts the text protocol's fields and rendered values.
-    for row in 0..result.len() {
-        bytes += 2;
-        for column in 0..result.width() {
-            bytes += 4;
-            if !result.value_at(row, column).is_null() {
-                bytes += count(result.text_at(row, column).len());
-            }
-        }
-    }
-    bytes
+) -> Result<QueryResult> {
+    let mut inner = plan.clone();
+    inner.set_root(input);
+    let driver = brew_exec_vectorized::scan_driver(&inner, &state);
+    let text = match compile_plan(&inner, Some(&driver), cancel, qc_options) {
+        Ok(compiled) => compiled.explain(),
+        Err(refusal) => format!("refused: {refusal}"),
+    };
+    let key_vec =
+        Vector::from_values(LogicalType::Varchar, &[Value::Varchar("codegen".to_owned())])?;
+    let val_vec = Vector::from_values(LogicalType::Varchar, &[Value::Varchar(text)])?;
+    let chunk = Chunk::new(vec![key_vec, val_vec])?;
+    Ok(QueryResult::new(
+        vec!["explain_key".to_owned(), "explain_value".to_owned()],
+        vec![LogicalType::Varchar, LogicalType::Varchar],
+        vec![chunk],
+        Memory::unlimited().reservation(),
+    )
+    .in_session(session.clone()))
 }
 
 /// A duration in the nanoseconds the metrics count.

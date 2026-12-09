@@ -20,8 +20,8 @@ use crate::state::DatabaseState;
 
 use crate::command::{mentions_pivot, names_prepared, several, writes_in_with};
 use crate::execution::{
-    Budget, Codegen, EngineExplainHost, Noted, Planning, Rows, Under, aggregates_a_table,
-    asked_for_mirrors, built, columns_read_twice, compile_plan, finish, is_explain,
+    Budget, Codegen, Noted, Planning, Rows, Under, aggregates_a_table, asked_for_mirrors, built,
+    columns_read_twice, compile_plan, explain_codegen, finish, is_explain,
     is_native_summary_aggregate, run, run_compiled, simple_cacheable,
 };
 use crate::database::*;
@@ -163,6 +163,19 @@ impl Shared {
         cancel: &Query<'_>,
         under: Under<'_>,
     ) -> Result<QueryResult> {
+        if let Some(explain) =
+            plan.node(plan.root()).downcast_ref::<brew_logical_planner::Explain>()
+            && explain.codegen
+        {
+            return explain_codegen(
+                plan,
+                explain.input,
+                state,
+                cancel,
+                under.session,
+                self.qc_options(),
+            );
+        }
         if is_explain(plan) {
             return run(sql, plan, state, cancel, under);
         }
@@ -390,21 +403,16 @@ impl Shared {
                 let mut under = Under::new(budget, context.facts(), &seams, &session, Rows::ForACaller)
                     .after(planning);
                 if is_explain(&plan) {
-                    under = under.with_explain(Arc::new(EngineExplainHost::new(
-                        &state,
-                        cancel,
-                        budget,
-                        &context,
-                        &seams,
-                        &session,
-                        sql,
-                        planning,
-                        self.qc_options(),
-                    )));
+                    under = under.with_optimizer(&context);
                 }
                 // A plan with parameters in it is left to the vectorized engine, which the compiled one
                 // has never been asked to take.
-                let result = if parameters.is_empty() {
+                let result = if let Some(explain) =
+                    plan.node(plan.root()).downcast_ref::<brew_logical_planner::Explain>()
+                    && explain.codegen
+                {
+                    explain_codegen(&plan, explain.input, &state, cancel, &session, self.qc_options())?
+                } else if parameters.is_empty() {
                     self.answer(sql, &plan, &state, cancel, under)?
                 } else {
                     run(sql, &plan, &state, cancel, under)?

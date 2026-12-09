@@ -10,7 +10,7 @@
 //! sometimes none (a projection is the output of the node under it). An operator that has no
 //! PostgreSQL name keeps the closest name and carries its own name in a `brew` key. Then
 //! `Builder::write` writes the nodes in the order `ExplainNode` writes them, through the writer
-//! of [`format`].
+//! of `pg_writer`.
 //!
 //! The estimates are the ones PostgreSQL makes for a table it has not analyzed, which is every
 //! temporary table and every table a test has just made: ten pages, as many rows as the width of a
@@ -18,8 +18,6 @@
 //! with the default cost constants of `costsize.c`.
 
 use crate::plan as logical;
-mod deparse;
-mod format;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -29,7 +27,9 @@ use brew_common::{LogicalType, Value};
 use brew_common::metrics::{Document, Operator};
 use brew_pgtypes::keywords::quote_identifier;
 use brew_pgtypes::{OutputSettings, oid, pg_type};
-use crate::plan::explain::{Options, Serialize};
+use super::{
+    ExplainColumns, ExplainFormatter, ExplainInput, ExplainOutput, Format, Options, Serialize,
+};
 use crate::plan::{
     AggregateExpr, Bound, BoundExprVisitor, BuildSide, CaseExpr, CastExpr, ColumnBinding,
     ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef,
@@ -37,9 +37,8 @@ use crate::plan::{
     SetOpKind, Shape, SortKey, WindowBound, WindowExclude, WindowExpr, WindowFrame, WindowUnit,
 };
 
-use self::deparse::{Deparse, Names, function_name};
-use self::format::{Writer, fixed};
-use crate::explain_format::{ExplainColumns, ExplainFormatter, ExplainInput, ExplainOutput};
+use super::pg_deparse::{Deparse, Names, function_name};
+use super::pg_writer::{Writer, fixed};
 use crate::optimizer::estimate::{Facts, rows_stat};
 
 /// PostgreSQL `explain.c` implementation of [`ExplainFormatter`].
@@ -62,7 +61,6 @@ impl ExplainFormatter for PgExplainFormatter {
     }
 
     fn format(&self, input: &ExplainInput<'_>) -> ExplainOutput {
-        use crate::plan::explain::Format;
         let run = input.run.map(|r| Run {
             document: r.document,
             execution_ns: r.execution_ns,
@@ -168,7 +166,7 @@ impl std::fmt::Debug for Explain<'_> {
 
 /// Declared wire type metadata for PostgreSQL `EXPLAIN (FORMAT XML)` output.
 #[must_use]
-pub(crate) const fn xml_declared_type() -> brew_common::DeclaredType {
+pub const fn xml_declared_type() -> brew_common::DeclaredType {
     brew_common::DeclaredType { oid: oid::XML, typmod: -1 }
 }
 
@@ -195,8 +193,7 @@ impl Explain<'_> {
         };
         let text = Explain { plan, facts, options, settings: &settings, table, planning_ns, run }
             .render();
-        let declared = matches!(options.format, crate::plan::explain::Format::Xml)
-            .then_some(xml_declared_type());
+        let declared = matches!(options.format, Format::Xml).then_some(xml_declared_type());
         (text, declared)
     }
 

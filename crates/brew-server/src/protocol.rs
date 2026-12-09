@@ -1,4 +1,4 @@
-//! Protocol-agnostic server host and wire-protocol handler contracts.
+//! Protocol-agnostic server backend and wire-protocol handler contracts.
 //!
 //! `brew-server` owns listeners, TLS/X509 termination, database lookup, and cooperative query
 //! cancellation. Concrete wire protocols (`brew-protocol-pg`, and future Arrow Flight SQL or HTTP
@@ -24,9 +24,9 @@ pub struct ConnectionInfo {
     pub database: Option<String>,
 }
 
-/// Host services exposed by `brew-server` to any registered [`ProtocolHandler`].
-pub trait ServerHost: Debug + Send + Sync {
-    /// Lists database names currently served by this host.
+/// Backend services exposed by `brew-server` to any registered [`ProtocolHandler`].
+pub trait ServerBackend: Debug + Send + Sync {
+    /// Lists database names currently served by this backend.
     fn database_names(&self) -> Vec<String>;
 
     /// Requests cancellation of an in-flight query identified by `(process_id, secret_key)`.
@@ -36,8 +36,8 @@ pub trait ServerHost: Debug + Send + Sync {
 /// Per-connection context passed into [`ProtocolHandler::handle_connection`].
 #[derive(Debug, Clone)]
 pub struct ProtocolContext {
-    /// Shared server host services.
-    pub host: Arc<dyn ServerHost>,
+    /// Shared server backend services.
+    pub backend: Arc<dyn ServerBackend>,
     /// Metadata for the accepted connection.
     pub connection: ConnectionInfo,
 }
@@ -68,14 +68,17 @@ pub trait ProtocolHandler: Debug + Send + Sync {
     /// Drives one accepted server socket with direct access to shared server runtime state
     /// (listeners, TLS upgrade, HBA/role catalogs, session registry, and wake-pipe polling).
     ///
-    /// Protocol plugins that only need a byte stream and [`ServerHost`] inherit this default
+    /// Protocol plugins that only need a byte stream and [`ServerBackend`] inherit this default
     /// implementation forwarding into [`Self::handle_connection`].
     ///
     /// # Errors
     /// Returns an error if the protocol handler fails unrecoverably.
     fn handle_session(&self, shared: &Arc<Shared>, stream: Stream) -> Result<()> {
         let connection = connection_info(&stream);
-        let context = ProtocolContext { host: Arc::clone(shared) as Arc<dyn ServerHost>, connection };
+        let context = ProtocolContext {
+            backend: Arc::clone(shared) as Arc<dyn ServerBackend>,
+            connection,
+        };
         self.handle_connection(Box::new(stream), context)
     }
 }
@@ -131,7 +134,7 @@ mod tests {
             mut stream: Box<dyn ConnectionStream>,
             context: ProtocolContext,
         ) -> Result<()> {
-            let mut dbs = context.host.database_names();
+            let mut dbs = context.backend.database_names();
             dbs.sort();
             let reply = format!("{}|{}\n", context.connection.peer_addr, dbs.join(","));
             let _ = stream.write_all(reply.as_bytes());
@@ -141,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_protocol_handler_serves_connections_through_server_host() {
+    fn custom_protocol_handler_serves_connections_through_server_backend() {
         let root =
             std::env::temp_dir().join(format!("brew-server-custom-proto-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

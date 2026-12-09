@@ -19,6 +19,35 @@ pub struct SystemTableContext<'a> {
     pub session: &'a Session,
     /// Active query memory tracker (for diagnostics such as `pragma_database_size`).
     pub memory: &'a Memory,
+    /// Registered operator seam strategies for `brew_strategies()`.
+    pub strategies: &'a [brew_common::seam::StrategyRow],
+    /// Optimizer pass names exposed by `duckdb_optimizers()`.
+    pub optimizers: &'a [&'a str],
+}
+
+impl<'a> SystemTableContext<'a> {
+    /// Creates a minimal [`SystemTableContext`] with empty strategy and optimizer slices.
+    #[must_use]
+    pub const fn new(session: &'a Session, memory: &'a Memory) -> Self {
+        Self { session, memory, strategies: &[], optimizers: &[] }
+    }
+
+    /// Attaches registered operator seam strategies for `brew_strategies()`.
+    #[must_use]
+    pub const fn with_strategies(
+        mut self,
+        strategies: &'a [brew_common::seam::StrategyRow],
+    ) -> Self {
+        self.strategies = strategies;
+        self
+    }
+
+    /// Attaches optimizer pass names exposed by `duckdb_optimizers()`.
+    #[must_use]
+    pub const fn with_optimizers(mut self, optimizers: &'a [&'a str]) -> Self {
+        self.optimizers = optimizers;
+        self
+    }
 }
 
 /// Pluggable provider for virtual system metadata tables.

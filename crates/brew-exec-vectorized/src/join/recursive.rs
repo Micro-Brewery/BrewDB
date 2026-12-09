@@ -34,7 +34,7 @@
 use std::sync::{Arc, Mutex};
 
 use brew_common::{Error, LogicalType, Reservation, Result, Value};
-use brew_pipeline::legacy::Sink;
+use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_functions::aggregate::Accumulator;
 use brew_common::metrics::Report;

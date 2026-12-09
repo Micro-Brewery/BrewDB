@@ -31,7 +31,7 @@
 //! makes the table worth reading: a green from a query the rule never touched is the easy way to
 //! believe a rule was measured.
 //!
-//! This is why `brew_logical_planner::optimizer::explain` prints the sizing decisions on an aggregate's line. Two of the
+//! This is why `brew_logical_planner::explain` prints the sizing decisions on an aggregate's line. Two of the
 //! rules here write a number onto a node and move no operator, so before that they were invisible in
 //! the plan and this tool would have reported them as never firing anywhere.
 //!

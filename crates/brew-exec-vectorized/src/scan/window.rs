@@ -40,7 +40,7 @@ use brew_common::{
     Error, Field, FrameOffsets, FunctionRules, LogicalType, Memory, Reservation, Result, Session,
     SqlState, TieOrder, Value,
 };
-use brew_pipeline::legacy::Sink;
+use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_expr::function::{BoundFunction, WindowPosition};
 use brew_functions::resolve;

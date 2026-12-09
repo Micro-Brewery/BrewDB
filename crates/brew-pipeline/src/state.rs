@@ -100,7 +100,7 @@ pub trait GlobalSourceState: Send + Sync + fmt::Debug {
     /// costs the cutting and buys nothing.
     ///
     /// `weight` is what the rest of the pipeline spends on a row, counted the way
-    /// [`crate::legacy::Stream::weight`] counts it, with the source's own reading already in it. A source that
+    /// [`crate::Stream::weight`] counts it, with the source's own reading already in it. A source that
     /// cuts its work by the rows it has needs it, because rows are not what an instance is worth
     /// and were only ever standing in for it. Ordinary work is 1.
     fn morsels(&self, threads: usize, weight: usize) -> Option<usize> {
@@ -110,7 +110,7 @@ pub trait GlobalSourceState: Send + Sync + fmt::Debug {
 
     /// Told that the sink wants morsels of about `rows` rows where the source has smaller units.
     ///
-    /// Asked once, before [`GlobalSourceState::morsels`], with what [`crate::legacy::Sink::gather`] answered. A source whose
+    /// Asked once, before [`GlobalSourceState::morsels`], with what [`crate::Sink::gather`] answered. A source whose
     /// units are small and adjacent may hand several out as one morsel up to that many rows, and
     /// anything else ignores it, which is what the default does. Zero means the sink has no wish.
     fn gather(&self, rows: usize) {
@@ -132,12 +132,12 @@ pub trait GlobalSourceState: Send + Sync + fmt::Debug {
     /// Whatever reading, decoding or casting reports, carrying the message the user sees.
     fn read(&self, morsel: &mut Morsel, out: &mut Chunk) -> Result<Progress>;
 
-    /// How much more than reading a row this source does to one. See [`crate::legacy::Stream::weight`].
+    /// How much more than reading a row this source does to one. See [`crate::Stream::weight`].
     ///
     /// Zero is a source that only reads, which is what a source usually is, and the pipeline counts
     /// its reading as the 1 that everything else is measured against. This is for the source that
     /// took work off an operator above it: a table scan applying a filter that would otherwise be a
-    /// [`crate::legacy::Stream`] is doing that stream's work, and if it does not say so then moving the filter down
+    /// [`crate::Stream`] is doing that stream's work, and if it does not say so then moving the filter down
     /// makes the pipeline look cheaper than it was and the source cuts fewer instances than it needs.
     /// ClickBench 40 is the case, and it went from eight instances to six the moment its filter
     /// moved, which cost more than the move saved.
@@ -164,7 +164,7 @@ pub trait GlobalOperatorState: Send + Sync + fmt::Debug {
     /// Whether this operator owes chunks once every instance has finished reading.
     fn drains_once(&self) -> bool;
 
-    /// Whether the typed operator can stop early. See [`crate::legacy::Stream::stops_early`].
+    /// Whether the typed operator can stop early. See [`crate::Stream::stops_early`].
     fn may_stop(&self) -> bool;
 
     /// The chunks this operator owes, once every instance has finished reading.
@@ -182,7 +182,7 @@ pub trait GlobalOperatorState: Send + Sync + fmt::Debug {
     fn push_state(&self, chunk: &mut Chunk, local: &mut OperatorState) -> Result<Progress>;
 
     /// How much more than an ordinary operator the typed one spends on a row. See
-    /// [`crate::legacy::Stream::weight`].
+    /// [`crate::Stream::weight`].
     fn row_weight(&self) -> usize;
 }
 
@@ -208,13 +208,13 @@ pub trait GlobalSinkState: Send + Sync + fmt::Debug {
     /// Whatever the typed operator reports, plus an internal error if the state is the wrong one.
     fn at_state(&self, morsel: &Morsel, local: &mut OperatorState) -> Result<()>;
 
-    /// Whether rows have to arrive under their own morsel. See [`crate::legacy::Sink::keeps_morsels`].
+    /// Whether rows have to arrive under their own morsel. See [`crate::Sink::keeps_morsels`].
     fn keeps_order(&self) -> bool;
 
-    /// Whether the typed operator can stop early. See [`crate::legacy::Sink::stops_early`].
+    /// Whether the typed operator can stop early. See [`crate::Sink::stops_early`].
     fn may_stop(&self) -> bool;
 
-    /// Whether the typed operator wants sparse chunks laid out. See [`crate::legacy::Sink::wants_full`].
+    /// Whether the typed operator wants sparse chunks laid out. See [`crate::Sink::wants_full`].
     fn wants_full_chunks(&self) -> bool;
 
     /// Take one chunk into the local state.
@@ -224,7 +224,7 @@ pub trait GlobalSinkState: Send + Sync + fmt::Debug {
     /// Whatever the typed operator reports, plus an internal error if the state is the wrong one.
     fn sink_state(&self, chunk: &Chunk, local: &mut OperatorState) -> Result<Progress>;
 
-    /// Take one chunk that nothing will read again. See [`crate::legacy::Sink::sink_taking`].
+    /// Take one chunk that nothing will read again. See [`crate::Sink::sink_taking`].
     ///
     /// # Errors
     ///
@@ -245,13 +245,13 @@ pub trait GlobalSinkState: Send + Sync + fmt::Debug {
     /// Whatever the typed operator reports.
     fn finalize_state(&self, threads: &Lease<'_>) -> Result<()>;
 
-    /// How many threads the typed operator could finish on. See [`crate::legacy::Sink::finalize_degree`].
+    /// How many threads the typed operator could finish on. See [`crate::Sink::finalize_degree`].
     fn finalize_width(&self, ceiling: usize) -> usize;
 
-    /// How many rows the typed operator would like a morsel to hold. See [`crate::legacy::Sink::gather`].
+    /// How many rows the typed operator would like a morsel to hold. See [`crate::Sink::gather`].
     fn gather_rows(&self) -> usize;
 
     /// How much more than an ordinary operator the typed one spends on a row. See
-    /// [`crate::legacy::Sink::weight`].
+    /// [`crate::Sink::weight`].
     fn row_weight(&self) -> usize;
 }

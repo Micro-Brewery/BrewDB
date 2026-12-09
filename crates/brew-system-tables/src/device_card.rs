@@ -1,4 +1,4 @@
-//! `brew_device_card(path)`, the rows of the device card for the directory it names.
+//! `brew_device_card(path[, iterations])`, the rows of the device card for the directory it names.
 //!
 //! The measuring is `brew_io::device` and this is only the table. It is measured while the operator
 //! is built, like every other metadata table here reads its facts then, so the rows are fixed
@@ -13,38 +13,43 @@
 
 use std::path::Path;
 
-use brew_common::{Error, Result, Value};
+use brew_common::{Error, Field, Result, Value};
 use brew_functions::device_card_fields;
 use brew_io::device::{Card, card};
-use brew_logical_planner::{ConstantExpr, Plan, Slice};
 
-use crate::system::metadata::{Metadata, text};
+use crate::text;
 
-/// The card for the directory the first argument names, one row per sync call.
+/// Evaluates `brew_device_card(path)` from an optional directory path argument.
 ///
 /// # Errors
 ///
-/// When the path is null or is not a directory that can be written to, when the iteration count is
-/// not a positive number that fits in 32 bits, or when the plan asks for a column this table does
-/// not have.
-pub(crate) fn device_card(
-    plan: &Plan,
-    args: Slice,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
-    let values: Vec<&Value> = plan
-        .expr_list(args)
-        .iter()
-        .map(|argument| match plan.expr_as::<ConstantExpr>(*argument) {
-            Some(constant) => Ok(plan.value(constant.value)),
-            None => Err(Error::not_implemented(
-                "brew_device_card() given an argument that is not a constant",
-            )),
-        })
-        .collect::<Result<_>>()?;
+/// Returns an error if `arg` is `None` or if measuring the device at `path` fails.
+pub(crate) fn device_card_arg(arg: Option<&str>) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
+    let path = arg.ok_or_else(|| {
+        Error::invalid_input("brew_device_card() needs the path of a directory")
+    })?;
+    device_card(path, None)
+}
+
+/// Evaluates `brew_device_card(path[, iterations])` for `path` and optional `iterations`.
+///
+/// # Errors
+///
+/// Returns an error when `path` is not a writable directory or when probing the device fails.
+pub fn device_card(path: &str, iterations: Option<u32>) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
+    let measured = card(Path::new(path), iterations)?;
+    Ok((device_card_fields(), rows(&measured)))
+}
+
+/// Evaluates `brew_device_card(path[, iterations])` from bound constant SQL argument values.
+///
+/// # Errors
+///
+/// Returns an error when the first argument is missing or not a `VARCHAR` directory path, when the
+/// optional second argument is not a positive 32-bit `BIGINT`, or when probing the device fails.
+pub fn device_card_from_values(values: &[&Value]) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let path = match values.first() {
-        Some(Value::Varchar(path)) => path.clone(),
+        Some(Value::Varchar(path)) => path.as_str(),
         _ => return Err(Error::invalid_input("brew_device_card() needs the path of a directory")),
     };
     let iterations = match values.get(1) {
@@ -60,8 +65,7 @@ pub(crate) fn device_card(
             )));
         }
     };
-    let measured = card(Path::new(&path), iterations)?;
-    Metadata::new("brew_device_card", &device_card_fields(), &rows(&measured), plan, index, columns)
+    device_card(path, iterations)
 }
 
 /// The card as rows, with the device wide columns repeated on each.

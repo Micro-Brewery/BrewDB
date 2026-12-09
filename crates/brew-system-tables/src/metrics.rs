@@ -1,8 +1,9 @@
-//! `brew_write_metrics()`, the load profile of the recent bulk loads.
+//! `brew_write_metrics()`, `brew_codec_metrics()`, and `brew_statement_metrics()`.
 //!
-//! The counting is in `brew_common::metrics::LoadProfile` and the writer and the sink that charge it. What
-//! is here is turning the loads the process kept into rows, which is one row for each stage a load
-//! ran and one `total` row after them. The `total` row also carries the load's two memory peaks.
+//! The counting for bulk loads is in `brew_common::metrics::LoadProfile` and the writer and sink
+//! that charge it. What is here is turning the loads the process kept into rows, which is one row
+//! for each stage a load ran and one `total` row after them. The `total` row also carries the
+//! load's two memory peaks.
 //!
 //! A stage nothing charged is left out rather than printed as zeros. Split, the structural index,
 //! transcoding and the extent allocator are stages of the v4 bulk path that the writer does not
@@ -12,22 +13,17 @@
 //! by codec. The counting is in `brew_vector::encoding::tally`.
 //!
 //! So is `brew_statement_metrics()`, the phases of the recent statements, which is the same kind of
-//! table over a ring `brew_metrics` keeps. The counting is on the statement path in `brew`.
+//! table over a ring `brew_common::metrics` keeps. The counting is on the statement path in `brew`.
 
-use brew_common::{Result, Value};
-use brew_vector::encoding::tally;
-use brew_functions::{codec_metric_fields, statement_metric_fields, write_metric_fields};
 use brew_common::metrics::{LoadProfile, Stage, StageTotals, recent_loads, recent_statements};
-use brew_logical_planner::{Plan, Slice};
+use brew_common::{Field, Result, Value};
+use brew_functions::{codec_metric_fields, statement_metric_fields, write_metric_fields};
+use brew_vector::encoding::tally;
 
-use crate::system::metadata::{Metadata, text};
+use crate::text;
 
-/// Every stage of every kept load, in the columns the plan asked for.
-///
-/// # Errors
-///
-/// If the plan asks for a column this table does not have.
-pub(crate) fn write_metrics(plan: &Plan, index: u32, columns: Slice) -> Result<Metadata> {
+/// Every stage of every kept load.
+pub(crate) fn write_metrics() -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut rows = Vec::new();
     for load in recent_loads() {
         let mut total = StageTotals::default();
@@ -54,15 +50,11 @@ pub(crate) fn write_metrics(plan: &Plan, index: u32, columns: Slice) -> Result<M
             .fold(0_u64, u64::saturating_add);
         rows.push(row(&load, "total", &total, true));
     }
-    Metadata::new("brew_write_metrics", &write_metric_fields(), &rows, plan, index, columns)
+    Ok((write_metric_fields(), rows))
 }
 
 /// Every codec of both families with what it cost and how often it was kept.
-///
-/// # Errors
-///
-/// If the plan asks for a column this table does not have.
-pub(crate) fn codec_metrics(plan: &Plan, index: u32, columns: Slice) -> Result<Metadata> {
+pub(crate) fn codec_metrics() -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let codecs = tally::codecs();
     let family_nanos = |family: &str| -> u64 {
         codecs
@@ -85,15 +77,11 @@ pub(crate) fn codec_metrics(plan: &Plan, index: u32, columns: Slice) -> Result<M
             ]
         })
         .collect();
-    Metadata::new("brew_codec_metrics", &codec_metric_fields(), &rows, plan, index, columns)
+    Ok((codec_metric_fields(), rows))
 }
 
 /// Every kept statement with what each of its phases cost.
-///
-/// # Errors
-///
-/// If the plan asks for a column this table does not have.
-pub(crate) fn statement_metrics(plan: &Plan, index: u32, columns: Slice) -> Result<Metadata> {
+pub(crate) fn statement_metrics() -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let rows: Vec<Vec<Value>> = recent_statements()
         .iter()
         .map(|statement| {
@@ -121,7 +109,7 @@ pub(crate) fn statement_metrics(plan: &Plan, index: u32, columns: Slice) -> Resu
             row
         })
         .collect();
-    Metadata::new("brew_statement_metrics", &statement_metric_fields(), &rows, plan, index, columns)
+    Ok((statement_metric_fields(), rows))
 }
 
 #[expect(clippy::cast_precision_loss, reason = "a share does not need 53 bits")]

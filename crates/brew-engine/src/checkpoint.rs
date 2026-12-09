@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use brew_catalog::{Catalog, DEFAULT_CATALOG, Key, QualifiedName, TableMeta};
 use brew_common::{Clustering, Error, Field, LogicalType, Result, Value};
-use brew_pipeline::legacy::Sink;
-use brew_pipeline::{Lease, Morsel, Progress};
+use brew_pipeline::{Lease, Morsel, Progress, Sink};
 use brew_storage::graph_model::{Edge, Relationship};
 use brew_storage::persisted::{
     Constraints, GoneRows, KEY_RUNS_SECTION, LogAnchor, PersistedBatchWriter, PersistedPageCache,

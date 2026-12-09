@@ -41,10 +41,18 @@
 //! node is and wrap it.
 
 use brew_logical_planner as logical;
-mod table_scan;
+mod context;
+mod explain;
 mod pipeline_builder;
+mod table_scan;
+#[cfg(test)]
+mod test_support;
 
+pub use brew_storage::TableResolver;
+pub use context::{BuildContext, ExplainMetadata};
 pub use pipeline_builder::explain as physical_explain;
+#[cfg(test)]
+pub(crate) use test_support::{TestCatalog, TestStore};
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -72,17 +80,12 @@ use crate::scan::buffer::Buffered;
 use crate::aggregate::consistent::{Answer, Collect, Reduction};
 use crate::scan::contents::{bloom_probe, contents, parquet_tables};
 use crate::aggregate::cutoff::{self, Cutoff};
-use crate::system::devicecard::device_card;
-use crate::system::enginenames::{
-    dialects, extensions, grammar_extensions, optimizers, platform, user_agent, version,
-};
 use crate::scan::fetch::{Fetch, TableFetch};
 use crate::join::gather::{Gather, Keep};
 use crate::aggregate::group::{Aggregate, Distinct};
 use crate::join::join::{Broadcast, CrossProduct, Gathered, Join, Marking, Padding, Probe};
 use crate::scan::jsonwalk::LateralJson;
 use crate::sort::key::{Digest, Key, RowMap};
-use crate::system::keywords::keywords;
 use crate::join::lateral::LateralSeries;
 use crate::join::linkjoin::{LinkJoin, Resolve, Tested};
 use crate::sort::percent::{LimitPercent, Portion};
@@ -91,7 +94,6 @@ use crate::join::recursive::{Fixpoint, Fold};
 use crate::register::registries;
 use crate::schema::Schema;
 use crate::scan::setop::SetOp;
-use crate::system::settingnames::{preparednames, settingnames, variablenames};
 use crate::join::siblings::{Children, Siblings, Walk};
 use crate::join::sideways::{self, Exact, Keyed, Sideways, Stored};
 use crate::sort::sort::Sort;
@@ -99,303 +101,12 @@ use crate::scan::source::{
     CaskScanCursor, DataSourceScanCursor, Dummy, FileScan, Filters, Frequencies,
     ProjectionDistinct, Pushdown, Series, Summary, Values,
 };
-use crate::system::metadata::Metadata;
-use crate::system::strategies::strategies;
 use crate::scan::stream::{Edge, Limit};
+use crate::scan::system::Metadata;
 use crate::sort::topn::TopN;
 use crate::scan::unnest::LateralUnnest;
 use crate::scan::window::{Window, Written};
-use crate::system::writemetrics::{codec_metrics, statement_metrics, write_metrics};
 use brew_physical_planner::{Prepared, Scratch};
-
-/// Parameters describing one `EXPLAIN` execution handed by [`ExplainSource`] to [`ExplainHost`].
-#[derive(Debug, Clone)]
-pub struct ExplainRequest<'a> {
-    /// Bound and optimized logical plan rooted at `logical::Explain`.
-    pub plan: &'a Plan,
-    /// Root logical node of the explained inner query (`logical::Explain::input`).
-    pub input: NodeRef,
-    /// Whether to execute the inner query and include actual measurements.
-    pub analyze: bool,
-    /// Whether to print planner statistics provenance and usage.
-    pub statistics: bool,
-    /// Whether to print compiled-engine codegen details.
-    pub codegen: bool,
-    /// PostgreSQL `EXPLAIN` options, when PostgreSQL explain formatting is active.
-    pub postgres: Option<brew_logical_planner::explain::Options>,
-    /// Pre-formatted physical plan description for plain Brew `EXPLAIN`.
-    pub physical_plan: Option<String>,
-}
-
-/// Engine-owned host executing and formatting an `EXPLAIN` operator for `brew-exec-vectorized`.
-///
-/// Keeps `brew-exec-vectorized` free of `brew-catalog`, `brew-pgtypes`, and `brew-exec-compiled`
-/// while allowing `physical::Explain` to run through the standard vectorized pipeline path.
-pub trait ExplainHost: std::fmt::Debug + Send + Sync {
-    /// Executes (if `analyze`) and formats the explain output for `request`.
-    ///
-    /// # Errors
-    /// Returns any execution or formatting error encountered while answering `EXPLAIN`.
-    fn explain(&self, request: &ExplainRequest<'_>) -> Result<brew_logical_planner::ExplainOutput>;
-}
-
-pub use brew_storage::TableResolver;
-
-/// Execution-time context passed to [`build_with_context`] when lowering a logical/physical plan
-/// into vectorized pipelines.
-///
-/// Keeps table resolution ([`TableResolver`]) cleanly separated from statement-level runtime
-/// hooks such as [`ExplainHost`], cancellation, memory budgets, and seam settings.
-#[derive(Debug)]
-pub struct BuildContext<'a, 'b> {
-    /// Table and virtual system-table resolver.
-    pub resolver: &'b dyn TableResolver<'a>,
-    /// Cancellation, memory budget, and session snapshot shared with the compiled backend.
-    pub execution: brew_pipeline::Execution<'b>,
-    /// Operator seam settings controlling execution strategies.
-    pub seams: &'b Settings,
-    /// Per-query operator timing and pipeline report.
-    pub report: &'b Report,
-    /// Optional [`ExplainHost`] used only when lowering `physical::Explain` operators.
-    pub explain: Option<Arc<dyn ExplainHost + 'a>>,
-}
-
-impl<'a, 'b> BuildContext<'a, 'b> {
-    /// Creates a build context with no `EXPLAIN` host attached.
-    #[must_use]
-    pub fn new(
-        resolver: &'b dyn TableResolver<'a>,
-        execution: brew_pipeline::Execution<'b>,
-        seams: &'b Settings,
-        report: &'b Report,
-    ) -> Self {
-        Self { resolver, execution, seams, report, explain: None }
-    }
-
-    /// Attaches an [`ExplainHost`] for lowering `physical::Explain` operators.
-    #[must_use]
-    pub fn with_explain(mut self, host: Option<Arc<dyn ExplainHost + 'a>>) -> Self {
-        self.explain = host;
-        self
-    }
-}
-
-/// Vectorized pipeline source executing a `physical::Explain` operator through [`ExplainHost`].
-///
-/// Reports `morsels() -> Some(1)` so `Pool::lease(1)` runs it synchronously on the calling thread
-/// with zero worker threads occupied, avoiding any deadlock when `EXPLAIN ANALYZE` runs the inner
-/// query on the same pool (including under `SET threads = 1`).
-#[derive(Debug)]
-pub(crate) struct ExplainSource<'a> {
-    host: Arc<dyn ExplainHost + 'a>,
-    request: ExplainRequest<'a>,
-    schema: Schema,
-    one: crate::scan::source::Handout,
-    chunks: std::sync::Mutex<Option<std::collections::VecDeque<Chunk>>>,
-}
-
-impl<'a> ExplainSource<'a> {
-    pub(crate) fn new(
-        host: Arc<dyn ExplainHost + 'a>,
-        request: ExplainRequest<'a>,
-        schema: Schema,
-    ) -> Self {
-        Self {
-            host,
-            request,
-            schema,
-            one: crate::scan::source::Handout::new(1),
-            chunks: std::sync::Mutex::new(None),
-        }
-    }
-}
-
-fn build_explain_chunks(
-    output: &brew_logical_planner::ExplainOutput,
-) -> Result<std::collections::VecDeque<Chunk>> {
-    use brew_logical_planner::ExplainColumns;
-    use std::collections::VecDeque;
-
-    match &output.columns {
-        ExplainColumns::KeyValue { key } => {
-            let key_vec =
-                Vector::from_values(LogicalType::Varchar, &[Value::Varchar((*key).to_owned())])?;
-            let val_vec =
-                Vector::from_values(LogicalType::Varchar, &[Value::Varchar(output.text.clone())])?;
-            Ok(VecDeque::from([Chunk::new(vec![key_vec, val_vec])?]))
-        }
-        ExplainColumns::SingleColumn { ty, split_lines, .. } => {
-            let values: Vec<Value> = if *split_lines {
-                output.text.lines().map(|line| Value::Varchar(line.to_owned())).collect()
-            } else {
-                vec![Value::Varchar(output.text.clone())]
-            };
-            let mut chunks = VecDeque::with_capacity(values.len().div_ceil(VECTOR_SIZE).max(1));
-            for slice in values.chunks(VECTOR_SIZE) {
-                let vector = Vector::from_values(ty.clone(), slice)?;
-                chunks.push_back(Chunk::new(vec![vector])?);
-            }
-            Ok(chunks)
-        }
-    }
-}
-
-impl GlobalSourceState for ExplainSource<'_> {
-    fn morsel(&self) -> Option<brew_pipeline::Morsel> {
-        self.one.take()
-    }
-
-    fn morsels(&self, _threads: usize, _weight: usize) -> Option<usize> {
-        Some(1)
-    }
-
-    fn read(
-        &self,
-        morsel: &mut brew_pipeline::Morsel,
-        out: &mut Chunk,
-    ) -> Result<brew_pipeline::Progress> {
-        use std::sync::PoisonError;
-
-        let mut guard = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.is_none() {
-            drop(guard);
-            let output = self.host.explain(&self.request)?;
-            let built = build_explain_chunks(&output)?;
-            guard = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
-            *guard = Some(built);
-        }
-        let queue = guard.as_mut().expect("explain chunks initialized");
-        match queue.pop_front() {
-            Some(chunk) => {
-                *out = chunk;
-                if queue.is_empty() {
-                    morsel.advance(1);
-                    Ok(brew_pipeline::Progress::Done)
-                } else {
-                    Ok(brew_pipeline::Progress::More)
-                }
-            }
-            None => {
-                *out = Chunk::empty(&self.schema.types());
-                morsel.advance(1);
-                Ok(brew_pipeline::Progress::Done)
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-#[derive(Debug, Default)]
-pub(crate) struct TestStore {
-    catalog: brew_catalog::Catalog,
-    tables: HashMap<(String, String, String), brew_storage_cask::CaskTable>,
-    custom: HashMap<(String, String, String), Arc<dyn TableStorage>>,
-}
-
-#[cfg(test)]
-impl TestStore {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    fn key(catalog: &str, schema: &str, table: &str) -> (String, String, String) {
-        (
-            catalog.to_ascii_lowercase(),
-            schema.to_ascii_lowercase(),
-            table.to_ascii_lowercase(),
-        )
-    }
-
-    pub(crate) fn create_table(
-        &mut self,
-        name: brew_catalog::QualifiedName,
-        columns: Vec<Field>,
-    ) -> Result<()> {
-        let key = Self::key(&name.catalog, &name.schema, &name.table);
-        let cask = brew_storage_cask::CaskTable::new(
-            name.catalog.clone(),
-            name.schema.clone(),
-            name.table.clone(),
-            columns.clone(),
-        )?;
-        self.catalog.create_table(name, columns)?;
-        self.tables.insert(key, cask);
-        Ok(())
-    }
-
-    pub(crate) fn create_native_table(
-        &mut self,
-        reader: Arc<dyn brew_storage::persisted::PersistedTable>,
-    ) -> Result<()> {
-        let name = brew_catalog::QualifiedName::new("memory", "main", reader.table_name());
-        let key = Self::key(&name.catalog, &name.schema, &name.table);
-        let columns = reader.fields().to_vec();
-        let cask = brew_storage_cask::CaskTable::from_persisted(
-            name.catalog.clone(),
-            name.schema.clone(),
-            name.table.clone(),
-            reader,
-            Vec::new(),
-            Vec::new(),
-        )?;
-        self.catalog.create_table(name, columns)?;
-        self.tables.insert(key, cask);
-        Ok(())
-    }
-
-    pub(crate) fn create_view(&mut self, view: brew_catalog::View) -> Result<()> {
-        self.catalog.create_view(view)
-    }
-
-    pub(crate) fn table_mut(
-        &mut self,
-        name: &brew_catalog::QualifiedName,
-    ) -> Result<&mut brew_storage_cask::CaskTable> {
-        let key = Self::key(&name.catalog, &name.schema, &name.table);
-        self.tables.get_mut(&key).ok_or_else(|| {
-            Error::catalog(format!("Table with name {} does not exist!", name.table))
-        })
-    }
-
-    pub(crate) fn insert_storage(
-        &mut self,
-        name: brew_catalog::QualifiedName,
-        storage: Arc<dyn TableStorage>,
-    ) -> Result<()> {
-        let key = Self::key(&name.catalog, &name.schema, &name.table);
-        let columns = storage.schema().to_vec();
-        self.catalog.create_table(name, columns)?;
-        self.custom.insert(key, storage);
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TestCatalog<'a>(pub &'a TestStore);
-
-#[cfg(test)]
-impl<'a> TableResolver<'a> for TestCatalog<'a> {
-    fn resolve_table(
-        &self,
-        catalog: &str,
-        schema: &str,
-        table: &str,
-    ) -> Result<&'a dyn TableStorage> {
-        let key = TestStore::key(catalog, schema, table);
-        if let Some(cask) = self.0.tables.get(&key) {
-            return Ok(cask as &'a dyn TableStorage);
-        }
-        if let Some(custom) = self.0.custom.get(&key) {
-            return Ok(custom.as_ref());
-        }
-        Err(Error::catalog(format!("Table with name {table} does not exist!")))
-    }
-
-    fn share(&self) -> Arc<dyn TableResolver<'a> + 'a> {
-        Arc::new(*self)
-    }
-}
 
 /// Builds the pipelines for a plan's root, for a query nothing will stop.
 ///
@@ -772,7 +483,7 @@ impl TopCut {
     }
 }
 
-struct BuildUnder<'a, 'b> {
+struct BuildUnder<'b> {
     cancel: &'b Cancel,
     memory: &'b Memory,
     seams: &'b Settings,
@@ -780,8 +491,8 @@ struct BuildUnder<'a, 'b> {
     report: &'b Report,
     /// A cutoff from a top N the caller runs, for the scan at the bottom of the plan.
     cutoff: Option<Arc<Cutoff>>,
-    /// Optional statement-level `EXPLAIN` host for `physical::Explain` operators.
-    explain: Option<Arc<dyn ExplainHost + 'a>>,
+    /// Optional read-only planning metadata consumed by `physical::Explain` operators.
+    explain: Option<ExplainMetadata<'b>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -798,7 +509,7 @@ struct AggregateBound {
 fn build_measured_with_sink<'a>(
     plan: &'a Plan,
     catalog: &dyn TableResolver<'a>,
-    under: BuildUnder<'a, '_>,
+    under: BuildUnder<'_>,
     sink: Option<Arc<dyn GlobalSinkState + 'a>>,
     pruning_only: Option<NodeRef>,
     handoffs: Vec<Arc<Sideways<'a>>>,
@@ -866,7 +577,7 @@ pub(crate) struct Round<'a> {
 fn build_from<'a>(
     plan: &'a Plan,
     catalog: &dyn TableResolver<'a>,
-    under: BuildUnder<'a, '_>,
+    under: BuildUnder<'_>,
     sink: Option<Arc<dyn GlobalSinkState + 'a>>,
     pruning_only: Option<NodeRef>,
     handoffs: Vec<Arc<Sideways<'a>>>,
@@ -891,6 +602,8 @@ fn build_from<'a>(
         session,
         report,
         explain,
+        force_profiling: false,
+        pipeline_offset: 0,
         shape,
         done: Vec::new(),
         reads: false,
@@ -2753,7 +2466,11 @@ struct Building<'a, 'b> {
     /// What `SET` has left the settings at, which only `duckdb_settings()` reads.
     session: &'b Session,
     report: &'b Report,
-    explain: Option<Arc<dyn ExplainHost + 'a>>,
+    explain: Option<ExplainMetadata<'b>>,
+    /// Forces per-operator CPU profiling regardless of session setting (for `EXPLAIN ANALYZE`).
+    force_profiling: bool,
+    /// Offset added to pipeline IDs when closing pipelines (isolates child `EXPLAIN ANALYZE` DAGs).
+    pipeline_offset: u32,
     shape: Shape,
     /// The pipelines closed so far, in the order they have to run.
     done: Vec<Pipeline<'a>>,
@@ -2892,6 +2609,22 @@ fn pragma_name(plan: &Plan, args: Slice) -> Result<String> {
     }
 }
 
+/// Evaluates `brew_device_card(path[, iterations])` arguments and wraps the rows in [`Metadata`].
+fn device_card_table(plan: &Plan, args: Slice, index: u32, columns: Slice) -> Result<Metadata> {
+    let values: Vec<&Value> = plan
+        .expr_list(args)
+        .iter()
+        .map(|argument| match plan.expr_as::<ConstantExpr>(*argument) {
+            Some(constant) => Ok(plan.value(constant.value)),
+            None => Err(Error::not_implemented(
+                "brew_device_card() given an argument that is not a constant",
+            )),
+        })
+        .collect::<Result<_>>()?;
+    let (fields, rows) = brew_system_tables::device_card_from_values(&values)?;
+    Metadata::new(TableFunction::BrewDeviceCard.name(), &fields, &rows, plan, index, columns)
+}
+
 impl<'a> Building<'a, '_> {
     /// The id of the operator holding the side of this node that has to finish first.
     ///
@@ -2910,12 +2643,13 @@ impl<'a> Building<'a, '_> {
         sink: Arc<dyn GlobalSinkState + 'a>,
     ) {
         self.reads |= segment.reads;
-        let mut pipeline = Pipeline::new(PipelineId(id), segment.source, sink);
+        let offset = self.pipeline_offset;
+        let mut pipeline = Pipeline::new(PipelineId(id + offset), segment.source, sink);
         for stream in segment.streams {
             pipeline = pipeline.then(stream);
         }
         for after in segment.after {
-            pipeline = pipeline.after(PipelineId(after));
+            pipeline = pipeline.after(PipelineId(after + offset));
         }
         self.done.push(pipeline);
         self.drivers.push(self.report.driving(id));
@@ -2969,7 +2703,7 @@ impl<'a> Building<'a, '_> {
         detail: Option<&str>,
     ) -> Arc<Counters> {
         let mut counters = Counters::new(id, pipeline, kind)
-            .charging_cpu(profiling(self.session))
+            .charging_cpu(self.force_profiling || profiling(self.session))
             .under(self.consumer(id, also));
         if let Some(detail) = detail {
             counters = counters.detailed(detail);
@@ -3092,7 +2826,7 @@ impl<'a> Building<'a, '_> {
             }
             Some(TableFunction::PragmaStorageInfo) => {
                 let written = pragma_name(plan, args)?;
-                let table = self.catalog_system_table(
+                let table = self.system_table(
                     TableFunction::PragmaStorageInfo.name(),
                     Some(&written),
                     plan,
@@ -3157,7 +2891,7 @@ impl<'a> Building<'a, '_> {
                 Segment::new(Arc::new(Watched::new(table, counters)), schema)
             }
             Some(TableFunction::BrewDeviceCard) => {
-                let table = device_card(plan, args, index, columns)?;
+                let table = device_card_table(plan, args, index, columns)?;
                 let schema = table.schema().clone();
                 let counters = self.watch(
                     reference,
@@ -3202,54 +2936,7 @@ impl<'a> Building<'a, '_> {
                 | TableFunction::PragmaShowDatabases
                 | TableFunction::PragmaShowTablesExpanded),
             ) => {
-                let table = match function {
-                    TableFunction::BrewLinks
-                    | TableFunction::DuckdbTypes
-                    | TableFunction::DuckdbFunctions
-                    | TableFunction::DuckdbDatabases
-                    | TableFunction::DuckdbSchemas
-                    | TableFunction::DuckdbTables
-                    | TableFunction::DuckdbViews
-                    | TableFunction::DuckdbTriggers
-                    | TableFunction::DuckdbSequences
-                    | TableFunction::DuckdbIndexes
-                    | TableFunction::DuckdbDependencies
-                    | TableFunction::DuckdbConstraints
-                    | TableFunction::DuckdbColumns
-                    | TableFunction::PragmaDatabaseSize
-                    | TableFunction::PragmaShowTables
-                    | TableFunction::PragmaShowDatabases
-                    | TableFunction::PragmaShowTablesExpanded => self.catalog_system_table(
-                        function.name(),
-                        None,
-                        plan,
-                        index,
-                        columns,
-                    )?,
-                    TableFunction::BrewWriteMetrics => write_metrics(plan, index, columns)?,
-                    TableFunction::BrewCodecMetrics => codec_metrics(plan, index, columns)?,
-                    TableFunction::BrewStatementMetrics => statement_metrics(plan, index, columns)?,
-                    TableFunction::DuckdbKeywords => keywords(plan, index, columns)?,
-                    TableFunction::DuckdbSettings => {
-                        settingnames(self.session, plan, index, columns)?
-                    }
-                    TableFunction::DuckdbExtensions => extensions(plan, index, columns)?,
-                    TableFunction::DuckdbOptimizers => optimizers(plan, index, columns)?,
-                    TableFunction::DuckdbDialects => dialects(plan, index, columns)?,
-                    TableFunction::DuckdbGrammarExtensions => {
-                        grammar_extensions(plan, index, columns)?
-                    }
-                    TableFunction::DuckdbVariables => {
-                        variablenames(self.session, plan, index, columns)?
-                    }
-                    TableFunction::DuckdbPreparedStatements => {
-                        preparednames(self.session, plan, index, columns)?
-                    }
-                    TableFunction::PragmaVersion => version(plan, index, columns)?,
-                    TableFunction::PragmaPlatform => platform(plan, index, columns)?,
-                    TableFunction::PragmaUserAgent => user_agent(plan, index, columns)?,
-                    _ => strategies(plan, index, columns)?,
-                };
+                let table = self.system_table(function.name(), None, plan, index, columns)?;
                 let schema = table.schema().clone();
                 // `EXPLAIN` names the table rather than the operator, because every one of
                 // these is the same operator and a plan that said `Metadata` four times
@@ -3407,7 +3094,7 @@ impl<'a> Building<'a, '_> {
         })
     }
 
-    fn catalog_system_table(
+    fn system_table(
         &self,
         name: &str,
         arg: Option<&str>,
@@ -3415,15 +3102,31 @@ impl<'a> Building<'a, '_> {
         index: u32,
         columns: Slice,
     ) -> Result<Metadata> {
-        let provider = self.catalog.system_tables().ok_or_else(|| {
-            Error::not_implemented(format!(
-                "system table \"{name}\" requires a registered SystemTableProvider"
-            ))
-        })?;
-        let context = SystemTableContext { session: self.session, memory: self.memory };
-        let (fields, rows) = provider.query_rows(name, arg, context)?.ok_or_else(|| {
-            Error::not_implemented(format!("system table \"{name}\" is not registered"))
-        })?;
+        let strategy_rows = if name == TableFunction::BrewStrategies.name() {
+            registries().rows()
+        } else {
+            Vec::new()
+        };
+        let context = SystemTableContext::new(self.session, self.memory)
+            .with_strategies(&strategy_rows)
+            .with_optimizers(&brew_logical_planner::optimizer::UPSTREAM);
+        let provider = self.catalog.system_tables();
+        let resolved = match provider {
+            Some(provider) => provider.query_rows(name, arg, context)?,
+            None => None,
+        };
+        let (fields, rows) = match resolved {
+            Some(table) => table,
+            None => brew_system_tables::query_runtime_rows(name, arg, context)?.ok_or_else(|| {
+                if provider.is_none() {
+                    Error::not_implemented(format!(
+                        "system table \"{name}\" requires a registered SystemTableProvider"
+                    ))
+                } else {
+                    Error::not_implemented(format!("system table \"{name}\" is not registered"))
+                }
+            })?,
+        };
         Metadata::new(name, &fields, &rows, plan, index, columns)
     }
 
