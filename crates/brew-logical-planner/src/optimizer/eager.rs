@@ -284,6 +284,15 @@ fn worth(
     }
     let kept: Vec<(ColumnBinding, LogicalType)> =
         side.iter().filter(|(binding, _)| wanted.contains(binding)).cloned().collect();
+    // A partial grouping cannot reduce rows already unique on one of its keys. Besides adding
+    // work, it would be removed by JoinedRowsAreGroups later in this sequence, leaving a
+    // projection that the next eager pass would group again. Empty scans have this proof too.
+    if kept
+        .iter()
+        .any(|(binding, _)| crate::optimizer::unique::unique(plan, below, *binding, stats))
+    {
+        return None;
+    }
     let narrow = |ty: &LogicalType| {
         ty.is_integer() || ty.is_temporal() || matches!(ty, LogicalType::Decimal { .. })
     };
@@ -568,6 +577,31 @@ mod tests {
         "    Get memory.main.c AS c #0 [k::BIGINT, name::VARCHAR]\n",
         "    Get memory.main.o AS o #1 [c::BIGINT, price::DECIMAL(15,2)]\n",
     );
+
+    #[test]
+    fn a_partial_grouping_does_not_wrap_rows_already_unique_on_its_keys() {
+        for rows in [0, 10] {
+            let mut plan = Plan::parse(JOINED).expect("plan");
+            for node in 0..u32::try_from(plan.node_count()).unwrap() {
+                let Some(get) = plan.node(node).downcast_ref::<crate::plan::Get>().copied() else {
+                    continue;
+                };
+                if get.index != 1 {
+                    continue;
+                }
+                let mut fields = plan.field_list(get.columns).to_vec();
+                fields[0].not_null = true;
+                let columns = plan.add_fields(&fields);
+                plan.node_mut(node).downcast_mut::<crate::plan::Get>().unwrap().columns = columns;
+            }
+            let mut facts = Facts::new();
+            facts.record("memory", "main", "o", rows);
+            facts.record_distinct("memory", "main", "o", "c", rows, Provenance::Dictionary);
+            let before = plan.to_string();
+            push(&mut plan, &facts, &[]);
+            assert_eq!(plan.to_string(), before, "{rows} unique rows need no partial grouping");
+        }
+    }
 
     #[test]
     fn a_sum_moves_below_a_join_that_brings_in_a_string_to_group_by() {

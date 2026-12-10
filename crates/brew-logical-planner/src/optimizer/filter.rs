@@ -196,9 +196,14 @@ impl Pass for FilterPushdown {
 
 /// Moves every predicate in `plan` as far down as it can go.
 pub fn push(plan: &mut Plan) {
-    let mut tables = Tables::new();
-    let root = node(plan, plan.root(), Vec::new(), &mut tables);
+    let root = push_at(plan, plan.root());
     plan.set_root(root);
+}
+
+/// Places predicates in a subtree whose relation layout was changed by a later rewrite.
+pub(crate) fn push_at(plan: &mut Plan, at: NodeRef) -> NodeRef {
+    let mut tables = Tables::new();
+    node(plan, at, Vec::new(), &mut tables)
 }
 
 /// Rewrites the plan under `at` with `pending` applied somewhere at or below it.
@@ -219,8 +224,20 @@ fn node(plan: &mut Plan, at: NodeRef, pending: Vec<ExprRef>, tables: &mut Tables
             matched_relation.downcast_ref::<logical::Filter>().copied()
         {
             {
-                let mut parts = pending;
-                split(plan, predicate, &mut parts);
+                let mut own = Vec::new();
+                split(plan, predicate, &mut own);
+                // An OR above a join can derive a condition already placed here. Retain the
+                // local order when merging that duplicate, instead of promoting its arriving
+                // copy on the next run. Independent filters retain their outer-first order.
+                let repeated = pending.iter().any(|&part| {
+                    !walk::volatile(plan, part)
+                        && own.iter().any(|&other| walk::same(plan, part, other))
+                });
+                let mut parts: Vec<_> = if repeated {
+                    own.into_iter().chain(pending).collect()
+                } else {
+                    pending.into_iter().chain(own).collect()
+                };
                 transitive::within(plan, &mut parts);
                 node(plan, input, parts, tables)
             }
@@ -1042,6 +1059,14 @@ fn split(plan: &mut Plan, predicate: ExprRef, into: &mut Vec<ExprRef>) {
             split(plan, child, into);
         }
     } else {
+        // A prior condition may already have derived this conjunct from an OR. Join condition
+        // lists need the same duplicate handling as filters, including when that derived
+        // conjunct precedes an explicitly written copy.
+        if !walk::volatile(plan, predicate)
+            && into.iter().any(|&other| walk::same(plan, predicate, other))
+        {
+            return;
+        }
         into.push(predicate);
         shared(plan, predicate, into);
         narrowed(plan, predicate, into);
@@ -2067,6 +2092,31 @@ Filter ((#0.0::INTEGER > 1::INTEGER)::BOOLEAN AND (#0.1::VARCHAR = 'a'::VARCHAR)
   Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]
 ";
         assert_eq!(pushed(before), after);
+    }
+
+    #[test]
+    fn a_rederived_predicate_keeps_the_existing_filter_order() {
+        let before = concat!(
+            "Filter (((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::INTEGER = 3::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 4::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN\n",
+            "  Join INNER on=[(#0.1::INTEGER = #1.1::INTEGER)::BOOLEAN]\n",
+            "    Filter ((#0.2::INTEGER > 5::INTEGER)::BOOLEAN AND ((#0.0::INTEGER = 1::INTEGER)::BOOLEAN OR (#0.0::INTEGER = 3::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN\n",
+            "      Get memory.main.t AS t #0 [a::INTEGER, k::INTEGER, v::INTEGER]\n",
+            "    Get memory.main.u AS u #1 [a::INTEGER, k::INTEGER]\n",
+        );
+        let once = pushed(before);
+        assert_eq!(pushed(&once), once);
+    }
+
+    #[test]
+    fn a_derived_join_condition_is_not_added_beside_its_explicit_copy() {
+        let before = concat!(
+            "Join LEFT on=[(((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#1.1::INTEGER = 1::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#1.1::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN, (#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
+            "  Get memory.main.t AS t #0 [k::INTEGER]\n",
+            "  Get memory.main.u AS u #1 [k::INTEGER, v::INTEGER]\n",
+        );
+        let once = pushed(before);
+        assert_eq!(pushed(&once), once);
+        assert_eq!(once.matches("(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN").count(), 3);
     }
 
     #[test]

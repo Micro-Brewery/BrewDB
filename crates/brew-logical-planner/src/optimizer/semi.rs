@@ -181,7 +181,8 @@ impl Pass for DistinctToSemi {
 ///
 /// A plan where anything outside the join reads a column of the right side, on the same grounds
 /// [`convert`] refuses one.
-pub fn narrow(plan: &mut Plan) {
+pub fn narrow(plan: &mut Plan) -> bool {
+    let mut changed = false;
     for node in top_down(plan) {
         let Some(logical::Aggregate { input, groups, aggregates, .. }) =
             (plan.node(node)).downcast_ref::<logical::Aggregate>().copied()
@@ -209,7 +210,9 @@ pub fn narrow(plan: &mut Plan) {
             Box::new(logical::Join { left, right, kind: JoinKind::Semi, conditions, build })
                 as Box<dyn crate::plan::LogicalOperator>,
         );
+        changed = true;
     }
+    changed
 }
 
 /// Moves a semi or an anti join below the inner join under it, when it only reads one side.
@@ -225,6 +228,15 @@ impl Pass for SemiPushdown {
 
     fn run(&self, plan: &mut Plan, context: &Context) -> Result<()> {
         lower(plan, context.facts());
+        // Moving a semi join below an inner join can expose that inner join directly under
+        // DISTINCT, making its unused side another existence test. Finish that reduction here.
+        // Each conversion removes one reachable inner join; lowering preserves their count,
+        // so this is a bounded reduction, not a loop over the optimizer's pass sequence.
+        if !context.is_disabled("distinct_to_semi") {
+            while narrow(plan) {
+                lower(plan, context.facts());
+            }
+        }
         Ok(())
     }
 }
@@ -464,7 +476,9 @@ fn answers(plan: &Plan, side: NodeRef, gathered: &TableSet, needed: &TableSet) -
 /// that changes what a node produces has to know it is the only one asking.
 fn parents(plan: &Plan, at: NodeRef) -> usize {
     let mut found = 0;
-    for node in 0..u32::try_from(plan.node_count()).unwrap_or(u32::MAX) {
+    // Rewrites leave their old nodes in the arena. Only a parent reachable from the current
+    // root can observe an in-place change to this join's output.
+    for node in top_down(plan) {
         found += plan.node(node).inputs().filter(|&child| child == at).count();
     }
     found
@@ -528,6 +542,52 @@ mod tests {
         narrow(&mut plan);
         plan.validate().unwrap_or_else(|error| panic!("{text} did not stay valid: {error}"));
         plan.to_string()
+    }
+
+    #[test]
+    fn an_unreachable_old_parent_does_not_prevent_distinct_to_semi() {
+        let text = concat!(
+            "Aggregate #2 groups=[#0.0::INTEGER] aggregates=[]\n",
+            "  Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
+            "    Get memory.main.t AS t #0 [k::INTEGER]\n",
+            "    Get memory.main.u AS u #1 [k::INTEGER]\n",
+        );
+        let mut plan = Plan::parse(text).expect("plan");
+        let old_parent = plan.node(plan.root()).snapshot();
+        plan.add_node(old_parent);
+        narrow(&mut plan);
+        plan.validate().expect("valid semi join");
+        assert!(plan.to_string().contains("Join SEMI"));
+    }
+
+    #[test]
+    fn semi_pushdown_finishes_distinct_reductions_it_exposes() {
+        use crate::optimizer::pass::{Context, Pass};
+        use std::sync::Arc;
+
+        let mut facts = Facts::new();
+        for (table, rows) in [("t", 1000), ("u", 10), ("v", 100)] {
+            facts.record("memory", "main", table, rows);
+        }
+        let mut context = Context::new();
+        context.measure(Arc::new(facts));
+        let mut plan = Plan::parse(concat!(
+            "Aggregate #3 groups=[#0.1::VARCHAR] aggregates=[]\n",
+            "  Join INNER on=[(#1.1::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
+            "    Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
+            "      Get memory.main.t AS t #0 [k::INTEGER, name::VARCHAR]\n",
+            "      Get memory.main.u AS u #1 [k::INTEGER, day::INTEGER]\n",
+            "    Get memory.main.v AS v #2 [day::INTEGER]\n",
+        ))
+        .expect("plan");
+        narrow(&mut plan);
+        super::SemiPushdown.run(&mut plan, &context).expect("reduce");
+        plan.validate().expect("valid reduced plan");
+        let once = plan.to_string();
+        assert!(!once.contains("Join INNER"), "{once}");
+        assert_eq!(once.matches("Join SEMI").count(), 2);
+        super::SemiPushdown.run(&mut plan, &context).expect("settles");
+        assert_eq!(plan.to_string(), once);
     }
 
     /// The same for the pass that moves a semi join below the join under it, with the row counts
