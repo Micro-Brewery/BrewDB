@@ -486,6 +486,9 @@ impl Deparse<'_> {
         distinct: bool,
         filter: Option<ExprRef>,
     ) -> String {
+        let (name, export) = name
+            .strip_suffix(brew_functions::aggregate::EXPORTED)
+            .map_or((name, ""), |inner| (inner, brew_functions::aggregate::EXPORTED));
         let (name, star) = match name {
             "count_star" => ("count", true),
             other => (function_name(other), false),
@@ -499,7 +502,7 @@ impl Deparse<'_> {
             Some(filter) => format!(" FILTER (WHERE {})", self.expr(filter)),
             None => String::new(),
         };
-        format!("{}({distinct}{arguments}){filter}", quote_identifier(name))
+        format!("{}({distinct}{arguments}){filter}{export}", quote_identifier(name))
     }
 
     /// A cast. A constant cast to a type is that type's constant, the way the planner folds it

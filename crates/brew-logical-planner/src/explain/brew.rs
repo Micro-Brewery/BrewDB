@@ -109,6 +109,43 @@ impl ExplainFormatter for BrewExplainFormatter<'_> {
     }
 }
 
+/// The optimized logical tree, with SQL aggregate calls labelled using their input columns.
+pub fn optimized(plan: &Plan) -> ExplainOutput {
+    use super::pg_deparse::{Deparse, Names};
+    let zone = brew_pgtypes::FixedZone::utc();
+    let settings = brew_pgtypes::OutputSettings {
+        date_format: brew_pgtypes::DateFormat::ISO_MDY,
+        interval_style: brew_pgtypes::IntervalStyle::Postgres,
+        extra_float_digits: 1,
+        bytea_output: brew_pgtypes::ByteaOutput::Hex,
+        time_zone: &zone,
+    };
+    let names = Names::of(plan);
+    let expressions =
+        Deparse { plan, names: &names, settings: &settings, prefix: false, own: None };
+    let mut text = String::new();
+    let mut stack = vec![(plan.root(), 0)];
+    while let Some((at, depth)) = stack.pop() {
+        let op = plan.node(at);
+        let _ = writeln!(text, "{}{}", "  ".repeat(depth), plan.operator(at));
+        let calls = op
+            .downcast_ref::<logical::Aggregate>()
+            .map(|op| op.aggregates)
+            .or_else(|| op.downcast_ref::<logical::GroupingSets>().map(|op| op.aggregates));
+        if let Some(calls) = calls.filter(|calls| !calls.is_empty()) {
+            let _ = writeln!(
+                text,
+                "{}Aggregates: {}",
+                "  ".repeat(depth + 1),
+                expressions.exprs(plan.expr_list(calls)).join(", ")
+            );
+        }
+        let children: Vec<_> = op.inputs().collect();
+        stack.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
+    }
+    ExplainOutput { text, columns: ExplainColumns::KeyValue { key: "logical_opt" } }
+}
+
 /// Whether `EXPLAIN` was asked what the planner knew.
 ///
 /// A named pair rather than a `bool`, because `explain_with(plan, context, seams, true)` at a call

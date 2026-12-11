@@ -244,7 +244,7 @@ dependencies = [
 [[package]]
 name = "brewdb-testing"
 version = "0.3.1"
-source = "git+ssh://git@code.fineres.com:7999/~wenlong/brewdb-testing.git?rev=7e944721bd32a5f51edcfd07eff13c396588e58a#7e944721bd32a5f51edcfd07eff13c396588e58a"
+source = "git+ssh://git@code.fineres.com:7999/~wenlong/brewdb-testing.git?rev=c26e1a2e6c45947c518e1600f656c4477e960597#c26e1a2e6c45947c518e1600f656c4477e960597"
 dependencies = [
  "brew",
 ]

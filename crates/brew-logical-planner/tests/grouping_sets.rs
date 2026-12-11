@@ -127,10 +127,10 @@ fn grouping_rejects_ungrouped_arguments_and_forbidden_scopes() {
 
 #[test]
 fn cube_expansion_is_bounded_before_allocating_exponential_plans() {
-    let sql = "SELECT count(*) FROM (VALUES (1)) t(a) GROUP BY CUBE(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)";
+    let sql = "SELECT count(*) FROM (VALUES (1)) t(a) GROUP BY CUBE(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)";
     let ast = brew_parser_duckdb::parse_ast(sql).unwrap();
     let error = brew_logical_planner::bind::bind(&ast, &brew_catalog::Catalog::new()).unwrap_err();
-    assert!(error.to_string().contains("4096"), "{error}");
+    assert!(error.to_string().contains("65535"), "{error}");
 }
 
 #[test]

@@ -71,10 +71,21 @@ pub(crate) fn build_static_explain<'a>(
     resolver: &dyn TableResolver<'a>,
     seams: &Settings,
     metadata: Option<ExplainMetadata<'_>>,
+    session: &Session,
 ) -> Result<(ExplainChunks, Schema)> {
     let mut inner = plan.clone();
     inner.set_root(explain_op.logical_input);
 
+    if explain_op.postgres.is_none()
+        && session
+            .get("explain_output")
+            .is_some_and(|value| value.eq_ignore_ascii_case("optimized_only"))
+    {
+        let output = brew_logical_planner::explain::brew::optimized(&inner);
+        let schema = explain_op.output.clone();
+        let chunks = build_explain_chunks(&output)?;
+        return Ok((ExplainChunks::new(schema.clone(), chunks), schema));
+    }
     let physical_plan = (!explain_op.codegen && explain_op.postgres.is_none()).then(|| {
         let mut out = String::from("Vectorized physical plans\n");
         out.push_str(&physical.explain_from(explain_op.input));

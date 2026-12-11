@@ -3,7 +3,7 @@
 use super::*;
 use brew_parser::ast::{GroupingItem, GroupingRef};
 
-const MAX_SETS: usize = 4096;
+const MAX_SETS: usize = 65_535;
 
 pub(super) struct Items {
     pub(super) expressions: Vec<(ast::ExprRef, ast::ExprRef)>,
@@ -13,7 +13,7 @@ pub(super) struct Items {
 fn capacity(count: Option<usize>) -> Result<usize> {
     count
         .filter(|&count| count <= MAX_SETS)
-        .ok_or_else(|| Error::binder("GROUP BY expands to more than 4096 grouping sets"))
+        .ok_or_else(|| Error::parser(format!("Maximum grouping set count of {MAX_SETS} exceeded")))
 }
 
 fn product(left: &[Vec<u32>], right: &[Vec<u32>]) -> Result<Vec<Vec<u32>>> {
@@ -47,7 +47,15 @@ fn item(
         GroupingItem::Tuple(children) => (children, 0),
         GroupingItem::Rollup(children) => (children, 1),
         GroupingItem::Cube(children) => (children, 2),
-        GroupingItem::Sets(children) => (children, 3),
+        GroupingItem::Sets(children) => {
+            let mut sets = Vec::new();
+            for &child in ast.grouping_list(children) {
+                let more = item(ast, child, leaves, depth + 1)?;
+                capacity(sets.len().checked_add(more.len()))?;
+                sets.extend(more);
+            }
+            return Ok(sets);
+        }
     };
     let children = ast
         .grouping_list(children)
@@ -71,18 +79,14 @@ fn item(
             }
             Ok(sets)
         }
-        2 => {
+        _ => {
             let mut sets = vec![Vec::new()];
             for child in &children {
+                capacity(sets.len().checked_mul(1 + child.len()))?;
                 let included = product(&sets, child)?;
-                capacity(sets.len().checked_add(included.len()))?;
                 sets.extend(included);
             }
             Ok(sets)
-        }
-        _ => {
-            capacity(Some(children.iter().map(Vec::len).sum()))?;
-            Ok(children.into_iter().flatten().collect())
         }
     }
 }
@@ -103,18 +107,34 @@ impl Binder<'_> {
         args: &[ast::ExprRef],
         scope: &Scope,
     ) -> Result<ExprRef> {
-        if self.in_aggregate || self.in_filter || args.is_empty() || args.len() > 63 {
+        if self.in_aggregate || self.in_filter {
             return Err(Error::binder(
-                "GROUPING requires 1 to 63 grouping expressions outside aggregate arguments",
+                "GROUPING is not supported inside aggregate arguments or aggregate filters",
             ));
         }
-        let Some(aggregation) = self.aggregation.as_ref() else {
-            return Err(Error::binder("GROUPING cannot be used without GROUP BY"));
+        if self.clause == "WHERE clause" {
+            return Err(Error::binder(format!("GROUPING is not supported in the {}", self.clause)));
+        }
+        let Some(aggregation) = self.aggregation.as_ref().filter(|a| !a.groups.is_empty()) else {
+            return Err(Error::binder("GROUPING statement cannot be used without groups"));
         };
+        let count = if args.is_empty() { aggregation.groups.len() } else { args.len() };
+        if count > 63 {
+            return Err(Error::binder(
+                "GROUPING statement cannot have more than 63 grouping columns",
+            ));
+        }
         let index = aggregation.index;
         let groups = aggregation.groups.clone();
         let advanced = aggregation.sets.is_some();
-        let mut positions = Vec::new();
+        if args.is_empty() {
+            return Ok(if advanced {
+                self.column(index, groups.len(), LogicalType::BigInt)
+            } else {
+                self.add_constant(Value::BigInt(0))
+            });
+        }
+        let mut positions = Vec::with_capacity(count);
         for &arg in args {
             let before = std::mem::replace(&mut self.in_aggregate, true);
             let bound = self.bind_expr(ast, arg, scope);
@@ -122,9 +142,7 @@ impl Binder<'_> {
             let bound = bound?;
             let position =
                 groups.iter().position(|&key| self.same_expr(key, bound)).ok_or_else(|| {
-                    Error::binder(
-                        "GROUPING argument must be a grouping expression of this query block",
-                    )
+                    Error::binder("GROUPING argument must be a grouping column of this query block")
                 })?;
             positions.push(position);
         }

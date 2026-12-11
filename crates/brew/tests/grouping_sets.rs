@@ -196,3 +196,25 @@ fn cancelled_grouping_sets_release_the_statement_and_can_run_again() {
         ]
     );
 }
+
+#[test]
+fn sum_cascade_preserves_wide_totals_empty_groups_and_duplicate_subtotals() {
+    let db = Database::new();
+    execute(&db, "CREATE TABLE sums(g INT, v BIGINT)");
+    let sql =
+        "SELECT g, grouping(), sum(v) FROM sums GROUP BY GROUPING SETS ((g), (), ()) ORDER BY ALL";
+    for insert in [
+        None,
+        Some(
+            "INSERT INTO sums VALUES (1, 9223372036854775807), (1, 9223372036854775807), (NULL, NULL)",
+        ),
+    ] {
+        if let Some(insert) = insert {
+            execute(&db, insert);
+        }
+        execute(&db, "PRAGMA disable_optimizer");
+        let reference = rows(&db, sql);
+        execute(&db, "PRAGMA enable_optimizer");
+        assert_eq!(rows(&db, sql), reference);
+    }
+}

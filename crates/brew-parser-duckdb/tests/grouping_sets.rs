@@ -16,8 +16,6 @@ fn advanced_grouping_survives_deparse_and_shape_round_trips() {
         "SELECT a FROM t GROUP BY GROUPING SETS ((a, b), (a), (), (a, b))",
         "SELECT a FROM t GROUP BY CUBE(a, b)",
         "SELECT count(*) FROM t GROUP BY ()",
-        "SELECT count(*) FROM t GROUP BY ROLLUP()",
-        "SELECT count(*) FROM t GROUP BY CUBE()",
         "SELECT a FROM t GROUP BY GROUPING SETS (ROLLUP((a, b), c), (a), ())",
         "SELECT grouping_id(a) FROM t GROUP BY ROLLUP(a)",
     ] {
@@ -79,4 +77,21 @@ fn repeated_grouping_sets_are_retained_as_separate_instances() {
     let root = ast.grouping_list(selection(&ast).groupings)[0];
     let GroupingItem::Sets(children) = ast.grouping(root) else { panic!("sets") };
     assert_eq!(ast.grouping_list(children).len(), 3);
+}
+
+#[test]
+fn cube_and_rollup_need_a_grouping_item() {
+    for op in ["CUBE", "ROLLUP"] {
+        assert!(parse_ast(&format!("SELECT count(*) FROM t GROUP BY {op}()")).is_err());
+    }
+}
+
+#[test]
+fn ordinary_grouping_flattens_parenthesized_keys_and_preserves_explicit_rows() {
+    for (sql, count) in
+        [("SELECT 1 FROM t GROUP BY (a, (b, c))", 3), ("SELECT 1 FROM t GROUP BY ROW(a, b)", 1)]
+    {
+        let ast = parse_ast(sql).unwrap();
+        assert_eq!(ast.expr_list(selection(&ast).group_by).len(), count);
+    }
 }
