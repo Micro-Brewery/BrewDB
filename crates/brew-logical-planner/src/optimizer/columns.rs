@@ -38,10 +38,10 @@
 use crate::plan as logical;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use brew_common::{LogicalType, Result};
 use crate::plan::{
     AggregateExpr, ColumnBinding, ColumnExpr, ExprRef, InputExpr, JoinKind, NodeRef, Plan, Slice,
 };
+use brew_common::{LogicalType, Result};
 
 use crate::optimizer::pass::{Context, Pass, top_down};
 
@@ -99,7 +99,8 @@ pub fn unread_queries(plan: &mut Plan) -> bool {
                     .map(|join| (join.left, join.right))
             });
         let Some((left, right)) = pair else { continue };
-        if crate::optimizer::link::absorbed(plan, &consumers, at) && crate::optimizer::eliminate::unread(plan, right, at)
+        if crate::optimizer::link::absorbed(plan, &consumers, at)
+            && crate::optimizer::eliminate::unread(plan, right, at)
         {
             crate::optimizer::eliminate::stand_in(plan, at, left, &consumers);
             // What read the join reads its left side now, which a join above asks about.
@@ -355,6 +356,10 @@ fn counts(plan: &Plan, call: ExprRef) -> bool {
 /// domain, and a rewrite of one of the two copies leaves two nodes with the same index. The column
 /// is rebound everywhere it is read, so taking out the copy under the domain's grouping rebound the
 /// reads of the other copy too, and those then named a table that was not under them.
+///
+/// # Panics
+///
+/// Panics if a physical input slot occurs in the logical plan.
 pub fn forward(plan: &mut Plan) {
     let order = top_down(plan);
     let untouched = untouched(plan, &order);

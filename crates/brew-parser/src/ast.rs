@@ -1462,7 +1462,7 @@ pub enum JoinKind {
 /// One expression.
 ///
 /// Twenty four bytes, which is the widest variant rounded up. The precedence chain in the grammar
-/// does not survive into here: twenty levels of `X <- Y Tail*` become one [`Expr::Binary`] tree,
+/// does not survive into here: twenty levels of `X <- Y Tail*` become one [`BinaryExpr`] tree,
 /// because the levels exist to make the grammar unambiguous and mean nothing afterwards.
 pub use crate::expression::{
     BetweenExpr, BinaryExpr, CaseExpr, CastExpr, ColumnExpr, ColumnsExpr, DefaultExpr, ExistsExpr,

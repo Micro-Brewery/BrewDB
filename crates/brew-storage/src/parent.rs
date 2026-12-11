@@ -848,8 +848,8 @@ fn spent(held: &HashMap<usize, Option<Arc<Vector>>>) -> usize {
 mod tests {
     use std::sync::Arc;
 
-    use brew_common::{LogicalType, Result, Value};
     use crate::MemoryTable;
+    use brew_common::{LogicalType, Result, Value};
     use brew_vector::{Chunk, Form, NO_ROW, Validity, Vector};
 
     use super::{Directory, Parent};

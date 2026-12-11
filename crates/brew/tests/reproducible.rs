@@ -62,9 +62,7 @@ fn reads(database: &Database) -> Reads {
         .with_table_storage(&name, |storage| {
             match storage.row_storage().expect("row storage").rows() {
                 Rows::Native(reader) => {
-                    brew_storage_cask::cask_reader(reader.as_ref())
-                        .expect("native reader")
-                        .reads()
+                    brew_storage_cask::cask_reader(reader.as_ref()).expect("native reader").reads()
                 }
                 Rows::Memory(_) | Rows::Grown(_, _) | Rows::Masked(..) => {
                     panic!("the table has rows in memory, so this test is not testing a file")

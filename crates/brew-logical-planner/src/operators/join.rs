@@ -97,11 +97,17 @@ impl LogicalOperator for Join {
     fn rewrite_expressions(
         &mut self,
         plan: &mut crate::plan::Plan,
-        rewrite: &mut dyn FnMut(&mut crate::plan::Plan, crate::plan::ExprRef) -> crate::plan::ExprRef,
+        rewrite: &mut dyn FnMut(
+            &mut crate::plan::Plan,
+            crate::plan::ExprRef,
+        ) -> crate::plan::ExprRef,
     ) {
         self.conditions = crate::plan::expressions::list(plan, self.conditions, rewrite);
     }
-    fn output_columns(&self, plan: &crate::plan::Plan) -> Vec<(crate::plan::ColumnBinding, LogicalType)> {
+    fn output_columns(
+        &self,
+        plan: &crate::plan::Plan,
+    ) -> Vec<(crate::plan::ColumnBinding, LogicalType)> {
         let mut found = plan.node(self.left).output_columns(plan);
         if !matches!(self.kind, JoinKind::Semi | JoinKind::Anti) {
             found.extend(plan.node(self.right).output_columns(plan));

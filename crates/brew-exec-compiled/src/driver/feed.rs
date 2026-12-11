@@ -28,9 +28,6 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use brew_common::{Cancel, Error, ErrorCode, LogicalType, Result};
-use brew_physical_planner::{NodeRef, ScanHandoff, TopCutoff};
-use brew_pipeline::{Lease, Morsel as Cut, Progress, Sink};
 use crate::codegen::{AccOp, Body, Grouping, Out};
 use crate::ir::status::{Kind, Status};
 use crate::ir::{ErrorKind, Module};
@@ -40,6 +37,9 @@ use crate::rt::abi::{Col, Morsel, StateHeader};
 use crate::rt::like::Like;
 use crate::rt::table::{Agreed, Distinct, GroupTable, Job, LANE_BITS, SetPart};
 use crate::rt::{Ablate, RUNTIME_ERROR, Rt, text};
+use brew_common::{Cancel, Error, ErrorCode, LogicalType, Result};
+use brew_physical_planner::{NodeRef, ScanHandoff, TopCutoff};
+use brew_pipeline::{Lease, Morsel as Cut, Progress, Sink};
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
 use crate::driver::Under;

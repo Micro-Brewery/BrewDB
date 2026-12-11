@@ -52,9 +52,11 @@ use std::time::{Duration, Instant};
 use brew_common::bounds::{self, Bound};
 use brew_common::stat::Class;
 use brew_common::{LogicalType, Result, Value};
-use brew_vector::encoding::sketch::{DEFAULT_K, Sketch};
-use brew_storage::stats::{Order, STRIPE_K, Sketches, Summary, sketches::HEADER_BYTES as SKETCH_HEADER};
 use brew_storage::count::{Counts, countable};
+use brew_storage::stats::{
+    Order, STRIPE_K, Sketches, Summary, sketches::HEADER_BYTES as SKETCH_HEADER,
+};
+use brew_vector::encoding::sketch::{DEFAULT_K, Sketch};
 use brew_vector::{Data, Form, StringColumn, Validity, Vector};
 
 use crate::section::{self, Attachment};
@@ -1777,8 +1779,8 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use brew_common::Field;
-    use brew_vector::encoding::sketch::hash64;
     use brew_storage::count::hash_value;
+    use brew_vector::encoding::sketch::hash64;
     use brew_vector::{Chunk, Vector};
 
     use super::*;

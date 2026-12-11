@@ -20,15 +20,15 @@ pub mod shape;
 pub mod statement;
 
 pub use ast::{Ast, NONE};
+pub use brew_common::generated::keywords::{
+    COLUMN_NAME, FUNC_NAME, KEYWORDS, LONGEST, RESERVED, TYPE_NAME, UNRESERVED,
+};
 pub use expression::{
     CloneParsedExpression, InsertParsedExpression, ParsedExprPool, ParsedExprVisitor,
     ParsedExpression,
 };
-pub use statement::StatementVisitor;
-pub use brew_common::generated::keywords::{
-    COLUMN_NAME, FUNC_NAME, KEYWORDS, LONGEST, RESERVED, TYPE_NAME, UNRESERVED,
-};
 pub use identifier::{NOT_A_KEYWORD, classes, identifier_parts, lookup, quoted};
+pub use statement::StatementVisitor;
 
 /// The name a row trigger's body reads the rows that fired it under. It is quoted where the parser
 /// writes it into the body, and the space in it keeps it apart from the names people give tables.

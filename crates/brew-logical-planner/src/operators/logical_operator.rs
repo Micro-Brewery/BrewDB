@@ -81,7 +81,9 @@ pub trait LogicalOperatorVisitor {
     fn visit_distinct(&mut self, op: &super::Distinct);
     fn visit_aggregate(&mut self, op: &super::Aggregate);
     /// Visits a multi-set aggregation; visitors without a family-specific rule keep it opaque.
-    fn visit_grouping_sets(&mut self, op: &super::GroupingSets) { self.visit_extension(op); }
+    fn visit_grouping_sets(&mut self, op: &super::GroupingSets) {
+        self.visit_extension(op);
+    }
     fn visit_consistent(&mut self, op: &super::Consistent);
     fn visit_join(&mut self, op: &super::Join);
     fn visit_cross_product(&mut self, op: &super::CrossProduct);
@@ -172,7 +174,10 @@ pub trait LogicalOperator: Any + Debug + Send + Sync + CloneOperator {
     );
     /// Every output column's binding and logical type, in semantic output order.
     /// The plan must have valid pool references and acyclic inputs.
-    fn output_columns(&self, plan: &Plan) -> Vec<(crate::plan::ColumnBinding, brew_common::LogicalType)>;
+    fn output_columns(
+        &self,
+        plan: &Plan,
+    ) -> Vec<(crate::plan::ColumnBinding, brew_common::LogicalType)>;
     /// Performance choices this relation uses; extensions with no configurable choices use none.
     fn seams(&self) -> &'static [brew_common::seam::SeamId] {
         &[]

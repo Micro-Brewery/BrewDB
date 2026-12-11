@@ -253,11 +253,7 @@ mod tests {
         (catalog, resolver)
     }
 
-    fn project(
-        fields: &[Field],
-        rows: &[Vec<Value>],
-        wanted: &[&str],
-    ) -> Vec<Vec<Value>> {
+    fn project(fields: &[Field], rows: &[Vec<Value>], wanted: &[&str]) -> Vec<Vec<Value>> {
         let indices: Vec<usize> = wanted
             .iter()
             .map(|name| {
@@ -284,18 +280,19 @@ mod tests {
 
     #[test]
     fn duckdb_databases_lists_default_catalogs() {
-        let rows = run(
-            "duckdb_databases",
-            &["database_name", "path", "type", "readonly", "internal"],
-        );
+        let rows =
+            run("duckdb_databases", &["database_name", "path", "type", "readonly", "internal"]);
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0], vec![
-            text("memory"),
-            Value::Null,
-            text("duckdb"),
-            Value::Boolean(false),
-            Value::Boolean(false),
-        ]);
+        assert_eq!(
+            rows[0],
+            vec![
+                text("memory"),
+                Value::Null,
+                text("duckdb"),
+                Value::Boolean(false),
+                Value::Boolean(false),
+            ]
+        );
         assert_eq!(rows[1][0], text("system"));
         assert_eq!(rows[1][4], Value::Boolean(true));
         assert_eq!(rows[2][0], text("temp"));
@@ -305,8 +302,10 @@ mod tests {
     #[test]
     fn duckdb_schemas_links_to_database_oids() {
         let databases = run("duckdb_databases", &["database_name", "database_oid"]);
-        let schemas =
-            run("duckdb_schemas", &["oid", "database_name", "database_oid", "schema_name", "internal"]);
+        let schemas = run(
+            "duckdb_schemas",
+            &["oid", "database_name", "database_oid", "schema_name", "internal"],
+        );
         assert_eq!(schemas.len(), 5);
         assert_eq!(schemas[0][1], text("memory"));
         assert_eq!(schemas[0][2], databases[0][1]);
@@ -340,10 +339,8 @@ mod tests {
 
     #[test]
     fn duckdb_views_reports_user_view_metadata() {
-        let rows = run(
-            "duckdb_views",
-            &["view_name", "column_count", "sql", "is_bound", "internal"],
-        );
+        let rows =
+            run("duckdb_views", &["view_name", "column_count", "sql", "is_bound", "internal"]);
         let v = rows.iter().find(|row| row[0] == text("v")).expect("view v");
         assert_eq!(v[1], Value::BigInt(2));
         assert_eq!(v[2], text("CREATE VIEW v AS SELECT x, s FROM t;"));
@@ -399,11 +396,7 @@ mod tests {
         let carried = first_db.iter().filter(|row| row[1] != Value::Null).count();
         assert_eq!(carried, 37);
         let size = |name: &str| {
-            first_db
-                .iter()
-                .find(|row| row[0] == text(name))
-                .map(|row| row[2].clone())
-                .expect(name)
+            first_db.iter().find(|row| row[0] == text(name)).map(|row| row[2].clone()).expect(name)
         };
         assert_eq!(size("bigint"), Value::BigInt(8));
         assert_eq!(size("varchar"), Value::BigInt(16));

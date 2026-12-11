@@ -792,9 +792,7 @@ fn strung_views(
     // Single-arena `StringView` sets are handled by `shared_views_on` / `laid` without copying the arena.
     if has_string_view
         && let Some((_, first_arena)) = pieces[0].shared_views()
-        && pieces
-            .iter()
-            .all(|p| p.shared_views().is_some_and(|(_, a)| Arc::ptr_eq(a, first_arena)))
+        && pieces.iter().all(|p| p.shared_views().is_some_and(|(_, a)| Arc::ptr_eq(a, first_arena)))
     {
         return Ok(None);
     }
@@ -847,8 +845,7 @@ fn strung_views(
             arena_rest = tail;
         }
         let copy_arena = |at: usize| {
-            let mut slot =
-                arena_slots[at].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut slot = arena_slots[at].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             slot.copy_from_slice(unique_arenas[at]);
         };
         spread(unique_arenas.len(), &copy_arena)?;

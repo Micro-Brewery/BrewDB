@@ -38,11 +38,11 @@ pub use brew_catalog::{
     IndexCatalogEntry, MacroCatalogEntry, SchemaEntry, SequenceCatalogEntry, TableCatalogEntry,
     ViewCatalogEntry,
 };
+pub use brew_exec_compiled::Switches;
 pub use brew_exec_vectorized::{VectorizedScanDriver, scan_driver};
 pub use execution::compile_plan;
 #[doc(hidden)]
 pub use state::DatabaseState;
-pub use brew_exec_compiled::Switches;
 
 /// Registers the process-wide default SQL dialect and external format inspector once so core
 /// planner, executor, and engine subsystems remain decoupled from concrete dialect and format
@@ -64,7 +64,8 @@ pub fn ensure_runtime_registered() {
 }
 
 /// Returns the engine's registered [`brew_storage::persisted::PersistedDatabaseStore`].
-pub(crate) fn persisted_store() -> std::sync::Arc<dyn brew_storage::persisted::PersistedDatabaseStore> {
+pub(crate) fn persisted_store()
+-> std::sync::Arc<dyn brew_storage::persisted::PersistedDatabaseStore> {
     ensure_runtime_registered();
     brew_storage::persisted::default_persisted_store()
         .expect("default PersistedDatabaseStore must be registered before engine use")

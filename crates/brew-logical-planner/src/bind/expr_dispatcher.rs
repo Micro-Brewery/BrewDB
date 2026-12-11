@@ -370,7 +370,8 @@ impl ParsedExprVisitor for ExprBindVisitor<'_, '_, '_> {
             if let Some(sorted) = ast.within_group(expr_ref) {
                 let written = ast.name(name).last().unwrap_or_default();
                 let direct = ast.expr_list(args);
-                return binder.bind_within_group(ast, expr_ref, written, direct, sorted, filter, scope);
+                return binder
+                    .bind_within_group(ast, expr_ref, written, direct, sorted, filter, scope);
             }
             if binder.semantics.function_rules() == FunctionRules::Postgres
                 && (ast.variadic(expr_ref) || !ast.named_args(expr_ref).is_empty())
@@ -386,7 +387,14 @@ impl ParsedExprVisitor for ExprBindVisitor<'_, '_, '_> {
             if !ast.named_args(expr_ref).is_empty() {
                 let written = ast.name(name).last().unwrap_or_default().to_string();
                 let sorted = ast.aggregate_order(expr_ref);
-                return binder.refuse_named(ast, expr_ref, &written, ast.expr_list(args), sorted, scope);
+                return binder.refuse_named(
+                    ast,
+                    expr_ref,
+                    &written,
+                    ast.expr_list(args),
+                    sorted,
+                    scope,
+                );
             }
             let sorted = ast.aggregate_order(expr_ref);
             // Only an aggregate reads this, and the pin lets any other call write it and
@@ -436,7 +444,14 @@ impl ParsedExprVisitor for ExprBindVisitor<'_, '_, '_> {
             }
             if !ast.named_args(expr_ref).is_empty() {
                 let written = ast.name(name).last().unwrap_or_default().to_string();
-                return binder.refuse_named(ast, expr_ref, &written, ast.expr_list(args), &[], scope);
+                return binder.refuse_named(
+                    ast,
+                    expr_ref,
+                    &written,
+                    ast.expr_list(args),
+                    &[],
+                    scope,
+                );
             }
             let written = ast.name(name).last().unwrap_or_default().to_string();
             let args = ast.expr_list(args).to_vec();
@@ -470,14 +485,8 @@ impl ParsedExprVisitor for ExprBindVisitor<'_, '_, '_> {
 
     fn visit_between(&mut self, expr: &BetweenExpr) {
         let (binder, ast, _, scope) = self.ctx.split();
-        self.result = Some(binder.bind_between(
-            ast,
-            expr.operand,
-            expr.low,
-            expr.high,
-            expr.negated,
-            scope,
-        ));
+        self.result =
+            Some(binder.bind_between(ast, expr.operand, expr.low, expr.high, expr.negated, scope));
     }
 
     fn visit_in(&mut self, expr: &InExpr) {
@@ -599,8 +608,9 @@ impl ParsedExprVisitor for ExprBindVisitor<'_, '_, '_> {
             return;
         }
         if binder.trying {
-            self.result =
-                Some(Err(Error::binder("TRY can not be used in combination with a scalar subquery")));
+            self.result = Some(Err(Error::binder(
+                "TRY can not be used in combination with a scalar subquery",
+            )));
             return;
         }
         self.result = Some(binder.bind_scalar_subquery(ast, expr.query, expr.array, scope));
@@ -614,8 +624,9 @@ impl ParsedExprVisitor for ExprBindVisitor<'_, '_, '_> {
             return;
         }
         if binder.trying {
-            self.result =
-                Some(Err(Error::binder("TRY can not be used in combination with a scalar subquery")));
+            self.result = Some(Err(Error::binder(
+                "TRY can not be used in combination with a scalar subquery",
+            )));
             return;
         }
         self.result = Some(binder.bind_exists_subquery(ast, expr.query, expr.negated, scope));
@@ -628,13 +639,11 @@ impl ParsedExprVisitor for ExprBindVisitor<'_, '_, '_> {
     }
 
     fn visit_extension(&mut self, expr: &dyn ParsedExpression) {
-        self.result = Some(
-            Err(Error::not_implemented(format!(
-                "parsed expression `{}` has no binder rule",
-                expr.name()
-            ))
-            .with_span(self.ctx.span())),
-        );
+        self.result = Some(Err(Error::not_implemented(format!(
+            "parsed expression `{}` has no binder rule",
+            expr.name()
+        ))
+        .with_span(self.ctx.span())));
     }
 }
 

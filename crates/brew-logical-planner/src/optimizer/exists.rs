@@ -40,13 +40,13 @@
 //! between two tests that is not itself one, so a filter or a projection in the middle of the stack
 //! ends it.
 
-use brew_common::Result;
-use brew_common::rules::Rule;
 use crate::plan as logical;
 use crate::plan::{
     ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ExprRef,
     JoinKind, NodeRef, Plan,
 };
+use brew_common::Result;
+use brew_common::rules::Rule;
 
 use crate::optimizer::eliminate::indices;
 use crate::optimizer::estimate::{self, CARDINALITY, DISTINCT, Facts, KEPT_BY_A_CONDITION};
@@ -244,8 +244,8 @@ fn filtered(plan: &Plan, at: NodeRef, stats: &Facts) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use brew_common::rules::{Rule, Rules};
     use crate::plan::Plan;
+    use brew_common::rules::{Rule, Rules};
 
     use super::ExistsOrder;
     use crate::optimizer::pass::{Context, Pass};

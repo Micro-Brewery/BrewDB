@@ -1,5 +1,5 @@
-use brew_parser::deparse::{create_view, prepared};
 use brew_parser::ast::Statement;
+use brew_parser::deparse::{create_view, prepared};
 use brew_parser_duckdb::parse_ast;
 
 /// The whole statement, deparsed.
@@ -168,10 +168,7 @@ fn the_null_tests_and_the_boolean_tests() {
     );
     assert_eq!(body("SELECT b IS UNKNOWN FROM t"), "SELECT (b IS NULL) FROM t");
     assert_eq!(body("SELECT b IS NOT UNKNOWN FROM t"), "SELECT (b IS NOT NULL) FROM t");
-    assert_eq!(
-        body("SELECT x IS DISTINCT FROM y FROM t"),
-        "SELECT (x IS DISTINCT FROM y) FROM t"
-    );
+    assert_eq!(body("SELECT x IS DISTINCT FROM y FROM t"), "SELECT (x IS DISTINCT FROM y) FROM t");
 }
 
 #[test]
@@ -346,14 +343,8 @@ fn an_extract_is_a_date_part_call_and_the_keyword_it_named_has_one_spelling() {
     assert_eq!(body("SELECT extract(years FROM d)"), "SELECT date_part('YEAR', d)");
     assert_eq!(body("SELECT extract(seconds FROM d)"), "SELECT date_part('SECOND', d)");
     // Two of the thirteen are written back plural, which is a list and not a rule.
-    assert_eq!(
-        body("SELECT extract(millisecond FROM d)"),
-        "SELECT date_part('MILLISECONDS', d)"
-    );
-    assert_eq!(
-        body("SELECT extract(microseconds FROM d)"),
-        "SELECT date_part('MICROSECONDS', d)"
-    );
+    assert_eq!(body("SELECT extract(millisecond FROM d)"), "SELECT date_part('MILLISECONDS', d)");
+    assert_eq!(body("SELECT extract(microseconds FROM d)"), "SELECT date_part('MICROSECONDS', d)");
     assert_eq!(body("SELECT extract(millennia FROM d)"), "SELECT date_part('MILLENNIUM', d)");
     // A word the grammar does not name as a keyword is an identifier and keeps its case.
     assert_eq!(body("SELECT extract(epoch FROM d)"), "SELECT date_part('epoch', d)");
@@ -386,10 +377,7 @@ fn the_modifiers_hang_off_the_query_and_not_off_the_select() {
         body("SELECT x FROM t GROUP BY x HAVING x > 0"),
         "SELECT x FROM t GROUP BY x HAVING (x > 0)"
     );
-    assert_eq!(
-        body("SELECT DISTINCT ON (x) x, y FROM t"),
-        "SELECT DISTINCT ON (x) x, y FROM t"
-    );
+    assert_eq!(body("SELECT DISTINCT ON (x) x, y FROM t"), "SELECT DISTINCT ON (x) x, y FROM t");
 }
 
 /// A branch that is a set operation of its own is written bare, and a bare left branch loses the
@@ -447,10 +435,7 @@ fn a_join_is_parenthesised_and_so_is_its_condition_twice() {
         body("SELECT 1 FROM t LEFT JOIN t AS u USING (x)"),
         "SELECT 1 FROM (t LEFT JOIN t AS u USING (x))"
     );
-    assert_eq!(
-        body("SELECT 1 FROM t CROSS JOIN t AS u"),
-        "SELECT 1 FROM (t CROSS JOIN t AS u)"
-    );
+    assert_eq!(body("SELECT 1 FROM t CROSS JOIN t AS u"), "SELECT 1 FROM (t CROSS JOIN t AS u)");
     assert_eq!(
         body("SELECT 1 FROM t FULL OUTER JOIN t AS u ON t.x = u.x"),
         "SELECT 1 FROM (t FULL JOIN t AS u ON ((t.x = u.x)))"
@@ -490,9 +475,7 @@ fn a_window_is_written_with_the_parts_that_were_written_in_it() {
         "SELECT row_number() OVER () AS n FROM t"
     );
     assert_eq!(
-        body(
-            "SELECT row_number() OVER (PARTITION BY a ORDER BY b DESC NULLS FIRST) AS n FROM t"
-        ),
+        body("SELECT row_number() OVER (PARTITION BY a ORDER BY b DESC NULLS FIRST) AS n FROM t"),
         "SELECT row_number() OVER (PARTITION BY a ORDER BY b DESC NULLS FIRST) AS n FROM t"
     );
     assert_eq!(
@@ -513,10 +496,7 @@ fn a_window_is_written_with_the_parts_that_were_written_in_it() {
         body("SELECT first_value(i RESPECT NULLS) OVER (ORDER BY i) AS n FROM t"),
         "SELECT first_value(i) OVER (ORDER BY i) AS n FROM t"
     );
-    assert_eq!(
-        body("SELECT count(*) OVER () AS n FROM t"),
-        "SELECT count() OVER () AS n FROM t"
-    );
+    assert_eq!(body("SELECT count(*) OVER () AS n FROM t"), "SELECT count() OVER () AS n FROM t");
     assert_eq!(
         body("SELECT main.sum(i) OVER (ORDER BY i) AS n FROM t"),
         "SELECT main.sum(i) OVER (ORDER BY i) AS n FROM t"

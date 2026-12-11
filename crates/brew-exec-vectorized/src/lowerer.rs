@@ -5,7 +5,6 @@
 //! hash aggregate, hash join, sort, top-N, window) register via [`VectorizedOperatorLowerer`]
 //! rather than a monolithic match tree, and migrate here from legacy `brew-exec` in Phase 3.
 
-
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -98,9 +97,11 @@ impl VectorizedLowerer {
         root_sink: Arc<dyn ExecutableSink>,
     ) -> Result<MetaPipeline> {
         let mut meta = MetaPipeline::new();
-        let root_idx = plan.operators().len().checked_sub(1).ok_or_else(|| {
-            Error::internal("cannot lower an empty PhysicalPlan")
-        })?;
+        let root_idx = plan
+            .operators()
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| Error::internal("cannot lower an empty PhysicalPlan"))?;
         let _ = self.lower_subtree(plan, root_idx, root_sink, &mut meta)?;
         Ok(meta)
     }
@@ -148,10 +149,7 @@ impl VectorizedLowerer {
             }
             LoweredStage::Breaker { sink, source } => {
                 let &child_idx = node.inputs().first().ok_or_else(|| {
-                    Error::internal(format!(
-                        "pipeline breaker `{}` has no child",
-                        node.name()
-                    ))
+                    Error::internal(format!("pipeline breaker `{}` has no child", node.name()))
                 })?;
                 let child_id = self.lower_subtree(plan, child_idx, sink, meta)?;
                 builder.add_dependency(child_id);
@@ -179,11 +177,13 @@ mod tests {
     use std::sync::Mutex;
 
     use brew_common::{Cancel, Field, LogicalType, Memory, Value};
-    use brew_storage::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
     use brew_expr::ExprArena;
     use brew_physical_planner::{Operator, PhysicalPlan, TableScan};
     use brew_pipeline::meta::GlobalSinkState;
     use brew_pipeline::{ExecutionContext, LocalSinkState, PipelineExecutor, SinkStatus};
+    use brew_storage::datasource::{
+        DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus,
+    };
     use brew_vector::{Chunk, Vector};
 
     use super::*;
@@ -303,8 +303,9 @@ mod tests {
         let chunk = Chunk::new(vec![vec]).expect("chunk");
         let source = Arc::new(StaticSource { schema, chunks: vec![chunk] });
         let scan = Arc::new(TableScan::from_data_source(source, 0).expect("scan"));
-        let plan = PhysicalPlan::new(vec![Operator { logical: 0, node: scan }], &ExprArena::default())
-            .expect("valid physical plan");
+        let plan =
+            PhysicalPlan::new(vec![Operator { logical: 0, node: scan }], &ExprArena::default())
+                .expect("valid physical plan");
         assert!(plan.explain().contains("Scan (static)"));
 
         let out = Arc::new(Mutex::new(Vec::new()));

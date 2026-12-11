@@ -5,11 +5,11 @@
 //! partition. This avoids both a full-range array per instance and repeated hash-state merges.
 
 use std::collections::HashMap;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 #[cfg(test)]
 use std::sync::TryLockError;
-use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Stage, stage};
 use brew_pipeline::Lease;

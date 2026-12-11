@@ -1,7 +1,7 @@
 //! Built-in pure in-memory [`TableFunction`] implementations backed by [`DataSource`].
 //!
 //! File-format readers (`read_parquet`, `read_csv`) live in `brew-formats` and register into the
-//! same [`TableFunctionRegistry`], keeping `brew-functions` free of filesystem and I/O concerns.
+//! same [`TableFunctionRegistry`](brew_storage::table_function::TableFunctionRegistry), keeping `brew-functions` free of filesystem and I/O concerns.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -119,7 +119,7 @@ struct SeriesScanShared {
     projection_width: usize,
 }
 
-/// Streaming parallel [`DataSource`] emitting integer series chunks of [`STANDARD_VECTOR_SIZE`].
+/// Streaming parallel [`DataSource`] emitting integer series chunks of [`VECTOR_SIZE`].
 #[derive(Debug)]
 pub struct SeriesDataSource {
     name: &'static str,
@@ -139,14 +139,10 @@ impl LocalScanCursor for SeriesScanCursor {
             return Ok(SourceStatus::Finished);
         }
         let len = (self.shared.total_rows - offset).min(VECTOR_SIZE);
-        let mut values = Vec::with_capacity(len);
-        for i in 0..len {
-            let pos = i64::try_from(offset + i).unwrap_or(i64::MAX);
-            values.push(Value::BigInt(
-                self.shared.start.wrapping_add(pos.wrapping_mul(self.shared.step)),
-            ));
-        }
-        let col = Vector::from_values(LogicalType::BigInt, &values)?;
+        let values = (offset..offset + len)
+            .map(|pos| self.shared.start.wrapping_add((pos as i64).wrapping_mul(self.shared.step)))
+            .collect();
+        let col = Vector::flat(LogicalType::BigInt, brew_vector::Data::Int64(values))?;
         let cols = (0..self.shared.projection_width).map(|_| col.clone()).collect();
         *out = Chunk::new(cols)?;
         Ok(SourceStatus::HaveMore)

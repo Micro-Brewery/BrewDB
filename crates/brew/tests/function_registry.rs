@@ -215,8 +215,13 @@ fn a_bound_plan_retains_its_selected_implementation_after_the_registry_owner_is_
     let parameters = brew_logical_planner::bind::Parameters::new().with_functions(db.functions());
     let ast = brew_parser_duckdb::parse_ast("SELECT leased_add(1::BIGINT)").unwrap();
     let catalog = brew_catalog::Catalog::new();
-    let plan =
-        brew_logical_planner::bind::bind_with(&ast, &catalog, &parameters, &brew_common::Session::new()).unwrap();
+    let plan = brew_logical_planner::bind::bind_with(
+        &ast,
+        &catalog,
+        &parameters,
+        &brew_common::Session::new(),
+    )
+    .unwrap();
     let mut cloned = plan.clone();
     drop(plan);
     drop(parameters);
@@ -290,8 +295,13 @@ fn unsupported_or_mismatched_execution_families_fail_during_binding() {
     let mut functions = brew_expr::function::FunctionRegistry::default();
     functions.register_window(descriptor.clone(), Arc::new(Window)).unwrap();
     let parameters = brew_logical_planner::bind::Parameters::new().with_functions(functions.view());
-    let error = brew_logical_planner::bind::bind_with(&ast, &catalog, &parameters, &brew_common::Session::new())
-        .unwrap_err();
+    let error = brew_logical_planner::bind::bind_with(
+        &ast,
+        &catalog,
+        &parameters,
+        &brew_common::Session::new(),
+    )
+    .unwrap_err();
     assert_eq!(error.code(), brew::ErrorCode::Binder);
     assert!(error.message().contains("execution family"));
     // A higher-layer generic registry may hold arbitrary factory payloads. The binder still
@@ -302,8 +312,13 @@ fn unsupported_or_mismatched_execution_families_fail_during_binding() {
         .register(descriptor, brew_expr::function::FunctionImplementation::Window(Arc::new(Window)))
         .unwrap();
     let parameters = brew_logical_planner::bind::Parameters::new().with_functions(generic.view());
-    let error = brew_logical_planner::bind::bind_with(&ast, &catalog, &parameters, &brew_common::Session::new())
-        .unwrap_err();
+    let error = brew_logical_planner::bind::bind_with(
+        &ast,
+        &catalog,
+        &parameters,
+        &brew_common::Session::new(),
+    )
+    .unwrap_err();
     assert_eq!(error.code(), brew::ErrorCode::Binder);
 }
 

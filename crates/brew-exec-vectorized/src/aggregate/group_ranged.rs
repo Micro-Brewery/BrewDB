@@ -269,12 +269,7 @@ impl Exchange {
             && self.calls.as_slice() == [Counted::Rows]
     }
 
-    fn count_partitioned(
-        &self,
-        key: &Vector,
-        rows: usize,
-        local: &mut Local,
-    ) -> Result<()> {
+    fn count_partitioned(&self, key: &Vector, rows: usize, local: &mut Local) -> Result<()> {
         let state = self.partitioned.get_or_init(|| {
             let part_size = self.width.div_ceil(RANGED_PARTS).next_power_of_two().clamp(1, 1 << 16);
             let num_parts = self.width.div_ceil(part_size);
@@ -629,85 +624,89 @@ impl Exchange {
         let timing = stage::Timing::start(Stage::Emit);
         let num_parts = state.parts.len();
         let part_size = state.part_size;
-        let parts = in_parallel(threads, num_parts, threads.degree(), "ranged part count", |part| {
-            let runs = std::mem::take(&mut *state.parts[part].lock().map_err(poisoned)?);
-            if runs.is_empty() {
-                return Ok((Vec::new(), 0u64));
-            }
-            let base_place = part * part_size;
-            let len = part_size.min(self.width.saturating_sub(base_place));
-            let mut counts = vec![0u32; len];
-            let mut overflow: HashMap<usize, u64> = HashMap::new();
-            for run in runs {
-                for off in run {
-                    let idx = off as usize;
-                    let slot = &mut counts[idx];
-                    let (next, wrapped) = slot.overflowing_add(1);
-                    *slot = next;
-                    if wrapped {
-                        *overflow.entry(idx).or_insert(0) += 1u64 << 32;
+        let parts =
+            in_parallel(threads, num_parts, threads.degree(), "ranged part count", |part| {
+                let runs = std::mem::take(&mut *state.parts[part].lock().map_err(poisoned)?);
+                if runs.is_empty() {
+                    return Ok((Vec::new(), 0u64));
+                }
+                let base_place = part * part_size;
+                let len = part_size.min(self.width.saturating_sub(base_place));
+                let mut counts = vec![0u32; len];
+                let mut overflow: HashMap<usize, u64> = HashMap::new();
+                for run in runs {
+                    for off in run {
+                        let idx = off as usize;
+                        let slot = &mut counts[idx];
+                        let (next, wrapped) = slot.overflowing_add(1);
+                        *slot = next;
+                        if wrapped {
+                            *overflow.entry(idx).or_insert(0) += 1u64 << 32;
+                        }
                     }
                 }
-            }
-            let has_overflow = !overflow.is_empty();
-            let mut local_chunks = Vec::new();
-            let mut keys: Vec<i64> = Vec::with_capacity(VECTOR_SIZE);
-            let mut vals: Vec<i64> = Vec::with_capacity(VECTOR_SIZE);
-            let mut total_bytes = 0u64;
-            let flush_batch = |keys: &mut Vec<i64>,
-                               vals: &mut Vec<i64>,
-                               chunks: &mut Vec<Chunk>,
-                               total_bytes: &mut u64|
-             -> Result<()> {
-                let rows = keys.len();
-                let data = match &self.key {
-                    LogicalType::TinyInt => {
-                        Data::Int8(keys.iter().map(|&v| v as i8).collect::<Vec<_>>().into())
-                    }
-                    LogicalType::SmallInt => {
-                        Data::Int16(keys.iter().map(|&v| v as i16).collect::<Vec<_>>().into())
-                    }
-                    LogicalType::Integer => {
-                        Data::Int32(keys.iter().map(|&v| v as i32).collect::<Vec<_>>().into())
-                    }
-                    LogicalType::BigInt => Data::Int64(std::mem::take(keys).into()),
-                    ty => return Err(Error::internal(format!("{ty} is not a ranged group key"))),
+                let has_overflow = !overflow.is_empty();
+                let mut local_chunks = Vec::new();
+                let mut keys: Vec<i64> = Vec::with_capacity(VECTOR_SIZE);
+                let mut vals: Vec<i64> = Vec::with_capacity(VECTOR_SIZE);
+                let mut total_bytes = 0u64;
+                let flush_batch = |keys: &mut Vec<i64>,
+                                   vals: &mut Vec<i64>,
+                                   chunks: &mut Vec<Chunk>,
+                                   total_bytes: &mut u64|
+                 -> Result<()> {
+                    let rows = keys.len();
+                    let data = match &self.key {
+                        LogicalType::TinyInt => {
+                            Data::Int8(keys.iter().map(|&v| v as i8).collect::<Vec<_>>().into())
+                        }
+                        LogicalType::SmallInt => {
+                            Data::Int16(keys.iter().map(|&v| v as i16).collect::<Vec<_>>().into())
+                        }
+                        LogicalType::Integer => {
+                            Data::Int32(keys.iter().map(|&v| v as i32).collect::<Vec<_>>().into())
+                        }
+                        LogicalType::BigInt => Data::Int64(std::mem::take(keys).into()),
+                        ty => {
+                            return Err(Error::internal(format!("{ty} is not a ranged group key")));
+                        }
+                    };
+                    keys.clear();
+                    let key_vec = Vector::flat(self.key.clone(), data)?;
+                    let cnt_vec = Vector::flat(
+                        LogicalType::BigInt,
+                        Data::Int64(std::mem::take(vals).into()),
+                    )?;
+                    *total_bytes = total_bytes.saturating_add(
+                        u64::try_from(rows * 2 * size_of::<i64>()).unwrap_or(u64::MAX),
+                    );
+                    chunks.push(Chunk::with_rows(vec![key_vec, cnt_vec], rows)?);
+                    Ok(())
                 };
-                keys.clear();
-                let key_vec = Vector::flat(self.key.clone(), data)?;
-                let cnt_vec = Vector::flat(
-                    LogicalType::BigInt,
-                    Data::Int64(std::mem::take(vals).into()),
-                )?;
-                *total_bytes = total_bytes
-                    .saturating_add(u64::try_from(rows * 2 * size_of::<i64>()).unwrap_or(u64::MAX));
-                chunks.push(Chunk::with_rows(vec![key_vec, cnt_vec], rows)?);
-                Ok(())
-            };
-            let base_key = self.low + base_place as i64;
-            for (idx, &c) in counts.iter().enumerate() {
-                if c == 0 && !has_overflow {
-                    continue;
+                let base_key = self.low + base_place as i64;
+                for (idx, &c) in counts.iter().enumerate() {
+                    if c == 0 && !has_overflow {
+                        continue;
+                    }
+                    let full = if has_overflow {
+                        u64::from(c) + overflow.get(&idx).copied().unwrap_or(0)
+                    } else {
+                        u64::from(c)
+                    };
+                    if full == 0 {
+                        continue;
+                    }
+                    keys.push(base_key + idx as i64);
+                    vals.push(i64::try_from(full).map_err(|_| overflowed())?);
+                    if keys.len() == VECTOR_SIZE {
+                        flush_batch(&mut keys, &mut vals, &mut local_chunks, &mut total_bytes)?;
+                    }
                 }
-                let full = if has_overflow {
-                    u64::from(c) + overflow.get(&idx).copied().unwrap_or(0)
-                } else {
-                    u64::from(c)
-                };
-                if full == 0 {
-                    continue;
-                }
-                keys.push(base_key + idx as i64);
-                vals.push(i64::try_from(full).map_err(|_| overflowed())?);
-                if keys.len() == VECTOR_SIZE {
+                if !keys.is_empty() {
                     flush_batch(&mut keys, &mut vals, &mut local_chunks, &mut total_bytes)?;
                 }
-            }
-            if !keys.is_empty() {
-                flush_batch(&mut keys, &mut vals, &mut local_chunks, &mut total_bytes)?;
-            }
-            Ok((local_chunks, total_bytes))
-        })?;
+                Ok((local_chunks, total_bytes))
+            })?;
 
         let mut charge = memory.reservation();
         let mut chunks = Vec::new();

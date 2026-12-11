@@ -1,9 +1,9 @@
 //! Persisted database recovery, checkpointing, WAL replay, and ATTACH coordination.
 
 pub(crate) use crate::checkpoint::{
-    NativeSink, appendable, appended, attached_files, check_block_size, holds_a_file, index,
-    marks, numbered_rows, option_flag, outweighs_dropped, rebind, same_views, seal, sketch, split,
-    stored, write_parts,
+    NativeSink, appendable, appended, attached_files, check_block_size, holds_a_file, index, marks,
+    numbered_rows, option_flag, outweighs_dropped, rebind, same_views, seal, sketch, split, stored,
+    write_parts,
 };
 
 /// Persisted catalog recovery into the instance's state and page cache.
@@ -47,15 +47,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, MutexGuard};
 
-use brew_logical_planner::bind::{Bound, Write};
 use brew_catalog::{Catalog, DEFAULT_CATALOG, QualifiedName, TableMeta, same_name};
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_io::{Filesystem, RealFilesystem};
-use brew_storage::{RowStorageMut, Rows};
+use brew_logical_planner::bind::{Bound, Write};
 use brew_storage::persisted::{
     Filed, LogAnchor, PersistedBatchWriter, PersistedPageCache, ViewEntry, atomic_publish,
     scratch_path,
 };
+use brew_storage::{RowStorageMut, Rows};
 use brew_vector::Chunk;
 
 use crate::config::Config;
@@ -933,10 +933,7 @@ pub(crate) fn committed(path: &Path) -> Result<Option<Held>> {
     let held = crate::persisted_store().open_catalog(path, None)?;
     let names = held.names();
     Ok(Some(Held {
-        filed: names
-            .iter()
-            .filter_map(|name| Some((name.clone(), held.filed(name)?)))
-            .collect(),
+        filed: names.iter().filter_map(|name| Some((name.clone(), held.filed(name)?))).collect(),
         tables: names.into_iter().collect(),
         views: held.views(),
         anchor: held.log_anchor(),

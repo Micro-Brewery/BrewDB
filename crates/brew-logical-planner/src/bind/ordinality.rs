@@ -6,10 +6,10 @@
 //! of each input row. A call to any other function is refused rather than numbered by a window,
 //! because the order of the rows above a scan is not the order the call made them in.
 
-use brew_common::{Error, Field, LogicalType, Result};
-use brew_functions::TableFunction;
 use crate::plan as logical;
 use crate::plan::{ColumnBinding, NodeRef};
+use brew_common::{Error, Field, LogicalType, Result};
+use brew_functions::TableFunction;
 
 use crate::bind::binder::Binder;
 use crate::bind::scope::{Scope, Visible};

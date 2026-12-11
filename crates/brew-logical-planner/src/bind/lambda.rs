@@ -14,10 +14,10 @@
 //! which is what makes `lambda x: x + sum(k)` fine and `lambda x: sum(x)` a column that does not
 //! resolve. The pin raises an internal error for the second one, which is historical DuckDB report #12.
 
+use crate::plan::{ColumnBinding, ExprRef, FunctionExpr, LambdaExpr, LambdaParamExpr};
 use brew_common::{Error, LogicalType, Result};
 use brew_parser::Ast;
 use brew_parser::ast::{self, BinaryOp};
-use crate::plan::{ColumnBinding, ExprRef, FunctionExpr, LambdaExpr, LambdaParamExpr};
 
 use crate::bind::binder::Binder;
 use crate::bind::scope::Scope;
@@ -52,8 +52,7 @@ pub(crate) struct Frame {
 /// operator and is bound as one.
 fn arrow_lambda(ast: &Ast, arg: ast::ExprRef) -> bool {
     let bare = |expr: ast::ExprRef| {
-        ast.expr_as::<ast::ColumnExpr>(expr)
-            .is_some_and(|col| ast.name(col.name).count() == 1)
+        ast.expr_as::<ast::ColumnExpr>(expr).is_some_and(|col| ast.name(col.name).count() == 1)
     };
     if let Some(&ast::BinaryExpr { op: BinaryOp::Arrow, left, .. }) =
         ast.expr_as::<ast::BinaryExpr>(arg)
@@ -403,32 +402,31 @@ impl Binder<'_> {
 /// a repeated name is the error that table raises, in its words. Whether the arrow is allowed at
 /// all is the caller's to say, once the body has bound.
 fn lambda_parts(ast: &Ast, lambda: ast::ExprRef) -> Result<(Vec<String>, ast::ExprRef, bool)> {
-    let (names, body, arrow) = if let Some(&ast::LambdaExpr { params, body }) =
-        ast.expr_as::<ast::LambdaExpr>(lambda)
-    {
-        (ast.name(params).map(str::to_string).collect::<Vec<_>>(), body, false)
-    } else if let Some(&ast::BinaryExpr { op: BinaryOp::Arrow, left, right }) =
-        ast.expr_as::<ast::BinaryExpr>(lambda)
-        && arrow_lambda(ast, lambda)
-    {
-        let items = match ast.expr_as::<ast::RowExpr>(left) {
-            Some(&ast::RowExpr { items }) => ast.expr_list(items).to_vec(),
-            None => vec![left],
-        };
-        let names = items
-            .iter()
-            .filter_map(|&item| {
-                ast.expr_as::<ast::ColumnExpr>(item)
-                    .and_then(|col| ast.name(col.name).next().map(str::to_string))
-            })
-            .collect();
-        (names, right, true)
-    } else {
-        return Err(Error::binder(
-            "Invalid lambda parameters! Parameters must be unqualified comma-separated names \
+    let (names, body, arrow) =
+        if let Some(&ast::LambdaExpr { params, body }) = ast.expr_as::<ast::LambdaExpr>(lambda) {
+            (ast.name(params).map(str::to_string).collect::<Vec<_>>(), body, false)
+        } else if let Some(&ast::BinaryExpr { op: BinaryOp::Arrow, left, right }) =
+            ast.expr_as::<ast::BinaryExpr>(lambda)
+            && arrow_lambda(ast, lambda)
+        {
+            let items = match ast.expr_as::<ast::RowExpr>(left) {
+                Some(&ast::RowExpr { items }) => ast.expr_list(items).to_vec(),
+                None => vec![left],
+            };
+            let names = items
+                .iter()
+                .filter_map(|&item| {
+                    ast.expr_as::<ast::ColumnExpr>(item)
+                        .and_then(|col| ast.name(col.name).next().map(str::to_string))
+                })
+                .collect();
+            (names, right, true)
+        } else {
+            return Err(Error::binder(
+                "Invalid lambda parameters! Parameters must be unqualified comma-separated names \
              like x or (x, y).",
-        ));
-    };
+            ));
+        };
     for (at, name) in names.iter().enumerate() {
         if names[..at].iter().any(|earlier| brew_catalog::same_name(earlier, name)) {
             return Err(Error::binder(format!(

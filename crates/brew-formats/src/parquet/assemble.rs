@@ -13,9 +13,9 @@
 use std::sync::Arc;
 
 use brew_common::{Error, LogicalType, Result, Value};
-use brew_vector::compress::Codec;
 use brew_io::File;
 use brew_vector::Vector;
+use brew_vector::compress::Codec;
 
 use crate::parquet::chunk::Pages;
 use crate::parquet::metadata::{Nested, Node, Shape};

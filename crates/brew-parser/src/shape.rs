@@ -1,6 +1,6 @@
 //! An [`Ast`] written out as text with every field, so that a test can compare two trees.
 //!
-//! Two transforms build an [`Ast`]: the one in [`crate::transform`](mod@crate::transform), from the parse tree of the
+//! Two transforms build an [`Ast`]: the one in `brew_parser_duckdb::transform`, from the parse tree of the
 //! vendored DuckDB grammar, and the one in `brew-pgparser`, from the raw parse tree of PostgreSQL.
 //! For a statement that both dialects read the same way, the two trees must be the same. The
 //! arenas of the two can hold the nodes in a different order, so `==` on two [`Ast`] values does
@@ -8,7 +8,7 @@
 //! when their text is the same.
 //!
 //! This is not the printer of [`crate::deparse`], which writes SQL the way DuckDB writes it, and
-//! it is not the printer of the tests of [`crate::transform`](mod@crate::transform), which leaves fields out on purpose.
+//! it is not the printer of the tests of `brew_parser_duckdb::transform`, which leaves fields out on purpose.
 //! This one leaves nothing out of a query or an expression. The source ranges are not written,
 //! because the two grammars do not end a node at the same byte.
 //!
@@ -123,7 +123,12 @@ pub(crate) fn shape_case(ast: &Ast, case: CaseExpr) -> String {
         .iter()
         .map(|arm| format!("{} => {}", shape.expr(arm.when), shape.expr(arm.then)))
         .collect();
-    format!("case{{{}, [{}], else {}}}", shape.expr(case.operand), arms.join(", "), shape.expr(case.otherwise))
+    format!(
+        "case{{{}, [{}], else {}}}",
+        shape.expr(case.operand),
+        arms.join(", "),
+        shape.expr(case.otherwise)
+    )
 }
 
 struct Shape<'a> {
@@ -289,14 +294,19 @@ impl Shape<'_> {
 
     fn groupings(&self, items: Slice) -> String {
         use crate::ast::GroupingItem;
-        let list = self.ast.grouping_list(items).iter().map(|&item| match self.ast.grouping(item) {
-            GroupingItem::Expression(expression) => self.expr(expression),
-            GroupingItem::Empty => "empty".to_string(),
-            GroupingItem::Tuple(children) => format!("tuple{}", self.groupings(children)),
-            GroupingItem::Rollup(children) => format!("rollup{}", self.groupings(children)),
-            GroupingItem::Cube(children) => format!("cube{}", self.groupings(children)),
-            GroupingItem::Sets(children) => format!("sets{}", self.groupings(children)),
-        }).collect::<Vec<_>>();
+        let list = self
+            .ast
+            .grouping_list(items)
+            .iter()
+            .map(|&item| match self.ast.grouping(item) {
+                GroupingItem::Expression(expression) => self.expr(expression),
+                GroupingItem::Empty => "empty".to_string(),
+                GroupingItem::Tuple(children) => format!("tuple{}", self.groupings(children)),
+                GroupingItem::Rollup(children) => format!("rollup{}", self.groupings(children)),
+                GroupingItem::Cube(children) => format!("cube{}", self.groupings(children)),
+                GroupingItem::Sets(children) => format!("sets{}", self.groupings(children)),
+            })
+            .collect::<Vec<_>>();
         format!("[{}]", list.join(", "))
     }
 
@@ -396,4 +406,3 @@ impl Shape<'_> {
         )
     }
 }
-

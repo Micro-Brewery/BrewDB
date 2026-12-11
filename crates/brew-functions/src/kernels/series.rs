@@ -1,9 +1,9 @@
 //! Scalar/list generators retained with the generator implementation until R15.
-use brew_common::{Error, LogicalType, Result, Value};
 use crate::common::number::integral;
 use crate::common::series::{series_length, too_long};
 use crate::scalar::datetime;
 pub use crate::scalar::series::{Stepping, moment_steps};
+use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::{Buffer, Data, Validity, Vector};
 fn entry(offset: usize) -> Result<u32> {
     u32::try_from(offset)

@@ -16,7 +16,7 @@ use std::ops::Range;
 
 use brew_common::{Error, Field, LogicalType, Result, Value};
 
-use crate::plan::plan::Plan;
+use crate::plan::tree::Plan;
 use crate::plan::types::{
     Bound, BuildSide, JoinKind, SetOpKind, Share, WindowBound, WindowExclude, WindowFrame,
     WindowUnit,
@@ -142,7 +142,9 @@ impl Reader<'_> {
     fn arguments(&mut self, keyword: &str, c: &mut Cursor<'_>) -> Result<Built> {
         let plan = &mut self.plan;
         match keyword {
-            "Dummy" => Ok(Built::leaf(Box::new(logical::Dummy) as Box<dyn crate::plan::LogicalOperator>)),
+            "Dummy" => {
+                Ok(Built::leaf(Box::new(logical::Dummy) as Box<dyn crate::plan::LogicalOperator>))
+            }
             "Explain" => {
                 let index = read_table_index(c)?;
                 let mut analyze = false;
@@ -429,7 +431,8 @@ impl Reader<'_> {
                 c.expect("=")?;
                 let on = read_expr_list(plan, c)?;
                 Ok(Built::unary(move |input| {
-                    Box::new(logical::Distinct { input, on }) as Box<dyn crate::plan::LogicalOperator>
+                    Box::new(logical::Distinct { input, on })
+                        as Box<dyn crate::plan::LogicalOperator>
                 }))
             }
             // The child first and the parent second, which is the order the printer writes the
@@ -597,7 +600,9 @@ impl Built {
         Self { arity: 0, assemble: Box::new(move |_, _| node) }
     }
 
-    fn unary(make: impl FnOnce(NodeRef) -> Box<dyn crate::plan::LogicalOperator> + 'static) -> Self {
+    fn unary(
+        make: impl FnOnce(NodeRef) -> Box<dyn crate::plan::LogicalOperator> + 'static,
+    ) -> Self {
         Self { arity: 1, assemble: Box::new(move |input, _| make(input)) }
     }
 }
@@ -846,12 +851,16 @@ fn read_grouping_sets(c: &mut Cursor<'_>) -> Result<std::sync::Arc<[std::sync::A
             if !c.eat_space_then("]") {
                 loop {
                     keys.push(read_number(c)?);
-                    if !c.eat_space_then(",") { break; }
+                    if !c.eat_space_then(",") {
+                        break;
+                    }
                 }
                 c.expect("]")?;
             }
             sets.push(std::sync::Arc::from(keys));
-            if !c.eat_space_then(",") { break; }
+            if !c.eat_space_then(",") {
+                break;
+            }
         }
         c.expect("]")?;
     }

@@ -314,7 +314,8 @@ mod tests {
                 columns: Slice::EMPTY,
                 ordinality: false,
             }) as Box<dyn crate::plan::LogicalOperator>,
-            Box::new(logical::Filter { input: 0, predicate: 0 }) as Box<dyn crate::plan::LogicalOperator>,
+            Box::new(logical::Filter { input: 0, predicate: 0 })
+                as Box<dyn crate::plan::LogicalOperator>,
             Box::new(logical::Project {
                 input: 0,
                 index: 0,

@@ -3,9 +3,9 @@
 use brew_common::{Error, Span, SqlState};
 use brew_parser::NONE;
 use brew_parser::ast::{
-    Closed, Cte, Cycle, Defined, Distinct, FunctionExpr, JoinKind, JoinNames, Nulls, Order, OrderItem,
-    Quantifier, Query, QueryBody, QueryRef, Search, Select, SetOp, Slice, Source, SourceRef,
-    Statement, Target, WindowBound, WindowExclude, WindowRef, WindowSpec, WindowUnit,
+    Closed, Cte, Cycle, Defined, Distinct, FunctionExpr, JoinKind, JoinNames, Nulls, Order,
+    OrderItem, Quantifier, Query, QueryBody, QueryRef, Search, Select, SetOp, Slice, Source,
+    SourceRef, Statement, Target, WindowBound, WindowExclude, WindowRef, WindowSpec, WindowUnit,
 };
 
 use super::depend::ordered;
@@ -16,8 +16,8 @@ use crate::nodes::{
     FRAMEOPTION_GROUPS, FRAMEOPTION_NONDEFAULT, FRAMEOPTION_ROWS, FRAMEOPTION_START_CURRENT_ROW,
     FRAMEOPTION_START_OFFSET_FOLLOWING, FRAMEOPTION_START_OFFSET_PRECEDING,
     FRAMEOPTION_START_UNBOUNDED_FOLLOWING, FRAMEOPTION_START_UNBOUNDED_PRECEDING, FuncCall,
-    GroupingSetKind, JoinExpr, JoinType, LimitOption, List, Node, RangeFunction, RangeVar, SelectStmt, SetOperation,
-    SortBy, SortByDir, SortByNulls, WindowDef, WithClause,
+    GroupingSetKind, JoinExpr, JoinType, LimitOption, List, Node, RangeFunction, RangeVar,
+    SelectStmt, SetOperation, SortBy, SortByDir, SortByNulls, WindowDef, WithClause,
 };
 
 impl Transform<'_> {
@@ -170,7 +170,8 @@ impl Transform<'_> {
         if select.groupDistinct {
             return clause("GroupDistinct");
         }
-        let advanced = select.groupClause.iter().flatten().any(|node| matches!(node, Node::GroupingSet(_)));
+        let advanced =
+            select.groupClause.iter().flatten().any(|node| matches!(node, Node::GroupingSet(_)));
         let (group_by, groupings) = if advanced {
             let mut items = Vec::new();
             for node in select.groupClause.iter().flatten() {
@@ -197,12 +198,17 @@ impl Transform<'_> {
         use brew_parser::ast::GroupingItem;
         let (kind, content, location) = match node {
             Node::GroupingSet(set) => (set.kind, &set.content, set.location),
-            Node::RowExpr(row) if row.row_format == crate::nodes::CoercionForm::COERCE_IMPLICIT_CAST => {
+            Node::RowExpr(row)
+                if row.row_format == crate::nodes::CoercionForm::COERCE_IMPLICIT_CAST =>
+            {
                 (GroupingSetKind::GROUPING_SET_SIMPLE, &row.args, row.location)
             }
             _ => {
                 let expression = self.expr(node)?;
-                return Ok(self.ast.push_grouping(GroupingItem::Expression(expression), self.ast.expr_span(expression)));
+                return Ok(self.ast.push_grouping(
+                    GroupingItem::Expression(expression),
+                    self.ast.expr_span(expression),
+                ));
             }
         };
         let mut items = Vec::new();

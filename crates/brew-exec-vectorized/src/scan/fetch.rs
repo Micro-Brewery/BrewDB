@@ -21,19 +21,19 @@
 
 use std::sync::Arc;
 
-use brew_storage::Rows;
-use brew_storage::engine::TableStorage;
+use brew_common::metrics::Counters;
 use brew_common::{Error, Field, LogicalType, Result, Session};
+use brew_functions::common::cast;
+use brew_logical_planner::{ExprRef, Plan, Slice};
 use brew_pipeline::Progress;
 use brew_pipeline::Stream;
+use brew_storage::Rows;
+use brew_storage::engine::TableStorage;
 use brew_storage::format::{ParquetFileReader, default_format_inspector};
-use brew_functions::common::cast;
-use brew_common::metrics::Counters;
-use brew_logical_planner::{ExprRef, Plan, Slice};
 use brew_vector::{Chunk, Data};
 
-use crate::schema::Schema;
 use crate::scan::source::{file_arguments, positions};
+use crate::schema::Schema;
 use brew_physical_planner::{Prepared, Scratch};
 
 /// Reads the rows its input names out of one Parquet file.

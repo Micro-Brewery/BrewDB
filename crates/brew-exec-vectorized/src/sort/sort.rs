@@ -110,21 +110,21 @@ use std::sync::atomic::{AtomicUsize, Ordering as Atomic};
 use std::sync::{Arc, Mutex, RwLock};
 
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Session, TieOrder, Value};
+use brew_logical_planner::{Plan, Slice, SortKey};
 use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
-use brew_logical_planner::{Plan, Slice, SortKey};
 use brew_vector::{
     Buffer, Chunk, Data, VECTOR_SIZE, Validity, Vector, interleave_placed, placed_string_rows,
     strings_placeable,
 };
 
-use crate::sort::key::Digest;
 use crate::aggregate::merged::{KEY, ORDER, Run, Sorted, Stretch, order_of, ordering};
-use crate::sort::normal::{self, Normal};
 use crate::aggregate::pairs::in_parallel;
+use crate::schema::Schema;
+use crate::sort::key::Digest;
+use crate::sort::normal::{self, Normal};
 use crate::sort::rows;
 use crate::sort::runs::Runs;
-use crate::schema::Schema;
 use crate::sort::ties::{self, Leading};
 use brew_physical_planner::{Prepared, Scratch};
 

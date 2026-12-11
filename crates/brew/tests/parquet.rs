@@ -538,8 +538,10 @@ fn the_count_starts_again_at_zero_in_every_file_of_a_glob() {
     // Which is what the name says and what DuckDB does. Three rows in the first part and four in
     // the second, and the same seven values come out of the binary over the same two files.
     let database = Database::new();
-    let glob =
-        format!("'{}/../brew-formats/testdata/parquet/parts/p*.parquet'", env!("CARGO_MANIFEST_DIR"));
+    let glob = format!(
+        "'{}/../brew-formats/testdata/parquet/parts/p*.parquet'",
+        env!("CARGO_MANIFEST_DIR")
+    );
     let sql = format!("SELECT file_row_number FROM read_parquet({glob}, file_row_number=True)");
     let result = database.query(&sql).expect("runs");
     let got: Vec<i64> = (0..result.len())
@@ -653,7 +655,8 @@ fn union_by_name_matches_the_files_by_name_and_widens_what_they_disagree_about()
 #[test]
 fn a_bloom_probe_answers_for_every_row_group_the_way_the_pin_does() {
     let database = Database::new();
-    let file = format!("{}/../brew-formats/testdata/parquet/bloom.parquet", env!("CARGO_MANIFEST_DIR"));
+    let file =
+        format!("{}/../brew-formats/testdata/parquet/bloom.parquet", env!("CARGO_MANIFEST_DIR"));
     let probe = |column: &str, value: &str| -> Vec<Value> {
         let sql = format!(
             "SELECT bloom_filter_excludes FROM parquet_bloom_probe('{file}', '{column}', {value}) \
@@ -735,7 +738,8 @@ fn a_bloom_probe_answers_for_every_row_group_the_way_the_pin_does() {
 fn a_nested_file_reads_as_the_pin_reads_it() {
     // nested.parquet of the parquet crate's README, with every answer here the pin's.
     let database = Database::new();
-    let file = format!("'{}/../brew-formats/testdata/parquet/nested.parquet'", env!("CARGO_MANIFEST_DIR"));
+    let file =
+        format!("'{}/../brew-formats/testdata/parquet/nested.parquet'", env!("CARGO_MANIFEST_DIR"));
     let text = |sql: &str| -> Vec<Vec<String>> {
         let result = database.query(sql).unwrap_or_else(|error| panic!("{sql} failed: {error}"));
         result.rows().map(|row| row.iter().map(ToString::to_string).collect()).collect()

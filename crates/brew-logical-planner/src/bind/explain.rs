@@ -5,10 +5,10 @@
 //! the positions are the ones of `explain_state.c` and of `defGetBoolean` and `defGetString` in
 //! `define.c`.
 
+use crate::explain::{Format, Options, Serialize};
 use brew_common::{Error, Result, SqlState};
 use brew_parser::Ast;
 use brew_parser::ast::{OptionArg, Slice, UtilityOption};
-use crate::explain::{Format, Options, Serialize};
 
 /// The options written in `options`, with `analyze` set first when the statement was written in
 /// the DuckDB grammar as `EXPLAIN ANALYZE`.

@@ -61,17 +61,17 @@ use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use brew_catalog::{Catalog, QualifiedName};
+use brew_common::seam::SEAM_PREFIX;
 use brew_common::{
     Clustering, Declared, DefaultNullOrder, Error, IdentifierCase, LogicalType, Memory, Parent,
     Result, Rules, Session, ShowBehavior, Value, Variable, human, looks_like_rule,
     parse_clustering, rule_names,
 };
-use brew_pipeline::Pool;
 use brew_functions::{
     Behaviour, Kept, LOCAL, SettingEntry, UNSET, every_setting, unknown_enum_value,
 };
 use brew_parser::ast::Scope;
-use brew_common::seam::SEAM_PREFIX;
+use brew_pipeline::Pool;
 use brew_storage::ReadMostly;
 use brew_storage::txn::log::CommitSync;
 
@@ -799,7 +799,8 @@ impl Settings {
             return Ok(());
         }
         if is_tier(name) {
-            let written = value.map_or_else(|| brew_exec_compiled::Tier::Auto.name().to_string(), text_of);
+            let written =
+                value.map_or_else(|| brew_exec_compiled::Tier::Auto.name().to_string(), text_of);
             let names: Vec<&str> = brew_exec_compiled::Tier::ALL.iter().map(|t| t.name()).collect();
             let tier = brew_exec_compiled::Tier::from_name(&written).ok_or_else(|| {
                 Error::invalid_input(format!(
@@ -814,7 +815,8 @@ impl Settings {
             return Ok(());
         }
         if is_switch(name) {
-            let written = value.map_or_else(|| brew_exec_compiled::Switch::Off.to_string(), text_of);
+            let written =
+                value.map_or_else(|| brew_exec_compiled::Switch::Off.to_string(), text_of);
             let switch = brew_exec_compiled::Switch::from_name(&written).ok_or_else(|| {
                 Error::invalid_input(format!(
                     "qc_switch is off, every:<n> or random:<seed>, not {written}"
@@ -917,7 +919,8 @@ impl Settings {
         if is_ablate(name) {
             let written = value.map_or_else(String::new, text_of);
             let ablate = brew_exec_compiled::Ablate::parse(&written).ok_or_else(|| {
-                let names: Vec<&str> = brew_exec_compiled::Ablate::ALL.iter().map(|&(n, _)| n).collect();
+                let names: Vec<&str> =
+                    brew_exec_compiled::Ablate::ALL.iter().map(|&(n, _)| n).collect();
                 Error::invalid_input(format!(
                     "qc_ablate is a list of {}, all or none, not {written}",
                     names.join(", ")
@@ -2223,7 +2226,10 @@ fn boolean_of(value: &Value) -> Result<bool> {
 /// `current` is the storage in use, which is the one kept when the call names none and gives no
 /// path. Several types are written back in the reverse of the order they were first named, with a
 /// type named twice kept once, which is the order the pin reads them back in.
-fn enable_logging(call: &brew_logical_planner::bind::Call, current: &str) -> Result<Vec<(&'static str, String)>> {
+fn enable_logging(
+    call: &brew_logical_planner::bind::Call,
+    current: &str,
+) -> Result<Vec<(&'static str, String)>> {
     let mut level = None;
     let mut storage = None;
     let mut shape = None;
@@ -2497,8 +2503,8 @@ mod tests {
     use super::{DatabaseState, Local, Settings, bytes_of, zone_in};
     use crate::config::Config;
     use brew_common::{Memory, Value};
-    use brew_pipeline::Pool;
     use brew_parser::ast::Scope;
+    use brew_pipeline::Pool;
 
     /// A settings object over a database opened with no limit at all.
     ///
@@ -2603,7 +2609,14 @@ mod tests {
     fn a_name_that_is_not_a_setting_says_so_and_offers_the_nearest_ones() {
         let (settings, memory) = settings();
         let error = settings
-            .apply(&memory, &Pool::default(), &mut DatabaseState::new(), "bogus", Scope::Unwritten, None)
+            .apply(
+                &memory,
+                &Pool::default(),
+                &mut DatabaseState::new(),
+                "bogus",
+                Scope::Unwritten,
+                None,
+            )
             .expect_err("not a setting");
         assert_eq!(error.code().duckdb_name(), "Catalog Error");
         assert_eq!(error.message(), "unrecognized configuration parameter \"bogus\"");
@@ -2649,11 +2662,25 @@ mod tests {
         // The word changes with the statement, because a writer who wrote `RESET` should not read a
         // sentence about `SET`.
         let error = settings
-            .apply(&memory, &Pool::default(), &mut DatabaseState::new(), "threads", Scope::Local, None)
+            .apply(
+                &memory,
+                &Pool::default(),
+                &mut DatabaseState::new(),
+                "threads",
+                Scope::Local,
+                None,
+            )
             .expect_err("no local scope");
         assert_eq!(error.message(), "RESET LOCAL is not implemented.");
         let error = settings
-            .apply(&memory, &Pool::default(), &mut DatabaseState::new(), "threads", Scope::Session, None)
+            .apply(
+                &memory,
+                &Pool::default(),
+                &mut DatabaseState::new(),
+                "threads",
+                Scope::Session,
+                None,
+            )
             .expect_err("no session copy");
         assert_eq!(error.message(), "option \"threads\" cannot be reset locally");
     }
@@ -2752,7 +2779,14 @@ mod tests {
         assert!(error.message().contains("brew behaves as if"), "{error}");
         // A reset is always fine, since it is asking for what it already is.
         settings
-            .apply(&memory, &pool, &mut DatabaseState::new(), "binary_as_string", Scope::Global, None)
+            .apply(
+                &memory,
+                &pool,
+                &mut DatabaseState::new(),
+                "binary_as_string",
+                Scope::Global,
+                None,
+            )
             .expect("a reset asks for the default");
     }
 
@@ -2841,7 +2875,14 @@ mod tests {
         for (written, other, value) in pairs {
             let held = Value::Varchar(value.to_string());
             settings
-                .apply(&memory, &pool, &mut DatabaseState::new(), written, Scope::Global, Some(&held))
+                .apply(
+                    &memory,
+                    &pool,
+                    &mut DatabaseState::new(),
+                    written,
+                    Scope::Global,
+                    Some(&held),
+                )
                 .expect("a setting");
             assert_eq!(settings.value(other).expect("a setting"), value, "{written}");
             settings

@@ -1,13 +1,13 @@
 //! PostgreSQL planning error checks over relational nodes. Constant semantics live below Plan.
-use brew_common::{Result, Value};
-use brew_functions::evaluation::planned_value;
-pub use brew_functions::evaluation::{value_of, value_with_lambdas};
 use crate::plan as logical;
 use crate::plan::{
     AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, ConjunctionExpr,
     ConjunctionOp, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr, LambdaExpr,
     LambdaParamExpr, Plan, WindowExpr,
 };
+use brew_common::{Result, Value};
+use brew_functions::evaluation::planned_value;
+pub use brew_functions::evaluation::{value_of, value_with_lambdas};
 
 /// Raises the first error of a part of the plan that PostgreSQL works out when it plans the query.
 ///

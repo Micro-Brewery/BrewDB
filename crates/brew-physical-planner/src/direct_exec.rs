@@ -352,16 +352,11 @@ pub fn as_given<'a>(
     let Given::Positional(values) = given else { return None };
     let [items] = direct.rows.as_slice() else { return None };
     let positional = items.len() == targets.len()
-        && items.iter().enumerate().all(|(column, item)| {
-            matches!(item, Item::Parameter(_, Some(place)) if *place == column)
-        });
+        && items.iter().enumerate().all(
+            |(column, item)| matches!(item, Item::Parameter(_, Some(place)) if *place == column),
+        );
     (positional
-        && row_matches_as_given(
-            table.columns(),
-            |at| table.declared_type(at),
-            targets,
-            values,
-        ))
+        && row_matches_as_given(table.columns(), |at| table.declared_type(at), targets, values))
     .then_some(values)
 }
 
@@ -399,10 +394,8 @@ pub fn apply_fill_defaults(
     local_micros: impl FnOnce(i64) -> i64,
 ) -> Result<()> {
     let fields = table.columns();
-    let mut start_fn = Some(transaction_start);
-    let mut local_fn = Some(local_micros);
-    let mut utc = None;
-    let mut local = None;
+    let utc = std::cell::LazyCell::new(transaction_start);
+    let local = std::cell::LazyCell::new(|| local_micros(*utc));
     for row in rows {
         for (at, fill) in fills {
             let ty = &fields[*at].ty;
@@ -417,15 +410,10 @@ pub fn apply_fill_defaults(
                     }
                 }
                 Fill::Now => {
-                    let utc = *utc.get_or_insert_with(|| {
-                        start_fn.take().expect("transaction_start invoked at most once")()
-                    });
                     if *ty == LogicalType::Timestamp {
-                        Value::Timestamp(*local.get_or_insert_with(|| {
-                            local_fn.take().expect("local_micros invoked at most once")(utc)
-                        }))
+                        Value::Timestamp(*local)
                     } else {
-                        Value::TimestampTz(utc)
+                        Value::TimestampTz(*utc)
                     }
                 }
             };
@@ -698,11 +686,8 @@ fn upsert_target_with<'s>(
     row_storage: impl Fn(&QualifiedName) -> Option<&'s dyn RowStorage>,
     upsert: &Upsert,
 ) -> Option<(QualifiedName, Vec<usize>, Vec<usize>)> {
-    let (name, targets) = direct_targets_with(
-        catalog,
-        |resolved| row_storage(resolved).is_some(),
-        &upsert.insert,
-    )?;
+    let (name, targets) =
+        direct_targets_with(catalog, |resolved| row_storage(resolved).is_some(), &upsert.insert)?;
     if !targets.fills.is_empty() {
         return None;
     }
@@ -750,8 +735,7 @@ fn upsert_target_with<'s>(
             return None;
         }
     }
-    let pointed =
-        catalog.tables().any(|held| held.foreign().iter().any(|key| key.table == name));
+    let pointed = catalog.tables().any(|held| held.foreign().iter().any(|key| key.table == name));
     // A `DO UPDATE` of a column of the key moves the row to another key, which is the plan's.
     let rekeys = match &upsert.action {
         Action::Update(changes) => changes.iter().any(|(column, _)| {
@@ -818,8 +802,7 @@ pub fn result_types(
         _ => return None,
     }
     let described = placeholders.described();
-    let resolved =
-        names.iter().all(|name| described.resolved.iter().any(|(held, _)| held == name));
+    let resolved = names.iter().all(|name| described.resolved.iter().any(|(held, _)| held == name));
     if described.per_transaction || !resolved {
         return None;
     }
@@ -1216,12 +1199,8 @@ fn run_front<'a>(
     given: Given<'_>,
     default_descending: impl FnOnce() -> bool,
 ) -> Option<Result<DirectReadOutcome>> {
-    let values = front
-        .lookup
-        .equal
-        .iter()
-        .map(|(_, item)| given.value(item))
-        .collect::<Option<Vec<_>>>()?;
+    let values =
+        front.lookup.equal.iter().map(|(_, item)| given.value(item)).collect::<Option<Vec<_>>>()?;
     // With no `LIMIT` one row past the most read this way says there are too many.
     let (limit, most) = match &front.limit {
         Some(limit) => (rows_given(limit, given)?, RANGE_ROWS),
@@ -1542,8 +1521,8 @@ fn run_insert<E: DirectWriteEnv>(
         }
     };
     // The rows for the log, and for a transaction to note for its commit.
-    let staged = (journals || transacting)
-        .then(|| rows.iter().map(|row| row.to_vec()).collect::<Vec<_>>());
+    let staged =
+        (journals || transacting).then(|| rows.iter().map(|row| row.to_vec()).collect::<Vec<_>>());
     let result: Result<DirectWriteOutcome> = filled.and_then(|()| {
         if transacting {
             env.refuse_row_keys_since(&name, &rows)?;
@@ -1704,9 +1683,9 @@ fn run_upsert<E: DirectWriteEnv>(
     if !env.prepare_row_claim(&name, spot.number, table_rows, false, None) {
         return None;
     }
-    let applied = match env.with_table_appending(&name, |_, storage| {
-        storage.put_row(spot, &sets, &written, &image)
-    }) {
+    let applied = match env
+        .with_table_appending(&name, |_, storage| storage.put_row(spot, &sets, &written, &image))
+    {
         Ok(applied) => applied,
         Err(err) => return Some(Err(err)),
     };
@@ -1728,12 +1707,8 @@ fn run_update<E: DirectWriteEnv>(
     write: &PointWrite,
     given: Given<'_>,
 ) -> Option<Result<DirectWriteOutcome>> {
-    let keys = write
-        .lookup
-        .equal
-        .iter()
-        .map(|(_, item)| given.value(item))
-        .collect::<Option<Vec<_>>>()?;
+    let keys =
+        write.lookup.equal.iter().map(|(_, item)| given.value(item)).collect::<Option<Vec<_>>>()?;
     let target = cached_point_write_target(env.catalog(), write)?;
     let name = &target.name;
     let sets = target.sets.as_slice();
@@ -1791,9 +1766,9 @@ fn run_update<E: DirectWriteEnv>(
         let journal_fields = env.journals(name).then(|| fields.to_vec());
         (values, image, journal_fields)
     };
-    let applied = match env.with_table_appending(name, |_, storage| {
-        storage.put_row(spot, sets, &values, &image)
-    }) {
+    let applied = match env
+        .with_table_appending(name, |_, storage| storage.put_row(spot, sets, &values, &image))
+    {
         Ok(applied) => applied,
         Err(err) => return Some(Err(err)),
     };
@@ -1815,12 +1790,8 @@ fn run_delete<E: DirectWriteEnv>(
     write: &PointWrite,
     given: Given<'_>,
 ) -> Option<Result<DirectWriteOutcome>> {
-    let keys = write
-        .lookup
-        .equal
-        .iter()
-        .map(|(_, item)| given.value(item))
-        .collect::<Option<Vec<_>>>()?;
+    let keys =
+        write.lookup.equal.iter().map(|(_, item)| given.value(item)).collect::<Option<Vec<_>>>()?;
     let target = cached_point_write_target(env.catalog(), write)?;
     let name = &target.name;
     if env.catalog().referenced(name) {
@@ -1848,9 +1819,9 @@ fn run_delete<E: DirectWriteEnv>(
         return None;
     }
     let workers = env.workers();
-    if let Err(err) = env.with_table_appending(name, |_, storage| {
-        storage.remove_rows(&[spot.number], workers)
-    }) {
+    if let Err(err) =
+        env.with_table_appending(name, |_, storage| storage.remove_rows(&[spot.number], workers))
+    {
         return Some(Err(err));
     }
     env.on_write_effect(DirectWriteEffect::DeletedRow {
@@ -1871,9 +1842,7 @@ mod tests {
     use brew_common::sequence::{Counter, Options as SeqOptions};
     use brew_common::{Clustering, Error, IdentifierCompare};
     use brew_logical_planner::direct::{Found, Resolved};
-    use brew_storage::datasource::{
-        DataSource, ScanCapabilities, ScanRequest, TableStatistics,
-    };
+    use brew_storage::datasource::{DataSource, ScanCapabilities, ScanRequest, TableStatistics};
     use brew_storage::engine::{TableWriter, TxnContext};
     use brew_storage::key_set::{KeySpec, Seen};
     use brew_storage::memory::MemoryTable;
@@ -1895,10 +1864,9 @@ mod tests {
                 let vec = match col {
                     0 => Vector::from_values(LogicalType::Integer, &[Value::Integer(row.0)])?,
                     1 => Vector::from_values(LogicalType::Integer, &[Value::Integer(row.1)])?,
-                    2 => Vector::from_values(
-                        LogicalType::Varchar,
-                        &[Value::Varchar(row.2.clone())],
-                    )?,
+                    2 => {
+                        Vector::from_values(LogicalType::Varchar, &[Value::Varchar(row.2.clone())])?
+                    }
                     _ => unreachable!("invalid column {col}"),
                 };
                 vectors.push(vec);
@@ -1908,7 +1876,12 @@ mod tests {
     }
 
     impl PointLookup for StubLookup {
-        fn point(&self, key: &[usize], values: &[Value], columns: &[usize]) -> Result<Option<Point>> {
+        fn point(
+            &self,
+            key: &[usize],
+            values: &[Value],
+            columns: &[usize],
+        ) -> Result<Option<Point>> {
             if !self.supported || key != [0] {
                 return Ok(None);
             }
@@ -2004,7 +1977,8 @@ mod tests {
                 return Ok(None);
             }
             let [Value::Integer(target)] = values else { return Ok(None) };
-            let Some((idx, row)) = self.rows.iter().enumerate().find(|(_, r)| r.0 == *target) else {
+            let Some((idx, row)) = self.rows.iter().enumerate().find(|(_, r)| r.0 == *target)
+            else {
                 return Ok(Some(None));
             };
             let spot = Spot { part: 0, place: idx as u32, number: idx as u64 };
@@ -2056,7 +2030,12 @@ mod tests {
     }
 
     impl MockRowStorage {
-        fn new(name: &str, schema: Vec<Field>, guards: Vec<KeySpec>, indexes: Vec<Vec<usize>>) -> Self {
+        fn new(
+            name: &str,
+            schema: Vec<Field>,
+            guards: Vec<KeySpec>,
+            indexes: Vec<Vec<usize>>,
+        ) -> Self {
             let types = schema.iter().map(|f| f.ty.clone()).collect();
             Self {
                 table_name: name.to_string(),
@@ -2092,7 +2071,10 @@ mod tests {
             let vectors = columns
                 .iter()
                 .map(|&col| {
-                    Vector::from_values(self.schema[col].ty.clone(), std::slice::from_ref(&row[col]))
+                    Vector::from_values(
+                        self.schema[col].ty.clone(),
+                        std::slice::from_ref(&row[col]),
+                    )
                 })
                 .collect::<Result<Vec<_>>>()?;
             Chunk::new(vectors)
@@ -2109,7 +2091,12 @@ mod tests {
     }
 
     impl PointLookup for MockRowStorage {
-        fn point(&self, key: &[usize], values: &[Value], columns: &[usize]) -> Result<Option<Point>> {
+        fn point(
+            &self,
+            key: &[usize],
+            values: &[Value],
+            columns: &[usize],
+        ) -> Result<Option<Point>> {
             if !self.finds_by(key) {
                 return Ok(None);
             }
@@ -2137,15 +2124,23 @@ mod tests {
             let mut matched: Vec<&Vec<Value>> = self
                 .rows
                 .iter()
-                .filter(|row| match (bound.0, cmp_value(&row[key], bound.1)) {
-                    (Reach::AtLeast, Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal))
-                    | (Reach::Above, Some(std::cmp::Ordering::Greater))
-                    | (Reach::AtMost, Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal))
-                    | (Reach::Below, Some(std::cmp::Ordering::Less)) => true,
-                    _ => false,
+                .filter(|row| {
+                    matches!(
+                        (bound.0, cmp_value(&row[key], bound.1)),
+                        (
+                            Reach::AtLeast,
+                            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+                        ) | (Reach::Above, Some(std::cmp::Ordering::Greater))
+                            | (
+                                Reach::AtMost,
+                                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                            )
+                            | (Reach::Below, Some(std::cmp::Ordering::Less))
+                    )
                 })
                 .collect();
-            matched.sort_by(|a, b| cmp_value(&a[key], &b[key]).unwrap_or(std::cmp::Ordering::Equal));
+            matched
+                .sort_by(|a, b| cmp_value(&a[key], &b[key]).unwrap_or(std::cmp::Ordering::Equal));
             if descending {
                 matched.reverse();
             }
@@ -2175,17 +2170,23 @@ mod tests {
                 .filter(|row| front.0.iter().zip(front.1).all(|(&c, v)| &row[c] == v))
                 .filter(|row| match bound {
                     None => true,
-                    Some((c, reach, val)) => match (reach, cmp_value(&row[c], val)) {
-                        (Reach::AtLeast, Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal))
-                        | (Reach::Above, Some(std::cmp::Ordering::Greater))
-                        | (Reach::AtMost, Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal))
-                        | (Reach::Below, Some(std::cmp::Ordering::Less)) => true,
-                        _ => false,
-                    },
+                    Some((c, reach, val)) => matches!(
+                        (reach, cmp_value(&row[c], val)),
+                        (
+                            Reach::AtLeast,
+                            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+                        ) | (Reach::Above, Some(std::cmp::Ordering::Greater))
+                            | (
+                                Reach::AtMost,
+                                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                            )
+                            | (Reach::Below, Some(std::cmp::Ordering::Less))
+                    ),
                 })
                 .collect();
             if let Some((c, desc)) = order {
-                matched.sort_by(|a, b| cmp_value(&a[c], &b[c]).unwrap_or(std::cmp::Ordering::Equal));
+                matched
+                    .sort_by(|a, b| cmp_value(&a[c], &b[c]).unwrap_or(std::cmp::Ordering::Equal));
                 if desc {
                     matched.reverse();
                 }
@@ -2668,7 +2669,9 @@ mod tests {
         assert_eq!(spot, Spot { part: 0, place: 3, number: 3 });
         assert_eq!(chunk.column(1).unwrap().value_at(0), Value::Varchar("d".into()));
 
-        assert!(execute_spot(&lookup, &[0], &[Value::Integer(99)], &[0]).unwrap().unwrap().is_none());
+        assert!(
+            execute_spot(&lookup, &[0], &[Value::Integer(99)], &[0]).unwrap().unwrap().is_none()
+        );
     }
 
     #[test]
@@ -2678,12 +2681,9 @@ mod tests {
 
         let r0 = [Value::Integer(1), Value::Varchar("alice".into()), Value::BigInt(100)];
         let r1 = [Value::Integer(2), Value::Varchar("bob".into()), Value::BigInt(200)];
-        let chunks = returning_chunks(
-            &[2, 1],
-            &[LogicalType::BigInt, LogicalType::Varchar],
-            &[&r0, &r1],
-        )
-        .unwrap();
+        let chunks =
+            returning_chunks(&[2, 1], &[LogicalType::BigInt, LogicalType::Varchar], &[&r0, &r1])
+                .unwrap();
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].len(), 2);
         assert_eq!(chunks[0].column(0).unwrap().value_at(0), Value::BigInt(100));
@@ -2797,10 +2797,7 @@ mod tests {
             shifted(&Value::Null, &Value::Integer(1), false, &LogicalType::Integer),
             Some(Value::Null)
         );
-        assert_eq!(
-            shifted(&Value::Integer(1), &Value::Null, false, &dec),
-            Some(Value::Null)
-        );
+        assert_eq!(shifted(&Value::Integer(1), &Value::Null, false, &dec), Some(Value::Null));
         assert_eq!(
             shifted(&Value::Null, &Value::Varchar("x".into()), false, &LogicalType::Varchar),
             None
@@ -2850,25 +2847,14 @@ mod tests {
             coerce_value(&Value::Integer(7), &LogicalType::BigInt, None),
             Some(Value::BigInt(7))
         );
-        assert_eq!(
-            coerce_value(&Value::BigInt(i64::MAX), &LogicalType::SmallInt, None),
-            None
-        );
+        assert_eq!(coerce_value(&Value::BigInt(i64::MAX), &LogicalType::SmallInt, None), None);
         assert_eq!(
             coerce_value(&Value::Varchar("abcd".into()), &LogicalType::Varchar, Some(bpchar3)),
             None
         );
-        assert_eq!(
-            coerce_value(&Value::Varchar("123".into()), &LogicalType::Integer, None),
-            None
-        );
+        assert_eq!(coerce_value(&Value::Varchar("123".into()), &LogicalType::Integer, None), None);
 
-        assert!(row_matches_as_given(
-            &fields,
-            declared,
-            &[0, 1],
-            &[Value::BigInt(1), Value::Null]
-        ));
+        assert!(row_matches_as_given(&fields, declared, &[0, 1], &[Value::BigInt(1), Value::Null]));
         assert!(!row_matches_as_given(
             &fields,
             declared,
@@ -2946,10 +2932,7 @@ mod tests {
             "DeltaOne accounts(id) SET balance"
         );
         assert_eq!(
-            format_direct_plan(DirectPlanShape::Upsert {
-                table: "kv",
-                key_columns: &["k1", "k2"],
-            }),
+            format_direct_plan(DirectPlanShape::Upsert { table: "kv", key_columns: &["k1", "k2"] }),
             "Upsert kv(k1, k2)"
         );
     }
@@ -3045,18 +3028,22 @@ mod tests {
         let vals: Vec<Value> =
             outcome.chunks.iter().map(|c| c.column(0).unwrap().value_at(0)).collect();
         assert_eq!(vals, vec![Value::Varchar("c".into()), Value::Varchar("b".into())]);
-        assert!(matches!(outcome.note, DirectReadNote::WholeTable { table_oid, .. } if table_oid == oid));
+        assert!(
+            matches!(outcome.note, DirectReadNote::WholeTable { table_oid, .. } if table_oid == oid)
+        );
 
         // Limit above RANGE_ROWS declines to fallback.
         let too_many = [Value::BigInt(1), Value::BigInt((RANGE_ROWS + 1) as i64)];
-        assert!(run_read(
-            &env.catalog,
-            &resolver,
-            Shape::Range(&range),
-            Given::Positional(&too_many),
-            || false,
-        )
-        .is_none());
+        assert!(
+            run_read(
+                &env.catalog,
+                &resolver,
+                Shape::Range(&range),
+                Given::Positional(&too_many),
+                || false,
+            )
+            .is_none()
+        );
 
         // Front/prefix scan over non-unique index (grp, id).
         let front = FrontRead {
@@ -3148,16 +3135,17 @@ mod tests {
             Some("InsertOne items")
         );
         let ins_vals = [Value::SmallInt(7)]; // widens SmallInt -> Integer
-        let outcome =
-            run_write(&mut env, Shape::Insert(&insert), Given::Positional(&ins_vals))
-                .expect("taken")
-                .expect("ok");
+        let outcome = run_write(&mut env, Shape::Insert(&insert), Given::Positional(&ins_vals))
+            .expect("taken")
+            .expect("ok");
         assert!(outcome.mutated());
         let DirectWriteOutcome::Returning(ret) = outcome else { panic!("expected returning") };
         assert_eq!(ret.names.as_ref(), &["id", "qty"]);
         assert_eq!(ret.chunks[0].column(0).unwrap().value_at(0), Value::BigInt(1));
         assert_eq!(ret.chunks[0].column(1).unwrap().value_at(0), Value::Integer(7));
-        assert!(matches!(env.effects.last(), Some(DirectWriteEffect::AppendedRows { rows, .. }) if rows[0][2] == Value::Timestamp(env.txn_start_utc + 3_600_000_000)));
+        assert!(
+            matches!(env.effects.last(), Some(DirectWriteEffect::AppendedRows { rows, .. }) if rows[0][2] == Value::Timestamp(env.txn_start_utc + 3_600_000_000))
+        );
         // Found cache is updated to post-append catalog generation.
         let gen_after = env.catalog.generation();
         assert!(insert.found.take(gen_after).is_some());
@@ -3180,20 +3168,21 @@ mod tests {
             Some("DeltaOne items(id) SET qty")
         );
         let upd_vals = [Value::Integer(5), Value::BigInt(1)];
-        let outcome =
-            run_write(&mut env, Shape::Write(&update), Given::Positional(&upd_vals))
-                .expect("taken")
-                .expect("ok");
+        let outcome = run_write(&mut env, Shape::Write(&update), Given::Positional(&upd_vals))
+            .expect("taken")
+            .expect("ok");
         assert!(matches!(outcome, DirectWriteOutcome::Changed { rows: 1, mutated: true }));
         assert_eq!(env.last_claim_delta, Some(true));
-        assert!(matches!(env.effects.last(), Some(DirectWriteEffect::UpdatedRow { row_number: 0, .. })));
+        assert!(matches!(
+            env.effects.last(),
+            Some(DirectWriteEffect::UpdatedRow { row_number: 0, .. })
+        ));
 
         // Absent key update returns Changed { rows: 0, mutated: false }.
         let missing = [Value::Integer(5), Value::BigInt(999)];
-        let outcome =
-            run_write(&mut env, Shape::Write(&update), Given::Positional(&missing))
-                .expect("taken")
-                .expect("ok");
+        let outcome = run_write(&mut env, Shape::Write(&update), Given::Positional(&missing))
+            .expect("taken")
+            .expect("ok");
         assert!(matches!(outcome, DirectWriteOutcome::Changed { rows: 0, mutated: false }));
 
         // Claim conflict returns None (fallback to wait-die plan).
@@ -3227,10 +3216,9 @@ mod tests {
         );
         // Existing key 1 -> updates qty from 12 to 15.
         let ups_existing = [Value::BigInt(1), Value::Integer(3)];
-        let outcome =
-            run_write(&mut env, Shape::Upsert(&upsert), Given::Positional(&ups_existing))
-                .expect("taken")
-                .expect("ok");
+        let outcome = run_write(&mut env, Shape::Upsert(&upsert), Given::Positional(&ups_existing))
+            .expect("taken")
+            .expect("ok");
         assert!(matches!(outcome, DirectWriteOutcome::Changed { rows: 1, mutated: true }));
         let oid = env.catalog.table(&qname).unwrap().oid();
         assert_eq!(env.tables[&oid].rows[0][1], Value::Integer(15));
@@ -3241,10 +3229,9 @@ mod tests {
         env.refuse_keys = true;
         assert!(run_write(&mut env, Shape::Upsert(&upsert), Given::Positional(&ups_new)).is_none());
         env.refuse_keys = false;
-        let outcome =
-            run_write(&mut env, Shape::Upsert(&upsert), Given::Positional(&ups_new))
-                .expect("taken")
-                .expect("ok");
+        let outcome = run_write(&mut env, Shape::Upsert(&upsert), Given::Positional(&ups_new))
+            .expect("taken")
+            .expect("ok");
         assert!(matches!(outcome, DirectWriteOutcome::Changed { rows: 1, mutated: true }));
         assert_eq!(env.tables[&oid].rows.len(), 2);
 
@@ -3266,10 +3253,9 @@ mod tests {
             Some("DeleteOne items(id)")
         );
         let del_vals = [Value::BigInt(2)];
-        let outcome =
-            run_write(&mut env, Shape::Write(&delete), Given::Positional(&del_vals))
-                .expect("taken")
-                .expect("ok");
+        let outcome = run_write(&mut env, Shape::Write(&delete), Given::Positional(&del_vals))
+            .expect("taken")
+            .expect("ok");
         assert!(matches!(outcome, DirectWriteOutcome::Changed { rows: 1, mutated: true }));
         assert_eq!(env.tables[&oid].rows.len(), 1);
         assert!(matches!(

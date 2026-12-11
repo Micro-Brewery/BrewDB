@@ -91,10 +91,14 @@ impl CaskTable {
             .map(|(which, (columns, unique))| (which, columns, unique))
     }
 
-    /// The first of [`Self::fronted`] whose first columns are `front` in any order, followed by
+    /// The first of `Self::fronted` whose first columns are `front` in any order, followed by
     /// `next` when there is one, with its place, its columns and whether it is unique.
     #[must_use]
-    pub fn front_of(&self, front: &[usize], next: Option<usize>) -> Option<(usize, &[usize], bool)> {
+    pub fn front_of(
+        &self,
+        front: &[usize],
+        next: Option<usize>,
+    ) -> Option<(usize, &[usize], bool)> {
         self.fronted().find(|&(_, held, _)| {
             let width = front.len() + usize::from(next.is_some());
             held.len() >= width
@@ -202,7 +206,7 @@ impl CaskTable {
     }
 
     /// The columns of each key and plain unique index, each in its own order, which are the keys a
-    /// lookup finds rows by and a checkpoint seals into runs, see [`crate::sealed`].
+    /// lookup finds rows by and a checkpoint seals into runs, see [`brew_storage::sealed`].
     #[must_use]
     pub fn point_keys(&self) -> Vec<&[usize]> {
         self.guards.iter().map(|held| held.columns.as_slice()).collect()

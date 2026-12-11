@@ -18,9 +18,9 @@
 use crate::plan as logical;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::plan::{Plan, Watched};
 use brew_catalog::{Catalog, MIRROR_CATALOG, QualifiedName};
 use brew_common::LogicalType;
-use crate::plan::{Plan, Watched};
 
 use crate::bind::Parameters;
 use crate::bind::binder::attach_facts;

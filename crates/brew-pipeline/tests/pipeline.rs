@@ -3,14 +3,13 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use brew_common::{Cancel, Cause, ErrorCode, LogicalType, Value, slow};
 use brew_common::metrics::{Counters, thread_cpu_ns};
+use brew_common::{Cancel, Cause, ErrorCode, LogicalType, Value, slow};
 use brew_vector::{Chunk, Vector};
 
 use crate::GlobalSourceState;
 use crate::Morsel;
 use crate::Pool;
-use crate::{Sink, Stream};
 use crate::parallel::run_parallel;
 use crate::pipeline::Pipeline;
 use crate::root::{root, root_in_order};
@@ -18,6 +17,7 @@ use crate::serial::run_serial;
 use crate::watch::Watched;
 use crate::{Blocked, BlockedReason, BufferId, IoToken, PipelineId, Progress};
 use crate::{GlobalOperatorState, GlobalSinkState, OperatorState};
+use crate::{Sink, Stream};
 
 /// A source over a list of integers, handing out one morsel per group of `per_morsel` values and
 /// reading them out `per_chunk` at a time, so that the repeated read of one morsel is exercised

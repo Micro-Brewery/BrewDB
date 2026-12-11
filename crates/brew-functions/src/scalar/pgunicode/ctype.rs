@@ -10,8 +10,8 @@
 
 use std::sync::OnceLock;
 
-use brew_common::Result;
 use crate::regex::{AsciiCtype, PgClass, PgCtype};
+use brew_common::Result;
 
 use super::table::{ALPHABETIC, CATEGORIES, Category, LOWERCASE, UPPERCASE, WHITE_SPACE};
 use super::{Casing, Kind, case_of, category, in_ranges, is_alnum};

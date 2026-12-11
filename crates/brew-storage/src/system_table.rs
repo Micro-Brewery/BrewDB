@@ -50,6 +50,9 @@ impl<'a> SystemTableContext<'a> {
     }
 }
 
+/// Column definitions and materialized rows returned by a system table.
+pub type SystemTableRows = (Vec<Field>, Vec<Vec<Value>>);
+
 /// Pluggable provider for virtual system metadata tables.
 pub trait SystemTableProvider: Debug + Send + Sync {
     /// Target schema name when registering a single virtual table (default `"main"`).
@@ -79,7 +82,7 @@ pub trait SystemTableProvider: Debug + Send + Sync {
         name: &str,
         arg: Option<&str>,
         context: SystemTableContext<'_>,
-    ) -> Result<Option<(Vec<Field>, Vec<Vec<Value>>)>> {
+    ) -> Result<Option<SystemTableRows>> {
         let _ = (name, arg, context);
         Ok(None)
     }

@@ -26,10 +26,8 @@ pub(super) fn plan_set_op(
         .zip(op.output_columns(plan))
         .map(|(f, (_, ty))| Field::new(f.name.clone(), ty))
         .collect();
-    let provided = combine_properties(
-        operators[left].node.properties(),
-        operators[right].node.properties(),
-    );
+    let provided =
+        combine_properties(operators[left].node.properties(), operators[right].node.properties());
     Ok(Arc::new(SetOp {
         inputs: [left, right],
         kind,

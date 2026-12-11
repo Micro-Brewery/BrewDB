@@ -14,11 +14,11 @@ use brew_pgwire::CommandTag;
 use super::role::{Invalid, Notices, Parser, Spec, failure, notice, truncate, with_detail};
 use super::setting::{self, Clause, Keep, Token, spanned};
 use super::{Failure, Severity};
+use brew_pgtypes::keywords::{Category, category};
 use brew_server::databases::{self, Catalog, Row, UTF8, encoding_name};
 use brew_server::locale::{self, Codeset};
 use brew_server::roles::{self, BOOTSTRAP_SUPERUSER, FIRST_NORMAL_OID};
 use brew_server::server::Shared;
-use brew_pgtypes::keywords::{Category, category};
 
 /// The value of an option, as the grammar gives it to the `defGet` functions.
 #[derive(Debug, Clone, PartialEq, Eq)]

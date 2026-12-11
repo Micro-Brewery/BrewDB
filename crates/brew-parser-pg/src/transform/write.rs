@@ -7,8 +7,8 @@
 use brew_common::{Error, Span, SqlState};
 use brew_parser::NONE;
 use brew_parser::ast::{
-    Conflict, ConflictAction, Cte, ColumnExpr, FieldsExpr, MultiAssignExpr, RowExpr, ExprRef, Insert, Overriding, QueryRef, Slice, Statement,
-    StrRef, Truncate,
+    ColumnExpr, Conflict, ConflictAction, Cte, ExprRef, FieldsExpr, Insert, MultiAssignExpr,
+    Overriding, QueryRef, RowExpr, Slice, Statement, StrRef, Truncate,
 };
 use brew_parser::build::{Assignment, Change};
 

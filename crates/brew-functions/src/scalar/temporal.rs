@@ -1,12 +1,12 @@
 //! Temporal vector specializations and row calculations owned by scalar functions.
-use crate::scalar::datetime::{self, Count, Part};
-use crate::scalar::execution::divided_by_zero;
-use brew_common::{Error, LogicalType, Result, Value, civil_from_days, days_from_civil};
-use brew_expr::function::Written;
 use crate::common::batch::{finish, over_valid};
 use crate::common::number::{approximate, integral, pow10};
 use crate::common::shape::{first, identity, nulls_of, single};
 use crate::common::{by_form, cast, hash};
+use crate::scalar::datetime::{self, Count, Part};
+use crate::scalar::execution::divided_by_zero;
+use brew_common::{Error, LogicalType, Result, Value, civil_from_days, days_from_civil};
+use brew_expr::function::Written;
 use brew_vector::{Data, Form, Validity, Vector};
 pub fn made_date<A: Fn(usize) -> usize>(
     data: &Data,
@@ -947,7 +947,8 @@ pub fn call<V: AsRef<Vector>>(
             return Ok(v);
         }
         if matches!(name, "strptime" | "try_strptime")
-            && let Some(v) = crate::scalar::strptime::vectorized(&refs, returns, name == "strptime", rows)?
+            && let Some(v) =
+                crate::scalar::strptime::vectorized(&refs, returns, name == "strptime", rows)?
         {
             return Ok(v);
         }

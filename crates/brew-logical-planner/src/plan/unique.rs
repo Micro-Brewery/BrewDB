@@ -43,7 +43,7 @@
 use crate as logical;
 use std::collections::BTreeSet;
 
-use crate::plan::plan::Plan;
+use crate::plan::tree::Plan;
 use crate::plan::types::{Bound, JoinKind};
 use crate::plan::{ExprRef, NodeRef, Slice};
 use brew_expr::{
@@ -480,7 +480,7 @@ mod tests {
     use brew_common::{Field, LogicalType, Value};
 
     use super::{Keys, keys_of};
-    use crate::plan::plan::Plan;
+    use crate::plan::tree::Plan;
     use crate::plan::types::{Bound, JoinKind};
     use brew_expr::{ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr};
 

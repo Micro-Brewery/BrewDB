@@ -62,9 +62,7 @@ impl TableFunction for CustomEchoTableFunction {
         &["custom_echo_alias"]
     }
     fn bind(&self, _args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
-        Ok(Arc::new(CustomBindData {
-            schema: vec![Field::new("v", LogicalType::BigInt)],
-        }))
+        Ok(Arc::new(CustomBindData { schema: vec![Field::new("v", LogicalType::BigInt)] }))
     }
     fn create_scan(
         &self,

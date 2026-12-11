@@ -1,5 +1,5 @@
 //! Assembly of canonical scalar families and their aliases.
-use crate::scalar::scalar::Factory;
+use crate::scalar::functions::Factory;
 use brew_common::Result;
 use brew_expr::function::FunctionRegistry;
 use std::sync::Arc;
@@ -94,7 +94,11 @@ pub fn register_with_text(
         )?;
     }
     for &name in crate::scalar::context::NAMES {
-        register_definition(registry, name, Arc::new(crate::scalar::context::ContextDefinition { name }))?;
+        register_definition(
+            registry,
+            name,
+            Arc::new(crate::scalar::context::ContextDefinition { name }),
+        )?;
     }
     use crate::scalar::pgregexp::Function;
     for function in [
@@ -147,11 +151,23 @@ pub fn register_with_text(
     }
     let sources: [(&[&'static str], &[&str], crate::scalar::pg_function::Evaluate); 6] = [
         (crate::scalar::pgdatetime::SOURCES, &[], crate::scalar::pgdatetime::call),
-        (crate::scalar::pgstring::SOURCES, crate::scalar::pgstring::NULLS, crate::scalar::pgstring::call),
+        (
+            crate::scalar::pgstring::SOURCES,
+            crate::scalar::pgstring::NULLS,
+            crate::scalar::pgstring::call,
+        ),
         (crate::scalar::pgnormalize::SOURCES, &[], crate::scalar::pgnormalize::call),
         (crate::scalar::pgunicode::SOURCES, &[], crate::scalar::pgunicode::call),
-        (crate::scalar::pgjsonbuild::SOURCES, crate::scalar::pgjsonbuild::NULLS, crate::scalar::pgjsonbuild::call),
-        (crate::scalar::pgjsonfuncs::SOURCES, crate::scalar::pgjsonfuncs::NULLS, crate::scalar::pgjsonfuncs::call),
+        (
+            crate::scalar::pgjsonbuild::SOURCES,
+            crate::scalar::pgjsonbuild::NULLS,
+            crate::scalar::pgjsonbuild::call,
+        ),
+        (
+            crate::scalar::pgjsonfuncs::SOURCES,
+            crate::scalar::pgjsonfuncs::NULLS,
+            crate::scalar::pgjsonfuncs::call,
+        ),
     ];
     for (sources, nulls, evaluate) in sources {
         for &source in sources {
@@ -186,5 +202,9 @@ fn register_definition(
     name: &str,
     implementation: Arc<dyn brew_expr::function::ScalarFunctionFactory>,
 ) -> Result<()> {
-    registry.register_scalar_definition(name, crate::scalar::family_signature::ALIASES, implementation)
+    registry.register_scalar_definition(
+        name,
+        crate::scalar::family_signature::ALIASES,
+        implementation,
+    )
 }

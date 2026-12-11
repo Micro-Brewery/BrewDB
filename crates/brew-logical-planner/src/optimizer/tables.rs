@@ -119,6 +119,10 @@ impl Tables {
     /// Handed back by value rather than by reference, since the recursion needs the cache back
     /// before it can union what the operands answered, and a set is one word for every sixty four
     /// tables in the query.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the expression contains a physical input slot.
     pub fn of(&mut self, plan: &Plan, expr: ExprRef) -> TableSet {
         if let Some(known) = self.known.get(&expr) {
             return known.clone();

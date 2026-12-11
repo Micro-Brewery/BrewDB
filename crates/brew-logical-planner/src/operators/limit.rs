@@ -92,7 +92,10 @@ impl LogicalOperator for Limit {
     fn rewrite_expressions(
         &mut self,
         plan: &mut crate::plan::Plan,
-        rewrite: &mut dyn FnMut(&mut crate::plan::Plan, crate::plan::ExprRef) -> crate::plan::ExprRef,
+        rewrite: &mut dyn FnMut(
+            &mut crate::plan::Plan,
+            crate::plan::ExprRef,
+        ) -> crate::plan::ExprRef,
     ) {
         self.count = crate::plan::expressions::bound(plan, self.count, rewrite);
         self.offset = crate::plan::expressions::bound(plan, self.offset, rewrite);

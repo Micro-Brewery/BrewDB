@@ -58,7 +58,9 @@ pub fn call_in_time_zone<V: AsRef<Vector>>(
     if let Some(src) = name.strip_prefix("__brew_pgproc_")
         && crate::scalar::pgdatetime::ZONED.contains(&src)
     {
-        return Some(rows(&args, returns, |row| crate::scalar::pgdatetime::zoned_call(src, row, zone)));
+        return Some(rows(&args, returns, |row| {
+            crate::scalar::pgdatetime::zoned_call(src, row, zone)
+        }));
     }
     if !args.iter().any(|arg| zoned(arg)) {
         return None;
@@ -328,8 +330,12 @@ fn bucket_in(row: &[Value]) -> Result<Value> {
     }
     let width = Vector::constant(LogicalType::Interval, row[0].clone(), 1);
     let wall = Vector::constant(LogicalType::Timestamp, Value::Timestamp(wall_of(*when, zone)?), 1);
-    let bucket =
-        crate::scalar::temporal::call("time_bucket", &[&width, &wall], &LogicalType::Timestamp, None)?;
+    let bucket = crate::scalar::temporal::call(
+        "time_bucket",
+        &[&width, &wall],
+        &LogicalType::Timestamp,
+        None,
+    )?;
     match bucket.try_value_at(0)? {
         Value::Timestamp(micros) => instant_of(micros, zone).map(Value::TimestampTz),
         other => Ok(other),

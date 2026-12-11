@@ -168,12 +168,12 @@
 use crate::plan as logical;
 use std::cmp::Ordering;
 
-use brew_common::bounds::Bound as Edge;
-use brew_common::{LogicalType, Result};
 use crate::plan::{
     Bound, BuildSide, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr,
     ConjunctionOp, ConstantExpr, ExprRef, JoinKind, NodeRef, Plan, Slice,
 };
+use brew_common::bounds::Bound as Edge;
+use brew_common::{LogicalType, Result};
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::tables::{TableSet, Tables, produced};

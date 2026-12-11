@@ -19,8 +19,8 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use brew_common::{LogicalType, Result};
 use crate::graph_model::{Rids, SPARSE_RATIO};
+use brew_common::{LogicalType, Result};
 
 use crate::graph::{BUDGET_FLOOR, by_part};
 use crate::section::{self, Attachment};

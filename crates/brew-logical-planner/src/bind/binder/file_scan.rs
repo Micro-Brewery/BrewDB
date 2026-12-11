@@ -66,9 +66,7 @@ impl<'a> Binder<'a> {
         // not a table function says that, rather than reporting whatever is wrong with the
         // arguments of a function that was never going to exist.
         let Some(called) = TableFunction::lookup(function_name) else {
-            if !pragma
-                && let Some(custom) = self.table_functions.get(function_name)
-            {
+            if !pragma && let Some(custom) = self.table_functions.get(function_name) {
                 return numbered(self.bind_registered_table_function(
                     ast,
                     custom,
@@ -660,8 +658,7 @@ impl<'a> Binder<'a> {
     /// `pragma_table_info('t' || 'x')` is the pin's `tx` and is turned away here, which is the same
     /// missing constant folding [`Binder::named_argument`] writes about and closes the same day.
     pub(super) fn pragma_name(&self, argument: ExprRef, function: TableFunction) -> Result<String> {
-        let Some(&ConstantExpr { value: reference }) =
-            self.plan.expr_as::<ConstantExpr>(argument)
+        let Some(&ConstantExpr { value: reference }) = self.plan.expr_as::<ConstantExpr>(argument)
         else {
             return Err(Error::not_implemented(format!(
                 "{}() given a name that is not a constant",
@@ -845,8 +842,7 @@ impl<'a> Binder<'a> {
                 written.map(|(name, ty)| (name, Value::Varchar(ty.to_string()))).collect(),
             );
             let at = self.plan.add_value(value.clone());
-            let expr =
-                self.plan.add_expression(ConstantExpr::new(at), LogicalType::Struct(fields));
+            let expr = self.plan.add_expression(ConstantExpr::new(at), LogicalType::Struct(fields));
             return Ok((parameter, value, expr));
         }
         if matches!(*parameter, "types" | "dtypes" | "column_types") {
@@ -1035,11 +1031,8 @@ impl<'a> Binder<'a> {
             }
         }
         self.clause = previous;
-        let label = if alias == NONE {
-            function.name().to_string()
-        } else {
-            ast.string(alias).to_string()
-        };
+        let label =
+            if alias == NONE { function.name().to_string() } else { ast.string(alias).to_string() };
         let names: Vec<&str> = ast.name(renamed).collect();
         let tf_args = brew_storage::table_function::TableFunctionArgs { positional, named };
         self.bind_data_source_scan(function, called_name, &tf_args, &label, &names)
@@ -1126,11 +1119,8 @@ impl<'a> Binder<'a> {
             if let Some((func_name, pos_args)) = hook.resolve(path)
                 && let Some(custom) = self.table_functions.get(&func_name)
             {
-                let label = if alias == NONE {
-                    path.to_string()
-                } else {
-                    ast.string(alias).to_string()
-                };
+                let label =
+                    if alias == NONE { path.to_string() } else { ast.string(alias).to_string() };
                 let names: Vec<&str> = ast.name(columns).collect();
                 let tf_args = brew_storage::table_function::TableFunctionArgs {
                     positional: pos_args,
@@ -1529,5 +1519,4 @@ impl<'a> Binder<'a> {
         }
         Ok(paths)
     }
-
 }

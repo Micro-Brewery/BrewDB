@@ -39,9 +39,9 @@ impl Expression for CastExpr {
     }
 
     fn equals(&self, other: &dyn Expression, arena: &dyn ExprAccess) -> bool {
-        other
-            .downcast_ref::<Self>()
-            .is_some_and(|rhs| self.try_cast == rhs.try_cast && arena.same_expr(self.input, rhs.input))
+        other.downcast_ref::<Self>().is_some_and(|rhs| {
+            self.try_cast == rhs.try_cast && arena.same_expr(self.input, rhs.input)
+        })
     }
 
     fn hash_expr(&self, arena: &dyn ExprAccess) -> u64 {

@@ -16,12 +16,12 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
+use crate::bind::host::parse_sql_with_case;
+use crate::plan::NodeRef;
 use brew_catalog::same_name;
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_parser::ast::{self, Ast, LiteralKind};
 use brew_parser::{NONE, deparse};
-use crate::bind::host::parse_sql_with_case;
-use crate::plan::NodeRef;
 
 use crate::bind::binder::Binder;
 use crate::bind::fold;
@@ -327,9 +327,7 @@ impl Binder<'_> {
                 Some(Value::Varchar(text)) => out.push(Some(text)),
                 Some(Value::Null) => out.push(None),
                 _ => {
-                    return Err(Error::binder(
-                        "PIVOT IN list must contain constant expressions",
-                    ));
+                    return Err(Error::binder("PIVOT IN list must contain constant expressions"));
                 }
             }
         }

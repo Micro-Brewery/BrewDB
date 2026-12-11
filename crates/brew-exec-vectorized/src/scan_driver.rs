@@ -397,9 +397,7 @@ mod tests {
             budget: Budget { memory: &memory, pool: &pool },
             session: &session,
         };
-        driver
-            .run_scan(scan_node, execution, &seams, Arc::new(sink), None, &[])
-            .expect("run scan");
+        driver.run_scan(scan_node, execution, &seams, Arc::new(sink), None, &[]).expect("run scan");
         let chunks = reader.drain().expect("drain");
         let rows: Vec<i32> = chunks
             .iter()

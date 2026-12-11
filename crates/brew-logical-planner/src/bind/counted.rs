@@ -11,12 +11,12 @@
 //! [`PaddedRows::Postgres`] the whole row reads the same marker, and the marker is put over every
 //! relation that the statement names where a value goes.
 
+use crate::plan as logical;
+use crate::plan::{ColumnBinding, ColumnExpr, ExprRef, NodeRef};
 use brew_catalog::same_name;
 use brew_common::{Error, LogicalType, PaddedRows, Result, SqlState, Value};
 use brew_parser::NONE;
 use brew_parser::ast::{self, Ast};
-use crate::plan as logical;
-use crate::plan::{ColumnBinding, ColumnExpr, ExprRef, NodeRef};
 
 use crate::bind::binder::{Binder, ROWID};
 use crate::bind::scope::{Scope, Visible};

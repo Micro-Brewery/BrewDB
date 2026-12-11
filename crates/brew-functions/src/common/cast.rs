@@ -229,7 +229,13 @@ pub fn cast_value_in_time_zone(
     time_zone: Option<SessionTimeZone>,
 ) -> Result<Value> {
     if crate::common::variant::involved(&value.logical_type(), target) {
-        return crate::common::variant::cast(value, &value.logical_type(), target, try_cast, time_zone);
+        return crate::common::variant::cast(
+            value,
+            &value.logical_type(),
+            target,
+            try_cast,
+            time_zone,
+        );
     }
     if matches!(target, LogicalType::Varchar)
         && let (Some(micros), Some(time_zone)) = (value.zoned_micros(), time_zone)
@@ -2144,9 +2150,10 @@ pub fn postgres_output(value: &Vector, settings: &[Value]) -> Result<Vector> {
     };
     let logical = value.logical_type();
     let mut values = Vec::with_capacity(value.len());
+    // row at a time: PostgreSQL output functions render one typed datum with session settings.
     for i in 0..value.len() {
-        let formatted =
-            brew_pgtypes::text_value(&value.value_at(i), logical, oid, &settings).map_err(Error::from)?;
+        let formatted = brew_pgtypes::text_value(&value.value_at(i), logical, oid, &settings)
+            .map_err(Error::from)?;
         values.push(formatted.map_or(Value::Null, Value::Varchar));
     }
     Vector::from_values(LogicalType::Varchar, &values)

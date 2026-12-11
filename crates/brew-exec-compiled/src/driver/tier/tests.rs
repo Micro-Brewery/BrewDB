@@ -6,9 +6,9 @@
 
 use std::sync::Arc;
 
-use brew_common::Cancel;
 use crate::ir::{Form, Module, Op, Ty, parse, verify};
 use crate::rt::Rt;
+use brew_common::Cancel;
 
 use super::{Options, Sink, Switch, Switches, Tier, Tiers, cache};
 

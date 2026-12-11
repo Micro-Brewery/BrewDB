@@ -131,9 +131,7 @@ fn equalities(ast: &Ast, filter: ast::ExprRef) -> Option<Vec<(Vec<String>, Item)
     let mut equal = Vec::new();
     let mut pending = vec![filter];
     while let Some(expr) = pending.pop() {
-        let Some(&ast::BinaryExpr { op, left, right }) = ast.expr_as::<ast::BinaryExpr>(expr) else {
-            return None;
-        };
+        let &ast::BinaryExpr { op, left, right } = ast.expr_as::<ast::BinaryExpr>(expr)?;
         match op {
             ast::BinaryOp::And => pending.extend([right, left]),
             ast::BinaryOp::Eq => {
@@ -729,11 +727,7 @@ impl RangeRead {
         let select = ast.select(select);
         let mut lookup = Lookup::reading(ast, select, compare)?;
         let words = |slice| ast.name(slice).map(str::to_owned).collect::<Vec<_>>();
-        let Some(&ast::BinaryExpr { op, left, right }) =
-            ast.expr_as::<ast::BinaryExpr>(select.filter)
-        else {
-            return None;
-        };
+        let &ast::BinaryExpr { op, left, right } = ast.expr_as::<ast::BinaryExpr>(select.filter)?;
         let (column, bound, flipped) =
             if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(left) {
                 (words(name), item(ast, right)?, false)
@@ -748,9 +742,7 @@ impl RangeRead {
         let reach = reach_of(op, flipped)?;
         // The order is by the same column written the same way, and by nothing the select list
         // names, since an `ORDER BY` takes an output name before a column of the table.
-        let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(order.expr) else {
-            return None;
-        };
+        let &ast::ColumnExpr { name } = ast.expr_as::<ast::ColumnExpr>(order.expr)?;
         let ordered = words(name);
         let last = ordered.last()?;
         let renamed = lookup.picks.iter().any(|pick| match pick {
@@ -818,7 +810,9 @@ fn limit_of(ast: &Ast, query: ast::Query) -> Option<Limit> {
     if let Some(&ast::LiteralExpr { kind: ast::LiteralKind::Number, text }) =
         ast.expr_as::<ast::LiteralExpr>(query.limit)
     {
-        return Some(Limit::Rows(ast.string(text).parse().ok().filter(|&rows| rows <= RANGE_ROWS)?));
+        return Some(Limit::Rows(
+            ast.string(text).parse().ok().filter(|&rows| rows <= RANGE_ROWS)?,
+        ));
     }
     if let Some(&ast::ParameterExpr { name }) = ast.expr_as::<ast::ParameterExpr>(query.limit) {
         let name = ast.string(name);
@@ -856,10 +850,7 @@ impl FrontRead {
         let mut bound = None;
         let mut pending = vec![select.filter];
         while let Some(expr) = pending.pop() {
-            let Some(&ast::BinaryExpr { op, left, right }) = ast.expr_as::<ast::BinaryExpr>(expr)
-            else {
-                return None;
-            };
+            let &ast::BinaryExpr { op, left, right } = ast.expr_as::<ast::BinaryExpr>(expr)?;
             if op == ast::BinaryOp::And {
                 pending.extend([right, left]);
                 continue;
@@ -894,10 +885,7 @@ impl FrontRead {
             [order] => {
                 // By a column written as it is, and by nothing the select list names, since an
                 // `ORDER BY` takes an output name before a column of the table.
-                let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(order.expr)
-                else {
-                    return None;
-                };
+                let &ast::ColumnExpr { name } = ast.expr_as::<ast::ColumnExpr>(order.expr)?;
                 let ordered = words(name);
                 let last = ordered.last()?;
                 let renamed = lookup.picks.iter().any(|pick| match pick {
@@ -943,10 +931,9 @@ impl PointWrite {
     pub fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
         let (ast, at, delete) = if let Some(upd) = stmt.downcast_ref::<UpdateStatement>() {
             (&upd.ast, upd.update, false)
-        } else if let Some(del) = stmt.downcast_ref::<DeleteStatement>() {
-            (&del.ast, del.delete, true)
         } else {
-            return None;
+            let del = stmt.downcast_ref::<DeleteStatement>()?;
+            (&del.ast, del.delete, true)
         };
         let update = ast.insert(at);
         if update.returning.is_some()
@@ -1174,7 +1161,9 @@ mod tests {
         let direct = ret.direct.as_ref().expect("direct insert with returning");
         let returning = direct.returning.as_ref().expect("returning lookup");
         assert_eq!(returning.picks.len(), 2);
-        assert!(matches!(&returning.picks[1], Pick::Column(c, Some(a)) if c == &["name"] && a == "label"));
+        assert!(
+            matches!(&returning.picks[1], Pick::Column(c, Some(a)) if c == &["name"] && a == "label")
+        );
 
         for sql in [
             "INSERT INTO t VALUES (?, ?, ?, ?) RETURNING id + 1",
@@ -1283,8 +1272,7 @@ mod tests {
 
     #[test]
     fn recognizes_point_update_and_delete() {
-        let short =
-            recognize("UPDATE t SET name = ?, n = n + ?, m = m - ?, x = NULL WHERE id = ?");
+        let short = recognize("UPDATE t SET name = ?, n = n + ?, m = m - ?, x = NULL WHERE id = ?");
         assert!(short.is_write());
         assert!(matches!(short.shape(), Some(Shape::Write(_))));
         let write = short.write.as_ref().expect("point update");
@@ -1341,8 +1329,12 @@ mod tests {
         let upsert = update.upsert.as_ref().expect("upsert do update");
         let Action::Update(changes) = &upsert.action else { panic!("expected update action") };
         assert_eq!(changes.len(), 2);
-        assert!(matches!(&changes[0], (col, Change::To(Source::Excluded(src))) if col == "name" && src == "name"));
-        assert!(matches!(&changes[1], (col, Change::Add(Source::Excluded(src), false)) if col == "n" && src == "n"));
+        assert!(
+            matches!(&changes[0], (col, Change::To(Source::Excluded(src))) if col == "name" && src == "name")
+        );
+        assert!(
+            matches!(&changes[1], (col, Change::Add(Source::Excluded(src), false)) if col == "n" && src == "n")
+        );
 
         for sql in [
             "INSERT INTO t VALUES (1, 'a'), (2, 'b') ON CONFLICT DO NOTHING",
@@ -1370,7 +1362,10 @@ mod tests {
         let pos = Given::Positional(&values);
         assert_eq!(pos.value(&Item::Null), Some(Value::Null));
         assert_eq!(pos.value(&Item::Value(Value::Boolean(true))), Some(Value::Boolean(true)));
-        assert_eq!(pos.value(&Item::Parameter("2".into(), Some(1))), Some(Value::Varchar("hi".into())));
+        assert_eq!(
+            pos.value(&Item::Parameter("2".into(), Some(1))),
+            Some(Value::Varchar("hi".into()))
+        );
         assert_eq!(pos.value(&Item::Parameter("3".into(), Some(2))), None);
 
         let named = Parameters::positional(values.clone());

@@ -52,7 +52,8 @@ pub fn state_layout(
             _ => returns.clone(),
         },
         "avg" => {
-            if let Some(layout) = arguments.first().and_then(crate::aggregate::timed::Timed::layout) {
+            if let Some(layout) = arguments.first().and_then(crate::aggregate::timed::Timed::layout)
+            {
                 return Ok(layout);
             }
             let value = match arguments.first() {
@@ -543,7 +544,9 @@ impl General {
             Self::Paired(state) => state.import(value)?,
             Self::Powers(state) => state.import(value)?,
             Self::Arg { state, .. } => state.import(member(value, "arg")?, member(value, "by")?)?,
-            Self::Digested { digest, .. } => **digest = crate::aggregate::digest::Digest::import(value)?,
+            Self::Digested { digest, .. } => {
+                **digest = crate::aggregate::digest::Digest::import(value)?
+            }
             Self::Timed(state) => state.import(value)?,
             Self::Top { top, .. } => **top = crate::aggregate::topk::TopK::import(value)?,
             Self::Ordered { rows, .. } => {

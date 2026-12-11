@@ -1,9 +1,9 @@
 #![allow(unsafe_code)]
 
-use brew_common::Cancel;
-use brew_logical_planner::Plan;
 use crate::interp::Program;
 use crate::rt::abi::{Col, Morsel};
+use brew_common::Cancel;
+use brew_logical_planner::Plan;
 
 use super::*;
 

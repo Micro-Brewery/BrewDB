@@ -1,5 +1,5 @@
-use brew_common::{Field, LogicalType, Value};
 use brew_common::seam::{Context, Settings};
+use brew_common::{Field, LogicalType, Value};
 use brew_vector::{Chunk, Data, Selection, Vector};
 
 use super::{Compaction, Copied, Gauge, SeamId, compaction, narrow};

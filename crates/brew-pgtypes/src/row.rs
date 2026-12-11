@@ -415,7 +415,9 @@ fn write_text_value(
                 })?;
                 if !field_val.is_null() && field_kind != Kind::Null {
                     let mut buf = Vec::new();
-                    write_text_value(field_val, &field.ty, field_oid, field_kind, settings, &mut buf)?;
+                    write_text_value(
+                        field_val, &field.ty, field_oid, field_kind, settings, &mut buf,
+                    )?;
                     record_field_out(&buf, out);
                 }
             }
@@ -494,10 +496,7 @@ mod tests {
             text_value(&Value::Double(f64::NAN), &LogicalType::Double, oids::FLOAT8, &s).unwrap(),
             Some("NaN".to_owned())
         );
-        assert_eq!(
-            text_value(&Value::Null, &LogicalType::Double, oids::FLOAT8, &s).unwrap(),
-            None
-        );
+        assert_eq!(text_value(&Value::Null, &LogicalType::Double, oids::FLOAT8, &s).unwrap(), None);
         let list_ty = LogicalType::List(Box::new(LogicalType::Varchar));
         let list_val = Value::List {
             element: LogicalType::Varchar,

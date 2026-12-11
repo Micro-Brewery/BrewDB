@@ -5,26 +5,26 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use brew_logical_planner::bind::{Bound, Described, Parameters, Placeholders};
 use brew_catalog::{Catalog, Entry, QualifiedName, TEMP_CATALOG, same_name};
 use brew_common::session::Postgres;
 use brew_common::{
     Cancel, DeclaredType, Error, LogicalType, PreparedStatement, Result, Session, Value,
 };
+use brew_logical_planner::Plan;
+use brew_logical_planner::bind::{Bound, Described, Parameters, Placeholders};
 use brew_parser::ast;
 use brew_parser::statement::{
     DeallocateStatement, ExecuteStatement, PrepareStatement, SelectStatement, SqlStatement,
     StatementKind,
 };
-use brew_logical_planner::Plan;
 use brew_storage::ReadMostly;
 use brew_storage::txn::log::CommitSync;
 
 use crate::journal::Journal;
 use crate::result::QueryResult;
-use crate::txn::serial::Reads;
 use crate::settings::{Local, Settings};
 use crate::state::DatabaseState;
+use crate::txn::serial::Reads;
 use crate::txn::{Board, Open};
 
 use crate::database::*;
@@ -171,12 +171,14 @@ impl Conn {
         for (name, oid) in made.iter().rev() {
             // A failure leaves the object where it is, which is what the session had before.
             let _ = match temporary_oid(&state.catalog, name) {
-                Some((Some(Entry::Table), found)) if found == *oid => {
-                    state.catalog.trigger_dependents(name, true).and_then(|()| state.drop_table(name))
-                }
-                Some((Some(Entry::View), found)) if found == *oid => {
-                    state.catalog.trigger_dependents(name, true).and_then(|()| state.catalog.drop_view(name))
-                }
+                Some((Some(Entry::Table), found)) if found == *oid => state
+                    .catalog
+                    .trigger_dependents(name, true)
+                    .and_then(|()| state.drop_table(name)),
+                Some((Some(Entry::View), found)) if found == *oid => state
+                    .catalog
+                    .trigger_dependents(name, true)
+                    .and_then(|()| state.catalog.drop_view(name)),
                 Some((None, found)) if found == *oid => state.drop_sequence(name, true),
                 _ => Ok(()),
             };
@@ -403,15 +405,14 @@ impl Shared {
             self.prepare_named(&prep.name, &prep.text)
         } else if let Some(exec) = first.downcast_ref::<ExecuteStatement>() {
             self.execute_named(exec, sql, cancel)
-        } else if let Some(dealloc) = first.downcast_ref::<DeallocateStatement>() {
+        } else {
+            let dealloc = first.downcast_ref::<DeallocateStatement>()?;
             // The pin says nothing about a name it does not hold.
             let mut prepared = self.prepared();
             if prepared.remove(&dealloc.name.to_lowercase()).is_some() {
                 self.relist(&prepared);
             }
             Ok(QueryResult::empty())
-        } else {
-            return None;
         };
         Some(answer)
     }

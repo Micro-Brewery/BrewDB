@@ -33,19 +33,19 @@
 
 use std::sync::{Arc, Mutex};
 
+use brew_common::metrics::Report;
 use brew_common::{Error, LogicalType, Reservation, Result, Value};
+use brew_functions::aggregate::Accumulator;
 use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
-use brew_functions::aggregate::Accumulator;
-use brew_common::metrics::Report;
 use brew_vector::Chunk;
 
-use crate::scan::buffer::Buffered;
 use crate::build::{Round, build_round};
 use crate::join::gather::{self, Gather, Gathering};
+use crate::scan::buffer::Buffered;
+use crate::schema::Schema;
 use crate::sort::key::{Key, RowMap, RowSet, same};
 use crate::sort::rows;
-use crate::schema::Schema;
 
 /// The sink at the end of the anchor, whose finish runs the rounds.
 #[derive(Debug)]

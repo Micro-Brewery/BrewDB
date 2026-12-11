@@ -30,19 +30,17 @@ use brew_common::{
     Origin, RecursiveUnion, Result, Semantics, Session, ShowBehavior, SortOperators, SortedTargets,
     Span, SqlState, Stat, StateKey, TableNames, UnknownTypes, Value, ValuesNames, WindowOrder,
 };
-use brew_storage::format::{
-    Extras, FileCompression, Footers, Given, MAIN_FILE, ParquetMetadataKind, Retype, TYPES_SET,
-    content_files, csv_columns, csv_types, files, is_file, is_pattern, union_fields,
-};
+use brew_functions::common::{percentage, row_count};
+use brew_functions::kernels::json::scan;
 use brew_functions::{
     Columns, FILE_ROW_NUMBER, FunctionKind, Resolved, TableFunction, kind_of, resolve,
     resolve_pragma, resolve_table,
 };
-use brew_functions::common::{percentage, row_count};
-use brew_functions::kernels::json::scan;
+use brew_storage::format::{
+    Extras, FileCompression, Footers, Given, MAIN_FILE, ParquetMetadataKind, Retype, TYPES_SET,
+    content_files, csv_columns, csv_types, files, is_file, is_pattern, union_fields,
+};
 
-use brew_parser::ast::{self, Ast, Distinct, LiteralKind, Nulls, Order, Quantifier, SetOp};
-use brew_parser::{NONE, identifier_parts};
 use crate::bind::host::{
     default_format_inspector, parse_sql as parse_ast, parse_sql_with_case as parse_ast_with_case,
 };
@@ -52,6 +50,8 @@ use crate::plan::{
     FunctionExpr, InputExpr, JoinKind, LambdaExpr, LambdaParamExpr, NodeRef, Plan, SetOpKind,
     Share, SortKey, WindowBound, WindowExclude, WindowExpr, WindowFrame, WindowUnit,
 };
+use brew_parser::ast::{self, Ast, Distinct, LiteralKind, Nulls, Order, Quantifier, SetOp};
+use brew_parser::{NONE, identifier_parts};
 
 use crate::bind::expr::{describe, postgres_oid, written_oid};
 use crate::bind::fold;
@@ -189,8 +189,10 @@ impl Aggregation {
         if position < self.groups.len() {
             self.groups.get(position).copied()
         } else {
-            position.checked_sub(self.aggregate_offset())
-                .and_then(|position| self.aggregates.get(position)).copied()
+            position
+                .checked_sub(self.aggregate_offset())
+                .and_then(|position| self.aggregates.get(position))
+                .copied()
         }
     }
 }
@@ -259,7 +261,14 @@ impl Aliases {
             })
             .map(|(at, target)| (ast.string(target.alias).to_string(), target.expr, at))
             .collect();
-        Self { entries, clause: AliasClause::None, ordered: Vec::new(), order_index: None, defined: 0, visiting: Vec::new() }
+        Self {
+            entries,
+            clause: AliasClause::None,
+            ordered: Vec::new(),
+            order_index: None,
+            defined: 0,
+            visiting: Vec::new(),
+        }
     }
 
     /// The entry for `name` that the clause being bound may follow.
@@ -1062,7 +1071,8 @@ impl<'a> Binder<'a> {
         let mut exprs = Vec::with_capacity(scope.len());
         let mut names = Vec::with_capacity(scope.len());
         for column in &scope.columns {
-            exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
+            exprs
+                .push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
             names.push(self.plan.intern(&column.name));
         }
         let exprs = self.plan.add_expr_list(&exprs);
@@ -1330,8 +1340,7 @@ impl<'a> Binder<'a> {
                 let written = ast.name(name).last().unwrap_or_default();
                 let Some(at) = fields.iter().position(|field| same_name(&field.name, written))
                 else {
-                    let names: Vec<&str> =
-                        fields.iter().map(|field| field.name.as_str()).collect();
+                    let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
                     return Err(Error::binder(format!(
                         "Referenced column \"{written}\" not found in FROM clause! Candidate bindings: \"{}\"",
                         names.join("\", \"")
@@ -1374,17 +1383,17 @@ impl<'a> Binder<'a> {
                 }
                 let written = ast.name(name).last().unwrap_or_default();
                 if starred && !same_name(written, "count") {
-                    let error = resolve(written, &[]).err().unwrap_or_else(|| {
-                        Error::internal("an aggregate that takes no arguments")
-                    });
-                    return Err(Error::binder(format!(
-                        "No matching aggregate function\n{error}"
-                    ))
-                    .with_span(span));
+                    let error = resolve(written, &[])
+                        .err()
+                        .unwrap_or_else(|| Error::internal("an aggregate that takes no arguments"));
+                    return Err(Error::binder(format!("No matching aggregate function\n{error}"))
+                        .with_span(span));
                 }
                 let mut fold = self.fold_call(ast, target.expr, over)?;
-                let first =
-                    ast.expr_list(args).first().and_then(|&arg| ast.expr_as::<ast::ColumnExpr>(arg));
+                let first = ast
+                    .expr_list(args)
+                    .first()
+                    .and_then(|&arg| ast.expr_as::<ast::ColumnExpr>(arg));
                 let written = if target.alias != NONE {
                     ast.string(target.alias)
                 } else if let Some(&ast::ColumnExpr { name }) = first {
@@ -1395,8 +1404,7 @@ impl<'a> Binder<'a> {
                     )
                     .with_span(span));
                 };
-                let Some(into) =
-                    fields.iter().position(|field| same_name(&field.name, written))
+                let Some(into) = fields.iter().position(|field| same_name(&field.name, written))
                 else {
                     return Err(Error::binder(format!(
                         "Could not find column with name '\"{written}\"' to bind aggregate to."
@@ -1463,7 +1471,8 @@ impl<'a> Binder<'a> {
             ast
         };
         let index = self.fresh_index();
-        let aggregation = Aggregation { index, groups: Vec::new(), aggregates: Vec::new(), sets: None };
+        let aggregation =
+            Aggregation { index, groups: Vec::new(), aggregates: Vec::new(), sets: None };
         let outer = self.aggregation.replace(aggregation);
         self.folding = true;
         let bound = self.bind_expr(ast, call, over);
@@ -1539,7 +1548,8 @@ impl<'a> Binder<'a> {
         let mut exprs = Vec::with_capacity(over.len() + args.len());
         let mut names = Vec::with_capacity(over.len() + args.len());
         for column in &over.columns {
-            exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
+            exprs
+                .push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
             names.push(self.plan.intern(&column.name));
         }
         for (at, &arg) in args.iter().enumerate() {
@@ -1564,7 +1574,6 @@ impl<'a> Binder<'a> {
         }
     }
 
-
     // ----------------------------------------------------------------- select
 
     /// The expression the alias `word` was written for, bound where the alias is named.
@@ -1579,7 +1588,11 @@ impl<'a> Binder<'a> {
             unreachable!("an alias was found without any")
         };
         if aliases.clause == AliasClause::Order {
-            return aliases.ordered.get(at).copied().flatten()
+            return aliases
+                .ordered
+                .get(at)
+                .copied()
+                .flatten()
                 .ok_or_else(|| Error::internal("an ORDER BY alias has no bound target"));
         }
         if aliases.clause == AliasClause::Select {
@@ -1617,7 +1630,8 @@ impl<'a> Binder<'a> {
     ) -> Result<(NodeRef, Scope)> {
         let written = ast.select(select);
         let unknowns_kept = std::mem::replace(&mut self.unknowns_kept, false);
-        self.want_ascending |= !written.group_by.is_empty() || !written.groupings.is_empty() || written.group_by_all;
+        self.want_ascending |=
+            !written.group_by.is_empty() || !written.groupings.is_empty() || written.group_by_all;
         // A window belongs to the block that wrote it, and a block can be bound inside another one
         // without a subquery in between, so the outer block's runs are put aside for the duration
         // rather than left where a nested block would append to them.
@@ -1660,8 +1674,10 @@ impl<'a> Binder<'a> {
             return Err(Error::binder("a SELECT needs at least one expression to select"));
         }
 
-        let grouping::Items { expressions: group_items, sets } = self.group_items(ast, &written, &targets)?;
-        let aggregating = sets.is_some() || !group_items.is_empty()
+        let grouping::Items { expressions: group_items, sets } =
+            self.group_items(ast, &written, &targets)?;
+        let aggregating = sets.is_some()
+            || !group_items.is_empty()
             || written.having != NONE
             || self.aggregates(ast, written.qualify)
             || targets.iter().any(|target| self.aggregates(ast, target.expr));
@@ -1689,7 +1705,8 @@ impl<'a> Binder<'a> {
                     groups.iter().position(|&held| self.same_expr(held, group))
                 } else {
                     None
-                }.unwrap_or_else(|| {
+                }
+                .unwrap_or_else(|| {
                     groups.push(group);
                     groups.len() - 1
                 });
@@ -1702,18 +1719,28 @@ impl<'a> Binder<'a> {
                 node = self.plan_unnests(node, index, &unnests)?;
             }
             let index = self.fresh_index();
-            let sets = sets.map(|sets| -> Result<Arc<[Arc<[u32]>]>> {
-                if groups.len() > 63 {
-                    return Err(Error::binder("grouping sets support at most 63 distinct grouping expressions"));
-                }
-                let sets = sets.into_iter().map(|set| {
-                    let mut keys: Vec<_> = set.into_iter().map(|position| positions[position as usize]).collect();
-                    keys.sort_unstable();
-                    keys.dedup();
-                    Arc::from(keys)
-                }).collect::<Vec<_>>();
-                Ok(sets.into())
-            }).transpose()?;
+            let sets = sets
+                .map(|sets| -> Result<Arc<[Arc<[u32]>]>> {
+                    if groups.len() > 63 {
+                        return Err(Error::binder(
+                            "grouping sets support at most 63 distinct grouping expressions",
+                        ));
+                    }
+                    let sets = sets
+                        .into_iter()
+                        .map(|set| {
+                            let mut keys: Vec<_> = set
+                                .into_iter()
+                                .map(|position| positions[position as usize])
+                                .collect();
+                            keys.sort_unstable();
+                            keys.dedup();
+                            Arc::from(keys)
+                        })
+                        .collect::<Vec<_>>();
+                    Ok(sets.into())
+                })
+                .transpose()?;
             let uncollated = self.collate_groups(&mut groups)?;
             self.aggregation = Some(Aggregation { index, groups, aggregates: Vec::new(), sets });
             self.first_of_groups(uncollated)?;
@@ -1824,12 +1851,19 @@ impl<'a> Binder<'a> {
             } else {
                 aliases.clause = AliasClause::Order;
                 aliases.order_index = Some(project);
-                aliases.ordered = aliases.entries.iter().map(|(name, _, _)| {
-                    names.iter().rposition(|held| same_name(held, name)).map(|position| {
-                        let ty = self.plan.expr_type(exprs[position]).clone();
-                        self.plan.add_expression(ColumnExpr::new(ColumnBinding::new(project, position as u32)), ty)
+                aliases.ordered = aliases
+                    .entries
+                    .iter()
+                    .map(|(name, _, _)| {
+                        names.iter().rposition(|held| same_name(held, name)).map(|position| {
+                            let ty = self.plan.expr_type(exprs[position]).clone();
+                            self.plan.add_expression(
+                                ColumnExpr::new(ColumnBinding::new(project, position as u32)),
+                                ty,
+                            )
+                        })
                     })
-                }).collect();
+                    .collect();
             }
         }
         let keys = self.select_sort_keys(
@@ -1888,7 +1922,13 @@ impl<'a> Binder<'a> {
             let groups = self.plan.add_expr_list(&aggregation.groups);
             let aggregates = self.plan.add_expr_list(&aggregation.aggregates);
             node = if let Some(sets) = aggregation.sets {
-                self.add_node(logical::GroupingSets { input: node, index, groups, sets, aggregates })
+                self.add_node(logical::GroupingSets {
+                    input: node,
+                    index,
+                    groups,
+                    sets,
+                    aggregates,
+                })
             } else {
                 self.add_node(logical::Aggregate { input: node, index, groups, aggregates })
             };
@@ -2486,49 +2526,51 @@ impl<'a> Binder<'a> {
             let plain =
                 target_node.is::<ast::ColumnExpr>() || target_node.is::<ast::PositionalExpr>();
             let origin = self.origin_through(expr, input);
-            origins.push(if origin.is_none() && crate::bind::context::gives_name(ast, target.expr) {
-                // A bare `current_user` is a one-part column to the parser, so this comes first.
-                Some(Origin::typed(NAME))
-            } else if self.semantics.function_rules() == FunctionRules::Postgres
-                && crate::bind::advisory::gives_void(ast, target.expr)
-            {
-                // An advisory lock function such as `pg_advisory_lock` gives `void`.
-                Some(Origin::typed(VOID))
-            } else if plain {
-                origin
-            } else if target_node.is::<ast::SubqueryExpr>() {
-                // A scalar query is of the type that its column declares, as `exprTypmod` of a
-                // `SubLink` finds it, and is no table column.
-                self.subquery_types
-                    .iter()
-                    .find(|(at, _)| *at == expr)
-                    .map(|&(_, declared)| Origin::typed(declared))
-            } else if let Some(&ast::ParameterExpr { name }) =
-                target_node.downcast_ref::<ast::ParameterExpr>()
-            {
-                // A parameter is of the type that the client declared for it, as in PostgreSQL.
-                self.parameters.declared_type(ast.string(name)).map(Origin::typed)
-            } else if let Some(&ast::CastExpr { ty, .. }) =
-                target_node.downcast_ref::<ast::CastExpr>()
-            {
-                // A cast keeps the type it wrote, with the typmod, and is no table column.
-                brew_pgtypes::declared_type(ast.string(ty)).map(Origin::typed)
-            } else if matches!(
-                target_node.downcast_ref::<ast::BinaryExpr>(),
-                Some(ast::BinaryExpr { op: ast::BinaryOp::Collate, .. })
-            ) {
-                // A `COLLATE` keeps the type of what it is written on and is no table column.
-                let inner = ast.expression(crate::bind::expr::uncollated(ast, target.expr));
-                if let Some(&ast::CastExpr { ty, .. }) = inner.downcast_ref::<ast::CastExpr>() {
+            origins.push(
+                if origin.is_none() && crate::bind::context::gives_name(ast, target.expr) {
+                    // A bare `current_user` is a one-part column to the parser, so this comes first.
+                    Some(Origin::typed(NAME))
+                } else if self.semantics.function_rules() == FunctionRules::Postgres
+                    && crate::bind::advisory::gives_void(ast, target.expr)
+                {
+                    // An advisory lock function such as `pg_advisory_lock` gives `void`.
+                    Some(Origin::typed(VOID))
+                } else if plain {
+                    origin
+                } else if target_node.is::<ast::SubqueryExpr>() {
+                    // A scalar query is of the type that its column declares, as `exprTypmod` of a
+                    // `SubLink` finds it, and is no table column.
+                    self.subquery_types
+                        .iter()
+                        .find(|(at, _)| *at == expr)
+                        .map(|&(_, declared)| Origin::typed(declared))
+                } else if let Some(&ast::ParameterExpr { name }) =
+                    target_node.downcast_ref::<ast::ParameterExpr>()
+                {
+                    // A parameter is of the type that the client declared for it, as in PostgreSQL.
+                    self.parameters.declared_type(ast.string(name)).map(Origin::typed)
+                } else if let Some(&ast::CastExpr { ty, .. }) =
+                    target_node.downcast_ref::<ast::CastExpr>()
+                {
+                    // A cast keeps the type it wrote, with the typmod, and is no table column.
                     brew_pgtypes::declared_type(ast.string(ty)).map(Origin::typed)
-                } else if inner.is::<ast::ColumnExpr>() {
-                    origin.and_then(|origin| origin.ty).map(Origin::typed)
+                } else if matches!(
+                    target_node.downcast_ref::<ast::BinaryExpr>(),
+                    Some(ast::BinaryExpr { op: ast::BinaryOp::Collate, .. })
+                ) {
+                    // A `COLLATE` keeps the type of what it is written on and is no table column.
+                    let inner = ast.expression(crate::bind::expr::uncollated(ast, target.expr));
+                    if let Some(&ast::CastExpr { ty, .. }) = inner.downcast_ref::<ast::CastExpr>() {
+                        brew_pgtypes::declared_type(ast.string(ty)).map(Origin::typed)
+                    } else if inner.is::<ast::ColumnExpr>() {
+                        origin.and_then(|origin| origin.ty).map(Origin::typed)
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            });
+                },
+            );
             exprs.push(self.over_aggregate(expr, input)?);
             names.push(if target.alias == NONE {
                 self.target_name(ast, target.expr, input)
@@ -2594,11 +2636,14 @@ impl<'a> Binder<'a> {
         if groups_everything(ast, select)? {
             // GROUP BY ALL means every target that is not itself an aggregate, which is the set
             // that would otherwise have to be written out again by hand.
-            return Ok(grouping::Items { expressions: targets
-                .iter()
-                .filter(|target| !self.aggregates(ast, target.expr))
-                .map(|target| (target.expr, target.expr))
-                .collect(), sets: None });
+            return Ok(grouping::Items {
+                expressions: targets
+                    .iter()
+                    .filter(|target| !self.aggregates(ast, target.expr))
+                    .map(|target| (target.expr, target.expr))
+                    .collect(),
+                sets: None,
+            });
         }
         let mut items = Vec::new();
         for &item in ast.expr_list(select.group_by) {
@@ -2621,9 +2666,9 @@ impl<'a> Binder<'a> {
             node.downcast_ref::<ast::LiteralExpr>()
         {
             let written = ast.string(text);
-            let position: usize = written.parse().map_err(|_| {
-                Error::binder(format!("{clause} term {written} is not a column"))
-            })?;
+            let position: usize = written
+                .parse()
+                .map_err(|_| Error::binder(format!("{clause} term {written} is not a column")))?;
             if position == 0 || position > targets.len() {
                 return Err(Error::binder(format!(
                     "{clause} term out of range - should be between 1 and {}",
@@ -2641,10 +2686,7 @@ impl<'a> Binder<'a> {
             let mut found = None;
             for target in targets {
                 if target.alias != NONE
-                    && self
-                        .semantics
-                        .identifier_compare()
-                        .same(ast.string(target.alias), written)
+                    && self.semantics.identifier_compare().same(ast.string(target.alias), written)
                 {
                     if found.is_some() {
                         return Ok(None);
@@ -2659,13 +2701,9 @@ impl<'a> Binder<'a> {
 
     // -------------------------------------------------------------- modifiers
 
-
     // ------------------------------------------------------------------- from
 
-
-
     // -------------------------------------------------------------- aggregates
-
 
     /// Whether two bound expressions are the same expression, by shape rather than by reference.
     pub(crate) fn same_expr(&self, left: ExprRef, right: ExprRef) -> bool {
@@ -3022,8 +3060,7 @@ fn written_column(
         return None;
     };
     let targets = ast.target_list(ast.select(select).targets);
-    let starred =
-        targets.iter().any(|target| ast.is_expr::<ast::StarExpr>(target.expr));
+    let starred = targets.iter().any(|target| ast.is_expr::<ast::StarExpr>(target.expr));
     if starred || targets.len() != width {
         return None;
     }
@@ -3356,7 +3393,8 @@ fn groups_everything(ast: &Ast, select: &ast::Select) -> Result<bool> {
 /// a grouping, a list of rows, a table function's arguments or a join's condition, and at
 /// everything under those. See [`Binder::bind_held_side`].
 fn volatile_node(plan: &Plan, node: NodeRef) -> bool {
-    let any = |slice| plan.expr_list(slice).iter().any(|&expr| crate::bind::expr::volatile(plan, expr));
+    let any =
+        |slice| plan.expr_list(slice).iter().any(|&expr| crate::bind::expr::volatile(plan, expr));
     let here = {
         let matched_relation = plan.node(node);
 

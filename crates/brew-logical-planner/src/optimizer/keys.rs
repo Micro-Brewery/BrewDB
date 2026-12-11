@@ -94,11 +94,11 @@
 //! is already there is taken as its own work from a previous run and the aggregate is left alone.
 //! Without it the fixed sequence would add a second semi join over the first every time it ran.
 
-use brew_common::{LogicalType, Provenance, Result, Stat};
 use crate::plan as logical;
 use crate::plan::{
     BuildSide, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, JoinKind, NodeRef, Plan,
 };
+use brew_common::{LogicalType, Provenance, Result, Stat};
 
 use crate::optimizer::estimate::{self, Facts};
 use crate::optimizer::pass::{Context, Pass, top_down};
@@ -230,9 +230,7 @@ fn matched(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<Push> {
             let Some(&group) = plan.expr_list(groups).get(position) else {
                 continue;
             };
-            if !plan.is_expr::<ColumnExpr>(group)
-                || plan.expr_type(group) != plan.expr_type(held)
-            {
+            if !plan.is_expr::<ColumnExpr>(group) || plan.expr_type(group) != plan.expr_type(held) {
                 continue;
             }
             aggregate = Some(at);
@@ -622,8 +620,8 @@ pub(crate) fn renamed(plan: &mut Plan, expr: ExprRef, renames: &[(u32, u32)]) ->
 
 #[cfg(test)]
 mod tests {
-    use brew_common::Provenance;
     use crate::plan::Plan;
+    use brew_common::Provenance;
 
     use super::push;
     use crate::optimizer::estimate::Facts;

@@ -18,8 +18,9 @@ struct Scalar {
 }
 impl ScalarFunctionFactory for Factory {
     fn resolve(&self, arguments: &[LogicalType]) -> Result<Option<Signature>> {
-        let Some(at) =
-            crate::scalar::signature::definitions().iter().position(|d| d.name == self.name.as_ref())
+        let Some(at) = crate::scalar::signature::definitions()
+            .iter()
+            .position(|d| d.name == self.name.as_ref())
         else {
             return Ok(None);
         };
@@ -40,19 +41,21 @@ impl ScalarFunctionFactory for Factory {
         if !(numeric || bits || encoding || pg) {
             return Ok(None);
         }
-        let mut descriptor =
-            match crate::scalar::signature::definitions().iter().find(|d| d.name == self.name.as_ref()) {
-                Some(definition) => definition.descriptor(
-                    brew_expr::function::FunctionKind::Scalar,
-                    signature,
-                    crate::scalar::signature::aliases(),
-                ),
-                None => FunctionDescriptor::scalar(
-                    self.name.as_ref(),
-                    signature.arguments.clone(),
-                    signature.returns.clone(),
-                ),
-            };
+        let mut descriptor = match crate::scalar::signature::definitions()
+            .iter()
+            .find(|d| d.name == self.name.as_ref())
+        {
+            Some(definition) => definition.descriptor(
+                brew_expr::function::FunctionKind::Scalar,
+                signature,
+                crate::scalar::signature::aliases(),
+            ),
+            None => FunctionDescriptor::scalar(
+                self.name.as_ref(),
+                signature.arguments.clone(),
+                signature.returns.clone(),
+            ),
+        };
         descriptor.null_behavior = NullBehavior::Strict;
         Ok(Some(ScalarFunctionBinding {
             descriptor,

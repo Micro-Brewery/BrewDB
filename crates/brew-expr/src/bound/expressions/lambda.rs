@@ -7,7 +7,9 @@ use std::hash::{Hash, Hasher};
 use brew_common::Result;
 
 use super::super::expression::{hash_child, validate_backwards};
-use super::super::{BoundExprVisitor, ColumnBinding, ExprAccess, ExprArena, ExprRef, Expression, Slice};
+use super::super::{
+    BoundExprVisitor, ColumnBinding, ExprAccess, ExprArena, ExprRef, Expression, Slice,
+};
 
 /// Inline lambda expression passed to higher-order list functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

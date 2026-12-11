@@ -84,11 +84,9 @@ fn demoted(database: &Database, column: usize) -> bool {
     database
         .with_table_storage(&name, |storage| {
             match storage.row_storage().expect("row storage").rows() {
-                Rows::Native(reader) => {
-                    brew_storage_cask::cask_reader(reader.as_ref())
-                        .expect("native reader")
-                        .demoted(column)
-                }
+                Rows::Native(reader) => brew_storage_cask::cask_reader(reader.as_ref())
+                    .expect("native reader")
+                    .demoted(column),
                 Rows::Memory(_) | Rows::Grown(_, _) | Rows::Masked(..) => {
                     panic!("the table is not in a file")
                 }

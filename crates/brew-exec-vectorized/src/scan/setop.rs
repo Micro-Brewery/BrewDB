@@ -21,16 +21,16 @@
 use std::sync::Mutex;
 
 use brew_common::{Error, Memory, Reservation, Result, Value};
+use brew_logical_planner::SetOpKind;
 use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
-use brew_logical_planner::SetOpKind;
 use brew_vector::Chunk;
 
-use crate::scan::buffer::Buffered;
 use crate::join::gather::{self, Gathering, Rows};
+use crate::scan::buffer::Buffered;
+use crate::schema::Schema;
 use crate::sort::key::{Key, RowMap, RowSet};
 use crate::sort::rows;
-use crate::schema::Schema;
 
 /// A set operation over two inputs.
 #[derive(Debug)]
