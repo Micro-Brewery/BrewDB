@@ -30,6 +30,7 @@ pub mod factor;
 pub mod filter;
 pub mod fold;
 pub mod fromkey;
+mod grouping_sets;
 pub mod keys;
 pub mod late;
 pub mod limit;

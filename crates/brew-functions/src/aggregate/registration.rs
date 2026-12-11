@@ -63,6 +63,7 @@ pub fn builtin_functions() -> Result<FunctionView> {
     FunctionView::builtin(&VIEW, register_all)
 }
 const INTERNAL: &[&str] = &[
+    "sum_no_overflow",
     "min_top",
     "max_top",
     "numeric_var_pop",

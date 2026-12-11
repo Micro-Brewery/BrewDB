@@ -144,6 +144,7 @@ impl<'a> Building<'a, '_> {
                             self.builder.catalog,
                             self.builder.seams,
                             self.builder.explain,
+                            self.builder.session,
                         )?;
                         let counters = self.builder.watch(
                             self.reference,

@@ -520,6 +520,11 @@ impl Accumulator {
         let kind = match name {
             "count_star" => Kind::CountStar,
             "count" => Kind::Count,
+            // The planner restricts this partial to signed inputs of at most 64 bits.
+            // Even u64::MAX such rows fit in the exact i128 accumulator.
+            "sum_no_overflow" if returns == &LogicalType::HugeInt => {
+                return Ok(Self::exact_sum(0, false, returns));
+            }
             "sum" => Kind::Sum,
             "avg" => Kind::Avg,
             "min" => Kind::Min,

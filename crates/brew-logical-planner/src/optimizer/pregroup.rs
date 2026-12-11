@@ -95,8 +95,9 @@ impl Pass for PreGrouping {
 /// counted no nulls in may be read as one that has none, which is [`Rule::ValidityFree`].
 pub fn pregroup(plan: &mut Plan, stats: &Facts, free: bool) {
     let mut moved = false;
-    let root =
-        walk::restack(plan, plan.root(), &mut moved, &mut |plan, at| split(plan, at, stats, free));
+    let root = walk::restack(plan, plan.root(), &mut moved, &mut |plan, at| {
+        super::grouping_sets::cascade(plan, at).or_else(|| split(plan, at, stats, free))
+    });
     if moved {
         plan.set_root(root);
     }

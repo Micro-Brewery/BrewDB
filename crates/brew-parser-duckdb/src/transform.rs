@@ -4809,7 +4809,7 @@ impl<'a> Transform<'a> {
                 {
                     let mut items = Vec::new();
                     for kid in written {
-                        items.push(self.expr(self.first(self.first(kid)))?);
+                        self.group_by_keys(self.first(self.first(kid)), &mut items)?;
                     }
                     select.group_by = self.expr_slice(items);
                 } else {
@@ -4837,6 +4837,10 @@ impl<'a> Transform<'a> {
                 for child in self.kids(node).skip(1) {
                     items.push(self.grouping_expression(child)?);
                 }
+                if items.is_empty() {
+                    return Err(Error::parser("CUBE or ROLLUP column list cannot be empty")
+                        .with_span(self.span(node)));
+                }
                 let children = self.ast.grouping_slice(&items);
                 if rollup { GroupingItem::Rollup(children) } else { GroupingItem::Cube(children) }
             }
@@ -4852,8 +4856,7 @@ impl<'a> Transform<'a> {
         Ok(self.ast.push_grouping(item, self.span(node)))
     }
 
-    fn grouping_expression(&mut self, node: u32) -> Result<brew_parser::ast::GroupingRef> {
-        use brew_parser::ast::GroupingItem;
+    fn grouping_parentheses(&self, node: u32) -> Option<u32> {
         let mut inner = node;
         while self.count(inner) == 1 {
             let child = self.first(inner);
@@ -4864,7 +4867,23 @@ impl<'a> Transform<'a> {
             }
             inner = child;
         }
-        if self.name(inner) == "ParenthesisExpression" {
+        (self.name(inner) == "ParenthesisExpression").then_some(inner)
+    }
+
+    fn group_by_keys(&mut self, node: u32, keys: &mut Vec<ExprRef>) -> Result<()> {
+        if let Some(tuple) = self.grouping_parentheses(node) {
+            for child in self.kids(tuple) {
+                self.group_by_keys(child, keys)?;
+            }
+        } else {
+            keys.push(self.expr(node)?);
+        }
+        Ok(())
+    }
+
+    fn grouping_expression(&mut self, node: u32) -> Result<brew_parser::ast::GroupingRef> {
+        use brew_parser::ast::GroupingItem;
+        if let Some(inner) = self.grouping_parentheses(node) {
             let mut items = Vec::new();
             for child in self.kids(inner) {
                 items.push(self.grouping_expression(child)?);

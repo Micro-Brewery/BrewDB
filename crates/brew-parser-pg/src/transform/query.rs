@@ -179,7 +179,11 @@ impl Transform<'_> {
             }
             (Slice::default(), self.ast.grouping_slice(&items))
         } else {
-            (self.expr_list(&select.groupClause)?, Slice::default())
+            let mut keys = Vec::new();
+            for node in select.groupClause.iter().flatten() {
+                self.group_by_keys(node, &mut keys)?;
+            }
+            (self.ast.expr_slice(keys), Slice::default())
         };
         let having = self.optional(select.havingClause.as_ref())?;
         Ok(self.ast.push_select(Select {
@@ -192,6 +196,23 @@ impl Transform<'_> {
             having,
             ..Select::empty()
         }))
+    }
+
+    fn group_by_keys(
+        &mut self,
+        node: &Node,
+        keys: &mut Vec<brew_parser::ast::ExprRef>,
+    ) -> Made<()> {
+        if let Node::RowExpr(row) = node
+            && row.row_format == crate::nodes::CoercionForm::COERCE_IMPLICIT_CAST
+        {
+            for key in row.args.iter().flatten() {
+                self.group_by_keys(key, keys)?;
+            }
+        } else {
+            keys.push(self.expr(node)?);
+        }
+        Ok(())
     }
 
     fn grouping_item(&mut self, node: &Node) -> Made<brew_parser::ast::GroupingRef> {
