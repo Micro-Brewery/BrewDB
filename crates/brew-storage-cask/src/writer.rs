@@ -1795,7 +1795,11 @@ impl Writer {
 
     /// Reads one stable dictionary code column only at sorted table-wide row ordinals.
     #[allow(dead_code)]
-    pub(crate) fn stable_codes_at(&self, column: usize, ordinals: &[u64]) -> Result<Option<Vec<Option<u32>>>> {
+    pub(crate) fn stable_codes_at(
+        &self,
+        column: usize,
+        ordinals: &[u64],
+    ) -> Result<Option<Vec<Option<u32>>>> {
         if self.dictionaries.get(column).and_then(Option::as_ref).is_none() {
             return Ok(None);
         }
@@ -2666,7 +2670,11 @@ pub(crate) fn give_entry(
 }
 
 /// The runs the directory of `entry` says its table owns.
-pub(crate) fn owned_by<F: Positional + ?Sized>(file: &F, entry: &Entry, size: u64) -> Result<Vec<(u64, u64)>> {
+pub(crate) fn owned_by<F: Positional + ?Sized>(
+    file: &F,
+    entry: &Entry,
+    size: u64,
+) -> Result<Vec<(u64, u64)>> {
     let mut directory = vec![0; entry.directory.length as usize];
     read_at(file, entry.directory.offset, &mut directory)?;
     if checksum(&directory) != entry.directory.hash {
@@ -2733,4 +2741,3 @@ pub(crate) fn write_section(
         header_bytes: one.header_bytes,
     })
 }
-

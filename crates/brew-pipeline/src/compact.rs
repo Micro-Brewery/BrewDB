@@ -33,9 +33,9 @@
 
 use std::mem;
 
-use brew_common::{LogicalType, Result};
 use brew_common::metrics::Span;
 use brew_common::seam::{Context, Provenance, Registry, SeamId, Strategy};
+use brew_common::{LogicalType, Result};
 use brew_vector::{Chunk, Selection};
 
 /// Whether the rows a filter kept are copied out of the chunk or left as a selection over it.

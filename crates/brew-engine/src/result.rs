@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
+use brew_common::metrics::Document;
 pub use brew_common::notice::Notice;
 use brew_common::{LogicalType, Memory, Origin, Reservation, Result, Session, Value};
-use brew_common::metrics::Document;
 use brew_formats::arrow::{
     DataType as ArrowDataType, Field as ArrowField, RecordBatch, Schema as ArrowSchema,
 };

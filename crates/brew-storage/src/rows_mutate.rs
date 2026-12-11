@@ -228,10 +228,8 @@ impl Rows {
         let mut out = Vec::with_capacity(places.len());
         for place in &places {
             // Sparse, because an update that changed a row in every part has a few rows of each.
-            let mut columns = self
-                .read_selected(place.part, &all, &place.positions)?
-                .loosened()
-                .into_columns();
+            let mut columns =
+                self.read_selected(place.part, &all, &place.positions)?.loosened().into_columns();
             let picks = place.picks();
             for (new, &column) in laid.iter().zip(targets) {
                 columns[column] = new.gather(&picks)?;

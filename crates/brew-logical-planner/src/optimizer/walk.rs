@@ -22,13 +22,13 @@
 //!
 //! [`Plan::validate`]: crate::plan::Plan::validate
 
-use brew_common::LogicalType;
 use crate::plan as logical;
 use crate::plan::{
     AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr,
     ConjunctionExpr, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr, JoinKind,
     LambdaExpr, LambdaParamExpr, NodeRef, Plan, Slice, WindowExpr,
 };
+use brew_common::LogicalType;
 
 use brew_functions::evaluation::volatile_function;
 
@@ -295,7 +295,8 @@ pub(crate) fn key_origin(
         {
             {
                 let group = *plan.expr_list(groups).get(usize::try_from(key.column).ok()?)?;
-                plan.expr_as::<ColumnExpr>(group).and_then(|col| key_origin(plan, input, col.binding))
+                plan.expr_as::<ColumnExpr>(group)
+                    .and_then(|col| key_origin(plan, input, col.binding))
             }
         } else if let Some(logical::Project { input, index, exprs, .. }) =
             matched_relation.downcast_ref::<logical::Project>().copied()
@@ -342,11 +343,7 @@ pub(crate) fn rebuild(
         changed |= next != operand;
         next_children.push(next);
     }
-    if !changed {
-        expr
-    } else {
-        plan.rebuild_extension(expr, &next_children).unwrap_or(expr)
-    }
+    if !changed { expr } else { plan.rebuild_extension(expr, &next_children).unwrap_or(expr) }
 }
 
 /// Rewrites a run of expressions, handing back a new slice only if one of them moved.
@@ -469,12 +466,10 @@ pub(crate) fn elementwise(plan: &Plan, expr: ExprRef) -> bool {
             self.result = all_elementwise(self.plan, expr.args);
         }
         fn visit_case(&mut self, expr: &CaseExpr) {
-            self.result = self
-                .plan
-                .arm_list(expr.arms)
-                .iter()
-                .all(|arm| elementwise(self.plan, arm.when) && elementwise(self.plan, arm.then))
-                && expr.otherwise.is_none_or(|inner| elementwise(self.plan, inner));
+            self.result =
+                self.plan.arm_list(expr.arms).iter().all(|arm| {
+                    elementwise(self.plan, arm.when) && elementwise(self.plan, arm.then)
+                }) && expr.otherwise.is_none_or(|inner| elementwise(self.plan, inner));
         }
         fn visit_extension(&mut self, expr: &dyn Expression) {
             self.result = !expr.is_aggregate(self.plan) && !expr.is_window(self.plan);
@@ -611,22 +606,21 @@ fn alike(plan: &Plan, one: ExprRef, other: ExprRef, map: Map<'_>) -> bool {
     }
     impl BoundExprVisitor for Visitor<'_> {
         fn visit_column(&mut self, left: &ColumnExpr) {
-            self.result = self.plan.expr_as::<ColumnExpr>(self.other).is_some_and(|right| {
-                match self.map {
+            self.result =
+                self.plan.expr_as::<ColumnExpr>(self.other).is_some_and(|right| match self.map {
                     None => left.binding == right.binding,
                     Some(map) => map(right.binding) == Some(left.binding),
-                }
-            });
+                });
         }
         fn visit_constant(&mut self, left: &ConstantExpr) {
-            self.result = self
-                .plan
-                .expr_as::<ConstantExpr>(self.other)
-                .is_some_and(|right| self.plan.value(left.value).identical(self.plan.value(right.value)));
+            self.result = self.plan.expr_as::<ConstantExpr>(self.other).is_some_and(|right| {
+                self.plan.value(left.value).identical(self.plan.value(right.value))
+            });
         }
         fn visit_cast(&mut self, left: &CastExpr) {
             self.result = self.plan.expr_as::<CastExpr>(self.other).is_some_and(|right| {
-                left.try_cast == right.try_cast && alike(self.plan, left.input, right.input, self.map)
+                left.try_cast == right.try_cast
+                    && alike(self.plan, left.input, right.input, self.map)
             });
         }
         fn visit_compare(&mut self, left: &CompareExpr) {
@@ -657,8 +651,10 @@ fn alike(plan: &Plan, one: ExprRef, other: ExprRef, map: Map<'_>) -> bool {
         }
         fn visit_case(&mut self, left: &CaseExpr) {
             self.result = self.plan.expr_as::<CaseExpr>(self.other).is_some_and(|right| {
-                let (left_arms, right_arms) =
-                    (self.plan.arm_list(left.arms).to_vec(), self.plan.arm_list(right.arms).to_vec());
+                let (left_arms, right_arms) = (
+                    self.plan.arm_list(left.arms).to_vec(),
+                    self.plan.arm_list(right.arms).to_vec(),
+                );
                 left_arms.len() == right_arms.len()
                     && left_arms.iter().zip(&right_arms).all(|(l, r)| {
                         alike(self.plan, l.when, r.when, self.map)

@@ -23,8 +23,8 @@
 
 use std::sync::{Arc, OnceLock};
 
-use brew_pipeline::Compaction;
 use brew_common::seam::{Registries, Registry};
+use brew_pipeline::Compaction;
 
 /// Every registry in the process, assembled the first time somebody asks.
 ///

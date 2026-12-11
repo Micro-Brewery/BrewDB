@@ -48,7 +48,6 @@
 //! structs in Arrow exactly as it is here, so it costs whatever the list costs and nothing more.
 //! `ARRAY` and `UNION` are still missing a vector to export from.
 
-
 mod array;
 mod batch;
 mod types;

@@ -1,7 +1,7 @@
 //! The logical CrossProduct operator.
 
-use crate::plan::NodeRef;
 use crate::operators::logical_operator::LogicalOperator;
+use crate::plan::NodeRef;
 use brew_common::{Error, Result};
 
 /// An unconditional cross product.
@@ -64,7 +64,10 @@ impl LogicalOperator for CrossProduct {
     fn rewrite_expressions(
         &mut self,
         _plan: &mut crate::plan::Plan,
-        _rewrite: &mut dyn FnMut(&mut crate::plan::Plan, crate::plan::ExprRef) -> crate::plan::ExprRef,
+        _rewrite: &mut dyn FnMut(
+            &mut crate::plan::Plan,
+            crate::plan::ExprRef,
+        ) -> crate::plan::ExprRef,
     ) {
     }
     fn output_columns(

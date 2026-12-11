@@ -11,7 +11,11 @@ use super::CaskTable;
 impl CaskTable {
     /// The key sets the table holds once these rows are appended, or the refusal of the first key
     /// they repeat. Builds the set of a key from the rows already held the first time it is asked.
-    pub(super) fn appended_keys(&mut self, chunks: &[Chunk], committing: bool) -> Result<Vec<Seen>> {
+    pub(super) fn appended_keys(
+        &mut self,
+        chunks: &[Chunk],
+        committing: bool,
+    ) -> Result<Vec<Seen>> {
         if self.guards.is_empty() {
             return Ok(Vec::new());
         }
@@ -83,9 +87,10 @@ impl CaskTable {
     /// Returns the encoded key set (`Seen`) for guard index `guard_idx`, cloning the cached set
     /// when present or scanning the key columns from stored rows otherwise.
     pub(super) fn guard_seen(&self, guard_idx: usize) -> Result<Seen> {
-        let key = self.guards.get(guard_idx).ok_or_else(|| {
-            Error::internal(format!("guard index {guard_idx} out of bounds"))
-        })?;
+        let key = self
+            .guards
+            .get(guard_idx)
+            .ok_or_else(|| Error::internal(format!("guard index {guard_idx} out of bounds")))?;
         match self.seen.get(guard_idx) {
             Some(Some(then)) => Ok(then.clone()),
             _ => self.stored_keys(key),

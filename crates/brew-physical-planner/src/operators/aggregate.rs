@@ -63,7 +63,9 @@ impl PhysicalOperator for Aggregate {
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let _ = context.input(self.input)?;
         if self.output.width() != (self.groups.len + self.aggregates.len) as usize {
-            return Err(Error::internal("physical Aggregate output width disagrees with groups+aggregates"));
+            return Err(Error::internal(
+                "physical Aggregate output width disagrees with groups+aggregates",
+            ));
         }
         Ok(())
     }

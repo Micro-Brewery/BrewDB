@@ -32,8 +32,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
 
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Stage, Value, stage};
-use brew_pipeline::Lease;
 use brew_functions::aggregate::Accumulator;
+use brew_pipeline::Lease;
 use brew_vector::{Chunk, Vector};
 
 use crate::aggregate::pairs::{
@@ -750,7 +750,9 @@ impl Table {
 
     fn finish(&mut self, bound: usize, memory: &Memory) -> Result<Output> {
         let timing = stage::Timing::start(Stage::Emit);
-        let best = crate::aggregate::group::largest(self.states.len(), bound, |slot| self.states[slot].count);
+        let best = crate::aggregate::group::largest(self.states.len(), bound, |slot| {
+            self.states[slot].count
+        });
         let mut output = Vec::with_capacity(best.len());
         for slot in best {
             let key = self.keys[slot];
@@ -803,7 +805,9 @@ mod tests {
 
     use brew_common::{Memory, Value};
 
-    use crate::aggregate::pairs::{Held, PARTITIONS, Run, distinct_pairs, group_hash, scatter, shift};
+    use crate::aggregate::pairs::{
+        Held, PARTITIONS, Run, distinct_pairs, group_hash, scatter, shift,
+    };
 
     use super::{Exchange, Key, LOCAL_GROUPS, Local, Record, State, Table};
 
@@ -937,7 +941,10 @@ mod tests {
         for group in [-9_i32, 0, 1, 7, 1_000, i32::MAX] {
             for valid in [true, false] {
                 let hash = group_hash(group, valid);
-                assert_eq!(crate::aggregate::pairs::split_of(hash, PARTITIONS), (hash >> shift()) as usize);
+                assert_eq!(
+                    crate::aggregate::pairs::split_of(hash, PARTITIONS),
+                    (hash >> shift()) as usize
+                );
             }
         }
         assert_eq!(size_of::<Key>(), 12);

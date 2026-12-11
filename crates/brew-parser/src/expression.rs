@@ -12,7 +12,9 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt::{self, Debug, Write as _};
 
-use crate::ast::{Ast, BinaryOp, ExprRef, LiteralKind, NONE, QueryRef, Slice, StrRef, UnaryOp, WindowRef};
+use crate::ast::{
+    Ast, BinaryOp, ExprRef, LiteralKind, NONE, QueryRef, Slice, StrRef, UnaryOp, WindowRef,
+};
 
 /// Object-safe cloning and owned pool insertion for [`ParsedExpression`] implementations.
 #[doc(hidden)]
@@ -1045,7 +1047,12 @@ impl ParsedExpression for LambdaExpr {
     }
     fn deparse(&self, ast: &Ast, _expr: ExprRef, out: &mut String) -> fmt::Result {
         let params: Vec<String> = ast.name(self.params).map(crate::quoted).collect();
-        write!(out, "(lambda {}: {})", params.join(", "), crate::deparse::expression(ast, self.body))
+        write!(
+            out,
+            "(lambda {}: {})",
+            params.join(", "),
+            crate::deparse::expression(ast, self.body)
+        )
     }
     fn visit_children(&self, _ast: &Ast, _expr: ExprRef, visitor: &mut dyn FnMut(ExprRef)) {
         visitor(self.body);
@@ -1162,12 +1169,7 @@ impl ParsedExpression for ExistsExpr {
     }
     fn visit_children(&self, _ast: &Ast, _expr: ExprRef, _visitor: &mut dyn FnMut(ExprRef)) {}
     fn shape(&self, ast: &Ast, _expr: ExprRef, out: &mut String) -> fmt::Result {
-        write!(
-            out,
-            "exists{{{}, negated: {}}}",
-            crate::shape::query(ast, self.query),
-            self.negated
-        )
+        write!(out, "exists{{{}, negated: {}}}", crate::shape::query(ast, self.query), self.negated)
     }
     fn accept(&self, visitor: &mut dyn ParsedExprVisitor) {
         visitor.visit_exists(self);
@@ -1393,6 +1395,10 @@ impl ParsedExprPool {
     }
 
     /// Borrows the [`ParsedExpression`] trait object at `index`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the reference does not identify an expression in this arena.
     #[must_use]
     pub fn get(&self, index: ExprRef) -> &dyn ParsedExpression {
         let slot = self.nodes[index as usize];
@@ -1424,11 +1430,8 @@ impl ParsedExprPool {
             23 => &self.subqueries[at],
             24 => &self.exists[at],
             25 => &self.multi_assigns[at],
-            ext_pool => self
-                .ext
-                .as_ref()
-                .expect("extension pool exists")
-                .pools[(ext_pool - BUILTIN_POOL_COUNT) as usize]
+            ext_pool => self.ext.as_ref().expect("extension pool exists").pools
+                [(ext_pool - BUILTIN_POOL_COUNT) as usize]
                 .get(at),
         }
     }
@@ -1473,14 +1476,9 @@ mod tests {
         let mut ast = Ast::default();
         let text = ast.strings.len() as StrRef;
         ast.strings.push("42".to_string());
-        let lit = ast.push_expr(
-            LiteralExpr { kind: LiteralKind::Number, text },
-            Span::new(0, 2),
-        );
-        let ext = ast.push_expr(
-            CustomRangeExpr { tag: "custom_op", target: lit },
-            Span::new(0, 12),
-        );
+        let lit = ast.push_expr(LiteralExpr { kind: LiteralKind::Number, text }, Span::new(0, 2));
+        let ext =
+            ast.push_expr(CustomRangeExpr { tag: "custom_op", target: lit }, Span::new(0, 12));
         let boxed = ast.push_expr(
             Box::new(CustomRangeExpr { tag: "custom_op", target: lit })
                 as Box<dyn ParsedExpression>,

@@ -1,5 +1,7 @@
 //! Collection aggregation delegates to the existing aggregate state and native grouped loops.
-use crate::aggregate::aggregate::{Accumulator, NOWHERE, finish_run, update_runs, update_scattered};
+use crate::aggregate::aggregate::{
+    Accumulator, NOWHERE, finish_run, update_runs, update_scattered,
+};
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::Vector;
 pub fn aggregated(

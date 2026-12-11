@@ -96,7 +96,10 @@ impl LogicalOperator for MaterializedCte {
     fn rewrite_expressions(
         &mut self,
         _plan: &mut crate::plan::Plan,
-        _rewrite: &mut dyn FnMut(&mut crate::plan::Plan, crate::plan::ExprRef) -> crate::plan::ExprRef,
+        _rewrite: &mut dyn FnMut(
+            &mut crate::plan::Plan,
+            crate::plan::ExprRef,
+        ) -> crate::plan::ExprRef,
     ) {
     }
     fn output_columns(

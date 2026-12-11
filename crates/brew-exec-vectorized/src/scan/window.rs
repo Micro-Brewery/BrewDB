@@ -40,11 +40,9 @@ use brew_common::{
     Error, Field, FrameOffsets, FunctionRules, LogicalType, Memory, Reservation, Result, Session,
     SqlState, TieOrder, Value,
 };
-use brew_pipeline::Sink;
-use brew_pipeline::{Lease, Progress};
 use brew_expr::function::{BoundFunction, WindowPosition};
-use brew_functions::resolve;
 use brew_functions::aggregate::Accumulator;
+use brew_functions::resolve;
 use brew_functions::window::{
     kind::{Kind, Looks, Picks, Ranking},
     ordered::{FramePosition, Placement, ShiftTarget},
@@ -53,12 +51,14 @@ use brew_logical_planner::{
     ColumnBinding, ExprRef, Plan, Slice, SortKey, WindowBound, WindowExclude, WindowExpr,
     WindowFrame, WindowUnit,
 };
+use brew_pipeline::Sink;
+use brew_pipeline::{Lease, Progress};
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
 use crate::scan::buffer::Buffered;
-use crate::sort::rows;
 use crate::schema::Schema;
-use crate::sort::sort::{Arrival, Place, compare};
+use crate::sort::ordering::{Arrival, Place, compare};
+use crate::sort::rows;
 use crate::sort::ties::{self, Leading};
 use brew_physical_planner::{Prepared, Scratch};
 
@@ -418,8 +418,8 @@ impl Window {
                 order_at,
                 order: inner,
                 leads,
-                distinct: distinct,
-                ignore_nulls: ignore_nulls,
+                distinct,
+                ignore_nulls,
             });
         }
         let offsets = Offsets {
@@ -979,7 +979,7 @@ impl Window {
             } else {
                 here
             };
-            let ordering = crate::sort::sort::rank(held, &wanted, sort)?;
+            let ordering = crate::sort::ordering::rank(held, &wanted, sort)?;
             let before =
                 if after { ordering != Ordering::Greater } else { ordering == Ordering::Less };
             if before {

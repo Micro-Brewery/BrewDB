@@ -78,10 +78,8 @@ fn full_optimization_rewrites_extension_expressions_and_preserves_opaque_boundar
         LogicalType::Boolean,
     );
     let opaque = plan.add_node(Opaque { input, expression });
-    let predicate = plan.add_expression(
-        ColumnExpr { binding: ColumnBinding::new(42, 0) },
-        LogicalType::Boolean,
-    );
+    let predicate = plan
+        .add_expression(ColumnExpr { binding: ColumnBinding::new(42, 0) }, LogicalType::Boolean);
     let root = plan.add_node(Filter { input: opaque, predicate });
     plan.set_root(root);
     plan.validate().unwrap();

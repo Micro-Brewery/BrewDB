@@ -1,6 +1,8 @@
 //! Contract execution, native admission and immutable selection must agree.
 use brew_common::{LogicalType, StateKey, Value};
 use brew_expr::function::{FunctionRegistry, Signature};
+#[cfg(target_arch = "x86_64")]
+use brew_functions::aggregate::Accumulator;
 use brew_functions::aggregate::{builtin_functions, ordered_name};
 use brew_vector::Vector;
 

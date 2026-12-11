@@ -74,7 +74,9 @@ impl PhysicalOperator for TableFunction {
 
     fn validate(&self, _context: &OperatorContext<'_>) -> Result<()> {
         if self.output.width() != self.columns.len as usize {
-            return Err(Error::internal("physical TableFunction schema width disagrees with columns"));
+            return Err(Error::internal(
+                "physical TableFunction schema width disagrees with columns",
+            ));
         }
         Ok(())
     }
@@ -195,7 +197,9 @@ impl PhysicalOperator for LateralFunction {
         _context: &OperatorContext<'_>,
     ) -> Result<Arc<dyn PhysicalOperator>> {
         if roots.len() != self.exprs.len() {
-            return Err(Error::internal("physical LateralFunction expression rewrite changed arity"));
+            return Err(Error::internal(
+                "physical LateralFunction expression rewrite changed arity",
+            ));
         }
         let mut updated = self.clone();
         updated.exprs = roots.to_vec();

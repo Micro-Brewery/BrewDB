@@ -593,10 +593,8 @@ impl Generator {
         let ignore_nulls = self.random.chance(3);
         let ty = self.ty(0);
         let order = Slice::EMPTY;
-        self.plan.add_expression(
-            WindowExpr { name, args, distinct, filter, ignore_nulls, order },
-            ty,
-        )
+        self.plan
+            .add_expression(WindowExpr { name, args, distinct, filter, ignore_nulls, order }, ty)
     }
 
     fn exprs(&mut self, count: usize, depth: usize) -> Slice {
@@ -724,7 +722,8 @@ impl Generator {
             3 => {
                 let input = self.node(depth - 1);
                 let keys = self.keys(EXPR_DEPTH);
-                Box::new(logical::Sort { input, keys }) as Box<dyn brew_logical_planner::LogicalOperator>
+                Box::new(logical::Sort { input, keys })
+                    as Box<dyn brew_logical_planner::LogicalOperator>
             }
             14 => {
                 let input = self.node(depth - 1);
@@ -789,10 +788,8 @@ impl Generator {
                 let input = self.node(depth - 1);
                 let path = self.value_of(&LogicalType::Varchar);
                 let held = self.plan.add_value(path);
-                let arg = self.plan.add_expression(
-                    ConstantExpr { value: held },
-                    LogicalType::Varchar,
-                );
+                let arg =
+                    self.plan.add_expression(ConstantExpr { value: held }, LogicalType::Varchar);
                 let args = self.plan.add_expr_list(&[arg]);
                 let binding = ColumnBinding::new(self.index(), self.random.below(6) as u32);
                 let row = self.plan.add_expression(ColumnExpr { binding }, LogicalType::BigInt);
@@ -806,7 +803,8 @@ impl Generator {
                 let input = self.node(depth - 1);
                 let count = self.random.below(3);
                 let on = self.exprs(count, EXPR_DEPTH);
-                Box::new(logical::Distinct { input, on }) as Box<dyn brew_logical_planner::LogicalOperator>
+                Box::new(logical::Distinct { input, on })
+                    as Box<dyn brew_logical_planner::LogicalOperator>
             }
             8 => {
                 let input = self.node(depth - 1);
@@ -827,8 +825,7 @@ impl Generator {
                     columns,
                     row,
                     keep_input: false,
-                })
-                    as Box<dyn brew_logical_planner::LogicalOperator>
+                }) as Box<dyn brew_logical_planner::LogicalOperator>
             }
             9 | 10 => {
                 let left = self.node(depth - 1);

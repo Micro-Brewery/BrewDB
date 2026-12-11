@@ -91,8 +91,13 @@ impl Function {
         if self.strict && args.iter().any(Value::is_null) {
             return Ok(Value::Null);
         }
-        crate::nested::pgarray::proc_with_source(self.source, args, &self.returns, self.random.as_deref())?
-            .ok_or_else(|| Error::internal(format!("unrecognized array source {}", self.source)))
+        crate::nested::pgarray::proc_with_source(
+            self.source,
+            args,
+            &self.returns,
+            self.random.as_deref(),
+        )?
+        .ok_or_else(|| Error::internal(format!("unrecognized array source {}", self.source)))
     }
 }
 impl ScalarFunction for Function {

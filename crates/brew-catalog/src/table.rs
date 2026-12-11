@@ -4,8 +4,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use brew_common::{
-    Clustering, DeclaredType, Error, Field, IdentifierCompare, LogicalType, Result, SqlState,
-    Value,
+    Clustering, DeclaredType, Error, Field, IdentifierCompare, LogicalType, Result, SqlState, Value,
 };
 
 use crate::catalog::DETACHED;
@@ -658,7 +657,11 @@ impl TableMeta {
     /// The first of [`Self::fronted`] whose first columns are `front` in any order, followed by
     /// `next` when there is one, with its place, its columns and whether it is unique.
     #[must_use]
-    pub fn front_of(&self, front: &[usize], next: Option<usize>) -> Option<(usize, &[usize], bool)> {
+    pub fn front_of(
+        &self,
+        front: &[usize],
+        next: Option<usize>,
+    ) -> Option<(usize, &[usize], bool)> {
         self.fronted().find(|&(_, held, _)| {
             let width = front.len() + usize::from(next.is_some());
             held.len() >= width
@@ -1174,16 +1177,7 @@ mod tests {
         // Declared PostgreSQL types.
         let varchar_16 = DeclaredType { oid: 1043, typmod: 20 };
         let int8 = DeclaredType { oid: 20, typmod: -1 };
-        meta.set_types(vec![
-            Some(int8),
-            Some(varchar_16),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        ]);
+        meta.set_types(vec![Some(int8), Some(varchar_16), None, None, None, None, None, None]);
 
         // Explicit declaration order mixing inline key (0), apart key (4), checks (1),
         // cross-schema FK (dropped), same-schema FK (reindexed 1 -> 0), and NOT NULL (3).
@@ -1313,17 +1307,13 @@ mod tests {
     fn from_constraints_ignores_unknown_order_tags_and_rejects_duplicate_columns() -> Result<()> {
         let name = QualifiedName::new(DEFAULT_CATALOG, DEFAULT_SCHEMA, "compat");
         let cols = vec![Field::new("a", LogicalType::Integer)];
-        let stored = TableConstraints {
-            order: vec![(99, 0), (3, 0)],
-            ..TableConstraints::default()
-        };
+        let stored =
+            TableConstraints { order: vec![(99, 0), (3, 0)], ..TableConstraints::default() };
         let restored = TableMeta::from_constraints(name.clone(), cols, None, &stored)?;
         assert!(restored.constraints().is_empty());
 
-        let dup_cols = vec![
-            Field::new("a", LogicalType::Integer),
-            Field::new("a", LogicalType::Varchar),
-        ];
+        let dup_cols =
+            vec![Field::new("a", LogicalType::Integer), Field::new("a", LogicalType::Varchar)];
         assert!(TableMeta::from_constraints(name, dup_cols, None, &stored).is_err());
         Ok(())
     }

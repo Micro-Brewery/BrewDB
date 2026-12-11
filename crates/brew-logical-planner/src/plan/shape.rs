@@ -61,7 +61,7 @@
 //! the ids go in the order the work happens rather than in the order the tree prints.
 
 use crate as logical;
-use crate::plan::plan::Plan;
+use crate::plan::tree::Plan;
 use crate::plan::types::BuildSide;
 use crate::plan::{NodeRef, OperatorRef, PipelineRef};
 
@@ -465,7 +465,7 @@ pub const ROOT: PipelineRef = 0;
 #[cfg(test)]
 mod tests {
     use super::Shape;
-    use crate::plan::plan::Plan;
+    use crate::plan::tree::Plan;
 
     fn shaped(text: &str) -> (Plan, Shape) {
         let plan =

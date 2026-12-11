@@ -27,9 +27,9 @@
 //! the slot is what keeps whatever pointed at the limit pointing at the node that replaced it, with
 //! no rebuild of the path back to the root.
 
-use brew_common::Result;
 use crate::plan as logical;
 use crate::plan::{Bound, Plan};
+use brew_common::Result;
 
 use crate::optimizer::pass::{Context, Pass, top_down};
 

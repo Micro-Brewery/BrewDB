@@ -18,8 +18,8 @@ use brew_storage::key_set::KeySpec;
 use brew_storage::persisted::{
     Constraints, ContentHasher, Filed, GoneRows, LogAnchor, PendingTextSketches,
     PersistedBatchWriter, PersistedCatalog, PersistedDatabaseStore, PersistedPageCache,
-    PersistedStreamLane, PersistedStreamWriter, PersistedTable, SectionAttachment,
-    StreamWriteSpec, ViewEntry, atomic_publish, dictionary_budget, scratch_path,
+    PersistedStreamLane, PersistedStreamWriter, PersistedTable, SectionAttachment, StreamWriteSpec,
+    ViewEntry, atomic_publish, dictionary_budget, scratch_path,
 };
 use brew_storage::rows::Rows;
 use brew_vector::Chunk;
@@ -135,9 +135,7 @@ impl CaskBatchWriter {
     }
 
     fn take(&mut self) -> Result<Writer> {
-        self.writer
-            .take()
-            .ok_or_else(|| Error::internal("cask batch writer was already finalized"))
+        self.writer.take().ok_or_else(|| Error::internal("cask batch writer was already finalized"))
     }
 
     fn as_mut(&mut self) -> Result<&mut Writer> {

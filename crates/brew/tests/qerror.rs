@@ -119,7 +119,8 @@ fn nothing_in_a_spread_of_shapes_contradicts_a_number_it_said_it_knew() {
     // in whatever produced the number rather than a bad guess, and this is the test that turns that
     // sentence into something that fails.
     let database = with_rows(1000);
-    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../brew-formats/testdata/parquet/counted.parquet");
+    let file =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../brew-formats/testdata/parquet/counted.parquet");
     let queries = [
         "SELECT a FROM t".to_string(),
         "SELECT a FROM t WHERE a > 5".to_string(),

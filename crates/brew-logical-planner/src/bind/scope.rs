@@ -9,9 +9,9 @@
 //! message should use, and it is deliberately not the catalog name: after `FROM hits AS h` there is
 //! no `hits` to refer to, which is SQL's rule and not ours.
 
+use crate::plan::{ColumnBinding, NodeRef};
 use brew_common::{Error, Field, IdentifierCompare, LogicalType, Origin, Result, SqlState};
 use brew_parser::ast::Closed;
-use crate::plan::{ColumnBinding, NodeRef};
 use std::ops::Range;
 
 /// One visible column.

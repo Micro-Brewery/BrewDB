@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use brew_catalog::Catalog;
 use brew_common::{Cancel, Session};
-use brew_pipeline::{Budget, Execution};
 use brew_logical_planner::Plan;
+use brew_pipeline::{Budget, Execution};
 
 use crate::database::Shared;
 use crate::txn::serial::Reads;
@@ -28,7 +28,8 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 impl Shared {
     pub(crate) fn scope<'a>(&'a self, sql: &'a str, cancel: Cancel) -> Query<'a> {
         let statement = self.conn.received.load(Ordering::Acquire);
-        let statement = if statement == 0 { brew_logical_planner::bind::micros_now() } else { statement };
+        let statement =
+            if statement == 0 { brew_logical_planner::bind::micros_now() } else { statement };
         let transaction = self.conn.begun.load(Ordering::Acquire);
         let query_id = NEXT.fetch_add(1, Ordering::Relaxed);
         Query {

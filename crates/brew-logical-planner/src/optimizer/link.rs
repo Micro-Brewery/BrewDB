@@ -70,13 +70,13 @@
 //! were written and disagree some time after, and the one that would be wrong is the one somebody
 //! reads when they are trying to find out why a query is slow.
 
-use brew_common::{Field, LogicalType, Result};
-use brew_functions::FILE_ROW_NUMBER;
 use crate::plan as logical;
 use crate::plan::{
     Carried, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, JoinKind,
     NodeRef, Plan, Slice, rids_of,
 };
+use brew_common::{Field, LogicalType, Result};
+use brew_functions::FILE_ROW_NUMBER;
 
 use crate::optimizer::estimate;
 use crate::optimizer::pass::{Context, Pass};

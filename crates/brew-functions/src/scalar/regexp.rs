@@ -27,13 +27,13 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use brew_common::{Error, Field, LogicalType, Result, Value};
 use crate::regex::{Captures, Options, Regex, Rewrite};
+use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_vector::{Data, StringColumn, TextSource, Validity, Vector};
 
+use crate::common::batch::{finish, over_valid};
 use crate::scalar::number::integral;
 use crate::scalar::shape::nulls_of;
-use crate::common::batch::{finish, over_valid};
 
 /// Whether a name is one of the functions here.
 pub fn is_regexp(name: &str) -> bool {

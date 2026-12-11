@@ -50,8 +50,8 @@
 use crate::plan as logical;
 use std::collections::VecDeque;
 
-use brew_common::Result;
 use crate::plan::{BuildSide, ColumnExpr, CompareExpr, CompareOp, JoinKind, NodeRef, Plan, Slice};
+use brew_common::Result;
 
 use crate::optimizer::estimate::{self, Facts};
 use crate::optimizer::pass::{Context, Pass, top_down};
@@ -198,8 +198,7 @@ pub fn narrow(plan: &mut Plan) {
         };
         let driving = produced(plan, left);
         let grouped = plan.expr_list(groups).iter().all(|&group| {
-            plan.expr_as::<ColumnExpr>(group)
-                .is_some_and(|col| driving.contains(col.binding.table))
+            plan.expr_as::<ColumnExpr>(group).is_some_and(|col| driving.contains(col.binding.table))
         });
         if !grouped || parents(plan, input) != 1 || read_above(plan, right, node, input) {
             continue;
@@ -438,8 +437,7 @@ fn unfiltered_unique_parent(
             && !other_tables.contains(r.binding.table)
         {
             l.binding
-        } else if other_tables.contains(r.binding.table)
-            && !other_tables.contains(l.binding.table)
+        } else if other_tables.contains(r.binding.table) && !other_tables.contains(l.binding.table)
         {
             r.binding
         } else {

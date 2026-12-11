@@ -11,9 +11,9 @@
 //! then folds each list through the same accumulator a `GROUP BY` uses, so an aggregate brew can
 //! run over rows is one it can run over a list, and one it cannot is refused in both places.
 
+use crate::plan::ExprRef;
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_functions::{FunctionKind, kind_of, resolve};
-use crate::plan::ExprRef;
 
 use crate::bind::binder::Binder;
 use crate::bind::fold;

@@ -1,7 +1,7 @@
 //! The logical Dummy operator.
 
-use crate::plan::NodeRef;
 use crate::operators::logical_operator::LogicalOperator;
+use crate::plan::NodeRef;
 use brew_common::{Error, Result};
 
 /// One row and no columns.
@@ -54,7 +54,10 @@ impl LogicalOperator for Dummy {
     fn rewrite_expressions(
         &mut self,
         _plan: &mut crate::plan::Plan,
-        _rewrite: &mut dyn FnMut(&mut crate::plan::Plan, crate::plan::ExprRef) -> crate::plan::ExprRef,
+        _rewrite: &mut dyn FnMut(
+            &mut crate::plan::Plan,
+            crate::plan::ExprRef,
+        ) -> crate::plan::ExprRef,
     ) {
     }
     fn output_columns(

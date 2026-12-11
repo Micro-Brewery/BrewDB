@@ -207,11 +207,7 @@ fn same_columns(left: &[String], right: &[String]) -> bool {
 }
 
 /// What one relationship reports.
-fn row<'a>(
-    catalog: &Catalog,
-    resolver: &dyn TableResolver<'a>,
-    link: &Relationship,
-) -> Vec<Value> {
+fn row<'a>(catalog: &Catalog, resolver: &dyn TableResolver<'a>, link: &Relationship) -> Vec<Value> {
     let stored = key_map_of(catalog, resolver, &link.parent);
     let held = forward_link_of(catalog, resolver, link);
     let shape = degrees_of(catalog, resolver, link);

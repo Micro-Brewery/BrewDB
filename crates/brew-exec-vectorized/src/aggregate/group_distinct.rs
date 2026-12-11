@@ -1205,9 +1205,7 @@ impl WideExchange {
         let user_vals = user_block.cut(rows)?;
 
         blocks.resize_with(keys.len(), SignedBlock::default);
-        for ((key, col), block) in
-            keys.iter().zip(&self.composite.columns).zip(blocks.iter_mut())
-        {
+        for ((key, col), block) in keys.iter().zip(&self.composite.columns).zip(blocks.iter_mut()) {
             if matches!(col, Column::Signed(_)) {
                 block.read(rows, key.vector)?;
             }
@@ -1351,7 +1349,8 @@ impl WideExchange {
                 }
                 let mut cursor = counts[..local_span].to_vec();
                 let mut values = vec![0i64; total_pairs];
-                let mut has_null = if total_nulls > 0 { vec![false; local_span] } else { Vec::new() };
+                let mut has_null =
+                    if total_nulls > 0 { vec![false; local_span] } else { Vec::new() };
                 for run in runs {
                     for &(g, u) in &run.pairs {
                         let lg = (g - base) as usize;
@@ -1693,7 +1692,11 @@ mod tests {
     }
 
     /// Every split merged and flattened into rows, sorted so the split order does not show.
-    fn rows_of(counted: &[crate::aggregate::pairs::Counted], splits: usize, shape: &Shape) -> Vec<Vec<Value>> {
+    fn rows_of(
+        counted: &[crate::aggregate::pairs::Counted],
+        splits: usize,
+        shape: &Shape,
+    ) -> Vec<Vec<Value>> {
         rows_at(counted, splits, shape, 1)
     }
 

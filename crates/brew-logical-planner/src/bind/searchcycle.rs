@@ -20,10 +20,10 @@
 //! right side passes them through after its own targets. For this the read has to be in the `FROM`
 //! of that block, which is the rule of PostgreSQL.
 
-use brew_common::{Error, Field, LogicalType, Result, SqlState, Value};
-use brew_parser::ast::{self, Ast};
 use crate::plan as logical;
 use crate::plan::{Arm, CaseExpr, ColumnBinding, ColumnExpr, CompareOp, ExprRef, NodeRef};
+use brew_common::{Error, Field, LogicalType, Result, SqlState, Value};
+use brew_parser::ast::{self, Ast};
 
 use crate::bind::binder::Binder;
 use crate::bind::fold;
@@ -314,9 +314,7 @@ impl Binder<'_> {
                     let then = constant(self, &mark.value);
                     let arms = self.plan_mut().add_arms(&[Arm { when, then }]);
                     let otherwise = Some(constant(self, &mark.default));
-                    values.push(
-                        self.add_expression(CaseExpr { arms, otherwise }, mark.ty.clone()),
-                    );
+                    values.push(self.add_expression(CaseExpr { arms, otherwise }, mark.ty.clone()));
                     values.push(self.call("list_concat", vec![read[at + 1], path])?);
                 }
             }

@@ -105,24 +105,21 @@ fn all_builtin_logical_operator_families_plan_without_legacy_fallback() {
         "Join INNER on=[]\n  Get memory.main.a AS a #0 [x::INTEGER]\n  Get memory.main.b AS b #1 [y::INTEGER]",
     )
     .expect("join");
-    let join_phys =
-        plan_physical(&join_plan, join_plan.root()).expect("plan");
+    let join_phys = plan_physical(&join_plan, join_plan.root()).expect("plan");
     assert!(join_phys.root().node.downcast_ref::<Join>().is_some());
 
     let cross_plan = Plan::parse(
         "CrossProduct\n  Get memory.main.a AS a #0 [x::INTEGER]\n  Get memory.main.b AS b #1 [y::INTEGER]",
     )
     .expect("cross");
-    let cross_phys =
-        plan_physical(&cross_plan, cross_plan.root()).expect("plan");
+    let cross_phys = plan_physical(&cross_plan, cross_plan.root()).expect("plan");
     assert!(cross_phys.root().node.downcast_ref::<CrossProduct>().is_some());
 
     let setop_plan = Plan::parse(
         "SetOp UNION ALL #2\n  Get memory.main.a AS a #0 [x::INTEGER]\n  Get memory.main.b AS b #1 [x::INTEGER]",
     )
     .expect("setop");
-    let setop_phys =
-        plan_physical(&setop_plan, setop_plan.root()).expect("plan");
+    let setop_phys = plan_physical(&setop_plan, setop_plan.root()).expect("plan");
     assert!(setop_phys.root().node.downcast_ref::<SetOp>().is_some());
 
     let cte_plan = Plan::parse(
@@ -145,8 +142,8 @@ fn all_builtin_logical_operator_families_plan_without_legacy_fallback() {
 
 #[test]
 fn lambda_expression_inside_project_plans_cleanly_with_captured_input_slot() {
-    let mut plan = Plan::parse("Get memory.main.t AS t #0 [xs::INTEGER[], k::INTEGER]")
-        .expect("logical plan");
+    let mut plan =
+        Plan::parse("Get memory.main.t AS t #0 [xs::INTEGER[], k::INTEGER]").expect("logical plan");
     let scan = plan.root();
     let xs = plan.add_expression(
         ColumnExpr::new(ColumnBinding::new(0, 0)),
@@ -161,8 +158,7 @@ fn lambda_expression_inside_project_plans_cleanly_with_captured_input_slot() {
         plan.add_expression(FunctionExpr { name: plus, args: body_args }, LogicalType::Integer);
     let param_name = plan.intern("x");
     let params = plan.add_name_list(&[param_name]);
-    let lambda =
-        plan.add_expression(LambdaExpr { table: 99, params, body }, LogicalType::Integer);
+    let lambda = plan.add_expression(LambdaExpr { table: 99, params, body }, LogicalType::Integer);
     let lt = plan.intern("list_transform");
     let call_args = plan.add_expr_list(&[xs, lambda]);
     let call = plan.add_expression(
@@ -172,8 +168,7 @@ fn lambda_expression_inside_project_plans_cleanly_with_captured_input_slot() {
     let exprs = plan.add_expr_list(&[call]);
     let out_name = plan.intern("ys");
     let names = plan.add_name_list(&[out_name]);
-    let proj =
-        plan.add_node(brew_logical_planner::Project { input: scan, index: 1, exprs, names });
+    let proj = plan.add_node(brew_logical_planner::Project { input: scan, index: 1, exprs, names });
     plan.set_root(proj);
 
     let physical = plan_physical(&plan, plan.root()).expect("lambda plan");

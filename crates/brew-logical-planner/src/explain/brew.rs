@@ -58,15 +58,17 @@
 use crate::plan as logical;
 use std::fmt::Write as _;
 
-use brew_common::stat::{Class, Classes, Stat, Use};
-use brew_common::metrics::{Document, Operator, commas};
 use crate::plan::{
     ColumnBinding, Keys, NodeRef, OperatorRef, PipelineRef, Plan, Shape, keys_of, seams_of,
 };
+use brew_common::metrics::{Document, Operator, commas};
 use brew_common::seam::{Registries, SeamId, Settings};
+use brew_common::stat::{Class, Classes, Stat, Use};
 
 use super::{ExplainColumns, ExplainFormatter, ExplainInput, ExplainOutput};
-use crate::optimizer::estimate::{CARDINALITY, DISTINCT, Facts, rows_stat, rows_stat_into, rows_stats};
+use crate::optimizer::estimate::{
+    CARDINALITY, DISTINCT, Facts, rows_stat, rows_stat_into, rows_stats,
+};
 use crate::optimizer::pass::Context;
 
 /// Default BrewDB/DuckDB `EXPLAIN` formatter producing `(explain_key, explain_value)` output.
@@ -361,7 +363,8 @@ impl Printing<'_> {
         // Only under `ANALYZE`, because this is what stands in place of a measurement. A plan printed
         // without one has no column here at all, and a note about where work happens in a run that
         // did not happen would be answering a question nobody asked.
-        let moved = self.measured.is_some() && crate::optimizer::bounds::into_scan(self.plan, node).is_some();
+        let moved = self.measured.is_some()
+            && crate::optimizer::bounds::into_scan(self.plan, node).is_some();
         let actual = if moved {
             "  [applied by the scan below]".to_owned()
         } else {
@@ -904,10 +907,10 @@ fn write_declined(plan: &Plan, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use brew_common::stat::Class;
-    use brew_common::metrics::{Document, Operator};
     use crate::plan::Plan;
+    use brew_common::metrics::{Document, Operator};
     use brew_common::seam::{Registries, Settings};
+    use brew_common::stat::Class;
 
     use super::{Context, Seams, Shape, Statistics, explain, explain_with, record_estimates};
     use crate::optimizer::estimate::Facts;
@@ -1229,8 +1232,12 @@ mod tests {
         // Then the same plan after the rewrite has had it, which is what an ordinary `EXPLAIN`
         // prints. The reason is the bullet of section 6.4 that took it rather than a repeat of the
         // node's own name.
-        crate::optimizer::pass::Pass::run(&crate::optimizer::link::LinkJoinRewrite, &mut plan, &context)
-            .expect("the pass does not fail");
+        crate::optimizer::pass::Pass::run(
+            &crate::optimizer::link::LinkJoinRewrite,
+            &mut plan,
+            &context,
+        )
+        .expect("the pass does not fail");
         let out = explain(&plan, &context);
         assert!(
             out.contains(

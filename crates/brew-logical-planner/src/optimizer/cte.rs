@@ -16,9 +16,9 @@
 //! Top down would lose `b`, leave `a` behind because the read it was looking at was inside `b`, and
 //! then drop `a` on a second run, which is the fixed sequence not settling.
 
-use brew_common::Result;
 use crate::plan as logical;
 use crate::plan::{NodeRef, Plan};
+use brew_common::Result;
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::walk::restack;

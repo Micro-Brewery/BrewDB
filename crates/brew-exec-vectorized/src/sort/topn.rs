@@ -116,16 +116,16 @@ use brew_functions::common::{
     Comparison, compare as compare_vectors, rank_at, rank_within, select_against_rank, selection,
 };
 
+use brew_logical_planner::{Plan, Slice, SortKey};
 use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
-use brew_logical_planner::{Plan, Slice, SortKey};
 use brew_vector::{Chunk, Selection, Vector};
 
-use crate::scan::buffer::Buffered;
 use crate::aggregate::cutoff::Cutoff;
-use crate::sort::rows;
+use crate::scan::buffer::Buffered;
 use crate::schema::Schema;
-use crate::sort::sort::{Place, rank};
+use crate::sort::ordering::{Place, rank};
+use crate::sort::rows;
 use brew_physical_planner::{Prepared, Scratch};
 
 /// Above this bound, moving a sorted candidate array costs more than trimming in batches.
@@ -139,7 +139,7 @@ struct Candidate {
     cells: Vec<Cell>,
     /// How many of `cells` are the key.
     keyed: usize,
-    arrival: crate::sort::sort::Arrival,
+    arrival: crate::sort::ordering::Arrival,
     /// The one key as the integer it is stored as, where the key is one column of a type whose
     /// order is the order of that integer and this row's value of it is not null.
     ///
@@ -278,7 +278,7 @@ fn charge(values: &[Cell]) -> u64 {
 
 /// Where two candidates sit relative to each other, ties settled by where they arrived.
 ///
-/// What [`crate::sort::sort::settled`] does for the sort's own row, which this cannot use because a
+/// What [`crate::sort::ordering::settled`] does for the sort's own row, which this cannot use because a
 /// candidate holds its keys as cells rather than as values.
 fn settled(
     keys: &[SortKey],
@@ -342,7 +342,7 @@ fn ordinal_at(ordinal: bool, keys: &[Vector], row: usize) -> Option<i128> {
 
 /// Where two rows of key cells sit relative to each other, under the key list in priority order.
 ///
-/// [`crate::sort::sort::compare`] over cells. The first key that separates them decides and the rest are
+/// [`crate::sort::ordering::compare`] over cells. The first key that separates them decides and the rest are
 /// never looked at, which is the reason a key is compared rather than read.
 fn compare(
     keys: &[SortKey],
@@ -791,7 +791,7 @@ fn hold(
     keys: &[Vector],
     chunk: &Chunk,
     row: usize,
-    (arrival, ordinal): (crate::sort::sort::Arrival, Option<i128>),
+    (arrival, ordinal): (crate::sort::ordering::Arrival, Option<i128>),
     kept: &mut Vec<Candidate>,
 ) -> Result<u64> {
     let cells = read_row(keys, chunk, row)?;
@@ -859,7 +859,7 @@ struct Where<'a> {
     columns: &'a [Vector],
     chunk: &'a Chunk,
     row: usize,
-    arrival: crate::sort::sort::Arrival,
+    arrival: crate::sort::ordering::Arrival,
     ordinal: Option<i128>,
 }
 

@@ -23,18 +23,10 @@ impl TestStore {
     }
 
     fn key(catalog: &str, schema: &str, table: &str) -> (String, String, String) {
-        (
-            catalog.to_ascii_lowercase(),
-            schema.to_ascii_lowercase(),
-            table.to_ascii_lowercase(),
-        )
+        (catalog.to_ascii_lowercase(), schema.to_ascii_lowercase(), table.to_ascii_lowercase())
     }
 
-    pub(crate) fn create_table(
-        &mut self,
-        name: QualifiedName,
-        columns: Vec<Field>,
-    ) -> Result<()> {
+    pub(crate) fn create_table(&mut self, name: QualifiedName, columns: Vec<Field>) -> Result<()> {
         let key = Self::key(&name.catalog, &name.schema, &name.table);
         let cask = CaskTable::new(
             name.catalog.clone(),
@@ -47,10 +39,7 @@ impl TestStore {
         Ok(())
     }
 
-    pub(crate) fn create_native_table(
-        &mut self,
-        reader: Arc<dyn PersistedTable>,
-    ) -> Result<()> {
+    pub(crate) fn create_native_table(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
         let name = QualifiedName::new("memory", "main", reader.table_name());
         let key = Self::key(&name.catalog, &name.schema, &name.table);
         let columns = reader.fields().to_vec();

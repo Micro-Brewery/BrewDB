@@ -17,19 +17,21 @@ struct JsonFunction {
 }
 impl JsonDefinition {
     fn selected(&self, signature: &Signature, zone: SessionTimeZone) -> ScalarFunctionBinding {
-        let mut descriptor =
-            match crate::scalar::family_signature::definitions().iter().find(|d| d.name == self.name) {
-                Some(definition) => definition.descriptor(
-                    brew_expr::function::FunctionKind::Scalar,
-                    signature,
-                    crate::scalar::family_signature::ALIASES,
-                ),
-                None => FunctionDescriptor::scalar(
-                    self.name,
-                    signature.arguments.clone(),
-                    signature.returns.clone(),
-                ),
-            };
+        let mut descriptor = match crate::scalar::family_signature::definitions()
+            .iter()
+            .find(|d| d.name == self.name)
+        {
+            Some(definition) => definition.descriptor(
+                brew_expr::function::FunctionKind::Scalar,
+                signature,
+                crate::scalar::family_signature::ALIASES,
+            ),
+            None => FunctionDescriptor::scalar(
+                self.name,
+                signature.arguments.clone(),
+                signature.returns.clone(),
+            ),
+        };
         if signature
             .arguments
             .iter()
@@ -153,7 +155,8 @@ impl ScalarFunction for JsonFunction {
         true
     }
     fn builtin_lowering(&self) -> Option<&str> {
-        (!crate::scalar::json::BUILDERS.contains(&self.name) && self.name != crate::scalar::pgjsonbuild::TIME)
+        (!crate::scalar::json::BUILDERS.contains(&self.name)
+            && self.name != crate::scalar::pgjsonbuild::TIME)
             .then_some(self.name)
     }
     fn supports_compiled_vcall(&self) -> bool {

@@ -5,9 +5,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{MutexGuard, PoisonError};
 use std::time::Instant;
 
-use brew_logical_planner::bind::Parameters;
 use brew_catalog::{DEFAULT_CATALOG, QualifiedName, TableMeta};
 use brew_common::{Error, Field, Result, Value};
+use brew_logical_planner::bind::Parameters;
 use brew_parser::ast;
 use brew_parser::statement::{SqlStatement, StatementKind};
 use brew_storage::RowStorage;
@@ -19,8 +19,8 @@ use crate::settings::Settings;
 use crate::state::DatabaseState;
 use crate::txn::{self, Open, Registry};
 
-use crate::query::{parse_statements, single_statement};
 use crate::database::*;
+use crate::query::{parse_statements, single_statement};
 
 impl Shared {
     /// Applies the session's public error rendering mode at the API boundary.
@@ -346,7 +346,8 @@ impl Shared {
         let mut committed = self.committed();
         let wrote = snapshot.written.keys().copied().collect::<Vec<_>>();
         // A transaction that changed nothing is serializable at its snapshot, see `crate::txn::serial`.
-        let reads = reads.filter(|_| mine.catalog.generation() != snapshot.base.catalog.generation());
+        let reads =
+            reads.filter(|_| mine.catalog.generation() != snapshot.base.catalog.generation());
         let merged = if commit {
             let workers = self.instance.pool.threads();
             let blend = self.registry().blends(snapshot.id);
@@ -383,7 +384,8 @@ impl Shared {
             // added are in runs of their own. With the snapshot gone they go back into one set.
             drop(snapshot);
             for oid in wrote {
-                let Some(table) = committed.catalog.tables().find(|table| table.oid() == oid) else {
+                let Some(table) = committed.catalog.tables().find(|table| table.oid() == oid)
+                else {
                     continue;
                 };
                 let name = table.name().clone();

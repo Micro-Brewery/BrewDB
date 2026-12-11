@@ -29,19 +29,17 @@ use brew_common::{
     Origin, RecursiveUnion, Result, Semantics, Session, ShowBehavior, SortOperators, SortedTargets,
     Span, SqlState, Stat, StateKey, TableNames, UnknownTypes, Value, ValuesNames, WindowOrder,
 };
-use brew_storage::format::{
-    Extras, FileCompression, Footers, Given, MAIN_FILE, ParquetMetadataKind, Retype, TYPES_SET,
-    content_files, csv_columns, csv_types, files, is_file, is_pattern, union_fields,
-};
+use brew_functions::common::{percentage, row_count};
+use brew_functions::kernels::json::scan;
 use brew_functions::{
     Columns, FILE_ROW_NUMBER, FunctionKind, Resolved, TableFunction, kind_of, resolve,
     resolve_pragma, resolve_table,
 };
-use brew_functions::common::{percentage, row_count};
-use brew_functions::kernels::json::scan;
+use brew_storage::format::{
+    Extras, FileCompression, Footers, Given, MAIN_FILE, ParquetMetadataKind, Retype, TYPES_SET,
+    content_files, csv_columns, csv_types, files, is_file, is_pattern, union_fields,
+};
 
-use brew_parser::ast::{self, Ast, Distinct, LiteralKind, Nulls, Order, Quantifier, SetOp};
-use brew_parser::{NONE, identifier_parts};
 use crate::bind::host::{
     default_format_inspector, parse_sql as parse_ast, parse_sql_with_case as parse_ast_with_case,
 };
@@ -51,6 +49,8 @@ use crate::plan::{
     FunctionExpr, InputExpr, JoinKind, LambdaExpr, LambdaParamExpr, NodeRef, Plan, SetOpKind,
     Share, SortKey, WindowBound, WindowExclude, WindowExpr, WindowFrame, WindowUnit,
 };
+use brew_parser::ast::{self, Ast, Distinct, LiteralKind, Nulls, Order, Quantifier, SetOp};
+use brew_parser::{NONE, identifier_parts};
 
 use crate::bind::expr::{describe, postgres_oid, written_oid};
 use crate::bind::fold;
@@ -1037,7 +1037,8 @@ impl<'a> Binder<'a> {
         let mut exprs = Vec::with_capacity(scope.len());
         let mut names = Vec::with_capacity(scope.len());
         for column in &scope.columns {
-            exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
+            exprs
+                .push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
             names.push(self.plan.intern(&column.name));
         }
         let exprs = self.plan.add_expr_list(&exprs);
@@ -1305,8 +1306,7 @@ impl<'a> Binder<'a> {
                 let written = ast.name(name).last().unwrap_or_default();
                 let Some(at) = fields.iter().position(|field| same_name(&field.name, written))
                 else {
-                    let names: Vec<&str> =
-                        fields.iter().map(|field| field.name.as_str()).collect();
+                    let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
                     return Err(Error::binder(format!(
                         "Referenced column \"{written}\" not found in FROM clause! Candidate bindings: \"{}\"",
                         names.join("\", \"")
@@ -1349,17 +1349,17 @@ impl<'a> Binder<'a> {
                 }
                 let written = ast.name(name).last().unwrap_or_default();
                 if starred && !same_name(written, "count") {
-                    let error = resolve(written, &[]).err().unwrap_or_else(|| {
-                        Error::internal("an aggregate that takes no arguments")
-                    });
-                    return Err(Error::binder(format!(
-                        "No matching aggregate function\n{error}"
-                    ))
-                    .with_span(span));
+                    let error = resolve(written, &[])
+                        .err()
+                        .unwrap_or_else(|| Error::internal("an aggregate that takes no arguments"));
+                    return Err(Error::binder(format!("No matching aggregate function\n{error}"))
+                        .with_span(span));
                 }
                 let mut fold = self.fold_call(ast, target.expr, over)?;
-                let first =
-                    ast.expr_list(args).first().and_then(|&arg| ast.expr_as::<ast::ColumnExpr>(arg));
+                let first = ast
+                    .expr_list(args)
+                    .first()
+                    .and_then(|&arg| ast.expr_as::<ast::ColumnExpr>(arg));
                 let written = if target.alias != NONE {
                     ast.string(target.alias)
                 } else if let Some(&ast::ColumnExpr { name }) = first {
@@ -1370,8 +1370,7 @@ impl<'a> Binder<'a> {
                     )
                     .with_span(span));
                 };
-                let Some(into) =
-                    fields.iter().position(|field| same_name(&field.name, written))
+                let Some(into) = fields.iter().position(|field| same_name(&field.name, written))
                 else {
                     return Err(Error::binder(format!(
                         "Could not find column with name '\"{written}\"' to bind aggregate to."
@@ -1514,7 +1513,8 @@ impl<'a> Binder<'a> {
         let mut exprs = Vec::with_capacity(over.len() + args.len());
         let mut names = Vec::with_capacity(over.len() + args.len());
         for column in &over.columns {
-            exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
+            exprs
+                .push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
             names.push(self.plan.intern(&column.name));
         }
         for (at, &arg) in args.iter().enumerate() {
@@ -1538,7 +1538,6 @@ impl<'a> Binder<'a> {
             ast::QueryBody::Show { name, relation } => self.bind_show(ast, written, name, relation),
         }
     }
-
 
     // ----------------------------------------------------------------- select
 
@@ -2414,49 +2413,51 @@ impl<'a> Binder<'a> {
             let plain =
                 target_node.is::<ast::ColumnExpr>() || target_node.is::<ast::PositionalExpr>();
             let origin = self.origin_through(expr, input);
-            origins.push(if origin.is_none() && crate::bind::context::gives_name(ast, target.expr) {
-                // A bare `current_user` is a one-part column to the parser, so this comes first.
-                Some(Origin::typed(NAME))
-            } else if self.semantics.function_rules() == FunctionRules::Postgres
-                && crate::bind::advisory::gives_void(ast, target.expr)
-            {
-                // An advisory lock function such as `pg_advisory_lock` gives `void`.
-                Some(Origin::typed(VOID))
-            } else if plain {
-                origin
-            } else if target_node.is::<ast::SubqueryExpr>() {
-                // A scalar query is of the type that its column declares, as `exprTypmod` of a
-                // `SubLink` finds it, and is no table column.
-                self.subquery_types
-                    .iter()
-                    .find(|(at, _)| *at == expr)
-                    .map(|&(_, declared)| Origin::typed(declared))
-            } else if let Some(&ast::ParameterExpr { name }) =
-                target_node.downcast_ref::<ast::ParameterExpr>()
-            {
-                // A parameter is of the type that the client declared for it, as in PostgreSQL.
-                self.parameters.declared_type(ast.string(name)).map(Origin::typed)
-            } else if let Some(&ast::CastExpr { ty, .. }) =
-                target_node.downcast_ref::<ast::CastExpr>()
-            {
-                // A cast keeps the type it wrote, with the typmod, and is no table column.
-                brew_pgtypes::declared_type(ast.string(ty)).map(Origin::typed)
-            } else if matches!(
-                target_node.downcast_ref::<ast::BinaryExpr>(),
-                Some(ast::BinaryExpr { op: ast::BinaryOp::Collate, .. })
-            ) {
-                // A `COLLATE` keeps the type of what it is written on and is no table column.
-                let inner = ast.expression(crate::bind::expr::uncollated(ast, target.expr));
-                if let Some(&ast::CastExpr { ty, .. }) = inner.downcast_ref::<ast::CastExpr>() {
+            origins.push(
+                if origin.is_none() && crate::bind::context::gives_name(ast, target.expr) {
+                    // A bare `current_user` is a one-part column to the parser, so this comes first.
+                    Some(Origin::typed(NAME))
+                } else if self.semantics.function_rules() == FunctionRules::Postgres
+                    && crate::bind::advisory::gives_void(ast, target.expr)
+                {
+                    // An advisory lock function such as `pg_advisory_lock` gives `void`.
+                    Some(Origin::typed(VOID))
+                } else if plain {
+                    origin
+                } else if target_node.is::<ast::SubqueryExpr>() {
+                    // A scalar query is of the type that its column declares, as `exprTypmod` of a
+                    // `SubLink` finds it, and is no table column.
+                    self.subquery_types
+                        .iter()
+                        .find(|(at, _)| *at == expr)
+                        .map(|&(_, declared)| Origin::typed(declared))
+                } else if let Some(&ast::ParameterExpr { name }) =
+                    target_node.downcast_ref::<ast::ParameterExpr>()
+                {
+                    // A parameter is of the type that the client declared for it, as in PostgreSQL.
+                    self.parameters.declared_type(ast.string(name)).map(Origin::typed)
+                } else if let Some(&ast::CastExpr { ty, .. }) =
+                    target_node.downcast_ref::<ast::CastExpr>()
+                {
+                    // A cast keeps the type it wrote, with the typmod, and is no table column.
                     brew_pgtypes::declared_type(ast.string(ty)).map(Origin::typed)
-                } else if inner.is::<ast::ColumnExpr>() {
-                    origin.and_then(|origin| origin.ty).map(Origin::typed)
+                } else if matches!(
+                    target_node.downcast_ref::<ast::BinaryExpr>(),
+                    Some(ast::BinaryExpr { op: ast::BinaryOp::Collate, .. })
+                ) {
+                    // A `COLLATE` keeps the type of what it is written on and is no table column.
+                    let inner = ast.expression(crate::bind::expr::uncollated(ast, target.expr));
+                    if let Some(&ast::CastExpr { ty, .. }) = inner.downcast_ref::<ast::CastExpr>() {
+                        brew_pgtypes::declared_type(ast.string(ty)).map(Origin::typed)
+                    } else if inner.is::<ast::ColumnExpr>() {
+                        origin.and_then(|origin| origin.ty).map(Origin::typed)
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            });
+                },
+            );
             exprs.push(self.over_aggregate(expr, input)?);
             names.push(if target.alias == NONE {
                 self.target_name(ast, target.expr, input)
@@ -2540,9 +2541,9 @@ impl<'a> Binder<'a> {
             node.downcast_ref::<ast::LiteralExpr>()
         {
             let written = ast.string(text);
-            let position: usize = written.parse().map_err(|_| {
-                Error::binder(format!("{clause} term {written} is not a column"))
-            })?;
+            let position: usize = written
+                .parse()
+                .map_err(|_| Error::binder(format!("{clause} term {written} is not a column")))?;
             if position == 0 || position > targets.len() {
                 return Err(Error::binder(format!(
                     "{clause} term out of range - should be between 1 and {}",
@@ -2560,10 +2561,7 @@ impl<'a> Binder<'a> {
             let mut found = None;
             for target in targets {
                 if target.alias != NONE
-                    && self
-                        .semantics
-                        .identifier_compare()
-                        .same(ast.string(target.alias), written)
+                    && self.semantics.identifier_compare().same(ast.string(target.alias), written)
                 {
                     if found.is_some() {
                         return Ok(None);
@@ -2578,13 +2576,9 @@ impl<'a> Binder<'a> {
 
     // -------------------------------------------------------------- modifiers
 
-
     // ------------------------------------------------------------------- from
 
-
-
     // -------------------------------------------------------------- aggregates
-
 
     /// Whether two bound expressions are the same expression, by shape rather than by reference.
     pub(crate) fn same_expr(&self, left: ExprRef, right: ExprRef) -> bool {
@@ -2941,8 +2935,7 @@ fn written_column(
         return None;
     };
     let targets = ast.target_list(ast.select(select).targets);
-    let starred =
-        targets.iter().any(|target| ast.is_expr::<ast::StarExpr>(target.expr));
+    let starred = targets.iter().any(|target| ast.is_expr::<ast::StarExpr>(target.expr));
     if starred || targets.len() != width {
         return None;
     }
@@ -3275,7 +3268,8 @@ fn groups_everything(ast: &Ast, select: &ast::Select) -> Result<bool> {
 /// a grouping, a list of rows, a table function's arguments or a join's condition, and at
 /// everything under those. See [`Binder::bind_held_side`].
 fn volatile_node(plan: &Plan, node: NodeRef) -> bool {
-    let any = |slice| plan.expr_list(slice).iter().any(|&expr| crate::bind::expr::volatile(plan, expr));
+    let any =
+        |slice| plan.expr_list(slice).iter().any(|&expr| crate::bind::expr::volatile(plan, expr));
     let here = {
         let matched_relation = plan.node(node);
 

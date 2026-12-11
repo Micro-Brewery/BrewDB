@@ -16,7 +16,7 @@
 //! `read_parquet` and `read_csv` are the other two and they are a different kind of thing, because
 //! their columns are in the file rather than in this table. That is what [`Columns`] exists to say.
 //! A caller that resolves one of those has to open the file to finish resolving it, and
-//! [`crate::file`] is where that happens. For CSV there is nothing in the file that states the
+//! `brew_formats::file` is where that happens. For CSV there is nothing in the file that states the
 //! columns either, so opening it means sniffing it.
 //!
 //! The next ten are the third kind, a table whose rows are a fact about the engine rather than data
@@ -364,7 +364,7 @@ impl TableFunction {
     ///
     /// `filename`, `hive_partitioning`, `hive_types` and `hive_types_autocast` are the pin's shared
     /// multi file options, which both readers take, and they add columns that are in no file. See
-    /// [`crate::hive`].
+    /// `brew_formats::hive`.
     #[must_use]
     pub fn parameters(self) -> &'static [(&'static str, LogicalType)] {
         static READ_PARQUET: &[(&str, LogicalType)] = &[

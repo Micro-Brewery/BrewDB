@@ -75,10 +75,10 @@
 //! A ceiling that is already inside the first bucket array, because a table that was never going to
 //! grow has nothing to save.
 
-use brew_common::rules::Rule;
-use brew_common::{Class, Direction, Result, Stat};
 use crate::plan as logical;
 use crate::plan::Plan;
+use brew_common::rules::Rule;
+use brew_common::{Class, Direction, Result, Stat};
 
 use crate::optimizer::estimate::{self, DISTINCT, Facts};
 use crate::optimizer::pass::{Context, Pass, top_down};
@@ -201,8 +201,8 @@ fn bounded(stat: Stat<u64>) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use brew_common::Provenance;
     use crate::plan::Plan;
+    use brew_common::Provenance;
 
     use super::{AggregatePresize, MOST, Rule};
     use crate::optimizer::estimate::Facts;

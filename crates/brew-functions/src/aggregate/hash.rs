@@ -1,8 +1,8 @@
 //! Aggregate sketch state; value hashing is shared computation.
-use brew_common::Value;
 #[cfg(test)]
 use crate::common::hash::hash_all;
 pub(crate) use crate::common::hash::{bytes, hash};
+use brew_common::Value;
 /// The sketch `approx_count_distinct` keeps: the pin's HyperLogLog with 1024 registers, which
 /// estimates the same count from the same values in any order.
 #[derive(Debug, Clone)]

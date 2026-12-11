@@ -15,8 +15,8 @@
 
 use std::path::{Path, PathBuf};
 
-use brew_io::{Filesystem, OpenMode, RealFilesystem};
 use brew_formats::parquet::Metadata;
+use brew_io::{Filesystem, OpenMode, RealFilesystem};
 
 /// The footer of a fixture.
 fn footer(name: &str) -> Metadata {

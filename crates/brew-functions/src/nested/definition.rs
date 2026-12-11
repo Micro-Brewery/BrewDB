@@ -39,8 +39,10 @@ impl ScalarFunctionFactory for Definition {
         {
             let mut selected = self.text.as_ref().map_or(Ok(None), |text| text.bind(signature))?;
             if let Some(binding) = &mut selected {
-                binding.descriptor.aliases =
-                    brew_expr::function::function_aliases(self.name, crate::nested::signature::ALIASES);
+                binding.descriptor.aliases = brew_expr::function::function_aliases(
+                    self.name,
+                    crate::nested::signature::ALIASES,
+                );
             }
             return Ok(selected);
         }

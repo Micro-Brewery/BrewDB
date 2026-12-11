@@ -895,9 +895,8 @@ impl General {
                 let mut entries = tally.sorted()?;
                 // The keys of an enum come in the order its labels were declared in.
                 if key.labels().is_some() {
-                    entries.sort_by_key(|(value, _)| {
-                        crate::common::compare::enum_place(key, value)
-                    });
+                    entries
+                        .sort_by_key(|(value, _)| crate::common::compare::enum_place(key, value));
                 }
                 if entries.is_empty() {
                     return Ok(Value::Null);

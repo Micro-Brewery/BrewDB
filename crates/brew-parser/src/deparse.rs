@@ -542,7 +542,12 @@ fn expr(ast: &Ast, index: ExprRef) -> String {
     out
 }
 
-pub(crate) fn deparse_star(ast: &Ast, index: ExprRef, qualifier: Slice, replacements: Slice) -> String {
+pub(crate) fn deparse_star(
+    ast: &Ast,
+    index: ExprRef,
+    qualifier: Slice,
+    replacements: Slice,
+) -> String {
     star(ast, index, qualifier, replacements)
 }
 
@@ -770,7 +775,9 @@ fn distinct(operand: &str, against: &str, same: bool) -> String {
 /// Recursive, because the fold happens on the way in and applies again to what it produced. A minus
 /// in front of a minus in front of `3` is the constant `3`.
 fn negated(ast: &Ast, index: ExprRef) -> Option<String> {
-    if let Some(&LiteralExpr { kind: LiteralKind::Number, text }) = ast.expr_as::<LiteralExpr>(index) {
+    if let Some(&LiteralExpr { kind: LiteralKind::Number, text }) =
+        ast.expr_as::<LiteralExpr>(index)
+    {
         return Some(format!("-{}", number(ast.string(text))));
     }
     if let Some(&UnaryExpr { op: UnaryOp::Negate, operand }) = ast.expr_as::<UnaryExpr>(index) {
@@ -866,9 +873,9 @@ fn call(
     // is the third spelling of the same function and prints under that name too.
     if written.eq_ignore_ascii_case("count") {
         let starred = list.len() == 1
-            && ast.expr_as::<StarExpr>(list[0]).is_some_and(|star| {
-                star.qualifier.is_empty() && star.replacements.is_empty()
-            });
+            && ast
+                .expr_as::<StarExpr>(list[0])
+                .is_some_and(|star| star.qualifier.is_empty() && star.replacements.is_empty());
         if starred || list.is_empty() {
             return format!("count_star(){}", filtered(ast, filter));
         }
@@ -930,9 +937,9 @@ fn window(ast: &Ast, index: ExprRef, held: WindowExpr) -> String {
     // and not the one the ordinary call path gives.
     let (list, named) = ast.written_args(index, args);
     let bare = list.len() == 1
-        && ast.expr_as::<StarExpr>(list[0]).is_some_and(|star| {
-            star.qualifier.is_empty() && star.replacements.is_empty()
-        });
+        && ast
+            .expr_as::<StarExpr>(list[0])
+            .is_some_and(|star| star.qualifier.is_empty() && star.replacements.is_empty());
     let inner = if bare { String::new() } else { argument_list(ast, list, named) };
     format!(
         "{}({word}{inner}{sorted}{nulls}){} {}",
@@ -1235,4 +1242,3 @@ fn names(ast: &Ast, list: Slice) -> String {
 fn parts(ast: &Ast, list: Slice) -> String {
     ast.name(list).map(quoted).collect::<Vec<_>>().join(".")
 }
-

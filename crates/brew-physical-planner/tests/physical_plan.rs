@@ -57,11 +57,7 @@ fn a_layout_rewrite_must_update_its_executable_slots() {
         logical: 0,
         node: Arc::new(TableScan::catalog(
             layout(&[b, a]),
-            TableReference {
-                catalog: "memory".into(),
-                schema: "main".into(),
-                table: "t".into(),
-            },
+            TableReference { catalog: "memory".into(), schema: "main".into(), table: "t".into() },
             1,
         )),
     };
@@ -87,11 +83,7 @@ fn replacing_a_scan_layout_rebinds_downstream_projection_slots() {
     let expr = arena.add_expression(ColumnExpr::new(a), LogicalType::Integer);
     let scan = TableScan::catalog(
         layout(&[a, b]),
-        TableReference {
-            catalog: "memory".into(),
-            schema: "main".into(),
-            table: "t".into(),
-        },
+        TableReference { catalog: "memory".into(), schema: "main".into(), table: "t".into() },
         1,
     );
     let project = Project {
@@ -141,11 +133,7 @@ fn forward_inputs_and_unreachable_operators_are_rejected() {
     let output = layout(&[column]);
     let scan = TableScan::catalog(
         output.clone(),
-        TableReference {
-            catalog: "memory".into(),
-            schema: "main".into(),
-            table: "t".into(),
-        },
+        TableReference { catalog: "memory".into(), schema: "main".into(), table: "t".into() },
         1,
     );
     let provided = crate::PhysicalOperator::properties(&scan);

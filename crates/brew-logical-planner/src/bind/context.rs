@@ -37,9 +37,9 @@
 //! into, the second is the number of the transaction, which the session carries, and the third is
 //! the version of brew, which is what `pragma_version()` reports too.
 
+use crate::plan::{ConstantExpr, ExprRef};
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_parser::ast::{self, Ast};
-use crate::plan::{ConstantExpr, ExprRef};
 
 use crate::bind::binder::Binder;
 
@@ -133,7 +133,8 @@ pub(crate) fn reserved_call(name: &str) -> bool {
 /// `current_user` or `current_database()`. The caller checks that a bare word did not bind to a
 /// column of that name first.
 pub(crate) fn gives_name(ast: &Ast, expr: ast::ExprRef) -> bool {
-    let (name, table) = if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(expr)
+    let (name, table) = if let Some(&ast::ColumnExpr { name }) =
+        ast.expr_as::<ast::ColumnExpr>(expr)
         && name.len == 1
     {
         (name, KEYWORDS)

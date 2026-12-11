@@ -804,12 +804,7 @@ pub(crate) fn showtablesexpanded(catalog: &Catalog) -> Result<(Vec<Field>, Vec<V
 }
 
 /// One row of `PRAGMA show_tables_expanded`, for a table or for a view.
-fn expanded_row(
-    database: &Database,
-    schema: &Schema,
-    name: &str,
-    columns: &[Field],
-) -> Vec<Value> {
+fn expanded_row(database: &Database, schema: &Schema, name: &str, columns: &[Field]) -> Vec<Value> {
     vec![
         text(database.name()),
         text(schema.name()),

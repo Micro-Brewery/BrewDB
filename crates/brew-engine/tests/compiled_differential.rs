@@ -4,10 +4,10 @@
 use brew_catalog::QualifiedName;
 use brew_common::{Cancel, Error, ErrorCode, Field, LogicalType, Memory, Result, Session, Value};
 use brew_engine::DatabaseState;
-use brew_pipeline::Pool;
-use brew_logical_planner::Plan;
 use brew_exec_compiled::codegen::Out;
 use brew_exec_compiled::*;
+use brew_logical_planner::Plan;
+use brew_pipeline::Pool;
 use brew_vector::Chunk;
 
 /// `t` has repeats, nulls, a long string and more rows than one chunk holds, so a pipeline sees
@@ -230,9 +230,7 @@ fn catalog() -> DatabaseState {
         .append_rows(&rows)
         .expect("rows of the table's own types");
     let empty = QualifiedName::new("memory", "main", "empty");
-    state
-        .create_table(empty, vec![Field::new("x", LogicalType::Integer)])
-        .expect("a fresh table");
+    state.create_table(empty, vec![Field::new("x", LogicalType::Integer)]).expect("a fresh table");
     state
 }
 
@@ -394,7 +392,8 @@ fn a_guard_that_fails_in_a_body_sends_the_morsel_back_and_is_given_up_after_thre
     };
     for tier in [Tier::Interp, Tier::Clif, Tier::Direct].into_iter().filter(|t| t.built()) {
         let options = Options { tier, fresh: true, ..Options::default() };
-        let mut compiled = brew_engine::compile_plan(&plan, None, &cancel, options).expect("it is taken");
+        let mut compiled =
+            brew_engine::compile_plan(&plan, None, &cancel, options).expect("it is taken");
         let body = compiled.query().bodies[0].as_ref().expect("a pipeline");
         let nonull = body.nonull.clone().expect("a version with no NULL");
         let module = &compiled.query().module;
@@ -718,7 +717,8 @@ fn arithmetic_the_statistics_bound_has_no_overflow_check_in_the_version_with_no_
     let version = &version[..version[1..].find("func @").map_or(version.len(), |n| n + 1)];
     assert!(!version.contains(".t "), "{version}");
     // Without the statistics the same version checks every step.
-    let compiled = brew_engine::compile_plan(&plan, None, &Cancel::new(), Options::default()).expect("it is taken");
+    let compiled = brew_engine::compile_plan(&plan, None, &Cancel::new(), Options::default())
+        .expect("it is taken");
     let body = compiled.query().bodies[0].as_ref().expect("a pipeline");
     assert!(body.ranged.is_empty());
     assert!(ir::print::print(&compiled.query().module).contains("smul.t"));
@@ -739,8 +739,8 @@ fn a_morsel_past_the_ranges_the_code_was_made_for_runs_the_version_that_checks()
         let options = Options { tier, rows: true, fresh: true, ..Options::default() };
         let base_ref = &catalog;
         let base_driver = brew_exec_vectorized::scan_driver(&plan, &base_ref);
-        let compiled =
-            brew_engine::compile_plan(&plan, Some(&base_driver), &cancel, options).expect("it is taken");
+        let compiled = brew_engine::compile_plan(&plan, Some(&base_driver), &cancel, options)
+            .expect("it is taken");
         // A price the statistics did not see when the code was made, whose charge is past what
         // an i64 holds, so that only the checks catch it and leaving them out would wrap.
         let mut catalog = catalog.clone();
@@ -756,8 +756,12 @@ fn a_morsel_past_the_ranges_the_code_was_made_for_runs_the_version_that_checks()
             .expect("the vectorized engine builds")
             .collect(&cancel, &Pool::default())
             .expect_err("the vectorized engine fails");
-        let (pool, memory, seams, session) =
-            (Pool::default(), Memory::unlimited(), brew_common::seam::Settings::new(), Session::new());
+        let (pool, memory, seams, session) = (
+            Pool::default(),
+            Memory::unlimited(),
+            brew_common::seam::Settings::new(),
+            Session::new(),
+        );
         let catalog_ref = &catalog;
         let host = brew_exec_vectorized::scan_driver(&plan, &catalog_ref);
         let under = Under {
@@ -813,8 +817,8 @@ fn a_grouping_by_text_with_few_values_finds_its_rows_by_the_index_of_each_value(
     let dense = |options: Options| {
         let catalog_ref = &catalog;
         let driver = brew_exec_vectorized::scan_driver(&plan, &catalog_ref);
-        let compiled =
-            brew_engine::compile_plan(&plan, Some(&driver), &Cancel::new(), options).expect("it is taken");
+        let compiled = brew_engine::compile_plan(&plan, Some(&driver), &Cancel::new(), options)
+            .expect("it is taken");
         let body = compiled.query().bodies[0].clone().expect("a pipeline");
         let Out::Aggregate(grouping) = &body.sink else { panic!("an aggregate") };
         (body.domains.iter().map(|d| d.values.len()).collect::<Vec<_>>(), grouping.dense.is_some())
@@ -836,8 +840,8 @@ fn a_value_the_statistics_did_not_have_when_the_code_was_made_goes_through_the_h
         let options = Options { tier, rows: true, fresh: true, morsel: 333, ..Options::default() };
         let base_ref = &catalog;
         let base_driver = brew_exec_vectorized::scan_driver(&plan, &base_ref);
-        let compiled =
-            brew_engine::compile_plan(&plan, Some(&base_driver), &cancel, options).expect("it is taken");
+        let compiled = brew_engine::compile_plan(&plan, Some(&base_driver), &cancel, options)
+            .expect("it is taken");
         let mut catalog = catalog.clone();
         let words = ["new", "a", "another string longer than twelve bytes", "new"];
         let more: Vec<Vec<Value>> = (0..800)
@@ -855,8 +859,12 @@ fn a_value_the_statistics_did_not_have_when_the_code_was_made_goes_through_the_h
                 .collect(&cancel, &Pool::default())
                 .expect("the vectorized engine runs"),
         );
-        let (pool, memory, seams, session) =
-            (Pool::default(), Memory::unlimited(), brew_common::seam::Settings::new(), Session::new());
+        let (pool, memory, seams, session) = (
+            Pool::default(),
+            Memory::unlimited(),
+            brew_common::seam::Settings::new(),
+            Session::new(),
+        );
         let catalog_ref = &catalog;
         let host = brew_exec_vectorized::scan_driver(&plan, &catalog_ref);
         let under = Under {
@@ -869,8 +877,7 @@ fn a_value_the_statistics_did_not_have_when_the_code_was_made_goes_through_the_h
             seams: &seams,
             host: &host,
         };
-        let mut compiled =
-            rows(&compiled.run(under).expect("the compiled engine runs").chunks);
+        let mut compiled = rows(&compiled.run(under).expect("the compiled engine runs").chunks);
         let key = |r: &Vec<Value>| format!("{r:?}");
         first.sort_by_key(key);
         compiled.sort_by_key(key);

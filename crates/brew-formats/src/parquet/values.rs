@@ -730,7 +730,8 @@ fn place(
     // page of this column has to find a run somewhere else. `arena::share` is where it finds one:
     // the page goes out behind a handle and a second handle stays on this thread, so the run comes
     // back to be decompressed into once every vector built over it has been dropped.
-    let mut out = StringColumn::over(Buffer::from_arc(crate::parquet::arena::share(std::mem::take(body))));
+    let mut out =
+        StringColumn::over(Buffer::from_arc(crate::parquet::arena::share(std::mem::take(body))));
     out.reserve_views(total);
     let mut next = 0;
     for index in 0..total {
@@ -1256,7 +1257,10 @@ mod tests {
             let total = spans.len();
             let data = super::place(&schema, &mut body, &spans, &[], total).expect("it places");
             assert!(body.is_empty(), "the page was copied out of rather than moved");
-            assert!(crate::parquet::arena::take(BODY).is_empty(), "a run still being read was handed out");
+            assert!(
+                crate::parquet::arena::take(BODY).is_empty(),
+                "a run still being read was handed out"
+            );
             drop(data);
             assert!(
                 !crate::parquet::arena::take(BODY).is_empty(),

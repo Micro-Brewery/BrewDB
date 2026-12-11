@@ -1,13 +1,13 @@
 //! String and pattern evaluation over the original native and dictionary layouts.
-use crate::scalar::prepare::{Hoisted, Recipe};
-use crate::scalar::{normalize, regexp, similarity, split, text};
-use brew_common::{Error, LogicalType, Result, Value};
 use crate::common::batch::{finish, over_valid};
 use crate::common::shape::{first, identity, nulls_of, single};
 use crate::common::{
     by_form,
     fallback::{self, Kernel},
 };
+use crate::scalar::prepare::{Hoisted, Recipe};
+use crate::scalar::{normalize, regexp, similarity, split, text};
+use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::{Data, Form, StringColumn, Validity, Vector};
 use memchr::memmem;
 use std::cell::RefCell;
@@ -1884,8 +1884,12 @@ pub fn value(name: &str, args: &[Value], _returns: &LogicalType) -> Result<Value
             Ok(Value::Varchar(crate::scalar::bytes::format_bytes(*bytes, true)))
         }
         // The signature cast every argument after the format to a kind the formatter reads.
-        ("format", [Value::Varchar(pattern), rest @ ..]) => crate::scalar::printf::format(pattern, rest),
-        ("printf", [Value::Varchar(pattern), rest @ ..]) => crate::scalar::printf::printf(pattern, rest),
+        ("format", [Value::Varchar(pattern), rest @ ..]) => {
+            crate::scalar::printf::format(pattern, rest)
+        }
+        ("printf", [Value::Varchar(pattern), rest @ ..]) => {
+            crate::scalar::printf::printf(pattern, rest)
+        }
         // The signature cast every argument of these to the type the pin declares for it.
         ("repeat", [held, count]) => crate::scalar::strings::repeat(held, count),
         ("lpad" | "rpad", [Value::Varchar(text), Value::Integer(length), Value::Varchar(pad)]) => {
@@ -1910,7 +1914,9 @@ pub fn value(name: &str, args: &[Value], _returns: &LogicalType) -> Result<Value
         ("length_grapheme", [Value::Varchar(text)]) => {
             Ok(Value::BigInt(crate::scalar::graphemes::count(text)))
         }
-        ("reverse", [Value::Varchar(text)]) => Ok(Value::Varchar(crate::scalar::graphemes::reverse(text))),
+        ("reverse", [Value::Varchar(text)]) => {
+            Ok(Value::Varchar(crate::scalar::graphemes::reverse(text)))
+        }
         ("left_grapheme", [Value::Varchar(text), Value::BigInt(count)]) => {
             Ok(Value::Varchar(crate::scalar::graphemes::left(text, *count)?.to_string()))
         }
@@ -1923,8 +1929,12 @@ pub fn value(name: &str, args: &[Value], _returns: &LogicalType) -> Result<Value
         (
             "substring_grapheme",
             [Value::Varchar(text), Value::BigInt(offset), Value::BigInt(length)],
-        ) => Ok(Value::Varchar(crate::scalar::graphemes::substring(text, *offset, *length)?.to_string())),
-        ("regexp_escape", [Value::Varchar(text)]) => Ok(crate::scalar::strings::regexp_escape(text)),
+        ) => Ok(Value::Varchar(
+            crate::scalar::graphemes::substring(text, *offset, *length)?.to_string(),
+        )),
+        ("regexp_escape", [Value::Varchar(text)]) => {
+            Ok(crate::scalar::strings::regexp_escape(text))
+        }
         // The process's environment, read when the row is, the way the pin reads it. A variable
         // that is not set, or is not text, is the empty string there rather than a null.
         // The standard library may panic on a name no environment can hold, so one of those is

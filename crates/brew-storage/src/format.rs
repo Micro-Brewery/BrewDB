@@ -225,9 +225,7 @@ impl Given {
             "\\n" => Ok("\\n"),
             "\\r" => Ok("\\r"),
             "\\r\\n" => Ok("\\r\\n"),
-            _ => Err(Error::invalid_input(format!(
-                "This is not accepted as a newline: {text}"
-            ))),
+            _ => Err(Error::invalid_input(format!("This is not accepted as a newline: {text}"))),
         }
     }
 

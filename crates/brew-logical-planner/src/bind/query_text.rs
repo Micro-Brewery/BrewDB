@@ -8,11 +8,11 @@
 //! is. Both take a bare name as the string it spells, which is what lets a macro hand
 //! `query_table` its parameter.
 
+use crate::bind::host::parse_sql_with_case;
+use crate::plan::NodeRef;
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_parser::ast::{self, LiteralKind};
 use brew_parser::{Ast, NONE};
-use crate::bind::host::parse_sql_with_case;
-use crate::plan::NodeRef;
 
 use crate::bind::binder::Binder;
 use crate::bind::scope::Scope;

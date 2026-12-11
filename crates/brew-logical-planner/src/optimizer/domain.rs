@@ -33,12 +33,12 @@
 use crate::plan as logical;
 use std::collections::HashMap;
 
-use brew_common::{Field, LogicalType, Span, Value};
 use crate::plan::{
     AggregateExpr, Arm, Bound, BuildSide, CaseExpr, ColumnBinding, ColumnExpr, CompareExpr,
     CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, FunctionExpr, JoinKind,
     NodeRef, Plan, Slice, SortKey, WindowBound, WindowExclude, WindowExpr, WindowFrame, WindowUnit,
 };
+use brew_common::{Field, LogicalType, Span, Value};
 
 use crate::optimizer::tables::{TableSet, produced};
 use crate::optimizer::walk;

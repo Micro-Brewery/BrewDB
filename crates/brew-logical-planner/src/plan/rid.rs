@@ -32,7 +32,7 @@ use crate as logical;
 use std::collections::BTreeSet;
 
 use crate::plan::NodeRef;
-use crate::plan::plan::Plan;
+use crate::plan::tree::Plan;
 use crate::plan::types::{BuildSide, JoinKind};
 
 /// The scans whose row ids a node's output still carries.
@@ -261,7 +261,7 @@ mod tests {
 
     use super::{Carried, rids_of};
     use crate::plan::Slice;
-    use crate::plan::plan::Plan;
+    use crate::plan::tree::Plan;
     use crate::plan::types::{
         Bound, BuildSide, JoinKind, SetOpKind, Share, WindowBound, WindowExclude, WindowFrame,
         WindowUnit,

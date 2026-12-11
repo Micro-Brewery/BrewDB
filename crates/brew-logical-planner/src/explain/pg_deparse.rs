@@ -13,14 +13,14 @@
 use crate::plan as logical;
 use std::collections::{HashMap, HashSet};
 
-use brew_common::{LogicalType, Value};
-use brew_pgtypes::keywords::quote_identifier;
-use brew_pgtypes::{OutputSettings, format_type_with_typmod, oid, pg_type, text_value};
 use crate::plan::{
     AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr,
     CompareOp, ConjunctionExpr, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr,
     LambdaExpr, LambdaParamExpr, NodeRef, Plan, WindowExpr,
 };
+use brew_common::{LogicalType, Value};
+use brew_pgtypes::keywords::quote_identifier;
+use brew_pgtypes::{OutputSettings, format_type_with_typmod, oid, pg_type, text_value};
 
 /// The kernels the binder writes for a PostgreSQL operator whose rule differs from DuckDB's, and
 /// the operator each one is.
@@ -343,11 +343,8 @@ impl Deparse<'_> {
                 self.out = format!("({})", parts.join(&format!(" {} ", expr.op.keyword())));
             }
             fn visit_function(&mut self, expr: &FunctionExpr) {
-                self.out = self.deparse.function(
-                    self.at,
-                    self.deparse.plan.string(expr.name),
-                    expr.args,
-                );
+                self.out =
+                    self.deparse.function(self.at, self.deparse.plan.string(expr.name), expr.args);
             }
             fn visit_aggregate(&mut self, expr: &AggregateExpr) {
                 self.out = self.deparse.aggregate(

@@ -124,9 +124,7 @@ impl CaskTable {
 
 impl TableStatistics for CaskTable {
     fn row_count(&self) -> Option<Stat<u64>> {
-        u64::try_from(self.rows.len())
-            .ok()
-            .map(|value| Stat::exact(value, Provenance::RowCount))
+        u64::try_from(self.rows.len()).ok().map(|value| Stat::exact(value, Provenance::RowCount))
     }
 
     fn zones(&self) -> Option<Arc<dyn Zones>> {

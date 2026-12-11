@@ -1,13 +1,13 @@
 //! Numeric SQL adapters and their statically specialized physical loops.
-use crate::scalar::{bits, bitstring, math, pgmath};
-use brew_common::{Error, LogicalType, Result, SqlState, Value, bignum};
-use brew_expr::function::Written;
 use crate::common::{
     batch::{blank, finish, over_valid},
     by_form, cast,
     number::{approximate, beyond, digits, fit, integral, pow10, rescale},
     shape::{first, identity, nulls_of, single},
 };
+use crate::scalar::{bits, bitstring, math, pgmath};
+use brew_common::{Error, LogicalType, Result, SqlState, Value, bignum};
+use brew_expr::function::Written;
 use brew_vector::{Data, Form, Validity, Vector};
 
 /// The spelling of an arithmetic operator as the operator and its checks, and `None` for anything
@@ -1434,14 +1434,18 @@ pub fn value(
             crate::scalar::codec::unbin(text).map(Value::Blob)
         }
         ("encode", [Value::Varchar(text)]) => Ok(Value::Blob(text.as_bytes().to_vec())),
-        ("decode", [Value::Blob(blob)]) => crate::scalar::codec::decode(blob, None).map(Value::Varchar),
+        ("decode", [Value::Blob(blob)]) => {
+            crate::scalar::codec::decode(blob, None).map(Value::Varchar)
+        }
         ("decode", [Value::Blob(blob), Value::Varchar(behavior)]) => {
             crate::scalar::codec::decode(blob, Some(behavior)).map(Value::Varchar)
         }
         ("base64" | "to_base64", [Value::Blob(blob)]) => {
             Ok(Value::Varchar(crate::scalar::codec::base64(blob)))
         }
-        ("from_base64", [Value::Varchar(text)]) => crate::scalar::codec::from_base64(text).map(Value::Blob),
+        ("from_base64", [Value::Varchar(text)]) => {
+            crate::scalar::codec::from_base64(text).map(Value::Blob)
+        }
         ("to_base", [Value::BigInt(number), Value::Integer(radix), min_length @ ..]) => {
             let min_length = match min_length {
                 [Value::Integer(min_length)] => *min_length,

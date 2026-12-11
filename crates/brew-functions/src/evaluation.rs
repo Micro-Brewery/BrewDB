@@ -1,8 +1,8 @@
 //! Builtin constant semantics shared by binding, optimization and validation.
+use crate::common::{Comparison, Connective, cast_value, combine, compare_values};
 use brew_common::{LogicalType, Result, Value};
 use brew_expr::function::evaluation::{self, ConstantSemantics};
 use brew_expr::{CompareOp, ConjunctionOp, ExprAccess, ExprRef};
-use crate::common::{Comparison, Connective, cast_value, combine, compare_values};
 use brew_vector::Vector;
 
 pub use evaluation::caught;
@@ -67,8 +67,7 @@ impl ConstantSemantics for Builtins {
 /// Compatibility names and registered definitions share the scalar family's property source.
 pub use crate::scalar::properties::VOLATILE;
 pub fn volatile_function(name: &str) -> bool {
-    crate::scalar::properties::named(name).volatility
-        != brew_expr::function::Volatility::Immutable
+    crate::scalar::properties::named(name).volatility != brew_expr::function::Volatility::Immutable
         || crate::kernels::pgproc::volatile(name)
 }
 

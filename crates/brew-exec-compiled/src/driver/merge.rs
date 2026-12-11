@@ -7,11 +7,11 @@
 //! query answers the same on any number of workers, with one exception that cannot be helped:
 //! a float total is added up in a different order.
 
-use brew_common::Result;
 use crate::codegen::{AccOp, Grouping, qir_type, unsigned};
 use crate::ir::Ty;
 use crate::rt::table::read_u128;
 use crate::rt::text;
+use brew_common::Result;
 
 /// How to fold one accumulator.
 #[derive(Clone, Copy, Debug)]

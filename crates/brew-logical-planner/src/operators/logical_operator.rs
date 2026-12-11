@@ -170,7 +170,10 @@ pub trait LogicalOperator: Any + Debug + Send + Sync + CloneOperator {
     );
     /// Every output column's binding and logical type, in semantic output order.
     /// The plan must have valid pool references and acyclic inputs.
-    fn output_columns(&self, plan: &Plan) -> Vec<(crate::plan::ColumnBinding, brew_common::LogicalType)>;
+    fn output_columns(
+        &self,
+        plan: &Plan,
+    ) -> Vec<(crate::plan::ColumnBinding, brew_common::LogicalType)>;
     /// Performance choices this relation uses; extensions with no configurable choices use none.
     fn seams(&self) -> &'static [brew_common::seam::SeamId] {
         &[]

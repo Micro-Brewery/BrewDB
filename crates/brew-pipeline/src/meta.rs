@@ -6,7 +6,6 @@
 //! by [`PipelineExecutor`], enabling shared scheduling, cancellation, memory accounting, metrics,
 //! and per-pipeline hybrid execution.
 
-
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -208,11 +207,8 @@ pub trait LocalSinkState: Debug + Send {
     ///
     /// # Errors
     /// Returns an error if combining local state into global state fails.
-    fn combine(
-        self: Box<Self>,
-        ctx: &ExecutionContext,
-        global: &dyn GlobalSinkState,
-    ) -> Result<()>;
+    fn combine(self: Box<Self>, ctx: &ExecutionContext, global: &dyn GlobalSinkState)
+    -> Result<()>;
 }
 
 /// Executable pipeline breaker or result collector (vectorized sink or compiled fused sink).
@@ -399,7 +395,7 @@ impl PipelineExecutor {
                 SourceStatus::Blocked => continue,
                 SourceStatus::HaveMore => {}
             }
-            if chunk.len() == 0 {
+            if chunk.is_empty() {
                 continue;
             }
             if !Self::push_through_operators(
@@ -433,16 +429,13 @@ impl PipelineExecutor {
         local_sink: &mut dyn LocalSinkState,
     ) -> Result<bool> {
         if index == global_ops.len() {
-            return Ok(!matches!(
-                local_sink.sink(ctx, global_sink, input)?,
-                SinkStatus::Finished
-            ));
+            return Ok(!matches!(local_sink.sink(ctx, global_sink, input)?, SinkStatus::Finished));
         }
         loop {
             let mut output = Chunk::empty(&op_types[index]);
             let status =
                 local_ops[index].execute(ctx, global_ops[index].as_ref(), input, &mut output)?;
-            if output.len() > 0 {
+            if !output.is_empty() {
                 let keep_going = Self::push_through_operators(
                     ctx,
                     global_ops,

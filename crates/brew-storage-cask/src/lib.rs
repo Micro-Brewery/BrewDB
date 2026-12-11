@@ -42,16 +42,16 @@ use std::sync::atomic::{
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, Weak};
 
 use brew_common::bounds::{self, Bound, Op, scaled_as};
+use brew_common::metrics::{LoadProfile, Stage};
 use brew_common::{
     Clustering, DeclaredType, Error, Field, LogicalType, PhysicalType, Result, Value, Width,
 };
-use brew_vector::encoding::sequence::Sequence;
-use brew_vector::encoding::{bitpack, chooser, integer, string};
 use brew_io::{Filesystem, Mapped, OpenMode, RealFilesystem};
-use brew_common::metrics::{LoadProfile, Stage};
 use brew_storage::sieve::Sieve;
 use brew_storage::zones::VectorPredicate;
 use brew_storage::{Probe, Range};
+use brew_vector::encoding::sequence::Sequence;
+use brew_vector::encoding::{bitpack, chooser, integer, string};
 use brew_vector::string::StringColumn;
 use brew_vector::validity::{Live, Validity};
 use brew_vector::{
@@ -65,13 +65,13 @@ pub mod engine;
 mod free;
 pub use brew_storage::graph_model;
 
+pub use brew_storage::key_set::{KeyLog, KeySpec, encode_key_row, row_of};
 pub use brew_storage::persisted::{
     Constraints, FrequencyCodes, FrequencyOccurrences, FrequencyPrefix, GoneRows,
     PairFrequencyCounts, PatchedRows, StoredForeign, StoredIndex, StoredPart, ViewEntry,
 };
 pub use cask::CaskTable;
 pub use engine::{CaskAttachedStorage, CaskStorageEngine, CaskTableStorage, cask_reader};
-pub use brew_storage::key_set::{KeyLog, KeySpec, encode_key_row, row_of};
 pub use store::CaskStore;
 pub mod grams;
 pub mod graph;
@@ -85,25 +85,25 @@ mod ranges;
 mod run_projection;
 use prepare::Lent;
 use ranges::Ranges;
+mod codec;
+mod reader;
 pub mod section;
 pub mod stats;
 pub mod store;
-mod zones;
-mod codec;
-mod reader;
-mod writer;
 #[cfg(test)]
 mod tests;
+mod writer;
+mod zones;
 
 pub use codec::stores;
+pub(crate) use codec::*;
+pub(crate) use reader::*;
 pub use reader::{
     Catalog, CertifiedSums, Filed, IntegerExtremes, NumericFrequencies, Opening, PagePool, Reader,
     Reads,
 };
-pub use writer::{STRIPE_PARTS, Writer};
-pub(crate) use codec::*;
-pub(crate) use reader::*;
 pub(crate) use writer::*;
+pub use writer::{STRIPE_PARTS, Writer};
 
 pub use anchor::{LaneStart, LogAnchor};
 pub use prepare::{Building, DICTIONARY_CAP_BYTES, Merged, Merger, Paged, Prepared, Preparer};
@@ -1474,10 +1474,7 @@ fn encode_gone_rows(gone: &GoneRows, pages: Option<&[Vec<Page>]>) -> Result<Vec<
     }
     // The sums go after the bits, so a record without them is the bits alone.
     if !gone.sums.is_empty() || pages.is_some() {
-        put_u32(
-            &mut out,
-            u32::try_from(gone.sums.len()).map_err(|_| invalid("too many columns"))?,
-        );
+        put_u32(&mut out, u32::try_from(gone.sums.len()).map_err(|_| invalid("too many columns"))?);
         for sum in &gone.sums {
             let (total, count) = sum.unwrap_or_default();
             out.push(u8::from(sum.is_some()));
@@ -2654,4 +2651,3 @@ pub fn restate(
     })?;
     Ok(true)
 }
-

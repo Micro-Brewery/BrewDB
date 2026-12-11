@@ -64,11 +64,11 @@
 use crate::plan as logical;
 use std::collections::HashMap;
 
-use brew_common::{LogicalType, Result, Span};
-use brew_functions::signature;
 use crate::plan::{
     AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, ExprRef, FunctionExpr, NodeRef, Plan,
 };
+use brew_common::{LogicalType, Result, Span};
+use brew_functions::signature;
 
 use crate::optimizer::eager::rebind;
 use crate::optimizer::estimate::{self, Facts};
@@ -188,7 +188,8 @@ fn split(plan: &mut Plan, at: NodeRef, stats: &Facts) -> Option<NodeRef> {
     let mut sums: Vec<Option<Factors>> = Vec::with_capacity(calls.len());
     for &call in &calls {
         sums.push(None);
-        let &AggregateExpr { name, args, distinct, filter } = plan.expr_as::<AggregateExpr>(call)?;
+        let &AggregateExpr { name, args, distinct, filter } =
+            plan.expr_as::<AggregateExpr>(call)?;
         if distinct || filter.is_some() {
             return None;
         }
@@ -355,8 +356,7 @@ fn keep(
         }
     }
     let list = plan.add_expr_list(&args);
-    let call =
-        AggregateExpr { name: plan.intern(name), args: list, distinct: false, filter: None };
+    let call = AggregateExpr { name: plan.intern(name), args: list, distinct: false, filter: None };
     partials.push(plan.add_expression_at(call, ty, span));
     Some(partials.len() - 1)
 }
@@ -515,8 +515,7 @@ fn rewrite(
     let mut outer_calls = Vec::new();
     let total = |plan: &mut Plan, name: &str, arg: ExprRef, ty: LogicalType, span| {
         let args = plan.add_expr_list(&[arg]);
-        let call =
-            AggregateExpr { name: plan.intern(name), args, distinct: false, filter: None };
+        let call = AggregateExpr { name: plan.intern(name), args, distinct: false, filter: None };
         plan.add_expression_at(call, ty, span)
     };
     // The argument of the sum above for a total, and the type that sum answers in.

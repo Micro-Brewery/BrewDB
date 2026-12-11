@@ -54,12 +54,10 @@
 //! expression access and EXPLAIN use that contract; semantic rules inspect concrete relation types.
 //! Execution algorithms and mutable execution state belong to the physical layer.
 
-
 mod annotations;
 mod arena;
 pub(crate) mod expressions;
 mod parse;
-mod plan;
 pub(crate) mod print;
 mod reducer;
 mod rid;
@@ -67,21 +65,23 @@ pub mod rule;
 pub(crate) mod schema;
 mod seams;
 mod shape;
+#[path = "plan.rs"]
+mod tree;
 mod types;
 mod unique;
 
+pub use annotations::PlanAnnotations;
 pub use brew_expr::{
     AggregateExpr, Arm, BoundExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnBinding, ColumnExpr,
     CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, Expression,
     FunctionExpr, GENERATED, InputExpr, LambdaExpr, LambdaParamExpr, Slice, SortKey, StrRef,
     ValueRef, WindowExpr, incorrect_generated,
 };
-pub use annotations::PlanAnnotations;
-pub use plan::{Plan, Watched};
 pub use reducer::{Edge, Extreme, Key, Leaf, Reducer};
 pub use rid::{Carried, rids_of};
 pub use seams::seams_of;
 pub use shape::{ROOT, Shape};
+pub use tree::{Plan, Watched};
 pub use types::{
     Bound, BuildSide, JoinKind, SetOpKind, Share, WindowBound, WindowExclude, WindowFrame,
     WindowUnit,
@@ -97,7 +97,6 @@ pub type OperatorRef = u32;
 /// One pipeline of a plan, numbered from the root's outwards by [`Shape`].
 pub type PipelineRef = u32;
 
-pub use arena::InsertOperator;
 pub use crate::operators::{
     Aggregate, Consistent, CrossProduct, CteScan, DependentJoin, Distinct, Dummy, Explain,
     ExpressionRoot, ExpressionScope, Fetch, Filter, Get, Join, LateralFunction, Limit,
@@ -105,3 +104,4 @@ pub use crate::operators::{
     Project, RecursiveCte, SetOp, Sort, TableFetch, TableFunction, TableVisibility, TopN, Values,
     Window,
 };
+pub use arena::InsertOperator;

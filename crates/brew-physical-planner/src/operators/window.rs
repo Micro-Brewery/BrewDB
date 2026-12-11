@@ -64,7 +64,9 @@ impl PhysicalOperator for Window {
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let child = context.input(self.input)?;
         if self.output.width() != child.output().width() + self.windows.len as usize {
-            return Err(Error::internal("physical Window output width disagrees with input+windows"));
+            return Err(Error::internal(
+                "physical Window output width disagrees with input+windows",
+            ));
         }
         Ok(())
     }

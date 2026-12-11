@@ -3,9 +3,9 @@
 //! The binder handles PostgreSQL overloads and passes only the SQL keys. The selected function
 //! captures the explicit advisory scope, owner, database and timeout from the session view.
 
+use crate::plan::ExprRef;
 use brew_common::{Error, ErrorCode, LogicalType, Result, SqlState};
 use brew_parser::ast::{self, Ast, LiteralKind};
-use crate::plan::ExprRef;
 
 use crate::bind::binder::Binder;
 use crate::bind::scope::Scope;

@@ -4,8 +4,8 @@
 //! Every function here is strict, so the caller gives a null for a null argument and the
 //! functions see only values.
 
-use brew_common::{Error, Result, SqlState, Value};
 pub use crate::common::arithmetic::pg_overflow as overflow;
+use brew_common::{Error, Result, SqlState, Value};
 use brew_pgtypes::Numeric;
 
 /// The C functions of this module, sorted.

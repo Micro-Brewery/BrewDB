@@ -16,6 +16,9 @@
 
 use std::sync::OnceLock;
 
+use crate::bind::host::{parse_sql as parse_ast, parse_sql_with_case};
+use crate::plan as logical;
+use crate::plan::{Arm, CaseExpr, ColumnExpr, ConstantExpr, ExprRef, FunctionExpr, Plan, SortKey};
 use brew_catalog::{Catalog, Entry, QualifiedName, duplicate_check, same_name};
 use brew_common::bounds::End;
 use brew_common::{
@@ -34,9 +37,6 @@ use brew_parser::statement::{
     from_ast,
 };
 use brew_parser::{NONE, deparse};
-use crate::bind::host::{parse_sql as parse_ast, parse_sql_with_case};
-use crate::plan as logical;
-use crate::plan::{Arm, CaseExpr, ColumnExpr, ConstantExpr, ExprRef, FunctionExpr, Plan, SortKey};
 
 use crate::bind::binder::{Binder, missing_relation};
 use crate::bind::copy::CopyTo;
@@ -1048,17 +1048,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
             let plan = finish(binder, root)?;
             let (names, types): (Vec<_>, Vec<_>) =
                 scope.columns.into_iter().map(|column| (column.name, column.ty)).unzip();
-            crate::bind::copy::bind_copy_to(
-                ast,
-                copy,
-                req.catalog,
-                req.parameters,
-                req.session,
-                &names,
-                &types,
-                plan,
-            )
-            .map(Bound::CopyTo)
+            crate::bind::copy::bind_copy_to(ast, copy, req, &names, &types, plan).map(Bound::CopyTo)
         })());
     }
 
@@ -1075,18 +1065,21 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
     }
 
     fn visit_prepare(&mut self, _stmt: &PrepareStatement) {
-        self.result =
-            Some(Err(Error::not_implemented("PREPARE, EXECUTE and DEALLOCATE outside of a connection")));
+        self.result = Some(Err(Error::not_implemented(
+            "PREPARE, EXECUTE and DEALLOCATE outside of a connection",
+        )));
     }
 
     fn visit_execute(&mut self, _stmt: &ExecuteStatement) {
-        self.result =
-            Some(Err(Error::not_implemented("PREPARE, EXECUTE and DEALLOCATE outside of a connection")));
+        self.result = Some(Err(Error::not_implemented(
+            "PREPARE, EXECUTE and DEALLOCATE outside of a connection",
+        )));
     }
 
     fn visit_deallocate(&mut self, _stmt: &DeallocateStatement) {
-        self.result =
-            Some(Err(Error::not_implemented("PREPARE, EXECUTE and DEALLOCATE outside of a connection")));
+        self.result = Some(Err(Error::not_implemented(
+            "PREPARE, EXECUTE and DEALLOCATE outside of a connection",
+        )));
     }
 
     fn visit_extension(&mut self, stmt: &dyn SqlStatement) {
@@ -1111,7 +1104,8 @@ pub fn new_statement_dispatcher() -> ScopedStatementDispatcher<BindDispatchConte
 
 /// Returns the default process-wide (empty) statement extension registry.
 #[must_use]
-pub fn default_statement_dispatcher() -> &'static ScopedStatementDispatcher<BindDispatchContext, Bound> {
+pub fn default_statement_dispatcher()
+-> &'static ScopedStatementDispatcher<BindDispatchContext, Bound> {
     static DISPATCHER: OnceLock<ScopedStatementDispatcher<BindDispatchContext, Bound>> =
         OnceLock::new();
     DISPATCHER.get_or_init(new_statement_dispatcher)
@@ -1205,81 +1199,6 @@ fn bind_one_context(
     let stmts = from_ast(ast.clone());
     let mut req = BindRequest { catalog, parameters, session, outlined };
     bind_statement_with_visitor(stmts[0].as_ref(), &mut req, None)
-}
-
-#[cfg(test)]
-mod dispatch_tests {
-    use super::*;
-    use std::sync::Arc;
-    use brew_parser::statement::{ScopedStatementHandler, StatementKind, StatementProperties};
-
-    #[derive(Debug, Clone)]
-    struct CustomPingStatement {
-        db: Option<String>,
-    }
-
-    impl SqlStatement for CustomPingStatement {
-        fn kind(&self) -> StatementKind {
-            StatementKind::Custom("ping")
-        }
-
-        fn span(&self) -> Span {
-            Span::new(0, 4)
-        }
-
-        fn properties(&self) -> StatementProperties {
-            StatementProperties::session_control()
-        }
-
-        fn source_text(&self) -> &str {
-            "PING"
-        }
-
-        fn clone_statement(&self) -> Box<dyn SqlStatement> {
-            Box::new(self.clone())
-        }
-
-        fn deparse(&self) -> String {
-            "PING".to_string()
-        }
-    }
-
-    #[derive(Debug)]
-    struct CustomPingBinder;
-
-    impl ScopedStatementHandler<BindDispatchContext, Bound> for CustomPingBinder {
-        fn handle(&self, stmt: &dyn SqlStatement, _ctx: &mut BindRequest<'_>) -> Result<Bound> {
-            let ping = stmt
-                .downcast_ref::<CustomPingStatement>()
-                .ok_or_else(|| Error::internal("expected CustomPingStatement"))?;
-            Ok(Bound::Checkpoint(ping.db.clone()))
-        }
-    }
-
-    #[test]
-    fn custom_sql_statement_dispatches_without_modifying_ast_enum() {
-        let mut dispatcher = new_statement_dispatcher();
-        dispatcher.register::<CustomPingStatement>(Arc::new(CustomPingBinder));
-
-        let stmt = CustomPingStatement { db: Some("ext_db".to_string()) };
-        assert!(dispatcher.supports(&stmt));
-        assert!(!default_statement_dispatcher().supports(&stmt));
-
-        let catalog = Catalog::bare();
-        let params = Parameters::new();
-        let session = Session::new();
-        let bound = bind_sql_statement_with_dispatcher(
-            &stmt,
-            &catalog,
-            &params,
-            &session,
-            Default::default(),
-            false,
-            &dispatcher,
-        )
-        .expect("custom statement binds via extensible dispatcher");
-        assert!(matches!(bound, Bound::Checkpoint(Some(ref name)) if name == "ext_db"));
-    }
 }
 
 /// Parses and binds one statement, which is the whole front end in one call.
@@ -2274,8 +2193,11 @@ fn alter(
                         let null = binder.add_constant(Value::Null);
                         binder.cast_to(null, &ty)
                     } else {
-                        let value =
-                            binder.bind_expr(ast, column.default, &crate::bind::scope::Scope::empty())?;
+                        let value = binder.bind_expr(
+                            ast,
+                            column.default,
+                            &crate::bind::scope::Scope::empty(),
+                        )?;
                         binder.checked_cast_to(value, &ty, false)?
                     };
                     out.push((value, field.name.clone()));
@@ -2662,7 +2584,8 @@ fn table_rewrite(
         binder.bind_catalog_table(ast, name, name.table.clone(), ast::Slice::default())?;
     let mut out = Vec::with_capacity(scope.columns.len() + 1);
     for column in &scope.columns {
-        let expr = binder.plan_mut().add_expression(ColumnExpr::new(column.binding), column.ty.clone());
+        let expr =
+            binder.plan_mut().add_expression(ColumnExpr::new(column.binding), column.ty.clone());
         out.push((expr, column.name.clone()));
     }
     change(&mut binder, &scope, &mut out)?;
@@ -3117,8 +3040,9 @@ fn call(
     for argument in ast.target_list(args) {
         let mut binder = Binder::with_context(catalog, parameters, session);
         let bound = binder.bind_setting_value(ast, argument.expr)?;
-        let value =
-            if let Some(&ConstantExpr { value }) = binder.plan().expr_as::<ConstantExpr>(bound) {
+        let value = if let Some(&ConstantExpr { value }) =
+            binder.plan().expr_as::<ConstantExpr>(bound)
+        {
             binder.plan().value(value).clone()
         } else if let Some(value) = crate::bind::fold::value_with_lambdas(binder.plan(), bound)? {
             value
@@ -3349,8 +3273,7 @@ fn bucketed(
         return expr;
     }
     let unit = binder.plan_mut().add_value(Value::Varchar(width.to_string().to_lowercase()));
-    let unit =
-        binder.plan_mut().add_expression(ConstantExpr::new(unit), LogicalType::Varchar);
+    let unit = binder.plan_mut().add_expression(ConstantExpr::new(unit), LogicalType::Varchar);
     let args = binder.plan_mut().add_expr_list(&[unit, expr]);
     let name = binder.plan_mut().intern("date_trunc");
     let ty = fields[column as usize].ty.clone();
@@ -3559,8 +3482,9 @@ fn insert(
         let expr = match targets.iter().position(|&target| target == at).filter(|_| !ignored(at)) {
             Some(from) => {
                 let column = &scope.columns[from];
-                let expr =
-                    binder.plan_mut().add_expression(ColumnExpr::new(column.binding), column.ty.clone());
+                let expr = binder
+                    .plan_mut()
+                    .add_expression(ColumnExpr::new(column.binding), column.ty.clone());
                 let expr = binder.checked_cast_to(expr, &field.ty, false)?;
                 binder.stored(expr, target.declared_type(at))?
             }
@@ -3735,7 +3659,9 @@ fn regenerate(
             .iter()
             .find(|column| !column.hidden && same_name(&column.name, &field.name))
             .ok_or_else(|| Error::internal("a table column its own scan does not have"))?;
-        exprs.push(binder.plan_mut().add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
+        exprs.push(
+            binder.plan_mut().add_expression(ColumnExpr::new(column.binding), column.ty.clone()),
+        );
         names.push(binder.plan_mut().intern(&field.name));
     }
     let exprs = binder.plan_mut().add_expr_list(&exprs);
@@ -3756,8 +3682,7 @@ fn extra_value(ast: &Ast, source: ast::QueryRef, at: usize) -> Option<ast::ExprR
         }
         ast::QueryBody::Select(select) => {
             let targets = ast.target_list(ast.select(select).targets);
-            if targets.iter().any(|target| ast.is_expr::<ast::StarExpr>(target.expr))
-            {
+            if targets.iter().any(|target| ast.is_expr::<ast::StarExpr>(target.expr)) {
                 return None;
             }
             targets.get(at).map(|target| target.expr)
@@ -3773,9 +3698,7 @@ fn all_default(ast: &Ast, source: ast::QueryRef, from: usize) -> bool {
     }
     let ast::QueryBody::Values(rows) = ast.query(source).body else { return false };
     ast.rows(rows).iter().all(|&row| {
-        ast.expr_list(row)
-            .get(from)
-            .is_some_and(|&expr| ast.is_expr::<ast::DefaultExpr>(expr))
+        ast.expr_list(row).get(from).is_some_and(|&expr| ast.is_expr::<ast::DefaultExpr>(expr))
     })
 }
 
@@ -3898,8 +3821,9 @@ fn bind_conflict(
                     names.push(binder.plan_mut().intern(&column.name));
                     continue;
                 }
-                let expr =
-                    binder.plan_mut().add_expression(ColumnExpr::new(column.binding), column.ty.clone());
+                let expr = binder
+                    .plan_mut()
+                    .add_expression(ColumnExpr::new(column.binding), column.ty.clone());
                 exprs.push(binder.checked_cast_to(expr, &ty, false)?);
                 names.push(binder.plan_mut().intern(&column.name));
             }
@@ -4168,9 +4092,8 @@ fn change(
         let arms = binder.plan_mut().add_arms(&[Arm { when: hit, then }]);
         let null = binder.add_constant(Value::Null);
         let otherwise = Some(binder.checked_cast_to(null, &field.ty, false)?);
-        exprs.push(
-            binder.plan_mut().add_expression(CaseExpr { arms, otherwise }, field.ty.clone()),
-        );
+        exprs
+            .push(binder.plan_mut().add_expression(CaseExpr { arms, otherwise }, field.ty.clone()));
         let interned = binder.plan_mut().intern(&field.name);
         names.push(interned);
     }
@@ -4201,9 +4124,8 @@ fn change(
     let yes = binder.add_constant(Value::Boolean(true));
     let arms = binder.plan_mut().add_arms(&[Arm { when: hit, then: yes }]);
     let otherwise = Some(binder.add_constant(Value::Boolean(false)));
-    exprs.push(
-        binder.plan_mut().add_expression(CaseExpr { arms, otherwise }, LogicalType::Boolean),
-    );
+    exprs
+        .push(binder.plan_mut().add_expression(CaseExpr { arms, otherwise }, LogicalType::Boolean));
     let interned = binder.plan_mut().intern("changed");
     names.push(interned);
     let exprs = binder.plan_mut().add_expr_list(&exprs);
@@ -4261,5 +4183,80 @@ fn picked_first(binder: &mut Binder<'_>, root: crate::plan::NodeRef, width: usiz
         {
             *exprs = list;
         }
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    use brew_parser::statement::{ScopedStatementHandler, StatementKind, StatementProperties};
+    use std::sync::Arc;
+
+    #[derive(Debug, Clone)]
+    struct CustomPingStatement {
+        db: Option<String>,
+    }
+
+    impl SqlStatement for CustomPingStatement {
+        fn kind(&self) -> StatementKind {
+            StatementKind::Custom("ping")
+        }
+
+        fn span(&self) -> Span {
+            Span::new(0, 4)
+        }
+
+        fn properties(&self) -> StatementProperties {
+            StatementProperties::session_control()
+        }
+
+        fn source_text(&self) -> &str {
+            "PING"
+        }
+
+        fn clone_statement(&self) -> Box<dyn SqlStatement> {
+            Box::new(self.clone())
+        }
+
+        fn deparse(&self) -> String {
+            "PING".to_string()
+        }
+    }
+
+    #[derive(Debug)]
+    struct CustomPingBinder;
+
+    impl ScopedStatementHandler<BindDispatchContext, Bound> for CustomPingBinder {
+        fn handle(&self, stmt: &dyn SqlStatement, _ctx: &mut BindRequest<'_>) -> Result<Bound> {
+            let ping = stmt
+                .downcast_ref::<CustomPingStatement>()
+                .ok_or_else(|| Error::internal("expected CustomPingStatement"))?;
+            Ok(Bound::Checkpoint(ping.db.clone()))
+        }
+    }
+
+    #[test]
+    fn custom_sql_statement_dispatches_without_modifying_ast_enum() {
+        let mut dispatcher = new_statement_dispatcher();
+        dispatcher.register::<CustomPingStatement>(Arc::new(CustomPingBinder));
+
+        let stmt = CustomPingStatement { db: Some("ext_db".to_string()) };
+        assert!(dispatcher.supports(&stmt));
+        assert!(!default_statement_dispatcher().supports(&stmt));
+
+        let catalog = Catalog::bare();
+        let params = Parameters::new();
+        let session = Session::new();
+        let bound = bind_sql_statement_with_dispatcher(
+            &stmt,
+            &catalog,
+            &params,
+            &session,
+            Default::default(),
+            false,
+            &dispatcher,
+        )
+        .expect("custom statement binds via extensible dispatcher");
+        assert!(matches!(bound, Bound::Checkpoint(Some(ref name)) if name == "ext_db"));
     }
 }
