@@ -6,9 +6,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
-use brew_logical_planner::bind::{Bound, Parameters, Returns, Write, missing_relation};
 use brew_catalog::{Alteration, Catalog, DEFAULT_CATALOG, Entry, QualifiedName, View, same_name};
 use brew_common::{Cancel, Error, Field, LogicalType, Result, Session, SqlState, Value};
+use brew_logical_planner::bind::{Bound, Parameters, Returns, Write, missing_relation};
 use brew_parser::ast;
 use brew_parser::statement::{
     DeleteStatement, InsertStatement, SelectStatement, SqlStatement, StatementKind, TypeStatement,
@@ -23,6 +23,7 @@ use crate::state::DatabaseState;
 use crate::txn::Open;
 use crate::{foreign, upsert};
 
+use crate::database::*;
 use crate::execution::{
     Budget, Noted, Planning, Rows, Under, asked_for_mirrors, explain_codegen, is_explain, run,
 };
@@ -34,7 +35,6 @@ use crate::query::{
     kept, optimized, parse_client_statements, parse_statements, plain_parameters_for,
     single_statement, timed,
 };
-use crate::database::*;
 use crate::session::*;
 
 /// The value of an option such as `READ_ONLY`, which is true or false written any way a setting
@@ -572,7 +572,10 @@ impl Shared {
                 }
             } else {
                 let changed = answer.changes().unwrap_or(0);
-                brew_logical_planner::bind::Written { rows: vec![Vec::new(); changed], ..Default::default() }
+                brew_logical_planner::bind::Written {
+                    rows: vec![Vec::new(); changed],
+                    ..Default::default()
+                }
             };
             provided.write(cte, written);
         }
@@ -692,9 +695,8 @@ impl Shared {
                 drop(bound);
                 drop(state);
                 self.mirror(&wanted);
-                return self.execute_mirrored(
-                    stmts, sql, parameters, cancel, parse_ns, false, noted,
-                );
+                return self
+                    .execute_mirrored(stmts, sql, parameters, cancel, parse_ns, false, noted);
             }
         }
         if let (Some(kept), Bound::Query(plan)) = (kept, &mut bound)
@@ -759,8 +761,9 @@ impl Shared {
                 }
                 let budget = self.budget();
                 let planning = Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns };
-                let mut under = Under::new(budget, context.facts(), &seams, &session, Rows::ForACaller)
-                    .after(planning);
+                let mut under =
+                    Under::new(budget, context.facts(), &seams, &session, Rows::ForACaller)
+                        .after(planning);
                 if is_explain(&plan) {
                     under = under.with_optimizer(&context);
                 }
@@ -770,7 +773,14 @@ impl Shared {
                     plan.node(plan.root()).downcast_ref::<brew_logical_planner::Explain>()
                     && explain.codegen
                 {
-                    explain_codegen(&plan, explain.input, &state, cancel, &session, self.qc_options())?
+                    explain_codegen(
+                        &plan,
+                        explain.input,
+                        &state,
+                        cancel,
+                        &session,
+                        self.qc_options(),
+                    )?
                 } else if parameters.is_empty() {
                     self.answer(sql, &plan, &state, cancel, under)?
                 } else {
@@ -980,7 +990,8 @@ impl Shared {
                 if let Some(path) = self.instance.path.as_ref().filter(|_| writable) {
                     // The sink writes the file, so a checkpoint writing it on a thread lands first.
                     self.land_flight(&mut state)?;
-                    let fresh = create.source.is_some() && state.catalog.table(&create.name).is_err();
+                    let fresh =
+                        create.source.is_some() && state.catalog.table(&create.name).is_err();
                     let alone = fresh
                         && !path.exists()
                         && state
@@ -1124,9 +1135,12 @@ impl Shared {
                     return Ok(QueryResult::empty());
                 }
                 let counter = brew_common::sequence::Counter::register(&name.table, change.options);
-                state
-                    .catalog
-                    .create_sequence(name, counter, change.or_replace, change.if_not_exists)?;
+                state.catalog.create_sequence(
+                    name,
+                    counter,
+                    change.or_replace,
+                    change.if_not_exists,
+                )?;
                 Ok(QueryResult::empty())
             }
             Bound::Type(change) => {
@@ -1198,7 +1212,9 @@ impl Shared {
                         self.instance.triggered.store(true, Ordering::Release);
                         self.held(change.table.clone());
                     }
-                    None => state.catalog.drop_trigger(&change.table, &change.name, change.quiet)?,
+                    None => {
+                        state.catalog.drop_trigger(&change.table, &change.name, change.quiet)?
+                    }
                 }
                 Ok(QueryResult::empty())
             }
@@ -1740,7 +1756,11 @@ impl Shared {
         &self,
         sql: &str,
         state: &mut DatabaseState,
-        (cancel, seams, session): (&crate::query::Query<'_>, &brew_common::seam::Settings, &Session),
+        (cancel, seams, session): (
+            &crate::query::Query<'_>,
+            &brew_common::seam::Settings,
+            &Session,
+        ),
         name: &QualifiedName,
         checks: &mut brew_logical_planner::bind::Checks,
         rows: &[Chunk],
@@ -1776,7 +1796,11 @@ impl Shared {
         &self,
         sql: &str,
         state: &mut DatabaseState,
-        (cancel, seams, session): (&crate::query::Query<'_>, &brew_common::seam::Settings, &Session),
+        (cancel, seams, session): (
+            &crate::query::Query<'_>,
+            &brew_common::seam::Settings,
+            &Session,
+        ),
         name: &QualifiedName,
         (conflict, checks): (
             brew_logical_planner::bind::Conflict,
@@ -1908,7 +1932,10 @@ impl Shared {
 ///
 /// There is nothing to run. The body was bound by the binder to check that it can be, and what is
 /// kept is the text, so this is the two modifiers and a catalog call.
-pub(crate) fn create_view(create: brew_logical_planner::bind::CreateView, catalog: &mut Catalog) -> Result<()> {
+pub(crate) fn create_view(
+    create: brew_logical_planner::bind::CreateView,
+    catalog: &mut Catalog,
+) -> Result<()> {
     if create.if_not_exists && catalog.entry(&create.name).is_ok() {
         return Ok(());
     }

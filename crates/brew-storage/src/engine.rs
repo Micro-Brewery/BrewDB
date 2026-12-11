@@ -9,7 +9,6 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use brew_common::{Clustering, Field, Result, Value};
 use crate::datasource::{DataSource, ScanCapabilities, ScanRequest, TableStatistics};
 use crate::key_set::{KeySpec, Seen};
 use crate::memory::MemoryTable;
@@ -17,6 +16,7 @@ use crate::persisted::{Constraints, PersistedTable, StoredPart};
 use crate::points::{Point, Reach, Spot};
 use crate::rows::Rows;
 use crate::system_table::SystemTableProvider;
+use brew_common::{Clustering, Field, Result, Value};
 use brew_io::vfs::Location;
 use brew_vector::Chunk;
 
@@ -171,12 +171,9 @@ pub trait RowStorage: PointLookup + Debug + Send + Sync {
 
     /// Finds a column index by name, preferring an exact byte match over a case-insensitive match.
     fn column_index(&self, name: &str) -> Option<usize> {
-        self.columns()
-            .iter()
-            .position(|column| column.name == name)
-            .or_else(|| {
-                self.columns().iter().position(|column| column.name.eq_ignore_ascii_case(name))
-            })
+        self.columns().iter().position(|column| column.name == name).or_else(|| {
+            self.columns().iter().position(|column| column.name.eq_ignore_ascii_case(name))
+        })
     }
 
     /// Monotonic revision number stamped on mutations.

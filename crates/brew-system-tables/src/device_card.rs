@@ -25,9 +25,8 @@ use crate::text;
 ///
 /// Returns an error if `arg` is `None` or if measuring the device at `path` fails.
 pub(crate) fn device_card_arg(arg: Option<&str>) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
-    let path = arg.ok_or_else(|| {
-        Error::invalid_input("brew_device_card() needs the path of a directory")
-    })?;
+    let path = arg
+        .ok_or_else(|| Error::invalid_input("brew_device_card() needs the path of a directory"))?;
     device_card(path, None)
 }
 

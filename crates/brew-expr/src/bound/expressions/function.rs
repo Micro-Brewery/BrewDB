@@ -62,7 +62,9 @@ impl Expression for FunctionExpr {
     }
 
     fn propagates_null_values(&self, arena: &dyn ExprAccess) -> bool {
-        arena.function(self.name).is_some_and(|f| f.descriptor().null_behavior == NullBehavior::Strict)
+        arena
+            .function(self.name)
+            .is_some_and(|f| f.descriptor().null_behavior == NullBehavior::Strict)
     }
 
     fn is_foldable(&self, arena: &dyn ExprAccess) -> bool {

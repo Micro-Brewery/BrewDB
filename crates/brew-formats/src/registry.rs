@@ -238,8 +238,8 @@ impl LocalScanCursor for ParquetScanCursor {
             let Some(&morsel) = self.shared.morsels.get(idx) else {
                 return Ok(SourceStatus::Finished);
             };
-            let mut reader =
-                self.shared.readers[morsel.file_index].split(morsel.row_group..morsel.row_group + 1)?;
+            let mut reader = self.shared.readers[morsel.file_index]
+                .split(morsel.row_group..morsel.row_group + 1)?;
             reader.project(&self.shared.projection)?;
             self.current = Some(reader);
         }
@@ -328,9 +328,9 @@ impl TableFunction for ParquetTableFunction {
         bind_data: &Arc<dyn TableFunctionBindData>,
         request: &ScanRequest,
     ) -> Result<Arc<dyn DataSource>> {
-        let bound = bind_data
-            .downcast_ref::<ParquetBindData>()
-            .ok_or_else(|| Error::internal("read_parquet received mismatched TableFunctionBindData"))?;
+        let bound = bind_data.downcast_ref::<ParquetBindData>().ok_or_else(|| {
+            Error::internal("read_parquet received mismatched TableFunctionBindData")
+        })?;
         Ok(Arc::new(ParquetDataSource::open(&bound.paths, &bound.schema, request)?))
     }
 }
@@ -538,8 +538,8 @@ mod tests {
     use std::fs::File;
 
     use brew_common::LogicalType;
-    use brew_vector::compress::Codec;
     use brew_vector::Vector;
+    use brew_vector::compress::Codec;
 
     use super::*;
     use crate::parquet::Writer as ParquetWriter;
@@ -570,10 +570,8 @@ mod tests {
     fn parquet_table_function_round_trip() -> Result<()> {
         let path = temp_path("roundtrip.parquet");
 
-        let schema = vec![
-            Field::new("id", LogicalType::BigInt),
-            Field::new("name", LogicalType::Varchar),
-        ];
+        let schema =
+            vec![Field::new("id", LogicalType::BigInt), Field::new("name", LogicalType::Varchar)];
         let chunk = Chunk::new(vec![
             Vector::from_values(
                 LogicalType::BigInt,
@@ -596,7 +594,10 @@ mod tests {
         };
         let bound = ParquetTableFunction.bind(&args)?;
         assert_eq!(bound.schema().len(), 2);
-        assert_eq!(bound.statistics().and_then(|s| s.row_count()).and_then(|s| s.value().copied()), Some(3));
+        assert_eq!(
+            bound.statistics().and_then(|s| s.row_count()).and_then(|s| s.value().copied()),
+            Some(3)
+        );
 
         let req = ScanRequest { columns: vec![1, 0], limit: Some(2), ..ScanRequest::default() };
         let source = ParquetTableFunction.create_scan(&bound, &req)?;
@@ -652,10 +653,7 @@ mod tests {
                 notes.push(out.value_at(r, 0));
             }
         }
-        assert_eq!(
-            notes,
-            vec![Value::Varchar("hello;world".into()), Value::Varchar("ok".into())]
-        );
+        assert_eq!(notes, vec![Value::Varchar("hello;world".into()), Value::Varchar("ok".into())]);
 
         let _ = std::fs::remove_file(&path);
         Ok(())

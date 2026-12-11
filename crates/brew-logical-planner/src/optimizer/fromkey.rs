@@ -93,12 +93,12 @@
 //! this pass straight away so that it becomes the count above. The average it splits into a sum and
 //! a `count(e)` is why `count(e)` is answered here.
 
-use brew_common::{LogicalType, Result, Span, Value};
 use crate::plan as logical;
 use crate::plan::{
     AggregateExpr, Arm, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp,
     ConstantExpr, ExprRef, FunctionExpr, NodeRef, Plan, Slice,
 };
+use brew_common::{LogicalType, Result, Span, Value};
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::walk;
@@ -148,7 +148,8 @@ pub(crate) fn collapse(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     }
     let mut read = keys.clone();
     for &call in &calls {
-        let &AggregateExpr { name, args, distinct, filter } = plan.expr_as::<AggregateExpr>(call)?;
+        let &AggregateExpr { name, args, distinct, filter } =
+            plan.expr_as::<AggregateExpr>(call)?;
         if distinct || filter.is_some() || !ANSWERABLE.contains(&plan.string(name)) {
             return None;
         }
@@ -175,8 +176,7 @@ pub(crate) fn collapse(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     let key = plan.add_expression_at(ColumnExpr::new(source), ty.clone(), span);
     let groups = plan.add_expr_list(&[key]);
     let counted = plan.intern("count_star");
-    let weight =
-        AggregateExpr { name: counted, args: Slice::EMPTY, distinct: false, filter: None };
+    let weight = AggregateExpr { name: counted, args: Slice::EMPTY, distinct: false, filter: None };
     let weight = plan.add_expression_at(weight, LogicalType::BigInt, span);
     let aggregates = plan.add_expr_list(&[weight]);
     let counting = plan.add_node(logical::Aggregate { input, index: below, groups, aggregates });

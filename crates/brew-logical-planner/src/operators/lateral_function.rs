@@ -146,7 +146,10 @@ impl LogicalOperator for LateralFunction {
     fn rewrite_expressions(
         &mut self,
         plan: &mut crate::plan::Plan,
-        rewrite: &mut dyn FnMut(&mut crate::plan::Plan, crate::plan::ExprRef) -> crate::plan::ExprRef,
+        rewrite: &mut dyn FnMut(
+            &mut crate::plan::Plan,
+            crate::plan::ExprRef,
+        ) -> crate::plan::ExprRef,
     ) {
         self.args = crate::plan::expressions::list(plan, self.args, rewrite);
         self.settings = crate::plan::expressions::list(plan, self.settings, rewrite);

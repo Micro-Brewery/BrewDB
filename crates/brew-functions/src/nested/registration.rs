@@ -47,7 +47,10 @@ pub fn register_with(
         let name = format!("__brew_pgproc_{source}");
         registry.register_scalar_factory(
             &[&name],
-            Arc::new(crate::nested::pg_function::Definition { name: Arc::from(name.as_str()), source }),
+            Arc::new(crate::nested::pg_function::Definition {
+                name: Arc::from(name.as_str()),
+                source,
+            }),
         )?;
     }
     Ok(())

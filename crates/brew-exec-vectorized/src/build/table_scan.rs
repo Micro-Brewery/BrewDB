@@ -64,7 +64,11 @@ pub(super) fn try_prepare<'a>(
                 CaskScanCursor::with_projection(
                     building.plan,
                     table,
-                    crate::scan::source::ProjectedScan { index: scan.index, columns, schema: scan.output.clone() },
+                    crate::scan::source::ProjectedScan {
+                        index: scan.index,
+                        columns,
+                        schema: scan.output.clone(),
+                    },
                     filters,
                     building.seams,
                     building.session,

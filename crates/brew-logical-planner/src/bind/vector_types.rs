@@ -19,12 +19,12 @@
 //! unsigned case even though the function asks for one. This gives the 3, 5 and 7 the function
 //! means to give, which historical DuckDB report #44 describes.
 
-use brew_common::{Error, Field, LogicalType, Result, Value};
-use brew_parser::ast;
-use brew_parser::{Ast, NONE};
 use crate::bind::host::parse_sql_with_case;
 use crate::plan as logical;
 use crate::plan::{ColumnBinding, ColumnExpr, NodeRef};
+use brew_common::{Error, Field, LogicalType, Result, Value};
+use brew_parser::ast;
+use brew_parser::{Ast, NONE};
 
 use crate::bind::all_types::all_types_columns;
 use crate::bind::binder::Binder;

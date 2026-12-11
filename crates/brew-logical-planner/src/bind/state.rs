@@ -6,9 +6,9 @@
 //! settled here because their types come from the state's type: `finalize` answers whatever the
 //! aggregate answers, and `combine` only takes two states of the same call over the same types.
 
+use crate::plan::{ExprRef, FunctionExpr};
 use brew_common::{Error, LogicalType, Result, StateKey, Value};
 use brew_functions::{FunctionKind, kind_of, resolve};
-use crate::plan::{ExprRef, FunctionExpr};
 
 use crate::bind::binder::Binder;
 use crate::bind::fold;

@@ -5,12 +5,12 @@
 //! has a column for each field. The call is bound as it is in a select list, so it resolves the
 //! same way, and the relation is a projection over one row.
 
+use crate::plan as logical;
+use crate::plan::{ColumnBinding, ColumnExpr, NodeRef};
 use brew_common::{Error, Field, FromFunctions, LogicalType, Result, SqlState, Value};
 use brew_functions::TableFunction;
 use brew_functions::kernels::pgjson::JsonSet;
 use brew_parser::{Ast, NONE, ast};
-use crate::plan as logical;
-use crate::plan::{ColumnBinding, ColumnExpr, NodeRef};
 
 use crate::bind::binder::Binder;
 use crate::bind::ordinality::ORDINALITY;

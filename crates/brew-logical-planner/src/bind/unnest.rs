@@ -23,10 +23,10 @@
 //! all. `keep_parent_names := true` names a field inside a field by the path to it, `a.x`, and the
 //! fields of the struct the call was given by their own names.
 
-use brew_common::{Error, Field, LogicalType, Result, Value};
-use brew_parser::{Ast, ast};
 use crate::plan as logical;
 use crate::plan::{CastExpr, ColumnBinding, ColumnExpr, ExprRef, FunctionExpr, NodeRef};
+use brew_common::{Error, Field, LogicalType, Result, Value};
+use brew_parser::{Ast, ast};
 
 use crate::bind::binder::Binder;
 use crate::bind::fold;

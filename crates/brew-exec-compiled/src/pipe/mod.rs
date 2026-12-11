@@ -27,9 +27,9 @@
 
 use std::fmt;
 
+use crate::plan::{Aggregate, BuildSide, Column, Expr, JoinType, Key, Kind, Rel, Runs};
 use brew_common::Value;
 use brew_physical_planner::{NodeRef, TableReference};
-use crate::plan::{Aggregate, BuildSide, Column, Expr, JoinType, Key, Kind, Rel, Runs};
 
 pub use crate::ir::status::Status;
 pub use crate::rt::abi::StateHeader;

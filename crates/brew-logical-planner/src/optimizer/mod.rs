@@ -8,7 +8,6 @@
 //! difference on ClickBench, and the Parquet reader has been able to read a subset since M1 with
 //! nothing able to tell it which subset.
 
-
 use crate::plan as logical;
 pub mod bounds;
 pub mod cluster;
@@ -61,9 +60,9 @@ pub use walk::volatile;
 
 use std::time::Instant;
 
+use crate::plan::{JoinKind, NodeRef, Plan};
 use brew_common::rules::Rule;
 use brew_common::{Error, Result};
-use crate::plan::{JoinKind, NodeRef, Plan};
 
 use crate::optimizer::pass::{Context, Pass};
 

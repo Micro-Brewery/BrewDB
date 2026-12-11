@@ -95,7 +95,10 @@ impl LogicalOperator for Aggregate {
     fn rewrite_expressions(
         &mut self,
         plan: &mut crate::plan::Plan,
-        rewrite: &mut dyn FnMut(&mut crate::plan::Plan, crate::plan::ExprRef) -> crate::plan::ExprRef,
+        rewrite: &mut dyn FnMut(
+            &mut crate::plan::Plan,
+            crate::plan::ExprRef,
+        ) -> crate::plan::ExprRef,
     ) {
         self.groups = crate::plan::expressions::list(plan, self.groups, rewrite);
         self.aggregates = crate::plan::expressions::list(plan, self.aggregates, rewrite);

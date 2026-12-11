@@ -254,8 +254,7 @@ fn custom_non_cask_table_storage_runs_insert_select_filter_and_aggregate_e2e() {
         ]
     );
 
-    let backend = db
-        .with_table_storage(&name, |s| s.backend_name())
-        .expect("resolves custom TableStorage");
+    let backend =
+        db.with_table_storage(&name, |s| s.backend_name()).expect("resolves custom TableStorage");
     assert_eq!(backend, "external_custom");
 }

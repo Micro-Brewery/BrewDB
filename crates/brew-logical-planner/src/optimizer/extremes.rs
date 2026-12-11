@@ -52,13 +52,13 @@
 //! [`Stat`]: brew_common::Stat
 //! [`Zones::extreme`]: brew_common::bounds::Zones::extreme
 
-use brew_common::bounds::{Bound, End};
-use brew_common::stat::Use;
-use brew_common::{Field, LogicalType, Result, Value};
 use crate::plan as logical;
 use crate::plan::{
     AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, ConstantExpr, NodeRef, Plan,
 };
+use brew_common::bounds::{Bound, End};
+use brew_common::stat::Use;
+use brew_common::{Field, LogicalType, Result, Value};
 
 use crate::optimizer::fold::days_after;
 use crate::optimizer::pass::{Context, Pass, producer};
@@ -315,10 +315,10 @@ fn scanned(
 mod tests {
     use std::sync::Arc;
 
+    use crate::plan::Plan;
     use brew_common::Stat;
     use brew_common::bounds::{Bound, End, Spread, Test, Zones};
     use brew_common::stat::Provenance;
-    use crate::plan::Plan;
 
     use super::fold;
 

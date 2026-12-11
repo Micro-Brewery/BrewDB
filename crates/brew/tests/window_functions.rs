@@ -3,8 +3,8 @@ use brew::{Database, Value};
 
 #[test]
 fn a_partial_registry_keeps_builtin_windows_and_their_aggregate_neighbors() {
-    let parameters =
-        brew_logical_planner::bind::Parameters::new().with_functions(brew::functions::FunctionView::default());
+    let parameters = brew_logical_planner::bind::Parameters::new()
+        .with_functions(brew::functions::FunctionView::default());
     let ast = brew_parser_duckdb::parse_ast(
         "SELECT rank_dense() OVER (ORDER BY i), lag(i) OVER (ORDER BY i), sum(i) OVER () FROM range(4) t(i)",
     ).unwrap();

@@ -321,10 +321,7 @@ impl<Ctx, Out> StatementDispatcher<Ctx, Out> {
     pub fn dispatch(&self, stmt: &dyn SqlStatement, ctx: &mut Ctx) -> Result<Out> {
         let type_id = (stmt as &dyn Any).type_id();
         let handler = self.handlers.get(&type_id).ok_or_else(|| {
-            Error::not_implemented(format!(
-                "no statement handler registered for {:?}",
-                stmt.kind()
-            ))
+            Error::not_implemented(format!("no statement handler registered for {:?}", stmt.kind()))
         })?;
         handler.handle(stmt, ctx)
     }
@@ -355,9 +352,7 @@ pub struct ScopedStatementDispatcher<C: DispatchContext, Out> {
 
 impl<C: DispatchContext, Out> Debug for ScopedStatementDispatcher<C, Out> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ScopedStatementDispatcher")
-            .field("count", &self.handlers.len())
-            .finish()
+        f.debug_struct("ScopedStatementDispatcher").field("count", &self.handlers.len()).finish()
     }
 }
 
@@ -381,10 +376,7 @@ impl<C: DispatchContext, Out> ScopedStatementDispatcher<C, Out> {
     }
 
     /// Registers a handler for concrete statement type `T`.
-    pub fn register<T: SqlStatement>(
-        &mut self,
-        handler: Arc<dyn ScopedStatementHandler<C, Out>>,
-    ) {
+    pub fn register<T: SqlStatement>(&mut self, handler: Arc<dyn ScopedStatementHandler<C, Out>>) {
         self.handlers.insert(TypeId::of::<T>(), handler);
     }
 
@@ -407,10 +399,7 @@ impl<C: DispatchContext, Out> ScopedStatementDispatcher<C, Out> {
     pub fn dispatch(&self, stmt: &dyn SqlStatement, ctx: &mut C::Input<'_>) -> Result<Out> {
         let type_id = (stmt as &dyn Any).type_id();
         let handler = self.handlers.get(&type_id).ok_or_else(|| {
-            Error::not_implemented(format!(
-                "no statement handler registered for {:?}",
-                stmt.kind()
-            ))
+            Error::not_implemented(format!("no statement handler registered for {:?}", stmt.kind()))
         })?;
         handler.handle(stmt, ctx)
     }
@@ -1161,9 +1150,7 @@ pub fn from_arc_ast(ast: Arc<Ast>) -> Vec<Box<dyn SqlStatement>> {
             }
             Statement::Type(user_type) => Box::new(TypeStatement { ast: ast.clone(), user_type }),
             Statement::Trigger(trigger) => Box::new(TriggerStatement { ast: ast.clone(), trigger }),
-            Statement::Macro(macro_def) => {
-                Box::new(MacroStatement { ast: ast.clone(), macro_def })
-            }
+            Statement::Macro(macro_def) => Box::new(MacroStatement { ast: ast.clone(), macro_def }),
             Statement::Alter(alter) => Box::new(AlterStatement { ast: ast.clone(), alter }),
             Statement::Index(index) => Box::new(IndexStatement { ast: ast.clone(), index }),
             Statement::Insert(insert) => Box::new(InsertStatement { ast: ast.clone(), insert }),
@@ -1239,7 +1226,10 @@ mod tests {
 
     #[test]
     fn converts_ast_into_typed_sql_statements_with_properties() {
-        let mut ast = Ast { source: Arc::from("SELECT 1; CREATE TABLE t (a INT); SET threads = 4;"), ..Default::default() };
+        let mut ast = Ast {
+            source: Arc::from("SELECT 1; CREATE TABLE t (a INT); SET threads = 4;"),
+            ..Default::default()
+        };
         ast.statements.push(Statement::Query(0));
         ast.statements.push(Statement::CreateTable(0));
         ast.statements.push(Statement::Set(0));

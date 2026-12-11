@@ -16,9 +16,9 @@
 use std::path::Path;
 
 use brew_common::Result;
-use brew_vector::encoding::bitpack;
 use brew_storage::deletes::{PART_ROWS, PART_WORDS};
 use brew_storage::image::{ColumnImage, HotImage, PartImage, Values};
+use brew_vector::encoding::bitpack;
 
 use crate::{Reader, invalid, section};
 

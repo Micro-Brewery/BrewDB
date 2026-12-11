@@ -73,9 +73,9 @@
 #![forbid(unsafe_code)]
 
 mod context;
+mod id;
 mod policy;
 mod registry;
-mod id;
 mod settings;
 mod strategy;
 
@@ -83,10 +83,10 @@ mod strategy;
 mod tests;
 
 pub use context::Context;
+pub use id::SeamId;
 pub use policy::{ChoiceReason, Policy, PolicyMode};
 pub use registry::{
     Choice, Chosen, Registries, Registry, RegistryBuilder, RegistryView, StrategyRow,
 };
-pub use id::SeamId;
 pub use settings::{SEAM_PREFIX, Settings, seam_named};
 pub use strategy::{Determinism, Provenance, Strategy};

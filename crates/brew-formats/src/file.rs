@@ -1039,18 +1039,12 @@ impl FormatInspector for DefaultFormatInspector {
             .map_err(|error| Error::io(format!("Cannot open file \"{path}\": {error}")))?;
         let out = std::io::BufWriter::new(file);
         match options {
-            CopyFormatOptions::Csv(csv_options) => Ok(Box::new(crate::csv::Writer::new(
-                out,
-                fields,
-                csv_options.clone(),
-                time_zone,
-            )?)),
-            CopyFormatOptions::Json(json_options) => Ok(Box::new(crate::json::Writer::new(
-                out,
-                fields,
-                json_options,
-                time_zone,
-            )?)),
+            CopyFormatOptions::Csv(csv_options) => {
+                Ok(Box::new(crate::csv::Writer::new(out, fields, csv_options.clone(), time_zone)?))
+            }
+            CopyFormatOptions::Json(json_options) => {
+                Ok(Box::new(crate::json::Writer::new(out, fields, json_options, time_zone)?))
+            }
             CopyFormatOptions::Parquet(parquet_options) => Ok(Box::new(
                 crate::parquet::ParquetFormatWriter::new(out, fields, parquet_options)?,
             )),

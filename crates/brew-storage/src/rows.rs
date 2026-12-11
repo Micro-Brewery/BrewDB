@@ -1560,10 +1560,9 @@ impl Rows {
                     .ascending()
                     .into_iter()
                     .filter(|name| {
-                        !fields
-                            .iter()
-                            .enumerate()
-                            .any(|(at, field)| gone.touched(at) && field.name.eq_ignore_ascii_case(name))
+                        !fields.iter().enumerate().any(|(at, field)| {
+                            gone.touched(at) && field.name.eq_ignore_ascii_case(name)
+                        })
                     })
                     .collect()
             }
@@ -1600,6 +1599,3 @@ impl Rows {
         }
     }
 }
-
-
-

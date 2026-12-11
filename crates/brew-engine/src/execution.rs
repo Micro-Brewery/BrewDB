@@ -5,13 +5,13 @@ use std::cell::RefCell;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use brew_logical_planner::bind::Bound;
 use brew_catalog::{Catalog, QualifiedName};
-use brew_common::{LogicalType, Memory, Origin, Result, Session, Value};
 use brew_common::metrics::{Report, Span};
+use brew_common::{LogicalType, Memory, Origin, Result, Session, Value};
+use brew_logical_planner::bind::Bound;
+use brew_logical_planner::{AggregateExpr, ColumnExpr, NodeRef, Plan};
 use brew_parser::ast::{self, Ast};
 use brew_parser::statement::{SelectStatement, SqlStatement};
-use brew_logical_planner::{AggregateExpr, ColumnExpr, NodeRef, Plan};
 use brew_vector::{Chunk, Vector};
 
 use crate::result::QueryResult;
@@ -329,7 +329,8 @@ pub(crate) fn simple_cacheable(
             return false;
         }
         if let Some(&ast::ColumnExpr { name }) = expr.downcast_ref::<ast::ColumnExpr>() {
-            return name.len != 1 || !ast.name(name).any(brew_logical_planner::bind::is_session_word);
+            return name.len != 1
+                || !ast.name(name).any(brew_logical_planner::bind::is_session_word);
         }
         if let Some(&ast::LiteralExpr { kind: ast::LiteralKind::String, text }) =
             expr.downcast_ref::<ast::LiteralExpr>()

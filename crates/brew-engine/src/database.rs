@@ -118,7 +118,8 @@ impl Shared {
 pub(crate) struct DatabaseInstance {
     pub(crate) functions: Mutex<brew_expr::function::FunctionRegistry>,
     pub(crate) table_functions: brew_storage::table_function::TableFunctionRegistry,
-    pub(crate) replacement_scans: Mutex<Vec<Arc<dyn brew_storage::table_function::ReplacementScan>>>,
+    pub(crate) replacement_scans:
+        Mutex<Vec<Arc<dyn brew_storage::table_function::ReplacementScan>>>,
     /// Registered storage engine implementations, keyed by lowercase engine name.
     pub(crate) storage_engines: RwLock<HashMap<String, Arc<dyn StorageEngine>>>,
     /// What every statement reads, under a lock whose readers write no line another thread does,
@@ -174,7 +175,8 @@ pub(crate) struct DatabaseInstance {
     /// from a setting, so a `SET graph_links` between two statements has to be seen even when the
     /// catalog has not moved. The pair that is stored is the generation and the setting text the
     /// list was read at, and either one changing rereads it.
-    pub(crate) relationships: Mutex<(u64, String, Arc<Vec<brew_logical_planner::optimizer::link::Linked>>)>,
+    pub(crate) relationships:
+        Mutex<(u64, String, Arc<Vec<brew_logical_planner::optimizer::link::Linked>>)>,
     /// The Parquet files this database tried to mirror and could not, with the options they were
     /// read under, so that a file whose load fails pays for the failure once and not on every
     /// query. See [`crate::mirror`].
@@ -478,7 +480,8 @@ impl Database {
         }
         let path = PathBuf::from(path);
         let mut state = DatabaseState::new();
-        let pages = crate::persisted_store().new_page_cache(Some(page_budget(config.memory_limit())));
+        let pages =
+            crate::persisted_store().new_page_cache(Some(page_budget(config.memory_limit())));
         let writable = !config.read_only();
         let anchor = restore_catalog(&mut state, &path, &pages)?;
         let journal = recover_database(&mut state, &path, anchor.as_ref(), writable)?;
@@ -1020,8 +1023,7 @@ mod tests {
                 .expect("clock")
                 .as_nanos()
         ));
-        let database =
-            Database::open(path.to_str().expect("UTF-8 path")).expect("open database");
+        let database = Database::open(path.to_str().expect("UTF-8 path")).expect("open database");
         database.execute("CREATE TABLE t (id BIGINT, label VARCHAR)").unwrap();
         database.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')").unwrap();
 
@@ -1040,10 +1042,7 @@ mod tests {
         assert_eq!(tbl.schema().len(), 1);
         assert_eq!(tbl.schema()[0].name, "id");
         let m_name = QualifiedName::new("memory", "main", "m");
-        assert_eq!(
-            mem_db.with_table_storage(&m_name, |s| s.backend_name()).unwrap(),
-            "memory"
-        );
+        assert_eq!(mem_db.with_table_storage(&m_name, |s| s.backend_name()).unwrap(), "memory");
 
         // File-backed database exposes pure catalog metadata via CatalogManager and native storage
         // with exact aggregates and scan via Database::with_table_storage.
@@ -1062,9 +1061,8 @@ mod tests {
         let (backend, count_star, scan) = database
             .with_table_storage(&t_name, |storage| {
                 let backend = storage.backend_name();
-                let count_star = storage
-                    .exact_aggregate()
-                    .and_then(|a| a.evaluate(ExactAggregateOp::CountStar));
+                let count_star =
+                    storage.exact_aggregate().and_then(|a| a.evaluate(ExactAggregateOp::CountStar));
                 let scan = storage
                     .create_scan(&txn, &ScanRequest { columns: vec![0], ..ScanRequest::default() })
                     .unwrap();

@@ -92,7 +92,10 @@ impl LogicalOperator for Get {
     fn rewrite_expressions(
         &mut self,
         _plan: &mut crate::plan::Plan,
-        _rewrite: &mut dyn FnMut(&mut crate::plan::Plan, crate::plan::ExprRef) -> crate::plan::ExprRef,
+        _rewrite: &mut dyn FnMut(
+            &mut crate::plan::Plan,
+            crate::plan::ExprRef,
+        ) -> crate::plan::ExprRef,
     ) {
     }
     fn output_columns(
@@ -104,7 +107,9 @@ impl LogicalOperator for Get {
         plan.field_list(columns)
             .iter()
             .enumerate()
-            .map(|(position, field)| (crate::plan::schema::binding(index, position), field.ty.clone()))
+            .map(|(position, field)| {
+                (crate::plan::schema::binding(index, position), field.ty.clone())
+            })
             .collect()
     }
     fn seams(&self) -> &'static [brew_common::seam::SeamId] {

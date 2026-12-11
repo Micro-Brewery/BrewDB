@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 
 use brew_common::{LogicalType, Result, Value};
-use brew_storage::datasource::{ScanHints, ScanRequest, SourceStatus};
-use brew_storage::table_function::{TableFunctionArgs, TableFunctionRegistry};
 use brew_functions::{
     builtin_function_view, builtin_table_function_view, register_builtin_table_functions,
 };
+use brew_storage::datasource::{ScanHints, ScanRequest, SourceStatus};
+use brew_storage::table_function::{TableFunctionArgs, TableFunctionRegistry};
 use brew_vector::Chunk;
 
 fn collect_all(source: &dyn brew_storage::datasource::DataSource) -> Result<Vec<Vec<Value>>> {
@@ -63,7 +63,8 @@ fn range_and_generate_series_execute_through_table_function_contract() -> Result
         ]
     );
 
-    let limited = range_fn.create_scan(&bound, &ScanRequest { limit: Some(2), ..ScanRequest::default() })?;
+    let limited =
+        range_fn.create_scan(&bound, &ScanRequest { limit: Some(2), ..ScanRequest::default() })?;
     assert_eq!(
         collect_all(limited.as_ref())?,
         vec![vec![Value::BigInt(2)], vec![Value::BigInt(4)]]
@@ -97,11 +98,9 @@ fn range_and_generate_series_execute_through_table_function_contract() -> Result
 #[test]
 fn metadata_table_functions_stream_typed_chunks_with_projection_and_limit() -> Result<()> {
     let view = builtin_table_function_view();
-    for (name, expected_cols) in [
-        ("duckdb_keywords", 2usize),
-        ("duckdb_functions", 21usize),
-        ("duckdb_types", 17usize),
-    ] {
+    for (name, expected_cols) in
+        [("duckdb_keywords", 2usize), ("duckdb_functions", 21usize), ("duckdb_types", 17usize)]
+    {
         let tf = view.get(name).unwrap_or_else(|| panic!("{name} registered"));
         let bound = tf.bind(&TableFunctionArgs::default())?;
         assert_eq!(bound.schema().len(), expected_cols, "{name} column count");

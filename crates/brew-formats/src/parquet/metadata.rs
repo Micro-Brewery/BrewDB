@@ -24,8 +24,8 @@ use std::sync::Arc;
 
 use brew_common::bounds::End;
 use brew_common::{Error, Field, LogicalType, Result};
-use brew_vector::compress::Codec;
 use brew_io::File;
+use brew_vector::compress::Codec;
 
 use crate::parquet::thrift::{Kind, Reader};
 
@@ -1507,8 +1507,9 @@ mod tests {
         let metadata = read();
         assert_eq!(outline.schema, metadata.schema, "the same columns");
         assert_eq!(outline.rows, metadata.rows, "the same row count");
-        let reader = crate::parquet::Reader::open(fs.open(&fixture(), OpenMode::Read).expect("opens"))
-            .expect("reads the footer");
+        let reader =
+            crate::parquet::Reader::open(fs.open(&fixture(), OpenMode::Read).expect("opens"))
+                .expect("reads the footer");
         assert_eq!(outline.fields(), reader.fields(), "the same fields a reader names");
     }
 

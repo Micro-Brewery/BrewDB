@@ -13,12 +13,12 @@
 use brew_common::{Error, LogicalType, Result, Value, civil_from_days, days_from_civil};
 use brew_vector::{Data, Form, Vector};
 
+use crate::common::batch::{finish, over_valid};
 use crate::scalar::datetime::{
     self, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SECOND, Part,
     days_in_month, infinite_day, infinite_stamp, iso_year_of,
 };
 use crate::scalar::shape::nulls_of;
-use crate::common::batch::{finish, over_valid};
 
 const MICROS_PER_MILLI: i64 = 1_000;
 const MICROS_PER_WEEK: i64 = 7 * MICROS_PER_DAY;

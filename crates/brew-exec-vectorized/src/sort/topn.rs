@@ -116,16 +116,16 @@ use brew_functions::common::{
     Comparison, compare as compare_vectors, rank_at, rank_within, select_against_rank, selection,
 };
 
+use brew_logical_planner::{Plan, Slice, SortKey};
 use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
-use brew_logical_planner::{Plan, Slice, SortKey};
 use brew_vector::{Chunk, Selection, Vector};
 
-use crate::scan::buffer::Buffered;
 use crate::aggregate::cutoff::Cutoff;
-use crate::sort::rows;
+use crate::scan::buffer::Buffered;
 use crate::schema::Schema;
 use crate::sort::ordering::{Place, rank};
+use crate::sort::rows;
 use brew_physical_planner::{Prepared, Scratch};
 
 /// Above this bound, moving a sorted candidate array costs more than trimming in batches.

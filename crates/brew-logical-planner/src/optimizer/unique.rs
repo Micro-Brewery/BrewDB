@@ -57,12 +57,12 @@
 //! the place in the sequence where this first runs, so [`JoinedRowsAreGroups`] is the same rewrite
 //! run again after it.
 
-use brew_common::{Class, LogicalType, Result, Stat, Value};
 use crate::plan as logical;
 use crate::plan::{
     AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, JoinKind,
     NodeRef, Plan, Slice,
 };
+use brew_common::{Class, LogicalType, Result, Stat, Value};
 
 use crate::optimizer::columns;
 use crate::optimizer::estimate::{self, Facts, Key};
@@ -304,10 +304,10 @@ fn one_row(plan: &mut Plan, call: ExprRef) -> Option<ExprRef> {
 mod tests {
     use std::sync::Arc;
 
+    use crate::plan::Plan;
     use brew_common::Stat;
     use brew_common::bounds::{Bound, End, Spread, Test, Zones};
     use brew_common::stat::Provenance;
-    use crate::plan::Plan;
 
     use super::project_all;
     use crate::optimizer::estimate::Facts;

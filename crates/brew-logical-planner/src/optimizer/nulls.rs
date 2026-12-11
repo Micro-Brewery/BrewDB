@@ -57,12 +57,12 @@
 //! is a predicate this could answer and does not, because a `CASE` in a `WHERE` clause over an outer
 //! join is not a shape worth the arms until something measures it.
 
-use brew_common::Value;
 use crate::plan::{
     AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, CompareOp,
     ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr,
     JoinKind, LambdaExpr, LambdaParamExpr, Plan, Slice, WindowExpr,
 };
+use brew_common::Value;
 
 use crate::optimizer::tables::TableSet;
 
@@ -158,11 +158,8 @@ fn known(plan: &Plan, expr: ExprRef, nulled: &TableSet) -> Known {
             unreachable!("physical input slots cannot enter logical optimization");
         }
         fn visit_column(&mut self, expr: &ColumnExpr) {
-            self.result = if self.nulled.contains(expr.binding.table) {
-                Known::Null
-            } else {
-                Known::Unknown
-            };
+            self.result =
+                if self.nulled.contains(expr.binding.table) { Known::Null } else { Known::Unknown };
         }
         fn visit_constant(&mut self, expr: &ConstantExpr) {
             self.result = match self.plan.value(expr.value) {
@@ -200,8 +197,7 @@ fn known(plan: &Plan, expr: ExprRef, nulled: &TableSet) -> Known {
             };
         }
         fn visit_function(&mut self, expr: &FunctionExpr) {
-            self.result =
-                function(self.plan, self.plan.string(expr.name), expr.args, self.nulled);
+            self.result = function(self.plan, self.plan.string(expr.name), expr.args, self.nulled);
         }
         fn visit_aggregate(&mut self, _: &AggregateExpr) {}
         fn visit_window(&mut self, _: &WindowExpr) {}

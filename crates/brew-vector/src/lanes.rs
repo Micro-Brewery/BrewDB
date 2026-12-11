@@ -1504,16 +1504,14 @@ mod tests {
                 let mut got = [0_u64; 3];
                 let kept = in_bitmap_words(&bytes, width, &bitmap, shift, range, &mut got, true);
                 assert_eq!(got, expected, "fresh width={width} shift={shift}");
-                assert_eq!(
-                    kept,
-                    expected.iter().map(|w| w.count_ones() as usize).sum::<usize>()
-                );
+                assert_eq!(kept, expected.iter().map(|w| w.count_ones() as usize).sum::<usize>());
 
                 let masks = [u64::MAX, 0, 0x00FF_0F0F_5555_00AA];
                 let mut narrowed = masks;
                 let kept_n =
                     in_bitmap_words(&bytes, width, &bitmap, shift, range, &mut narrowed, false);
-                let exp_n = [expected[0] & masks[0], expected[1] & masks[1], expected[2] & masks[2]];
+                let exp_n =
+                    [expected[0] & masks[0], expected[1] & masks[1], expected[2] & masks[2]];
                 assert_eq!(narrowed, exp_n, "narrow width={width} shift={shift}");
                 assert_eq!(kept_n, exp_n.iter().map(|w| w.count_ones() as usize).sum::<usize>());
             }

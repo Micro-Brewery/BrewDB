@@ -260,16 +260,18 @@ impl<'a> Binder<'a> {
             let mut items = Vec::with_capacity(width);
             for (at, &expr) in ast.expr_list(*row).iter().enumerate() {
                 let column = defaults.as_ref().and_then(|defaults| defaults.get(at));
-                items.push(if ast.is_expr::<ast::DefaultExpr>(expr)
-                    && let Some((ty, default)) = column
-                {
-                    self.bind_default(default.as_deref(), ty)?
-                } else {
-                    match inputs.get(at).and_then(|&oid| self.read_literal(ast, expr, oid)) {
-                        Some(value) => value?,
-                        None => self.bind_expr(ast, expr, &empty)?,
-                    }
-                });
+                items.push(
+                    if ast.is_expr::<ast::DefaultExpr>(expr)
+                        && let Some((ty, default)) = column
+                    {
+                        self.bind_default(default.as_deref(), ty)?
+                    } else {
+                        match inputs.get(at).and_then(|&oid| self.read_literal(ast, expr, oid)) {
+                            Some(value) => value?,
+                            None => self.bind_expr(ast, expr, &empty)?,
+                        }
+                    },
+                );
             }
             bound.push(items);
             waiting.push(self.scalar_subqueries.split_off(before));

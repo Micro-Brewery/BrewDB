@@ -207,7 +207,9 @@ pub use resolve::{
     Call, Candidate, Failure, OperatorResolution, Resolution, is_polymorphic, resolve_call,
     resolve_function, resolve_operator,
 };
-pub use row::{OutputSettings, bpchar_out, encodable, pg_type, record_field_out, reg_out, text_value};
+pub use row::{
+    OutputSettings, bpchar_out, encodable, pg_type, record_field_out, reg_out, text_value,
+};
 pub use scalar::{
     ByteaOutput, NAME_MAX_BYTES, bool_in, bool_out, bytea_in, bytea_out, char_in, char_out,
     name_in, uuid_in, uuid_out,

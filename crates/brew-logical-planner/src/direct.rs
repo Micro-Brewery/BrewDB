@@ -810,7 +810,9 @@ fn limit_of(ast: &Ast, query: ast::Query) -> Option<Limit> {
     if let Some(&ast::LiteralExpr { kind: ast::LiteralKind::Number, text }) =
         ast.expr_as::<ast::LiteralExpr>(query.limit)
     {
-        return Some(Limit::Rows(ast.string(text).parse().ok().filter(|&rows| rows <= RANGE_ROWS)?));
+        return Some(Limit::Rows(
+            ast.string(text).parse().ok().filter(|&rows| rows <= RANGE_ROWS)?,
+        ));
     }
     if let Some(&ast::ParameterExpr { name }) = ast.expr_as::<ast::ParameterExpr>(query.limit) {
         let name = ast.string(name);
@@ -1159,7 +1161,9 @@ mod tests {
         let direct = ret.direct.as_ref().expect("direct insert with returning");
         let returning = direct.returning.as_ref().expect("returning lookup");
         assert_eq!(returning.picks.len(), 2);
-        assert!(matches!(&returning.picks[1], Pick::Column(c, Some(a)) if c == &["name"] && a == "label"));
+        assert!(
+            matches!(&returning.picks[1], Pick::Column(c, Some(a)) if c == &["name"] && a == "label")
+        );
 
         for sql in [
             "INSERT INTO t VALUES (?, ?, ?, ?) RETURNING id + 1",
@@ -1268,8 +1272,7 @@ mod tests {
 
     #[test]
     fn recognizes_point_update_and_delete() {
-        let short =
-            recognize("UPDATE t SET name = ?, n = n + ?, m = m - ?, x = NULL WHERE id = ?");
+        let short = recognize("UPDATE t SET name = ?, n = n + ?, m = m - ?, x = NULL WHERE id = ?");
         assert!(short.is_write());
         assert!(matches!(short.shape(), Some(Shape::Write(_))));
         let write = short.write.as_ref().expect("point update");
@@ -1326,8 +1329,12 @@ mod tests {
         let upsert = update.upsert.as_ref().expect("upsert do update");
         let Action::Update(changes) = &upsert.action else { panic!("expected update action") };
         assert_eq!(changes.len(), 2);
-        assert!(matches!(&changes[0], (col, Change::To(Source::Excluded(src))) if col == "name" && src == "name"));
-        assert!(matches!(&changes[1], (col, Change::Add(Source::Excluded(src), false)) if col == "n" && src == "n"));
+        assert!(
+            matches!(&changes[0], (col, Change::To(Source::Excluded(src))) if col == "name" && src == "name")
+        );
+        assert!(
+            matches!(&changes[1], (col, Change::Add(Source::Excluded(src), false)) if col == "n" && src == "n")
+        );
 
         for sql in [
             "INSERT INTO t VALUES (1, 'a'), (2, 'b') ON CONFLICT DO NOTHING",
@@ -1355,7 +1362,10 @@ mod tests {
         let pos = Given::Positional(&values);
         assert_eq!(pos.value(&Item::Null), Some(Value::Null));
         assert_eq!(pos.value(&Item::Value(Value::Boolean(true))), Some(Value::Boolean(true)));
-        assert_eq!(pos.value(&Item::Parameter("2".into(), Some(1))), Some(Value::Varchar("hi".into())));
+        assert_eq!(
+            pos.value(&Item::Parameter("2".into(), Some(1))),
+            Some(Value::Varchar("hi".into()))
+        );
         assert_eq!(pos.value(&Item::Parameter("3".into(), Some(2))), None);
 
         let named = Parameters::positional(values.clone());

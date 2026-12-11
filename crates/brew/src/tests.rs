@@ -6861,7 +6861,11 @@ fn every_name_the_binary_accepts_is_a_name_the_statement_accepts() {
         db.execute(&format!("SET disabled_optimizers = '{name}'")).expect(name);
         assert_eq!(db.setting("disabled_optimizers").unwrap(), name);
     }
-    assert_eq!(brew_logical_planner::optimizer::UPSTREAM.len(), 44, "the pinned binary lists forty four");
+    assert_eq!(
+        brew_logical_planner::optimizer::UPSTREAM.len(),
+        44,
+        "the pinned binary lists forty four"
+    );
     // The table remains DuckDB's list. A local pass may have a local name, but adding one must not
     // make an introspection query claim that DuckDB has it too.
     assert!(!brew_logical_planner::optimizer::UPSTREAM.contains(&"dependent_group_keys"));
@@ -6917,7 +6921,8 @@ fn a_relationship_is_declared_by_a_setting_and_read_back_from_one() {
          orders(o_custkey) -> customer(c_custkey)'",
     )
     .unwrap();
-    let declared = brew_storage_cask::graph_model::parse_links(&db.setting("graph_links").unwrap()).unwrap();
+    let declared =
+        brew_storage_cask::graph_model::parse_links(&db.setting("graph_links").unwrap()).unwrap();
     assert_eq!(declared.len(), 2);
     assert_eq!(declared[0].name(), "lineitem(l_orderkey) -> orders(o_orderkey)");
     assert_eq!(
@@ -6931,7 +6936,9 @@ fn a_relationship_is_declared_by_a_setting_and_read_back_from_one() {
     let error = db.execute("SET graph_links = 'lineitem(l_orderkey)'").unwrap_err();
     assert!(error.to_string().contains("child(column) -> parent(column)"), "{error}");
     assert_eq!(
-        brew_storage_cask::graph_model::parse_links(&db.setting("graph_links").unwrap()).unwrap().len(),
+        brew_storage_cask::graph_model::parse_links(&db.setting("graph_links").unwrap())
+            .unwrap()
+            .len(),
         2,
         "and the declaration that worked is still there"
     );
@@ -7629,7 +7636,10 @@ fn brew_strategies_takes_no_arguments() {
 }
 
 /// The operator of this kind, for a test that wants to look at one.
-fn operator<'a>(metrics: &'a brew_common::metrics::Document, kind: &str) -> &'a brew_common::metrics::Operator {
+fn operator<'a>(
+    metrics: &'a brew_common::metrics::Document,
+    kind: &str,
+) -> &'a brew_common::metrics::Operator {
     metrics
         .operators
         .iter()

@@ -1,7 +1,7 @@
 //! The logical `Explain` operator.
 
-use crate::operators::logical_operator::LogicalOperator;
 use crate::explain::{Format, Options, Serialize, xml_declared_type};
+use crate::operators::logical_operator::LogicalOperator;
 use crate::plan::{ColumnBinding, NodeRef};
 use brew_common::{Error, Field, LogicalType, Origin, Result};
 
@@ -179,7 +179,10 @@ impl LogicalOperator for Explain {
     fn rewrite_expressions(
         &mut self,
         _plan: &mut crate::plan::Plan,
-        _rewrite: &mut dyn FnMut(&mut crate::plan::Plan, crate::plan::ExprRef) -> crate::plan::ExprRef,
+        _rewrite: &mut dyn FnMut(
+            &mut crate::plan::Plan,
+            crate::plan::ExprRef,
+        ) -> crate::plan::ExprRef,
     ) {
     }
 

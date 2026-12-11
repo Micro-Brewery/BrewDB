@@ -40,14 +40,14 @@
 //! ranking the same on the half of the rank that matters. Sorting on cost alone would put the cheap
 //! conjunct in front, which is right on average and is not what the constant knows.
 
-use brew_common::rules::Rule;
-use brew_common::{LogicalType, PhysicalType, Result};
 use crate::plan as logical;
 use crate::plan::{
     AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, ConjunctionExpr,
     ConjunctionOp, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr, LambdaExpr,
     LambdaParamExpr, NodeRef, Plan, Slice, WindowExpr,
 };
+use brew_common::rules::Rule;
+use brew_common::{LogicalType, PhysicalType, Result};
 
 use crate::optimizer::estimate::{self, Facts};
 use crate::optimizer::pass::{Context, Pass, top_down};
@@ -280,9 +280,9 @@ fn touching(ty: &LogicalType) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use crate::plan::Plan;
     use brew_common::Provenance;
     use brew_common::rules::{Rule, Rules};
-    use crate::plan::Plan;
 
     use super::FilterOrder;
     use crate::optimizer::estimate::Facts;

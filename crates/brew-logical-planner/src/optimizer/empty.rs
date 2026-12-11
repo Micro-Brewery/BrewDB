@@ -40,9 +40,9 @@
 //! true constant is dropped as the pass puts the filter back together, and a filter with nothing
 //! left in it is not rebuilt, which is where the binary does it too.
 
-use brew_common::{Field, Result};
 use crate::plan as logical;
 use crate::plan::{Bound, ConstantExpr, ExprRef, NodeRef, Plan, Share, Slice};
+use brew_common::{Field, Result};
 
 use crate::optimizer::pass::{Context, Pass};
 

@@ -9,10 +9,10 @@ use std::sync::Arc;
 use brew_common::Stat;
 use brew_storage::datasource::TableStatistics;
 
+pub use crate::operators::logical_operator::{ExpressionRoot, ExpressionScope, LogicalOperator};
 pub use crate::optimizer::pass::{
     Context as OptimizeContext, OptimizerPipeline, Pass as OptimizerRule,
 };
-pub use crate::operators::logical_operator::{ExpressionRoot, ExpressionScope, LogicalOperator};
 
 /// Logical statistics and ordering properties attached to a relational node.
 #[derive(Debug, Clone, Default)]

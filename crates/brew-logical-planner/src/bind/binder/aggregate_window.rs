@@ -356,7 +356,12 @@ impl<'a> Binder<'a> {
     /// `int2` or an `int4` into an `int8` and a `float4` into a `float4`, where the pin sums them
     /// into a HUGEINT and a DOUBLE, and its `ntile` is an `int4` where the pin's is a BIGINT. Any
     /// other call is the column as it is.
-    pub(super) fn typed_as_postgres(&mut self, name: &str, types: &[LogicalType], column: ExprRef) -> ExprRef {
+    pub(super) fn typed_as_postgres(
+        &mut self,
+        name: &str,
+        types: &[LogicalType],
+        column: ExprRef,
+    ) -> ExprRef {
         if self.semantics.aggregate_types() != AggregateTypes::Postgres {
             return column;
         }
@@ -388,10 +393,8 @@ impl<'a> Binder<'a> {
     ) -> Result<ExprRef> {
         let name = self.aggregate_name(name, args, &ty)?;
         let args = self.plan.add_expr_list(args);
-        let call = self.plan.add_expression(
-            AggregateExpr { name, args, distinct, filter },
-            ty.clone(),
-        );
+        let call =
+            self.plan.add_expression(AggregateExpr { name, args, distinct, filter }, ty.clone());
         let existing = self.aggregation.as_ref().map(|held| held.aggregates.clone());
         let existing = existing.unwrap_or_default();
         let at = match existing.iter().position(|&held| self.same_expr(held, call)) {
@@ -872,8 +875,7 @@ impl<'a> Binder<'a> {
             let columns =
                 [("sum", summed.returns), ("count", LogicalType::BigInt)].map(|(name, ty)| {
                     let name = self.aggregate_name(name, &[argument], &ty)?;
-                    let window =
-                        WindowExpr { name, args, distinct, filter, ignore_nulls, order };
+                    let window = WindowExpr { name, args, distinct, filter, ignore_nulls, order };
                     let call = self.plan.add_expression(window, ty.clone());
                     let keys = (parts.partition.clone(), parts.order.clone(), parts.frame);
                     let at = self.window_run(ast, spec, keys, call);
@@ -1071,13 +1073,9 @@ impl<'a> Binder<'a> {
     /// value read from the aggregate instead of from the table underneath it, and `GROUP BY k + 1`
     /// carries the sum and not the column.
     pub(super) fn group_of(&self, read: ColumnBinding) -> Option<usize> {
-        self.aggregation.as_ref()?.groups.iter().position(
-            |group| {
-                self.plan
-                    .expr_as::<ColumnExpr>(*group)
-                    .is_some_and(|column| column.binding == read)
-            },
-        )
+        self.aggregation.as_ref()?.groups.iter().position(|group| {
+            self.plan.expr_as::<ColumnExpr>(*group).is_some_and(|column| column.binding == read)
+        })
     }
 
     /// The outer column a query still waiting under this grouping correlates to and the grouping
@@ -1256,10 +1254,10 @@ impl<'a> Binder<'a> {
                 self.result = (|| {
                     let left = self.binder.over_aggregate(expr.left, self.scope)?;
                     let right = self.binder.over_aggregate(expr.right, self.scope)?;
-                    Ok(self.binder.plan.add_expression(
-                        CompareExpr { op: expr.op, left, right },
-                        self.ty.clone(),
-                    ))
+                    Ok(self
+                        .binder
+                        .plan
+                        .add_expression(CompareExpr { op: expr.op, left, right }, self.ty.clone()))
                 })();
             }
             fn visit_conjunction(&mut self, expr: &ConjunctionExpr) {
@@ -1270,10 +1268,10 @@ impl<'a> Binder<'a> {
                         rewritten.push(self.binder.over_aggregate(child, self.scope)?);
                     }
                     let children = self.binder.plan.add_expr_list(&rewritten);
-                    Ok(self.binder.plan.add_expression(
-                        ConjunctionExpr { op: expr.op, children },
-                        self.ty.clone(),
-                    ))
+                    Ok(self
+                        .binder
+                        .plan
+                        .add_expression(ConjunctionExpr { op: expr.op, children }, self.ty.clone()))
                 })();
             }
             fn visit_function(&mut self, expr: &FunctionExpr) {
@@ -1284,10 +1282,10 @@ impl<'a> Binder<'a> {
                         rewritten.push(self.binder.over_aggregate(arg, self.scope)?);
                     }
                     let args = self.binder.plan.add_expr_list(&rewritten);
-                    Ok(self.binder.plan.add_expression(
-                        FunctionExpr { name: expr.name, args },
-                        self.ty.clone(),
-                    ))
+                    Ok(self
+                        .binder
+                        .plan
+                        .add_expression(FunctionExpr { name: expr.name, args }, self.ty.clone()))
                 })();
             }
             fn visit_case(&mut self, expr: &CaseExpr) {
@@ -1313,9 +1311,7 @@ impl<'a> Binder<'a> {
             fn visit_extension(&mut self, _expr: &dyn Expression) {
                 self.result = (|| {
                     let mut children = Vec::new();
-                    self.binder
-                        .plan
-                        .for_each_operand(self.expr, &mut |child| children.push(child));
+                    self.binder.plan.for_each_operand(self.expr, &mut |child| children.push(child));
                     let mut rewritten = Vec::with_capacity(children.len());
                     let mut changed = false;
                     for child in children {

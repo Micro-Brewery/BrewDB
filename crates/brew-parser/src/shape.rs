@@ -123,7 +123,12 @@ pub(crate) fn shape_case(ast: &Ast, case: CaseExpr) -> String {
         .iter()
         .map(|arm| format!("{} => {}", shape.expr(arm.when), shape.expr(arm.then)))
         .collect();
-    format!("case{{{}, [{}], else {}}}", shape.expr(case.operand), arms.join(", "), shape.expr(case.otherwise))
+    format!(
+        "case{{{}, [{}], else {}}}",
+        shape.expr(case.operand),
+        arms.join(", "),
+        shape.expr(case.otherwise)
+    )
 }
 
 struct Shape<'a> {
@@ -379,4 +384,3 @@ impl Shape<'_> {
         )
     }
 }
-

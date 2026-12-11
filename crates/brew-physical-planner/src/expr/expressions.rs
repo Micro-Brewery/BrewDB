@@ -118,7 +118,10 @@ impl InputBindings {
 
     /// Borrow the common expression representation with this operator's slot replacements.
     #[must_use]
-    pub fn expressions<'a, E: ExprAccess + ?Sized>(&'a self, source: &'a E) -> InputExpressions<'a, E> {
+    pub fn expressions<'a, E: ExprAccess + ?Sized>(
+        &'a self,
+        source: &'a E,
+    ) -> InputExpressions<'a, E> {
         InputExpressions { source, bindings: self }
     }
 }

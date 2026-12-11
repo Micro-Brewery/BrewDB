@@ -94,7 +94,11 @@ impl CaskTable {
     /// The first of `Self::fronted` whose first columns are `front` in any order, followed by
     /// `next` when there is one, with its place, its columns and whether it is unique.
     #[must_use]
-    pub fn front_of(&self, front: &[usize], next: Option<usize>) -> Option<(usize, &[usize], bool)> {
+    pub fn front_of(
+        &self,
+        front: &[usize],
+        next: Option<usize>,
+    ) -> Option<(usize, &[usize], bool)> {
         self.fronted().find(|&(_, held, _)| {
             let width = front.len() + usize::from(next.is_some());
             held.len() >= width

@@ -16,7 +16,6 @@
 //!
 //! What it does not do yet is every statement outside the implemented set. Each gap is an error naming what was written rather than a silently wrong plan, which is the rule the whole front end follows.
 
-
 mod advisory;
 mod all_types;
 mod binder;
@@ -69,9 +68,7 @@ pub use expr_dispatcher::{
     ExprBindContext, ExprBinderDispatcher, ExprBinderRule, default_expr_dispatcher,
     new_expr_dispatcher,
 };
-pub use host::{
-    BindContext, BindEnv, StatementBinder, default_dialect, default_format_inspector,
-};
+pub use host::{BindContext, BindEnv, StatementBinder, default_dialect, default_format_inspector};
 pub use kept::Kept;
 pub use macros::kept_macro;
 pub use parameters::{Capture, Caught, Described, Parameters, Placeholders, Written};

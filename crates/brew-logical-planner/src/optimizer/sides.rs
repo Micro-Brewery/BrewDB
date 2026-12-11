@@ -122,9 +122,9 @@
 //! So an outer join is back on the size rule with everything else. When no lookup answers it the
 //! nested loop runs and wants the larger side, which is what the size rule already says.
 
-use brew_common::PhysicalType;
 use crate::plan as logical;
 use crate::plan::{BuildSide, ColumnBinding, ColumnExpr, JoinKind, NodeRef, Plan};
+use brew_common::PhysicalType;
 
 use brew_common::Result;
 

@@ -63,9 +63,9 @@
 //! columns going away rather than one arriving, and for the same reason: an operator that reads its
 //! input by position or reads all of it sees a change of width as a change of answer.
 
+use crate::plan as logical;
 use brew_common::Result;
 use brew_common::rules::Rule;
-use crate::plan as logical;
 use std::collections::HashMap;
 
 use crate::plan::{
@@ -571,8 +571,8 @@ pub(crate) fn equated_pair(plan: &Plan, conditions: Slice) -> Option<[ColumnBind
 mod tests {
     use std::sync::Arc;
 
-    use brew_common::rules::{Rule, Rules};
     use crate::plan::{ColumnBinding, Plan};
+    use brew_common::rules::{Rule, Rules};
 
     use super::{JoinElimination, read_above};
     use crate::optimizer::link::Linked;

@@ -25,8 +25,8 @@ use brew_pipeline::Lease;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Vector};
 
 use crate::aggregate::group::largest;
-use crate::sort::key::{mix, spread};
 use crate::aggregate::pairs::{PARTITIONS, in_parallel};
+use crate::sort::key::{mix, spread};
 use crate::sort::signed::SignedBlock;
 
 /// How many records one split of a partition is sized to hold. See [`crate::aggregate::group`]'s

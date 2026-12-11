@@ -22,11 +22,6 @@ use crate::plan as logical;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use brew_common::stat::Stat;
-use brew_common::{LogicalType, Value};
-use brew_common::metrics::{Document, Operator};
-use brew_pgtypes::keywords::quote_identifier;
-use brew_pgtypes::{OutputSettings, oid, pg_type};
 use super::{
     ExplainColumns, ExplainFormatter, ExplainInput, ExplainOutput, Format, Options, Serialize,
 };
@@ -36,6 +31,11 @@ use crate::plan::{
     Expression, FunctionExpr, InputExpr, JoinKind, LambdaExpr, LambdaParamExpr, NodeRef, Plan,
     SetOpKind, Shape, SortKey, WindowBound, WindowExclude, WindowExpr, WindowFrame, WindowUnit,
 };
+use brew_common::metrics::{Document, Operator};
+use brew_common::stat::Stat;
+use brew_common::{LogicalType, Value};
+use brew_pgtypes::keywords::quote_identifier;
+use brew_pgtypes::{OutputSettings, oid, pg_type};
 
 use super::pg_deparse::{Deparse, Names, function_name};
 use super::pg_writer::{Writer, fixed};
@@ -191,8 +191,8 @@ impl Explain<'_> {
             bytea_output: brew_pgtypes::ByteaOutput::Hex,
             time_zone: &zone,
         };
-        let text = Explain { plan, facts, options, settings: &settings, table, planning_ns, run }
-            .render();
+        let text =
+            Explain { plan, facts, options, settings: &settings, table, planning_ns, run }.render();
         let declared = matches!(options.format, Format::Xml).then_some(xml_declared_type());
         (text, declared)
     }
@@ -239,7 +239,8 @@ impl Explain<'_> {
             if options.memory {
                 let used = (self.plan.node_count()
                     * size_of::<Box<dyn crate::plan::LogicalOperator>>()
-                    + self.plan.expr_count() * size_of::<Box<dyn Expression>>()) as u64;
+                    + self.plan.expr_count() * size_of::<Box<dyn Expression>>())
+                    as u64;
                 let allocated = used.div_ceil(8192).max(1) * 8192;
                 memory(&mut w, kilobytes(used), kilobytes(allocated));
             }

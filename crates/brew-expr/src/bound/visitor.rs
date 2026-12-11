@@ -229,7 +229,8 @@ mod tests {
     #[test]
     fn walk_expr_respects_order_skip_and_stop() {
         let mut arena = ExprArena::default();
-        let c0 = arena.add_expression(ColumnExpr::new(ColumnBinding::new(1, 0)), LogicalType::BigInt);
+        let c0 =
+            arena.add_expression(ColumnExpr::new(ColumnBinding::new(1, 0)), LogicalType::BigInt);
         let k1 = arena.add_constant(Value::BigInt(1));
         let cmp = arena.add_expression(
             CompareExpr { op: CompareOp::Equal, left: c0, right: k1 },
@@ -354,7 +355,10 @@ mod tests {
         assert_eq!(name, fn_tok);
         assert!(arena.function(name).is_some());
         let new_arg = arena.expr_list(args)[0];
-        assert_eq!(arena.expr_as::<ColumnExpr>(new_arg), Some(&ColumnExpr::new(ColumnBinding::new(7, 3))));
+        assert_eq!(
+            arena.expr_as::<ColumnExpr>(new_arg),
+            Some(&ColumnExpr::new(ColumnBinding::new(7, 3)))
+        );
         arena.validate()?;
         Ok(())
     }
@@ -363,21 +367,19 @@ mod tests {
     fn access_helpers_detect_columns_constants_and_volatility() {
         let mut arena = ExprArena::default();
         let k1 = arena.add_constant(Value::BigInt(1));
-        let c0 = arena.add_expression(ColumnExpr::new(ColumnBinding::new(1, 0)), LogicalType::BigInt);
-        let c1 = arena.add_expression(ColumnExpr::new(ColumnBinding::new(1, 1)), LogicalType::BigInt);
+        let c0 =
+            arena.add_expression(ColumnExpr::new(ColumnBinding::new(1, 0)), LogicalType::BigInt);
+        let c1 =
+            arena.add_expression(ColumnExpr::new(ColumnBinding::new(1, 1)), LogicalType::BigInt);
 
         let pure_fn = arena.bind_function(bound_fn("pure_f", Volatility::Immutable, false));
         let rand_fn = arena.bind_function(bound_fn("rand_f", Volatility::Volatile, false));
 
         let args_const = arena.add_expr_list(&[k1]);
-        let pure_const = arena.add_expression(
-            FunctionExpr { name: pure_fn, args: args_const },
-            LogicalType::BigInt,
-        );
-        let rand_const = arena.add_expression(
-            FunctionExpr { name: rand_fn, args: args_const },
-            LogicalType::BigInt,
-        );
+        let pure_const = arena
+            .add_expression(FunctionExpr { name: pure_fn, args: args_const }, LogicalType::BigInt);
+        let rand_const = arena
+            .add_expression(FunctionExpr { name: rand_fn, args: args_const }, LogicalType::BigInt);
 
         let cmp_cols = arena.add_expression(
             CompareExpr { op: CompareOp::Equal, left: c0, right: c1 },

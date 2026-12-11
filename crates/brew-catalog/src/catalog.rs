@@ -2067,7 +2067,10 @@ impl Catalog {
     }
 
     /// The tables in one database, which is what that database's file holds.
-    pub fn stored_tables_in<'s>(&'s self, database: &'s str) -> impl Iterator<Item = &'s TableMeta> {
+    pub fn stored_tables_in<'s>(
+        &'s self,
+        database: &'s str,
+    ) -> impl Iterator<Item = &'s TableMeta> {
         self.tables().filter(move |table| same_name(&table.name().catalog, database))
     }
 

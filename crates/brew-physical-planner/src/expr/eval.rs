@@ -30,9 +30,9 @@ use brew_logical_planner::{
 };
 use brew_vector::{Chunk, Vector};
 
-use crate::Schema;
 use super::prepared::{attempt, comparison, connective, narrow};
 use super::written::written;
+use crate::Schema;
 
 /// Evaluates one expression over a chunk, producing one vector as long as the chunk.
 ///

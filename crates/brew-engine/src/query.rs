@@ -7,24 +7,24 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
-use brew_logical_planner::bind::{Bound, Parameters};
+use brew_common::metrics::Span;
 use brew_common::stat::Provenance;
 use brew_common::{Error, LogicalType, Result, Rule, Session};
-use brew_common::metrics::Span;
-use brew_parser::statement::SqlStatement;
 use brew_logical_planner::Plan;
+use brew_logical_planner::bind::{Bound, Parameters};
+use brew_parser::statement::SqlStatement;
 
 use crate::result::QueryResult;
 use crate::settings::COMPILED_ENGINE;
 use crate::state::DatabaseState;
 
 use crate::command::{mentions_pivot, names_prepared, several, writes_in_with};
+use crate::database::*;
 use crate::execution::{
     Budget, Codegen, Noted, Planning, Rows, Under, aggregates_a_table, asked_for_mirrors, built,
     columns_read_twice, compile_plan, explain_codegen, finish, is_explain,
     is_native_summary_aggregate, run, run_compiled, simple_cacheable,
 };
-use crate::database::*;
 use crate::session::*;
 
 /// How many refusals the log keeps.
@@ -400,8 +400,9 @@ impl Shared {
                 }
                 let budget = self.budget();
                 let planning = Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns };
-                let mut under = Under::new(budget, context.facts(), &seams, &session, Rows::ForACaller)
-                    .after(planning);
+                let mut under =
+                    Under::new(budget, context.facts(), &seams, &session, Rows::ForACaller)
+                        .after(planning);
                 if is_explain(&plan) {
                     under = under.with_optimizer(&context);
                 }
@@ -411,7 +412,14 @@ impl Shared {
                     plan.node(plan.root()).downcast_ref::<brew_logical_planner::Explain>()
                     && explain.codegen
                 {
-                    explain_codegen(&plan, explain.input, &state, cancel, &session, self.qc_options())?
+                    explain_codegen(
+                        &plan,
+                        explain.input,
+                        &state,
+                        cancel,
+                        &session,
+                        self.qc_options(),
+                    )?
                 } else if parameters.is_empty() {
                     self.answer(sql, &plan, &state, cancel, under)?
                 } else {
@@ -713,7 +721,8 @@ pub(crate) fn optimized(
     plan: &mut Plan,
     context: &brew_logical_planner::optimizer::pass::Context,
 ) -> Result<(u64, u64)> {
-    let (rewrite_ns, optimize_ns) = timed(|| brew_logical_planner::optimizer::optimize_timed(plan, context))?;
+    let (rewrite_ns, optimize_ns) =
+        timed(|| brew_logical_planner::optimizer::optimize_timed(plan, context))?;
     Ok((optimize_ns, rewrite_ns))
 }
 
@@ -793,10 +802,7 @@ pub(crate) fn supply_parameters(
     )))
 }
 
-pub(crate) fn parse_statements(
-    session: &Session,
-    sql: &str,
-) -> Result<Vec<Box<dyn SqlStatement>>> {
+pub(crate) fn parse_statements(session: &Session, sql: &str) -> Result<Vec<Box<dyn SqlStatement>>> {
     crate::dialects::for_session(session)
         .parse_statements_with_case(
             sql,

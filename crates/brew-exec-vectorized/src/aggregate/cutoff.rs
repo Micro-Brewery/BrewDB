@@ -82,8 +82,8 @@ use brew_logical_planner::{
 use brew_storage::zone::Range;
 use brew_vector::{Chunk, Vector};
 
-use crate::schema::Schema;
 use crate::join::sideways;
+use crate::schema::Schema;
 use brew_physical_planner::Prepared;
 
 /// The cutoff one top N shares with the scan under it.
@@ -316,7 +316,8 @@ pub(crate) fn arm(cutoff: &Cutoff, plan: &Plan, input: NodeRef, keys: Slice) -> 
                         } else if through.is_none() {
                             let leaf = rising(plan, expr)?;
                             through = Some((expr, leaf));
-                            let &ColumnExpr { binding: inner } = plan.expr_as::<ColumnExpr>(leaf)?;
+                            let &ColumnExpr { binding: inner } =
+                                plan.expr_as::<ColumnExpr>(leaf)?;
                             inner
                         } else {
                             return None;

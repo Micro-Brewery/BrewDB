@@ -28,12 +28,8 @@ pub trait CloneExpression {
     /// Clones this expression behind a boxed trait object (`DuckDB::Copy`).
     fn clone_expression(&self) -> Box<dyn Expression>;
     /// Moves this boxed expression into `arena`'s concrete typed pool.
-    fn insert_owned(
-        self: Box<Self>,
-        arena: &mut ExprArena,
-        ty: LogicalType,
-        span: Span,
-    ) -> ExprRef;
+    fn insert_owned(self: Box<Self>, arena: &mut ExprArena, ty: LogicalType, span: Span)
+    -> ExprRef;
 }
 
 impl<T: Expression + Clone> CloneExpression for T {

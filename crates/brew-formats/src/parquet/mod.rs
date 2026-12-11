@@ -33,7 +33,6 @@
 //! byte arrays whose bytes are not text. See `docs/specs/engine/05-scan.md` sections 5.3 to 5.6 and the
 //! checklist on the sub-milestone issue.
 
-
 mod arena;
 mod assemble;
 mod bloom;
@@ -60,4 +59,6 @@ pub use metadata::{
 pub use page::{Body, DataV1, DataV2, Dictionary, Header};
 pub use prune::{Bound, Footer, Op, Test, skips, skips_with_nan};
 pub use reader::{Reader, read};
-pub use write::{ColumnStatistics, FieldId, Limits, ParquetFormatWriter, Writer, member_name, storage};
+pub use write::{
+    ColumnStatistics, FieldId, Limits, ParquetFormatWriter, Writer, member_name, storage,
+};

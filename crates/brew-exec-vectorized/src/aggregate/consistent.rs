@@ -90,19 +90,19 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use brew_storage::engine::TableStorage;
+use brew_common::metrics::{Counters, KeySets};
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Value};
+use brew_functions::aggregate::aggregate::Accumulator;
+use brew_logical_planner::Reducer;
 use brew_pipeline::GlobalSourceState;
 use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Morsel, Progress};
-use brew_functions::aggregate::aggregate::Accumulator;
-use brew_common::metrics::{Counters, KeySets};
-use brew_logical_planner::Reducer;
+use brew_storage::engine::TableStorage;
 use brew_vector::{Chunk, Selection, Vector};
 
-use crate::schema::Schema;
 use crate::join::sideways::{Found, Sideways};
 use crate::scan::source::Handout;
+use crate::schema::Schema;
 
 /// The keys below this go in the bitmap, and everything else in the hash set.
 ///

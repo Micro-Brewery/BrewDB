@@ -683,11 +683,7 @@ pub fn start_session(settings: &mut Settings, file: &[(String, String)]) {
 
 /// The change of the values of the files in a session after a reload: the parameters that left
 /// the files go back to their defaults, and the others take their new values.
-pub fn reload_session(
-    settings: &mut Settings,
-    old: &[(String, String)],
-    new: &[(String, String)],
-) {
+pub fn reload_session(settings: &mut Settings, old: &[(String, String)], new: &[(String, String)]) {
     let kept: HashSet<String> = new.iter().map(|(name, _)| key(name)).collect();
     let mut removed = HashSet::new();
     for (name, _) in old {

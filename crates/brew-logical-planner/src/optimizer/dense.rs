@@ -57,10 +57,10 @@
 //! It is not a key that is an expression. `GROUP BY c / 100` has a range that is a hundredth of
 //! `c`'s and reading through the expression to say so is a separate piece of work.
 
-use brew_common::rules::Rule;
-use brew_common::{PhysicalType, Result};
 use crate::plan as logical;
 use crate::plan::{AggregateExpr, ColumnExpr, Plan};
+use brew_common::rules::Rule;
+use brew_common::{PhysicalType, Result};
 
 use crate::optimizer::estimate::{self, DISTINCT, Facts};
 use crate::optimizer::extremes;
@@ -196,10 +196,10 @@ fn range(
 mod tests {
     use std::sync::Arc;
 
+    use crate::plan::Plan;
     use brew_common::Stat;
     use brew_common::bounds::{Bound, End, Spread, Test, Zones};
     use brew_common::stat::Provenance;
-    use crate::plan::Plan;
 
     use super::{AggregateDense, Rule, WIDEST};
     use crate::optimizer::estimate::Facts;

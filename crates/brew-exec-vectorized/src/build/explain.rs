@@ -103,12 +103,8 @@ pub(crate) fn build_static_explain<'a>(
         physical_plan: physical_plan.as_deref(),
     };
     let statistics = if explain_op.statistics { Statistics::Asked } else { Statistics::NotAsked };
-    let output = format_explain(
-        &input,
-        explain_op.postgres,
-        Seams::new(seams, registries()),
-        statistics,
-    );
+    let output =
+        format_explain(&input, explain_op.postgres, Seams::new(seams, registries()), statistics);
     let chunks = build_explain_chunks(&output)?;
     let schema = explain_op.output.clone();
     Ok((ExplainChunks::new(schema.clone(), chunks), schema))
@@ -201,9 +197,7 @@ impl ExplainAnalyzeSource {
         record_estimates(&self.inner, self.context.facts(), &mut document);
 
         let table_columns = |cat: &str, schema: &str, table: &str| {
-            self.table_columns
-                .get(&(cat.to_owned(), schema.to_owned(), table.to_owned()))
-                .cloned()
+            self.table_columns.get(&(cat.to_owned(), schema.to_owned(), table.to_owned())).cloned()
         };
         let run = ExplainRun {
             document: &document,
@@ -264,26 +258,22 @@ pub(crate) struct AnalyzeBuild<'a> {
 }
 
 /// Creates a paired `(ExplainAnalyzeSink, ExplainAnalyzeSource)` for `EXPLAIN ANALYZE`.
-pub(crate) fn build_analyze_pair(build: AnalyzeBuild<'_>) -> (ExplainAnalyzeSink, ExplainAnalyzeSource) {
+pub(crate) fn build_analyze_pair(
+    build: AnalyzeBuild<'_>,
+) -> (ExplainAnalyzeSink, ExplainAnalyzeSource) {
     let mut inner = build.plan.clone();
     inner.set_root(build.explain_op.logical_input);
 
     let (context, parse_ns, bind_ns, rewrite_ns, optimize_ns) = match build.metadata {
-        Some(meta) => (
-            meta.context.clone(),
-            meta.parse_ns,
-            meta.bind_ns,
-            meta.rewrite_ns,
-            meta.optimize_ns,
-        ),
+        Some(meta) => {
+            (meta.context.clone(), meta.parse_ns, meta.bind_ns, meta.rewrite_ns, meta.optimize_ns)
+        }
         None => (OptimizerContext::default(), 0, 0, 0, 0),
     };
 
     let output_bytes = Arc::new(AtomicU64::new(0));
-    let measure_bytes = build
-        .explain_op
-        .postgres
-        .is_some_and(|opts| opts.serialize != PostgresSerialize::None);
+    let measure_bytes =
+        build.explain_op.postgres.is_some_and(|opts| opts.serialize != PostgresSerialize::None);
     let sink = ExplainAnalyzeSink {
         measure_bytes,
         session: build.session.clone(),
@@ -435,7 +425,9 @@ fn zoned_inside(value: &Value) -> bool {
         Value::TimestampTz(_) | Value::TimestampTzNs(_) => true,
         Value::List { values, .. } => values.iter().any(zoned_inside),
         Value::Struct(fields) => fields.iter().any(|(_, v)| zoned_inside(v)),
-        Value::Map { entries, .. } => entries.iter().any(|(k, v)| zoned_inside(k) || zoned_inside(v)),
+        Value::Map { entries, .. } => {
+            entries.iter().any(|(k, v)| zoned_inside(k) || zoned_inside(v))
+        }
         Value::Variant(held) => zoned_inside(&brew_common::variant::unwrapped(held)),
         _ => false,
     }
@@ -443,7 +435,9 @@ fn zoned_inside(value: &Value) -> bool {
 
 fn written_inside(value: &Value, session: &Session) -> Value {
     match value {
-        Value::TimestampTz(_) | Value::TimestampTzNs(_) => Value::Varchar(value_text(value, session)),
+        Value::TimestampTz(_) | Value::TimestampTzNs(_) => {
+            Value::Varchar(value_text(value, session))
+        }
         Value::List { element, values } => Value::List {
             element: element.clone(),
             values: values.iter().map(|v| written_inside(v, session)).collect(),

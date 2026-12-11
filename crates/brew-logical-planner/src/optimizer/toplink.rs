@@ -49,10 +49,10 @@
 //! with a link read of every child row. It is governed by the same rule as join elimination,
 //! because the licence is the same certificate.
 
-use brew_common::Result;
-use brew_common::rules::Rule;
 use crate::plan as logical;
 use crate::plan::{ColumnExpr, JoinKind, NodeRef, Plan, SortKey};
+use brew_common::Result;
+use brew_common::rules::Rule;
 
 use crate::optimizer::eliminate::{equated_pair, indices, verified};
 use crate::optimizer::pass::{Context, Pass};
@@ -200,8 +200,8 @@ fn reads_only(plan: &Plan, keys: &[SortKey], side: NodeRef) -> bool {
 mod tests {
     use std::sync::Arc;
 
-    use brew_common::rules::{Rule, Rules};
     use crate::plan::Plan;
+    use brew_common::rules::{Rule, Rules};
 
     use super::TopNThroughLinks;
     use crate::optimizer::link::Linked;

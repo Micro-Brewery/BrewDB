@@ -14,8 +14,8 @@
 
 use std::cell::RefCell;
 
-use brew_common::{Error, LogicalType, Result, Value};
 use crate::regex::{Options, Regex};
+use brew_common::{Error, LogicalType, Result, Value};
 
 /// The answer to one of these functions, or `None` if `name` is not one of them.
 pub fn before_nulls(name: &str, args: &[Value]) -> Option<Result<Value>> {

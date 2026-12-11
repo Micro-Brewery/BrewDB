@@ -36,23 +36,23 @@ mod tier;
 
 use std::time::Instant;
 
-use brew_common::bounds::Bound;
-use brew_common::{Cancel, LogicalType, Result, Value};
-use brew_expr::ExprAccess;
-use brew_physical_planner::PhysicalPlan;
-use brew_pipeline::Progress;
 use crate::codegen::{Known, Out, Query};
 use crate::pipe::{Graph, Source, Stage};
 pub use crate::plan::Refusal;
 use crate::plan::{Key, Kind};
 pub use crate::rt::Ablate;
 use crate::rt::Rt;
+use brew_common::bounds::Bound;
+use brew_common::{Cancel, LogicalType, Result, Value};
+use brew_expr::ExprAccess;
+use brew_physical_planner::PhysicalPlan;
+use brew_pipeline::Progress;
 use brew_vector::Chunk;
 
-pub use brew_physical_planner::{ColumnStats, ScanDriver, ScanHandoff, TopCutoff};
 use crate::driver::feed::Feed;
 use crate::driver::tier::Tiers;
 pub use crate::driver::tier::{Options, Report, Switch, Switches, Tier, moved_up};
+pub use brew_physical_planner::{ColumnStats, ScanDriver, ScanHandoff, TopCutoff};
 
 /// A query the compiled engine has agreed to run.
 #[derive(Debug)]

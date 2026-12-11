@@ -238,9 +238,8 @@ fn copy_to(
             let written_cols = (0..names.len()).filter(|column| {
                 partitioned.write_columns || !partitioned.columns.contains(column)
             });
-            let (written_names, written_types): (Vec<_>, Vec<_>) = written_cols
-                .map(|column| (names[column].clone(), types[column].clone()))
-                .unzip();
+            let (written_names, written_types): (Vec<_>, Vec<_>) =
+                written_cols.map(|column| (names[column].clone(), types[column].clone())).unzip();
             for ((name, text), written) in copy.options.iter().zip(typed) {
                 if name == "field_ids" {
                     let word = text.as_ref().map(|text| Written {

@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
-use brew_common::{Error, Field, Provenance, Result, Stat, Value};
 use crate::datasource::{
     ColumnStatistics, DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints,
     ScanRequest, SourceStatus, TableStatistics,
 };
+use brew_common::{Error, Field, Provenance, Result, Stat, Value};
 use brew_io::vfs::Location;
 use brew_vector::{Chunk, Selection};
 
@@ -97,11 +97,7 @@ impl ExactAggregate for MemoryExactAggregate {
             }
             ExactAggregateOp::Sum(col) => {
                 let (sum, count) = guard.exact_sum(col).ok()??;
-                if count == 0 {
-                    Some(Value::Null)
-                } else {
-                    Some(Value::HugeInt(sum))
-                }
+                if count == 0 { Some(Value::Null) } else { Some(Value::HugeInt(sum)) }
             }
             ExactAggregateOp::CountDistinct(col) => {
                 let distinct = guard.distinct_values(col)?;
@@ -193,10 +189,8 @@ impl DataSource for MemoryDataSource {
     }
 
     fn prepare(&self, hints: &ScanHints) -> Result<MorselPlan> {
-        let guard = self
-            .table
-            .read()
-            .map_err(|_| Error::internal("memory table storage lock poisoned"))?;
+        let guard =
+            self.table.read().map_err(|_| Error::internal("memory table storage lock poisoned"))?;
         let rows = guard.len() as u64;
         let max_threads = hints.max_threads.max(1).min(self.chunk_count.max(1));
         Ok(MorselPlan {
@@ -467,10 +461,8 @@ mod tests {
             .expect("open");
 
         let txn = TxnContext::read_write(TxnId(1), 1);
-        let fields = vec![
-            Field::new("id", LogicalType::BigInt),
-            Field::new("label", LogicalType::Varchar),
-        ];
+        let fields =
+            vec![Field::new("id", LogicalType::BigInt), Field::new("label", LogicalType::Varchar)];
         let table = attached.create_table(&txn, "main", "items", &fields).expect("create");
         assert_eq!(table.backend_name(), "memory");
         assert_eq!(table.revision(), 0);
@@ -496,17 +488,17 @@ mod tests {
         assert_eq!(writer.append(&chunk).expect("append"), 3);
         writer.finish().expect("finish");
         assert_eq!(table.revision(), 1);
-        assert_eq!(
-            table.statistics().row_count(),
-            Some(Stat::exact(3, Provenance::RowCount))
-        );
+        assert_eq!(table.statistics().row_count(), Some(Stat::exact(3, Provenance::RowCount)));
 
         let exact = table.exact_aggregate().expect("exact aggregate");
         assert_eq!(exact.evaluate(ExactAggregateOp::CountStar), Some(Value::BigInt(3)));
         assert_eq!(exact.evaluate(ExactAggregateOp::Sum(0)), Some(Value::HugeInt(60)));
 
         let source = table
-            .create_scan(&txn, &ScanRequest { columns: vec![1], limit: Some(2), ..Default::default() })
+            .create_scan(
+                &txn,
+                &ScanRequest { columns: vec![1], limit: Some(2), ..Default::default() },
+            )
             .expect("scan");
         let plan = source.prepare(&ScanHints::default()).expect("prepare");
         assert_eq!(plan.estimated_rows, Some(3));

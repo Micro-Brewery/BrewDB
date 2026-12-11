@@ -231,12 +231,8 @@ mod tests {
             physical_plan: None,
         };
 
-        let brew = format_explain(
-            &input,
-            None,
-            Seams::new(&settings, &registries),
-            Statistics::NotAsked,
-        );
+        let brew =
+            format_explain(&input, None, Seams::new(&settings, &registries), Statistics::NotAsked);
         assert_eq!(brew.columns, ExplainColumns::KeyValue { key: "logical_plan" });
         assert!(brew.text.contains("Get memory.main.t"), "{}", brew.text);
 

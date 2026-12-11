@@ -156,11 +156,9 @@ fn a_null_behind_a_dictionary_code_is_found() {
     ])
     .expect("two columns of three rows");
     table.append(good).expect("no row points at the null");
-    let bad = Chunk::new(vec![
-        Vector::dictionary(vec![0, 1, 0], values).expect("three rows"),
-        phrase,
-    ])
-    .expect("two columns of three rows");
+    let bad =
+        Chunk::new(vec![Vector::dictionary(vec![0, 1, 0], values).expect("three rows"), phrase])
+            .expect("two columns of three rows");
     let error = table.append(bad).expect_err("a null in UserID through its code");
     assert_eq!(error.message(), "NOT NULL constraint failed: hits.UserID");
     assert_eq!(table.rows().len(), 3, "the bad chunk was kept anyway");
@@ -208,9 +206,7 @@ fn rows_taken_out_by_number_leave_the_reads_and_the_keys() {
             .set_guards(cols, vec![KeySpec { columns: vec![0], primary: true }], Vec::new())
             .expect("an empty table");
         let rows = |from: i64, to: i64| {
-            (from..to)
-                .map(|at| vec![key(at), Value::Varchar(format!("v{at}"))])
-                .collect::<Vec<_>>()
+            (from..to).map(|at| vec![key(at), Value::Varchar(format!("v{at}"))]).collect::<Vec<_>>()
         };
         let keyed = |model: &[i64]| model.iter().map(|&at| key(at)).collect::<Vec<_>>();
         table.append_rows(&rows(0, 5000)).expect("new keys");
@@ -281,9 +277,7 @@ fn rows_taken_out_leave_where_the_keys_are_built() {
             .set_guards(cols, vec![KeySpec { columns: vec![0], primary: true }], Vec::new())
             .expect("an empty table");
         let rows = |from: i64, to: i64| {
-            (from..to)
-                .map(|at| vec![key(at), Value::Varchar(format!("v{at}"))])
-                .collect::<Vec<_>>()
+            (from..to).map(|at| vec![key(at), Value::Varchar(format!("v{at}"))]).collect::<Vec<_>>()
         };
         let first = |table: &CaskTable, descending: bool| {
             let (reach, bound) =
@@ -363,9 +357,7 @@ fn a_copy_notes_the_keys_it_appends_apart_from_the_original() {
             .set_guards(cols, vec![KeySpec { columns: vec![0], primary: true }], Vec::new())
             .expect("an empty table");
         let rows = |from: i64, to: i64| {
-            (from..to)
-                .map(|at| vec![key(at), Value::Varchar(format!("v{at}"))])
-                .collect::<Vec<_>>()
+            (from..to).map(|at| vec![key(at), Value::Varchar(format!("v{at}"))]).collect::<Vec<_>>()
         };
         table.append_rows(&rows(0, 5000)).expect("new keys");
         assert!(finds(&table, key(10)));
@@ -508,8 +500,10 @@ fn row_storage_mut_clone_cow_and_store_factories_work_via_traits() {
     use crate::CaskStore;
 
     let store: &dyn PersistedDatabaseStore = &CaskStore::new();
-    let cols = vec![Field::new("id", LogicalType::BigInt), Field::new("name", LogicalType::Varchar)];
-    let mut table_arc = store.create_table("memory", "main", "items", cols.clone()).expect("create");
+    let cols =
+        vec![Field::new("id", LogicalType::BigInt), Field::new("name", LogicalType::Varchar)];
+    let mut table_arc =
+        store.create_table("memory", "main", "items", cols.clone()).expect("create");
 
     {
         let tbl = Arc::get_mut(&mut table_arc)

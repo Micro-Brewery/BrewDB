@@ -18,10 +18,10 @@
 
 use std::fmt::{self, Write};
 
-use brew_common::{Error, LogicalType, PhysicalType, Result, Value};
-use brew_functions::kernels::Recipe;
 use crate::plan::{Column, Expr, Kind};
 use crate::rt::text::{self, Heap};
+use brew_common::{Error, LogicalType, PhysicalType, Result, Value};
+use brew_functions::kernels::Recipe;
 use brew_vector::{Buffer, Data, StringColumn, Validity, Vector};
 
 /// One call site's function, with the per query work done.
@@ -97,7 +97,12 @@ impl Call {
             let refs: Vec<_> = args.iter().collect();
             function.evaluate(&refs, 1)?
         } else {
-            brew_functions::kernels::call_prepared(&self.recipe, &args, &self.returns, Some(&written))?
+            brew_functions::kernels::call_prepared(
+                &self.recipe,
+                &args,
+                &self.returns,
+                Some(&written),
+            )?
         };
         let (bytes, valid) = self.cell(answer)?;
         let at = self.args.len() * 2;

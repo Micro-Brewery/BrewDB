@@ -75,10 +75,8 @@ pub trait ProtocolHandler: Debug + Send + Sync {
     /// Returns an error if the protocol handler fails unrecoverably.
     fn handle_session(&self, shared: &Arc<Shared>, stream: Stream) -> Result<()> {
         let connection = connection_info(&stream);
-        let context = ProtocolContext {
-            backend: Arc::clone(shared) as Arc<dyn ServerBackend>,
-            connection,
-        };
+        let context =
+            ProtocolContext { backend: Arc::clone(shared) as Arc<dyn ServerBackend>, connection };
         self.handle_connection(Box::new(stream), context)
     }
 }
@@ -86,17 +84,13 @@ pub trait ProtocolHandler: Debug + Send + Sync {
 fn connection_info(stream: &Stream) -> ConnectionInfo {
     match stream {
         Stream::Tcp(sock) => ConnectionInfo {
-            peer_addr: sock
-                .peer_addr()
-                .map_or_else(|_| "tcp".to_owned(), |addr| addr.to_string()),
+            peer_addr: sock.peer_addr().map_or_else(|_| "tcp".to_owned(), |addr| addr.to_string()),
             is_tls: false,
             database: None,
         },
-        Stream::Unix(_) => ConnectionInfo {
-            peer_addr: "unix".to_owned(),
-            is_tls: false,
-            database: None,
-        },
+        Stream::Unix(_) => {
+            ConnectionInfo { peer_addr: "unix".to_owned(), is_tls: false, database: None }
+        }
         Stream::Tls(tls) => ConnectionInfo {
             peer_addr: tls
                 .sock
@@ -159,9 +153,7 @@ mod tests {
         let server = Server::start(config, Arc::clone(&handler) as Arc<dyn ProtocolHandler>)
             .expect("start server");
         let (server_end, mut client) = UnixStream::pair().expect("unix socket pair");
-        handler
-            .handle_session(server.shared(), Stream::Unix(server_end))
-            .expect("handle session");
+        handler.handle_session(server.shared(), Stream::Unix(server_end)).expect("handle session");
         let mut line = String::new();
         client.read_to_string(&mut line).expect("read reply");
         assert_eq!(line, "unix|postgres,template0,template1\n");

@@ -22,7 +22,9 @@ use brew_expr::{
     CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprAccess, ExprRef, Expression,
     FunctionExpr, InputExpr, LambdaExpr, LambdaParamExpr, Slice, WindowExpr,
 };
-use brew_physical_planner::{self as physical, Bound, JoinKind, NodeRef, PhysicalPlan, TableReference};
+use brew_physical_planner::{
+    self as physical, Bound, JoinKind, NodeRef, PhysicalPlan, TableReference,
+};
 
 /// Why the compiled engine will not run a query.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -443,9 +445,8 @@ pub const AGGREGATES: &[&str] = &["count_star", "count", "sum", "avg", "min", "m
 /// Lowers an optimized logical plan in unit tests by planning it through `brew_physical_planner`.
 #[cfg(test)]
 pub(crate) fn lower(plan: &brew_logical_planner::Plan) -> Result<Rel> {
-    let physical = brew_physical_planner::plan_physical(plan, plan.root()).map_err(|err| {
-        Refusal::new(plan.node(plan.root()).keyword(), err.message().to_owned())
-    })?;
+    let physical = brew_physical_planner::plan_physical(plan, plan.root())
+        .map_err(|err| Refusal::new(plan.node(plan.root()).keyword(), err.message().to_owned()))?;
     lower_physical(&physical, plan)
 }
 
@@ -574,9 +575,8 @@ impl Lower<'_> {
                 aggs.push(item);
             }
             let bindings = numbered(agg.index, columns.len());
-            let runs = agg
-                .clustered
-                .then_some(if agg.grouped { Runs::Grouped } else { Runs::Ascending });
+            let runs =
+                agg.clustered.then_some(if agg.grouped { Runs::Grouped } else { Runs::Ascending });
             let rel = Rel::Aggregate {
                 input: Box::new(input),
                 groups: gs,
@@ -592,7 +592,10 @@ impl Lower<'_> {
         } else if let Some(top) = node.downcast_ref::<physical::TopN>() {
             let (input, bindings) = self.node(top.input)?;
             let keys = self.keys(top.keys, &bindings)?;
-            Ok((Rel::TopN { input: Box::new(input), keys, count: top.count, offset: top.offset }, bindings))
+            Ok((
+                Rel::TopN { input: Box::new(input), keys, count: top.count, offset: top.offset },
+                bindings,
+            ))
         } else if let Some(limit) = node.downcast_ref::<physical::Limit>() {
             let count = match limit.count {
                 Bound::All => None,
@@ -771,17 +774,20 @@ impl Lower<'_> {
                 self.out = Some(Ok(Kind::Constant(self.view.value(node.value).clone())));
             }
             fn visit_cast(&mut self, node: &CastExpr) {
-                self.out = Some(
-                    self.lowerer.expr_in(self.view, node.input, self.bindings).map(|inner| {
+                self.out =
+                    Some(self.lowerer.expr_in(self.view, node.input, self.bindings).map(|inner| {
                         Kind::Cast { input: Box::new(inner), try_cast: node.try_cast }
-                    }),
-                );
+                    }));
             }
             fn visit_compare(&mut self, node: &CompareExpr) {
                 self.out = Some((|| {
                     Ok(Kind::Compare {
                         op: node.op,
-                        left: Box::new(self.lowerer.expr_in(self.view, node.left, self.bindings)?),
+                        left: Box::new(self.lowerer.expr_in(
+                            self.view,
+                            node.left,
+                            self.bindings,
+                        )?),
                         right: Box::new(self.lowerer.expr_in(
                             self.view,
                             node.right,

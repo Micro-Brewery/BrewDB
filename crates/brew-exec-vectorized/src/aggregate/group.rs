@@ -30,8 +30,6 @@ use brew_common::{
     Error, Field, LogicalType, Memory, PhysicalType, Reservation, Result, Session, Stage, Value,
     stage,
 };
-use brew_pipeline::Sink;
-use brew_pipeline::{Lease, Progress};
 use brew_functions::aggregate::{
     Accumulator, NOWHERE, PlaceSums, coded_run, finish_run, group_tally, holds_codes,
     settle_extremes, update_general, update_runs, update_shared_runs, update_shared_slots,
@@ -41,23 +39,25 @@ use brew_functions::common::is_true;
 use brew_logical_planner::{
     AggregateExpr, CastExpr, ColumnExpr, ConstantExpr, ExprRef, FunctionExpr, Plan, Slice,
 };
+use brew_pipeline::Sink;
+use brew_pipeline::{Lease, Progress};
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Validity, Vector};
 
-use crate::sort::blocks::{self, Blocks};
-use crate::scan::buffer::Buffered;
 use crate::aggregate::group_count;
 use crate::aggregate::group_distinct;
 use crate::aggregate::group_mixed;
 use crate::aggregate::group_ranged;
 use crate::aggregate::group_sum;
-use crate::sort::key::{BigIntSet, Key, RowSet, mix, spread};
 use crate::aggregate::pairs::{self, together};
+use crate::aggregate::table::{Origin, Probe, Table, Walk, held_at, slot_at};
+use crate::scan::buffer::Buffered;
+use crate::schema::Schema;
+use crate::sort::blocks::{self, Blocks};
+use crate::sort::key::{BigIntSet, Key, RowSet, mix, spread};
 use crate::sort::places::Places;
 use crate::sort::rows;
-use crate::schema::Schema;
 use crate::sort::signed::SignedBlock;
 use crate::sort::spill::{Reader, Spill};
-use crate::aggregate::table::{Origin, Probe, Table, Walk, held_at, slot_at};
 use brew_physical_planner::{Prepared, Scratch};
 
 /// One aggregate call, taken apart once when the operator is built.
@@ -3185,7 +3185,8 @@ impl<'a> Aggregate<'a> {
                     if place_sums.touched(coded_map)? {
                         for (row, &place) in coded_places[..*length].iter().enumerate() {
                             let place = place as usize;
-                            if place < combos && coded_map[place] == crate::aggregate::table::UNSEEN {
+                            if place < combos && coded_map[place] == crate::aggregate::table::UNSEEN
+                            {
                                 let slot = resolve(row)?;
                                 coded_map.set(place, held_at(slot));
                             }
@@ -3264,7 +3265,12 @@ impl<'a> Aggregate<'a> {
                     hashes.clear();
                     hashes.extend_from_slice(prehashed);
                 }
-                None => crate::aggregate::table::hash(keys, *length, hashes, crate::aggregate::table::Across::OneInput),
+                None => crate::aggregate::table::hash(
+                    keys,
+                    *length,
+                    hashes,
+                    crate::aggregate::table::Across::OneInput,
+                ),
             }
         }
         // A batch at a time, because a probe of a table larger than the cache is three dependent
@@ -4353,7 +4359,12 @@ impl<'a> Aggregate<'a> {
         into.settle()?;
         let rows = keys.first().map_or(0, Vector::len);
         let Building { table, states, counts, compact, seen, groups, hashes, .. } = into;
-        crate::aggregate::table::hash(keys, rows, hashes, crate::aggregate::table::Across::OneInput);
+        crate::aggregate::table::hash(
+            keys,
+            rows,
+            hashes,
+            crate::aggregate::table::Across::OneInput,
+        );
         // row at a time: same as the set above, and there are at most a limit's worth of them.
         for (row, &hash) in hashes.iter().enumerate().take(rows) {
             if let Probe::Vacant(bucket) = table.probe(hash, keys, row) {
@@ -4716,7 +4727,12 @@ impl<'a> Aggregate<'a> {
     /// column of the batch and it happens before any lock is taken by either caller.
     fn split(&self, rows: &Rows, spreading: &mut Spreading) -> Result<Vec<Option<Rows>>> {
         let Spreading { hashes, picks, keyed, spin, split_rows, runs, .. } = spreading;
-        crate::aggregate::table::hash(&rows.keys, rows.rows, hashes, crate::aggregate::table::Across::OneInput);
+        crate::aggregate::table::hash(
+            &rows.keys,
+            rows.rows,
+            hashes,
+            crate::aggregate::table::Across::OneInput,
+        );
         for pick in picks.iter_mut() {
             pick.clear();
         }
@@ -5134,7 +5150,8 @@ impl<'a> Aggregate<'a> {
                 && packed.width() <= 60
             {
                 let base = packed.base();
-                let max_code = if packed.width() == 0 { 0i128 } else { (1i128 << packed.width()) - 1 };
+                let max_code =
+                    if packed.width() == 0 { 0i128 } else { (1i128 << packed.width()) - 1 };
                 let max_val = base + max_code;
                 if base >= 0 && minimum > 0 {
                     let min_len = if max_val <= 0 {
@@ -5145,8 +5162,7 @@ impl<'a> Aggregate<'a> {
                     };
                     let mut kept = 0usize;
                     let mut kept_sums = Vec::new();
-                    let first_cand =
-                        starts.iter().zip(&ends).position(|(&s, &e)| e - s >= min_len);
+                    let first_cand = starts.iter().zip(&ends).position(|(&s, &e)| e - s >= min_len);
                     if let Some(first_group) = first_cand {
                         let last_group = starts
                             .iter()
@@ -7888,10 +7904,8 @@ impl Sink for Aggregate<'_> {
             let mut offset = 0;
             while offset < total_rows {
                 let len = (total_rows - offset).min(VECTOR_SIZE);
-                let cols = laid
-                    .iter()
-                    .map(|col| col.slice(offset, len))
-                    .collect::<Result<Vec<_>>>()?;
+                let cols =
+                    laid.iter().map(|col| col.slice(offset, len)).collect::<Result<Vec<_>>>()?;
                 coalesced.push(Chunk::with_rows(cols, len)?);
                 offset += len;
             }
@@ -9387,9 +9401,9 @@ mod tests {
     use std::sync::Arc;
 
     use brew_common::{Field, LogicalType, Memory, Value};
-    use brew_pipeline::Sink;
     use brew_functions::aggregate::{Accumulator, NOWHERE};
     use brew_logical_planner::{Plan, Slice};
+    use brew_pipeline::Sink;
     use brew_vector::{Chunk, Data, Selection, Vector};
 
     use super::{

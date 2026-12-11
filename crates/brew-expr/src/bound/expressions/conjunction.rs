@@ -6,7 +6,9 @@ use std::hash::{Hash, Hasher};
 use brew_common::{Error, LogicalType, Result};
 
 use super::super::expression::{hash_child, same_expr_lists, validate_backwards};
-use super::super::{BoundExprVisitor, ConjunctionOp, ExprAccess, ExprArena, ExprRef, Expression, Slice};
+use super::super::{
+    BoundExprVisitor, ConjunctionOp, ExprAccess, ExprArena, ExprRef, Expression, Slice,
+};
 
 /// Flat multi-way `AND` or `OR` over two or more boolean operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -33,9 +35,9 @@ impl Expression for ConjunctionExpr {
     }
 
     fn equals(&self, other: &dyn Expression, arena: &dyn ExprAccess) -> bool {
-        other
-            .downcast_ref::<Self>()
-            .is_some_and(|rhs| self.op == rhs.op && same_expr_lists(arena, self.children, rhs.children))
+        other.downcast_ref::<Self>().is_some_and(|rhs| {
+            self.op == rhs.op && same_expr_lists(arena, self.children, rhs.children)
+        })
     }
 
     fn hash_expr(&self, arena: &dyn ExprAccess) -> u64 {

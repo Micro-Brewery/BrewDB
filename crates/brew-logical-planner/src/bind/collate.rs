@@ -17,13 +17,13 @@
 use crate::plan as logical;
 use std::collections::HashMap;
 
-use brew_common::{Error, LogicalType, Result, Span, SqlState, Value};
-use brew_parser::{Ast, ast};
 use crate::plan::{
     AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr,
     ConjunctionExpr, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr, LambdaExpr,
     LambdaParamExpr, Plan, WindowExpr,
 };
+use brew_common::{Error, LogicalType, Result, Span, SqlState, Value};
+use brew_parser::{Ast, ast};
 
 use crate::bind::binder::Binder;
 use crate::bind::expr::{postgres_oid, written_oid};

@@ -68,11 +68,11 @@
 //! It runs after the build sides are chosen, because which scans the runtime filters reach depends
 //! on them.
 
-use brew_common::Result;
 use crate::plan as logical;
 use crate::plan::{
     BuildSide, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, JoinKind, NodeRef, Plan,
 };
+use brew_common::Result;
 
 use crate::optimizer::estimate::{self, Facts};
 use crate::optimizer::keys::{copied, copyable, descent, renamed, scans};
@@ -653,13 +653,14 @@ mod tests {
         let mut full = Plan::parse(text).expect("complete optimizer input");
         let mut context = crate::optimizer::pass::Context::new();
         context.measure(std::sync::Arc::new(counts));
-        crate::optimizer::optimize_with(&mut full, &context).expect("the complete pass sequence settles");
+        crate::optimizer::optimize_with(&mut full, &context)
+            .expect("the complete pass sequence settles");
     }
 
     #[test]
     fn a_candidate_subtree_with_an_unrelated_reader_is_left_alone() {
-        use brew_common::LogicalType;
         use crate::plan::{ColumnBinding, ColumnExpr};
+        use brew_common::LogicalType;
         for shared_projection in [false, true] {
             let mut plan = Plan::parse(scalar_candidates()).expect("candidate plan");
             let shared = (0..plan.node_count() as u32)

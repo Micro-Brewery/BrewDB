@@ -58,54 +58,54 @@ use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
-use brew_storage::engine::TableStorage;
-use brew_storage::{CodedRows, Parent, Rows, SystemTableContext};
+use brew_common::bounds::{Bound, Op};
+use brew_common::metrics::{Counters, Driver, Report};
+use brew_common::seam::Settings;
 use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result, Rule, Session, Value};
-use brew_pipeline::{BufferId, PipelineId};
-use brew_pipeline::{GlobalOperatorState, GlobalSinkState, GlobalSourceState};
-use brew_pipeline::{Pipeline, Watched, root, root_in_order};
 use brew_functions::TableFunction;
 use brew_functions::aggregate::Accumulator;
-use brew_common::metrics::{Counters, Driver, Report};
-use brew_common::bounds::{Bound, Op};
 use brew_logical_planner::{
     AggregateExpr, BuildSide, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp,
     ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, FunctionExpr, JoinKind, NodeRef,
     PipelineRef, Plan, ROOT, Shape, Slice, seams_of,
 };
-use brew_common::seam::Settings;
+use brew_pipeline::{BufferId, PipelineId};
+use brew_pipeline::{GlobalOperatorState, GlobalSinkState, GlobalSourceState};
+use brew_pipeline::{Pipeline, Watched, root, root_in_order};
+use brew_storage::engine::TableStorage;
+use brew_storage::{CodedRows, Parent, Rows, SystemTableContext};
 use brew_vector::{Chunk, Data, NO_ROW, VECTOR_SIZE, Vector};
 
-use crate::scan::buffer::Buffered;
 use crate::aggregate::consistent::{Answer, Collect, Reduction};
-use crate::scan::contents::{bloom_probe, contents, parquet_tables};
 use crate::aggregate::cutoff::{self, Cutoff};
-use crate::scan::fetch::{Fetch, TableFetch};
-use crate::join::gather::{Gather, Keep};
 use crate::aggregate::group::{Aggregate, Distinct};
+use crate::join::gather::{Gather, Keep};
 use crate::join::hash_join::{Broadcast, CrossProduct, Gathered, Join, Marking, Padding, Probe};
-use crate::scan::jsonwalk::LateralJson;
-use crate::sort::key::{Digest, Key, RowMap};
 use crate::join::lateral::LateralSeries;
 use crate::join::linkjoin::{LinkJoin, Resolve, Tested};
-use crate::sort::percent::{LimitPercent, Portion};
-use crate::query::Query;
 use crate::join::recursive::{Fixpoint, Fold};
-use crate::register::registries;
-use crate::schema::Schema;
-use crate::scan::setop::SetOp;
 use crate::join::siblings::{Children, Siblings, Walk};
 use crate::join::sideways::{self, Exact, Keyed, Sideways, Stored};
-use crate::sort::ordering::Sort;
+use crate::query::Query;
+use crate::register::registries;
+use crate::scan::buffer::Buffered;
+use crate::scan::contents::{bloom_probe, contents, parquet_tables};
+use crate::scan::fetch::{Fetch, TableFetch};
+use crate::scan::jsonwalk::LateralJson;
+use crate::scan::setop::SetOp;
 use crate::scan::source::{
     CaskScanCursor, DataSourceScanCursor, Dummy, FileScan, Filters, Frequencies,
     ProjectionDistinct, Pushdown, Series, Summary, Values,
 };
 use crate::scan::stream::{Edge, Limit};
 use crate::scan::system::Metadata;
-use crate::sort::topn::TopN;
 use crate::scan::unnest::LateralUnnest;
 use crate::scan::window::{Window, Written};
+use crate::schema::Schema;
+use crate::sort::key::{Digest, Key, RowMap};
+use crate::sort::ordering::Sort;
+use crate::sort::percent::{LimitPercent, Portion};
+use crate::sort::topn::TopN;
 use brew_physical_planner::{Prepared, Scratch};
 
 /// Builds the pipelines for a plan's root, for a query nothing will stop.
@@ -447,7 +447,11 @@ impl<'a> Handoff<'a> {
 /// # Errors
 ///
 /// When the table fails to say what it knows.
-pub fn summarized(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef) -> Result<Option<Vec<Value>>> {
+pub fn summarized(
+    plan: &Plan,
+    catalog: &dyn TableResolver<'_>,
+    node: NodeRef,
+) -> Result<Option<Vec<Value>>> {
     let Some(logical::Aggregate { input, groups, aggregates, .. }) =
         (plan.node(node)).downcast_ref::<logical::Aggregate>().copied()
     else {
@@ -750,7 +754,8 @@ fn count_top_aggregate(plan: &Plan, input: NodeRef, keys: Slice) -> Option<(Node
     }
     let call = (output.column as usize).checked_sub(plan.expr_list(groups).len())?;
     let aggregate_call = *plan.expr_list(aggregates).get(call)?;
-    let &AggregateExpr { name, args, distinct, filter } = plan.expr_as::<AggregateExpr>(aggregate_call)?;
+    let &AggregateExpr { name, args, distinct, filter } =
+        plan.expr_as::<AggregateExpr>(aggregate_call)?;
     let count_star = plan.string(name) == "count_star"
         && plan.expr_list(args).is_empty()
         && !distinct
@@ -782,7 +787,8 @@ fn count_having_aggregate(
     }
     let call = (column.column as usize).checked_sub(plan.expr_list(groups).len())?;
     let aggregate = *plan.expr_list(aggregates).get(call)?;
-    let &AggregateExpr { name, args, distinct, filter } = plan.expr_as::<AggregateExpr>(aggregate)?;
+    let &AggregateExpr { name, args, distinct, filter } =
+        plan.expr_as::<AggregateExpr>(aggregate)?;
     if plan.string(name) != "count_star"
         || !plan.expr_list(args).is_empty()
         || distinct
@@ -972,7 +978,8 @@ fn native_host_groups(
     let Some(field) = plan.field_list(columns).get(binding.column as usize) else {
         return Ok(None);
     };
-    let table = catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
+    let table =
+        catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
     let Some(column) = table.column_index(&field.name) else { return Ok(None) };
     let Some(table_rows) = crate::cask_rows(table) else { return Ok(None) };
     let Some(entries) = table_rows.host_groups(column, minimum)? else { return Ok(None) };
@@ -1100,7 +1107,8 @@ fn native_pair_frequencies(
     let fields = plan.field_list(columns);
     let Some(first_field) = fields.get(first.column as usize) else { return Ok(None) };
     let Some(second_field) = fields.get(second.column as usize) else { return Ok(None) };
-    let table = catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
+    let table =
+        catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
     let Some(first_column) = table.column_index(&first_field.name) else { return Ok(None) };
     let Some(second_column) = table.column_index(&second_field.name) else { return Ok(None) };
     let Some(table_rows) = crate::cask_rows(table) else { return Ok(None) };
@@ -1130,11 +1138,8 @@ fn native_pair_frequencies(
         }
         (occurrences.anchors, occurrences.anchor_indices, second_values, dictionary)
     } else {
-        let Some(rows) = table_rows.stable_pair_codes_at(
-            first_column,
-            second_column,
-            &occurrences.ordinals,
-        )?
+        let Some(rows) =
+            table_rows.stable_pair_codes_at(first_column, second_column, &occurrences.ordinals)?
         else {
             return Ok(None);
         };
@@ -1312,7 +1317,9 @@ fn native_coded_counts(
             && binding.table == index
             && plan.expr_type(key) == &LogicalType::Varchar
             && let Some(&column) = stored.get(binding.column as usize)
-            && let Some(codes) = crate::cask_rows(table).and_then(|r| r.frequency_codes(column).transpose()).transpose()?
+            && let Some(codes) = crate::cask_rows(table)
+                .and_then(|r| r.frequency_codes(column).transpose())
+                .transpose()?
         {
             found = Some((binding, column, codes));
             break;
@@ -1415,7 +1422,10 @@ fn native_coded_counts(
         _ => None,
     };
     let Some((other, ty, first)) = signed else { return Ok(None) };
-    let Some(found) = crate::cask_rows(table).and_then(|r| r.coded_rows(column, other, &wanted).transpose()).transpose()? else {
+    let Some(found) = crate::cask_rows(table)
+        .and_then(|r| r.coded_rows(column, other, &wanted).transpose())
+        .transpose()?
+    else {
         return Ok(None);
     };
     // The synopsis counts are exact, so any other number of rows means the codes are not the ones
@@ -1578,7 +1588,9 @@ fn edge(plan: &Plan, bound: brew_logical_planner::Bound, input: &Schema) -> Resu
     Ok(match bound {
         brew_logical_planner::Bound::All => Edge::All,
         brew_logical_planner::Bound::Rows(rows) => Edge::Rows(rows),
-        brew_logical_planner::Bound::Read(expr) => Edge::Read(Box::new(Prepared::one(plan, expr, input)?)),
+        brew_logical_planner::Bound::Read(expr) => {
+            Edge::Read(Box::new(Prepared::one(plan, expr, input)?))
+        }
     })
 }
 
@@ -1586,7 +1598,9 @@ fn edge(plan: &Plan, bound: brew_logical_planner::Bound, input: &Schema) -> Resu
 fn portion(plan: &Plan, share: brew_logical_planner::Share, input: &Schema) -> Result<Portion> {
     Ok(match share {
         brew_logical_planner::Share::Percent(percent) => Portion::Percent(percent),
-        brew_logical_planner::Share::Read(expr) => Portion::Read(Box::new(Prepared::one(plan, expr, input)?)),
+        brew_logical_planner::Share::Read(expr) => {
+            Portion::Read(Box::new(Prepared::one(plan, expr, input)?))
+        }
     })
 }
 
@@ -1610,7 +1624,8 @@ fn whole_table<'a>(
     else {
         return Ok(None);
     };
-    let table = catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
+    let table =
+        catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
     Ok(Some((table, index, columns)))
 }
 
@@ -1730,7 +1745,8 @@ fn linked_parent<'a>(
     child_column: usize,
 ) -> Option<(&'a dyn TableStorage, usize)> {
     let rows = crate::cask_rows(child)?.stored()?;
-    let (name, column) = rows.link_parent(child_column).or_else(|| rows.adjacency_parent(child_column))?;
+    let (name, column) =
+        rows.link_parent(child_column).or_else(|| rows.adjacency_parent(child_column))?;
     let parent = catalog.resolve_table(child.catalog_name(), child.schema_name(), &name).ok()?;
     crate::cask_rows(parent)?.stored()?.holds_key_map(column).then_some((parent, column))
 }
@@ -1768,8 +1784,17 @@ pub fn walks_siblings(plan: &Plan, catalog: &dyn TableResolver<'_>) -> bool {
 /// the second read, and counted off the plan alone the order key of TPC-H q21 is read three times
 /// when it is read once. See `brew_storage_cask::PagePool::rereads`.
 #[must_use]
-pub fn sibling_reads(plan: &Plan, catalog: &dyn TableResolver<'_>, session: &Session) -> Vec<(u32, Vec<String>)> {
-    fn reads(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef, out: &mut Vec<(u32, Vec<String>)>) {
+pub fn sibling_reads(
+    plan: &Plan,
+    catalog: &dyn TableResolver<'_>,
+    session: &Session,
+) -> Vec<(u32, Vec<String>)> {
+    fn reads(
+        plan: &Plan,
+        catalog: &dyn TableResolver<'_>,
+        node: NodeRef,
+        out: &mut Vec<(u32, Vec<String>)>,
+    ) {
         if let Some(logical::Join { right, kind, conditions, .. }) =
             (plan.node(node)).downcast_ref::<logical::Join>().copied()
             && let Some(walk) = walk(plan, catalog, kind, right, conditions)
@@ -1887,16 +1912,7 @@ fn walk(
         });
     }
     let walk_rows = crate::cask_rows(table)?.clone();
-    stored.then(|| Walk {
-        kind,
-        keys,
-        children,
-        rows: walk_rows,
-        index,
-        read,
-        key,
-        tests,
-    })
+    stored.then(|| Walk { kind, keys, children, rows: walk_rows, index, read, key, tests })
 }
 
 /// The stored column under `node` that `binding` reads, through anything that passes it along.
@@ -2069,7 +2085,11 @@ impl CertainFilter {
 }
 
 /// The filter above a stored table that [`CertainFilter`] can answer, if this node is one.
-fn certain_filter(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef) -> Result<Option<CertainFilter>> {
+fn certain_filter(
+    plan: &Plan,
+    catalog: &dyn TableResolver<'_>,
+    node: NodeRef,
+) -> Result<Option<CertainFilter>> {
     let Some(logical::Filter { input, predicate }) =
         (plan.node(node)).downcast_ref::<logical::Filter>().copied()
     else {
@@ -2117,7 +2137,11 @@ fn certain_filter(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef) -
 
 /// A catalog ceiling for a scan through operators that can only keep or remove rows. Joins and
 /// expanding operators have no ceiling here, so their counts retain the general spilling table.
-fn count_scan_bound(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef) -> Result<Option<u64>> {
+fn count_scan_bound(
+    plan: &Plan,
+    catalog: &dyn TableResolver<'_>,
+    node: NodeRef,
+) -> Result<Option<u64>> {
     {
         let matched_relation = plan.node(node);
 
@@ -2227,7 +2251,12 @@ fn stored_summary(
             let Some(column) = stored_column(plan, table, index, columns, binding) else {
                 return Ok(None);
             };
-            let Some(counted) = crate::cask_rows(table).and_then(|r| r.distinct_values(column).transpose()).transpose()? else { return Ok(None) };
+            let Some(counted) = crate::cask_rows(table)
+                .and_then(|r| r.distinct_values(column).transpose())
+                .transpose()?
+            else {
+                return Ok(None);
+            };
             values.push(count(counted)?);
             continue;
         }
@@ -2248,7 +2277,10 @@ fn stored_summary(
             && binding.table == produced
             && binding.column == 0
         {
-            let Some(distinct) = crate::cask_rows(table).and_then(|r| r.distinct_values(column).transpose()).transpose()? else {
+            let Some(distinct) = crate::cask_rows(table)
+                .and_then(|r| r.distinct_values(column).transpose())
+                .transpose()?
+            else {
                 return Ok(None);
             };
             values.push(count(distinct)?);
@@ -2263,7 +2295,7 @@ fn stored_summary(
             // are written down.
             "count" => {
                 let Some(table_rows) = crate::cask_rows(table) else { return Ok(None) };
-    let Some(nulls) = table_rows.null_count(column)? else { return Ok(None) };
+                let Some(nulls) = table_rows.null_count(column)? else { return Ok(None) };
                 values.push(count(table_rows.len() as u64 - nulls)?);
             }
             "min" | "max" => {
@@ -2278,7 +2310,12 @@ fn stored_summary(
                 if !field.ty.is_integer() {
                     return Ok(None);
                 }
-                let Some((total, rows)) = crate::cask_rows(table).and_then(|r| r.exact_sum(column).transpose()).transpose()? else { return Ok(None) };
+                let Some((total, rows)) = crate::cask_rows(table)
+                    .and_then(|r| r.exact_sum(column).transpose())
+                    .transpose()?
+                else {
+                    return Ok(None);
+                };
                 let returns = plan.expr_type(aggregate);
                 let state = if call == "sum" {
                     Accumulator::exact_sum(total, rows > 0, returns)
@@ -2311,7 +2348,8 @@ fn summary_schema(plan: &Plan, index: u32, aggregates: Slice) -> Result<Schema> 
     Ok(Schema::numbered(fields, index))
 }
 
-type GroupedDistinctIndex<'a> = (&'a dyn brew_storage::persisted::PersistedTable, usize, usize, LogicalType);
+type GroupedDistinctIndex<'a> =
+    (&'a dyn brew_storage::persisted::PersistedTable, usize, usize, LogicalType);
 
 /// A native row-preserving projection usable for a bound grouped distinct aggregate.
 ///
@@ -2920,15 +2958,8 @@ impl<'a> Building<'a, '_> {
                 Segment::new(Arc::new(Watched::new(table, counters)), schema)
             }
             _ => {
-                let series = Series::new(
-                    plan,
-                    index,
-                    name,
-                    args,
-                    columns,
-                    self.session,
-                    ordinality,
-                )?;
+                let series =
+                    Series::new(plan, index, name, args, columns, self.session, ordinality)?;
                 let schema = series.schema().clone();
                 let counters = self.watch(reference, id, pipeline, "Series", Some(name));
                 Segment::new(Arc::new(Watched::new(series, counters)), schema)
@@ -3057,7 +3088,12 @@ impl<'a> Building<'a, '_> {
         };
         Ok(Linked {
             by,
-            parent: Arc::new(Parent::new(crate::cask_rows(parent_table).ok_or_else(|| Error::internal("link join parent has no row store"))?.clone(), budget)),
+            parent: Arc::new(Parent::new(
+                crate::cask_rows(parent_table)
+                    .ok_or_else(|| Error::internal("link join parent has no row store"))?
+                    .clone(),
+                budget,
+            )),
             projected,
             parent_schema: Schema::numbered(fields, parent_index),
             keys: oriented,
@@ -3088,15 +3124,17 @@ impl<'a> Building<'a, '_> {
         };
         let (fields, rows) = match resolved {
             Some(table) => table,
-            None => brew_system_tables::query_runtime_rows(name, arg, context)?.ok_or_else(|| {
-                if provider.is_none() {
-                    Error::not_implemented(format!(
-                        "system table \"{name}\" requires a registered SystemTableProvider"
-                    ))
-                } else {
-                    Error::not_implemented(format!("system table \"{name}\" is not registered"))
-                }
-            })?,
+            None => {
+                brew_system_tables::query_runtime_rows(name, arg, context)?.ok_or_else(|| {
+                    if provider.is_none() {
+                        Error::not_implemented(format!(
+                            "system table \"{name}\" requires a registered SystemTableProvider"
+                        ))
+                    } else {
+                        Error::not_implemented(format!("system table \"{name}\" is not registered"))
+                    }
+                })?
+            }
         };
         Metadata::new(name, &fields, &rows, plan, index, columns)
     }
@@ -3122,9 +3160,7 @@ impl<'a> Building<'a, '_> {
         let rows = crate::cask_rows(parent_table)
             .and_then(Rows::stored)
             .ok_or_else(|| refuse("a parent not in one file"))?;
-        let map = rows
-            .shared_key_map(column)
-            .ok_or_else(|| refuse("a parent with no key map"))?;
+        let map = rows.shared_key_map(column).ok_or_else(|| refuse("a parent with no key map"))?;
         let (base, count) = (map.form() == brew_storage::graph_model::keymap::Form::Identity)
             .then(|| map.span())
             .flatten()
@@ -3158,8 +3194,7 @@ impl<'a> Building<'a, '_> {
         let (Some(child_rows), Some(parent_rows)) = (
             crate::cask_rows(child_table).and_then(Rows::stored),
             crate::cask_rows(parent_table).and_then(Rows::stored),
-        )
-        else {
+        ) else {
             return Err(refuse("a table that is not one committed file"));
         };
         // The key numbers the file names a relationship by, one column or a pair of them, in the
@@ -3198,7 +3233,6 @@ impl<'a> Building<'a, '_> {
             .ok_or_else(|| refuse("a relationship the child's file has no link for"))?;
         Ok(Resolve::Link(link))
     }
-
 }
 
 /// The column at `column` of what `input` produces, named the way the scan at the bottom of it
@@ -3299,7 +3333,10 @@ fn marks_through(plan: &Plan, input: NodeRef, groups: Slice, aggregates: Slice) 
         .all(|&call| plan.expr_as::<AggregateExpr>(call).is_some_and(|agg| !agg.distinct));
     !keys.is_empty()
         && plain
-        && !keys.iter().chain(calls).any(|&expr| brew_logical_planner::optimizer::volatile(plan, expr))
+        && !keys
+            .iter()
+            .chain(calls)
+            .any(|&expr| brew_logical_planner::optimizer::volatile(plan, expr))
 }
 
 #[cfg(test)]
@@ -3330,7 +3367,8 @@ mod tests {
             Field::required("id", LogicalType::BigInt),
             Field::required("phrase", LogicalType::Varchar),
         ];
-        let mut writer = brew_storage_cask::Writer::create(&path, "items", fields).expect("new file");
+        let mut writer =
+            brew_storage_cask::Writer::create(&path, "items", fields).expect("new file");
         for rows in rows.chunks(VECTOR_SIZE) {
             let ids = rows.iter().map(|(id, _)| Value::BigInt(*id)).collect::<Vec<_>>();
             let phrases =
@@ -3561,10 +3599,8 @@ mod tests {
         let Some(&CompareExpr { left, right, .. }) = plan.expr_as::<CompareExpr>(predicate) else {
             panic!("the predicate is a comparison")
         };
-        let less = plan.add_expression(
-            CompareExpr { op: CompareOp::Less, left, right },
-            LogicalType::Boolean,
-        );
+        let less = plan
+            .add_expression(CompareExpr { op: CompareOp::Less, left, right }, LogicalType::Boolean);
         assert!(count_having_aggregate(&plan, input, less).is_none());
     }
 }

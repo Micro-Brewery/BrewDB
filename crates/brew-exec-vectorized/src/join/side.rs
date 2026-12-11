@@ -278,8 +278,7 @@ fn decoded(
                     | brew_common::PhysicalType::Int64
             )
             && chunks.iter().filter(|c| !c.is_empty()).all(|c| {
-                c.column(index)
-                    .is_ok_and(|col| matches!(col.form(), Form::Flat | Form::BitPacked))
+                c.column(index).is_ok_and(|col| matches!(col.form(), Form::Flat | Form::BitPacked))
             });
         for (at, chunk) in chunks.iter().enumerate() {
             let column = chunk.column(index)?;

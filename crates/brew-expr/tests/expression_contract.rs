@@ -32,17 +32,13 @@ fn make_scalar(
     null_behavior: NullBehavior,
     errors: ErrorBehavior,
 ) -> BoundFunction {
-    let mut desc =
-        FunctionDescriptor::scalar(name, vec![LogicalType::BigInt], LogicalType::BigInt);
+    let mut desc = FunctionDescriptor::scalar(name, vec![LogicalType::BigInt], LogicalType::BigInt);
     desc.volatility = volatility;
     desc.null_behavior = null_behavior;
     desc.errors = errors;
     let mut reg = FunctionRegistry::default();
     reg.register_scalar(desc, Arc::new(NoopScalar)).expect("register scalar");
-    reg.view()
-        .resolve_exact(name, &[LogicalType::BigInt])
-        .expect("resolve")
-        .expect("registered")
+    reg.view().resolve_exact(name, &[LogicalType::BigInt]).expect("resolve").expect("registered")
 }
 
 #[test]
@@ -50,8 +46,10 @@ fn duckdb_expression_semantics_for_builtin_nodes() -> Result<()> {
     let mut arena = ExprArena::default();
 
     let v42 = arena.add_value(Value::BigInt(42));
-    let k42 = arena.add_expression_at(ConstantExpr { value: v42 }, LogicalType::BigInt, Span::new(0, 2));
-    let c0 = arena.add_expression(ColumnExpr { binding: ColumnBinding::new(1, 0) }, LogicalType::BigInt);
+    let k42 =
+        arena.add_expression_at(ConstantExpr { value: v42 }, LogicalType::BigInt, Span::new(0, 2));
+    let c0 =
+        arena.add_expression(ColumnExpr { binding: ColumnBinding::new(1, 0) }, LogicalType::BigInt);
 
     // Constant vs Column
     let bk42 = arena.bound_expr(k42);
@@ -75,7 +73,8 @@ fn duckdb_expression_semantics_for_builtin_nodes() -> Result<()> {
 
     // Cast vs TryCast
     let cast = arena.add_expression(CastExpr { input: c0, try_cast: false }, LogicalType::Varchar);
-    let try_cast = arena.add_expression(CastExpr { input: c0, try_cast: true }, LogicalType::Varchar);
+    let try_cast =
+        arena.add_expression(CastExpr { input: c0, try_cast: true }, LogicalType::Varchar);
     assert!(arena.bound_expr(cast).propagates_null_values());
     assert!(arena.bound_expr(cast).can_throw());
     assert!(arena.bound_expr(try_cast).propagates_null_values());
@@ -95,10 +94,8 @@ fn duckdb_expression_semantics_for_builtin_nodes() -> Result<()> {
 
     // Conjunction never propagates NULL in 3-valued logic
     let children = arena.add_expr_list(&[eq, not_distinct]);
-    let conj = arena.add_expression(
-        ConjunctionExpr { op: ConjunctionOp::And, children },
-        LogicalType::Boolean,
-    );
+    let conj = arena
+        .add_expression(ConjunctionExpr { op: ConjunctionOp::And, children }, LogicalType::Boolean);
     assert!(!arena.bound_expr(conj).propagates_null_values());
 
     // Functions: Immutable+Strict vs Stable+CalledOnNull vs Volatile
@@ -170,13 +167,12 @@ fn duckdb_expression_semantics_for_builtin_nodes() -> Result<()> {
     assert!(arena.bound_expr(win).is_window());
     assert!(!arena.bound_expr(win).is_scalar());
 
-    let p = arena.add_expression(
-        LambdaParamExpr { binding: ColumnBinding::new(9, 0) },
-        LogicalType::BigInt,
-    );
+    let p = arena
+        .add_expression(LambdaParamExpr { binding: ColumnBinding::new(9, 0) }, LogicalType::BigInt);
     let pname = arena.intern("x");
     let pnames = arena.add_name_list(&[pname]);
-    let lam = arena.add_expression(LambdaExpr { table: 9, params: pnames, body: p }, LogicalType::BigInt);
+    let lam =
+        arena.add_expression(LambdaExpr { table: 9, params: pnames, body: p }, LogicalType::BigInt);
     assert!(arena.bound_expr(lam).has_lambda());
     assert!(!arena.bound_expr(lam).is_scalar());
 
@@ -187,14 +183,16 @@ fn duckdb_expression_semantics_for_builtin_nodes() -> Result<()> {
 #[test]
 fn expression_structural_equality_and_hashing_match_across_refs() {
     let mut arena = ExprArena::default();
-    let a1 = arena.add_expression(ColumnExpr { binding: ColumnBinding::new(3, 1) }, LogicalType::BigInt);
+    let a1 =
+        arena.add_expression(ColumnExpr { binding: ColumnBinding::new(3, 1) }, LogicalType::BigInt);
     let k1 = arena.add_constant(Value::BigInt(10));
     let cmp1 = arena.add_expression(
         CompareExpr { op: CompareOp::Greater, left: a1, right: k1 },
         LogicalType::Boolean,
     );
 
-    let a2 = arena.add_expression(ColumnExpr { binding: ColumnBinding::new(3, 1) }, LogicalType::BigInt);
+    let a2 =
+        arena.add_expression(ColumnExpr { binding: ColumnBinding::new(3, 1) }, LogicalType::BigInt);
     let k2 = arena.add_constant(Value::BigInt(10));
     let cmp2 = arena.add_expression(
         CompareExpr { op: CompareOp::Greater, left: a2, right: k2 },

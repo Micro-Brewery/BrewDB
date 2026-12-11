@@ -503,7 +503,11 @@ impl Plan {
     }
 
     /// Append a concrete operator with its original source range.
-    pub fn add_node_at(&mut self, node: impl crate::plan::arena::InsertOperator, span: Span) -> NodeRef {
+    pub fn add_node_at(
+        &mut self,
+        node: impl crate::plan::arena::InsertOperator,
+        span: Span,
+    ) -> NodeRef {
         node.insert(self, span)
     }
 
@@ -525,7 +529,11 @@ impl Plan {
     }
 
     /// Rebuilds a custom extension expression with rewritten children, preserving its type and span.
-    pub fn rebuild_extension(&mut self, reference: ExprRef, children: &[ExprRef]) -> Option<ExprRef> {
+    pub fn rebuild_extension(
+        &mut self,
+        reference: ExprRef,
+        children: &[ExprRef],
+    ) -> Option<ExprRef> {
         let cloned = self.expression(reference).clone_expression();
         let updated = cloned.with_new_children(&mut self.expressions, children)?;
         let ty = self.expr_type(reference).clone();
@@ -1072,7 +1080,10 @@ impl Plan {
     /// Every expression root held directly by an operator, with its evaluation scope.
     /// Pool references must be valid; validation checks them before calling this visitor.
     #[must_use]
-    pub fn top_level_exprs(&self, node: &dyn crate::plan::LogicalOperator) -> Vec<crate::plan::ExpressionRoot> {
+    pub fn top_level_exprs(
+        &self,
+        node: &dyn crate::plan::LogicalOperator,
+    ) -> Vec<crate::plan::ExpressionRoot> {
         // The ends of a limit hold an expression only when the query wrote something the
         // binder could not work out, which is a column read off the row the limit is given.
 

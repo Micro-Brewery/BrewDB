@@ -16,6 +16,8 @@ pub mod datetime;
 pub mod execution;
 #[doc(hidden)]
 pub mod family_signature;
+#[path = "scalar.rs"]
+mod functions;
 #[doc(hidden)]
 pub mod glob;
 #[doc(hidden)]
@@ -69,8 +71,6 @@ pub mod random;
 pub mod regexp;
 mod registration;
 pub mod return_type;
-#[path = "scalar.rs"]
-mod functions;
 mod sequence;
 #[doc(hidden)]
 pub mod series;

@@ -34,8 +34,8 @@
 use std::path::{Path, PathBuf};
 
 use brew_common::{LogicalType, Value};
-use brew_io::{Filesystem, OpenMode, RealFilesystem};
 use brew_formats::parquet::Reader;
+use brew_io::{Filesystem, OpenMode, RealFilesystem};
 
 /// A reader over a file, with every column projected.
 fn reader(path: &Path) -> Reader {

@@ -16,10 +16,8 @@
 //! and a fixed format with precision 0 and `#` keeps snprintf's point on a tie as well as adding
 //! its own, so `format('{:#.0f}', 2.5)` is `2..`.
 
+use crate::common::formatting::{FloatFormat, FloatSpecs, float_digits, hex_float, prettify};
 use brew_common::{Error, Result, Value};
-use crate::common::formatting::{
-    FloatFormat, FloatSpecs, float_digits, hex_float, prettify,
-};
 
 /// An argument in the kinds fmt tells apart, after `printf` converted it for a length modifier.
 #[derive(Clone, Copy, Debug)]

@@ -1242,7 +1242,8 @@ pub(crate) const DICTIONARY_GRAMS: u32 = 1 << 30;
 /// file wrote.
 pub(crate) const DICTIONARY_WIDE_GRAMS: u32 = 1 << 29;
 /// Every flag the width word of a dictionary can carry above the offset width.
-pub(crate) const DICTIONARY_FLAGS: u32 = DICTIONARY_SCATTERED | DICTIONARY_GRAMS | DICTIONARY_WIDE_GRAMS;
+pub(crate) const DICTIONARY_FLAGS: u32 =
+    DICTIONARY_SCATTERED | DICTIONARY_GRAMS | DICTIONARY_WIDE_GRAMS;
 
 /// How many entries of a dictionary's sorted order sit in one block that is read and checked as a
 /// unit.
@@ -1715,7 +1716,11 @@ impl NativeText {
     }
 
     /// The packed codes of one rank block, which follow the heads on the next byte boundary.
-    pub(crate) fn rank_codes<'block>(&self, block: &'block [u8], count: usize) -> Result<&'block [u8]> {
+    pub(crate) fn rank_codes<'block>(
+        &self,
+        block: &'block [u8],
+        count: usize,
+    ) -> Result<&'block [u8]> {
         let (_, width, packed) = rank_heads(block)?;
         packed
             .get(bitpack::tail_len(count, width)..)
@@ -2416,7 +2421,10 @@ pub(crate) fn touch(bits: &mut Vec<u64>, part: usize, parts: usize) -> (bool, bo
 ///
 /// The index goes in its own slot and stays. Only the page is under the budget, and the pool is
 /// what enforces it, once the caller has let go of the column's lock.
-pub(crate) fn remember(cached: &mut Cached, held: &CachedColumn) -> Option<(usize, Arc<AtomicBool>)> {
+pub(crate) fn remember(
+    cached: &mut Cached,
+    held: &CachedColumn,
+) -> Option<(usize, Arc<AtomicBool>)> {
     if let Some(slot) = cached.index.get_mut(held.stripe)
         && slot.is_none()
     {
@@ -2875,7 +2883,10 @@ pub(crate) fn slot_bytes(path: impl AsRef<Path>) -> Result<(File, u64, Slot, Vec
 /// The half of [`slot_bytes`] that does not care how the file was opened. A reader comes here with
 /// the `std::fs::File` it goes on to share between its threads, and a writer with the `brew_io`
 /// file it is about to append to.
-pub(crate) fn committed_slot<F: Positional + ?Sized>(file: &F, size: u64) -> Result<(Slot, Vec<u8>, Opening)> {
+pub(crate) fn committed_slot<F: Positional + ?Sized>(
+    file: &F,
+    size: u64,
+) -> Result<(Slot, Vec<u8>, Opening)> {
     if size < HEADER {
         return Err(invalid("file is shorter than its header"));
     }
@@ -3666,7 +3677,10 @@ impl Reader {
 
     /// One column's synopsis entries and the bound on what they leave out. A synopsis left in the
     /// file is read only as far as its entries go, unless all of it was already read.
-    pub(crate) fn frequency_head(&self, column: usize) -> Result<Option<(Cow<'_, [FrequencyEntry]>, u64)>> {
+    pub(crate) fn frequency_head(
+        &self,
+        column: usize,
+    ) -> Result<Option<(Cow<'_, [FrequencyEntry]>, u64)>> {
         let (span, count) = match self.table.frequencies.get(column) {
             None | Some(None) => return Ok(None),
             Some(Some(Frequencies::Held(summary))) => {
@@ -3704,7 +3718,10 @@ impl Reader {
     }
 
     /// One column's synopsis, read back from the file when the directory left it there.
-    pub(crate) fn frequency_summary(&self, column: usize) -> Result<Option<Cow<'_, FrequencySummary>>> {
+    pub(crate) fn frequency_summary(
+        &self,
+        column: usize,
+    ) -> Result<Option<Cow<'_, FrequencySummary>>> {
         Ok(match self.table.frequencies.get(column) {
             None | Some(None) => None,
             Some(Some(Frequencies::Held(summary))) => Some(Cow::Borrowed(summary)),
@@ -5381,7 +5398,13 @@ impl Reader {
     /// read is at most the statement's own second read, and writing out a whole part to save a few
     /// unpacks there cost more than it saved: TPC-H q17 reads three rows a part of `lineitem`, and
     /// writing its held parts out flat was a third of the query, most of it page faults.
-    pub(crate) fn keep(&self, at: usize, column: usize, vector: Vector, wanted: Option<usize>) -> Arc<Vector> {
+    pub(crate) fn keep(
+        &self,
+        at: usize,
+        column: usize,
+        vector: Vector,
+        wanted: Option<usize>,
+    ) -> Arc<Vector> {
         let Some(Ok(mut held)) = self.cache.slot(column, at).map(Mutex::lock) else {
             return Arc::new(vector);
         };
@@ -5644,7 +5667,11 @@ pub(crate) fn text_at_rank(dictionary: &Vector, rank: usize) -> Result<Value> {
 ///
 /// The writer reads back through here too, out of the `brew_io` file it writes through, which is
 /// why this takes anything [`Positional`] rather than a [`File`].
-pub(crate) fn read_at<F: Positional + ?Sized>(file: &F, offset: u64, bytes: &mut [u8]) -> Result<()> {
+pub(crate) fn read_at<F: Positional + ?Sized>(
+    file: &F,
+    offset: u64,
+    bytes: &mut [u8],
+) -> Result<()> {
     file.fill_at(offset, bytes)
 }
 
@@ -5753,4 +5780,3 @@ pub(crate) fn write_at(file: &File, offset: u64, bytes: &[u8]) -> Result<()> {
     file.seek(SeekFrom::Start(offset)).map_err(io)?;
     file.write_all(bytes).map_err(io)
 }
-

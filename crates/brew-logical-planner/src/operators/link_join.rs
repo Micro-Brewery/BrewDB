@@ -148,7 +148,10 @@ impl LogicalOperator for LinkJoin {
         self.conditions = crate::plan::expressions::list(plan, self.conditions, rewrite);
         self.rid = rewrite(plan, self.rid);
     }
-    fn output_columns(&self, plan: &crate::plan::Plan) -> Vec<(crate::plan::ColumnBinding, LogicalType)> {
+    fn output_columns(
+        &self,
+        plan: &crate::plan::Plan,
+    ) -> Vec<(crate::plan::ColumnBinding, LogicalType)> {
         let mut found = plan.node(self.child).output_columns(plan);
         if !matches!(self.kind, JoinKind::Semi | JoinKind::Anti) {
             found.extend(plan.node(self.parent).output_columns(plan));
