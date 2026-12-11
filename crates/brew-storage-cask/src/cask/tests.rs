@@ -188,8 +188,8 @@ fn rows_taken_out_by_number_leave_the_reads_and_the_keys() {
         for at in 0..rows.chunk_count() {
             let chunk = rows.read(at, &[0]).expect("a part");
             let column = chunk.column(0).expect("one column");
-            // row at a time: the assertion compares persisted keys of different SQL types.
-            keys.extend((0..chunk.len()).map(|row| column.value_at(row)));
+            let indices = (0..chunk.len()).collect::<Vec<_>>();
+            keys.extend(column.try_values_visited(&indices).expect("read the stored keys"));
         }
         keys
     };
