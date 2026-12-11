@@ -41,3 +41,26 @@ Implementation: [grouping-set sink/source](../../../crates/brew-exec-vectorized/
 ## Validation and reproduction
 
 [SQL tests](../../../crates/brew/tests/grouping_sets.rs) cover missing and actual NULLs, repeated/empty sets, composite rollups, cubes, bit order, DISTINCT/FILTER/AVG, HAVING/windows, volatile single evaluation, prepared reuse, parallel batches, memory failure and cancellation. [Logical tests](../../../crates/brew-logical-planner/tests/grouping_sets.rs) cover schema, serialization, expansion limits, pruning and optimizer boundaries. Parser tests compare both transforms.
+
+The full-result tool uses querybrew's actual SQL selection, preserves repeated output names, compares column names/types, integers and decimals exactly, and applies fixed floating tolerances (absolute `1e-7`, relative `1e-9`). Unordered answers retain duplicate occurrences. Ordered answers permit permutations only inside proven equal visible sort-key groups. A changed LIMIT boundary bag requires an untruncated-reference proof; otherwise the tool reports a pending difference and fails. It never treats execution success as answer correctness.
+
+Use querybrew's prepared Python environment and existing databases. Collection writes DESCRIBE metadata, every original result row, SQL identities, binary/image identity, stderr and execution metrics. Database opens are read-only; collection timings are not benchmark samples.
+
+```sh
+../querybrew/.venv/bin/python xtask/src/tpcds_validate.py test
+../querybrew/.venv/bin/python xtask/src/tpcds_validate.py collect \
+  --querybrew ../querybrew --brew-binary target/release/brew \
+  --database /path/to/tpcds.brewdb --output target/querybrew/tpcds-candidate
+../querybrew/.venv/bin/python xtask/src/tpcds_validate.py collect \
+  --querybrew ../querybrew --duckdb-image duckdb/duckdb:2.0.0 \
+  --database /path/to/tpcds.duckdb --output target/querybrew/tpcds-reference
+../querybrew/.venv/bin/python xtask/src/tpcds_validate.py compare \
+  --querybrew ../querybrew --reference target/querybrew/tpcds-reference \
+  --candidate target/querybrew/tpcds-candidate --output target/querybrew/tpcds-comparison.json
+```
+
+Collection can select `--engine compiled`, `--threads 1`, or `--graph-sections off`. The query set remains all 103 statements. Querybrew's benchmark runner remains responsible for warmups, repetitions and per-query median/IQR measurements; `cargo xtask bench tpcds` selects its SF10 configuration.
+
+The initial implementation artifacts are under `target/querybrew/tpcds-implementation-2026-12-10/`. A 600,000-row CUBE with 850,038 result groups matched at 1GB, 96MB and 64MB budgets; the bounded run peaked at 53,819,488 bytes. Its file trace proved creation and successful unlinking of 15 aggregate spill files. The existing generic spill writer does not populate `bytes_spilled`, so its zero metric is not evidence of no spilling. Raw file tracing is retained separately.
+
+The fixed 103-query workload passed full-answer comparison at SF1 and SF10. Per-query timings, backend coverage, resource measurements and independent regression checks are recorded in the [TPC-DS performance and correctness report](../perf/210-tpcds-full-query-support.md).
