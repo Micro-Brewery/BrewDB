@@ -331,6 +331,22 @@ impl Reader<'_> {
                         as Box<dyn crate::plan::LogicalOperator>
                 }))
             }
+            "GroupingSets" => {
+                let index = read_table_index(c)?;
+                c.expect_word("groups")?;
+                c.expect("=")?;
+                let groups = read_expr_list(plan, c)?;
+                c.expect_word("sets")?;
+                c.expect("=")?;
+                let sets = read_grouping_sets(c)?;
+                c.expect_word("aggregates")?;
+                c.expect("=")?;
+                let aggregates = read_aggregate_list(plan, c)?;
+                Ok(Built::unary(move |input| {
+                    Box::new(logical::GroupingSets { input, index, groups, sets, aggregates })
+                        as Box<dyn crate::plan::LogicalOperator>
+                }))
+            }
             "Aggregate" => {
                 let index = read_table_index(c)?;
                 c.expect_word("groups")?;
@@ -818,6 +834,28 @@ fn read_options(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<(Slice, Slice)> {
         c.expect("]")?;
     }
     Ok((plan.add_name_list(&names), plan.add_expr_list(&settings)))
+}
+
+fn read_grouping_sets(c: &mut Cursor<'_>) -> Result<std::sync::Arc<[std::sync::Arc<[u32]>]>> {
+    let mut sets = Vec::new();
+    c.expect("[")?;
+    if !c.eat_space_then("]") {
+        loop {
+            c.expect("[")?;
+            let mut keys = Vec::new();
+            if !c.eat_space_then("]") {
+                loop {
+                    keys.push(read_number(c)?);
+                    if !c.eat_space_then(",") { break; }
+                }
+                c.expect("]")?;
+            }
+            sets.push(std::sync::Arc::from(keys));
+            if !c.eat_space_then(",") { break; }
+        }
+        c.expect("]")?;
+    }
+    Ok(sets.into())
 }
 
 fn read_expr_list(plan: &mut Plan, c: &mut Cursor<'_>) -> Result<Slice> {

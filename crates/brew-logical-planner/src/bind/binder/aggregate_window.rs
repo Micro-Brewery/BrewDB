@@ -403,7 +403,7 @@ impl<'a> Binder<'a> {
             }
         };
         let aggregation = self.aggregation.as_ref().expect("checked by the caller");
-        let (index, groups) = (aggregation.index, aggregation.groups.len());
+        let (index, groups) = (aggregation.index, aggregation.aggregate_offset());
         let column = self.column(index, groups + at, ty);
         self.carry_collation(call, column)?;
         Ok(column)
@@ -1184,6 +1184,8 @@ impl<'a> Binder<'a> {
                 // needs no group of its own. The grouping rule is about columns of this query's own
                 // `FROM`, and a name that resolved past it is not one of those. That is #995.
                 if binding.table == self.index
+                    || self.binder.aliases.as_ref().is_some_and(|aliases|
+                        aliases.clause == AliasClause::Order && aliases.order_index == Some(binding.table))
                     || self.binder.is_window_output(binding)
                     || self.binder.is_unnest_output(binding)
                     || self.binder.joined_above.contains(&binding.table)

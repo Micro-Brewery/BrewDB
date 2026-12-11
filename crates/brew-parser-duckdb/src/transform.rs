@@ -4799,21 +4799,78 @@ impl<'a> Transform<'a> {
                 Ok(())
             }
             "GroupByList" => {
-                let mut items = Vec::new();
-                for kid in self.kids(inner) {
-                    // `GroupByExpression <- EmptyGroupingItem / CubeOrRollupClause /
-                    // GroupingSetsClause / GroupByBaseExpression`.
-                    let expression = self.first(kid);
-                    if self.name(expression) != "GroupByBaseExpression" {
-                        return self.unsupported(expression);
+                let written: Vec<_> = self.kids(inner).collect();
+                if written.iter().all(|&kid| self.name(self.first(kid)) == "GroupByBaseExpression") {
+                    let mut items = Vec::new();
+                    for kid in written {
+                        items.push(self.expr(self.first(self.first(kid)))?);
                     }
-                    items.push(self.expr(self.first(expression))?);
+                    select.group_by = self.expr_slice(items);
+                } else {
+                    let mut items = Vec::new();
+                    for kid in written {
+                        items.push(self.grouping_item(kid)?);
+                    }
+                    select.groupings = self.ast.grouping_slice(&items);
                 }
-                select.group_by = self.expr_slice(items);
                 Ok(())
             }
             _ => self.unsupported(inner),
         }
+    }
+
+    fn grouping_item(&mut self, node: u32) -> Result<brew_parser::ast::GroupingRef> {
+        use brew_parser::ast::GroupingItem;
+        let node = if self.name(node) == "GroupByExpression" { self.first(node) } else { node };
+        let item = match self.name(node) {
+            "EmptyGroupingItem" => GroupingItem::Empty,
+            "GroupByBaseExpression" => return self.grouping_expression(self.first(node)),
+            "CubeOrRollupClause" => {
+                let rollup = self.text(self.first(node)).eq_ignore_ascii_case("ROLLUP");
+                let mut items = Vec::new();
+                for child in self.kids(node).skip(1) {
+                    items.push(self.grouping_expression(child)?);
+                }
+                let children = self.ast.grouping_slice(&items);
+                if rollup { GroupingItem::Rollup(children) } else { GroupingItem::Cube(children) }
+            }
+            "GroupingSetsClause" => {
+                let mut items = Vec::new();
+                for child in self.kids(node) {
+                    items.push(self.grouping_item(child)?);
+                }
+                GroupingItem::Sets(self.ast.grouping_slice(&items))
+            }
+            _ => return self.unsupported(node),
+        };
+        Ok(self.ast.push_grouping(item, self.span(node)))
+    }
+
+    fn grouping_expression(&mut self, node: u32) -> Result<brew_parser::ast::GroupingRef> {
+        use brew_parser::ast::GroupingItem;
+        let mut inner = node;
+        while self.count(inner) == 1 {
+            let child = self.first(inner);
+            // A precedence wrapper covers the same text as its child. ROW(...), TRY(...),
+            // casts and other scalar constructs cover more text and must remain expressions.
+            if self.span(inner) != self.span(child) {
+                break;
+            }
+            inner = child;
+        }
+        if self.name(inner) == "ParenthesisExpression" {
+            let mut items = Vec::new();
+            for child in self.kids(inner) {
+                items.push(self.grouping_expression(child)?);
+            }
+            if items.len() == 1 {
+                return Ok(items[0]);
+            }
+            let children = self.ast.grouping_slice(&items);
+            return Ok(self.ast.push_grouping(GroupingItem::Tuple(children), self.span(node)));
+        }
+        let expression = self.expr(node)?;
+        Ok(self.ast.push_grouping(GroupingItem::Expression(expression), self.span(node)))
     }
 
     /// `OrderByClause <- 'ORDER' 'BY' OrderByExpressions`, where `OrderByExpressions <- OrderByAll
@@ -5620,6 +5677,14 @@ impl<'a> Transform<'a> {
                     return Ok(self.push(LiteralExpr { kind, text: NONE }));
                 }
                 "FunctionExpression" => return self.function(node),
+                "GroupingExpression" => {
+                    let name = self.text(self.first(node)).to_ascii_lowercase();
+                    let mut args = Vec::new();
+                    for child in self.kids(node).skip(1) {
+                        args.push(self.expr(child)?);
+                    }
+                    return Ok(self.call(&name, args));
+                }
                 "CoalesceExpression" => return self.coalesce(node),
                 "NullIfExpression" => return self.null_if(node),
                 "TryExpression" => return self.try_expression(node),
@@ -8090,6 +8155,8 @@ mod tests {
                 }
                 if select.group_by_all {
                     out += " GROUP BY ALL";
+                } else if !select.groupings.is_empty() {
+                    out += &format!(" GROUP BY {}", brew_parser::deparse::groupings(ast, select.groupings));
                 } else if !select.group_by.is_empty() {
                     out += &format!(" GROUP BY {}", list(select.group_by));
                 }

@@ -16,7 +16,7 @@ use crate::nodes::{
     FRAMEOPTION_GROUPS, FRAMEOPTION_NONDEFAULT, FRAMEOPTION_ROWS, FRAMEOPTION_START_CURRENT_ROW,
     FRAMEOPTION_START_OFFSET_FOLLOWING, FRAMEOPTION_START_OFFSET_PRECEDING,
     FRAMEOPTION_START_UNBOUNDED_FOLLOWING, FRAMEOPTION_START_UNBOUNDED_PRECEDING, FuncCall,
-    JoinExpr, JoinType, LimitOption, List, Node, RangeFunction, RangeVar, SelectStmt, SetOperation,
+    GroupingSetKind, JoinExpr, JoinType, LimitOption, List, Node, RangeFunction, RangeVar, SelectStmt, SetOperation,
     SortBy, SortByDir, SortByNulls, WindowDef, WithClause,
 };
 
@@ -170,12 +170,16 @@ impl Transform<'_> {
         if select.groupDistinct {
             return clause("GroupDistinct");
         }
-        if let Some(node) =
-            select.groupClause.iter().flatten().find(|node| matches!(node, Node::GroupingSet(_)))
-        {
-            return Err(not_yet(node));
-        }
-        let group_by = self.expr_list(&select.groupClause)?;
+        let advanced = select.groupClause.iter().flatten().any(|node| matches!(node, Node::GroupingSet(_)));
+        let (group_by, groupings) = if advanced {
+            let mut items = Vec::new();
+            for node in select.groupClause.iter().flatten() {
+                items.push(self.grouping_item(node)?);
+            }
+            (Slice::default(), self.ast.grouping_slice(&items))
+        } else {
+            (self.expr_list(&select.groupClause)?, Slice::default())
+        };
         let having = self.optional(select.havingClause.as_ref())?;
         Ok(self.ast.push_select(Select {
             distinct,
@@ -183,9 +187,41 @@ impl Transform<'_> {
             from,
             filter,
             group_by,
+            groupings,
             having,
             ..Select::empty()
         }))
+    }
+
+    fn grouping_item(&mut self, node: &Node) -> Made<brew_parser::ast::GroupingRef> {
+        use brew_parser::ast::GroupingItem;
+        let (kind, content, location) = match node {
+            Node::GroupingSet(set) => (set.kind, &set.content, set.location),
+            Node::RowExpr(row) if row.row_format == crate::nodes::CoercionForm::COERCE_IMPLICIT_CAST => {
+                (GroupingSetKind::GROUPING_SET_SIMPLE, &row.args, row.location)
+            }
+            _ => {
+                let expression = self.expr(node)?;
+                return Ok(self.ast.push_grouping(GroupingItem::Expression(expression), self.ast.expr_span(expression)));
+            }
+        };
+        let mut items = Vec::new();
+        for child in content.iter().flatten() {
+            items.push(self.grouping_item(child)?);
+        }
+        if kind == GroupingSetKind::GROUPING_SET_SIMPLE && items.len() == 1 {
+            return Ok(items[0]);
+        }
+        let children = self.ast.grouping_slice(&items);
+        let item = match kind {
+            GroupingSetKind::GROUPING_SET_EMPTY => GroupingItem::Empty,
+            GroupingSetKind::GROUPING_SET_SIMPLE => GroupingItem::Tuple(children),
+            GroupingSetKind::GROUPING_SET_ROLLUP => GroupingItem::Rollup(children),
+            GroupingSetKind::GROUPING_SET_CUBE => GroupingItem::Cube(children),
+            GroupingSetKind::GROUPING_SET_SETS => GroupingItem::Sets(children),
+            _ => return Err(not_yet(node)),
+        };
+        Ok(self.ast.push_grouping(item, self.at(location)))
     }
 
     pub(super) fn sort_by(&mut self, node: &Node) -> Made<OrderItem> {

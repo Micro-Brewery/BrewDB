@@ -1780,6 +1780,12 @@ impl Binder<'_> {
             )));
         }
         let arguments = ast.expr_list(args).to_vec();
+        if name.len == 1 && (written.eq_ignore_ascii_case("grouping") || written.eq_ignore_ascii_case("grouping_id")) {
+            if distinct || filter != NONE || !sorted.is_empty() {
+                return Err(Error::binder("GROUPING does not accept DISTINCT, FILTER or ORDER BY"));
+            }
+            return self.bind_grouping(ast, &arguments, scope);
+        }
         // `every` is the SQL standard name of `bool_and`, which PostgreSQL has and the pin does not.
         let postgres = self.semantics.function_rules() == FunctionRules::Postgres;
         let unknowns = self.semantics.unknown_types() == UnknownTypes::Postgres;

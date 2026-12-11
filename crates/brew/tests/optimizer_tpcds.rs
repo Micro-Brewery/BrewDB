@@ -107,3 +107,30 @@ fn a_having_made_constant_by_joined_unique_rows_is_applied_before_materializatio
     }
     assert_eq!(rows(&database, sql), vec![vec![Value::BigInt(1)], vec![Value::BigInt(1)]]);
 }
+
+#[test]
+fn a_complex_order_alias_reuses_the_selected_volatile_expression() {
+    let database = Database::new();
+    execute(&database, "CREATE SEQUENCE order_values");
+    assert_eq!(
+        rows(&database, "SELECT nextval('order_values') AS n FROM range(20) ORDER BY -n"),
+        (1..=20).rev().map(|n| vec![Value::BigInt(n)]).collect::<Vec<_>>(),
+    );
+    assert_eq!(rows(&database, "SELECT nextval('order_values')"), vec![vec![Value::BigInt(21)]]);
+}
+
+#[test]
+fn complex_order_aliases_can_also_read_unselected_input_and_grouped_columns() {
+    let database = Database::new();
+    assert_eq!(
+        rows(&database, "SELECT a + 10 AS x FROM (VALUES (2, 30), (1, 10)) t(a, b) ORDER BY x + b"),
+        vec![vec![Value::Integer(11)], vec![Value::Integer(12)]],
+    );
+    assert_eq!(
+        rows(
+            &database,
+            "SELECT CAST(sum(v) AS BIGINT) AS total FROM (VALUES (1, 100), (2, 5)) t(a, v) GROUP BY a ORDER BY total - a"
+        ),
+        vec![vec![Value::BigInt(5)], vec![Value::BigInt(100)]],
+    );
+}

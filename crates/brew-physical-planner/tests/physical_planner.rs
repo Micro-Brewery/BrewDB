@@ -67,6 +67,11 @@ fn all_builtin_logical_operator_families_plan_without_legacy_fallback() {
             2,
         ),
         (
+            "GroupingSets #1 groups=[#0.0::INTEGER] sets=[[0], [], [0]] aggregates=[count_star()::BIGINT]\n  Get memory.main.t AS t #0 [a::INTEGER]",
+            "GroupingSets",
+            2,
+        ),
+        (
             "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n  Get memory.main.a AS a #0 [x::INTEGER]\n  Get memory.main.b AS b #1 [x::INTEGER]",
             "Join",
             3,
@@ -141,6 +146,19 @@ fn all_builtin_logical_operator_families_plan_without_legacy_fallback() {
         std::any::TypeId::of::<TopN>(),
         std::any::TypeId::of::<Distinct>(),
     );
+}
+
+#[test]
+fn grouping_sets_have_a_nonnull_mask_between_keys_and_aggregate_results() {
+    let logical = Plan::parse("GroupingSets #1 groups=[#0.0::INTEGER] sets=[[0], [], [0]] aggregates=[sum(#0.1::INTEGER)::HUGEINT]\n  Get memory.main.t AS t #0 [a::INTEGER, v::INTEGER]").unwrap();
+    let physical = plan_physical(&logical, logical.root()).unwrap();
+    physical.validate(&logical).unwrap();
+    let relation = physical.root().node.downcast_ref::<crate::GroupingSets>().unwrap();
+    assert_eq!(relation.sets.len(), 3);
+    assert_eq!(relation.output.fields()[1].ty, LogicalType::BigInt);
+    assert!(relation.output.fields()[1].not_null);
+    assert_eq!(relation.output.fields()[2].ty, LogicalType::HugeInt);
+    assert!(!relation.output.fields()[0].not_null);
 }
 
 #[test]

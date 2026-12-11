@@ -15,6 +15,7 @@
 mod aggregate_window;
 mod file_scan;
 mod from;
+mod grouping;
 mod order_limit;
 mod set_ops;
 
@@ -174,6 +175,24 @@ pub(crate) struct Aggregation {
     pub(crate) groups: Vec<ExprRef>,
     /// The aggregate calls found so far, which follow the groups in the output.
     pub(crate) aggregates: Vec<ExprRef>,
+    /// Active key positions, when this block has multiple/explicit grouping sets.
+    pub(crate) sets: Option<Arc<[Arc<[u32]>]>>,
+}
+
+impl Aggregation {
+    /// Aggregate calls follow the keys and, for grouping sets, one internal mask column.
+    pub(crate) fn aggregate_offset(&self) -> usize {
+        self.groups.len() + usize::from(self.sets.is_some())
+    }
+
+    pub(crate) fn output_expression(&self, position: usize) -> Option<ExprRef> {
+        if position < self.groups.len() {
+            self.groups.get(position).copied()
+        } else {
+            position.checked_sub(self.aggregate_offset())
+                .and_then(|position| self.aggregates.get(position)).copied()
+        }
+    }
 }
 
 /// The part of a window call being bound, which decides how PostgreSQL words a window inside it.
@@ -201,6 +220,8 @@ pub(crate) enum AliasClause {
     Having,
     /// `QUALIFY`, which reads them as `WHERE` does.
     Qualify,
+    /// A DuckDB ORDER BY expression reads already bound target values by alias.
+    Order,
 }
 
 /// The aliases of a select block's targets, which a clause of the block may name in place of the
@@ -216,6 +237,10 @@ pub(crate) struct Aliases {
     entries: Vec<(String, ast::ExprRef, usize)>,
     /// The clause being bound.
     pub(crate) clause: AliasClause,
+    /// References to the materialized targets for ORDER BY, parallel to entries. A lower
+    /// projection evaluates the targets once before a complex sort expression reads them.
+    ordered: Vec<Option<ExprRef>>,
+    order_index: Option<u32>,
     /// How many targets of the select list are bound, while the select list is.
     pub(crate) defined: usize,
     /// The aliases whose expressions are being bound.
@@ -234,7 +259,7 @@ impl Aliases {
             })
             .map(|(at, target)| (ast.string(target.alias).to_string(), target.expr, at))
             .collect();
-        Self { entries, clause: AliasClause::None, defined: 0, visiting: Vec::new() }
+        Self { entries, clause: AliasClause::None, ordered: Vec::new(), order_index: None, defined: 0, visiting: Vec::new() }
     }
 
     /// The entry for `name` that the clause being bound may follow.
@@ -1438,7 +1463,7 @@ impl<'a> Binder<'a> {
             ast
         };
         let index = self.fresh_index();
-        let aggregation = Aggregation { index, groups: Vec::new(), aggregates: Vec::new() };
+        let aggregation = Aggregation { index, groups: Vec::new(), aggregates: Vec::new(), sets: None };
         let outer = self.aggregation.replace(aggregation);
         self.folding = true;
         let bound = self.bind_expr(ast, call, over);
@@ -1553,6 +1578,10 @@ impl<'a> Binder<'a> {
         let Some(aliases) = &mut self.aliases else {
             unreachable!("an alias was found without any")
         };
+        if aliases.clause == AliasClause::Order {
+            return aliases.ordered.get(at).copied().flatten()
+                .ok_or_else(|| Error::internal("an ORDER BY alias has no bound target"));
+        }
         if aliases.clause == AliasClause::Select {
             if target >= aliases.defined {
                 return Err(Error::binder(format!(
@@ -1588,7 +1617,7 @@ impl<'a> Binder<'a> {
     ) -> Result<(NodeRef, Scope)> {
         let written = ast.select(select);
         let unknowns_kept = std::mem::replace(&mut self.unknowns_kept, false);
-        self.want_ascending |= !written.group_by.is_empty() || written.group_by_all;
+        self.want_ascending |= !written.group_by.is_empty() || !written.groupings.is_empty() || written.group_by_all;
         // A window belongs to the block that wrote it, and a block can be bound inside another one
         // without a subquery in between, so the outer block's runs are put aside for the duration
         // rather than left where a nested block would append to them.
@@ -1631,8 +1660,8 @@ impl<'a> Binder<'a> {
             return Err(Error::binder("a SELECT needs at least one expression to select"));
         }
 
-        let group_items = self.group_items(ast, &written, &targets)?;
-        let aggregating = !group_items.is_empty()
+        let grouping::Items { expressions: group_items, sets } = self.group_items(ast, &written, &targets)?;
+        let aggregating = sets.is_some() || !group_items.is_empty()
             || written.having != NONE
             || self.aggregates(ast, written.qualify)
             || targets.iter().any(|target| self.aggregates(ast, target.expr));
@@ -1645,6 +1674,7 @@ impl<'a> Binder<'a> {
             let everything = groups_everything(ast, &written)?;
             self.unnest_grouping = Some(everything);
             let mut groups = Vec::with_capacity(group_items.len());
+            let mut positions = Vec::with_capacity(group_items.len());
             for &(item, written) in &group_items {
                 // `GROUP BY ALL` groups on what a star or a `COLUMNS` in the list stands for.
                 if everything && let Some(expanded) = self.bind_star_each(ast, item, &input)? {
@@ -1655,7 +1685,15 @@ impl<'a> Binder<'a> {
                 let ty = self.plan.expr_type(group).clone();
                 self.sort_group_operators(&ty, false, ast.leftmost_span(written))?;
                 self.check_sort_collation(group)?;
-                groups.push(group);
+                let position = if sets.is_some() {
+                    groups.iter().position(|&held| self.same_expr(held, group))
+                } else {
+                    None
+                }.unwrap_or_else(|| {
+                    groups.push(group);
+                    groups.len() - 1
+                });
+                positions.push(position as u32);
             }
             self.unnest_here = false;
             self.unnest_grouping = None;
@@ -1664,8 +1702,20 @@ impl<'a> Binder<'a> {
                 node = self.plan_unnests(node, index, &unnests)?;
             }
             let index = self.fresh_index();
+            let sets = sets.map(|sets| -> Result<Arc<[Arc<[u32]>]>> {
+                if groups.len() > 63 {
+                    return Err(Error::binder("grouping sets support at most 63 distinct grouping expressions"));
+                }
+                let sets = sets.into_iter().map(|set| {
+                    let mut keys: Vec<_> = set.into_iter().map(|position| positions[position as usize]).collect();
+                    keys.sort_unstable();
+                    keys.dedup();
+                    Arc::from(keys)
+                }).collect::<Vec<_>>();
+                Ok(sets.into())
+            }).transpose()?;
             let uncollated = self.collate_groups(&mut groups)?;
-            self.aggregation = Some(Aggregation { index, groups, aggregates: Vec::new() });
+            self.aggregation = Some(Aggregation { index, groups, aggregates: Vec::new(), sets });
             self.first_of_groups(uncollated)?;
         }
 
@@ -1729,7 +1779,7 @@ impl<'a> Binder<'a> {
         }
         self.unnest_here = false;
         let visible = exprs.len();
-        self.aliases = outer_aliases;
+        let select_aliases = std::mem::replace(&mut self.aliases, outer_aliases);
 
         if let Some(predicate) = qualify {
             self.clause = "QUALIFY clause";
@@ -1767,7 +1817,22 @@ impl<'a> Binder<'a> {
         self.clause = "ORDER BY clause";
         let mut sorted = Vec::new();
         self.unnest_here = true;
-        let mut keys = self.select_sort_keys(
+        let enclosing_aliases = std::mem::replace(&mut self.aliases, select_aliases);
+        if let Some(aliases) = &mut self.aliases {
+            if self.semantics.sorted_targets() == SortedTargets::Postgres {
+                aliases.clause = AliasClause::None;
+            } else {
+                aliases.clause = AliasClause::Order;
+                aliases.order_index = Some(project);
+                aliases.ordered = aliases.entries.iter().map(|(name, _, _)| {
+                    names.iter().rposition(|held| same_name(held, name)).map(|position| {
+                        let ty = self.plan.expr_type(exprs[position]).clone();
+                        self.plan.add_expression(ColumnExpr::new(ColumnBinding::new(project, position as u32)), ty)
+                    })
+                }).collect();
+            }
+        }
+        let keys = self.select_sort_keys(
             ast,
             query,
             &input,
@@ -1777,7 +1842,9 @@ impl<'a> Binder<'a> {
             &mut names,
             &mut sorted,
             &mut above,
-        )?;
+        );
+        self.aliases = enclosing_aliases;
+        let mut keys = keys?;
         let extra = sorted.iter().any(|key| key.extra);
         // A column that is sorted on, or that `DISTINCT` compares, needs one collation.
         let compared = if written.distinct == Distinct::Yes { visible } else { 0 };
@@ -1820,7 +1887,11 @@ impl<'a> Binder<'a> {
             let index = aggregation.index;
             let groups = self.plan.add_expr_list(&aggregation.groups);
             let aggregates = self.plan.add_expr_list(&aggregation.aggregates);
-            node = self.add_node(logical::Aggregate { input: node, index, groups, aggregates });
+            node = if let Some(sets) = aggregation.sets {
+                self.add_node(logical::GroupingSets { input: node, index, groups, sets, aggregates })
+            } else {
+                self.add_node(logical::Aggregate { input: node, index, groups, aggregates })
+            };
         }
         if !above.is_empty() {
             debug_assert!(self.scalar_subqueries.is_empty(), "a query is waiting to be joined");
@@ -1881,6 +1952,7 @@ impl<'a> Binder<'a> {
             Vec::new()
         };
 
+        node = self.order_projection(node, project, &mut exprs)?;
         let interned: Vec<u32> = names.iter().map(|name| self.plan.intern(name)).collect();
         let exprs_slice = self.plan.add_expr_list(&exprs);
         let names_slice = self.plan.add_name_list(&interned);
@@ -2509,22 +2581,31 @@ impl<'a> Binder<'a> {
         ast: &Ast,
         select: &ast::Select,
         targets: &[ast::Target],
-    ) -> Result<Vec<(ast::ExprRef, ast::ExprRef)>> {
+    ) -> Result<grouping::Items> {
+        if !select.groupings.is_empty() {
+            let (leaves, sets) = grouping::expand(ast, select.groupings)?;
+            let mut expressions = Vec::with_capacity(leaves.len());
+            for item in leaves {
+                let named = self.output_reference(ast, item, targets, "GROUP BY")?;
+                expressions.push((named.unwrap_or(item), item));
+            }
+            return Ok(grouping::Items { expressions, sets: Some(sets) });
+        }
         if groups_everything(ast, select)? {
             // GROUP BY ALL means every target that is not itself an aggregate, which is the set
             // that would otherwise have to be written out again by hand.
-            return Ok(targets
+            return Ok(grouping::Items { expressions: targets
                 .iter()
                 .filter(|target| !self.aggregates(ast, target.expr))
                 .map(|target| (target.expr, target.expr))
-                .collect());
+                .collect(), sets: None });
         }
         let mut items = Vec::new();
         for &item in ast.expr_list(select.group_by) {
             let named = self.output_reference(ast, item, targets, "GROUP BY")?;
             items.push((named.unwrap_or(item), item));
         }
-        Ok(items)
+        Ok(grouping::Items { expressions: items, sets: None })
     }
 
     /// The target a `GROUP BY` or `ORDER BY` term names, when it names one by position or alias.

@@ -58,6 +58,8 @@ pub type SourceRef = u32;
 pub type QueryRef = u32;
 /// An index into `Ast::selects`.
 pub type SelectRef = u32;
+/// An index into [`Ast::groupings`].
+pub type GroupingRef = u32;
 /// An index into `Ast::create_tables`.
 pub type CreateTableRef = u32;
 /// An index into `Ast::create_views`.
@@ -1053,7 +1055,7 @@ pub enum Distinct {
 /// One select block.
 ///
 /// Every optional expression is `NONE` when it is absent rather than an `Option<u32>`, which keeps
-/// the struct at forty bytes and keeps the absent case spelled the same way it is spelled in the
+/// the absent case spelled the same way it is spelled in the
 /// parse tree arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Select {
@@ -1067,6 +1069,9 @@ pub struct Select {
     pub filter: ExprRef,
     /// The `GROUP BY` list, as a run of [`ExprRef`].
     pub group_by: Slice,
+    /// Structured grouping items when the clause contains ROLLUP, CUBE, GROUPING SETS or ().
+    /// Empty for an ordinary GROUP BY; mutually exclusive with `group_by` and `group_by_all`.
+    pub groupings: Slice,
     /// Whether the clause was `GROUP BY ALL`.
     pub group_by_all: bool,
     /// The `HAVING` expression, or `NONE`.
@@ -1084,11 +1089,30 @@ impl Select {
             from: Slice { start: 0, len: 0 },
             filter: NONE,
             group_by: Slice { start: 0, len: 0 },
+            groupings: Slice { start: 0, len: 0 },
             group_by_all: false,
             having: NONE,
             qualify: NONE,
         }
     }
+}
+
+/// One syntactic grouping item. Children index [`Ast::grouping_lists`], retaining grouping
+/// boundaries and duplicate grouping sets until binding resolves expressions and aliases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupingItem {
+    /// One grouping expression.
+    Expression(ExprRef),
+    /// An explicitly empty grouping set, `()`.
+    Empty,
+    /// A composite item such as `(a, b)` inside ROLLUP.
+    Tuple(Slice),
+    /// Prefix grouping sets.
+    Rollup(Slice),
+    /// All combinations of the child grouping items.
+    Cube(Slice),
+    /// An ordered list of grouping sets, including repetitions.
+    Sets(Slice),
 }
 
 /// One entry of a target list.
@@ -1642,6 +1666,12 @@ pub struct Ast {
     pub query_spans: Vec<Span>,
     /// The select arena.
     pub selects: Vec<Select>,
+    /// Structured GROUP BY items, populated only for advanced grouping clauses.
+    pub groupings: Vec<GroupingItem>,
+    /// Source ranges parallel to `groupings`.
+    pub grouping_spans: Vec<Span>,
+    /// Backing store for lists of [`GroupingRef`].
+    pub grouping_lists: Vec<GroupingRef>,
     /// The heterogeneous expression pool.
     pub exprs: ParsedExprPool,
     /// Source ranges parallel to `exprs`.
@@ -1931,6 +1961,16 @@ impl Ast {
     /// One select block.
     pub fn select(&self, index: SelectRef) -> Select {
         self.selects[index as usize]
+    }
+
+    /// Reads a structured grouping item.
+    pub fn grouping(&self, index: GroupingRef) -> GroupingItem {
+        self.groupings[index as usize]
+    }
+
+    /// Reads the children of a structured grouping item or GROUP BY clause.
+    pub fn grouping_list(&self, slice: Slice) -> &[GroupingRef] {
+        &self.grouping_lists[slice.range()]
     }
 
     /// One window.

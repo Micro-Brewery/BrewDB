@@ -14,7 +14,7 @@ use brew_common::{Error, Result};
 use brew_logical_planner as logical;
 use brew_logical_planner::{LogicalOperator, LogicalOperatorVisitor, NodeRef, Plan};
 
-use super::plan_aggregate::{plan_aggregate, plan_consistent};
+use super::plan_aggregate::{plan_aggregate, plan_consistent, plan_grouping_sets};
 use super::plan_cte::{plan_cte_scan, plan_materialized_cte, plan_recursive_cte};
 use super::plan_distinct::plan_distinct;
 use super::plan_dummy::plan_dummy;
@@ -204,6 +204,9 @@ fn is_builtin_operator(op: &dyn LogicalOperator) -> bool {
         fn visit_aggregate(&mut self, _: &logical::Aggregate) {
             self.0 = true;
         }
+        fn visit_grouping_sets(&mut self, _: &logical::GroupingSets) {
+            self.0 = true;
+        }
         fn visit_consistent(&mut self, _: &logical::Consistent) {
             self.0 = true;
         }
@@ -308,6 +311,9 @@ fn plan_builtin_with_visitor(
         }
         fn visit_aggregate(&mut self, op: &logical::Aggregate) {
             self.out = Some(plan_aggregate(self.plan, op, self.inputs, self.operators));
+        }
+        fn visit_grouping_sets(&mut self, op: &logical::GroupingSets) {
+            self.out = Some(plan_grouping_sets(self.plan, op, self.inputs, self.operators));
         }
         fn visit_consistent(&mut self, op: &logical::Consistent) {
             self.out = Some(plan_consistent(self.plan, op));

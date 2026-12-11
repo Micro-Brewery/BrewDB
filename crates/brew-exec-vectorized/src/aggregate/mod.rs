@@ -8,6 +8,7 @@ pub(crate) mod group_distinct;
 pub(crate) mod group_mixed;
 pub(crate) mod group_ranged;
 pub(crate) mod group_sum;
+pub(crate) mod grouping_sets;
 pub(crate) mod merged;
 pub(crate) mod pairs;
 pub(crate) mod table;

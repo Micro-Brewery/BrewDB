@@ -622,6 +622,10 @@ fn expressions(plan: &Plan, node: NodeRef, found: &mut Found) {
                 list(plan, groups, found);
                 list(plan, aggregates, found);
             }
+        } else if let Some(grouping) = matched_relation.downcast_ref::<logical::GroupingSets>() {
+            // The generated mask reads no input column.
+            list(plan, grouping.groups, found);
+            list(plan, grouping.aggregates, found);
         } else if let Some(logical::Window { partition, order, frame, expressions, .. }) =
             matched_relation.downcast_ref::<logical::Window>().copied()
         {

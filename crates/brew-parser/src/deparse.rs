@@ -319,6 +319,8 @@ fn selection(ast: &Ast, index: SelectRef) -> String {
     }
     if held.group_by_all {
         out += " GROUP BY ALL";
+    } else if !held.groupings.is_empty() {
+        out += &format!(" GROUP BY {}", groupings(ast, held.groupings));
     } else if !held.group_by.is_empty() {
         out += &format!(" GROUP BY {}", exprs(ast, held.group_by));
     }
@@ -329,6 +331,19 @@ fn selection(ast: &Ast, index: SelectRef) -> String {
         out += &format!(" QUALIFY {}", expr(ast, held.qualify));
     }
     out
+}
+
+/// Writes structured grouping items without flattening composite or repeated sets.
+pub fn groupings(ast: &Ast, items: Slice) -> String {
+    use crate::ast::GroupingItem;
+    ast.grouping_list(items).iter().map(|&item| match ast.grouping(item) {
+        GroupingItem::Expression(expression) => expr(ast, expression),
+        GroupingItem::Empty => "()".to_string(),
+        GroupingItem::Tuple(children) => format!("({})", groupings(ast, children)),
+        GroupingItem::Rollup(children) => format!("ROLLUP ({})", groupings(ast, children)),
+        GroupingItem::Cube(children) => format!("CUBE ({})", groupings(ast, children)),
+        GroupingItem::Sets(children) => format!("GROUPING SETS ({})", groupings(ast, children)),
+    }).collect::<Vec<_>>().join(", ")
 }
 
 /// One entry of a target list, with its alias if it was given one.

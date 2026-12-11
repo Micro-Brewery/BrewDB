@@ -735,8 +735,7 @@ impl Binder<'_> {
         if let Some(aggregation) = &self.aggregation
             && aggregation.index == binding.table
         {
-            let made =
-                aggregation.groups.iter().chain(&aggregation.aggregates).nth(column).copied();
+            let made = aggregation.output_expression(column);
             return made.map_or(Ok(None), |made| self.derive_pin(made));
         }
         let plan = self.plan();
