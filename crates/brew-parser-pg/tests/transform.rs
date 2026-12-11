@@ -14,6 +14,13 @@ use brew_parser::shape;
 use brew_parser_pg::transform::{Refused, transform};
 
 const SAME: &[&str] = &[
+    "select a, b, sum(v), grouping(a, b) from t group by rollup(a, b)",
+    "select a from t group by c, rollup((a, b), c)",
+    "select a from t group by grouping sets ((a, b), (a), (), (a, b))",
+    "select a from t group by cube(a, b)",
+    "select count(*) from t group by ()",
+    "select a from t group by rollup(row(a, b), c)",
+    "select a from t group by grouping sets (rollup((a, b), c), (a), ())",
     "select 1, 'a', 1.5, null, true, false, -1, -1.5, +2, - a, 10000000000",
     "select a from t where a in (1, 2) and b not in (3) or not c",
     "select * from t1 join t2 on t1.a = t2.a left join t3 using (a) cross join t4, t5 natural full join t6",

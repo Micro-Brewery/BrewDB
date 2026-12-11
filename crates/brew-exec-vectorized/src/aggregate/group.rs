@@ -1533,8 +1533,27 @@ impl<'a> Aggregate<'a> {
         aggregates: Slice,
         memory: &Memory,
     ) -> Result<(Self, Buffered)> {
+        Self::new_expressions(
+            plan,
+            input,
+            index,
+            plan.expr_list(groups),
+            plan.expr_list(aggregates),
+            memory,
+        )
+    }
+
+    /// The same kernel with explicit roots, used by each member of a grouping set.
+    pub(crate) fn new_expressions(
+        plan: &'a Plan,
+        input: &Schema,
+        index: u32,
+        groups: &[ExprRef],
+        aggregates: &[ExprRef],
+        memory: &Memory,
+    ) -> Result<(Self, Buffered)> {
         let input_schema = input.clone();
-        let groups: Vec<ExprRef> = plan.expr_list(groups).to_vec();
+        let groups = groups.to_vec();
         let constants: Vec<Option<Value>> = groups
             .iter()
             .map(|&group| {
@@ -1548,7 +1567,7 @@ impl<'a> Aggregate<'a> {
             .filter_map(|(&group, value)| value.is_none().then_some(group))
             .collect();
         let mut calls = Vec::new();
-        for &reference in plan.expr_list(aggregates) {
+        for &reference in aggregates {
             let Some(&AggregateExpr { name, args, distinct, filter }) =
                 plan.expr_as::<AggregateExpr>(reference)
             else {
@@ -7007,136 +7026,30 @@ fn set(slot: &mut Value, column: &Vector, row: usize) -> Result<()> {
     Ok(())
 }
 
-impl Sink for Aggregate<'_> {
-    type Local = Partitioned;
-
-    /// A grouped aggregate finishes on every thread the query was given.
-    ///
-    /// Its finish is a merge of radix partitions and nothing a partition holds depends on any other
-    /// partition, so it is as wide as there are partitions to take. That is not the same width as
-    /// the scan underneath it, which is cut by how many rows the file has, and the two used to be
-    /// the same number because a pipeline borrowed threads for its source and then finished on
-    /// those. On a thirty two thread machine `GROUP BY WatchID, ClientIP` over a million rows was
-    /// merging a million groups on the sixteen threads the scan asked for.
-    ///
-    /// Asked for everything rather than for a guess, because this is asked before a row has been
-    /// read and there is nothing here yet to guess from. An ungrouped aggregate is one group made
-    /// when the instance is and has no merge to spread, so it says one and the pipeline borrows
-    /// whatever its source wanted.
-    fn finalize_degree(&self, ceiling: usize) -> usize {
-        if self.groups.is_empty() { 1 } else { ceiling }
-    }
-
-    /// A row costs a grouped aggregate far more than it costs the operators it sits above.
-    ///
-    /// It builds the row's key, hashes it, probes a table with the hash, and compares the key
-    /// against whatever it landed on, and only then does it fold the row's values into a state.
-    /// None of that is the one load and one store an ordinary operator spends, and the probe is a
-    /// random access into a table that a query with many groups has no hope of keeping in cache.
-    ///
-    /// What is counted is the key, because the key is what all four of those steps are about and
-    /// it is the one thing about the cost that is known before a row is read. A column of it is
-    /// worth one and a variable width column of it is worth three more, since a `VARCHAR` key is
-    /// hashed over its bytes rather than over a register and compared the same way. Measured on
-    /// ClickBench 39, whose key is three narrow integers beside two wide strings, the aggregate
-    /// spends a hundred and eleven nanoseconds a row against the two or three a plain projection
-    /// does, and this counts it as eleven.
-    ///
-    /// The key and the arguments are worked out here rather than by a projection underneath, so
-    /// the steps that compute them are counted too. ClickBench 42 groups by
-    /// `DATE_TRUNC('minute', EventTime)` and there is no `Project` in its pipeline at all, because
-    /// the truncation is a step of this operator's own expressions.
-    ///
-    /// An ungrouped aggregate over bare columns has no key, no table and nothing to compute, so it
-    /// answers zero and the rule above the scan is left exactly as it was.
-    fn weight(&self) -> usize {
-        let keys = self.keys.iter().map(|&key| {
-            let ty = self.plan.expr_type(key);
-            if ty.physical() == PhysicalType::Varlen || ty.is_nested() { 4 } else { 1 }
-        });
-        keys.sum::<usize>() + self.inputs.passes()
-    }
-
-    fn local(&self) -> Partitioned {
-        self.started.fetch_add(1, Ordering::Relaxed);
-        let shared_sum = self.shared_sum_exchange().is_some();
-        Partitioned {
-            mixed: group_mixed::Local::new(&self.memory),
-            counted: group_count::Local::new(&self.memory),
-            ranged: group_ranged::Local::new(&self.memory),
-            shared_sum: group_sum::Local::new(&self.memory),
-            grouped_distinct: group_distinct::Local::new(&self.memory),
-            wide_distinct: group_distinct::WideLocal::new(&self.memory),
-            encoded: false,
-            encoded_records: EncodedRecords::new(self.keys.len()),
-            encoded_memory: self.memory.reservation(),
-            radix_distinct: false,
-            radix_distinct_records: (0..RADIX_PARTITIONS)
-                .map(|_| BigIntDistinctPartition::default())
-                .collect(),
-            radix_distinct_memory: self.memory.reservation(),
-            fixed: false,
-            fixed_records: (0..RADIX_PARTITIONS).map(|_| FixedRun::default()).collect(),
-            fixed_blocks: FixedBlocks::default(),
-            fixed_memory: self.memory.reservation(),
-            dense: false,
-            dense_codes: (0..DENSE_PARTITIONS).map(|_| Blocks::default()).collect(),
-            dense_nulls: 0,
-            dense_memory: self.memory.reservation(),
-            single: (!shared_sum).then(|| self.start()),
-            closed: None,
-            ran: Vec::new(),
-            ran_memory: self.memory.reservation(),
-            installed: false,
-            expressions: self.inputs.scratch(),
-            spreading: Spreading::new(),
-            own: (0..RADIX_PARTITIONS).map(|_| None).collect(),
-            folded: 0,
+impl Aggregate<'_> {
+    /// Roots after the kernel's aggregate-state sharing decisions, in `rows_of` order.
+    pub(crate) fn input_roots(&self) -> Vec<ExprRef> {
+        let mut roots = self.keys.clone();
+        for call in &self.calls {
+            if call.folds() {
+                roots.extend_from_slice(&call.args);
+            }
+            roots.extend(call.filter);
         }
+        roots
     }
 
-    /// Refused for a limit pushed down into an aggregate with no groups, and for nothing else.
-    ///
-    /// A pushed down limit used to be refused outright. `max_groups` stops the table opening groups
-    /// once an unordered limit above cannot observe another, and every instance would stop at its
-    /// own tenth group while the rows of the groups it dropped kept arriving, so `count(*)` came back
-    /// short. That is #474's trick, which is worth keeping, and the price of keeping it was that the
-    /// aggregate under it ran on one thread.
-    ///
-    /// It no longer is. [`Aggregate::agree`] settles the groups between the instances before any of
-    /// them can open one of its own, so they all stop at the same tenth group and a row that one of
-    /// them drops is a row all of them drop. What is refused here is a limit over an aggregate with
-    /// no group expressions, where there is one slot, no key to agree on and nothing to divide.
-    ///
-    /// A grouped count over one column is refused as well, because that is the shape the dense count
-    /// takes when the column turns out to carry a stable dictionary, and the dense count answers a
-    /// partition at a time in whatever order the partitions finish. Nothing above it usually cares,
-    /// because a group by over a dictionary is on its way to a sort. Under a raw limit it would
-    /// decide which ten rows come out, and that is not a thing to leave to a race.
-    ///
-    /// Spilling used to be refused here too, because a key could be in one instance's table and in
-    /// another instance's spill file at once. Partitioning answers that: a partition's file only
-    /// ever holds keys belonging to that partition, so the key is either finished in the partition
-    /// or absent from it, which is the invariant spilling rested on all along.
-    fn parallel(&self) -> bool {
-        self.max_groups.is_none() || (!self.alone && !(self.count_only && self.keys.len() == 1))
+    /// Fold roots evaluated once by the enclosing grouping-sets operator.
+    pub(crate) fn sink_evaluated(
+        &self,
+        evaluated: Vec<Vector>,
+        rows: usize,
+        local: &mut Partitioned,
+    ) -> Result<Progress> {
+        self.sink_rows(self.rows_of(evaluated, rows, None)?, local)
     }
 
-    /// One chunk, either into this instance's own table or split across the shared partitions.
-    ///
-    /// An instance starts with a table of its own, because splitting a chunk is not free and a small
-    /// aggregate never earns it back. It keeps that table until it holds [`PARTITION_FROM`] groups
-    /// and there is more than one instance to share with, and then hands what it has to the
-    /// partitions and folds into them from that point on.
-    ///
-    /// The two sweeps are what makes the partitioned half scale. Gathering a partition's rows out of
-    /// the chunk is a copy of every column and it happens before any lock is taken, so an instance
-    /// never holds a partition while it copies. Then the partitions are tried in turn from a rotating
-    /// start, and one that is already being folded into is put aside rather than waited for. The
-    /// second sweep waits for what is left, by which time the instance that held it has usually moved
-    /// on. Without this, every instance asked for partition zero first and thirty two threads queued
-    /// behind one lock before doing any work at all.
-    fn sink(&self, chunk: &Chunk, local: &mut Partitioned) -> Result<Progress> {
+    fn sink_rows(&self, rows: Rows, local: &mut Partitioned) -> Result<Progress> {
         let Partitioned {
             mixed,
             counted,
@@ -7163,17 +7076,11 @@ impl Sink for Aggregate<'_> {
             ran,
             ran_memory,
             installed,
-            expressions,
+            expressions: _,
             spreading,
             own,
             folded,
         } = local;
-        // A scan sends an empty chunk built from constant vectors for a part it kept no rows of,
-        // and those vectors carry none of the codes a coded exchange plans its shape from.
-        if chunk.is_empty() {
-            return Ok(Progress::More);
-        }
-        let rows = self.read(chunk, expressions)?;
         if let Some(exchange) = self.shared_sum_exchange() {
             let rows = rows.settled()?;
             exchange.count_buffered(&rows.keys[0], &rows.arguments[0][0], rows.rows, shared_sum)?;
@@ -7434,6 +7341,144 @@ impl Sink for Aggregate<'_> {
         }
         self.open(&rows, single, installed, spreading, own, folded)?;
         Ok(Progress::More)
+    }
+}
+
+impl Sink for Aggregate<'_> {
+    type Local = Partitioned;
+
+    /// A grouped aggregate finishes on every thread the query was given.
+    ///
+    /// Its finish is a merge of radix partitions and nothing a partition holds depends on any other
+    /// partition, so it is as wide as there are partitions to take. That is not the same width as
+    /// the scan underneath it, which is cut by how many rows the file has, and the two used to be
+    /// the same number because a pipeline borrowed threads for its source and then finished on
+    /// those. On a thirty two thread machine `GROUP BY WatchID, ClientIP` over a million rows was
+    /// merging a million groups on the sixteen threads the scan asked for.
+    ///
+    /// Asked for everything rather than for a guess, because this is asked before a row has been
+    /// read and there is nothing here yet to guess from. An ungrouped aggregate is one group made
+    /// when the instance is and has no merge to spread, so it says one and the pipeline borrows
+    /// whatever its source wanted.
+    fn finalize_degree(&self, ceiling: usize) -> usize {
+        if self.groups.is_empty() { 1 } else { ceiling }
+    }
+
+    /// A row costs a grouped aggregate far more than it costs the operators it sits above.
+    ///
+    /// It builds the row's key, hashes it, probes a table with the hash, and compares the key
+    /// against whatever it landed on, and only then does it fold the row's values into a state.
+    /// None of that is the one load and one store an ordinary operator spends, and the probe is a
+    /// random access into a table that a query with many groups has no hope of keeping in cache.
+    ///
+    /// What is counted is the key, because the key is what all four of those steps are about and
+    /// it is the one thing about the cost that is known before a row is read. A column of it is
+    /// worth one and a variable width column of it is worth three more, since a `VARCHAR` key is
+    /// hashed over its bytes rather than over a register and compared the same way. Measured on
+    /// ClickBench 39, whose key is three narrow integers beside two wide strings, the aggregate
+    /// spends a hundred and eleven nanoseconds a row against the two or three a plain projection
+    /// does, and this counts it as eleven.
+    ///
+    /// The key and the arguments are worked out here rather than by a projection underneath, so
+    /// the steps that compute them are counted too. ClickBench 42 groups by
+    /// `DATE_TRUNC('minute', EventTime)` and there is no `Project` in its pipeline at all, because
+    /// the truncation is a step of this operator's own expressions.
+    ///
+    /// An ungrouped aggregate over bare columns has no key, no table and nothing to compute, so it
+    /// answers zero and the rule above the scan is left exactly as it was.
+    fn weight(&self) -> usize {
+        let keys = self.keys.iter().map(|&key| {
+            let ty = self.plan.expr_type(key);
+            if ty.physical() == PhysicalType::Varlen || ty.is_nested() { 4 } else { 1 }
+        });
+        keys.sum::<usize>() + self.inputs.passes()
+    }
+
+    fn local(&self) -> Partitioned {
+        self.started.fetch_add(1, Ordering::Relaxed);
+        let shared_sum = self.shared_sum_exchange().is_some();
+        Partitioned {
+            mixed: group_mixed::Local::new(&self.memory),
+            counted: group_count::Local::new(&self.memory),
+            ranged: group_ranged::Local::new(&self.memory),
+            shared_sum: group_sum::Local::new(&self.memory),
+            grouped_distinct: group_distinct::Local::new(&self.memory),
+            wide_distinct: group_distinct::WideLocal::new(&self.memory),
+            encoded: false,
+            encoded_records: EncodedRecords::new(self.keys.len()),
+            encoded_memory: self.memory.reservation(),
+            radix_distinct: false,
+            radix_distinct_records: (0..RADIX_PARTITIONS)
+                .map(|_| BigIntDistinctPartition::default())
+                .collect(),
+            radix_distinct_memory: self.memory.reservation(),
+            fixed: false,
+            fixed_records: (0..RADIX_PARTITIONS).map(|_| FixedRun::default()).collect(),
+            fixed_blocks: FixedBlocks::default(),
+            fixed_memory: self.memory.reservation(),
+            dense: false,
+            dense_codes: (0..DENSE_PARTITIONS).map(|_| Blocks::default()).collect(),
+            dense_nulls: 0,
+            dense_memory: self.memory.reservation(),
+            single: (!shared_sum).then(|| self.start()),
+            closed: None,
+            ran: Vec::new(),
+            ran_memory: self.memory.reservation(),
+            installed: false,
+            expressions: self.inputs.scratch(),
+            spreading: Spreading::new(),
+            own: (0..RADIX_PARTITIONS).map(|_| None).collect(),
+            folded: 0,
+        }
+    }
+
+    /// Refused for a limit pushed down into an aggregate with no groups, and for nothing else.
+    ///
+    /// A pushed down limit used to be refused outright. `max_groups` stops the table opening groups
+    /// once an unordered limit above cannot observe another, and every instance would stop at its
+    /// own tenth group while the rows of the groups it dropped kept arriving, so `count(*)` came back
+    /// short. That is #474's trick, which is worth keeping, and the price of keeping it was that the
+    /// aggregate under it ran on one thread.
+    ///
+    /// It no longer is. [`Aggregate::agree`] settles the groups between the instances before any of
+    /// them can open one of its own, so they all stop at the same tenth group and a row that one of
+    /// them drops is a row all of them drop. What is refused here is a limit over an aggregate with
+    /// no group expressions, where there is one slot, no key to agree on and nothing to divide.
+    ///
+    /// A grouped count over one column is refused as well, because that is the shape the dense count
+    /// takes when the column turns out to carry a stable dictionary, and the dense count answers a
+    /// partition at a time in whatever order the partitions finish. Nothing above it usually cares,
+    /// because a group by over a dictionary is on its way to a sort. Under a raw limit it would
+    /// decide which ten rows come out, and that is not a thing to leave to a race.
+    ///
+    /// Spilling used to be refused here too, because a key could be in one instance's table and in
+    /// another instance's spill file at once. Partitioning answers that: a partition's file only
+    /// ever holds keys belonging to that partition, so the key is either finished in the partition
+    /// or absent from it, which is the invariant spilling rested on all along.
+    fn parallel(&self) -> bool {
+        self.max_groups.is_none() || (!self.alone && !(self.count_only && self.keys.len() == 1))
+    }
+
+    /// One chunk, either into this instance's own table or split across the shared partitions.
+    ///
+    /// An instance starts with a table of its own, because splitting a chunk is not free and a small
+    /// aggregate never earns it back. It keeps that table until it holds [`PARTITION_FROM`] groups
+    /// and there is more than one instance to share with, and then hands what it has to the
+    /// partitions and folds into them from that point on.
+    ///
+    /// The two sweeps are what makes the partitioned half scale. Gathering a partition's rows out of
+    /// the chunk is a copy of every column and it happens before any lock is taken, so an instance
+    /// never holds a partition while it copies. Then the partitions are tried in turn from a rotating
+    /// start, and one that is already being folded into is put aside rather than waited for. The
+    /// second sweep waits for what is left, by which time the instance that held it has usually moved
+    /// on. Without this, every instance asked for partition zero first and thirty two threads queued
+    /// behind one lock before doing any work at all.
+    fn sink(&self, chunk: &Chunk, local: &mut Partitioned) -> Result<Progress> {
+        if chunk.is_empty() {
+            return Ok(Progress::More);
+        }
+        let rows = self.read(chunk, &mut local.expressions)?;
+        self.sink_rows(rows, local)
     }
 
     /// The end of one instance, which is nothing at all if it was already partitioning.

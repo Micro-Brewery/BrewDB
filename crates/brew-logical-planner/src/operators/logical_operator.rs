@@ -80,6 +80,10 @@ pub trait LogicalOperatorVisitor {
     fn visit_top_n(&mut self, op: &super::TopN);
     fn visit_distinct(&mut self, op: &super::Distinct);
     fn visit_aggregate(&mut self, op: &super::Aggregate);
+    /// Visits a multi-set aggregation; visitors without a family-specific rule keep it opaque.
+    fn visit_grouping_sets(&mut self, op: &super::GroupingSets) {
+        self.visit_extension(op);
+    }
     fn visit_consistent(&mut self, op: &super::Consistent);
     fn visit_join(&mut self, op: &super::Join);
     fn visit_cross_product(&mut self, op: &super::CrossProduct);

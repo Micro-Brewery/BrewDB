@@ -3,6 +3,113 @@
 use super::*;
 
 impl<'a> Binder<'a> {
+    /// Complex ORDER BY aliases read selected values from a lower projection. This preserves
+    /// one evaluation of volatile calls and scalar subqueries, rather than copying them into
+    /// another expression in the same projection (whose evaluator may evaluate them again).
+    pub(super) fn order_projection(
+        &mut self,
+        input: NodeRef,
+        index: u32,
+        exprs: &mut Vec<ExprRef>,
+    ) -> Result<NodeRef> {
+        use brew_expr::{ExprArena, ExprRewriter, RewriteControl};
+        use std::collections::BTreeMap;
+
+        let dependent: Vec<bool> = exprs
+            .iter()
+            .map(|&expr| {
+                let mut found = false;
+                self.plan.read_columns(expr, &mut |_, binding| found |= binding.table == index);
+                found
+            })
+            .collect();
+        if !dependent.iter().any(|&found| found) {
+            return Ok(input);
+        }
+        let below = self.fresh_index();
+        let mut values = Vec::new();
+        let positions: Vec<Option<usize>> = exprs
+            .iter()
+            .zip(&dependent)
+            .map(|(&expr, &dependent)| {
+                if dependent {
+                    None
+                } else {
+                    let position = values.len();
+                    values.push(expr);
+                    Some(position)
+                }
+            })
+            .collect();
+        let mut columns = BTreeMap::new();
+        for (position, &expr) in values.iter().enumerate() {
+            if let Some(column) = self.plan.expr_as::<ColumnExpr>(expr) {
+                columns.entry(column.binding).or_insert(position);
+            }
+        }
+        struct Carry<'a> {
+            from: u32,
+            to: u32,
+            positions: &'a [Option<usize>],
+            values: &'a mut Vec<ExprRef>,
+            columns: &'a mut BTreeMap<ColumnBinding, usize>,
+        }
+        impl ExprRewriter for Carry<'_> {
+            fn pre_rewrite(
+                &mut self,
+                arena: &mut ExprArena,
+                expr: ExprRef,
+            ) -> Result<RewriteControl> {
+                let Some(&ColumnExpr { binding }) = arena.expr_as::<ColumnExpr>(expr) else {
+                    return Ok(RewriteControl::Continue);
+                };
+                let position = if binding.table == self.from {
+                    self.positions.get(binding.column as usize).copied().flatten().ok_or_else(
+                        || Error::internal("a sort alias depends on an uncomputed target"),
+                    )?
+                } else {
+                    *self.columns.entry(binding).or_insert_with(|| {
+                        let position = self.values.len();
+                        self.values.push(expr);
+                        position
+                    })
+                };
+                let ty = arena.expr_type(expr).clone();
+                Ok(RewriteControl::Replace(arena.add_expression(
+                    ColumnExpr::new(ColumnBinding::new(self.to, position as u32)),
+                    ty,
+                )))
+            }
+        }
+        let mut upper = Vec::with_capacity(exprs.len());
+        for (position, &expr) in exprs.iter().enumerate() {
+            let rewritten = if let Some(position) = positions[position] {
+                let ty = self.plan.expr_type(expr).clone();
+                self.column(below, position, ty)
+            } else {
+                brew_expr::rewrite_expr(
+                    self.plan.expr_arena_mut(),
+                    expr,
+                    &mut Carry {
+                        from: index,
+                        to: below,
+                        positions: &positions,
+                        values: &mut values,
+                        columns: &mut columns,
+                    },
+                )?
+            };
+            upper.push(rewritten);
+        }
+        let names: Vec<_> = (0..values.len())
+            .map(|position| self.plan.intern(&format!("sort_input_{position}")))
+            .collect();
+        let values = self.plan.add_expr_list(&values);
+        let names = self.plan.add_name_list(&names);
+        *exprs = upper;
+        Ok(self.add_node(logical::Project { input, index: below, exprs: values, names }))
+    }
+
     /// Sort keys for a select, projecting anything sorted on that is not already selected.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn select_sort_keys(

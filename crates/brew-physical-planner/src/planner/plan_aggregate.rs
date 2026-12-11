@@ -53,3 +53,33 @@ pub(super) fn plan_consistent(
         provided: Properties { boundedness: Boundedness::Finite },
     }))
 }
+
+pub(super) fn plan_grouping_sets(
+    plan: &Plan,
+    op: &logical::GroupingSets,
+    inputs: &[usize],
+    operators: &[Operator],
+) -> Result<Arc<dyn PhysicalOperator>> {
+    let input = *inputs.first().ok_or_else(|| Error::internal("grouping sets missing input"))?;
+    let mut exprs = plan.expr_list(op.groups).to_vec();
+    let mut fields: Vec<_> = exprs
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| Field::new(format!("g{i}"), plan.expr_type(e).clone()))
+        .collect();
+    fields.push(Field::required("grouping_mask", brew_common::LogicalType::BigInt));
+    for (i, &e) in plan.expr_list(op.aggregates).iter().enumerate() {
+        exprs.push(e);
+        fields.push(Field::new(format!("a{i}"), plan.expr_type(e).clone()));
+    }
+    Ok(Arc::new(crate::GroupingSets {
+        input,
+        index: op.index,
+        groups: op.groups,
+        sets: Arc::clone(&op.sets),
+        aggregates: op.aggregates,
+        exprs,
+        output: Schema::numbered(fields, op.index),
+        provided: operators[input].node.properties(),
+    }))
+}

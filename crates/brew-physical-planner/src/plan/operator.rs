@@ -58,6 +58,10 @@ pub trait PhysicalOperatorVisitor {
     fn visit_top_n(&mut self, op: &crate::TopN);
     fn visit_distinct(&mut self, op: &crate::Distinct);
     fn visit_aggregate(&mut self, op: &crate::Aggregate);
+    /// Visits a multi-set aggregation; unsupported consumers decline it as an extension.
+    fn visit_grouping_sets(&mut self, op: &crate::GroupingSets) {
+        self.visit_extension(op);
+    }
     fn visit_consistent(&mut self, op: &crate::Consistent);
     fn visit_join(&mut self, op: &crate::Join);
     fn visit_cross_product(&mut self, op: &crate::CrossProduct);

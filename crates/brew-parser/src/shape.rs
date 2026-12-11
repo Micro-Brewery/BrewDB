@@ -292,6 +292,24 @@ impl Shape<'_> {
         }
     }
 
+    fn groupings(&self, items: Slice) -> String {
+        use crate::ast::GroupingItem;
+        let list = self
+            .ast
+            .grouping_list(items)
+            .iter()
+            .map(|&item| match self.ast.grouping(item) {
+                GroupingItem::Expression(expression) => self.expr(expression),
+                GroupingItem::Empty => "empty".to_string(),
+                GroupingItem::Tuple(children) => format!("tuple{}", self.groupings(children)),
+                GroupingItem::Rollup(children) => format!("rollup{}", self.groupings(children)),
+                GroupingItem::Cube(children) => format!("cube{}", self.groupings(children)),
+                GroupingItem::Sets(children) => format!("sets{}", self.groupings(children)),
+            })
+            .collect::<Vec<_>>();
+        format!("[{}]", list.join(", "))
+    }
+
     fn query(&self, index: QueryRef) -> String {
         if index == NONE {
             return "-".to_string();
@@ -327,7 +345,11 @@ impl Shape<'_> {
                     self.targets(select.targets),
                     from.join(", "),
                     self.expr(select.filter),
-                    self.exprs(select.group_by),
+                    if select.groupings.is_empty() {
+                        self.exprs(select.group_by)
+                    } else {
+                        self.groupings(select.groupings)
+                    },
                     select.group_by_all,
                     self.expr(select.having),
                     self.expr(select.qualify)

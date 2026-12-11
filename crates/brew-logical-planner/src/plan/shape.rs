@@ -275,6 +275,9 @@ impl Shape {
                 .copied()
                 .map(|logical::Aggregate { input, .. }| (input,))
                 .or_else(|| {
+                    matched_relation.downcast_ref::<logical::GroupingSets>().map(|op| (op.input,))
+                })
+                .or_else(|| {
                     matched_relation
                         .downcast_ref::<logical::Window>()
                         .copied()

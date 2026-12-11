@@ -43,6 +43,29 @@ fn tail<T>(vector: &[T], start: usize) -> Slice {
 }
 
 impl Ast {
+    /// Adds a structured grouping item with its written range.
+    ///
+    /// # Panics
+    ///
+    /// If the arena contains more than `u32::MAX` grouping items.
+    pub fn push_grouping(
+        &mut self,
+        item: crate::ast::GroupingItem,
+        span: Span,
+    ) -> crate::ast::GroupingRef {
+        let index = u32::try_from(self.groupings.len()).expect("grouping arena fits u32");
+        self.groupings.push(item);
+        self.grouping_spans.push(span);
+        index
+    }
+
+    /// Adds a list of structured grouping items.
+    pub fn grouping_slice(&mut self, items: &[crate::ast::GroupingRef]) -> Slice {
+        let start = self.grouping_lists.len();
+        self.grouping_lists.extend_from_slice(items);
+        tail(&self.grouping_lists, start)
+    }
+
     /// Add an expression that covers `span`.
     pub fn push_expr(&mut self, expr: impl InsertParsedExpression, span: Span) -> ExprRef {
         let index = expr.insert(&mut self.exprs);

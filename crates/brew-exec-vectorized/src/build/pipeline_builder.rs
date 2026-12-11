@@ -427,6 +427,14 @@ impl<'a> Building<'a, '_> {
                 ));
             }
 
+            fn visit_grouping_sets(&mut self, operator: &brew_physical_planner::GroupingSets) {
+                self.out = Some(self.builder.lower_physical_grouping_sets(
+                    self.physical,
+                    self.at,
+                    operator,
+                ));
+            }
+
             fn visit_limit(&mut self, limit_op: &brew_physical_planner::Limit) {
                 self.out = Some((|| {
                     let plan = self.builder.plan;
@@ -1192,6 +1200,37 @@ impl<'a> Building<'a, '_> {
         Ok(Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline))
     }
 
+    fn lower_physical_grouping_sets(
+        &mut self,
+        physical: &PhysicalPlan,
+        at: usize,
+        operator: &brew_physical_planner::GroupingSets,
+    ) -> Result<Segment<'a>> {
+        self.sideways = None;
+        self.above.clear();
+        self.cutoff = None;
+        let below = self.lower_physical_node(physical, operator.input)?;
+        let (aggregate, out) = crate::aggregate::grouping_sets::GroupingSets::new(
+            self.plan,
+            &below.schema,
+            operator,
+            self.memory,
+            self.session,
+            self.cancel,
+        )?;
+        let reference = physical.operators()[at].logical;
+        let id = self.shape.operator(reference);
+        let pipeline = self.shape.pipeline(reference);
+        let counters = self.watch(reference, id, pipeline, "GroupingSets", None);
+        let reading = Arc::clone(&counters);
+        self.close(below, pipeline, Arc::new(Watched::new(aggregate, counters)));
+        Ok(Segment::reading(
+            brew_pipeline::watch_source(out, reading),
+            operator.output.clone(),
+            pipeline,
+        ))
+    }
+
     fn lower_physical_aggregate(
         &mut self,
         physical: &PhysicalPlan,
@@ -1572,6 +1611,9 @@ fn builtin_physical_arity(node: &dyn PhysicalOperator) -> Option<usize> {
             self.0 = Some(1);
         }
         fn visit_aggregate(&mut self, _: &brew_physical_planner::Aggregate) {
+            self.0 = Some(1);
+        }
+        fn visit_grouping_sets(&mut self, _: &brew_physical_planner::GroupingSets) {
             self.0 = Some(1);
         }
         fn visit_window(&mut self, _: &brew_physical_planner::Window) {

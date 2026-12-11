@@ -117,6 +117,9 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Carried]) -> Carried {
         }
     }
     impl crate::operators::LogicalOperatorVisitor for RidVisitor<'_> {
+        fn visit_grouping_sets(&mut self, _: &logical::GroupingSets) {
+            self.out = Carried::none();
+        }
         fn visit_get(&mut self, op: &logical::Get) {
             self.out = Carried::of(op.index);
         }
@@ -403,6 +406,20 @@ mod tests {
         let node = plan.add_node(logical::Aggregate { input, index: 1, groups, aggregates: empty });
         plan.set_root(node);
         assert!(root(&plan).is_empty(), "a group is not a row of anything");
+
+        let mut plan = Plan::new();
+        let input = scan(&mut plan, 0);
+        let group = column(&mut plan, 0, 0);
+        let groups = plan.add_expr_list(&[group]);
+        let aggregates = plan.add_expr_list(&[]);
+        let sets = std::sync::Arc::from([
+            std::sync::Arc::<[u32]>::from([0]),
+            std::sync::Arc::<[u32]>::from([]),
+        ]);
+        let node =
+            plan.add_node(logical::GroupingSets { input, index: 1, groups, sets, aggregates });
+        plan.set_root(node);
+        assert!(root(&plan).is_empty(), "a subtotal does not identify a base row");
 
         let mut plan = Plan::new();
         let input = scan(&mut plan, 0);
