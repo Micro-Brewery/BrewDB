@@ -206,14 +206,7 @@ jobs:
       - name: cargo xtask bench
         run: cargo xtask bench
 
-  # The committed corpus in brewdb-testing, which says what brew can do today and is never
-  # allowed to go down. It runs there too, against the published pin, and that run finds out about
-  # a regression days after the commit that caused it. This one runs against the tree in front of
-  # it: the shell it just built, and the library patched to the same tree rather than to the pin.
-  #
-  # The upstream sqllogictest percentage is not here and should not be. That is a measurement over
-  # files this project does not control, it is published in the other repository, and a number that
-  # moves when somebody else adds a file cannot be a required check.
+  # Exercise BrewDB's regression corpus and the harness's DuckDB compatibility cases.
   conform:
     name: the committed corpus still passes
     needs: quick
@@ -234,7 +227,12 @@ jobs:
         with:
           path: brew
       - name: checkout brewdb-testing
-        run: git clone --depth 1 ssh://git@code.fineres.com:7999/~wenlong/brewdb-testing.git brewdb-testing
+        run: |
+          rev=$(python3 -c 'import tomllib; print(tomllib.load(open("brew/tests/slt/Cargo.toml", "rb"))["dev-dependencies"]["brewdb-testing"]["rev"])')
+          git init brewdb-testing
+          git -C brewdb-testing fetch --depth 1 ssh://git@code.fineres.com:7999/~wenlong/brewdb-testing.git "$rev"
+          git -C brewdb-testing checkout --detach FETCH_HEAD
+          echo "BREW_COMPAT_DUCKDB=$(brewdb-testing/scripts/duckdb)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2.9.2
         with:
           workspaces: brew
