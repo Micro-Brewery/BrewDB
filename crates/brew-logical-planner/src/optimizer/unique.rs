@@ -64,11 +64,11 @@ use crate::plan::{
 };
 use brew_common::{Class, LogicalType, Result, Stat, Value};
 
-use crate::optimizer::columns;
 use crate::optimizer::estimate::{self, Facts, Key};
 use crate::optimizer::fromkey::cast;
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::walk;
+use crate::optimizer::{columns, empty, filter};
 
 /// Turns an aggregate whose groups are its rows into a projection.
 #[derive(Debug, Clone, Copy)]
@@ -100,6 +100,15 @@ impl Pass for JoinedRowsAreGroups {
         // it is dead, so the pruning runs again here rather than on the next run of the sequence,
         // which is what the settle check in a debug build would catch.
         if project_all(plan, context.facts()) {
+            // Replacing a grouped result with row expressions can make HAVING constant or let
+            // it cross the new projection. Complete those consequences before pruning, which
+            // otherwise leaves a different filter/empty relation for the next optimizer run.
+            if !context.is_disabled("filter_pushdown") {
+                filter::push(plan);
+            }
+            if !context.is_disabled("empty_result_pullup") {
+                empty::prune(plan);
+            }
             columns::prune(plan);
             columns::forward(plan);
         }
@@ -157,7 +166,7 @@ fn distinct(plan: &Plan, input: NodeRef, key: ExprRef, stats: &Facts) -> bool {
 /// (...)`, which rewrites four time columns and passes `WatchID` on untouched. The key of an
 /// aggregate with one key is one row per value by construction, a null included. Joins are in the
 /// module comment.
-fn unique(plan: &Plan, at: NodeRef, binding: ColumnBinding, stats: &Facts) -> bool {
+pub(crate) fn unique(plan: &Plan, at: NodeRef, binding: ColumnBinding, stats: &Facts) -> bool {
     {
         let matched_relation = plan.node(at);
 

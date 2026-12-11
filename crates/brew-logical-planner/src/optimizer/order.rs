@@ -112,15 +112,19 @@ impl Pass for JoinOrder {
     }
 
     fn run(&self, plan: &mut Plan, context: &Context) -> Result<()> {
-        reorder(plan, context.facts());
+        reorder_with_filters(plan, context.facts(), !context.is_disabled("filter_pushdown"));
         Ok(())
     }
 }
 
 /// Reorders every run of inner joins in `plan`.
 pub fn reorder(plan: &mut Plan, stats: &Facts) {
+    reorder_with_filters(plan, stats, true);
+}
+
+fn reorder_with_filters(plan: &mut Plan, stats: &Facts, push_filters: bool) {
     let mut tables = Tables::new();
-    let root = rebuild(plan, plan.root(), &mut tables, stats);
+    let root = rebuild(plan, plan.root(), &mut tables, stats, push_filters);
     plan.set_root(root);
     implied(plan);
 }
@@ -257,13 +261,19 @@ enum Build {
 }
 
 /// Rewrites the plan under `at`, returning `at` itself where nothing under it changed.
-fn rebuild(plan: &mut Plan, at: NodeRef, tables: &mut Tables, stats: &Facts) -> NodeRef {
+fn rebuild(
+    plan: &mut Plan,
+    at: NodeRef,
+    tables: &mut Tables,
+    stats: &Facts,
+    push_filters: bool,
+) -> NodeRef {
     if joining(plan, at) {
         let mut leaves = Vec::new();
         let mut conditions = Vec::new();
         gather(plan, at, &mut leaves, &mut conditions);
         let rebuilt: Vec<NodeRef> =
-            leaves.iter().map(|&leaf| rebuild(plan, leaf, tables, stats)).collect();
+            leaves.iter().map(|&leaf| rebuild(plan, leaf, tables, stats, push_filters)).collect();
         // Two leaves is one join and there is nothing to choose. The region is still rebuilt where a
         // leaf changed under it, which the walk below does.
         let chosen = match leaves.len() {
@@ -280,13 +290,21 @@ fn rebuild(plan: &mut Plan, at: NodeRef, tables: &mut Tables, stats: &Facts) -> 
     }
     let children: Vec<NodeRef> = plan.node(at).inputs().collect();
     let rebuilt: Vec<NodeRef> =
-        children.iter().map(|&child| rebuild(plan, child, tables, stats)).collect();
+        children.iter().map(|&child| rebuild(plan, child, tables, stats, push_filters)).collect();
     if rebuilt == children {
         return at;
     }
     let mut node = plan.node(at).snapshot();
+    let filtered = node.is::<logical::Filter>();
     walk::replace_children(node.as_mut(), &rebuilt);
-    plan.add_node(node)
+    let rebuilt = plan.add_node(node);
+    if filtered && push_filters {
+        // A residual predicate may read only a proper subtree of the newly chosen join order.
+        // Place it against that order now, rather than leaving the next optimizer run to move it.
+        crate::optimizer::filter::push_at(plan, rebuilt)
+    } else {
+        rebuilt
+    }
 }
 
 /// Whether this node is part of a region, which is an inner join or a cross product and nothing else.
