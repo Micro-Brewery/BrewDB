@@ -544,7 +544,7 @@ fn made(result: &brew::QueryResult) -> Answer {
 /// Every query in a directory of sqllogictest files, on the vectorized engine and on the compiled one
 /// on `interp`, on `clif` and on `clif` switching tiers at random morsels.
 ///
-/// This points both differentials at the BrewDB regression corpus in `tests/slt/corpus/slt`, which has the
+/// This points both differentials at the BrewDB regression corpus in `tests/slt`, which has the
 /// subqueries, windows and edge cases the benchmark suites do not. The files are not checked
 /// against their written answers, which is the corpus test's job: every statement runs in order on
 /// one database per file, and each query the compiled engine takes has to give the vectorized engine's

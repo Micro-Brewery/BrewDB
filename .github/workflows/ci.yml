@@ -228,7 +228,7 @@ jobs:
           path: brew
       - name: checkout brewdb-testing
         run: |
-          rev=$(python3 -c 'import tomllib; print(tomllib.load(open("brew/tests/slt/Cargo.toml", "rb"))["dev-dependencies"]["brewdb-testing"]["rev"])')
+          rev=$(python3 -c 'import tomllib; print(tomllib.load(open("brew/tests/Cargo.toml", "rb"))["dev-dependencies"]["brewdb-testing"]["rev"])')
           git init brewdb-testing
           git -C brewdb-testing fetch --depth 1 ssh://git@code.fineres.com:7999/~wenlong/brewdb-testing.git "$rev"
           git -C brewdb-testing checkout --detach FETCH_HEAD

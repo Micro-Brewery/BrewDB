@@ -1,0 +1,187 @@
+# name: slt/grouping_sets.test
+# description: Grouping set rows, nulls, duplicate sets and grouping masks
+# group: [aggregate]
+
+statement ok
+CREATE TABLE sales (region INTEGER, product INTEGER, amount INTEGER);
+
+statement ok
+INSERT INTO sales VALUES (1, 10, 3), (1, 10, 3), (1, 20, 4), (NULL, 10, 5);
+
+# A real NULL and the total have the same key but different grouping bits.
+# Repeating the region set keeps two copies of each detail row.
+query IIII
+SELECT region, grouping(region) AS g, count(*), sum(amount)
+FROM sales GROUP BY GROUPING SETS ((region), (region), ())
+ORDER BY g, region NULLS LAST;
+----
+1	0	3	10
+1	0	3	10
+NULL	0	1	5
+NULL	0	1	5
+NULL	1	4	15
+
+# Reversing the arguments swaps the bits for the two kinds of subtotal.
+query IIIII
+SELECT region, product, grouping_id(region, product) AS g,
+       grouping(product, region), sum(amount)
+FROM sales GROUP BY CUBE(region, product)
+ORDER BY g, region NULLS LAST, product NULLS LAST;
+----
+1	10	0	0	6
+1	20	0	0	4
+NULL	10	0	0	5
+1	NULL	1	2	10
+NULL	NULL	1	2	5
+NULL	10	2	1	11
+NULL	20	2	1	4
+NULL	NULL	3	3	15
+
+# ROLLUP first drops product, then region. HAVING keeps one detail group and the totals.
+query IIII
+SELECT region, product, grouping(region, product) AS g,
+       sum(DISTINCT amount) FILTER (WHERE product = 10) AS revenue
+FROM sales GROUP BY ROLLUP(region, product)
+HAVING grouping(region, product) > 0 OR count(*) > 1
+ORDER BY g, region NULLS LAST, product NULLS LAST;
+----
+1	10	0	3
+1	NULL	1	3
+NULL	NULL	1	5
+NULL	NULL	3	8
+
+# The pair is one rollup item, so its two columns disappear together.
+query IIII
+SELECT region, product, grouping(region, product) AS g, count(*)
+FROM sales GROUP BY ROLLUP((region, product))
+ORDER BY g, region NULLS LAST, product NULLS LAST;
+----
+1	10	0	2
+1	20	0	1
+NULL	10	0	1
+NULL	NULL	3	4
+
+# Only empty sets emit rows on empty input. Each has its own empty aggregate state.
+query IIII
+SELECT region, grouping(region), count(*), sum(amount)
+FROM sales WHERE amount < 0 GROUP BY GROUPING SETS ((region), (), ());
+----
+NULL	1	0	NULL
+NULL	1	0	NULL
+
+# The source must emit both empty sets even with no aggregate in the select list.
+query I
+SELECT region FROM sales WHERE amount < 0 GROUP BY GROUPING SETS ((region), (), ());
+----
+NULL
+NULL
+
+# The grand total and detail states must consume every input batch exactly once.
+query III
+SELECT k, grouping(k) AS g, count(*) FROM (SELECT i % 2 AS k FROM range(5001) AS r(i)) AS t
+GROUP BY GROUPING SETS ((k), ()) ORDER BY g, k;
+----
+0	0	2501
+1	0	2500
+NULL	1	5001
+
+# With no arguments GROUPING uses every key in declaration order.
+query III
+SELECT region, product, grouping() AS mask
+FROM sales WHERE product = 20 GROUP BY CUBE(region, product) ORDER BY mask;
+----
+1	20	0
+1	NULL	1
+NULL	20	2
+NULL	NULL	3
+
+# An ordinary parenthesized key list makes both columns available separately.
+query III
+SELECT product, region, count(*) FROM sales
+GROUP BY (region, product) ORDER BY region NULLS LAST, product;
+----
+10	1	2
+20	1	1
+10	NULL	1
+
+statement error
+SELECT grouping();
+----
+Binder Error: GROUPING statement cannot be used without groups
+
+statement error
+SELECT grouping() FROM sales;
+----
+Binder Error: GROUPING statement cannot be used without groups
+
+statement error
+SELECT grouping(NULL) FROM sales;
+----
+Binder Error: GROUPING statement cannot be used without groups
+
+statement error
+SELECT grouping(region) FROM sales;
+----
+Binder Error: GROUPING statement cannot be used without groups
+
+statement error
+SELECT grouping(region) FROM sales GROUP BY ();
+----
+Binder Error: GROUPING statement cannot be used without groups
+
+statement error
+SELECT grouping(product) FROM sales GROUP BY region;
+----
+<REGEX>:.*Binder Error.*must be a grouping column.*
+
+statement error
+SELECT count(*) FROM sales WHERE grouping(region) = 0 GROUP BY region;
+----
+<REGEX>:.*Binder Error.*not supported.*
+
+# All 63 result bits are set on the grand total.
+query I
+SELECT grouping(
+    region, region, region, region, region, region, region, region,
+    region, region, region, region, region, region, region, region,
+    region, region, region, region, region, region, region, region,
+    region, region, region, region, region, region, region, region,
+    region, region, region, region, region, region, region, region,
+    region, region, region, region, region, region, region, region,
+    region, region, region, region, region, region, region, region,
+    region, region, region, region, region, region, region) AS mask
+FROM sales GROUP BY ROLLUP(region) ORDER BY mask;
+----
+0
+0
+9223372036854775807
+
+# Eight groups of eight arguments exceed the 63-bit result width by one.
+statement error
+SELECT grouping(
+    region, region, region, region, region, region, region, region,
+    region, region, region, region, region, region, region, region,
+    region, region, region, region, region, region, region, region,
+    region, region, region, region, region, region, region, region,
+    region, region, region, region, region, region, region, region,
+    region, region, region, region, region, region, region, region,
+    region, region, region, region, region, region, region, region,
+    region, region, region, region, region, region, region, region)
+FROM sales GROUP BY region;
+----
+<REGEX>:.*Binder Error.*GROUPING statement cannot have more than .*
+
+# Sixteen keys expand to 65,536 grouping sets, one above the limit.
+statement error
+SELECT count(*) FROM sales GROUP BY CUBE(
+    product + 1, product + 2, product + 3, product + 4,
+    product + 5, product + 6, product + 7, product + 8,
+    product + 9, product + 10, product + 11, product + 12,
+    product + 13, product + 14, product + 15, product + 16);
+----
+Maximum grouping set count of 65535 exceeded
+
+statement error
+SELECT count(*) FROM sales GROUP BY ROLLUP();
+----
+<REGEX>:.*Parser Error.*(syntax error at or near|CUBE or ROLLUP column list cannot be empty).*
