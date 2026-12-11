@@ -7,7 +7,11 @@ impl<'a> Binder<'a> {
     /// recursive side is being bound. PostgreSQL makes this check last of its checks on the
     /// grouping, as `parseCheckAggregates` in `parse_agg.c` does, and gives the place of the first
     /// aggregate. A read inside a subquery of the `FROM` is a block of its own and does not count.
-    pub(super) fn check_recursive_aggregates(&self, ast: &Ast, written: &ast::Select) -> Result<()> {
+    pub(super) fn check_recursive_aggregates(
+        &self,
+        ast: &Ast,
+        written: &ast::Select,
+    ) -> Result<()> {
         if self.semantics.recursive_union() != RecursiveUnion::Postgres
             || self.recursing.is_empty()
             || self.aggregation.as_ref().is_none_or(|held| held.aggregates.is_empty())
@@ -144,7 +148,11 @@ impl<'a> Binder<'a> {
         Ok((self.mark_rows(node, &mut scope), scope))
     }
 
-    pub(super) fn bind_one_source(&mut self, ast: &Ast, source: ast::SourceRef) -> Result<(NodeRef, Scope)> {
+    pub(super) fn bind_one_source(
+        &mut self,
+        ast: &Ast,
+        source: ast::SourceRef,
+    ) -> Result<(NodeRef, Scope)> {
         match ast.source(source) {
             // An error about the table points at its name, as it does in both dialects.
             ast::Source::Table { name, alias, columns } => {
@@ -558,12 +566,11 @@ impl<'a> Binder<'a> {
         let schema = self.plan.intern(&resolved.schema);
         let table_name = self.plan.intern(&resolved.table);
         let alias = self.plan.intern(&label);
-        let columns = self.plan.add_fields(&fields);
+        let columns = self.plan.add_fields(fields);
         if !excluded {
-            if let Some(storage) = self
-                .bind_context
-                .and_then(|ctx| ctx.table_storage(&resolved.catalog, &resolved.schema, &resolved.table))
-            {
+            if let Some(storage) = self.bind_context.and_then(|ctx| {
+                ctx.table_storage(&resolved.catalog, &resolved.schema, &resolved.table)
+            }) {
                 attach_facts(&mut self.plan, index, storage, self.want_ascending);
             }
             let names = [resolved.catalog.as_str(), &resolved.schema, &resolved.table];
@@ -851,7 +858,9 @@ impl<'a> Binder<'a> {
             let mut exprs = Vec::with_capacity(others.len().max(1));
             let mut names = Vec::with_capacity(others.len().max(1));
             for (at, column) in scope.columns[others.clone()].iter_mut().enumerate() {
-                exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
+                exprs.push(
+                    self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()),
+                );
                 names.push(self.plan.intern(&column.name));
                 column.binding = ColumnBinding::new(index, at as u32);
             }
@@ -1023,7 +1032,10 @@ impl<'a> Binder<'a> {
                 let mut exprs = Vec::with_capacity(scope.len());
                 let mut names = Vec::with_capacity(scope.len());
                 for column in &scope.columns {
-                    exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
+                    exprs.push(
+                        self.plan
+                            .add_expression(ColumnExpr::new(column.binding), column.ty.clone()),
+                    );
                     names.push(self.plan.intern(&column.name));
                 }
                 let index = self.fresh_index();
@@ -1077,7 +1089,8 @@ impl<'a> Binder<'a> {
     ) -> Result<(NodeRef, Scope)> {
         // A mark join compares the two sides and nothing else, so a query in its condition has no
         // place to run. The corpus refuses it in the same words as a condition of the wrong shape.
-        if kind == ast::JoinKind::Mark && on != NONE && crate::bind::columns::has_subquery(ast, on) {
+        if kind == ast::JoinKind::Mark && on != NONE && crate::bind::columns::has_subquery(ast, on)
+        {
             return Err(unsupported_mark());
         }
         let hold = !matches!(kind, ast::JoinKind::Inner | ast::JoinKind::Cross)
@@ -1387,12 +1400,17 @@ impl<'a> Binder<'a> {
     /// subquery planned as one hands it over too. The column is named `__mark_join_marker` and
     /// its table is `__internal_mark_join_ref` and an index, as on the pin, so `t1.*` leaves it
     /// out. The right side's own columns stay visible to the condition and to nothing after it.
-    pub(super) fn mark_side(&mut self, node: NodeRef, mut scope: Scope) -> (NodeRef, Scope, Visible) {
+    pub(super) fn mark_side(
+        &mut self,
+        node: NodeRef,
+        mut scope: Scope,
+    ) -> (NodeRef, Scope, Visible) {
         let index = self.fresh_index();
         let mut exprs = Vec::with_capacity(scope.columns.len() + 1);
         let mut names = Vec::with_capacity(scope.columns.len() + 1);
         for (at, column) in scope.columns.iter_mut().enumerate() {
-            exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
+            exprs
+                .push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
             names.push(self.plan.intern(&column.name));
             column.binding = ColumnBinding::new(index, at as u32);
         }
@@ -1459,8 +1477,7 @@ impl<'a> Binder<'a> {
         };
         let mut comparisons = Vec::with_capacity(conjuncts.len());
         for &conjunct in &conjuncts {
-            let Some(&CompareExpr { op, left, right }) =
-                self.plan.expr_as::<CompareExpr>(conjunct)
+            let Some(&CompareExpr { op, left, right }) = self.plan.expr_as::<CompareExpr>(conjunct)
             else {
                 return Err(unsupported_mark());
             };
@@ -1544,7 +1561,9 @@ impl<'a> Binder<'a> {
             values.push(match (value, ty) {
                 (Taken::Copy(at), Some(ty)) if scope.columns[at].ty != ty => {
                     let column = &scope.columns[at];
-                    let value = self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone());
+                    let value = self
+                        .plan
+                        .add_expression(ColumnExpr::new(column.binding), column.ty.clone());
                     Taken::Computed(self.cast_to(value, &ty))
                 }
                 (Taken::Computed(value), Some(ty)) => Taken::Computed(self.cast_to(value, &ty)),
@@ -1558,7 +1577,9 @@ impl<'a> Binder<'a> {
             let mut exprs = Vec::with_capacity(scope.columns.len() + values.len());
             let mut names = Vec::with_capacity(scope.columns.len() + values.len());
             for column in &scope.columns {
-                exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
+                exprs.push(
+                    self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()),
+                );
                 names.push(self.plan.intern(&column.name));
             }
             let width = scope.columns.len();

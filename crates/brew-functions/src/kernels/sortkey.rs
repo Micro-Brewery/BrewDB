@@ -1,7 +1,7 @@
 //! Legacy SQL sort-key adapters over the shared typed encoders.
 
-use brew_common::{Error, LogicalType, Result, Value};
 use crate::common::sortkey::{Order, encode, payload, typed_payload as scalar};
+use brew_common::{Error, LogicalType, Result, Value};
 
 pub use crate::common::sortkey::fixed_width;
 

@@ -113,8 +113,7 @@ macro_rules! push_builtin_expr {
         if TypeId::of::<T>() == TypeId::of::<$ty>() {
             let value = $val_opt.take().expect("checked type");
             let concrete = *(&value as &dyn Any).downcast_ref::<$ty>().expect("checked type");
-            let at = u32::try_from($pool.$field.len())
-                .expect("expression pool length fits u32");
+            let at = u32::try_from($pool.$field.len()).expect("expression pool length fits u32");
             $pool.$field.push(concrete);
             return ExprSlot { pool: $tag, at };
         }
@@ -166,8 +165,8 @@ impl ExpressionPool {
     #[inline]
     fn push<T: Expression + Clone>(&mut self, value: T) -> ExprRef {
         let slot = self.store(value);
-        let id = u32::try_from(self.nodes.len())
-            .expect("a plan arena cannot hold four billion entries");
+        let id =
+            u32::try_from(self.nodes.len()).expect("a plan arena cannot hold four billion entries");
         self.nodes.push(slot);
         id
     }

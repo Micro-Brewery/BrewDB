@@ -7,17 +7,10 @@ use std::sync::Arc;
 
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Field, LogicalType, Result, Session, Span, Value};
-use brew_storage::datasource::{
-    DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
-    SourceStatus,
-};
-use brew_storage::table_function::{
-    TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
-};
 use brew_expr::{ExprAccess, ExprArena, ExprRef, Expression};
 use brew_logical_planner::bind::{
-    BindContext, BindDispatchContext, BindEnv, BindRequest, Bound, ExprBindContext,
-    ExprBinderRule, Parameters, StatementBinder, new_expr_dispatcher, new_statement_dispatcher,
+    BindContext, BindDispatchContext, BindEnv, BindRequest, Bound, ExprBindContext, ExprBinderRule,
+    Parameters, StatementBinder, new_expr_dispatcher, new_statement_dispatcher,
 };
 use brew_parser::ast::{self, Ast};
 use brew_parser::statement::{
@@ -25,6 +18,12 @@ use brew_parser::statement::{
     StatementProperties,
 };
 use brew_parser::{ParsedExpression, ast::ExprRef as AstExprRef};
+use brew_storage::datasource::{
+    DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, SourceStatus,
+};
+use brew_storage::table_function::{
+    TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
+};
 use brew_vector::Chunk;
 
 #[derive(Debug, Clone)]
@@ -132,12 +131,11 @@ fn statement_binder_binds_sql_via_default_binder_host() -> Result<()> {
     let session = Session::new();
     let functions = brew_functions::builtin_function_view()?;
     let dialect = brew_parser_duckdb::DuckDbDialect::new();
-    let env = BindEnv::new(&catalog, &session)
-        .with_functions(functions)
-        .with_dialect(&dialect);
+    let env = BindEnv::new(&catalog, &session).with_functions(functions).with_dialect(&dialect);
     let binder = StatementBinder::new(&env);
 
-    let bound = binder.bind_sql("SELECT id, price + 1 FROM items WHERE id > 0", &Parameters::new())?;
+    let bound =
+        binder.bind_sql("SELECT id, price + 1 FROM items WHERE id > 0", &Parameters::new())?;
     let Bound::Query(plan) = bound else {
         panic!("expected Bound::Query");
     };

@@ -28,10 +28,8 @@ pub(super) fn plan_join(
         return Err(Error::internal("join missing two inputs"));
     };
     let output = join_schema(kind, operators[left].output(), operators[right].output());
-    let provided = combine_properties(
-        operators[left].node.properties(),
-        operators[right].node.properties(),
-    );
+    let provided =
+        combine_properties(operators[left].node.properties(), operators[right].node.properties());
     Ok(Arc::new(Join {
         inputs: [left, right],
         kind,
@@ -52,10 +50,8 @@ pub(super) fn plan_cross_product(
         return Err(Error::internal("cross_product missing two inputs"));
     };
     let output = Schema::concat(operators[left].output(), operators[right].output());
-    let provided = combine_properties(
-        operators[left].node.properties(),
-        operators[right].node.properties(),
-    );
+    let provided =
+        combine_properties(operators[left].node.properties(), operators[right].node.properties());
     Ok(Arc::new(CrossProduct { inputs: [left, right], output, provided }))
 }
 
@@ -95,10 +91,8 @@ pub(super) fn plan_dependent_join(
         return Err(Error::internal("dependent_join missing two inputs"));
     };
     let output = join_schema(kind, operators[left].output(), operators[right].output());
-    let provided = combine_properties(
-        operators[left].node.properties(),
-        operators[right].node.properties(),
-    );
+    let provided =
+        combine_properties(operators[left].node.properties(), operators[right].node.properties());
     Ok(Arc::new(DependentJoin {
         inputs: [left, right],
         kind,

@@ -64,12 +64,12 @@
 use crate::plan as logical;
 use std::collections::HashMap;
 
-use brew_common::rules::Rule;
-use brew_common::{LogicalType, Result};
-use brew_functions::signature;
 use crate::plan::{
     AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, ExprRef, FunctionExpr, NodeRef, Plan, Slice,
 };
+use brew_common::rules::Rule;
+use brew_common::{LogicalType, Result};
+use brew_functions::signature;
 
 use crate::optimizer::eager::rebind;
 use crate::optimizer::estimate::{self, Facts};
@@ -325,8 +325,7 @@ fn rewrite(
     let mut counted: HashMap<usize, usize> = HashMap::new();
     let total = |plan: &mut Plan, name: &str, arg: ExprRef, ty: LogicalType, span| {
         let args = plan.add_expr_list(&[arg]);
-        let call =
-            AggregateExpr { name: plan.intern(name), args, distinct: false, filter: None };
+        let call = AggregateExpr { name: plan.intern(name), args, distinct: false, filter: None };
         plan.add_expression_at(call, ty, span)
     };
     for (&call, &split) in calls.iter().zip(splits) {
@@ -428,9 +427,9 @@ fn rewrite(
 mod tests {
     use std::sync::Arc;
 
+    use crate::plan::Plan;
     use brew_common::bounds::{Bound, End, Spread, Test, Zones};
     use brew_common::{Provenance, Stat};
-    use crate::plan::Plan;
 
     use super::pregroup;
     use crate::optimizer::estimate::Facts;

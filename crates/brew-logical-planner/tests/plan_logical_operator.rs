@@ -65,10 +65,8 @@ impl LogicalOperator for Extension {
 fn extension_participates_in_traversal_rewrites_validation_and_explain() {
     let mut plan = Plan::new();
     let input = plan.root();
-    let read = plan.add_expression(
-        ColumnExpr { binding: ColumnBinding::new(0, 3) },
-        LogicalType::Integer,
-    );
+    let read =
+        plan.add_expression(ColumnExpr { binding: ColumnBinding::new(0, 3) }, LogicalType::Integer);
     let span = Span::new(7, 19);
     let node = plan.add_node_at(
         Extension { input: vec![input], expression: read, label: "original".into() },
@@ -108,7 +106,12 @@ fn generic_validation_checks_expression_scope_for_extensions() {
     let mut plan = Plan::new();
     let name = plan.intern("count_star");
     let expression = plan.add_expression(
-        AggregateExpr { name, args: brew_logical_planner::Slice::EMPTY, distinct: false, filter: None },
+        AggregateExpr {
+            name,
+            args: brew_logical_planner::Slice::EMPTY,
+            distinct: false,
+            filter: None,
+        },
         LogicalType::BigInt,
     );
     let node =
@@ -227,6 +230,12 @@ fn extensions_cannot_inherit_unproven_row_identity_or_uniqueness() {
     let root =
         plan.add_node(Extension { input: vec![plan.root()], expression, label: "unproven".into() });
     plan.set_root(root);
-    assert_eq!(brew_logical_planner::rids_of(&plan)[root as usize], brew_logical_planner::Carried::none());
-    assert_eq!(brew_logical_planner::keys_of(&plan)[root as usize], brew_logical_planner::Keys::unknown());
+    assert_eq!(
+        brew_logical_planner::rids_of(&plan)[root as usize],
+        brew_logical_planner::Carried::none()
+    );
+    assert_eq!(
+        brew_logical_planner::keys_of(&plan)[root as usize],
+        brew_logical_planner::Keys::unknown()
+    );
 }

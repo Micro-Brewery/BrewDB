@@ -512,8 +512,7 @@ impl Builder {
             fn visit_lambda_param(&mut self, _node: &LambdaParamExpr) {}
             fn visit_extension(&mut self, _node: &dyn Expression) {}
         }
-        let mut visitor =
-            NodeBuilder { builder: self, plan, expr, schema, cap, scale, kind: None };
+        let mut visitor = NodeBuilder { builder: self, plan, expr, schema, cap, scale, kind: None };
         plan.expression(expr).accept(&mut visitor);
         let kind = visitor.kind?;
         self.nodes.push(Node { kind, cap });

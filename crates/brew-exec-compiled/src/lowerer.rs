@@ -132,11 +132,13 @@ impl CompiledLowerer {
 mod tests {
     use brew_common::{Field, LogicalType, Result};
     use brew_expr::ExprArena;
-    use brew_storage::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
     use brew_logical_planner::Plan;
     use brew_physical_planner::{Operator, PhysicalPlan, TableScan, plan_physical};
     use brew_pipeline::meta::GlobalSinkState;
     use brew_pipeline::{ExecutionContext, LocalSinkState, SinkStatus};
+    use brew_storage::datasource::{
+        DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus,
+    };
     use brew_vector::Chunk;
 
     use super::*;
@@ -246,8 +248,7 @@ mod tests {
         let physical = plan_physical(&logical, logical.root()).expect("physical plan");
         let cancel = Cancel::new();
         let lowerer = CompiledLowerer::new(CompileTier::Interp);
-        let compiled =
-            lowerer.compile(&physical, &logical, None, &cancel).expect("compiled");
+        let compiled = lowerer.compile(&physical, &logical, None, &cancel).expect("compiled");
         let explained = compiled.explain();
         assert!(explained.contains("pipeline"), "{explained}");
         assert!(!compiled.query().module.funcs.is_empty());
@@ -255,9 +256,8 @@ mod tests {
 
     #[test]
     fn refuses_unsupported_physical_operator_with_structured_refusal() {
-        let logical =
-            Plan::parse("Distinct on=[]\n  Values #0 [a::INTEGER] rows=[[1::INTEGER]]")
-                .expect("logical plan");
+        let logical = Plan::parse("Distinct on=[]\n  Values #0 [a::INTEGER] rows=[[1::INTEGER]]")
+            .expect("logical plan");
         let physical = plan_physical(&logical, logical.root()).expect("physical plan");
         let cancel = Cancel::new();
         let lowerer = CompiledLowerer::new(CompileTier::Interp);

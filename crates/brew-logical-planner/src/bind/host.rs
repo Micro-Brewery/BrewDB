@@ -10,14 +10,14 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use brew_catalog::Catalog;
-use brew_common::{Error, Result, Session};
 use brew_common::session::IdentifierCase;
+use brew_common::{Error, Result, Session};
 use brew_expr::function::FunctionView;
-use brew_storage::format::FormatInspector;
-use brew_storage::table_function::{ReplacementScan, TableFunctionView};
 use brew_parser::ast::{self, Ast};
 use brew_parser::dialect::{LexToken, ParseMode, SqlDialect};
 use brew_parser::statement::{ScopedStatementDispatcher, SqlStatement};
+use brew_storage::format::FormatInspector;
+use brew_storage::table_function::{ReplacementScan, TableFunctionView};
 
 use crate::bind::binder::Binder;
 use crate::bind::expr_dispatcher::{ExprBinderDispatcher, default_expr_dispatcher};

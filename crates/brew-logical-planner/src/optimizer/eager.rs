@@ -84,11 +84,11 @@
 use crate::plan as logical;
 use std::collections::HashMap;
 
-use brew_common::{LogicalType, Result, Value};
 use crate::plan::{
     AggregateExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, FunctionExpr,
     JoinKind, NodeRef, Plan,
 };
+use brew_common::{LogicalType, Result, Value};
 
 use crate::optimizer::estimate::{self, Facts};
 use crate::optimizer::link::Linked;
@@ -405,9 +405,9 @@ fn keyed(plan: &Plan, join: NodeRef, beside: NodeRef, keys: &[ExprRef], links: &
         plan.expr_list(conditions).iter().any(|&condition| {
             plan.expr_as::<CompareExpr>(condition).is_some_and(|cmp| {
                 cmp.op == CompareOp::Equal
-                    && [cmp.left, cmp.right]
-                        .iter()
-                        .any(|&side| plan.expr_as::<ColumnExpr>(side) == Some(&ColumnExpr::new(binding)))
+                    && [cmp.left, cmp.right].iter().any(|&side| {
+                        plan.expr_as::<ColumnExpr>(side) == Some(&ColumnExpr::new(binding))
+                    })
             })
         })
     };
@@ -552,8 +552,8 @@ pub(crate) fn rebind(
 
 #[cfg(test)]
 mod tests {
-    use brew_common::Provenance;
     use crate::plan::Plan;
+    use brew_common::Provenance;
 
     use super::push;
     use crate::optimizer::estimate::Facts;

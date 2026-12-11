@@ -13,8 +13,8 @@
 use crate::plan as logical;
 use std::collections::HashMap;
 
-use brew_common::Result;
 use crate::plan::{ColumnBinding, ColumnExpr, ExprRef, NodeRef, Plan};
+use brew_common::Result;
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::walk;

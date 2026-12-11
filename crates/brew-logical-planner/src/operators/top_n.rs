@@ -94,7 +94,10 @@ impl LogicalOperator for TopN {
     fn rewrite_expressions(
         &mut self,
         plan: &mut crate::plan::Plan,
-        rewrite: &mut dyn FnMut(&mut crate::plan::Plan, crate::plan::ExprRef) -> crate::plan::ExprRef,
+        rewrite: &mut dyn FnMut(
+            &mut crate::plan::Plan,
+            crate::plan::ExprRef,
+        ) -> crate::plan::ExprRef,
     ) {
         self.keys = crate::plan::expressions::keys(plan, self.keys, rewrite);
     }

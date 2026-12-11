@@ -1599,13 +1599,7 @@ impl<W: Write + Debug + Send> FormatWriter for ParquetFormatWriter<W> {
             .collect();
         let row_groups = self.writer.row_groups();
         let (_, bytes, footer_bytes) = self.writer.finish_measured()?;
-        Ok(WrittenFileStats {
-            rows: self.rows,
-            bytes,
-            footer_bytes,
-            columns,
-            row_groups,
-        })
+        Ok(WrittenFileStats { rows: self.rows, bytes, footer_bytes, columns, row_groups })
     }
 }
 

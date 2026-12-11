@@ -23,8 +23,8 @@
 use std::path::{Path, PathBuf};
 
 use brew_common::Value;
-use brew_io::{Filesystem, OpenMode, RealFilesystem};
 use brew_formats::parquet::Reader;
+use brew_io::{Filesystem, OpenMode, RealFilesystem};
 use brew_vector::{Chunk, Form, VECTOR_SIZE};
 
 /// How many rows are in each row group of the fixture.

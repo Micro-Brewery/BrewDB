@@ -159,7 +159,7 @@ impl Reader {
             (
                 given.quote.or(Some(b'"')),
                 given.delimiter.unwrap_or(b','),
-                given.comment.flatten(),
+                given.comment.unwrap_or(None),
                 given.header.or(Some(false)),
             )
         } else {

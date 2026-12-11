@@ -64,13 +64,13 @@
 //!
 //! [`Use::Enable`]: brew_common::stat::Use::Enable
 
-use brew_common::rules::Rule;
-use brew_common::{Result, Value};
 use crate::plan as logical;
 use crate::plan::{
     AggregateExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConstantExpr, ExprRef,
     FunctionExpr, NodeRef, Plan, Slice,
 };
+use brew_common::rules::Rule;
+use brew_common::{Result, Value};
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::{columns, eliminate, estimate, fold, link, shared, walk};
@@ -172,8 +172,7 @@ fn settle(plan: &mut Plan) -> bool {
 /// has to run, and pulling an empty result up through the plan above it is a pass of its own that
 /// runs after this one.
 fn certain(plan: &Plan, expr: ExprRef) -> bool {
-    plan.expr_as::<ConstantExpr>(expr)
-        .is_some_and(|c| plan.value(c.value) == &Value::Boolean(true))
+    plan.expr_as::<ConstantExpr>(expr).is_some_and(|c| plan.value(c.value) == &Value::Boolean(true))
 }
 
 /// The expression with every null test over a column the store proved has no nulls replaced.
@@ -208,9 +207,8 @@ fn decided(plan: &mut Plan, input: NodeRef, expr: ExprRef) -> ExprRef {
 /// A column on either side, since `NULL IS NOT DISTINCT FROM x` is the same question written the
 /// other way round and nothing obliges the binder to have normalized it.
 fn tested(plan: &Plan, left: ExprRef, right: ExprRef) -> Option<ColumnBinding> {
-    let null = |expr| {
-        plan.expr_as::<ConstantExpr>(expr).is_some_and(|c| plan.value(c.value).is_null())
-    };
+    let null =
+        |expr| plan.expr_as::<ConstantExpr>(expr).is_some_and(|c| plan.value(c.value).is_null());
     let column = |expr| plan.expr_as::<ColumnExpr>(expr).map(|col| col.binding);
     column(left).filter(|_| null(right)).or_else(|| column(right).filter(|_| null(left)))
 }
@@ -271,10 +269,10 @@ pub(crate) fn never_null(plan: &Plan, input: NodeRef, expr: ExprRef) -> bool {
 mod tests {
     use std::sync::Arc;
 
+    use crate::plan::Plan;
     use brew_common::Stat;
     use brew_common::bounds::{Bound, End, Spread, Test, Zones};
     use brew_common::stat::Provenance;
-    use crate::plan::Plan;
 
     use super::settle;
 

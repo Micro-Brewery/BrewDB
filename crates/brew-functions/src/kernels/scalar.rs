@@ -4,13 +4,14 @@
 //! adapters retain the original vector forms while remaining families migrate through R08–R11.
 //! The name-based facade is removed in R19.
 
-use brew_common::{Error, LogicalType, Result, Value};
 use crate::scalar::temporal::{
     count_of, date_of, made_date, made_interval, made_timestamp, shift_of, stamp_seconds,
     stamp_seconds_of,
 };
+use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::{Data, Form, NO_ROW, Validity, Vector, picked};
 
+pub(crate) use crate::common::batch::{finish, over_valid};
 use crate::kernels::aggregate::{divide_mean, exactly};
 use crate::kernels::cast;
 use crate::kernels::compare::{self, Comparison};
@@ -23,7 +24,6 @@ use crate::kernels::regexp;
 use crate::kernels::shape::{identity, nulls_of};
 use crate::kernels::split;
 use crate::kernels::text;
-pub(crate) use crate::common::batch::{finish, over_valid};
 use crate::scalar::compat as numeric;
 use crate::scalar::string::{
     Text, concat_of, cut_of, end_of, like_of, read_text, substring_of, text_of,
@@ -204,7 +204,13 @@ fn specialized<V: AsRef<Vector>>(
         return regexp::vectorized(name, hoisted.regexp(), args, returns, rows);
     }
     if crate::kernels::pgregexp::is_pg_regexp(name) {
-        return crate::kernels::pgregexp::vectorized(name, hoisted.pg_regexp(), args, returns, rows);
+        return crate::kernels::pgregexp::vectorized(
+            name,
+            hoisted.pg_regexp(),
+            args,
+            returns,
+            rows,
+        );
     }
     if matches!(name, "substring" | "substr") {
         return substring_of(args, returns, rows);
@@ -745,7 +751,8 @@ fn mean_total(value: &Value) -> Option<i128> {
 // case folding spellings, a `to_lowercase` of the pattern.
 pub fn needs_rows(name: &str) -> bool {
     crate::kernels::draws(name)
-        || (name.starts_with(crate::kernels::pgproc::PREFIX) && !crate::kernels::pgproc::volatile(name))
+        || (name.starts_with(crate::kernels::pgproc::PREFIX)
+            && !crate::kernels::pgproc::volatile(name))
 }
 
 // `rows` answers for one call of `name` with no argument, which [`needs_rows`] said yes to.
@@ -1019,8 +1026,8 @@ pub fn call_values(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brew_common::days_from_civil;
     use crate::common::number::pow10;
+    use brew_common::days_from_civil;
     use brew_vector::StringColumn;
     use std::sync::Arc;
 

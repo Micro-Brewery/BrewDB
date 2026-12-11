@@ -855,7 +855,8 @@ fn found_again(
     if now.columns() != before.columns() {
         return Ok(None);
     }
-    let Some(key) = now.guards().iter().map(|key| key.columns.clone()).find(|key| now.finds_by(key))
+    let Some(key) =
+        now.guards().iter().map(|key| key.columns.clone()).find(|key| now.finds_by(key))
     else {
         return Ok(None);
     };

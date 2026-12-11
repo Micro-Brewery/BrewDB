@@ -59,12 +59,12 @@
 //! A lone shifted sum is left as it is, since one sum and one count cost more than one sum. It is
 //! rewritten when a second shifted sum of the same argument or a plain sum of it is beside it.
 
-use brew_common::{LogicalType, Result, Value};
 use crate::plan as logical;
 use crate::plan::{
     AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, ConstantExpr, ExprRef, FunctionExpr,
     NodeRef, Plan,
 };
+use brew_common::{LogicalType, Result, Value};
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::{fromkey, walk};

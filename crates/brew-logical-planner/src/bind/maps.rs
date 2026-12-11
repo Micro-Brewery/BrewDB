@@ -6,8 +6,8 @@
 //! the same way `struct_pack` and `list_aggr` are, and the plan records the call with the type it
 //! works out. Map type templates and computation belong to `brew_functions::nested`.
 
-use brew_common::{Error, LogicalType, Result, Value};
 use crate::plan::ExprRef;
+use brew_common::{Error, LogicalType, Result, Value};
 
 use crate::bind::binder::Binder;
 

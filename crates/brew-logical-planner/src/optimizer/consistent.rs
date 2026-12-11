@@ -73,14 +73,14 @@
 use crate::plan as logical;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use brew_common::bounds::{Bound, Reach, Test, Zones};
-use brew_common::rules::Rule;
-use brew_common::{Field, LogicalType, Result};
-use brew_functions::FILE_ROW_NUMBER;
 use crate::plan::{
     AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr,
     ConjunctionOp, Edge, ExprRef, Extreme, JoinKind, Key, Leaf, NodeRef, Plan, Reducer,
 };
+use brew_common::bounds::{Bound, Reach, Test, Zones};
+use brew_common::rules::Rule;
+use brew_common::{Field, LogicalType, Result};
+use brew_functions::FILE_ROW_NUMBER;
 
 use crate::optimizer::estimate::{self, Facts};
 use crate::optimizer::pass::{Context, Pass};
@@ -2179,9 +2179,9 @@ mod tests {
         trail, widens,
     };
     use crate::optimizer::pass::{Context, Pass};
+    use crate::plan::Plan;
     use brew_common::LogicalType;
     use brew_common::rules::{Rule, Rules};
-    use crate::plan::Plan;
 
     /// Two tables joined on one integer column each, with an aggregate of `aggregates` over them.
     fn joined(aggregates: &str, groups: &str, join: &str) -> Plan {

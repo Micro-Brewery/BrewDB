@@ -10,24 +10,24 @@
 //! comparisons, `IN` becomes a disjunction of equalities, a simple `CASE` becomes a searched one,
 //! and `IS NULL` becomes a null safe comparison against a null.
 
-use brew_common::{
-    CastInput, CastOutput, CharacterTypes, Collations, CommonTypes, ConditionTypes, CountTypes,
-    DeclaredType, Error, ErrorTexts, Field, FloatRange, FunctionRules, LogicalType,
-    MAX_DECIMAL_WIDTH, NumberCasts, NumberLiterals, OperatorRules, RegexRules, Result,
-    RowComparisons, RowNulls, Semantics, Session, SqlState, StateKey, TypeNames,
-    UnknownTypes, Value, is_clustering_setting, looks_like_rule, rule_names,
-};
-use brew_functions::{FunctionKind, kind_of, part_type, resolve};
-use brew_functions::kernels::pgjson::JsonSet;
-use brew_functions::kernels::pgregexp::Function;
-use brew_parser::ast::{self, BinaryOp, LiteralKind, UnaryOp};
-use brew_parser::{Ast, NONE, ParsedExprVisitor, ParsedExpression};
 use crate::plan as logical;
 use crate::plan::{
     AggregateExpr, Arm, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, CompareOp,
     ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr,
     LambdaExpr, LambdaParamExpr, NodeRef, Plan, WindowExpr,
 };
+use brew_common::{
+    CastInput, CastOutput, CharacterTypes, Collations, CommonTypes, ConditionTypes, CountTypes,
+    DeclaredType, Error, ErrorTexts, Field, FloatRange, FunctionRules, LogicalType,
+    MAX_DECIMAL_WIDTH, NumberCasts, NumberLiterals, OperatorRules, RegexRules, Result,
+    RowComparisons, RowNulls, Semantics, Session, SqlState, StateKey, TypeNames, UnknownTypes,
+    Value, is_clustering_setting, looks_like_rule, rule_names,
+};
+use brew_functions::kernels::pgjson::JsonSet;
+use brew_functions::kernels::pgregexp::Function;
+use brew_functions::{FunctionKind, kind_of, part_type, resolve};
+use brew_parser::ast::{self, BinaryOp, LiteralKind, UnaryOp};
+use brew_parser::{Ast, NONE, ParsedExprVisitor, ParsedExpression};
 
 use crate::bind::binder::{AliasClause, Binder, PendingSubquery};
 use crate::bind::fold;
@@ -348,7 +348,9 @@ impl Binder<'_> {
             }
             let values = scope.columns.iter();
             values
-                .map(|column| self.add_expression(ColumnExpr::new(column.binding), column.ty.clone()))
+                .map(|column| {
+                    self.add_expression(ColumnExpr::new(column.binding), column.ty.clone())
+                })
                 .collect()
         } else if let Some(&ast::RowExpr { items }) = source_node.downcast_ref::<ast::RowExpr>() {
             let mut values = Vec::new();
@@ -421,12 +423,10 @@ impl Binder<'_> {
         let name = self.plan_mut().intern("exists");
         let names = self.plan_mut().add_name_list(&[name]);
         let node = self.add_node(logical::Project { input: node, index, exprs, names });
-        let marker = self
-            .plan_mut()
-            .add_expression(
-                ColumnExpr::new(crate::plan::ColumnBinding::new(index, 0)),
-                LogicalType::Boolean,
-            );
+        let marker = self.plan_mut().add_expression(
+            ColumnExpr::new(crate::plan::ColumnBinding::new(index, 0)),
+            LogicalType::Boolean,
+        );
         self.scalar_subqueries.push(PendingSubquery {
             node,
             kind: crate::plan::JoinKind::Single,
@@ -818,11 +818,10 @@ impl Binder<'_> {
             let table = self.fresh_index();
             let name = self.plan_mut().intern("x");
             let params = self.plan_mut().add_name_list(&[name]);
-            let value =
-                self.add_expression(
-                    LambdaParamExpr::new(crate::plan::ColumnBinding::new(table, 0)),
-                    *from,
-                );
+            let value = self.add_expression(
+                LambdaParamExpr::new(crate::plan::ColumnBinding::new(table, 0)),
+                *from,
+            );
             let body = self.read_string(value, element, to)?;
             let lambda = self.add_expression(LambdaExpr { table, params, body }, (**to).clone());
             let args = self.plan_mut().add_expr_list(&[expr, lambda]);
@@ -912,7 +911,12 @@ impl Binder<'_> {
     ///
     /// The element type is what the items promote to and an empty list is `"NULL"[]`, both of which
     /// are the pin's answers and both of which are decided in `brew-functions` rather than here.
-    pub(crate) fn bind_list(&mut self, ast: &Ast, items: ast::Slice, scope: &Scope) -> Result<ExprRef> {
+    pub(crate) fn bind_list(
+        &mut self,
+        ast: &Ast,
+        items: ast::Slice,
+        scope: &Scope,
+    ) -> Result<ExprRef> {
         let written = ast.expr_list(items).to_vec();
         let mut args = Vec::with_capacity(written.len());
         for &item in &written {
@@ -1095,8 +1099,9 @@ impl Binder<'_> {
                         .state(SqlState::SYNTAX_ERROR));
                 }
                 if left.len() > columns.len() {
-                    return Err(Error::binder("subquery has too few columns")
-                        .state(SqlState::SYNTAX_ERROR));
+                    return Err(
+                        Error::binder("subquery has too few columns").state(SqlState::SYNTAX_ERROR)
+                    );
                 }
                 let right: Vec<_> = columns.into_iter().map(|column| (right, column)).collect();
                 return self.compare_rows(ast, op, &left, &right, scope);
@@ -1572,9 +1577,7 @@ impl Binder<'_> {
     ) -> Option<DeclaredType> {
         let node = ast.expression(written);
         if node.is::<ast::ColumnExpr>() {
-            self.through(expr, scope)
-                .and_then(|column| column.origin)
-                .and_then(|origin| origin.ty)
+            self.through(expr, scope).and_then(|column| column.origin).and_then(|origin| origin.ty)
         } else if let Some(&ast::CastExpr { ty, .. }) = node.downcast_ref::<ast::CastExpr>() {
             brew_pgtypes::declared_type(ast.string(ty))
         } else {
@@ -1780,7 +1783,10 @@ impl Binder<'_> {
             )));
         }
         let arguments = ast.expr_list(args).to_vec();
-        if name.len == 1 && (written.eq_ignore_ascii_case("grouping") || written.eq_ignore_ascii_case("grouping_id")) {
+        if name.len == 1
+            && (written.eq_ignore_ascii_case("grouping")
+                || written.eq_ignore_ascii_case("grouping_id"))
+        {
             if distinct || filter != NONE || !sorted.is_empty() {
                 return Err(Error::binder("GROUPING does not accept DISTINCT, FILTER or ORDER BY"));
             }
@@ -2023,8 +2029,9 @@ impl Binder<'_> {
                 *arg = self.by_position(*arg);
             }
         }
-        if let Some(&builder) =
-            brew_functions::kernels::json::BUILDERS.iter().find(|name| brew_catalog::same_name(&written, name))
+        if let Some(&builder) = brew_functions::kernels::json::BUILDERS
+            .iter()
+            .find(|name| brew_catalog::same_name(&written, name))
         {
             self.json_builder(ast, builder, &arguments, &bound, scope)?;
         }
@@ -2823,11 +2830,10 @@ impl Binder<'_> {
         let table = self.fresh_index();
         let name = self.plan_mut().intern("x");
         let params = self.plan_mut().add_name_list(&[name]);
-        let candidate =
-            self.add_expression(
-                LambdaParamExpr::new(crate::plan::ColumnBinding::new(table, 0)),
-                element,
-            );
+        let candidate = self.add_expression(
+            LambdaParamExpr::new(crate::plan::ColumnBinding::new(table, 0)),
+            element,
+        );
         let body = self.add_expression(
             CompareExpr { op: comparison, left: subject, right: candidate },
             LogicalType::Boolean,
@@ -2945,12 +2951,10 @@ impl Binder<'_> {
         let marker_name = self.plan_mut().intern("mark");
         let names = self.plan_mut().add_name_list(&[candidate_name, marker_name]);
         let node = self.add_node(logical::Project { input: node, index: projected, exprs, names });
-        let candidate = self
-            .plan_mut()
-            .add_expression(
-                ColumnExpr::new(crate::plan::ColumnBinding::new(projected, 0)),
-                candidate_type,
-            );
+        let candidate = self.plan_mut().add_expression(
+            ColumnExpr::new(crate::plan::ColumnBinding::new(projected, 0)),
+            candidate_type,
+        );
         let condition = self.compare(comparison, subject, candidate)?;
         let condition = self.tuple_not_equal(condition)?;
         let marker = self.add_expression(
@@ -3205,9 +3209,10 @@ impl Binder<'_> {
                     }
                     let literals = args
                         .iter()
-                        .map(|&arg| match self.plan().expr_as::<ConstantExpr>(arg) {
-                            Some(&ConstantExpr { value }) => Some(self.plan().value(value).clone()),
-                            None => None,
+                        .map(|&arg| {
+                            self.plan()
+                                .expr_as::<ConstantExpr>(arg)
+                                .map(|&ConstantExpr { value }| self.plan().value(value).clone())
                         })
                         .collect::<Vec<_>>();
                     let nullability = args
@@ -3358,7 +3363,9 @@ impl Binder<'_> {
             [_, path] if brew_functions::kernels::json::NAMES.contains(&resolved.name) => {
                 self.json_path(resolved.name, *path, returns)?
             }
-            [_, structure] if brew_functions::kernels::json::TRANSFORMS.contains(&resolved.name) => {
+            [_, structure]
+                if brew_functions::kernels::json::TRANSFORMS.contains(&resolved.name) =>
+            {
                 self.json_shape(resolved.name, *structure)?
             }
             _ => returns,
@@ -4005,10 +4012,7 @@ impl Binder<'_> {
     ///
     /// `None` for a name that is not a constant, which the table then refuses in the pin's words.
     fn variable(&mut self, argument: ExprRef) -> Option<ExprRef> {
-        let Some(&ConstantExpr { value: held }) = self.plan().expr_as::<ConstantExpr>(argument)
-        else {
-            return None;
-        };
+        let &ConstantExpr { value: held } = self.plan().expr_as::<ConstantExpr>(argument)?;
         let (value, ty) = match self.plan().value(held) {
             Value::Varchar(name) => match self.session.variable(name) {
                 Some(found) => (found.value.clone(), found.ty.clone()),
@@ -4048,10 +4052,7 @@ impl Binder<'_> {
             pairs.push(format!("{}\u{1}{name}", database.to_ascii_lowercase()));
         }
         let constant = |binder: &Self, at: ExprRef| {
-            binder
-                .plan()
-                .expr_as::<ConstantExpr>(at)
-                .map(|c| binder.plan().value(c.value).clone())
+            binder.plan().expr_as::<ConstantExpr>(at).map(|c| binder.plan().value(c.value).clone())
         };
         if let (Some(written), Some(named)) = (constant(self, catalog), constant(self, schema)) {
             let answer = match (written, named) {
@@ -4122,7 +4123,8 @@ impl Binder<'_> {
         }
         // After the rules, so that a name a rule answers for keeps answering as a rule, and out of
         // the text the session carries rather than out of a `Settings` this rank could hold.
-        if let Some(pinned) = brew_common::seam::Settings::written_get(self.session.seams(), name)? {
+        if let Some(pinned) = brew_common::seam::Settings::written_get(self.session.seams(), name)?
+        {
             return Ok(Some(Value::Varchar(pinned)));
         }
         if looks_like_rule(name) {
@@ -4354,9 +4356,10 @@ impl Binder<'_> {
             _ => String::new(),
         };
         let options = brew_functions::regex::Options::parse(&spelling)?;
-        let regex = brew_functions::regex::Regex::with_options(&pattern, options).map_err(|error| {
-            Error::binder(format!("Pattern failed to parse: {}", error.message()))
-        })?;
+        let regex =
+            brew_functions::regex::Regex::with_options(&pattern, options).map_err(|error| {
+                Error::binder(format!("Pattern failed to parse: {}", error.message()))
+            })?;
         if regex.groups() < fields.len() {
             return Err(Error::binder(format!(
                 "Not enough capturing groups ({}) for provided names ({})",
@@ -4515,9 +4518,7 @@ impl Binder<'_> {
         if !ast.string(text).bytes().all(|byte| byte.is_ascii_digit() || byte == b'_') {
             return None;
         }
-        let Some(&ConstantExpr { value }) = self.plan().expr_as::<ConstantExpr>(bound) else {
-            return None;
-        };
+        let &ConstantExpr { value } = self.plan().expr_as::<ConstantExpr>(bound)?;
         match *self.plan().value(value) {
             Value::Integer(value) => Some(value.into()),
             Value::BigInt(value) => Some(value.into()),
@@ -4619,11 +4620,10 @@ impl Binder<'_> {
         let table = self.fresh_index();
         let name = self.plan_mut().intern("x");
         let params = self.plan_mut().add_name_list(&[name]);
-        let value =
-            self.add_expression(
-                LambdaParamExpr::new(crate::plan::ColumnBinding::new(table, 0)),
-                *element,
-            );
+        let value = self.add_expression(
+            LambdaParamExpr::new(crate::plan::ColumnBinding::new(table, 0)),
+            *element,
+        );
         let body = self.output_texts(value)?;
         let text = self.plan().expr_type(body).clone();
         let lambda = self.add_expression(LambdaExpr { table, params, body }, text.clone());
@@ -5313,8 +5313,10 @@ impl ParsedExprVisitor for DescribeVisitor<'_> {
     }
 
     fn visit_binary(&mut self, expr: &ast::BinaryExpr) {
-        let (left, right) =
-            (describe(self.ast, expr.left, self.semantics), describe(self.ast, expr.right, self.semantics));
+        let (left, right) = (
+            describe(self.ast, expr.left, self.semantics),
+            describe(self.ast, expr.right, self.semantics),
+        );
         self.out = match expr.op {
             BinaryOp::Regex => regex_name(&left, &right, false, false, self.semantics),
             BinaryOp::NotRegex => regex_name(&left, &right, false, true, self.semantics),
@@ -5456,8 +5458,11 @@ impl ParsedExprVisitor for DescribeVisitor<'_> {
             .iter()
             .map(|&item| describe(self.ast, item, self.semantics))
             .collect();
-        let text =
-            format!("({} IN ({}))", describe(self.ast, expr.operand, self.semantics), items.join(", "));
+        let text = format!(
+            "({} IN ({}))",
+            describe(self.ast, expr.operand, self.semantics),
+            items.join(", ")
+        );
         self.out = if expr.negated { format!("(NOT {text})") } else { text };
     }
 
@@ -5515,8 +5520,11 @@ impl ParsedExprVisitor for DescribeVisitor<'_> {
 
     fn visit_lambda(&mut self, expr: &ast::LambdaExpr) {
         let params: Vec<String> = self.ast.name(expr.params).map(quoted).collect();
-        self.out =
-            format!("(lambda {}: {})", params.join(", "), describe(self.ast, expr.body, self.semantics));
+        self.out = format!(
+            "(lambda {}: {})",
+            params.join(", "),
+            describe(self.ast, expr.body, self.semantics)
+        );
     }
 
     fn visit_struct(&mut self, expr: &ast::StructExpr) {

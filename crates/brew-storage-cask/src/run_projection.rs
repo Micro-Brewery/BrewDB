@@ -337,11 +337,7 @@ impl brew_storage::persisted::RunProjectionScanner for OwnedRunProjectionScan {
         self.extents.len()
     }
 
-    fn scan_partition(
-        &self,
-        part: usize,
-        parts: usize,
-    ) -> Result<Box<dyn std::any::Any + Send>> {
+    fn scan_partition(&self, part: usize, parts: usize) -> Result<Box<dyn std::any::Any + Send>> {
         let scanned = self.borrowed().partition(part, parts)?;
         Ok(Box::new(scanned))
     }
@@ -363,7 +359,7 @@ impl brew_storage::persisted::RunProjectionScanner for OwnedRunProjectionScan {
 }
 
 impl Reader {
-    /// Opens an owned [`OwnedRunProjectionScan`] implementing
+    /// Opens an owned `OwnedRunProjectionScan` implementing
     /// [`brew_storage::persisted::RunProjectionScanner`].
     ///
     /// # Errors

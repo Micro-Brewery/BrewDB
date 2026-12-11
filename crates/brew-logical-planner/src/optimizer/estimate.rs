@@ -39,13 +39,13 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use brew_common::bounds::{Bound, End, Frequencies, Op, Spread, Test, Zones};
-use brew_common::stat::{Class, Direction, Provenance, Stat, Use};
-use brew_common::{Field, Value};
 use crate::plan::{
     AggregateExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr,
     ConjunctionOp, ConstantExpr, ExprRef, FunctionExpr, JoinKind, NodeRef, Plan, SetOpKind, Slice,
 };
+use brew_common::bounds::{Bound, End, Frequencies, Op, Spread, Test, Zones};
+use brew_common::stat::{Class, Direction, Provenance, Stat, Use};
+use brew_common::{Field, Value};
 
 use crate::optimizer::pass::producer;
 use crate::optimizer::tables::{self, TableSet};
@@ -1154,7 +1154,8 @@ fn having_sum(
                 _ => return None,
             },
         };
-    if !is_upper_tail || binding.table != agg.index || (binding.column as usize) < group_exprs.len() {
+    if !is_upper_tail || binding.table != agg.index || (binding.column as usize) < group_exprs.len()
+    {
         return None;
     }
     let agg_idx = binding.column as usize - group_exprs.len();
@@ -1288,8 +1289,7 @@ fn evaluated(plan: &Plan, input: NodeRef, predicate: ExprRef) -> Option<u64> {
     }
     let (zones, column) = store?;
     if let Some(sampled) = brew_storage::zones::as_sampled(zones.as_ref()) {
-        let owned: Vec<_> =
-            asked.iter().map(|&(f, c)| string_predicate(f, c)).collect();
+        let owned: Vec<_> = asked.iter().map(|&(f, c)| string_predicate(f, c)).collect();
         let refs: Vec<brew_storage::zones::VectorPredicate<'_>> =
             owned.iter().map(|f| f as brew_storage::zones::VectorPredicate<'_>).collect();
         sampled.counted_with(column, &asked, &refs)
@@ -1317,30 +1317,30 @@ fn condition(
     input: NodeRef,
     conjunct: ExprRef,
 ) -> Option<(&Arc<dyn Zones>, &str, usize, &str)> {
-    let (function, column, constant) =
-        if let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(conjunct) {
-            let function = plan.string(name);
-            if !matches!(function, "~~" | "!~~" | "~~*" | "!~~*") {
-                return None;
-            }
-            let [column, pattern] = plan.expr_list(args) else { return None };
-            (function, *column, *pattern)
-        } else if let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(conjunct)
-        {
-            // The column on the left, so a constant written first turns its ordering round.
-            let flipped = !plan.is_expr::<ColumnExpr>(left);
-            let function = match (op, flipped) {
-                (CompareOp::Equal, _) => "=",
-                (CompareOp::Less, false) | (CompareOp::Greater, true) => "<",
-                (CompareOp::LessOrEqual, false) | (CompareOp::GreaterOrEqual, true) => "<=",
-                (CompareOp::Greater, false) | (CompareOp::Less, true) => ">",
-                (CompareOp::GreaterOrEqual, false) | (CompareOp::LessOrEqual, true) => ">=",
-                _ => return None,
-            };
-            if flipped { (function, right, left) } else { (function, left, right) }
-        } else {
+    let (function, column, constant) = if let Some(&FunctionExpr { name, args }) =
+        plan.expr_as::<FunctionExpr>(conjunct)
+    {
+        let function = plan.string(name);
+        if !matches!(function, "~~" | "!~~" | "~~*" | "!~~*") {
             return None;
+        }
+        let [column, pattern] = plan.expr_list(args) else { return None };
+        (function, *column, *pattern)
+    } else if let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(conjunct) {
+        // The column on the left, so a constant written first turns its ordering round.
+        let flipped = !plan.is_expr::<ColumnExpr>(left);
+        let function = match (op, flipped) {
+            (CompareOp::Equal, _) => "=",
+            (CompareOp::Less, false) | (CompareOp::Greater, true) => "<",
+            (CompareOp::LessOrEqual, false) | (CompareOp::GreaterOrEqual, true) => "<=",
+            (CompareOp::Greater, false) | (CompareOp::Less, true) => ">",
+            (CompareOp::GreaterOrEqual, false) | (CompareOp::LessOrEqual, true) => ">=",
+            _ => return None,
         };
+        if flipped { (function, right, left) } else { (function, left, right) }
+    } else {
+        return None;
+    };
     let (Some(&ColumnExpr { binding }), Some(&ConstantExpr { value: constant })) =
         (plan.expr_as::<ColumnExpr>(column), plan.expr_as::<ConstantExpr>(constant))
     else {
@@ -2926,9 +2926,9 @@ fn scale(rows: u64, by: f64) -> u64 {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use crate::plan::Plan;
     use brew_common::bounds::{Bound, End, Frequencies, Op, Remainder, Spread, Test, Zones};
     use brew_common::stat::{Class, Direction, Provenance, Stat};
-    use crate::plan::Plan;
 
     use super::{Facts, HELD, Key, Side, matched_sides, rows, rows_stat, rows_stats, unfiltered};
 

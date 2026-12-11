@@ -26,16 +26,16 @@
 
 use std::sync::{Arc, OnceLock};
 
-use brew_storage::Rows;
+use brew_common::seam::{Context, SeamId, Settings};
 use brew_common::{Cancel, Error, Field, LogicalType, Result, Session};
-use brew_pipeline::Progress;
-use brew_pipeline::Stream;
-use brew_pipeline::{Compaction, Gauge, narrow};
-use brew_storage::graph_model::{Adjacency, Cursor, KeyMap, Link, NO_PARENT, Rid};
 use brew_logical_planner::{
     ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, JoinKind, Plan,
 };
-use brew_common::seam::{Context, SeamId, Settings};
+use brew_pipeline::Progress;
+use brew_pipeline::Stream;
+use brew_pipeline::{Compaction, Gauge, narrow};
+use brew_storage::Rows;
+use brew_storage::graph_model::{Adjacency, Cursor, KeyMap, Link, NO_PARENT, Rid};
 use brew_vector::{Chunk, Selection, VECTOR_SIZE, Vector};
 
 use crate::register::compaction;
@@ -974,9 +974,7 @@ fn compared(plan: &Plan, walk: &Walk) -> Option<(usize, CompareOp, u32, ExprRef)
         found = Some((at, test));
     }
     let (at, test) = found?;
-    let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(test) else {
-        return None;
-    };
+    let &CompareExpr { op, left, right } = plan.expr_as::<CompareExpr>(test)?;
     let flipped = match op {
         CompareOp::Equal | CompareOp::NotEqual => op,
         CompareOp::Less => CompareOp::Greater,
@@ -990,19 +988,20 @@ fn compared(plan: &Plan, walk: &Walk) -> Option<(usize, CompareOp, u32, ExprRef)
         plan.read_columns(expr, &mut |_, binding| reads |= binding.table == walk.index);
         reads
     };
-    let (op, column, other) = match (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ColumnExpr>(right)) {
-        (Some(&ColumnExpr { binding: column }), _)
-            if column.table == walk.index && !reads_sibling(right) =>
-        {
-            (op, column, right)
-        }
-        (_, Some(&ColumnExpr { binding: column }))
-            if column.table == walk.index && !reads_sibling(left) =>
-        {
-            (flipped, column, left)
-        }
-        _ => return None,
-    };
+    let (op, column, other) =
+        match (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ColumnExpr>(right)) {
+            (Some(&ColumnExpr { binding: column }), _)
+                if column.table == walk.index && !reads_sibling(right) =>
+            {
+                (op, column, right)
+            }
+            (_, Some(&ColumnExpr { binding: column }))
+                if column.table == walk.index && !reads_sibling(left) =>
+            {
+                (flipped, column, left)
+            }
+            _ => return None,
+        };
     let ty = plan.expr_type(left);
     let whole = matches!(
         ty,

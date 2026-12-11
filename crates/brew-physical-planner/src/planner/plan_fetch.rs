@@ -42,11 +42,8 @@ pub(super) fn plan_table_fetch(
     let input = *inputs.first().ok_or_else(|| Error::internal("table_fetch missing input"))?;
     let fields = plan.field_list(columns).to_vec();
     let fetched = Schema::numbered(fields, index);
-    let output = if keep_input {
-        Schema::concat(operators[input].node.schema(), &fetched)
-    } else {
-        fetched
-    };
+    let output =
+        if keep_input { Schema::concat(operators[input].node.schema(), &fetched) } else { fetched };
     Ok(Arc::new(TableFetch {
         input,
         index,

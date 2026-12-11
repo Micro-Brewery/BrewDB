@@ -18,8 +18,8 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use brew_common::{Error, Result};
 use crate::plan::{NodeRef, Plan};
+use brew_common::{Error, Result};
 
 /// One rewrite from a plan to a plan.
 ///
@@ -108,7 +108,9 @@ impl OptimizerPipeline {
     /// Inserts `rule` immediately before the first rule matching `target_name` (case-insensitive).
     /// Returns `true` if inserted, or `false` if `target_name` was not found.
     pub fn insert_before(&mut self, target_name: &str, rule: Arc<dyn Pass>) -> bool {
-        if let Some(pos) = self.rules.iter().position(|r| r.name().eq_ignore_ascii_case(target_name)) {
+        if let Some(pos) =
+            self.rules.iter().position(|r| r.name().eq_ignore_ascii_case(target_name))
+        {
             self.rules.insert(pos, rule);
             true
         } else {
@@ -119,7 +121,9 @@ impl OptimizerPipeline {
     /// Inserts `rule` immediately after the first rule matching `target_name` (case-insensitive).
     /// Returns `true` if inserted, or `false` if `target_name` was not found.
     pub fn insert_after(&mut self, target_name: &str, rule: Arc<dyn Pass>) -> bool {
-        if let Some(pos) = self.rules.iter().position(|r| r.name().eq_ignore_ascii_case(target_name)) {
+        if let Some(pos) =
+            self.rules.iter().position(|r| r.name().eq_ignore_ascii_case(target_name))
+        {
             self.rules.insert(pos + 1, rule);
             true
         } else {

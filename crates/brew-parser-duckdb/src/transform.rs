@@ -19,21 +19,25 @@
 
 use brew_common::{Error, IdentifierCase, Result, Span, SqlState, Value};
 
-use brew_parser::ast::{
-    AlterAction, Ast, Attach, BinaryOp, CaseArm, ColumnDef, Conflict, ConflictAction, Constraint,
-    CopyTo, CreateTable, CreateView, Cte, Distinct, DropTable, BetweenExpr, BinaryExpr, CaseExpr, CastExpr, ColumnExpr, ColumnsExpr, DefaultExpr, ExistsExpr, FieldsExpr, FunctionExpr, InExpr, InSubqueryExpr, LambdaExpr, ListExpr, LiteralExpr, ParameterExpr, PositionalExpr, QuantifiedArrayExpr, QuantifiedSubqueryExpr, RowExpr, StarExpr, StructExpr, SubqueryExpr, UnaryExpr, WindowExpr, ExprRef, Index, Insert,
-    JoinKind, LiteralKind, MacroDef, MacroOverload, Nulls, OptionArg, Order, OrderItem, Overriding,
-    Pivot, PivotColumn, Quantifier, Query, QueryBody, QueryRef, Scope, Select, SelectRef, SetOp,
-    Setting, Slice, Source, SourceRef, StarLists, Statement, StrRef, Target, Transaction, Trigger,
-    TriggerEvent, TriggerTiming, Truncate, UnaryOp, UtilityOption, Vacuum, VacuumTarget,
-    WindowBound, WindowExclude, WindowRef, WindowSpec, WindowUnit,
-};
-use brew_parser::build::{Change, Interner};
 use crate::generated::rules::PROGRAM;
 use crate::matcher::{NONE, Tree, parse_tokens};
-use brew_parser::parameters::{self, Arranged, Refilled, Slot};
 use crate::token::{Flags, Kind, Token};
 use crate::tokenize::{quoted, tokenize};
+use brew_parser::ast::{
+    AlterAction, Ast, Attach, BetweenExpr, BinaryExpr, BinaryOp, CaseArm, CaseExpr, CastExpr,
+    ColumnDef, ColumnExpr, ColumnsExpr, Conflict, ConflictAction, Constraint, CopyTo, CreateTable,
+    CreateView, Cte, DefaultExpr, Distinct, DropTable, ExistsExpr, ExprRef, FieldsExpr,
+    FunctionExpr, InExpr, InSubqueryExpr, Index, Insert, JoinKind, LambdaExpr, ListExpr,
+    LiteralExpr, LiteralKind, MacroDef, MacroOverload, Nulls, OptionArg, Order, OrderItem,
+    Overriding, ParameterExpr, Pivot, PivotColumn, PositionalExpr, QuantifiedArrayExpr,
+    QuantifiedSubqueryExpr, Quantifier, Query, QueryBody, QueryRef, RowExpr, Scope, Select,
+    SelectRef, SetOp, Setting, Slice, Source, SourceRef, StarExpr, StarLists, Statement, StrRef,
+    StructExpr, SubqueryExpr, Target, Transaction, Trigger, TriggerEvent, TriggerTiming, Truncate,
+    UnaryExpr, UnaryOp, UtilityOption, Vacuum, VacuumTarget, WindowBound, WindowExclude,
+    WindowExpr, WindowRef, WindowSpec, WindowUnit,
+};
+use brew_parser::build::{Change, Interner};
+use brew_parser::parameters::{self, Arranged, Refilled, Slot};
 
 /// Parse a script and transform it into the AST.
 ///
@@ -1636,7 +1640,9 @@ impl<'a> Transform<'a> {
                 LiteralKind::Blob => Err(Error::parser("Expected constant expression.")),
             };
         }
-        if let Some(&UnaryExpr { op: UnaryOp::Negate, operand }) = self.ast.expr_as::<UnaryExpr>(expr) {
+        if let Some(&UnaryExpr { op: UnaryOp::Negate, operand }) =
+            self.ast.expr_as::<UnaryExpr>(expr)
+        {
             return negated(operand);
         }
         if let Some(&BinaryExpr { op, left, .. }) = self.ast.expr_as::<BinaryExpr>(expr)
@@ -3253,9 +3259,8 @@ impl<'a> Transform<'a> {
                 }
                 parameter
             };
-            let value = value.unwrap_or_else(|| {
-                self.push(LiteralExpr { kind: LiteralKind::True, text: NONE })
-            });
+            let value = value
+                .unwrap_or_else(|| self.push(LiteralExpr { kind: LiteralKind::True, text: NONE }));
             options.push((parameter, value));
         }
         let reader = match format.as_str() {
@@ -4720,8 +4725,8 @@ impl<'a> Transform<'a> {
             // `FROM t` on its own. DuckDB reads it as `SELECT * FROM t`, and inventing the star
             // here rather than in the binder keeps the binder from having to know the shape of the
             // clause that was missing.
-            let star = self
-                .push(StarExpr { qualifier: Slice::default(), replacements: Slice::default() });
+            let star =
+                self.push(StarExpr { qualifier: Slice::default(), replacements: Slice::default() });
             let start = self.ast.targets.len() as u32;
             self.ast.targets.push(Target { expr: star, alias: NONE });
             select.targets = Slice { start, len: 1 };
@@ -4800,7 +4805,8 @@ impl<'a> Transform<'a> {
             }
             "GroupByList" => {
                 let written: Vec<_> = self.kids(inner).collect();
-                if written.iter().all(|&kid| self.name(self.first(kid)) == "GroupByBaseExpression") {
+                if written.iter().all(|&kid| self.name(self.first(kid)) == "GroupByBaseExpression")
+                {
                     let mut items = Vec::new();
                     for kid in written {
                         items.push(self.expr(self.first(self.first(kid)))?);
@@ -6040,8 +6046,8 @@ impl<'a> Transform<'a> {
                             let field = self.identifier(self.first(dot));
                             let text = self.ast.string(field).to_string();
                             let literal = self.intern(&text);
-                            let key = self
-                                .push(LiteralExpr { kind: LiteralKind::String, text: literal });
+                            let key =
+                                self.push(LiteralExpr { kind: LiteralKind::String, text: literal });
                             let name = self.function_name("struct_extract");
                             let args = self.expr_slice(vec![expr, key]);
                             self.push(FunctionExpr { name, args, distinct: false, filter: NONE })
@@ -6079,9 +6085,7 @@ impl<'a> Transform<'a> {
                 // a call, the same two calls DuckDB's own transformer writes.
                 "SliceExpression" => self.subscript(inner, expr)?,
                 // `PostfixOperator <- '!'`.
-                "PostfixOperator" => {
-                    self.push(UnaryExpr { op: UnaryOp::Factorial, operand: expr })
-                }
+                "PostfixOperator" => self.push(UnaryExpr { op: UnaryOp::Factorial, operand: expr }),
                 _ => return self.unsupported(inner),
             };
         }
@@ -6264,8 +6268,8 @@ impl<'a> Transform<'a> {
         // A lambda picks the names it is true of, which the pin writes as a filter over the list a
         // star stands for.
         if self.ast.is_expr::<LambdaExpr>(inner) {
-            let star = self
-                .push(StarExpr { qualifier: Slice::default(), replacements: Slice::default() });
+            let star =
+                self.push(StarExpr { qualifier: Slice::default(), replacements: Slice::default() });
             let name = self.function_name("list_filter");
             let args = self.expr_slice(vec![star, inner]);
             inner = self.push(FunctionExpr { name, args, distinct: false, filter: NONE });
@@ -7868,7 +7872,8 @@ mod tests {
             format!("{}COLUMNS({})", if unpacked { "*" } else { "" }, show(ast, inner))
         } else if let Some(&FieldsExpr { record }) = node.downcast_ref::<FieldsExpr>() {
             format!("({}).*", show(ast, record))
-        } else if let Some(&StarExpr { qualifier, replacements }) = node.downcast_ref::<StarExpr>() {
+        } else if let Some(&StarExpr { qualifier, replacements }) = node.downcast_ref::<StarExpr>()
+        {
             let star = if qualifier.is_empty() {
                 "*".to_string()
             } else {
@@ -7941,7 +7946,8 @@ mod tests {
         } else if let Some(&CastExpr { operand, ty, try_cast }) = node.downcast_ref::<CastExpr>() {
             let word = if try_cast { "TRY_CAST" } else { "CAST" };
             format!("{word}({} AS {})", show(ast, operand), ast.string(ty))
-        } else if let Some(&CaseExpr { operand, arms, otherwise }) = node.downcast_ref::<CaseExpr>() {
+        } else if let Some(&CaseExpr { operand, arms, otherwise }) = node.downcast_ref::<CaseExpr>()
+        {
             let arms = ast
                 .arm_list(arms)
                 .iter()
@@ -7953,8 +7959,14 @@ mod tests {
             node.downcast_ref::<BetweenExpr>()
         {
             let not = if negated { "NOT " } else { "" };
-            format!("({not}{} BETWEEN {} AND {})", show(ast, operand), show(ast, low), show(ast, high))
-        } else if let Some(&InExpr { operand, list: items, negated }) = node.downcast_ref::<InExpr>()
+            format!(
+                "({not}{} BETWEEN {} AND {})",
+                show(ast, operand),
+                show(ast, low),
+                show(ast, high)
+            )
+        } else if let Some(&InExpr { operand, list: items, negated }) =
+            node.downcast_ref::<InExpr>()
         {
             let not = if negated { "NOT " } else { "" };
             format!("({not}{} IN [{}])", show(ast, operand), list(items))
@@ -8156,7 +8168,10 @@ mod tests {
                 if select.group_by_all {
                     out += " GROUP BY ALL";
                 } else if !select.groupings.is_empty() {
-                    out += &format!(" GROUP BY {}", brew_parser::deparse::groupings(ast, select.groupings));
+                    out += &format!(
+                        " GROUP BY {}",
+                        brew_parser::deparse::groupings(ast, select.groupings)
+                    );
                 } else if !select.group_by.is_empty() {
                     out += &format!(" GROUP BY {}", list(select.group_by));
                 }

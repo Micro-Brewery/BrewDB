@@ -422,8 +422,8 @@ impl Iterator for Pages<'_> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use brew_vector::compress::Codec;
     use brew_io::{File, Filesystem, OpenMode, RealFilesystem};
+    use brew_vector::compress::Codec;
 
     use super::{Page, Pages};
     use crate::parquet::metadata::{Encoding, Metadata};

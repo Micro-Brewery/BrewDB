@@ -6,25 +6,41 @@ impl<'a> Binder<'a> {
     /// Complex ORDER BY aliases read selected values from a lower projection. This preserves
     /// one evaluation of volatile calls and scalar subqueries, rather than copying them into
     /// another expression in the same projection (whose evaluator may evaluate them again).
-    pub(super) fn order_projection(&mut self, input: NodeRef, index: u32, exprs: &mut Vec<ExprRef>) -> Result<NodeRef> {
+    pub(super) fn order_projection(
+        &mut self,
+        input: NodeRef,
+        index: u32,
+        exprs: &mut Vec<ExprRef>,
+    ) -> Result<NodeRef> {
         use brew_expr::{ExprArena, ExprRewriter, RewriteControl};
         use std::collections::BTreeMap;
 
-        let dependent: Vec<bool> = exprs.iter().map(|&expr| {
-            let mut found = false;
-            self.plan.read_columns(expr, &mut |_, binding| found |= binding.table == index);
-            found
-        }).collect();
-        if !dependent.iter().any(|&found| found) { return Ok(input); }
+        let dependent: Vec<bool> = exprs
+            .iter()
+            .map(|&expr| {
+                let mut found = false;
+                self.plan.read_columns(expr, &mut |_, binding| found |= binding.table == index);
+                found
+            })
+            .collect();
+        if !dependent.iter().any(|&found| found) {
+            return Ok(input);
+        }
         let below = self.fresh_index();
         let mut values = Vec::new();
-        let positions: Vec<Option<usize>> = exprs.iter().zip(&dependent).map(|(&expr, &dependent)| {
-            if dependent { None } else {
-                let position = values.len();
-                values.push(expr);
-                Some(position)
-            }
-        }).collect();
+        let positions: Vec<Option<usize>> = exprs
+            .iter()
+            .zip(&dependent)
+            .map(|(&expr, &dependent)| {
+                if dependent {
+                    None
+                } else {
+                    let position = values.len();
+                    values.push(expr);
+                    Some(position)
+                }
+            })
+            .collect();
         let mut columns = BTreeMap::new();
         for (position, &expr) in values.iter().enumerate() {
             if let Some(column) = self.plan.expr_as::<ColumnExpr>(expr) {
@@ -39,13 +55,18 @@ impl<'a> Binder<'a> {
             columns: &'a mut BTreeMap<ColumnBinding, usize>,
         }
         impl ExprRewriter for Carry<'_> {
-            fn pre_rewrite(&mut self, arena: &mut ExprArena, expr: ExprRef) -> Result<RewriteControl> {
+            fn pre_rewrite(
+                &mut self,
+                arena: &mut ExprArena,
+                expr: ExprRef,
+            ) -> Result<RewriteControl> {
                 let Some(&ColumnExpr { binding }) = arena.expr_as::<ColumnExpr>(expr) else {
                     return Ok(RewriteControl::Continue);
                 };
                 let position = if binding.table == self.from {
-                    self.positions.get(binding.column as usize).copied().flatten()
-                        .ok_or_else(|| Error::internal("a sort alias depends on an uncomputed target"))?
+                    self.positions.get(binding.column as usize).copied().flatten().ok_or_else(
+                        || Error::internal("a sort alias depends on an uncomputed target"),
+                    )?
                 } else {
                     *self.columns.entry(binding).or_insert_with(|| {
                         let position = self.values.len();
@@ -55,7 +76,8 @@ impl<'a> Binder<'a> {
                 };
                 let ty = arena.expr_type(expr).clone();
                 Ok(RewriteControl::Replace(arena.add_expression(
-                    ColumnExpr::new(ColumnBinding::new(self.to, position as u32)), ty,
+                    ColumnExpr::new(ColumnBinding::new(self.to, position as u32)),
+                    ty,
                 )))
             }
         }
@@ -65,13 +87,23 @@ impl<'a> Binder<'a> {
                 let ty = self.plan.expr_type(expr).clone();
                 self.column(below, position, ty)
             } else {
-                brew_expr::rewrite_expr(self.plan.expr_arena_mut(), expr, &mut Carry {
-                    from: index, to: below, positions: &positions, values: &mut values, columns: &mut columns,
-                })?
+                brew_expr::rewrite_expr(
+                    self.plan.expr_arena_mut(),
+                    expr,
+                    &mut Carry {
+                        from: index,
+                        to: below,
+                        positions: &positions,
+                        values: &mut values,
+                        columns: &mut columns,
+                    },
+                )?
             };
             upper.push(rewritten);
         }
-        let names: Vec<_> = (0..values.len()).map(|position| self.plan.intern(&format!("sort_input_{position}"))).collect();
+        let names: Vec<_> = (0..values.len())
+            .map(|position| self.plan.intern(&format!("sort_input_{position}")))
+            .collect();
         let values = self.plan.add_expr_list(&values);
         let names = self.plan.add_name_list(&names);
         *exprs = upper;
@@ -261,9 +293,9 @@ impl<'a> Binder<'a> {
             if written.contains(['.', 'e', 'E']) {
                 return Ok(None);
             }
-            let position: usize = written.parse().map_err(|_| {
-                Error::binder(format!("ORDER BY term {written} is not a column"))
-            })?;
+            let position: usize = written
+                .parse()
+                .map_err(|_| Error::binder(format!("ORDER BY term {written} is not a column")))?;
             return Self::output_ordinal(ast, item, position, output).map(Some);
         }
         // `#2` in an `ORDER BY` is the second column of the select list, not of the `FROM`
@@ -635,7 +667,8 @@ impl<'a> Binder<'a> {
         let mut exprs = Vec::with_capacity(scope.columns.len());
         let mut names = Vec::with_capacity(scope.columns.len());
         for column in &scope.columns {
-            exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
+            exprs
+                .push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
             names.push(self.plan.intern(&column.name));
         }
         for (at, column) in scope.columns.iter_mut().enumerate() {
@@ -703,7 +736,12 @@ impl<'a> Binder<'a> {
     /// cast refusing a date. Every one of those messages is the cast's own, which is why there is
     /// no type check here to write a worse one. A limit that is read while the query runs is cast
     /// the same way by the operator that reads it, so the two paths answer alike.
-    pub(super) fn count_bound(&mut self, ast: &Ast, written: ast::ExprRef, clause: &str) -> Result<Bound> {
+    pub(super) fn count_bound(
+        &mut self,
+        ast: &Ast,
+        written: ast::ExprRef,
+        clause: &str,
+    ) -> Result<Bound> {
         if written == NONE {
             return Ok(Bound::All);
         }

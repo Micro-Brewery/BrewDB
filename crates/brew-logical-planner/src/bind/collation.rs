@@ -13,14 +13,14 @@
 use crate::plan as logical;
 use std::collections::HashMap;
 
-use brew_common::{Collations, Error, LogicalType, Result, Session};
-use brew_parser::ast::{self, BinaryOp, LiteralKind};
-use brew_parser::{Ast, NONE};
 use crate::plan::{
     AggregateExpr, BoundExprVisitor, BuildSide, CaseExpr, CastExpr, ColumnBinding, ColumnExpr,
     CompareExpr, CompareOp, ConjunctionExpr, ConstantExpr, ExprRef, Expression, FunctionExpr,
     InputExpr, JoinKind, LambdaExpr, LambdaParamExpr, NodeRef, Plan, SetOpKind, WindowExpr,
 };
+use brew_common::{Collations, Error, LogicalType, Result, Session};
+use brew_parser::ast::{self, BinaryOp, LiteralKind};
+use brew_parser::{Ast, NONE};
 
 use crate::bind::binder::Binder;
 use crate::bind::scope::Scope;
@@ -408,13 +408,9 @@ impl Binder<'_> {
                         one = self.apply_collation(one, name)?;
                         other = self.apply_collation(other, name)?;
                     }
-                    let compare = CompareExpr {
-                        op: CompareOp::NotDistinctFrom,
-                        left: one,
-                        right: other,
-                    };
-                    conditions
-                        .push(self.plan_mut().add_expression(compare, LogicalType::Boolean));
+                    let compare =
+                        CompareExpr { op: CompareOp::NotDistinctFrom, left: one, right: other };
+                    conditions.push(self.plan_mut().add_expression(compare, LogicalType::Boolean));
                 }
                 let conditions = self.plan_mut().add_expr_list(&conditions);
                 let kind = if op == SetOpKind::Except { JoinKind::Anti } else { JoinKind::Semi };

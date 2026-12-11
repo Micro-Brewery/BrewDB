@@ -16,8 +16,8 @@ use std::sync::Barrier;
 
 use brew_common::Value;
 use brew_common::stage::{self, Stage};
-use brew_io::{Filesystem, OpenMode, RealFilesystem};
 use brew_formats::parquet::Reader;
+use brew_io::{Filesystem, OpenMode, RealFilesystem};
 
 /// A reader over a committed fixture, with every column projected.
 fn reader(name: &str) -> Reader {

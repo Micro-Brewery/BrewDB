@@ -1,8 +1,8 @@
 //! Numeric bounds used by the existing guarded nonnull decimal specialization.
 use crate::codegen::{Known, scale_of};
-use brew_common::Value;
 use crate::ir::eval::pow10;
 use crate::plan::{Expr, Kind};
+use brew_common::Value;
 
 /// The bound and source guards are identical for legacy and registered builtin arithmetic.
 pub(crate) fn reach(e: &Expr, known: &[Known], used: &mut Vec<(usize, u32)>) -> Option<u128> {

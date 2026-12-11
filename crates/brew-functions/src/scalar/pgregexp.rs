@@ -19,13 +19,13 @@
 //! gives its error from the first row that reaches it, as in PostgreSQL, and not when the query is
 //! prepared. The positions that the functions take and give count characters and not bytes.
 
-use brew_common::{Error, LogicalType, Result, SqlState, Value};
 use crate::regex::{Captures, PgFlags, Regex};
+use brew_common::{Error, LogicalType, Result, SqlState, Value};
 use brew_vector::{Data, Vector};
 
+use crate::common::batch::{finish, over_valid};
 use crate::scalar::pgunicode;
 use crate::scalar::shape::nulls_of;
-use crate::common::batch::{finish, over_valid};
 
 /// One of the calls of this module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -141,7 +141,10 @@ impl LogicalOperator for TableFunction {
     fn rewrite_expressions(
         &mut self,
         plan: &mut crate::plan::Plan,
-        rewrite: &mut dyn FnMut(&mut crate::plan::Plan, crate::plan::ExprRef) -> crate::plan::ExprRef,
+        rewrite: &mut dyn FnMut(
+            &mut crate::plan::Plan,
+            crate::plan::ExprRef,
+        ) -> crate::plan::ExprRef,
     ) {
         self.args = crate::plan::expressions::list(plan, self.args, rewrite);
         self.settings = crate::plan::expressions::list(plan, self.settings, rewrite);
@@ -155,7 +158,9 @@ impl LogicalOperator for TableFunction {
         plan.field_list(columns)
             .iter()
             .enumerate()
-            .map(|(position, field)| (crate::plan::schema::binding(index, position), field.ty.clone()))
+            .map(|(position, field)| {
+                (crate::plan::schema::binding(index, position), field.ty.clone())
+            })
             .collect()
     }
 }

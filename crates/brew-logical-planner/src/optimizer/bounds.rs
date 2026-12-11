@@ -26,12 +26,12 @@
 //! test that is missing costs time in the builder and an estimate that is too large in the
 //! estimator, and neither of those is a wrong answer.
 
-use brew_common::bounds::{Bound, Op};
 use crate::plan as logical;
 use crate::plan::{
     ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp,
     ConstantExpr, ExprRef, FunctionExpr, Plan,
 };
+use brew_common::bounds::{Bound, Op};
 
 /// One conjunct read as a test, with the column named the way the plan names it.
 ///
@@ -306,8 +306,8 @@ fn comparison(
 mod tests {
     use crate::plan as logical;
 
-    use brew_common::bounds::{Bound, Op};
     use crate::plan::Plan;
+    use brew_common::bounds::{Bound, Op};
 
     use super::{needles, of, pieces};
 

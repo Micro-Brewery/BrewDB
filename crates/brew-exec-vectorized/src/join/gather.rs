@@ -19,9 +19,9 @@ use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::Chunk;
 
+use crate::join::sideways::{self, Sideways};
 use crate::scan::buffer::Buffered;
 use crate::sort::rows;
-use crate::join::sideways::{self, Sideways};
 
 /// Rows somebody gathered, readable once the pipeline that filled them has finished.
 ///

@@ -31,8 +31,8 @@
 
 use std::sync::Arc;
 
-use brew_common::{Result, Spent, Tally, slow, stage};
 use brew_common::metrics::{Counters, Span};
+use brew_common::{Result, Spent, Tally, slow, stage};
 use brew_vector::Chunk;
 
 use crate::Lease;

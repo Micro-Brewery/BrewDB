@@ -42,19 +42,21 @@ impl TemporalDefinition {
         {
             return None;
         }
-        let mut descriptor =
-            match crate::scalar::family_signature::definitions().iter().find(|d| d.name == self.name) {
-                Some(definition) => definition.descriptor(
-                    brew_expr::function::FunctionKind::Scalar,
-                    signature,
-                    crate::scalar::family_signature::ALIASES,
-                ),
-                None => FunctionDescriptor::scalar(
-                    self.name,
-                    signature.arguments.clone(),
-                    signature.returns.clone(),
-                ),
-            };
+        let mut descriptor = match crate::scalar::family_signature::definitions()
+            .iter()
+            .find(|d| d.name == self.name)
+        {
+            Some(definition) => definition.descriptor(
+                brew_expr::function::FunctionKind::Scalar,
+                signature,
+                crate::scalar::family_signature::ALIASES,
+            ),
+            None => FunctionDescriptor::scalar(
+                self.name,
+                signature.arguments.clone(),
+                signature.returns.clone(),
+            ),
+        };
         descriptor.null_behavior = brew_expr::function::NullBehavior::Strict;
         let zoned = uses_session_zone(self.name, signature);
         let lowering = zone.is_utc() || !zoned;
@@ -74,7 +76,8 @@ impl TemporalDefinition {
 }
 impl ScalarFunctionFactory for TemporalDefinition {
     fn resolve(&self, arguments: &[LogicalType]) -> Result<Option<Signature>> {
-        if let Some((arguments, returns)) = crate::scalar::family_signature::temporal(self.name, arguments)
+        if let Some((arguments, returns)) =
+            crate::scalar::family_signature::temporal(self.name, arguments)
         {
             return Ok(Some(Signature { arguments, returns }));
         }

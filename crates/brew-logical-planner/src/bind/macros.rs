@@ -21,15 +21,15 @@
 
 use std::cell::Cell;
 
-use brew_catalog::{Catalog, Overload, Parameter, QualifiedName};
-use brew_common::{Error, LogicalType, Result, Session, Value};
-use brew_parser::NONE;
-use brew_parser::{Ast, ast, deparse, quoted};
-use brew_parser::dialect::LexKind as Kind;
 use crate::bind::host::{
     parse_sql as parse_ast, parse_sql_with_case as parse_ast_with_case, tokenize_sql as tokenize,
 };
 use crate::plan::{ExprRef, NodeRef};
+use brew_catalog::{Catalog, Overload, Parameter, QualifiedName};
+use brew_common::{Error, LogicalType, Result, Session, Value};
+use brew_parser::NONE;
+use brew_parser::dialect::LexKind as Kind;
+use brew_parser::{Ast, ast, deparse, quoted};
 
 use brew_functions::{FunctionKind, kind_of};
 
@@ -858,8 +858,10 @@ pub(crate) fn statement(
     for overload in &written.overloads {
         let mut parameters = Vec::with_capacity(overload.parameters.len());
         for (name, ty, default) in &overload.parameters {
-            let ty =
-                ty.as_deref().map(|ty| crate::bind::statement::read_type(catalog, ty)).transpose()?;
+            let ty = ty
+                .as_deref()
+                .map(|ty| crate::bind::statement::read_type(catalog, ty))
+                .transpose()?;
             if let Some(default) = default {
                 checked_default(catalog, given, session, name, ty.as_ref(), default)?;
             }
@@ -1131,8 +1133,13 @@ fn checked(
                 &format!("SELECT {text}"),
                 session.semantics().identifier_case(),
             )?;
-            let bound =
-                crate::bind::statement::bind_one(&parsed, catalog, &given.uncaught(), session, false);
+            let bound = crate::bind::statement::bind_one(
+                &parsed,
+                catalog,
+                &given.uncaught(),
+                session,
+                false,
+            );
             if bound.is_ok() {
                 return Err(Error::binder(format!("Conflicting column names for column {name}!")));
             }

@@ -119,13 +119,14 @@ impl PhysicalPlanner {
                 .checked_sub(arity)
                 .ok_or_else(|| Error::internal("physical planner child stack underflow"))?;
             let inputs: Vec<usize> = child_stack.drain(split..).collect();
-            let node = match dispatch {
-                Dispatch::ExtensionRule(rule_index) => self.extension_rules[rule_index]
-                    .plan_node(plan, logical_ref, &inputs, &mut operators)?,
-                Dispatch::BuiltinVisitor => {
-                    plan_builtin_with_visitor(plan, logical_ref, &inputs, &mut operators)?
-                }
-            };
+            let node =
+                match dispatch {
+                    Dispatch::ExtensionRule(rule_index) => self.extension_rules[rule_index]
+                        .plan_node(plan, logical_ref, &inputs, &mut operators)?,
+                    Dispatch::BuiltinVisitor => {
+                        plan_builtin_with_visitor(plan, logical_ref, &inputs, &mut operators)?
+                    }
+                };
             let id = operators.len();
             operators.push(Operator { logical: logical_ref, node });
             child_stack.push(id);
@@ -277,7 +278,8 @@ fn plan_builtin_with_visitor(
             self.out = Some(plan_get(self.plan, op));
         }
         fn visit_filter(&mut self, op: &logical::Filter) {
-            self.out = Some(plan_filter(self.plan, self.reference, op, self.inputs, self.operators));
+            self.out =
+                Some(plan_filter(self.plan, self.reference, op, self.inputs, self.operators));
         }
         fn visit_project(&mut self, op: &logical::Project) {
             self.out = Some(plan_project(self.plan, op, self.inputs, self.operators));

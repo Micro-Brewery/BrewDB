@@ -214,8 +214,8 @@ impl PairMap {
         into: &mut [usize],
     ) {
         let [k0_vec, k1_vec] = keys else { return };
-        let none_null = (nulls[0] || !has_nulls(k0_vec, rows))
-            && (nulls[1] || !has_nulls(k1_vec, rows));
+        let none_null =
+            (nulls[0] || !has_nulls(k0_vec, rows)) && (nulls[1] || !has_nulls(k1_vec, rows));
         if !none_null {
             which_are_keyed(keys, rows, nulls, &mut scratch.keyed);
         }
@@ -304,11 +304,8 @@ impl PairMap {
                     if d0 < span0 && d1 < span1 {
                         let key = (d0 << bits1) | d1;
                         let h = mix_pair(key);
-                        let base = if bits == 0 {
-                            0
-                        } else {
-                            ((h >> (64 - bits)) as usize) << part_bits
-                        };
+                        let base =
+                            if bits == 0 { 0 } else { ((h >> (64 - bits)) as usize) << part_bits };
                         let mut pos = (h as usize) & part_mask;
                         loop {
                             let entry = entries[base | pos];
@@ -387,7 +384,8 @@ impl PairMap {
                 if d0 < span0 && d1 < span1 {
                     let packed = (d0 << 32) | d1;
                     let h = mix_pair(packed);
-                    let part = if bits == 0 { &self.parts[0] } else { &self.parts[(h >> shift) as usize] };
+                    let part =
+                        if bits == 0 { &self.parts[0] } else { &self.parts[(h >> shift) as usize] };
                     let pkeys = part.keys.as_slice();
                     let mask = part.mask;
                     let mut pos = (h as usize) & mask;
@@ -433,11 +431,8 @@ impl PairMap {
                 if let Some(flat) = &self.flat {
                     let key = (d0 << flat.bits1) | d1;
                     let h = mix_pair(key);
-                    let base = if self.bits == 0 {
-                        0
-                    } else {
-                        ((h >> shift) as usize) << flat.part_bits
-                    };
+                    let base =
+                        if self.bits == 0 { 0 } else { ((h >> shift) as usize) << flat.part_bits };
                     let mut pos = (h as usize) & flat.part_mask;
                     loop {
                         let entry = flat.entries[base | pos];
@@ -545,13 +540,10 @@ impl Ranked {
             }
             Ok(buckets)
         })?;
-        let chunk_lens: Vec<usize> = (0..parts)
-            .map(|p| run_words.min(nwords.saturating_sub(p * run_words)))
-            .collect();
-        let words = brew_vector::assemble::build_par_vec(
-            nwords,
-            &chunk_lens,
-            |shares, written| {
+        let chunk_lens: Vec<usize> =
+            (0..parts).map(|p| run_words.min(nwords.saturating_sub(p * run_words))).collect();
+        let words =
+            brew_vector::assemble::build_par_vec(nwords, &chunk_lens, |shares, written| {
                 in_parallel_void(threads, parts, threads.degree(), |part| {
                     let start_w = part * run_words;
                     let mut guard = shares[part]
@@ -566,8 +558,7 @@ impl Ranked {
                     }
                     Ok(())
                 })
-            },
-        )?;
+            })?;
         Self::counted_on(words, threads)
     }
 
@@ -592,13 +583,10 @@ impl Ranked {
         let parts = threads.degree().clamp(1, 64);
         let run_words = nwords.div_ceil(parts);
         let parts = nwords.div_ceil(run_words);
-        let chunk_lens: Vec<usize> = (0..parts)
-            .map(|p| run_words.min(nwords.saturating_sub(p * run_words)))
-            .collect();
-        let words = brew_vector::assemble::build_par_vec(
-            nwords,
-            &chunk_lens,
-            |shares, written| {
+        let chunk_lens: Vec<usize> =
+            (0..parts).map(|p| run_words.min(nwords.saturating_sub(p * run_words))).collect();
+        let words =
+            brew_vector::assemble::build_par_vec(nwords, &chunk_lens, |shares, written| {
                 in_parallel_void(threads, parts, threads.degree(), |part| {
                     let start_w = part * run_words;
                     let mut guard = shares[part]
@@ -608,8 +596,7 @@ impl Ranked {
                     let end_w = start_w + mine.len();
                     let lo_place = (start_w * 64) as u64;
                     let hi_place = (end_w * 64) as u64;
-                    let start =
-                        keys.partition_point(|&k| (k.wrapping_sub(low) as u64) < lo_place);
+                    let start = keys.partition_point(|&k| (k.wrapping_sub(low) as u64) < lo_place);
                     let end = start
                         + keys[start..]
                             .partition_point(|&k| (k.wrapping_sub(low) as u64) < hi_place);
@@ -619,8 +606,7 @@ impl Ranked {
                     }
                     Ok(())
                 })
-            },
-        )?;
+            })?;
         Self::counted_on(words, threads)
     }
 
@@ -683,13 +669,10 @@ impl Ranked {
                 bucket.push(ci);
             }
         }
-        let chunk_lens: Vec<usize> = (0..parts)
-            .map(|p| run_words.min(nwords.saturating_sub(p * run_words)))
-            .collect();
-        let words = brew_vector::assemble::build_par_vec(
-            nwords,
-            &chunk_lens,
-            |shares, written| {
+        let chunk_lens: Vec<usize> =
+            (0..parts).map(|p| run_words.min(nwords.saturating_sub(p * run_words))).collect();
+        let words =
+            brew_vector::assemble::build_par_vec(nwords, &chunk_lens, |shares, written| {
                 in_parallel_void(threads, parts, threads.degree(), |part| {
                     let start_w = part * run_words;
                     let mut guard = shares[part]
@@ -724,8 +707,7 @@ impl Ranked {
                     }
                     Ok(())
                 })
-            },
-        )?;
+            })?;
         Self::counted_on(words, threads)
     }
 
@@ -761,13 +743,10 @@ impl Ranked {
             offsets.push(total);
             total += t;
         }
-        let chunk_lens: Vec<usize> = (0..tasks)
-            .map(|s| step.min(nwords.saturating_sub(s * step)))
-            .collect();
-        let before = brew_vector::assemble::build_par_vec(
-            nwords,
-            &chunk_lens,
-            |shares, written| {
+        let chunk_lens: Vec<usize> =
+            (0..tasks).map(|s| step.min(nwords.saturating_sub(s * step))).collect();
+        let before =
+            brew_vector::assemble::build_par_vec(nwords, &chunk_lens, |shares, written| {
                 in_parallel_void(threads, tasks, tasks, |slice| {
                     let start = slice * step;
                     let mut guard = shares[slice]
@@ -786,8 +765,7 @@ impl Ranked {
                     );
                     Ok(())
                 })
-            },
-        )?;
+            })?;
         Ok(Self { words, before, keys: total as usize })
     }
 
@@ -888,7 +866,12 @@ impl Lookup {
             return Ok(paired);
         }
         let mut hashes = Vec::new();
-        crate::aggregate::table::hash(keys, rows, &mut hashes, crate::aggregate::table::Across::TwoInputs);
+        crate::aggregate::table::hash(
+            keys,
+            rows,
+            &mut hashes,
+            crate::aggregate::table::Across::TwoInputs,
+        );
 
         let bits = split_into(rows, threads.degree());
         let count = 1usize << bits;
@@ -1309,10 +1292,7 @@ impl Lookup {
         let (Some(first_chunk), Some(last_chunk)) = (first_chunk, last_chunk) else {
             return Ok(Some(Self::default()));
         };
-        let low = first_chunk
-            .column(col)?
-            .signed_at(0)
-            .and_then(|v| i64::try_from(v).ok());
+        let low = first_chunk.column(col)?.signed_at(0).and_then(|v| i64::try_from(v).ok());
         let high = last_chunk
             .column(col)?
             .signed_at(last_chunk.len() - 1)
@@ -1509,9 +1489,8 @@ impl Lookup {
             keyed.is_none_or(|k| k[row]).then(|| place_of(row) >> shift)
         })?;
         let head_len = first_at(places);
-        let head_lens: Vec<usize> = (0..count)
-            .map(|part| first_at((part + 1) * run) - first_at(part * run))
-            .collect();
+        let head_lens: Vec<usize> =
+            (0..count).map(|part| first_at((part + 1) * run) - first_at(part * run)).collect();
         let distinct_total = std::sync::atomic::AtomicUsize::new(0);
         let head = brew_vector::assemble::build_par_vec::<u32>(
             head_len,
@@ -1519,9 +1498,8 @@ impl Lookup {
             |shares, written| {
                 in_parallel_void(threads, count, threads.degree(), |part| {
                     let base = first_at(part * run);
-                    let mut guard = shares[part]
-                        .lock()
-                        .map_err(|_| Error::internal("a poisoned share"))?;
+                    let mut guard =
+                        shares[part].lock().map_err(|_| Error::internal("a poisoned share"))?;
                     // Zero each partition's slice in parallel directly on its worker thread,
                     // avoiding both a single-threaded `memset` and COW zero-page faults.
                     let mine = brew_vector::assemble::zero_uninit_slice(&mut guard, written);
@@ -1656,7 +1634,12 @@ impl Lookup {
         if rows == 0 || self.parts.is_empty() {
             return;
         }
-        crate::aggregate::table::hash(keys, rows, &mut scratch.hashes, crate::aggregate::table::Across::TwoInputs);
+        crate::aggregate::table::hash(
+            keys,
+            rows,
+            &mut scratch.hashes,
+            crate::aggregate::table::Across::TwoInputs,
+        );
         which_are_keyed(keys, rows, nulls, &mut scratch.keyed);
         if self.parts.len() == 1 {
             let mut from = 0;

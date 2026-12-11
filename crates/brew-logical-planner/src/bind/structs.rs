@@ -9,11 +9,11 @@
 //! since which field it names decides the type of the answer, so the binder checks it against the
 //! struct's fields and the kernel finds the same field again by name.
 
-use brew_common::{Error, Field, LogicalType, PaddedRows, Result, RowFields, SqlState, Value};
-use brew_parser::ast::{self, Ast};
 use crate::plan::{
     Arm, CaseExpr, ColumnExpr, CompareExpr, CompareOp, ConjunctionOp, ConstantExpr, ExprRef,
 };
+use brew_common::{Error, Field, LogicalType, PaddedRows, Result, RowFields, SqlState, Value};
+use brew_parser::ast::{self, Ast};
 
 use crate::bind::binder::Binder;
 use crate::bind::fold;

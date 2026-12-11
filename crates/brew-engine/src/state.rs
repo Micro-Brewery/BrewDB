@@ -37,9 +37,7 @@ impl Default for DatabaseState {
 
 /// Converts catalog [`Key`] definitions into storage [`KeySpec`] guards.
 pub(crate) fn key_specs(keys: &[Key]) -> Vec<KeySpec> {
-    keys.iter()
-        .map(|key| KeySpec { columns: key.columns.clone(), primary: key.primary })
-        .collect()
+    keys.iter().map(|key| KeySpec { columns: key.columns.clone(), primary: key.primary }).collect()
 }
 
 /// Maps catalog [`TableConstraints`] (from [`TableMeta::to_constraints`]) into storage
@@ -173,10 +171,9 @@ impl DatabaseState {
     /// Returns a catalog error if the table does not exist or has no storage entry.
     pub(crate) fn table_storage(&self, name: &QualifiedName) -> Result<&dyn TableStorage> {
         let oid = self.catalog.table(name)?.oid();
-        self.tables
-            .get(&oid)
-            .map(Arc::as_ref)
-            .ok_or_else(|| Error::catalog(format!("Table with name {} does not exist!", name.table)))
+        self.tables.get(&oid).map(Arc::as_ref).ok_or_else(|| {
+            Error::catalog(format!("Table with name {} does not exist!", name.table))
+        })
     }
 
     /// Returns a shared handle to the [`TableStorage`] registered for `name`.
@@ -185,10 +182,9 @@ impl DatabaseState {
     /// Returns a catalog error if the table does not exist or has no storage entry.
     pub(crate) fn table_storage_arc(&self, name: &QualifiedName) -> Result<Arc<dyn TableStorage>> {
         let oid = self.catalog.table(name)?.oid();
-        self.tables
-            .get(&oid)
-            .cloned()
-            .ok_or_else(|| Error::catalog(format!("Table with name {} does not exist!", name.table)))
+        self.tables.get(&oid).cloned().ok_or_else(|| {
+            Error::catalog(format!("Table with name {} does not exist!", name.table))
+        })
     }
 
     /// Borrows the abstract [`TableStorage`] by table `oid`.
@@ -231,7 +227,9 @@ impl DatabaseState {
         let storage = self
             .tables
             .get(&meta.oid())
-            .ok_or_else(|| Error::catalog(format!("Table with name {} does not exist!", name.table)))?
+            .ok_or_else(|| {
+                Error::catalog(format!("Table with name {} does not exist!", name.table))
+            })?
             .row_storage()
             .ok_or_else(|| Error::not_implemented("operation requires RowStorage"))?;
         Ok((meta, storage))
@@ -589,7 +587,8 @@ impl DatabaseState {
             self.catalog = saved_catalog;
             return Err(Error::not_implemented("ALTER TABLE requires cloneable RowStorage"));
         };
-        let Some(updated) = Arc::get_mut(&mut cloned).and_then(TableStorage::row_storage_mut) else {
+        let Some(updated) = Arc::get_mut(&mut cloned).and_then(TableStorage::row_storage_mut)
+        else {
             self.catalog = saved_catalog;
             return Err(Error::not_implemented("ALTER TABLE requires mutable RowStorage"));
         };
@@ -729,17 +728,13 @@ impl DatabaseState {
             .collect();
         self.tables.retain(|oid, _| live.contains(oid));
 
-        let metas: Vec<TableMeta> = self
-            .catalog
-            .tables()
-            .chain(self.catalog.mirrored_tables())
-            .cloned()
-            .collect();
+        let metas: Vec<TableMeta> =
+            self.catalog.tables().chain(self.catalog.mirrored_tables()).cloned().collect();
         for meta in metas {
             let oid = meta.oid();
             let guards = key_specs(&meta.guards());
             let non_unique = meta.non_unique_plain_indexes();
-            if !self.tables.contains_key(&oid) {
+            if let std::collections::btree_map::Entry::Vacant(e) = self.tables.entry(oid) {
                 let name = meta.name();
                 if let Ok(mut storage) = crate::persisted_store().create_table(
                     &name.catalog,
@@ -754,19 +749,18 @@ impl DatabaseState {
                         rs.sync_indexes(guards, non_unique);
                         rs.set_revision(meta.revision());
                     }
-                    self.tables.insert(oid, storage);
+                    e.insert(storage);
                 }
                 continue;
             }
-            let needs_sync = self.tables.get(&oid).and_then(|s| s.row_storage()).is_some_and(
-                |rs| {
+            let needs_sync =
+                self.tables.get(&oid).and_then(|s| s.row_storage()).is_some_and(|rs| {
                     rs.clustering() != meta.clustering()
                         || rs.columns() != meta.columns()
                         || rs.table_name() != meta.name().table
                         || rs.guards() != guards.as_slice()
                         || rs.revision() != meta.revision()
-                },
-            );
+                });
             if needs_sync
                 && let Ok(rs) = row_storage_mut_in(&mut self.tables, oid, &meta.name().table)
             {

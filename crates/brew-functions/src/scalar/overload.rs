@@ -5,7 +5,7 @@ use brew_expr::function::{
 };
 #[derive(Debug)]
 pub(crate) struct NumericOrTemporal {
-    pub numeric: crate::scalar::scalar::Factory,
+    pub numeric: crate::scalar::functions::Factory,
     pub temporal: crate::scalar::temporal_function::TemporalDefinition,
 }
 impl ScalarFunctionFactory for NumericOrTemporal {

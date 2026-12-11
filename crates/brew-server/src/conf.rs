@@ -683,11 +683,7 @@ pub fn start_session(settings: &mut Settings, file: &[(String, String)]) {
 
 /// The change of the values of the files in a session after a reload: the parameters that left
 /// the files go back to their defaults, and the others take their new values.
-pub fn reload_session(
-    settings: &mut Settings,
-    old: &[(String, String)],
-    new: &[(String, String)],
-) {
+pub fn reload_session(settings: &mut Settings, old: &[(String, String)], new: &[(String, String)]) {
     let kept: HashSet<String> = new.iter().map(|(name, _)| key(name)).collect();
     let mut removed = HashSet::new();
     for (name, _) in old {
@@ -812,6 +808,10 @@ pub const SERVER_VERSION: &str = concat!("19.0 (brew ", env!("CARGO_PKG_VERSION"
 
 /// Builds the base GUC settings shared by every session from the configuration files,
 /// command-line arguments, and resolved server paths.
+///
+/// # Panics
+///
+/// Panics if a server-owned setting cannot be initialized with its configured value.
 #[must_use]
 pub fn base_settings(
     file: &[(String, String)],

@@ -58,14 +58,14 @@
 
 use std::sync::{Arc, Mutex};
 
-use brew_storage::Parent;
+use brew_common::seam::{Context, SeamId, Settings};
 use brew_common::{Cancel, Error, LogicalType, Memory, Reservation, Result, Session, Value};
+use brew_logical_planner::{ExprRef, JoinKind, Plan};
 use brew_pipeline::Stream;
 use brew_pipeline::{Compaction, Gauge, narrow};
 use brew_pipeline::{Lease, Progress};
+use brew_storage::Parent;
 use brew_storage::graph_model::{Link, NO_PARENT, Rid};
-use brew_logical_planner::{ExprRef, JoinKind, Plan};
-use brew_common::seam::{Context, SeamId, Settings};
 use brew_vector::{Chunk, Data, NO_ROW, Selection, Vector};
 
 use crate::register::compaction;
@@ -525,13 +525,13 @@ impl Stream for LinkJoin {
 mod tests {
     use std::sync::Arc;
 
-    use brew_storage::{Parent, Rows};
-    use brew_common::{Cancel, Field, LogicalType, Memory, Session, Value};
-    use brew_pipeline::Stream;
-    use brew_storage::graph_model::{Link, NO_PARENT};
-    use brew_logical_planner::{ColumnBinding, ColumnExpr, CompareExpr, CompareOp, JoinKind, Plan};
     use brew_common::seam::Settings;
+    use brew_common::{Cancel, Field, LogicalType, Memory, Session, Value};
+    use brew_logical_planner::{ColumnBinding, ColumnExpr, CompareExpr, CompareOp, JoinKind, Plan};
+    use brew_pipeline::Stream;
     use brew_storage::MemoryTable;
+    use brew_storage::graph_model::{Link, NO_PARENT};
+    use brew_storage::{Parent, Rows};
     use brew_vector::{Chunk, Vector};
 
     use super::{LinkJoin, Resolve, Tested};
@@ -597,7 +597,8 @@ mod tests {
     /// the row id or as the key.
     fn operator_by(kind: JoinKind, by: Resolve, rows: i32) -> LinkJoin {
         let mut plan = Plan::new();
-        let rid = plan.add_expression(ColumnExpr::new(ColumnBinding::new(0, 1)), LogicalType::BigInt);
+        let rid =
+            plan.add_expression(ColumnExpr::new(ColumnBinding::new(0, 1)), LogicalType::BigInt);
         let gathers = !matches!(kind, JoinKind::Semi | JoinKind::Anti);
         let projected = if gathers { vec![(0, LogicalType::Integer)] } else { Vec::new() };
         LinkJoin::new(

@@ -92,25 +92,25 @@ use brew_common::{
 };
 use brew_functions::common::{Connective, combine, is_true};
 
-use brew_pipeline::{Sink, Stream};
-use brew_pipeline::{Lease, Progress};
 use brew_common::metrics::{Algorithm, Counters, Declined, Joined};
 use brew_logical_planner::{
     AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr,
     CompareOp, ConjunctionExpr, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr,
     JoinKind, LambdaExpr, LambdaParamExpr, Plan, Slice, WindowExpr,
 };
+use brew_pipeline::{Lease, Progress};
+use brew_pipeline::{Sink, Stream};
 use brew_vector::{Chunk, Data, Selection, VECTOR_SIZE, Validity, Vector};
 
-use crate::scan::buffer::Buffered;
+use crate::aggregate::pairs::in_parallel;
 use crate::join::extents::{Extents, Spread};
 use crate::join::gather::{self, Gathering};
 use crate::join::lookup::{Lookup, MISS, NONE, Scratch};
-use crate::aggregate::pairs::in_parallel;
-use crate::sort::rows;
-use crate::schema::Schema;
 use crate::join::side::{Build, PAD, laid_out};
 use crate::join::sideways::{Domain, Sideways};
+use crate::scan::buffer::Buffered;
+use crate::schema::Schema;
+use crate::sort::rows;
 use brew_physical_planner::evaluate_all_in_time_zone;
 
 /// Why a join that found a key did not walk every pair, for the metrics document.
@@ -1498,10 +1498,7 @@ impl<'a> Probe<'a> {
 
     /// The column of this side key `at` is, when it is a column and an integer one.
     fn integer_key(&self, keying: Keying<'_>, at: usize) -> Option<usize> {
-        let Some(&ColumnExpr { binding }) = keying.plan.expr_as::<ColumnExpr>(*keying.exprs.get(at)?)
-        else {
-            return None;
-        };
+        let &ColumnExpr { binding } = keying.plan.expr_as::<ColumnExpr>(*keying.exprs.get(at)?)?;
         let column = keying.schema.position_of(binding)?;
         let integer = matches!(
             self.right_types.get(column)?,
@@ -1642,11 +1639,8 @@ impl<'a> Probe<'a> {
         (0..equalities.null_is_a_value.len())
             .filter(|&at| !equalities.null_is_a_value[at])
             .filter_map(|at| {
-                let Some(&ColumnExpr { binding }) =
-                    self.plan.expr_as::<ColumnExpr>(*equalities.left.get(at)?)
-                else {
-                    return None;
-                };
+                let &ColumnExpr { binding } =
+                    self.plan.expr_as::<ColumnExpr>(*equalities.left.get(at)?)?;
                 Some((*equalities.right.get(at)?, binding))
             })
             .collect()
@@ -1809,14 +1803,10 @@ impl<'a> Probe<'a> {
         let single_int_key = matches!((keying.exprs, keying.nulls), ([_], [false]))
             && self.integer_key(keying, 0).is_some();
         let chunks = self.narrowed(keying, chunks, threads)?;
-        let (chunks, ordered_col) =
-            self.in_key_order(keying, chunks, single_int_key, threads)?;
+        let (chunks, ordered_col) = self.in_key_order(keying, chunks, single_int_key, threads)?;
         let total_rows: usize = chunks.iter().map(Chunk::len).sum();
         let existing_bitmap = if self.narrowing.is_empty() && single_int_key {
-            self.own_sideways
-                .as_ref()
-                .and_then(|s| s.kept())
-                .map(Domain::shared_bitmap)
+            self.own_sideways.as_ref().and_then(|s| s.kept()).map(Domain::shared_bitmap)
         } else {
             None
         };
@@ -3325,7 +3315,8 @@ fn laid_keys(keying: Keying<'_>, rows: &Build) -> Option<Vec<Vector>> {
         .iter()
         .map(|&expr| match keying.plan.expr_as::<ColumnExpr>(expr) {
             // A constant is kept as one in the side, and the table is built over keys a row each.
-            Some(&ColumnExpr { binding }) => match rows.column(keying.schema.position_of(binding)?) {
+            Some(&ColumnExpr { binding }) => match rows.column(keying.schema.position_of(binding)?)
+            {
                 // flatten: the table reads a key per row, so a constant key is laid out a row each.
                 Some(key) if key.constant_value().is_some() => key.flatten().ok(),
                 key => key.cloned(),
@@ -4483,8 +4474,8 @@ mod tests {
             let mut plan = Plan::new();
             let (left, right) = sides();
             let narrow = column(&mut plan, 0, LogicalType::Integer);
-            let widened =
-                plan.add_expression(CastExpr { input: narrow, try_cast: false }, LogicalType::BigInt);
+            let widened = plan
+                .add_expression(CastExpr { input: narrow, try_cast: false }, LogicalType::BigInt);
             let other = column(&mut plan, 1, LogicalType::BigInt);
             let condition = equal(&mut plan, widened, other);
             let conditions = plan.add_expr_list(&[condition]);
@@ -4527,8 +4518,8 @@ mod tests {
             let mut plan = Plan::new();
             let (left, right) = sides();
             let narrow = column(&mut plan, 0, LogicalType::Integer);
-            let widened =
-                plan.add_expression(CastExpr { input: narrow, try_cast: false }, LogicalType::BigInt);
+            let widened = plan
+                .add_expression(CastExpr { input: narrow, try_cast: false }, LogicalType::BigInt);
             let other = column(&mut plan, 1, LogicalType::BigInt);
             let condition = equal(&mut plan, widened, other);
             let conditions = plan.add_expr_list(&[condition]);
@@ -4551,8 +4542,7 @@ mod tests {
                 &memory,
             )
             .expect("a lookup answers an inner join on one equality");
-            let built =
-                probe.built_with(&brew_pipeline::Lease::alone()).expect("the table");
+            let built = probe.built_with(&brew_pipeline::Lease::alone()).expect("the table");
             assert_eq!(built.index.is_ordered(), ordered, "{gathered:?}");
             assert_eq!(probed(&probe, &chunk(&[9, 1, 4, 10]), 2), wanted, "{gathered:?}");
         }

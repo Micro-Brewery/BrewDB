@@ -24,7 +24,7 @@
 //! ranges that are read on separate threads, and has each range guess where its first record
 //! starts so that the threads do not have to wait for each other to find out.
 //!
-//! [`write`] is the sixth: a pure streaming CSV writer generic over `std::io::Write`, supporting
+//! [`write`](mod@write) is the sixth: a pure streaming CSV writer generic over `std::io::Write`, supporting
 //! configurable header, delimiter, quote, escape, null representation, and `FORCE_QUOTE`.
 
 pub mod combine;

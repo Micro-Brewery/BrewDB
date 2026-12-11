@@ -23,8 +23,8 @@
 use std::path::Path;
 
 use brew_common::Value;
-use brew_io::{Completions, Filesystem, OpenMode, RealFilesystem, SimFilesystem};
 use brew_formats::parquet::Reader;
+use brew_io::{Completions, Filesystem, OpenMode, RealFilesystem, SimFilesystem};
 
 /// Where the fixture lives in the simulation.
 const PATH: &str = "/data/file.parquet";

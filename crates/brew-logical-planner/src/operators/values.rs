@@ -93,7 +93,10 @@ impl LogicalOperator for Values {
     fn rewrite_expressions(
         &mut self,
         plan: &mut crate::plan::Plan,
-        rewrite: &mut dyn FnMut(&mut crate::plan::Plan, crate::plan::ExprRef) -> crate::plan::ExprRef,
+        rewrite: &mut dyn FnMut(
+            &mut crate::plan::Plan,
+            crate::plan::ExprRef,
+        ) -> crate::plan::ExprRef,
     ) {
         let held = plan.row_list(self.rows).to_vec();
         let changed: Vec<_> =
@@ -111,7 +114,9 @@ impl LogicalOperator for Values {
         plan.field_list(columns)
             .iter()
             .enumerate()
-            .map(|(position, field)| (crate::plan::schema::binding(index, position), field.ty.clone()))
+            .map(|(position, field)| {
+                (crate::plan::schema::binding(index, position), field.ty.clone())
+            })
             .collect()
     }
 }

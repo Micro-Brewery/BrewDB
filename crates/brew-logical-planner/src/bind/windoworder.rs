@@ -28,8 +28,8 @@
 
 use std::cmp::Ordering;
 
-use brew_parser::ast::Distinct;
 use crate::plan::ExprRef;
+use brew_parser::ast::Distinct;
 
 use crate::bind::binder::{Binder, WindowRun};
 

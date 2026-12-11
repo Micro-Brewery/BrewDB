@@ -37,13 +37,13 @@
 use crate::plan as logical;
 use std::collections::BTreeMap;
 
-use brew_common::bounds::{Bound, Op};
-use brew_common::rules::Rule;
-use brew_common::{Field, LogicalType, Result, Value};
 use crate::plan::{
     BuildSide, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp,
     ConstantExpr, ExprRef, JoinKind, NodeRef, Plan,
 };
+use brew_common::bounds::{Bound, Op};
+use brew_common::rules::Rule;
+use brew_common::{Field, LogicalType, Result, Value};
 
 use crate::optimizer::bounds;
 use crate::optimizer::link::Linked;
@@ -488,18 +488,15 @@ fn conjoined(plan: &mut Plan, held: Option<ExprRef>, tests: &[ExprRef]) -> ExprR
         return only;
     }
     let children = plan.add_expr_list(&all);
-    plan.add_expression(
-        ConjunctionExpr { op: ConjunctionOp::And, children },
-        LogicalType::Boolean,
-    )
+    plan.add_expression(ConjunctionExpr { op: ConjunctionOp::And, children }, LogicalType::Boolean)
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use brew_common::rules::{Rule, Rules};
     use crate::plan::Plan;
+    use brew_common::rules::{Rule, Rules};
 
     use super::LinkSpans;
     use crate::optimizer::link::{Linked, Span};

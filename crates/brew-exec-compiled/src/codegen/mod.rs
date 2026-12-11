@@ -47,8 +47,6 @@ mod range;
 
 use std::collections::HashMap;
 
-use brew_common::{LogicalType, PhysicalType, Value};
-use brew_expr::CompareOp;
 use crate::ir::catalogue::proxy;
 use crate::ir::eval::pow10;
 use crate::ir::func::INV;
@@ -62,6 +60,8 @@ use crate::rt::abi::{
 use crate::rt::join::{ADDRESS, FOLD, JoinLayout, JoinTable};
 use crate::rt::table::{GroupTable, KeyField, LANE_BITS, Layout, ROWS_PER_PAGE, SPREAD};
 use crate::rt::{Ablate, Rt, text};
+use brew_common::{LogicalType, PhysicalType, Value};
+use brew_expr::CompareOp;
 
 /// Where the sink's fields start.
 const SINK: u32 = HEADER;

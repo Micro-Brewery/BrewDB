@@ -6,10 +6,10 @@
 //! struct or a union, and the width and scale of a decimal, and it has to be given constants,
 //! which the pin says too. Either answer is a `TYPE` constant holding the type's canonical text.
 
+use crate::plan::{ConstantExpr, ExprRef};
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_parser::Ast;
 use brew_parser::ast;
-use crate::plan::{ConstantExpr, ExprRef};
 
 use crate::bind::binder::Binder;
 use crate::bind::fold;

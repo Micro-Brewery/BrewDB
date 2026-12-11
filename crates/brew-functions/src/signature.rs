@@ -5,13 +5,13 @@
 //! Dedicated window definitions and computation are owned by brew-functions-window.
 //! SQL-specific literal typing stays with the binder; no computation depends on this facade.
 
-#[cfg(test)]
-use brew_common::MAX_DECIMAL_WIDTH;
-use brew_common::{Error, LogicalType, Result};
 pub use crate::scalar::family_signature::json_text_at;
 use crate::scalar::family_signature::{
     JSON_NAMES, JSONED, READ_OFF, every_match, filename, jsoned, printed, temporal,
 };
+#[cfg(test)]
+use brew_common::MAX_DECIMAL_WIDTH;
+use brew_common::{Error, LogicalType, Result};
 
 pub use brew_expr::function::FunctionKind;
 
@@ -381,15 +381,11 @@ fn unvaried(name: &str, arguments: &[LogicalType]) -> Option<Result<Resolved>> {
     let entry = find(name)?;
     let computed = entry.kind == FunctionKind::Scalar
         && match entry.shape {
-            Shape::Migrated(at) => {
-                crate::scalar::signature::definitions()[at].computes_variant()
-            }
+            Shape::Migrated(at) => crate::scalar::signature::definitions()[at].computes_variant(),
             Shape::Family(at) => {
                 crate::scalar::family_signature::definitions()[at].computes_variant()
             }
-            Shape::Nested(at) => {
-                crate::nested::signature::definitions()[at].computes_variant()
-            }
+            Shape::Nested(at) => crate::nested::signature::definitions()[at].computes_variant(),
             Shape::Promoted | Shape::FixedTo(..) | Shape::Widened(..) => true,
             _ => false,
         };
@@ -1176,16 +1172,10 @@ impl Shape {
         match self {
             Self::Window(at) => crate::window::signature::definitions()[at].declared(count),
             Self::Promoted | Self::PromotedToFirst => (all(SAME), SAME),
-            Self::Aggregate(at) => {
-                crate::aggregate::signature::definitions()[at].declared(count)
-            }
+            Self::Aggregate(at) => crate::aggregate::signature::definitions()[at].declared(count),
             Self::Nested(at) => crate::nested::signature::definitions()[at].declared(count),
-            Self::Family(at) => {
-                crate::scalar::family_signature::definitions()[at].declared(count)
-            }
-            Self::Migrated(at) => {
-                crate::scalar::signature::definitions()[at].declared(count)
-            }
+            Self::Family(at) => crate::scalar::family_signature::definitions()[at].declared(count),
+            Self::Migrated(at) => crate::scalar::signature::definitions()[at].declared(count),
             // Promoting says `T` and the result is that same `T`, exactly.
             Self::FixedTo(from, to) | Self::Widened(from, to) => (all(from.name()), to.name()),
             Self::AnyTo(fixed) => (all(ANY), fixed.name()),
@@ -1251,13 +1241,9 @@ impl Entry {
     fn properties(&self) -> brew_expr::function::FunctionProperties {
         let mut properties = match self.shape {
             Shape::Migrated(at) => crate::scalar::signature::definitions()[at].properties(),
-            Shape::Family(at) => {
-                crate::scalar::family_signature::definitions()[at].properties()
-            }
+            Shape::Family(at) => crate::scalar::family_signature::definitions()[at].properties(),
             Shape::Nested(at) => crate::nested::signature::definitions()[at].properties(),
-            Shape::Aggregate(at) => {
-                crate::aggregate::signature::definitions()[at].properties()
-            }
+            Shape::Aggregate(at) => crate::aggregate::signature::definitions()[at].properties(),
             Shape::Window(at) => crate::window::signature::definitions()[at].properties(),
             _ => crate::scalar::properties::named(self.name),
         };
@@ -1793,10 +1779,9 @@ mod tests {
                     (false, _) => LogicalType::Varchar,
                 };
                 let mut arguments = match entry.shape {
-                    Shape::Nested(at) => nested_arguments(
-                        &crate::nested::signature::definitions()[at],
-                        count,
-                    ),
+                    Shape::Nested(at) => {
+                        nested_arguments(&crate::nested::signature::definitions()[at], count)
+                    }
                     _ => vec![ty; count],
                 };
                 // A subscript and a substring are the shapes whose arguments are not all alike. The
@@ -1875,9 +1860,7 @@ mod tests {
                         }
                     }
                     Shape::Migrated(at)
-                        if crate::scalar::signature::definitions()[at]
-                            .shape
-                            .bit_string() =>
+                        if crate::scalar::signature::definitions()[at].shape.bit_string() =>
                     {
                         arguments = match entry.name {
                             "bit_position" => vec![LogicalType::Bit; count],

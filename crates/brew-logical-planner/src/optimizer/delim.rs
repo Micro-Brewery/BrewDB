@@ -96,11 +96,11 @@
 use crate::plan as logical;
 use std::collections::HashMap;
 
-use brew_common::{Result, Value};
 use crate::plan::{
     BuildSide, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConstantExpr, ExprRef,
     FunctionExpr, JoinKind, NodeRef, Plan, Slice,
 };
+use brew_common::{Result, Value};
 
 use crate::optimizer::domain::remap;
 use crate::optimizer::pass::{Context, Pass, top_down};

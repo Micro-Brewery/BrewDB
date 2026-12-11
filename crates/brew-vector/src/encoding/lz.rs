@@ -487,9 +487,13 @@ mod tests {
         // replay started, so the bytes before it are not something a corrupt chunk can reach.
         let input = b"the same sentence twice, the same sentence twice";
         let tokens = tokens_of(input);
-        let packed =
-            crate::encoding::string::encode_only(crate::encoding::string::Kind::Plain, &tokens.literals).unwrap();
-        let literals = crate::encoding::string::decode_flat(&packed.expect("plain applies")).unwrap();
+        let packed = crate::encoding::string::encode_only(
+            crate::encoding::string::Kind::Plain,
+            &tokens.literals,
+        )
+        .unwrap();
+        let literals =
+            crate::encoding::string::decode_flat(&packed.expect("plain applies")).unwrap();
         let mut out = b"something that was here first".to_vec();
         let base = out.len();
         rebuild_into(&literals, &tokens.lengths, &tokens.offsets, &mut out).unwrap();

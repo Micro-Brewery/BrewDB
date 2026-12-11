@@ -164,7 +164,11 @@ pub trait SchemaEntry: Debug + Send + Sync {
     ///
     /// # Errors
     /// Returns an error if catalog scanning fails.
-    fn list(&self, snapshot: CatalogSnapshot, kind: EntryKind) -> Result<Vec<Arc<dyn CatalogEntry>>>;
+    fn list(
+        &self,
+        snapshot: CatalogSnapshot,
+        kind: EntryKind,
+    ) -> Result<Vec<Arc<dyn CatalogEntry>>>;
 
     /// Drops an entry from this schema within `snapshot`.
     ///
@@ -642,22 +646,13 @@ impl CatalogHandle {
     ) -> Result<Self> {
         let oid = {
             let guard = catalog.read().map_err(|_| Error::internal("catalog lock poisoned"))?;
-            let db = guard
-                .databases()
-                .iter()
-                .find(|d| same_name(d.name(), database_name))
-                .ok_or_else(|| {
-                    Error::catalog(format!("Database \"{database_name}\" does not exist"))
-                })?;
+            let db =
+                guard.databases().iter().find(|d| same_name(d.name(), database_name)).ok_or_else(
+                    || Error::catalog(format!("Database \"{database_name}\" does not exist")),
+                )?;
             db.oid()
         };
-        Ok(Self {
-            catalog,
-            database_name: database_name.to_owned(),
-            oid,
-            internal,
-            read_only,
-        })
+        Ok(Self { catalog, database_name: database_name.to_owned(), oid, internal, read_only })
     }
 }
 
@@ -741,8 +736,9 @@ impl CatalogStore for CatalogHandle {
                 return Err(err);
             }
         }
-        self.get_schema(snapshot, name)?
-            .ok_or_else(|| Error::catalog(format!("Schema \"{name}\" was not found after creation")))
+        self.get_schema(snapshot, name)?.ok_or_else(|| {
+            Error::catalog(format!("Schema \"{name}\" was not found after creation"))
+        })
     }
 
     fn drop_schema(&self, snapshot: CatalogSnapshot, name: &str, if_exists: bool) -> Result<()> {
@@ -834,10 +830,7 @@ mod tests {
         let table_name = QualifiedName::new(DEFAULT_CATALOG, DEFAULT_SCHEMA, "items");
         catalog.create_table(
             table_name.clone(),
-            vec![
-                Field::new("id", LogicalType::BigInt),
-                Field::new("label", LogicalType::Varchar),
-            ],
+            vec![Field::new("id", LogicalType::BigInt), Field::new("label", LogicalType::Varchar)],
         )?;
         let initial_rev = catalog.table(&table_name)?.revision();
 
@@ -881,11 +874,7 @@ mod tests {
                 name: QualifiedName::new(DEFAULT_CATALOG, DEFAULT_SCHEMA, "add_one"),
                 table: false,
                 overloads: vec![Overload {
-                    parameters: vec![Parameter {
-                        name: "x".to_owned(),
-                        ty: None,
-                        default: None,
-                    }],
+                    parameters: vec![Parameter { name: "x".to_owned(), ty: None, default: None }],
                     body: "(x + 1)".to_owned(),
                     aggregating: false,
                 }],
@@ -995,7 +984,8 @@ mod tests {
         // Opening an unknown database fails.
         assert!(CatalogHandle::open(Arc::clone(&shared), "missing_db", false, false).is_err());
 
-        let mem = Arc::new(CatalogHandle::open(Arc::clone(&shared), DEFAULT_CATALOG, false, false)?);
+        let mem =
+            Arc::new(CatalogHandle::open(Arc::clone(&shared), DEFAULT_CATALOG, false, false)?);
         let ro = Arc::new(CatalogHandle::open(Arc::clone(&shared), "analytics", false, true)?);
 
         let manager = CatalogManager::new();

@@ -1,5 +1,7 @@
 //! Aggregate definitions, inline state, state export and native batch computation.
-pub mod aggregate;
+#[path = "aggregate.rs"]
+pub mod functions;
+pub use functions as aggregate;
 mod arg_extreme;
 mod bitstring;
 mod digest;

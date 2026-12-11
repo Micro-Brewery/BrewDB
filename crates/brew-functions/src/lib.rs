@@ -36,6 +36,10 @@ pub use functioncatalog::{
     CONSISTENT, FUNCTION_CATALOG, FUNCTION_SCHEMA, FunctionEntry, function_entries, function_fields,
 };
 pub use pragmacatalog::{PRAGMAS, PragmaEntry, pragma_named};
+pub use registry::{
+    builtin_function_view, builtin_table_function_view, register_all_functions,
+    register_builtin_table_functions,
+};
 pub use settingcatalog::{
     Behaviour, GLOBAL, Kept, LOCAL, SETTINGS, SettingEntry, UNLISTED, UNSET, every_setting, kept,
     setting_fields, setting_named, unknown_enum_value, unknown_setting,
@@ -51,10 +55,6 @@ pub use table::{
     optimizer_fields, platform_fields, prepared_statement_fields, resolve_pragma, resolve_table,
     series, series_length, statement_metric_fields, strategy_fields, user_agent_fields,
     variable_fields, version_fields, write_metric_fields,
-};
-pub use registry::{
-    builtin_function_view, builtin_table_function_view, register_all_functions,
-    register_builtin_table_functions,
 };
 pub use typecatalog::{
     Signature, TYPE_NAMES, TypeEntry, representative, sort_key, type_category, type_fields,

@@ -57,8 +57,10 @@ pub struct Description {
 /// to provide.
 ///
 /// ```
-/// # use brew_engine as brew;
-/// use brew::Database;
+/// use brew_engine::Database;
+/// # brew_storage::persisted::register_default_persisted_store(std::sync::Arc::new(
+/// #     brew_storage_cask::CaskStore::new(),
+/// # ));
 /// use brew_common::Value;
 ///
 /// let db = Database::new();
@@ -208,13 +210,7 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
                     });
                 }
             }
-            DirectWriteEffect::UpdatedRow {
-                table_oid,
-                table_name,
-                fields,
-                row_number,
-                image,
-            } => {
+            DirectWriteEffect::UpdatedRow { table_oid, table_name, fields, row_number, image } => {
                 if let Some((oid, marks)) = self.pending_claim.take() {
                     self.shared.claimed(oid, marks);
                 }
@@ -516,18 +512,7 @@ impl Prepared {
         let described = Arc::default();
         let kept = Kept::default();
         let types = Vec::new();
-        Ok(Self {
-            shared,
-            cancel,
-            sql,
-            statements,
-            names,
-            short,
-            numbered,
-            described,
-            types,
-            kept,
-        })
+        Ok(Self { shared, cancel, sql, statements, names, short, numbered, described, types, kept })
     }
 
     /// Gives the parameters the PostgreSQL types that the client declared, in the order of

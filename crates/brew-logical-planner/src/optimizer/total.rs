@@ -56,8 +56,10 @@
 use crate::plan as logical;
 use std::collections::HashMap;
 
+use crate::plan::{
+    AggregateExpr, ColumnBinding, ColumnExpr, ExprRef, JoinKind, NodeRef, Plan, Slice,
+};
 use brew_common::{Field, LogicalType, Result};
-use crate::plan::{AggregateExpr, ColumnBinding, ColumnExpr, ExprRef, JoinKind, NodeRef, Plan, Slice};
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::walk;

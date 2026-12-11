@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::ir::func::{A16, Const, DEAD, ErrorKind, Field, INV, NT};
-use crate::ir::{Block, BlockData, CATALOGUE, Class, Form, Func, Module, Op, Site, Ty, Val, ValInfo};
+use crate::ir::{
+    Block, BlockData, CATALOGUE, Class, Form, Func, Module, Op, Site, Ty, Val, ValInfo,
+};
 
 /// Why a module did not parse.
 #[derive(Clone, Debug, PartialEq, Eq)]
