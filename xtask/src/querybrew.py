@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 
-DEFAULT_CONFIGS = {"clickbench": "clickbench-local.json", "tpch": "tpch-sf10.json"}
+DEFAULT_CONFIGS = {"clickbench": "clickbench-local.json", "tpch": "tpch-sf10.json", "tpcds": "tpcds-sf10.json"}
 
 
 def suite_position(arguments):
@@ -114,7 +114,7 @@ def main():
         index = suite_position(forwarded)
         suite = forwarded[index] if index is not None else None
         if suite not in DEFAULT_CONFIGS:
-            raise ValueError("select clickbench or tpch, or supply --config for another suite")
+            raise ValueError("select clickbench, tpch or tpcds, or supply --config for another suite")
         source = Path.cwd() / "conf" / DEFAULT_CONFIGS[suite]
     elif not source.is_absolute():
         source = args.caller / source

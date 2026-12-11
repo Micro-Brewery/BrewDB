@@ -12,10 +12,11 @@ The runner is Python querybrew at `../querybrew`, or the path selected by `QUERY
 ```sh
 cargo xtask bench clickbench
 cargo xtask bench tpch
+cargo xtask bench tpcds
 QUERYBREW_REPO=/path/to/querybrew cargo xtask bench --config /path/to/comparison.json default
 ```
 
-The wrapper builds the release brew shell and calls querybrew's benchmark.py. Defaults are conf/clickbench-local.json with all 43 ClickBench queries and conf/tpch-sf10.json with all 22 TPC-H queries at SF10. Preserve configured warmups, repetitions, enabled systems, settings and data paths. Custom configurations mark current-build binaries with `parameter.binary_path: "${BREW_BINARY}"` under `dbms: brewdb`. Direct adapter use can select the binary with BREWDB_BENCH_BINARY; that environment variable is distinct from xtask's placeholder.
+The wrapper builds the release brew shell and calls querybrew's benchmark.py. Defaults are conf/clickbench-local.json with all 43 ClickBench queries, conf/tpch-sf10.json with all 22 TPC-H queries at SF10, and conf/tpcds-sf10.json with all 103 TPC-DS queries at SF10. Preserve configured warmups, repetitions, enabled systems, settings and data paths. Custom configurations mark current-build binaries with `parameter.binary_path: "${BREW_BINARY}"` under `dbms: brewdb`. Direct adapter use can select the binary with BREWDB_BENCH_BINARY; that environment variable is distinct from xtask's placeholder.
 
 Each run writes its resolved configuration, binary SHA-256 manifest and fresh CSV samples under target/querybrew/run-*. Compare target-merge-base and candidate release builds sequentially on the same machine and inputs according to [AGENTS.md](../../AGENTS.md), retaining per-query medians, IQRs, failures and slower queries. Dated numbers in historical design notes and archived report paths are not new measurements.
 
