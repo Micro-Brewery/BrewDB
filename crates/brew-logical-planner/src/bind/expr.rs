@@ -3199,10 +3199,7 @@ impl Binder<'_> {
                     }
                     let literals = args
                         .iter()
-                        .map(|&arg| match self.plan().expr_as::<ConstantExpr>(arg) {
-                            Some(&ConstantExpr { value }) => Some(self.plan().value(value).clone()),
-                            None => None,
-                        })
+                        .map(|&arg| self.plan().expr_as::<ConstantExpr>(arg).map(|&ConstantExpr { value }| self.plan().value(value).clone()))
                         .collect::<Vec<_>>();
                     let nullability = args
                         .iter()
@@ -3999,10 +3996,7 @@ impl Binder<'_> {
     ///
     /// `None` for a name that is not a constant, which the table then refuses in the pin's words.
     fn variable(&mut self, argument: ExprRef) -> Option<ExprRef> {
-        let Some(&ConstantExpr { value: held }) = self.plan().expr_as::<ConstantExpr>(argument)
-        else {
-            return None;
-        };
+        let &ConstantExpr { value: held } = self.plan().expr_as::<ConstantExpr>(argument)?;
         let (value, ty) = match self.plan().value(held) {
             Value::Varchar(name) => match self.session.variable(name) {
                 Some(found) => (found.value.clone(), found.ty.clone()),
@@ -4509,9 +4503,7 @@ impl Binder<'_> {
         if !ast.string(text).bytes().all(|byte| byte.is_ascii_digit() || byte == b'_') {
             return None;
         }
-        let Some(&ConstantExpr { value }) = self.plan().expr_as::<ConstantExpr>(bound) else {
-            return None;
-        };
+        let &ConstantExpr { value } = self.plan().expr_as::<ConstantExpr>(bound)?;
         match *self.plan().value(value) {
             Value::Integer(value) => Some(value.into()),
             Value::BigInt(value) => Some(value.into()),

@@ -151,7 +151,7 @@ impl LocalScanCursor for MemoryScanCursor {
                 .map_err(|_| Error::internal("memory table storage lock poisoned"))?;
             let chunk = guard.read(idx, &self.columns)?;
             drop(guard);
-            if chunk.len() == 0 {
+            if chunk.is_empty() {
                 continue;
             }
             if let Some(limit) = self.limit {

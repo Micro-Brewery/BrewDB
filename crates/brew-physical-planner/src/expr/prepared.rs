@@ -2000,9 +2000,7 @@ impl Prepared {
 /// It runs as one call, [`brew_functions::kernels`]'s `__brew_stamp_seconds`, rather than as a cast to a
 /// double, an interval per row and a shift by it.
 fn stamped_seconds(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(ExprRef, ExprRef)> {
-    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(expr) else {
-        return None;
-    };
+    let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(expr)?;
     if plan.string(name) != "+" || plan.expr_type(expr) != &LogicalType::Timestamp {
         return None;
     }
@@ -2012,9 +2010,7 @@ fn stamped_seconds(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(
     if plan.expr_type(stamp) != &LogicalType::Timestamp {
         return None;
     }
-    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(interval) else {
-        return None;
-    };
+    let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(interval)?;
     let &[cast] = plan.expr_list(args) else { return None };
     let Some(&CastExpr { input, try_cast: false }) = plan.expr_as::<CastExpr>(cast) else {
         return None;
@@ -2048,9 +2044,7 @@ fn widened(
     plan: &impl brew_expr::ExprAccess,
     expr: ExprRef,
 ) -> Option<(&'static str, ExprRef, ExprRef)> {
-    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(expr) else {
-        return None;
-    };
+    let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(expr)?;
     let call = match plan.string(name) {
         "+" => "__brew_widened_add",
         "-" => "__brew_widened_subtract",
@@ -2077,9 +2071,7 @@ fn widened(
 
 /// The text and the character count of `substring(text, 1, count)`, when that is what `expr` is.
 fn leading(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(ExprRef, usize)> {
-    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(expr) else {
-        return None;
-    };
+    let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(expr)?;
     let &[text, start, count] = plan.expr_list(args) else { return None };
     if !matches!(plan.string(name), "substring" | "substr")
         || plan.expr_type(text) != &LogicalType::Varchar

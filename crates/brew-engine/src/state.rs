@@ -739,7 +739,7 @@ impl DatabaseState {
             let oid = meta.oid();
             let guards = key_specs(&meta.guards());
             let non_unique = meta.non_unique_plain_indexes();
-            if !self.tables.contains_key(&oid) {
+            if let std::collections::btree_map::Entry::Vacant(e) = self.tables.entry(oid) {
                 let name = meta.name();
                 if let Ok(mut storage) = crate::persisted_store().create_table(
                     &name.catalog,
@@ -754,7 +754,7 @@ impl DatabaseState {
                         rs.sync_indexes(guards, non_unique);
                         rs.set_revision(meta.revision());
                     }
-                    self.tables.insert(oid, storage);
+                    e.insert(storage);
                 }
                 continue;
             }

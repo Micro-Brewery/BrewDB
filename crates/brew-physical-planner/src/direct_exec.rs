@@ -399,10 +399,8 @@ pub fn apply_fill_defaults(
     local_micros: impl FnOnce(i64) -> i64,
 ) -> Result<()> {
     let fields = table.columns();
-    let mut start_fn = Some(transaction_start);
-    let mut local_fn = Some(local_micros);
-    let mut utc = None;
-    let mut local = None;
+    let utc = std::cell::LazyCell::new(transaction_start);
+    let local = std::cell::LazyCell::new(|| local_micros(*utc));
     for row in rows {
         for (at, fill) in fills {
             let ty = &fields[*at].ty;
@@ -417,16 +415,11 @@ pub fn apply_fill_defaults(
                     }
                 }
                 Fill::Now => {
-                    let utc = *utc.get_or_insert_with(|| {
-                        start_fn.take().expect("transaction_start invoked at most once")()
-                    });
                     if *ty == LogicalType::Timestamp {
-                        Value::Timestamp(*local.get_or_insert_with(|| {
-                            local_fn.take().expect("local_micros invoked at most once")(utc)
-                        }))
+                        Value::Timestamp(*local)
                     } else {
-                        Value::TimestampTz(utc)
-                    }
+                        Value::TimestampTz(*utc)
+                }
                 }
             };
         }
@@ -2137,13 +2130,10 @@ mod tests {
             let mut matched: Vec<&Vec<Value>> = self
                 .rows
                 .iter()
-                .filter(|row| match (bound.0, cmp_value(&row[key], bound.1)) {
-                    (Reach::AtLeast, Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal))
+                .filter(|row| matches!((bound.0, cmp_value(&row[key], bound.1)), (Reach::AtLeast, Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal))
                     | (Reach::Above, Some(std::cmp::Ordering::Greater))
                     | (Reach::AtMost, Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal))
-                    | (Reach::Below, Some(std::cmp::Ordering::Less)) => true,
-                    _ => false,
-                })
+                    | (Reach::Below, Some(std::cmp::Ordering::Less))))
                 .collect();
             matched.sort_by(|a, b| cmp_value(&a[key], &b[key]).unwrap_or(std::cmp::Ordering::Equal));
             if descending {
@@ -2175,13 +2165,10 @@ mod tests {
                 .filter(|row| front.0.iter().zip(front.1).all(|(&c, v)| &row[c] == v))
                 .filter(|row| match bound {
                     None => true,
-                    Some((c, reach, val)) => match (reach, cmp_value(&row[c], val)) {
-                        (Reach::AtLeast, Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal))
+                    Some((c, reach, val)) => matches!((reach, cmp_value(&row[c], val)), (Reach::AtLeast, Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal))
                         | (Reach::Above, Some(std::cmp::Ordering::Greater))
                         | (Reach::AtMost, Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal))
-                        | (Reach::Below, Some(std::cmp::Ordering::Less)) => true,
-                        _ => false,
-                    },
+                        | (Reach::Below, Some(std::cmp::Ordering::Less))),
                 })
                 .collect();
             if let Some((c, desc)) = order {

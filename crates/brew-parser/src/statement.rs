@@ -1239,8 +1239,7 @@ mod tests {
 
     #[test]
     fn converts_ast_into_typed_sql_statements_with_properties() {
-        let mut ast = Ast::default();
-        ast.source = Arc::from("SELECT 1; CREATE TABLE t (a INT); SET threads = 4;");
+        let mut ast = Ast { source: Arc::from("SELECT 1; CREATE TABLE t (a INT); SET threads = 4;"), ..Default::default() };
         ast.statements.push(Statement::Query(0));
         ast.statements.push(Statement::CreateTable(0));
         ast.statements.push(Statement::Set(0));

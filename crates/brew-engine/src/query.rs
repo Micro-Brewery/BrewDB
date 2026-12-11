@@ -359,7 +359,7 @@ impl Shared {
         let (mut bound, bind_ns) = timed(|| {
             if let Some(plan) = kept
                 .and_then(|kept| {
-                    let resolver: &DatabaseState = &*state;
+                    let resolver: &DatabaseState = &state;
                     kept.take(at, parameters, &state.catalog, Some(&resolver))
                 })
                 .filter(|p| p.function_version() == Some(self.function_view().version()))
@@ -666,7 +666,7 @@ impl Shared {
             brew_parser::dialect::ParseMode::Strict,
             session.semantics().identifier_case(),
         )?;
-        let resolver: &DatabaseState = &*state;
+        let resolver: &DatabaseState = &state;
         let env = brew_logical_planner::bind::BindEnv::new(&state.catalog, &session)
             .with_table_resolver(&resolver)
             .with_functions(self.function_view())

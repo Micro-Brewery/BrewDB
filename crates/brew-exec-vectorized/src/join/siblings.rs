@@ -974,9 +974,7 @@ fn compared(plan: &Plan, walk: &Walk) -> Option<(usize, CompareOp, u32, ExprRef)
         found = Some((at, test));
     }
     let (at, test) = found?;
-    let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(test) else {
-        return None;
-    };
+    let &CompareExpr { op, left, right } = plan.expr_as::<CompareExpr>(test)?;
     let flipped = match op {
         CompareOp::Equal | CompareOp::NotEqual => op,
         CompareOp::Less => CompareOp::Greater,

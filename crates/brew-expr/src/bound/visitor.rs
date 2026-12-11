@@ -135,7 +135,7 @@ pub trait ExprRewriter {
 
 /// Rewrites `root` in `arena`, preserving types, source spans, and bound function leases.
 ///
-/// Fully polymorphic over [`Expression::for_each_child`] and [`Expression::with_new_children`].
+/// Fully polymorphic over [`Expression::for_each_child`](crate::bound::Expression::for_each_child) and [`Expression::with_new_children`](crate::bound::Expression::with_new_children).
 /// When neither a descendant nor `rewriter` modifies any node, `root` is returned unchanged and
 /// zero entries are appended to `arena`.
 ///

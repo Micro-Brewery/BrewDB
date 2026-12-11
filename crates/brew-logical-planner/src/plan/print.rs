@@ -18,7 +18,7 @@ use std::fmt::{self, Write};
 use brew_common::LogicalType;
 use brew_common::Value;
 
-use crate::plan::plan::Plan;
+use crate::plan::tree::Plan;
 use crate::plan::types::{Bound, WindowBound, WindowExclude, WindowFrame, WindowUnit};
 use crate::plan::{ExprRef, NodeRef, Slice};
 use brew_expr::{

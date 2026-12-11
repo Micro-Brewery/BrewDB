@@ -3,7 +3,7 @@
 //! TPC-H q21 asks, for each late line of an order, whether some other line of the same order came
 //! from another supplier: `EXISTS (SELECT * FROM lineitem l2 WHERE l2.l_orderkey = l1.l_orderkey
 //! AND l2.l_suppkey <> l1.l_suppkey)`. The plan gathers `l1`, the smaller side, and marks each of
-//! its rows that some row of `l2` matches, see [`crate::join::join::Marking`]. With the `<>` left over
+//! its rows that some row of `l2` matches, see [`crate::join::hash_join::Marking`]. With the `<>` left over
 //! that meant a chain walk per driving row, every pair gathered into a chunk, the condition
 //! evaluated over it and the answer read back, which on SF1 was about a billion instructions for
 //! 740 thousand driving rows, three times what DuckDB spends on the whole subquery.
@@ -64,9 +64,7 @@ impl Spread {
         width: usize,
     ) -> Option<Self> {
         let [expr] = residual else { return None };
-        let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(*expr) else {
-            return None;
-        };
+        let &CompareExpr { op, left, right } = plan.expr_as::<CompareExpr>(*expr)?;
         let place = |expr: ExprRef| {
             plan.expr_as::<ColumnExpr>(expr).and_then(|column| combined.position_of(column.binding))
         };

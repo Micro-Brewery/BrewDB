@@ -812,6 +812,10 @@ pub const SERVER_VERSION: &str = concat!("19.0 (brew ", env!("CARGO_PKG_VERSION"
 
 /// Builds the base GUC settings shared by every session from the configuration files,
 /// command-line arguments, and resolved server paths.
+///
+/// # Panics
+///
+/// Panics if a server-owned setting cannot be initialized with its configured value.
 #[must_use]
 pub fn base_settings(
     file: &[(String, String)],

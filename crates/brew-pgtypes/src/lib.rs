@@ -70,7 +70,7 @@
 //! and an OID with no object. The catalog finds the names: it splits a name such as
 //! `schema.table` with [`qualified_name_list`] and writes the names of the objects.
 //!
-//! [`RowEncoder`], the `DataRow` encoder. It takes a batch of engine vectors and writes one
+//! `brew_protocol_pg::RowEncoder`, the `DataRow` encoder. It takes a batch of engine vectors and writes one
 //! `DataRow` message for each row in a range, in the text or binary format of each column. It
 //! computes the length of each value first, then grows the buffer once and writes each value in
 //! place, so a row has no allocation for each value. [`OutputSettings`] holds the session state
@@ -94,7 +94,7 @@
 //! The `TM` prefix of a `to_char` template gives the names of the C locale, which are the English
 //! names, because the engine has no `lc_time`.
 //!
-//! [`RowEncoder`] writes text in UTF-8 and does not convert to the client encoding. It flattens a
+//! `brew_protocol_pg::RowEncoder` writes text in UTF-8 and does not convert to the client encoding. It flattens a
 //! constant or dictionary vector before it writes the rows, so it does not yet use the shape of
 //! the vector to write a repeated value once.
 //!

@@ -3315,9 +3315,9 @@ impl Reader {
     }
 
     /// How many rows of the table hold a value of `column` any of `branches` keeps, run over every
-    /// row when the table has no more than `PICKED_PARTS` parts, the tables [`Self::picked`] runs
+    /// row when the table has no more than `PICKED_PARTS` parts, the tables `Self::picked` runs
     /// a condition over whole. `None` for a larger table and for a column that is not a string.
-    /// Kept for as long as the reader is, as [`Self::matched`] keeps its shares.
+    /// Kept for as long as the reader is, as `Self::matched` keeps its shares.
     #[must_use]
     pub fn counted_with(
         &self,
@@ -3414,7 +3414,7 @@ impl Reader {
     }
 
     /// The share of a sample of the column's rows that hold one of `values`, run over the parts
-    /// [`Self::matched`] runs a pattern over, and half a row of the sample where none of them did.
+    /// `Self::matched` runs a pattern over, and half a row of the sample where none of them did.
     /// Kept for as long as the reader is, as that is.
     #[must_use]
     pub fn holding(&self, column: usize, values: &[Bound]) -> Option<f64> {

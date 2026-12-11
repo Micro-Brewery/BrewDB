@@ -110,7 +110,7 @@ impl Call {
 /// in the plan rather than once per row. Hiding that from the lint with the deliberate marker would
 /// be claiming the loop is row at a time, which it is not.
 fn integer_constant(plan: &Plan, expr: ExprRef) -> Option<i64> {
-    let Some(&ConstantExpr { value }) = plan.expr_as::<ConstantExpr>(expr) else { return None };
+    let &ConstantExpr { value } = plan.expr_as::<ConstantExpr>(expr)?;
     let Value::Integer(offset) = *plan.value(value) else { return None };
     Some(i64::from(offset))
 }

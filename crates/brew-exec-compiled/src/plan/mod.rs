@@ -1,6 +1,6 @@
 //! The physical plan the compiled engine runs, per `docs/specs/compiler/04-the-physical-plan.md`.
 //!
-//! [`lower`] reads an optimized [`Plan`] and either returns the same query as a [`Rel`] tree or
+//! [`lower_physical`] reads a [`PhysicalPlan`] and either returns the same query as a [`Rel`] tree or
 //! says why it will not, as a [`Refusal`] the router logs before it hands the query to the first
 //! engine. The tree is smaller than the plan on purpose. A column is a position in the input's
 //! output rather than a binding, a constant is a [`Value`] rather than a reference into a pool, and
@@ -576,7 +576,7 @@ impl Lower<'_> {
             let bindings = numbered(agg.index, columns.len());
             let runs = agg
                 .clustered
-                .then(|| if agg.grouped { Runs::Grouped } else { Runs::Ascending });
+                .then_some(if agg.grouped { Runs::Grouped } else { Runs::Ascending });
             let rel = Rel::Aggregate {
                 input: Box::new(input),
                 groups: gs,

@@ -27,7 +27,7 @@ impl Dummy {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            output: Schema::new(Vec::new(), Vec::new()).expect("empty schema is valid"),
+            output: Schema::empty(),
             provided: Properties { boundedness: Boundedness::Finite },
         }
     }

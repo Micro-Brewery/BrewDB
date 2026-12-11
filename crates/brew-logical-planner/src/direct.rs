@@ -131,9 +131,7 @@ fn equalities(ast: &Ast, filter: ast::ExprRef) -> Option<Vec<(Vec<String>, Item)
     let mut equal = Vec::new();
     let mut pending = vec![filter];
     while let Some(expr) = pending.pop() {
-        let Some(&ast::BinaryExpr { op, left, right }) = ast.expr_as::<ast::BinaryExpr>(expr) else {
-            return None;
-        };
+        let &ast::BinaryExpr { op, left, right } = ast.expr_as::<ast::BinaryExpr>(expr)?;
         match op {
             ast::BinaryOp::And => pending.extend([right, left]),
             ast::BinaryOp::Eq => {
@@ -729,11 +727,7 @@ impl RangeRead {
         let select = ast.select(select);
         let mut lookup = Lookup::reading(ast, select, compare)?;
         let words = |slice| ast.name(slice).map(str::to_owned).collect::<Vec<_>>();
-        let Some(&ast::BinaryExpr { op, left, right }) =
-            ast.expr_as::<ast::BinaryExpr>(select.filter)
-        else {
-            return None;
-        };
+        let &ast::BinaryExpr { op, left, right } = ast.expr_as::<ast::BinaryExpr>(select.filter)?;
         let (column, bound, flipped) =
             if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(left) {
                 (words(name), item(ast, right)?, false)
@@ -748,9 +742,7 @@ impl RangeRead {
         let reach = reach_of(op, flipped)?;
         // The order is by the same column written the same way, and by nothing the select list
         // names, since an `ORDER BY` takes an output name before a column of the table.
-        let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(order.expr) else {
-            return None;
-        };
+        let &ast::ColumnExpr { name } = ast.expr_as::<ast::ColumnExpr>(order.expr)?;
         let ordered = words(name);
         let last = ordered.last()?;
         let renamed = lookup.picks.iter().any(|pick| match pick {
@@ -856,10 +848,7 @@ impl FrontRead {
         let mut bound = None;
         let mut pending = vec![select.filter];
         while let Some(expr) = pending.pop() {
-            let Some(&ast::BinaryExpr { op, left, right }) = ast.expr_as::<ast::BinaryExpr>(expr)
-            else {
-                return None;
-            };
+            let &ast::BinaryExpr { op, left, right } = ast.expr_as::<ast::BinaryExpr>(expr)?;
             if op == ast::BinaryOp::And {
                 pending.extend([right, left]);
                 continue;
@@ -894,10 +883,7 @@ impl FrontRead {
             [order] => {
                 // By a column written as it is, and by nothing the select list names, since an
                 // `ORDER BY` takes an output name before a column of the table.
-                let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(order.expr)
-                else {
-                    return None;
-                };
+                let &ast::ColumnExpr { name } = ast.expr_as::<ast::ColumnExpr>(order.expr)?;
                 let ordered = words(name);
                 let last = ordered.last()?;
                 let renamed = lookup.picks.iter().any(|pick| match pick {
@@ -943,10 +929,9 @@ impl PointWrite {
     pub fn of(stmt: &dyn SqlStatement, compare: IdentifierCompare) -> Option<Self> {
         let (ast, at, delete) = if let Some(upd) = stmt.downcast_ref::<UpdateStatement>() {
             (&upd.ast, upd.update, false)
-        } else if let Some(del) = stmt.downcast_ref::<DeleteStatement>() {
-            (&del.ast, del.delete, true)
         } else {
-            return None;
+            let del = stmt.downcast_ref::<DeleteStatement>()?;
+            (&del.ast, del.delete, true)
         };
         let update = ast.insert(at);
         if update.returning.is_some()

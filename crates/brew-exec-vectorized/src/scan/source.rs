@@ -694,7 +694,7 @@ fn read_above(plan: &Plan, filter: NodeRef, schema: &Schema) -> Option<Vec<bool>
     }
     let mut above = vec![false; schema.types().len()];
     let mut read = |expr: ExprRef| {
-        crate::join::join::columns(plan, expr, &mut |binding| {
+        crate::join::hash_join::columns(plan, expr, &mut |binding| {
             if let Some(place) = schema.position_of(binding) {
                 above[place] = true;
             }
@@ -1116,7 +1116,7 @@ fn valued(
     for conjunct in conjuncts {
         let mut inputs = Vec::new();
         let mut unknown = false;
-        crate::join::join::columns(plan, conjunct, &mut |binding| match schema.position_of(binding) {
+        crate::join::hash_join::columns(plan, conjunct, &mut |binding| match schema.position_of(binding) {
             Some(at) if !inputs.contains(&at) => inputs.push(at),
             Some(_) => {}
             None => unknown = true,
@@ -1255,9 +1255,9 @@ fn present_column(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<us
     else {
         return None;
     };
-    let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(left) else { return None };
+    let &ColumnExpr { binding } = plan.expr_as::<ColumnExpr>(left)?;
     let right = plan.expr_as::<CastExpr>(right).map_or(right, |cast| cast.input);
-    let Some(&ConstantExpr { value }) = plan.expr_as::<ConstantExpr>(right) else { return None };
+    let &ConstantExpr { value } = plan.expr_as::<ConstantExpr>(right)?;
     if !plan.value(value).is_null() {
         return None;
     }
@@ -1293,19 +1293,15 @@ fn one_equal(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<(usize,
 
 /// One `LIKE` of [`stored_like`], as its column, its pieces and whether it is negated.
 fn one_like(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<(usize, Sequence, bool)> {
-    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(predicate) else {
-        return None;
-    };
+    let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(predicate)?;
     let negated = match plan.string(name) {
         "~~" => false,
         "!~~" => true,
         _ => return None,
     };
     let [column, constant] = plan.expr_list(args) else { return None };
-    let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(*column) else { return None };
-    let Some(&ConstantExpr { value }) = plan.expr_as::<ConstantExpr>(*constant) else {
-        return None;
-    };
+    let &ColumnExpr { binding } = plan.expr_as::<ColumnExpr>(*column)?;
+    let &ConstantExpr { value } = plan.expr_as::<ConstantExpr>(*constant)?;
     let Value::Varchar(spelling) = plan.value(value) else { return None };
     let inner = spelling.strip_prefix('%')?.strip_suffix('%')?;
     if inner.contains('_') {
@@ -1480,10 +1476,10 @@ struct Spread {
 }
 
 /// Stored projection selected once, then shared by both physical and legacy preparation.
-struct ProjectedScan {
-    index: u32,
-    schema: Schema,
-    columns: Vec<Option<usize>>,
+pub(crate) struct ProjectedScan {
+    pub(crate) index: u32,
+    pub(crate) schema: Schema,
+    pub(crate) columns: Vec<Option<usize>>,
 }
 
 pub(crate) fn scan_columns(table: &dyn TableStorage, fields: &[Field]) -> Result<Vec<Option<usize>>> {
@@ -1533,28 +1529,8 @@ impl<'a> CaskScanCursor<'a> {
         )
     }
 
-    /// Open native cursor state without resolving the selected source or columns again.
-    pub(crate) fn physical(
-        plan: &Plan,
-        table: &'a dyn TableStorage,
-        index: u32,
-        columns: Vec<Option<usize>>,
-        schema: &Schema,
-        filters: Filters<'a>,
-        seams: &Settings,
-        session: &Session,
-    ) -> Result<Self> {
-        Self::with_projection(
-            plan,
-            table,
-            ProjectedScan { index, schema: schema.clone(), columns },
-            filters,
-            seams,
-            session,
-        )
-    }
-
-    fn with_projection(
+    /// Opens a scan using its bound output columns.
+    pub(crate) fn with_projection(
         plan: &Plan,
         table: &'a dyn TableStorage,
         projection: ProjectedScan,
@@ -1581,7 +1557,7 @@ impl<'a> CaskScanCursor<'a> {
         let stripes = rows.stripe_parts();
         let mut read = vec![false; columns.len()];
         if let Some(pushdown) = &pushdown {
-            crate::join::join::columns(plan, pushdown.predicate, &mut |binding| {
+            crate::join::hash_join::columns(plan, pushdown.predicate, &mut |binding| {
                 if let Some(at) = schema.position_of(binding) {
                     read[at] = true;
                 }
@@ -2334,7 +2310,8 @@ impl<'a> CaskScanCursor<'a> {
         let joins = own.chain(self.also.iter().map(|(sideways, paying)| (sideways, paying)));
         let mut keys = Vec::new();
         let mut tight = false;
-        let mut best_tight: Option<(f64, &Arc<Sideways<'a>>, usize, usize, &Domain, &Paying)> = None;
+        type BitmapCandidate<'v, 'a> = (f64, &'v Arc<Sideways<'a>>, usize, usize, &'v Domain, &'v Paying);
+        let mut best_tight: Option<BitmapCandidate<'_, 'a>> = None;
         let multi_col_loose_filter = self.pushed.is_some()
             && self.passed.loose()
             && self
@@ -2445,14 +2422,7 @@ impl<'a> CaskScanCursor<'a> {
                             let own2 = self.sideways.iter().map(|s| (s, &self.paying));
                             let joins2 =
                                 own2.chain(self.also.iter().map(|(s, p)| (s, p)));
-                            let mut found: Option<(
-                                f64,
-                                &Arc<Sideways<'a>>,
-                                usize,
-                                usize,
-                                &Domain,
-                                &Paying,
-                            )> = None;
+                            let mut found: Option<BitmapCandidate<'_, 'a>> = None;
                             for (sw, pay) in joins2 {
                                 if Arc::ptr_eq(sw, best_sideways) || !pay.worth() {
                                     continue;
@@ -4253,11 +4223,11 @@ impl Series {
         function: &str,
         args: Slice,
         columns: Slice,
-        time_zone: SessionTimeZone,
+        session: &Session,
         ordinality: bool,
-        plan_errors: PlanErrors,
     ) -> Result<Self> {
-        let late = plan_errors == PlanErrors::Postgres;
+        let late = session.semantics().plan_errors() == PlanErrors::Postgres;
+        let time_zone = session.session_time_zone();
         let mut series = Self::counted(plan, index, function, args, time_zone, late)?;
         if ordinality {
             let mut fields = series.schema.fields().to_vec();
@@ -5475,7 +5445,7 @@ impl GlobalSourceState for FileScan<'_> {
 enum FileReader {
     Parquet(Box<dyn ParquetFileReader>),
     Csv(Box<dyn CsvFileReader>),
-    Json(JsonReader),
+    Json(Box<JsonReader>),
     Part(Box<dyn CsvPartReader>),
 }
 
@@ -5488,7 +5458,7 @@ impl FileReader {
         json: Option<&Arc<(scan::Options, scan::Settled)>>,
     ) -> Result<Self> {
         if let Some(json) = json {
-            return Ok(Self::Json(JsonReader::open(path, Arc::clone(json))?));
+            return Ok(Self::Json(Box::new(JsonReader::open(path, Arc::clone(json))?)));
         }
         let inspector = default_format_inspector();
         match function {

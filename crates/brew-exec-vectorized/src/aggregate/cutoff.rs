@@ -42,7 +42,7 @@
 //! to reason about which of two equal rows wins.
 //!
 //! Ties between rows that do win are settled by where the row arrived, which is a morsel number and
-//! an offset inside that morsel, see [`crate::sort::sort::Place`]. Skipping a part changes neither. The
+//! an offset inside that morsel, see [`crate::sort::ordering::Place`]. Skipping a part changes neither. The
 //! morsel numbering comes from the runs the scan cut before any of this started, and the offset is
 //! counted over the rows the top N was handed, so removing rows that lose leaves every row that wins
 //! in the same order relative to the others as it was. The ten rows that come out are the ten that
@@ -216,7 +216,7 @@ pub(crate) struct Through {
 impl Through {
     /// Prepares `key` against the column `leaf` reads, which is the one column [`rising`] found.
     fn of(plan: &Plan, key: ExprRef, leaf: ExprRef) -> Option<Self> {
-        let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(leaf) else { return None };
+        let &ColumnExpr { binding } = plan.expr_as::<ColumnExpr>(leaf)?;
         let column = plan.expr_type(leaf).clone();
         let schema = Schema::new(vec![Field::new("key", column.clone())], vec![binding]).ok()?;
         let key = Prepared::one(plan, key, &schema).ok()?;
@@ -274,7 +274,7 @@ pub(crate) fn arm(cutoff: &Cutoff, plan: &Plan, input: NodeRef, keys: Slice) -> 
     } else {
         let leaf = rising(plan, expr)?;
         through = Some((expr, leaf));
-        let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(leaf) else { return None };
+        let &ColumnExpr { binding } = plan.expr_as::<ColumnExpr>(leaf)?;
         binding
     };
     let mut at = input;
@@ -316,11 +316,7 @@ pub(crate) fn arm(cutoff: &Cutoff, plan: &Plan, input: NodeRef, keys: Slice) -> 
                         } else if through.is_none() {
                             let leaf = rising(plan, expr)?;
                             through = Some((expr, leaf));
-                            let Some(&ColumnExpr { binding: inner }) =
-                                plan.expr_as::<ColumnExpr>(leaf)
-                            else {
-                                return None;
-                            };
+                            let &ColumnExpr { binding: inner } = plan.expr_as::<ColumnExpr>(leaf)?;
                             inner
                         } else {
                             return None;
@@ -396,9 +392,7 @@ fn moving(plan: &Plan, expr: ExprRef) -> Option<ExprRef> {
     if plan.expr_type(expr) != &LogicalType::Interval {
         return rising(plan, expr);
     }
-    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(expr) else {
-        return None;
-    };
+    let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(expr)?;
     let &[count] = plan.expr_list(args) else { return None };
     matches!(
         plan.string(name),

@@ -403,15 +403,14 @@ impl Shared {
             self.prepare_named(&prep.name, &prep.text)
         } else if let Some(exec) = first.downcast_ref::<ExecuteStatement>() {
             self.execute_named(exec, sql, cancel)
-        } else if let Some(dealloc) = first.downcast_ref::<DeallocateStatement>() {
+        } else {
+            let dealloc = first.downcast_ref::<DeallocateStatement>()?;
             // The pin says nothing about a name it does not hold.
             let mut prepared = self.prepared();
             if prepared.remove(&dealloc.name.to_lowercase()).is_some() {
                 self.relist(&prepared);
             }
             Ok(QueryResult::empty())
-        } else {
-            return None;
         };
         Some(answer)
     }

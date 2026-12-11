@@ -75,7 +75,7 @@
 mod context;
 mod policy;
 mod registry;
-mod seam;
+mod id;
 mod settings;
 mod strategy;
 
@@ -87,6 +87,6 @@ pub use policy::{ChoiceReason, Policy, PolicyMode};
 pub use registry::{
     Choice, Chosen, Registries, Registry, RegistryBuilder, RegistryView, StrategyRow,
 };
-pub use seam::SeamId;
+pub use id::SeamId;
 pub use settings::{SEAM_PREFIX, Settings, seam_named};
 pub use strategy::{Determinism, Provenance, Strategy};

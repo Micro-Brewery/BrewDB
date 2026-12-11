@@ -1051,9 +1051,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
             crate::bind::copy::bind_copy_to(
                 ast,
                 copy,
-                req.catalog,
-                req.parameters,
-                req.session,
+                req,
                 &names,
                 &types,
                 plan,
@@ -1205,81 +1203,6 @@ fn bind_one_context(
     let stmts = from_ast(ast.clone());
     let mut req = BindRequest { catalog, parameters, session, outlined };
     bind_statement_with_visitor(stmts[0].as_ref(), &mut req, None)
-}
-
-#[cfg(test)]
-mod dispatch_tests {
-    use super::*;
-    use std::sync::Arc;
-    use brew_parser::statement::{ScopedStatementHandler, StatementKind, StatementProperties};
-
-    #[derive(Debug, Clone)]
-    struct CustomPingStatement {
-        db: Option<String>,
-    }
-
-    impl SqlStatement for CustomPingStatement {
-        fn kind(&self) -> StatementKind {
-            StatementKind::Custom("ping")
-        }
-
-        fn span(&self) -> Span {
-            Span::new(0, 4)
-        }
-
-        fn properties(&self) -> StatementProperties {
-            StatementProperties::session_control()
-        }
-
-        fn source_text(&self) -> &str {
-            "PING"
-        }
-
-        fn clone_statement(&self) -> Box<dyn SqlStatement> {
-            Box::new(self.clone())
-        }
-
-        fn deparse(&self) -> String {
-            "PING".to_string()
-        }
-    }
-
-    #[derive(Debug)]
-    struct CustomPingBinder;
-
-    impl ScopedStatementHandler<BindDispatchContext, Bound> for CustomPingBinder {
-        fn handle(&self, stmt: &dyn SqlStatement, _ctx: &mut BindRequest<'_>) -> Result<Bound> {
-            let ping = stmt
-                .downcast_ref::<CustomPingStatement>()
-                .ok_or_else(|| Error::internal("expected CustomPingStatement"))?;
-            Ok(Bound::Checkpoint(ping.db.clone()))
-        }
-    }
-
-    #[test]
-    fn custom_sql_statement_dispatches_without_modifying_ast_enum() {
-        let mut dispatcher = new_statement_dispatcher();
-        dispatcher.register::<CustomPingStatement>(Arc::new(CustomPingBinder));
-
-        let stmt = CustomPingStatement { db: Some("ext_db".to_string()) };
-        assert!(dispatcher.supports(&stmt));
-        assert!(!default_statement_dispatcher().supports(&stmt));
-
-        let catalog = Catalog::bare();
-        let params = Parameters::new();
-        let session = Session::new();
-        let bound = bind_sql_statement_with_dispatcher(
-            &stmt,
-            &catalog,
-            &params,
-            &session,
-            Default::default(),
-            false,
-            &dispatcher,
-        )
-        .expect("custom statement binds via extensible dispatcher");
-        assert!(matches!(bound, Bound::Checkpoint(Some(ref name)) if name == "ext_db"));
-    }
 }
 
 /// Parses and binds one statement, which is the whole front end in one call.
@@ -4261,5 +4184,80 @@ fn picked_first(binder: &mut Binder<'_>, root: crate::plan::NodeRef, width: usiz
         {
             *exprs = list;
         }
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    use std::sync::Arc;
+    use brew_parser::statement::{ScopedStatementHandler, StatementKind, StatementProperties};
+
+    #[derive(Debug, Clone)]
+    struct CustomPingStatement {
+        db: Option<String>,
+    }
+
+    impl SqlStatement for CustomPingStatement {
+        fn kind(&self) -> StatementKind {
+            StatementKind::Custom("ping")
+        }
+
+        fn span(&self) -> Span {
+            Span::new(0, 4)
+        }
+
+        fn properties(&self) -> StatementProperties {
+            StatementProperties::session_control()
+        }
+
+        fn source_text(&self) -> &str {
+            "PING"
+        }
+
+        fn clone_statement(&self) -> Box<dyn SqlStatement> {
+            Box::new(self.clone())
+        }
+
+        fn deparse(&self) -> String {
+            "PING".to_string()
+        }
+    }
+
+    #[derive(Debug)]
+    struct CustomPingBinder;
+
+    impl ScopedStatementHandler<BindDispatchContext, Bound> for CustomPingBinder {
+        fn handle(&self, stmt: &dyn SqlStatement, _ctx: &mut BindRequest<'_>) -> Result<Bound> {
+            let ping = stmt
+                .downcast_ref::<CustomPingStatement>()
+                .ok_or_else(|| Error::internal("expected CustomPingStatement"))?;
+            Ok(Bound::Checkpoint(ping.db.clone()))
+        }
+    }
+
+    #[test]
+    fn custom_sql_statement_dispatches_without_modifying_ast_enum() {
+        let mut dispatcher = new_statement_dispatcher();
+        dispatcher.register::<CustomPingStatement>(Arc::new(CustomPingBinder));
+
+        let stmt = CustomPingStatement { db: Some("ext_db".to_string()) };
+        assert!(dispatcher.supports(&stmt));
+        assert!(!default_statement_dispatcher().supports(&stmt));
+
+        let catalog = Catalog::bare();
+        let params = Parameters::new();
+        let session = Session::new();
+        let bound = bind_sql_statement_with_dispatcher(
+            &stmt,
+            &catalog,
+            &params,
+            &session,
+            Default::default(),
+            false,
+            &dispatcher,
+        )
+        .expect("custom statement binds via extensible dispatcher");
+        assert!(matches!(bound, Bound::Checkpoint(Some(ref name)) if name == "ext_db"));
     }
 }

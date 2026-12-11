@@ -813,7 +813,7 @@ impl Located {
 /// among them. A key past these goes through the lock every time.
 const HELD: usize = 4;
 
-/// What a table keeps of [`Located`], one for each key a lookup asked for, shared by the copies of
+/// What a table keeps of `Located`, one for each key a lookup asked for, shared by the copies of
 /// the table a transaction takes.
 ///
 /// A lookup reads `built` with a load and writes nothing, so readers on many cores do not pass a
@@ -1188,7 +1188,7 @@ impl Points {
     /// many rows there were and `from` the first part the append can have changed.
     ///
     /// What is built for a key that copies of the table share, because a transaction holds one, is
-    /// copied first, which shares its keys and adds a level of its own (see [`Located`]). Anything
+    /// copied first, which shares its keys and adds a level of its own (see `Located`). Anything
     /// that does not come out right is dropped.
     pub fn appended(&mut self, appending: Appending, rows: &Rows, before: u64, from: usize) {
         self.again.get_mut().unwrap_or_else(PoisonError::into_inner).clear();
@@ -1213,7 +1213,7 @@ impl Points {
     }
 
     /// Notes that the rows `numbers` names, which rise, are taken out of `rows`, for a table that
-    /// keeps its placing across the take, see [`Located::take`]. `moved` says the parts of `rows`
+    /// keeps its placing across the take, see `Located::take`. `moved` says the parts of `rows`
     /// did not stay as they were. What a copy of the table shares is copied first, as for
     /// [`Self::appended`], and anything that does not come out right is dropped.
     pub fn taken(&mut self, rows: &Rows, numbers: &[u64], moved: bool) {

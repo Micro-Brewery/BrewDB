@@ -83,7 +83,7 @@ use crate::aggregate::cutoff::{self, Cutoff};
 use crate::scan::fetch::{Fetch, TableFetch};
 use crate::join::gather::{Gather, Keep};
 use crate::aggregate::group::{Aggregate, Distinct};
-use crate::join::join::{Broadcast, CrossProduct, Gathered, Join, Marking, Padding, Probe};
+use crate::join::hash_join::{Broadcast, CrossProduct, Gathered, Join, Marking, Padding, Probe};
 use crate::scan::jsonwalk::LateralJson;
 use crate::sort::key::{Digest, Key, RowMap};
 use crate::join::lateral::LateralSeries;
@@ -96,7 +96,7 @@ use crate::schema::Schema;
 use crate::scan::setop::SetOp;
 use crate::join::siblings::{Children, Siblings, Walk};
 use crate::join::sideways::{self, Exact, Keyed, Sideways, Stored};
-use crate::sort::sort::Sort;
+use crate::sort::ordering::Sort;
 use crate::scan::source::{
     CaskScanCursor, DataSourceScanCursor, Dummy, FileScan, Filters, Frequencies,
     ProjectionDistinct, Pushdown, Series, Summary, Values,
@@ -716,9 +716,7 @@ fn count_top_aggregate(plan: &Plan, input: NodeRef, keys: Slice) -> Option<(Node
     if !key.descending {
         return None;
     }
-    let Some(&ColumnExpr { binding: ordered }) = plan.expr_as::<ColumnExpr>(key.expr) else {
-        return None;
-    };
+    let &ColumnExpr { binding: ordered } = plan.expr_as::<ColumnExpr>(key.expr)?;
     let mut aggregate = input;
     let mut output = ordered;
     'count_top_aggregate_loop: loop {
@@ -731,10 +729,7 @@ fn count_top_aggregate(plan: &Plan, input: NodeRef, keys: Slice) -> Option<(Node
             {
                 {
                     let projected = *plan.expr_list(exprs).get(output.column as usize)?;
-                    let Some(&ColumnExpr { binding: next }) = plan.expr_as::<ColumnExpr>(projected)
-                    else {
-                        return None;
-                    };
+                    let &ColumnExpr { binding: next } = plan.expr_as::<ColumnExpr>(projected)?;
                     output = next;
                     aggregate = input;
                 }
@@ -755,11 +750,7 @@ fn count_top_aggregate(plan: &Plan, input: NodeRef, keys: Slice) -> Option<(Node
     }
     let call = (output.column as usize).checked_sub(plan.expr_list(groups).len())?;
     let aggregate_call = *plan.expr_list(aggregates).get(call)?;
-    let Some(&AggregateExpr { name, args, distinct, filter }) =
-        plan.expr_as::<AggregateExpr>(aggregate_call)
-    else {
-        return None;
-    };
+    let &AggregateExpr { name, args, distinct, filter } = plan.expr_as::<AggregateExpr>(aggregate_call)?;
     let count_star = plan.string(name) == "count_star"
         && plan.expr_list(args).is_empty()
         && !distinct
@@ -782,24 +773,16 @@ fn count_having_aggregate(
 ) -> Option<(NodeRef, usize, i64)> {
     let logical::Aggregate { index, groups, aggregates, .. } =
         (plan.node(input)).downcast_ref::<logical::Aggregate>().copied()?;
-    let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(predicate) else {
-        return None;
-    };
-    let Some(&ColumnExpr { binding: column }) = plan.expr_as::<ColumnExpr>(left) else {
-        return None;
-    };
-    let Some(&ConstantExpr { value }) = plan.expr_as::<ConstantExpr>(right) else { return None };
+    let &CompareExpr { op, left, right } = plan.expr_as::<CompareExpr>(predicate)?;
+    let &ColumnExpr { binding: column } = plan.expr_as::<ColumnExpr>(left)?;
+    let &ConstantExpr { value } = plan.expr_as::<ConstantExpr>(right)?;
     let Value::BigInt(value) = *plan.value(value) else { return None };
     if column.table != index {
         return None;
     }
     let call = (column.column as usize).checked_sub(plan.expr_list(groups).len())?;
     let aggregate = *plan.expr_list(aggregates).get(call)?;
-    let Some(&AggregateExpr { name, args, distinct, filter }) =
-        plan.expr_as::<AggregateExpr>(aggregate)
-    else {
-        return None;
-    };
+    let &AggregateExpr { name, args, distinct, filter } = plan.expr_as::<AggregateExpr>(aggregate)?;
     if plan.string(name) != "count_star"
         || !plan.expr_list(args).is_empty()
         || distinct
@@ -829,13 +812,9 @@ fn total_having_aggregate(
 ) -> Option<(NodeRef, usize, i128)> {
     let logical::Aggregate { index, groups, aggregates, .. } =
         (plan.node(input)).downcast_ref::<logical::Aggregate>().copied()?;
-    let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(predicate) else {
-        return None;
-    };
-    let Some(&ColumnExpr { binding: column }) = plan.expr_as::<ColumnExpr>(left) else {
-        return None;
-    };
-    let Some(&ConstantExpr { value }) = plan.expr_as::<ConstantExpr>(right) else { return None };
+    let &CompareExpr { op, left, right } = plan.expr_as::<CompareExpr>(predicate)?;
+    let &ColumnExpr { binding: column } = plan.expr_as::<ColumnExpr>(left)?;
+    let &ConstantExpr { value } = plan.expr_as::<ConstantExpr>(right)?;
     if column.table != index {
         return None;
     }
@@ -870,9 +849,7 @@ fn mark_binding(plan: &Plan, right: NodeRef, kind: JoinKind) -> Option<usize> {
         .iter()
         .enumerate()
         .filter_map(|(position, &expr)| {
-            let Some(&ConstantExpr { value }) = plan.expr_as::<ConstantExpr>(expr) else {
-                return None;
-            };
+            let &ConstantExpr { value } = plan.expr_as::<ConstantExpr>(expr)?;
             (*plan.value(value) == Value::Boolean(true)).then_some(position)
         })
         .collect();
@@ -1688,9 +1665,7 @@ fn exact(
 ) -> Option<Exact> {
     let parent = match parent {
         Some((parent, key)) => {
-            let Some(&ColumnExpr { binding: key }) = plan.expr_as::<ColumnExpr>(key) else {
-                return None;
-            };
+            let &ColumnExpr { binding: key } = plan.expr_as::<ColumnExpr>(key)?;
             Some((parent, key))
         }
         None => None,
@@ -1945,10 +1920,7 @@ fn traced(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Option<ColumnBi
             {
                 let binding = if binding.table == index {
                     let at = *plan.expr_list(exprs).get(binding.column as usize)?;
-                    let Some(&ColumnExpr { binding: inner }) = plan.expr_as::<ColumnExpr>(at)
-                    else {
-                        return None;
-                    };
+                    let &ColumnExpr { binding: inner } = plan.expr_as::<ColumnExpr>(at)?;
                     inner
                 } else {
                     binding
@@ -2339,6 +2311,8 @@ fn summary_schema(plan: &Plan, index: u32, aggregates: Slice) -> Result<Schema> 
     Ok(Schema::numbered(fields, index))
 }
 
+type GroupedDistinctIndex<'a> = (&'a dyn brew_storage::persisted::PersistedTable, usize, usize, LogicalType);
+
 /// A native row-preserving projection usable for a bound grouped distinct aggregate.
 ///
 /// The lookup uses column bindings and the current table generation. SQL spelling, aliases,
@@ -2349,7 +2323,7 @@ fn covering_grouped_distinct<'a>(
     input: NodeRef,
     groups: Slice,
     aggregates: Slice,
-) -> Result<Option<(&'a dyn brew_storage::persisted::PersistedTable, usize, usize, LogicalType)>> {
+) -> Result<Option<GroupedDistinctIndex<'a>>> {
     let Some((table, index, columns)) = whole_table(plan, catalog, input)? else {
         return Ok(None);
     };
@@ -2518,7 +2492,7 @@ struct Building<'a, 'b> {
     /// Every join's runtime filter, in the order the joins were built.
     ///
     /// A join reads the ones its driving side added to narrow its own table. See
-    /// [`crate::join::join::Probe::narrowed_by`].
+    /// [`crate::join::hash_join::Probe::narrowed_by`].
     armed: Vec<Arc<Sideways<'a>>>,
     /// The cutoff of the TopN whose input is being walked into, for the scan at the bottom of it.
     ///
@@ -2946,17 +2920,14 @@ impl<'a> Building<'a, '_> {
                 Segment::new(Arc::new(Watched::new(table, counters)), schema)
             }
             _ => {
-                let time_zone = self.session.session_time_zone();
-                let plan_errors = self.session.semantics().plan_errors();
                 let series = Series::new(
                     plan,
                     index,
                     name,
                     args,
                     columns,
-                    time_zone,
+                    self.session,
                     ordinality,
-                    plan_errors,
                 )?;
                 let schema = series.schema().clone();
                 let counters = self.watch(reference, id, pipeline, "Series", Some(name));
@@ -3059,7 +3030,7 @@ impl<'a> Building<'a, '_> {
             let scanned = plan.field_list(parent_columns).to_vec();
             let mut read = vec![false; scanned.len()];
             for &test in &tests {
-                crate::join::join::columns(plan, test, &mut |binding| {
+                crate::join::hash_join::columns(plan, test, &mut |binding| {
                     if binding.table == parent_index
                         && let Some(slot) = read.get_mut(binding.column as usize)
                     {

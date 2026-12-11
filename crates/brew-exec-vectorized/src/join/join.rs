@@ -1498,10 +1498,7 @@ impl<'a> Probe<'a> {
 
     /// The column of this side key `at` is, when it is a column and an integer one.
     fn integer_key(&self, keying: Keying<'_>, at: usize) -> Option<usize> {
-        let Some(&ColumnExpr { binding }) = keying.plan.expr_as::<ColumnExpr>(*keying.exprs.get(at)?)
-        else {
-            return None;
-        };
+        let &ColumnExpr { binding } = keying.plan.expr_as::<ColumnExpr>(*keying.exprs.get(at)?)?;
         let column = keying.schema.position_of(binding)?;
         let integer = matches!(
             self.right_types.get(column)?,
@@ -1642,11 +1639,7 @@ impl<'a> Probe<'a> {
         (0..equalities.null_is_a_value.len())
             .filter(|&at| !equalities.null_is_a_value[at])
             .filter_map(|at| {
-                let Some(&ColumnExpr { binding }) =
-                    self.plan.expr_as::<ColumnExpr>(*equalities.left.get(at)?)
-                else {
-                    return None;
-                };
+                let &ColumnExpr { binding } = self.plan.expr_as::<ColumnExpr>(*equalities.left.get(at)?)?;
                 Some((*equalities.right.get(at)?, binding))
             })
             .collect()

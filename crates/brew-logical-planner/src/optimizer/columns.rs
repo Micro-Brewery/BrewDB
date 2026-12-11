@@ -355,6 +355,10 @@ fn counts(plan: &Plan, call: ExprRef) -> bool {
 /// domain, and a rewrite of one of the two copies leaves two nodes with the same index. The column
 /// is rebound everywhere it is read, so taking out the copy under the domain's grouping rebound the
 /// reads of the other copy too, and those then named a table that was not under them.
+///
+/// # Panics
+///
+/// Panics if a physical input slot occurs in the logical plan.
 pub fn forward(plan: &mut Plan) {
     let order = top_down(plan);
     let untouched = untouched(plan, &order);

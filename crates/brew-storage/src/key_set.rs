@@ -558,7 +558,7 @@ impl Seen {
             return;
         }
         let rest = self.runs.split_off(1);
-        let first = Arc::get_mut(&mut self.runs[0]).expect("asked just above");
+        let first = Arc::make_mut(&mut self.runs[0]);
         for run in rest {
             first.take(run);
         }
@@ -709,8 +709,7 @@ impl Seen {
         key: &KeySpec,
         columns: &[Field],
     ) -> Result<()> {
-        let mut before = Some(before);
-        let mut then: Option<Self> = None;
+        let before = std::cell::LazyCell::new(before);
         let mut scratch = Vec::new();
         for chunk in chunks {
             for row in 0..chunk.len() {
@@ -718,10 +717,7 @@ impl Seen {
                 if !self.contains(encoded, &scratch) {
                     continue;
                 }
-                if then.is_none() {
-                    then = Some(before.take().expect("built once")()?);
-                }
-                if then.as_ref().is_some_and(|then| then.contains(encoded, &scratch)) {
+                if before.as_ref().map_err(Clone::clone)?.contains(encoded, &scratch) {
                     continue;
                 }
                 let message = format!(

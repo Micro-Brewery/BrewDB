@@ -1641,7 +1641,7 @@ impl<'a> Sideways<'a> {
     /// row that scan reads is then a row whose key one of the build side's rows holds, and the
     /// filters and projections between it and the join can drop such a row but cannot make one.
     /// That is what lets the join above answer without looking anything up. See
-    /// [`crate::join::join::Probe::settled_by`].
+    /// [`crate::join::hash_join::Probe::settled_by`].
     pub(crate) fn settles(&self) -> bool {
         self.owned.get().is_some()
             && self.placed()
@@ -1848,10 +1848,7 @@ pub(crate) fn beneath(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Opt
                     if binding.table == index {
                         let exprs = plan.expr_list(exprs);
                         let at = exprs.get(binding.column as usize)?;
-                        let Some(&ColumnExpr { binding: inner }) = plan.expr_as::<ColumnExpr>(*at)
-                        else {
-                            return None;
-                        };
+                        let &ColumnExpr { binding: inner } = plan.expr_as::<ColumnExpr>(*at)?;
                         binding = inner;
                     }
                     at = input;
@@ -2083,12 +2080,11 @@ pub(crate) fn found_for_on(
         flat
     };
     let mut dense_bounds: Option<(i64, i64)> = None;
-    if !settled && domain.is_none() {
-        if let Some((built, low, high)) = dense_on(&keyed, rows, threads)? {
+    if !settled && domain.is_none()
+        && let Some((built, low, high)) = dense_on(&keyed, rows, threads)? {
             domain = Some(built);
             dense_bounds = Some((low, high));
         }
-    }
     // After the exact rows settled the scan's question, which leaves the join above that asked with
     // nothing, and the bitmap is one pass over a side that is usually the small one.
     let held = if wanted && domain.is_none() {

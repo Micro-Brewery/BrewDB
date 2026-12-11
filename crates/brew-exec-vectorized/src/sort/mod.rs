@@ -8,7 +8,8 @@ pub(crate) mod places;
 pub(crate) mod rows;
 pub(crate) mod runs;
 pub(crate) mod signed;
-pub(crate) mod sort;
+#[path = "sort.rs"]
+pub(crate) mod ordering;
 pub(crate) mod spill;
 pub(crate) mod ties;
 pub(crate) mod topn;

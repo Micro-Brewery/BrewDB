@@ -59,7 +59,8 @@ mod annotations;
 mod arena;
 pub(crate) mod expressions;
 mod parse;
-mod plan;
+#[path = "plan.rs"]
+mod tree;
 pub(crate) mod print;
 mod reducer;
 mod rid;
@@ -77,7 +78,7 @@ pub use brew_expr::{
     ValueRef, WindowExpr, incorrect_generated,
 };
 pub use annotations::PlanAnnotations;
-pub use plan::{Plan, Watched};
+pub use tree::{Plan, Watched};
 pub use reducer::{Edge, Extreme, Key, Leaf, Reducer};
 pub use rid::{Carried, rids_of};
 pub use seams::seams_of;

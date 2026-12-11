@@ -671,7 +671,7 @@ impl Shared {
         let (mut bound, bind_ns) = timed(|| {
             if let Some(plan) = kept
                 .and_then(|kept| {
-                    let resolver: &DatabaseState = &*state;
+                    let resolver: &DatabaseState = &state;
                     kept.take(at, parameters, &state.catalog, Some(&resolver))
                 })
                 .filter(|p| p.function_version() == Some(self.function_view().version()))
@@ -1021,7 +1021,7 @@ impl Shared {
                             let _ = told.send(());
                         }
                         cancel.note(plan, &reading.catalog);
-                        let resolver: &DatabaseState = &*reading;
+                        let resolver: &DatabaseState = &reading;
                         let query = brew_exec_vectorized::build_measured_into(
                             plan,
                             &resolver,
@@ -1306,7 +1306,7 @@ impl Shared {
                             )?
                         });
                         cancel.note(&insert.source, &state.catalog);
-                        let resolver: &DatabaseState = &*state;
+                        let resolver: &DatabaseState = &state;
                         let query = brew_exec_vectorized::build_measured_into(
                             &insert.source,
                             &resolver,

@@ -191,12 +191,14 @@ impl RowLookup for CaskRowLookup {
                 }
             }
             let chunk = self.reader.read_rows(part, columns, &unique_positions, false)?;
-            for &(pos, out_idx) in &requests {
-                let row_in_chunk = unique_positions
-                    .binary_search(&pos)
-                    .map_err(|_| Error::internal("missing row position in fetched chunk"))?;
-                for col in 0..columns.len() {
-                    col_values[col][out_idx] = chunk.value_at(row_in_chunk, col);
+            let indices = requests.iter().map(|&(pos, _)| {
+                unique_positions.binary_search(&pos)
+                    .map_err(|_| Error::internal("missing row position in fetched chunk"))
+            }).collect::<Result<Vec<_>>>()?;
+            for (column, output) in chunk.columns().iter().zip(&mut col_values) {
+                let picked = column.try_values_visited(&indices)?;
+                for ((_, at), value) in requests.iter().zip(picked) {
+                    output[*at] = value;
                 }
             }
         }

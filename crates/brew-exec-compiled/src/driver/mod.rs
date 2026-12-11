@@ -1,7 +1,7 @@
 //! The compiled engine's driver, per `docs/specs/compiler/05-pipelines-and-state.md` and
 //! `docs/specs/compiler/19-crate-layout.md`.
 //!
-//! [`compile`] takes an optimized plan down to a [`Compiled`] query: the physical plan, the
+//! [`compile_physical`] takes an optimized plan down to a [`Compiled`] query: the physical plan, the
 //! stages, the generated module and the runtime its handles live in. It refuses anything some
 //! layer below does not know yet, and the caller runs the vectorized engine instead. [`Compiled::run`]
 //! then runs the stages in order and returns the answer as chunks.

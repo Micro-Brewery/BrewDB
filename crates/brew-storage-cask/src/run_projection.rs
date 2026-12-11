@@ -363,7 +363,7 @@ impl brew_storage::persisted::RunProjectionScanner for OwnedRunProjectionScan {
 }
 
 impl Reader {
-    /// Opens an owned [`OwnedRunProjectionScan`] implementing
+    /// Opens an owned `OwnedRunProjectionScan` implementing
     /// [`brew_storage::persisted::RunProjectionScanner`].
     ///
     /// # Errors

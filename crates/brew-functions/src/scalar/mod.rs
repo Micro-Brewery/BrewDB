@@ -69,7 +69,8 @@ pub mod random;
 pub mod regexp;
 mod registration;
 pub mod return_type;
-mod scalar;
+#[path = "scalar.rs"]
+mod functions;
 mod sequence;
 #[doc(hidden)]
 pub mod series;

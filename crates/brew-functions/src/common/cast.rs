@@ -2144,6 +2144,7 @@ pub fn postgres_output(value: &Vector, settings: &[Value]) -> Result<Vector> {
     };
     let logical = value.logical_type();
     let mut values = Vec::with_capacity(value.len());
+    // row at a time: PostgreSQL output functions render one typed datum with session settings.
     for i in 0..value.len() {
         let formatted =
             brew_pgtypes::text_value(&value.value_at(i), logical, oid, &settings).map_err(Error::from)?;

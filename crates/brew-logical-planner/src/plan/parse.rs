@@ -16,7 +16,7 @@ use std::ops::Range;
 
 use brew_common::{Error, Field, LogicalType, Result, Value};
 
-use crate::plan::plan::Plan;
+use crate::plan::tree::Plan;
 use crate::plan::types::{
     Bound, BuildSide, JoinKind, SetOpKind, Share, WindowBound, WindowExclude, WindowFrame,
     WindowUnit,

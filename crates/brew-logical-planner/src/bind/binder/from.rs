@@ -558,7 +558,7 @@ impl<'a> Binder<'a> {
         let schema = self.plan.intern(&resolved.schema);
         let table_name = self.plan.intern(&resolved.table);
         let alias = self.plan.intern(&label);
-        let columns = self.plan.add_fields(&fields);
+        let columns = self.plan.add_fields(fields);
         if !excluded {
             if let Some(storage) = self
                 .bind_context

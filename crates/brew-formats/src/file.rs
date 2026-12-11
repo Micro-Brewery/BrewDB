@@ -1,8 +1,8 @@
 //! The table functions that read a file, which today are `read_parquet` and `read_csv`.
 //!
-//! These are the ones [`crate::table`] cannot finish resolving on its own, because their columns
+//! These are the ones `brew_functions::table` cannot finish resolving on its own, because their columns
 //! are in the file rather than in a table in this crate. So a caller resolves the call, gets
-//! [`Columns::Parquet`] back, and comes here with the path.
+//! `brew_functions::table::Columns::Parquet` back, and comes here with the path.
 //!
 //! A read can cover more than one file, because the path can be a pattern, and the two formats
 //! settle their schema differently when it does. A Parquet file states its schema in its footer, so
@@ -21,7 +21,7 @@
 //! from SQL yet, so plumbing a choice through the binder and the executor before there is a second
 //! choice to make would be an argument every caller passes and nobody varies.
 //!
-//! [`Columns::Parquet`]: crate::table::Columns::Parquet
+//!
 
 use std::collections::BTreeMap;
 use std::ops::Range;

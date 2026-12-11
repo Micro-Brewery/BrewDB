@@ -57,8 +57,10 @@ pub struct Description {
 /// to provide.
 ///
 /// ```
-/// # use brew_engine as brew;
-/// use brew::Database;
+/// use brew_engine::Database;
+/// # brew_storage::persisted::register_default_persisted_store(std::sync::Arc::new(
+/// #     brew_storage_cask::CaskStore::new(),
+/// # ));
 /// use brew_common::Value;
 ///
 /// let db = Database::new();

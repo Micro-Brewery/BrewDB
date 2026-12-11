@@ -16,13 +16,7 @@ fn collect_all(source: &dyn brew_storage::datasource::DataSource) -> Result<Vec<
     let mut out = Chunk::empty(&[]);
     let mut rows = Vec::new();
     while cursor.next_chunk(&mut out)? == SourceStatus::HaveMore {
-        for r in 0..out.len() {
-            let mut row = Vec::with_capacity(out.columns().len());
-            for c in 0..out.columns().len() {
-                row.push(out.value_at(r, c));
-            }
-            rows.push(row);
-        }
+        rows.extend((0..out.len()).map(|r| out.row(r).collect()));
     }
     Ok(rows)
 }

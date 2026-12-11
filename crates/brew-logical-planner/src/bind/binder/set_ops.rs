@@ -194,18 +194,14 @@ impl<'a> Binder<'a> {
 
     /// The column a projected expression passes straight through from below, if it is one.
     pub(crate) fn through<'s>(&self, expr: ExprRef, input: &'s Scope) -> Option<&'s Visible> {
-        let Some(&ColumnExpr { binding }) = self.plan.expr_as::<ColumnExpr>(expr) else {
-            return None;
-        };
+        let &ColumnExpr { binding } = self.plan.expr_as::<ColumnExpr>(expr)?;
         input.columns.iter().find(|column| column.binding == binding)
     }
 
     /// The table column that a target passes straight through, from below or, as PostgreSQL's
     /// `markTargetListOrigins` finds it, from a query around this one.
     pub(super) fn origin_through(&self, expr: ExprRef, input: &Scope) -> Option<Origin> {
-        let Some(&ColumnExpr { binding }) = self.plan.expr_as::<ColumnExpr>(expr) else {
-            return None;
-        };
+        let &ColumnExpr { binding } = self.plan.expr_as::<ColumnExpr>(expr)?;
         std::iter::once(input)
             .chain(self.outer_scopes.iter().rev())
             .flat_map(|visible| visible.columns.iter())

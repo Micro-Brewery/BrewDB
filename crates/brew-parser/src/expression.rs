@@ -1393,6 +1393,10 @@ impl ParsedExprPool {
     }
 
     /// Borrows the [`ParsedExpression`] trait object at `index`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the reference does not identify an expression in this arena.
     #[must_use]
     pub fn get(&self, index: ExprRef) -> &dyn ParsedExpression {
         let slot = self.nodes[index as usize];

@@ -399,7 +399,7 @@ impl PipelineExecutor {
                 SourceStatus::Blocked => continue,
                 SourceStatus::HaveMore => {}
             }
-            if chunk.len() == 0 {
+            if chunk.is_empty() {
                 continue;
             }
             if !Self::push_through_operators(
@@ -442,7 +442,7 @@ impl PipelineExecutor {
             let mut output = Chunk::empty(&op_types[index]);
             let status =
                 local_ops[index].execute(ctx, global_ops[index].as_ref(), input, &mut output)?;
-            if output.len() > 0 {
+            if !output.is_empty() {
                 let keep_going = Self::push_through_operators(
                     ctx,
                     global_ops,

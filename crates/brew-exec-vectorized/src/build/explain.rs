@@ -399,6 +399,7 @@ fn build_explain_chunks(output: &ExplainOutput) -> Result<VecDeque<Chunk>> {
 /// Counts text wire-protocol bytes for a chunk (`2` bytes per row + `4` bytes per column + text len).
 fn chunk_wire_bytes(chunk: &Chunk, session: &Session) -> u64 {
     let mut bytes = 0_u64;
+    // row at a time: EXPLAIN SERIALIZE measures the rendered wire length of each field.
     for row in 0..chunk.len() {
         bytes = bytes.saturating_add(2);
         for col in 0..chunk.width() {

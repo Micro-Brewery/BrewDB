@@ -54,14 +54,12 @@ impl Written {
 pub(crate) fn bind_copy_to(
     ast: &Ast,
     copy: &ast::CopyTo,
-    catalog: &Catalog,
-    parameters: &BindingContext<'_>,
-    session: &Session,
+    req: &super::statement::BindRequest<'_>,
     names: &[String],
     types: &[LogicalType],
     plan: Plan,
 ) -> Result<CopyTo> {
-    let typed = copy_values(ast, copy, catalog, parameters, session);
+    let typed = copy_values(ast, copy, req.catalog, req.parameters, req.session);
     copy_to(copy, &typed, names, types, plan)
 }
 

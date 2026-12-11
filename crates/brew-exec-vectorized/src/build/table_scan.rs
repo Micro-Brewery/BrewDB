@@ -61,12 +61,10 @@ pub(super) fn try_prepare<'a>(
     let cursor: Box<dyn brew_physical_planner::ScanCursor + 'a> =
         if crate::cask_rows(table).is_some() {
             Box::new(
-                CaskScanCursor::physical(
+                CaskScanCursor::with_projection(
                     building.plan,
                     table,
-                    scan.index,
-                    columns,
-                    &scan.output,
+                    crate::scan::source::ProjectedScan { index: scan.index, columns, schema: scan.output.clone() },
                     filters,
                     building.seams,
                     building.session,

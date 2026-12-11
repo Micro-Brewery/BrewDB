@@ -57,7 +57,7 @@ pub struct LexToken {
 impl LexToken {
     /// Slice of `source` covered by this token.
     #[must_use]
-    pub fn text<'a>(self, source: &'a str) -> &'a str {
+    pub fn text(self, source: &str) -> &str {
         &source[self.start as usize..self.end as usize]
     }
 }

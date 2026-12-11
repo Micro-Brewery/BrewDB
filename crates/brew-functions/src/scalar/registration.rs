@@ -1,5 +1,5 @@
 //! Assembly of canonical scalar families and their aliases.
-use crate::scalar::scalar::Factory;
+use crate::scalar::functions::Factory;
 use brew_common::Result;
 use brew_expr::function::FunctionRegistry;
 use std::sync::Arc;
