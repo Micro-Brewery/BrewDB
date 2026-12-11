@@ -979,7 +979,9 @@ pub(crate) fn numeric_frequency_value(value: &Value) -> Option<Option<i128>> {
     })
 }
 
-pub(crate) fn reader_complete_numeric_frequencies(reader: &Reader) -> Result<Vec<StoredNumericFrequencies>> {
+pub(crate) fn reader_complete_numeric_frequencies(
+    reader: &Reader,
+) -> Result<Vec<StoredNumericFrequencies>> {
     reader
         .table
         .fields
@@ -1553,7 +1555,8 @@ pub(crate) fn decode_catalog(bytes: &[u8], size: u64) -> Result<Decoded> {
 
 /// What [`decode_catalog`] reads: the tables, the views, the device card, the log anchor and the
 /// free list.
-pub(crate) type Decoded = (Vec<Entry>, Vec<ViewEntry>, Option<KeptCard>, Option<LogAnchor>, Vec<free::Freed>);
+pub(crate) type Decoded =
+    (Vec<Entry>, Vec<ViewEntry>, Option<KeptCard>, Option<LogAnchor>, Vec<free::Freed>);
 
 /// The most a kept device card can take, which is many times what one holds.
 pub(crate) const MAX_CARD: usize = 64 << 10;
@@ -2366,7 +2369,11 @@ pub(crate) fn decode_directory(bytes: &[u8], size: u64) -> Result<Table> {
 ///
 /// `stored_at` is where the directory starts in the file when it is being read out of it, and then
 /// every frequency synopsis is checked and left there, as [`Frequencies::Stored`].
-pub(crate) fn read_directory(mut cur: Cursor<'_>, size: u64, stored_at: Option<u64>) -> Result<Table> {
+pub(crate) fn read_directory(
+    mut cur: Cursor<'_>,
+    size: u64,
+    stored_at: Option<u64>,
+) -> Result<Table> {
     if cur.take(8)? != DIRECTORY {
         return Err(invalid("directory magic differs"));
     }
@@ -3193,7 +3200,11 @@ pub(crate) fn put_declared(out: &mut Vec<u8>, constraints: &Constraints) -> Resu
 
 /// What [`put_declared`] wrote, after its magic, into `constraints`, checked against a table of
 /// `width` columns.
-pub(crate) fn declared_of(cur: &mut Cursor<'_>, width: usize, constraints: &mut Constraints) -> Result<()> {
+pub(crate) fn declared_of(
+    cur: &mut Cursor<'_>,
+    width: usize,
+    constraints: &mut Constraints,
+) -> Result<()> {
     let count = cur.u16()? as usize;
     if count != 0 && count != width {
         return Err(invalid("the defaults do not match the table's columns"));
@@ -3637,7 +3648,12 @@ impl Settling {
         Ok(out)
     }
 
-    pub(crate) fn settle(&mut self, out: &[u8], rows: usize, offered: Vec<integer::Kind>) -> Result<()> {
+    pub(crate) fn settle(
+        &mut self,
+        out: &[u8],
+        rows: usize,
+        offered: Vec<integer::Kind>,
+    ) -> Result<()> {
         let kinds = integer::shape(out)?;
         self.shape = Some(Shape { kinds, offered, len: out.len().max(1), rows: rows.max(1) });
         self.since = 0;
@@ -4156,7 +4172,9 @@ pub(crate) fn decode_part_ranges(bytes: &[u8]) -> Result<Vec<Range>> {
     Ok(out)
 }
 
-pub(crate) fn encode_sieves<'a>(sieves: impl Iterator<Item = &'a Option<Sieve>>) -> Result<Vec<u8>> {
+pub(crate) fn encode_sieves<'a>(
+    sieves: impl Iterator<Item = &'a Option<Sieve>>,
+) -> Result<Vec<u8>> {
     let held: Vec<&Option<Sieve>> = sieves.collect();
     let mut out = Vec::new();
     put_u32(
@@ -5453,7 +5471,12 @@ pub(crate) fn paid_at(rows: usize, bytes: &[u8], positions: &[u32], last: bool) 
 /// A scan whose join keeps a few rows in a thousand reads its other columns only at those rows, and
 /// decoding the whole part to pick them out afterwards was most of what it cost. In TPC-H q17 the
 /// bitmap over the parts of one brand and container keeps about one `lineitem` row in a thousand.
-pub(crate) fn cascade_at(ty: &LogicalType, rows: usize, bytes: &[u8], positions: &[u32]) -> Result<Vector> {
+pub(crate) fn cascade_at(
+    ty: &LogicalType,
+    rows: usize,
+    bytes: &[u8],
+    positions: &[u32],
+) -> Result<Vector> {
     pub(crate) fn wanted<T: integer::Lane>(values: &[i64]) -> Result<Vec<T>> {
         values
             .iter()
@@ -5511,7 +5534,11 @@ pub(crate) fn cascade_at(ty: &LogicalType, rows: usize, bytes: &[u8], positions:
 /// The values of a string or blob page, laid end to end in the page's payload from its start, each
 /// ending where `ends` says. A varchar is checked for text on the way in, once over the whole run,
 /// and a blob or a bit string is not, since neither ever claimed to hold any.
-pub(crate) fn push_values(values: &mut StringColumn, ty: &LogicalType, ends: &[usize]) -> Result<()> {
+pub(crate) fn push_values(
+    values: &mut StringColumn,
+    ty: &LogicalType,
+    ends: &[usize],
+) -> Result<()> {
     if ty == &LogicalType::Varchar {
         return values.push_run_in_place(0, ends);
     }
@@ -5942,4 +5969,3 @@ pub(crate) fn decode(
     }
     Ok(Vector::flat(ty.clone(), data)?.with_validity(validity))
 }
-

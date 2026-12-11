@@ -98,7 +98,10 @@ fn figure(
     } else if node.is::<ast::ExistsExpr>() {
         Some(("exists".to_owned(), 2))
     } else if node.is::<ast::ListExpr>()
-        || matches!(node.downcast_ref::<ast::SubqueryExpr>(), Some(&ast::SubqueryExpr { array: true, .. }))
+        || matches!(
+            node.downcast_ref::<ast::SubqueryExpr>(),
+            Some(&ast::SubqueryExpr { array: true, .. })
+        )
     {
         Some(("array".to_owned(), 2))
     } else if let Some(&ast::SubqueryExpr { query, array: false }) =

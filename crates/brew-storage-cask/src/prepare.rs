@@ -46,8 +46,8 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as Atomic};
 use std::sync::{Arc, Mutex};
 
-use brew_common::{Error, LogicalType, Result};
 use brew_common::metrics::{LoadProfile, Stage};
+use brew_common::{Error, LogicalType, Result};
 use brew_storage::Range;
 use brew_storage::sieve::Sieve;
 use brew_vector::{Bitmap, Chunk, Data, StringColumn, Validity, Vector};

@@ -1,5 +1,4 @@
 //! JSON functions and paths over the shared conversion representation.
-use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, Value};
 pub use crate::common::json::{
     Document, Malformed, cast_from_json, cast_to_json, cast_to_jsonb, cast_typed, cast_vector,
     checked, read, to_json, valid,
@@ -8,6 +7,7 @@ use crate::common::json::{
     NULL_KEY, Node, Reading, Style, document, read_into, strict_text, string_text, type_name,
     value_text,
 };
+use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, Value};
 use brew_vector::Vector;
 pub mod scan;
 /// works out from the structure and hands over as the type of the answer.

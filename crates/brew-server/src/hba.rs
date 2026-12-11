@@ -1098,12 +1098,7 @@ pub struct Client<'a> {
 }
 
 impl<'a> Client<'a> {
-    pub fn new(
-        address: Option<IpAddr>,
-        ssl: bool,
-        user: &'a str,
-        database: &'a str,
-    ) -> Client<'a> {
+    pub fn new(address: Option<IpAddr>, ssl: bool, user: &'a str, database: &'a str) -> Client<'a> {
         Client { address, ssl, user, database, resolved: RefCell::new(Resolved::Unknown) }
     }
 

@@ -22,11 +22,11 @@
 use crate::plan as logical;
 use std::sync::{Arc, Mutex};
 
+use crate::bind::host::parse_sql_with_case;
+use crate::plan::{ColumnBinding, ColumnExpr, NodeRef};
 use brew_common::{Error, IdentifierCase, LogicalType, Result, Value};
 use brew_parser::ast;
 use brew_parser::{Ast, NONE};
-use crate::bind::host::parse_sql_with_case;
-use crate::plan::{ColumnBinding, ColumnExpr, NodeRef};
 
 use crate::bind::binder::Binder;
 use crate::bind::scope::{Scope, Visible};

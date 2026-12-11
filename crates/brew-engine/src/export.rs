@@ -555,7 +555,12 @@ struct Sink {
 
 impl Sink {
     /// Opens a streaming writer at `path` for rows with the schema of `result`.
-    fn open(copy: &CopyTo, path: &str, result: &QueryResult, zone: SessionTimeZone) -> Result<Self> {
+    fn open(
+        copy: &CopyTo,
+        path: &str,
+        result: &QueryResult,
+        zone: SessionTimeZone,
+    ) -> Result<Self> {
         let fields: Vec<Field> = result
             .names()
             .iter()

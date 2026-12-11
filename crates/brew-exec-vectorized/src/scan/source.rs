@@ -14,43 +14,43 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use brew_storage::Rows;
-use brew_storage::datasource::{DataSource, LocalScanCursor, ScanHints, ScanRequest, SourceStatus};
-use brew_storage::engine::{TableStorage, TxnContext, TxnId};
+use brew_common::bounds::{Bound, Op, Test};
+use brew_common::metrics::Counters;
+use brew_common::seam::{Context, SeamId, Settings};
 use brew_common::stage::{self, Stage};
 use brew_common::{
     Error, Field, LogicalType, PlanErrors, Result, Session, SessionTimeZone, SqlState, Value,
 };
-use brew_common::bounds::{Bound, Op, Test};
-use brew_storage::format::{
-    CsvFileReader, CsvFileSplit, CsvPartReader, FileCompression, Given, ParquetFileReader,
-    default_format_inspector,
-};
-use brew_vector::encoding::sequence::Sequence;
-use brew_pipeline::GlobalSourceState;
-use brew_physical_planner::ScanCursor;
-use brew_pipeline::{Compaction, Gauge, narrow};
-use brew_pipeline::{Morsel, Progress};
-use brew_functions::{FILE_ROW_NUMBER, TableFunction, series_length};
 use brew_functions::common::cast;
-use brew_storage::graph_model::{NO_PARENT, Rid, Rids};
 use brew_functions::kernels::json::scan;
 use brew_functions::kernels::{Stepping, moment_steps, zoned_steps};
-use brew_common::metrics::Counters;
-use brew_storage::persisted::{PersistedTable, RunProjectionScanner};
+use brew_functions::{FILE_ROW_NUMBER, TableFunction, series_length};
 use brew_logical_planner::{
     CastExpr, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr,
     ExprRef, FunctionExpr, NodeRef, Plan, Slice,
 };
-use brew_common::seam::{Context, SeamId, Settings};
+use brew_physical_planner::ScanCursor;
+use brew_pipeline::GlobalSourceState;
+use brew_pipeline::{Compaction, Gauge, narrow};
+use brew_pipeline::{Morsel, Progress};
 use brew_storage::Probe;
+use brew_storage::Rows;
+use brew_storage::datasource::{DataSource, LocalScanCursor, ScanHints, ScanRequest, SourceStatus};
+use brew_storage::engine::{TableStorage, TxnContext, TxnId};
+use brew_storage::format::{
+    CsvFileReader, CsvFileSplit, CsvPartReader, FileCompression, Given, ParquetFileReader,
+    default_format_inspector,
+};
+use brew_storage::graph_model::{NO_PARENT, Rid, Rids};
+use brew_storage::persisted::{PersistedTable, RunProjectionScanner};
+use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
 
 use crate::aggregate::cutoff::{Cutoff, Through};
+use crate::aggregate::table::{Across, hash};
+use crate::join::sideways::{Domain, Keys, Sideways};
 use crate::register::compaction;
 use crate::schema::Schema;
-use crate::join::sideways::{Domain, Keys, Sideways};
-use crate::aggregate::table::{Across, hash};
 use brew_physical_planner::{Prepared, Scratch};
 use brew_physical_planner::{evaluate_all, evaluate_all_in_time_zone};
 use brew_physical_planner::{later_passes, marking_pays};
@@ -694,7 +694,7 @@ fn read_above(plan: &Plan, filter: NodeRef, schema: &Schema) -> Option<Vec<bool>
     }
     let mut above = vec![false; schema.types().len()];
     let mut read = |expr: ExprRef| {
-        crate::join::join::columns(plan, expr, &mut |binding| {
+        crate::join::hash_join::columns(plan, expr, &mut |binding| {
             if let Some(place) = schema.position_of(binding) {
                 above[place] = true;
             }
@@ -1116,7 +1116,9 @@ fn valued(
     for conjunct in conjuncts {
         let mut inputs = Vec::new();
         let mut unknown = false;
-        crate::join::join::columns(plan, conjunct, &mut |binding| match schema.position_of(binding) {
+        crate::join::hash_join::columns(plan, conjunct, &mut |binding| match schema
+            .position_of(binding)
+        {
             Some(at) if !inputs.contains(&at) => inputs.push(at),
             Some(_) => {}
             None => unknown = true,
@@ -1255,9 +1257,9 @@ fn present_column(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<us
     else {
         return None;
     };
-    let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(left) else { return None };
+    let &ColumnExpr { binding } = plan.expr_as::<ColumnExpr>(left)?;
     let right = plan.expr_as::<CastExpr>(right).map_or(right, |cast| cast.input);
-    let Some(&ConstantExpr { value }) = plan.expr_as::<ConstantExpr>(right) else { return None };
+    let &ConstantExpr { value } = plan.expr_as::<ConstantExpr>(right)?;
     if !plan.value(value).is_null() {
         return None;
     }
@@ -1293,19 +1295,15 @@ fn one_equal(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<(usize,
 
 /// One `LIKE` of [`stored_like`], as its column, its pieces and whether it is negated.
 fn one_like(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<(usize, Sequence, bool)> {
-    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(predicate) else {
-        return None;
-    };
+    let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(predicate)?;
     let negated = match plan.string(name) {
         "~~" => false,
         "!~~" => true,
         _ => return None,
     };
     let [column, constant] = plan.expr_list(args) else { return None };
-    let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(*column) else { return None };
-    let Some(&ConstantExpr { value }) = plan.expr_as::<ConstantExpr>(*constant) else {
-        return None;
-    };
+    let &ColumnExpr { binding } = plan.expr_as::<ColumnExpr>(*column)?;
+    let &ConstantExpr { value } = plan.expr_as::<ConstantExpr>(*constant)?;
     let Value::Varchar(spelling) = plan.value(value) else { return None };
     let inner = spelling.strip_prefix('%')?.strip_suffix('%')?;
     if inner.contains('_') {
@@ -1480,13 +1478,16 @@ struct Spread {
 }
 
 /// Stored projection selected once, then shared by both physical and legacy preparation.
-struct ProjectedScan {
-    index: u32,
-    schema: Schema,
-    columns: Vec<Option<usize>>,
+pub(crate) struct ProjectedScan {
+    pub(crate) index: u32,
+    pub(crate) schema: Schema,
+    pub(crate) columns: Vec<Option<usize>>,
 }
 
-pub(crate) fn scan_columns(table: &dyn TableStorage, fields: &[Field]) -> Result<Vec<Option<usize>>> {
+pub(crate) fn scan_columns(
+    table: &dyn TableStorage,
+    fields: &[Field],
+) -> Result<Vec<Option<usize>>> {
     fields
         .iter()
         .map(|field| {
@@ -1533,28 +1534,8 @@ impl<'a> CaskScanCursor<'a> {
         )
     }
 
-    /// Open native cursor state without resolving the selected source or columns again.
-    pub(crate) fn physical(
-        plan: &Plan,
-        table: &'a dyn TableStorage,
-        index: u32,
-        columns: Vec<Option<usize>>,
-        schema: &Schema,
-        filters: Filters<'a>,
-        seams: &Settings,
-        session: &Session,
-    ) -> Result<Self> {
-        Self::with_projection(
-            plan,
-            table,
-            ProjectedScan { index, schema: schema.clone(), columns },
-            filters,
-            seams,
-            session,
-        )
-    }
-
-    fn with_projection(
+    /// Opens a scan using its bound output columns.
+    pub(crate) fn with_projection(
         plan: &Plan,
         table: &'a dyn TableStorage,
         projection: ProjectedScan,
@@ -1581,7 +1562,7 @@ impl<'a> CaskScanCursor<'a> {
         let stripes = rows.stripe_parts();
         let mut read = vec![false; columns.len()];
         if let Some(pushdown) = &pushdown {
-            crate::join::join::columns(plan, pushdown.predicate, &mut |binding| {
+            crate::join::hash_join::columns(plan, pushdown.predicate, &mut |binding| {
                 if let Some(at) = schema.position_of(binding) {
                     read[at] = true;
                 }
@@ -1670,8 +1651,7 @@ impl<'a> CaskScanCursor<'a> {
         mark: bool,
     ) -> Result<()> {
         let Some(pushed) = self.pushed.as_ref() else { return reduce(reduced, chunk) };
-        let whole =
-            pushed.probes.as_deref().is_some_and(|probes| self.rows.certain(at, probes));
+        let whole = pushed.probes.as_deref().is_some_and(|probes| self.rows.certain(at, probes));
         if whole {
             self.waved.fetch_add(1, Ordering::Relaxed);
             return reduce(reduced, chunk);
@@ -2334,7 +2314,9 @@ impl<'a> CaskScanCursor<'a> {
         let joins = own.chain(self.also.iter().map(|(sideways, paying)| (sideways, paying)));
         let mut keys = Vec::new();
         let mut tight = false;
-        let mut best_tight: Option<(f64, &Arc<Sideways<'a>>, usize, usize, &Domain, &Paying)> = None;
+        type BitmapCandidate<'v, 'a> =
+            (f64, &'v Arc<Sideways<'a>>, usize, usize, &'v Domain, &'v Paying);
+        let mut best_tight: Option<BitmapCandidate<'_, 'a>> = None;
         let multi_col_loose_filter = self.pushed.is_some()
             && self.passed.loose()
             && self
@@ -2353,9 +2335,7 @@ impl<'a> CaskScanCursor<'a> {
             let is_tight = paying.tight() || (multi_col_loose_filter && paying.under(8));
             if let Some((key, dom)) = domain {
                 keys.push(key);
-                if is_tight
-                    && let Some(stored) = self.columns.get(key).copied().flatten()
-                {
+                if is_tight && let Some(stored) = self.columns.get(key).copied().flatten() {
                     let rate = paying.passing();
                     if best_tight.as_ref().is_none_or(|(best_rate, ..)| rate < *best_rate) {
                         best_tight = Some((rate, sideways, key, stored, dom, paying));
@@ -2407,7 +2387,8 @@ impl<'a> CaskScanCursor<'a> {
                     self.deferring.saw(len, count);
                     if count == 0 {
                         if let Some(start) = start {
-                            let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            let nanos =
+                                u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                             self.order.took(false, len, nanos);
                         }
                         *out = Chunk::empty(&self.schema.types());
@@ -2432,8 +2413,7 @@ impl<'a> CaskScanCursor<'a> {
                         }
                         for (place, col) in self.columns.iter().enumerate() {
                             if col.is_none() {
-                                columns[place] =
-                                    Some(Vector::sequence(self.offsets[at], 1, len));
+                                columns[place] = Some(Vector::sequence(self.offsets[at], 1, len));
                             }
                         }
                     } else {
@@ -2443,24 +2423,14 @@ impl<'a> CaskScanCursor<'a> {
                         // at `positions` BEFORE fetching the remaining payload/filter columns.
                         let second_bitmap = {
                             let own2 = self.sideways.iter().map(|s| (s, &self.paying));
-                            let joins2 =
-                                own2.chain(self.also.iter().map(|(s, p)| (s, p)));
-                            let mut found: Option<(
-                                f64,
-                                &Arc<Sideways<'a>>,
-                                usize,
-                                usize,
-                                &Domain,
-                                &Paying,
-                            )> = None;
+                            let joins2 = own2.chain(self.also.iter().map(|(s, p)| (s, p)));
+                            let mut found: Option<BitmapCandidate<'_, 'a>> = None;
                             for (sw, pay) in joins2 {
                                 if Arc::ptr_eq(sw, best_sideways) || !pay.worth() {
                                     continue;
                                 }
-                                let own_j = self
-                                    .sideways
-                                    .as_ref()
-                                    .is_some_and(|o| Arc::ptr_eq(o, sw));
+                                let own_j =
+                                    self.sideways.as_ref().is_some_and(|o| Arc::ptr_eq(o, sw));
                                 let dom = sw
                                     .domain(self.index)
                                     .or_else(|| if own_j { None } else { sw.spare(self.index) });
@@ -2478,18 +2448,17 @@ impl<'a> CaskScanCursor<'a> {
                         };
                         let mut second_col_ready: Option<(usize, Vector)> = None;
                         if let Some((_, sw2, kp2, st2, dom2, pay2)) = second_bitmap {
-                            let has_more = self.columns.iter().enumerate().any(|(p, c)| {
-                                p != best_place && p != kp2 && c.is_some()
-                            });
+                            let has_more = self
+                                .columns
+                                .iter()
+                                .enumerate()
+                                .any(|(p, c)| p != best_place && p != kp2 && c.is_some());
                             if has_more {
                                 let k2_chunk = self.rows.read_rows(at, &[st2], &positions)?;
-                                let k2_col = k2_chunk
-                                    .into_columns()
-                                    .into_iter()
-                                    .next()
-                                    .ok_or_else(|| {
-                                        Error::internal("second key read returned no column")
-                                    })?;
+                                let k2_col =
+                                    k2_chunk.into_columns().into_iter().next().ok_or_else(
+                                        || Error::internal("second key read returned no column"),
+                                    )?;
                                 let kept2 = dom2.kept(&k2_col, positions.len(), &mut Vec::new());
                                 let count2 = kept2.count();
                                 pay2.saw(positions.len(), count2);
@@ -2582,10 +2551,8 @@ impl<'a> CaskScanCursor<'a> {
                         .into_iter()
                         .filter(|(_, paying, _, _)| {
                             done_second.is_none_or(|sw2| {
-                                let own_sw = self
-                                    .sideways
-                                    .as_ref()
-                                    .is_some_and(|o| Arc::ptr_eq(o, sw2));
+                                let own_sw =
+                                    self.sideways.as_ref().is_some_and(|o| Arc::ptr_eq(o, sw2));
                                 if own_sw {
                                     !std::ptr::eq(*paying, &self.paying)
                                 } else {
@@ -2659,14 +2626,10 @@ impl<'a> CaskScanCursor<'a> {
                             if !numbers.signed_block(&mut block) || block.len() < kept {
                                 block = (0..kept)
                                     .map(|row| {
-                                        numbers
-                                            .signed_at(row)
-                                            .and_then(|at| i64::try_from(at).ok())
+                                        numbers.signed_at(row).and_then(|at| i64::try_from(at).ok())
                                     })
                                     .collect::<Option<Vec<i64>>>()
-                                    .ok_or_else(|| {
-                                        Error::internal("a row number is not a row")
-                                    })?;
+                                    .ok_or_else(|| Error::internal("a row number is not a row"))?;
                             }
                             let positions = block[..kept]
                                 .iter()
@@ -2700,8 +2663,7 @@ impl<'a> CaskScanCursor<'a> {
                     for column in &self.columns {
                         if column.is_some() {
                             held.push(
-                                cols.next()
-                                    .ok_or_else(|| Error::internal("a column not read"))?,
+                                cols.next().ok_or_else(|| Error::internal("a column not read"))?,
                             );
                         } else {
                             held.push(Vector::sequence(self.offsets[at], 1, len));
@@ -3204,9 +3166,7 @@ impl<'a> CaskScanCursor<'a> {
     /// child with no member at all, and this is where they go.
     fn reduced_away(&self, at: usize) -> bool {
         let Some((rows, first)) = self.reduced(at) else { return false };
-        let Some(len) =
-            self.rows.chunk_len(at).ok().and_then(|len| u64::try_from(len).ok())
-        else {
+        let Some(len) = self.rows.chunk_len(at).ok().and_then(|len| u64::try_from(len).ok()) else {
             return false;
         };
         len > 0 && !rows.any_between(first, first + len - 1)
@@ -3252,8 +3212,7 @@ impl<'a> CaskScanCursor<'a> {
                     && !self.keyed_away(at)
                     && !self.lacking(at)
             });
-            stripe.rows =
-                stripe.parts.iter().map(|&at| self.rows.chunk_len(at).unwrap_or(0)).sum();
+            stripe.rows = stripe.parts.iter().map(|&at| self.rows.chunk_len(at).unwrap_or(0)).sum();
             sifted += stripe.rows;
         }
         (live, sifted)
@@ -3278,9 +3237,7 @@ impl<'a> CaskScanCursor<'a> {
                     self.rows.stripe_ruled_by(stripe, column, &|range| keys.misses(range))
                 })
             };
-            if (!probes.is_empty() && self.rows.stripe_skips(stripe, probes))
-                || keyed_away()
-            {
+            if (!probes.is_empty() && self.rows.stripe_skips(stripe, probes)) || keyed_away() {
                 live.push(Live::default());
                 continue;
             }
@@ -3584,9 +3541,9 @@ impl ScanCursor for CaskScanCursor<'_> {
             let runs = runs_of(&live, instances, |at| self.rows.chunk_len(at).unwrap_or(0));
             self.unreached(&runs);
             let (runs, order) = match self.ordered() {
-                Some((column, descending)) => best_first(runs, instances * 2, descending, |at| {
-                    self.rows.range_of(at, column)
-                }),
+                Some((column, descending)) => {
+                    best_first(runs, instances * 2, descending, |at| self.rows.range_of(at, column))
+                }
                 None => (runs, Vec::new()),
             };
             let _ = self.spread.set(Spread { handout: Handout::new(runs.len()), runs, order });
@@ -3825,11 +3782,8 @@ impl<'a> DataSourceScanCursor<'a> {
     fn ensure_prepared(&self, threads: usize, weight: usize) -> &PreparedDataSource {
         self.prepared.get_or_init(|| {
             let max_threads = if self.has_row_number { 1 } else { threads.max(1) };
-            let hints = ScanHints {
-                max_threads,
-                target_morsel_rows: 0,
-                pipeline_weight: weight.max(1),
-            };
+            let hints =
+                ScanHints { max_threads, target_morsel_rows: 0, pipeline_weight: weight.max(1) };
             match self.source.prepare(&hints) {
                 Ok(plan) => {
                     let workers = if self.has_row_number {
@@ -4253,11 +4207,11 @@ impl Series {
         function: &str,
         args: Slice,
         columns: Slice,
-        time_zone: SessionTimeZone,
+        session: &Session,
         ordinality: bool,
-        plan_errors: PlanErrors,
     ) -> Result<Self> {
-        let late = plan_errors == PlanErrors::Postgres;
+        let late = session.semantics().plan_errors() == PlanErrors::Postgres;
+        let time_zone = session.session_time_zone();
         let mut series = Self::counted(plan, index, function, args, time_zone, late)?;
         if ordinality {
             let mut fields = series.schema.fields().to_vec();
@@ -5475,7 +5429,7 @@ impl GlobalSourceState for FileScan<'_> {
 enum FileReader {
     Parquet(Box<dyn ParquetFileReader>),
     Csv(Box<dyn CsvFileReader>),
-    Json(JsonReader),
+    Json(Box<JsonReader>),
     Part(Box<dyn CsvPartReader>),
 }
 
@@ -5488,7 +5442,7 @@ impl FileReader {
         json: Option<&Arc<(scan::Options, scan::Settled)>>,
     ) -> Result<Self> {
         if let Some(json) = json {
-            return Ok(Self::Json(JsonReader::open(path, Arc::clone(json))?));
+            return Ok(Self::Json(Box::new(JsonReader::open(path, Arc::clone(json))?)));
         }
         let inspector = default_format_inspector();
         match function {
@@ -5848,24 +5802,24 @@ impl GlobalSourceState for Values {
 
 #[cfg(test)]
 mod tests {
-    use brew_physical_planner::ScanCursor;
     use brew_logical_planner as logical;
+    use brew_physical_planner::ScanCursor;
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use brew_storage_cask::CaskTable;
+    use brew_common::metrics::Counters;
     use brew_common::{Field, LogicalType, Value};
+    use brew_functions::TableFunction;
+    use brew_logical_planner::{ColumnBinding, Plan};
     use brew_pipeline::GlobalSourceState;
     use brew_pipeline::Progress;
-    use brew_functions::TableFunction;
-    use brew_common::metrics::Counters;
-    use brew_logical_planner::{ColumnBinding, Plan};
     use brew_storage::Blocked;
+    use brew_storage_cask::CaskTable;
     use brew_vector::{Chunk, Data, Vector};
 
     use super::{
-        Across, Bound, Cutoff, FileScan, Filters, Handout, Live, CaskScanCursor, OnceLock, Op,
+        Across, Bound, CaskScanCursor, Cutoff, FileScan, Filters, Handout, Live, OnceLock, Op,
         Order, Paying, Probe, Pushdown, RUN, Schema, Series, Session, Settings, Sideways,
         VECTOR_SIZE, WARMUP, best_first, cut_rows, gather_target, gathered, hash, instances_for,
         morsels_of, next_piece, parts, runs_of, worth_sifting,
@@ -6275,7 +6229,10 @@ mod tests {
 
     /// The scan as it is before the scheduler says anything, which is one thread.
     fn untold(tests: Vec<(usize, Op, Bound)>) -> FileScan<'static> {
-        let path = format!("{}/../brew-formats/testdata/parquet/mixed.parquet", env!("CARGO_MANIFEST_DIR"));
+        let path = format!(
+            "{}/../brew-formats/testdata/parquet/mixed.parquet",
+            env!("CARGO_MANIFEST_DIR")
+        );
         let path = path.replace('\\', "\\\\").replace('\'', "''");
         let text = format!(
             "TableFunction read_parquet args=['{path}'::VARCHAR] #0 [a::INTEGER, b::BIGINT]"
@@ -6398,13 +6355,9 @@ mod tests {
     /// A table of one `INTEGER` column holding `0..rows`, which puts a different range in every
     /// chunk and so makes the zone maps worth having.
     fn counted(rows: usize) -> CaskTable {
-        let mut table = CaskTable::new(
-            "memory",
-            "main",
-            "t",
-            vec![Field::new("n", LogicalType::Integer)],
-        )
-        .expect("one column");
+        let mut table =
+            CaskTable::new("memory", "main", "t", vec![Field::new("n", LogicalType::Integer)])
+                .expect("one column");
         let values: Vec<Vec<Value>> = (0..rows).map(|n| vec![Value::Integer(n as i32)]).collect();
         table.append_rows(&values).expect("integers");
         table

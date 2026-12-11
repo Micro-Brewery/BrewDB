@@ -16,8 +16,8 @@
 
 use std::path::Path;
 
-use brew_io::{Filesystem, OpenMode, RealFilesystem};
 use brew_formats::parquet::{Body, Encoding, Header, Metadata, Physical};
+use brew_io::{Filesystem, OpenMode, RealFilesystem};
 
 /// What one column's pages came to across every row group.
 #[derive(Debug, Default, Clone)]

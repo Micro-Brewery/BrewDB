@@ -2,8 +2,8 @@
 
 use crate::{Lease, Pool};
 use crate::{Pipeline, run_parallel};
-use brew_common::{Cancel, Error, Result};
 use brew_common::metrics::Driver;
+use brew_common::{Cancel, Error, Result};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 

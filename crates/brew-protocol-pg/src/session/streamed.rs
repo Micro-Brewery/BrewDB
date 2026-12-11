@@ -17,10 +17,10 @@ use std::io::{self, Write};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::row::RowEncoder;
 use brew::{Chunk, RowSink};
 use brew_common::{LogicalType, Origin};
 use brew_pgtypes::TypeError;
-use crate::row::RowEncoder;
 use brew_pgwire::{Field, OutBuf};
 
 use super::zone::{self, Zone};

@@ -11,11 +11,11 @@
 //!
 //! This is the pin's `bind_star_expression.cpp`, and the errors are its errors.
 
+use crate::plan::{ColumnExpr, ConjunctionExpr, ConjunctionOp, ExprRef};
 use brew_common::{Error, JoinColumns, LogicalType, Result, Value};
+use brew_functions::regex::Regex;
 use brew_parser::ast::{self, Ast};
 use brew_parser::{NONE, deparse};
-use crate::plan::{ColumnExpr, ConjunctionExpr, ConjunctionOp, ExprRef};
-use brew_functions::regex::Regex;
 
 use crate::bind::binder::Binder;
 use crate::bind::fold;
@@ -168,11 +168,10 @@ fn walk(
     }
     // `count(*)` and its like, where the star is the call's own business. `count(DISTINCT *)`
     // is not one, and the pin refuses it as a star that is not the root.
-    let star_call_args = node
-        .downcast_ref::<ast::FunctionExpr>()
-        .filter(|f| !f.distinct)
-        .map(|f| f.args)
-        .or_else(|| node.downcast_ref::<ast::WindowExpr>().filter(|w| !w.distinct).map(|w| w.args));
+    let star_call_args =
+        node.downcast_ref::<ast::FunctionExpr>().filter(|f| !f.distinct).map(|f| f.args).or_else(
+            || node.downcast_ref::<ast::WindowExpr>().filter(|w| !w.distinct).map(|w| w.args),
+        );
     if let Some(args) = star_call_args
         && args.len == 1
         && ast.is_expr::<ast::StarExpr>(ast.expr_list(args)[0])
@@ -201,11 +200,10 @@ pub(crate) fn has_star(ast: &Ast, expr: ast::ExprRef) -> bool {
     if node.is::<ast::StarExpr>() || node.is::<ast::ColumnsExpr>() {
         return true;
     }
-    let star_call_args = node
-        .downcast_ref::<ast::FunctionExpr>()
-        .filter(|f| !f.distinct)
-        .map(|f| f.args)
-        .or_else(|| node.downcast_ref::<ast::WindowExpr>().filter(|w| !w.distinct).map(|w| w.args));
+    let star_call_args =
+        node.downcast_ref::<ast::FunctionExpr>().filter(|f| !f.distinct).map(|f| f.args).or_else(
+            || node.downcast_ref::<ast::WindowExpr>().filter(|w| !w.distinct).map(|w| w.args),
+        );
     if let Some(args) = star_call_args
         && args.len == 1
         && ast.is_expr::<ast::StarExpr>(ast.expr_list(args)[0])
@@ -813,8 +811,7 @@ fn star_call(ast: &Ast, expr: ast::ExprRef) -> Option<Applied> {
     {
         let arguments = ast.expr_list(args);
         let written = ast.name(name).last().unwrap_or_default();
-        let mut found =
-            applied(written, arguments[0], arguments[1], arguments.len(), false, false);
+        let mut found = applied(written, arguments[0], arguments[1], arguments.len(), false, false);
         found.third = arguments.get(2).copied().unwrap_or(NONE);
         Some(found)
     } else {

@@ -95,7 +95,8 @@ impl WindowFunction for Function {
             }
             Kind::Shifted(look) => {
                 let count = arguments.get(1).map(|argument| argument.value_at(context.row));
-                let Some(count) = crate::window::value::offset(self.definition.name, count.as_ref())?
+                let Some(count) =
+                    crate::window::value::offset(self.definition.name, count.as_ref())?
                 else {
                     return Ok(Value::Null);
                 };

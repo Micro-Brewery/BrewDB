@@ -108,7 +108,10 @@ impl LogicalOperator for LimitPercent {
     fn rewrite_expressions(
         &mut self,
         plan: &mut crate::plan::Plan,
-        rewrite: &mut dyn FnMut(&mut crate::plan::Plan, crate::plan::ExprRef) -> crate::plan::ExprRef,
+        rewrite: &mut dyn FnMut(
+            &mut crate::plan::Plan,
+            crate::plan::ExprRef,
+        ) -> crate::plan::ExprRef,
     ) {
         self.percent = crate::plan::expressions::share(plan, self.percent, rewrite);
         self.offset = crate::plan::expressions::bound(plan, self.offset, rewrite);

@@ -36,10 +36,7 @@ impl<'a> Building<'a, '_> {
         Ok(segment)
     }
 
-    fn prepare_plan(
-        &mut self,
-        physical: &PhysicalPlan,
-    ) -> Result<Segment<'a>> {
+    fn prepare_plan(&mut self, physical: &PhysicalPlan) -> Result<Segment<'a>> {
         // Admit the complete graph before a cursor opens or any execution program is prepared.
         let mut consumers = vec![0_usize; physical.operators().len()];
         for operator in physical.operators() {
@@ -84,11 +81,7 @@ impl<'a> Building<'a, '_> {
         Ok(segment)
     }
 
-    fn lower_physical_node(
-        &mut self,
-        physical: &PhysicalPlan,
-        at: usize,
-    ) -> Result<Segment<'a>> {
+    fn lower_physical_node(&mut self, physical: &PhysicalPlan, at: usize) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
         let id = self.shape.operator(reference);
@@ -97,9 +90,10 @@ impl<'a> Building<'a, '_> {
         // A runtime filter reaches a scan through a filter, projection, or table function and
         // through nothing else; a join that passes a driving row through unchanged passes its
         // inherited filters into `above`.
-        let is_scan_like = operator.node.downcast_ref::<brew_physical_planner::TableScan>().is_some()
-            || operator.node.downcast_ref::<brew_physical_planner::Filter>().is_some()
-            || operator.node.downcast_ref::<brew_physical_planner::Project>().is_some();
+        let is_scan_like =
+            operator.node.downcast_ref::<brew_physical_planner::TableScan>().is_some()
+                || operator.node.downcast_ref::<brew_physical_planner::Filter>().is_some()
+                || operator.node.downcast_ref::<brew_physical_planner::Project>().is_some();
         let is_table_fn =
             operator.node.downcast_ref::<brew_physical_planner::TableFunction>().is_some();
         if !is_scan_like && !is_table_fn {
@@ -140,7 +134,8 @@ impl<'a> Building<'a, '_> {
                             "EXPLAIN (CODEGEN) requires the compiled engine",
                         ));
                     }
-                    let analyze = explain_op.postgres.map_or(explain_op.analyze, |opts| opts.analyze);
+                    let analyze =
+                        explain_op.postgres.map_or(explain_op.analyze, |opts| opts.analyze);
                     if !analyze {
                         let (source, schema) = explain::build_static_explain(
                             self.builder.plan,
@@ -261,8 +256,7 @@ impl<'a> Building<'a, '_> {
             }
 
             fn visit_table_function(&mut self, _: &brew_physical_planner::TableFunction) {
-                self.out =
-                    Some(self.builder.table_function(self.reference).map(Segment::reads));
+                self.out = Some(self.builder.table_function(self.reference).map(Segment::reads));
             }
 
             fn visit_lateral_function(&mut self, lat_op: &brew_physical_planner::LateralFunction) {
@@ -275,8 +269,7 @@ impl<'a> Building<'a, '_> {
 
             fn visit_fetch(&mut self, fetch_op: &brew_physical_planner::Fetch) {
                 self.out = Some((|| {
-                    let below =
-                        self.builder.lower_physical_node(self.physical, fetch_op.input)?;
+                    let below = self.builder.lower_physical_node(self.physical, fetch_op.input)?;
                     let counters =
                         self.builder.watch(self.reference, self.id, self.pipeline, "Fetch", None);
                     let fetch = Fetch::new(
@@ -296,8 +289,7 @@ impl<'a> Building<'a, '_> {
 
             fn visit_table_fetch(&mut self, tf_op: &brew_physical_planner::TableFetch) {
                 self.out = Some((|| {
-                    let below =
-                        self.builder.lower_physical_node(self.physical, tf_op.input)?;
+                    let below = self.builder.lower_physical_node(self.physical, tf_op.input)?;
                     let plan = self.builder.plan;
                     let counters = self.builder.watch(
                         self.reference,
@@ -327,10 +319,7 @@ impl<'a> Building<'a, '_> {
 
             fn visit_filter(&mut self, filter_op: &brew_physical_planner::Filter) {
                 if filter_op.mode != brew_physical_planner::FilterMode::Stream {
-                    self.out = Some(self.builder.lower_executable_operator(
-                        self.physical,
-                        self.at,
-                    ));
+                    self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
                     return;
                 }
                 self.out = Some((|| {
@@ -345,8 +334,11 @@ impl<'a> Building<'a, '_> {
                     if let Some(pred) = logical_predicate {
                         self.builder.pruning =
                             brew_logical_planner::optimizer::bounds::of(plan, input_logical, pred);
-                        self.builder.needles =
-                            brew_logical_planner::optimizer::bounds::needles(plan, input_logical, pred);
+                        self.builder.needles = brew_logical_planner::optimizer::bounds::needles(
+                            plan,
+                            input_logical,
+                            pred,
+                        );
                     }
                     let below = if let Some(pred) = logical_predicate
                         && let Some((agg_logical, call, minimum)) =
@@ -419,11 +411,8 @@ impl<'a> Building<'a, '_> {
             }
 
             fn visit_aggregate(&mut self, _: &brew_physical_planner::Aggregate) {
-                let top_counts = self
-                    .builder
-                    .top_counts
-                    .iter()
-                    .find_map(|&(aggregate, bound, call)| {
+                let top_counts =
+                    self.builder.top_counts.iter().find_map(|&(aggregate, bound, call)| {
                         (aggregate == self.reference).then_some((bound, call))
                     });
                 self.out = Some(self.builder.lower_physical_aggregate(
@@ -481,8 +470,7 @@ impl<'a> Building<'a, '_> {
             fn visit_limit_ties(&mut self, ties_op: &brew_physical_planner::LimitTies) {
                 self.out = Some((|| {
                     let plan = self.builder.plan;
-                    let below =
-                        self.builder.lower_physical_node(self.physical, ties_op.input)?;
+                    let below = self.builder.lower_physical_node(self.physical, ties_op.input)?;
                     let schema = below.schema.clone();
                     let exprs: Vec<ExprRef> =
                         plan.sort_key_list(ties_op.keys).iter().map(|key| key.expr).collect();
@@ -501,8 +489,7 @@ impl<'a> Building<'a, '_> {
             fn visit_limit_percent(&mut self, pct_op: &brew_physical_planner::LimitPercent) {
                 self.out = Some((|| {
                     let plan = self.builder.plan;
-                    let below =
-                        self.builder.lower_physical_node(self.physical, pct_op.input)?;
+                    let below = self.builder.lower_physical_node(self.physical, pct_op.input)?;
                     let schema = below.schema.clone();
                     let (limit, out) = LimitPercent::new(
                         portion(plan, pct_op.percent, &schema)?,
@@ -518,7 +505,11 @@ impl<'a> Building<'a, '_> {
                         None,
                     );
                     let reading = Arc::clone(&counters);
-                    self.builder.close(below, self.pipeline, Arc::new(Watched::new(limit, counters)));
+                    self.builder.close(
+                        below,
+                        self.pipeline,
+                        Arc::new(Watched::new(limit, counters)),
+                    );
                     Ok(Segment::reading(
                         Arc::new(Watched::new(out, reading)),
                         schema,
@@ -529,20 +520,19 @@ impl<'a> Building<'a, '_> {
 
             fn visit_sort(&mut self, sort_op: &brew_physical_planner::Sort) {
                 self.out = Some((|| {
-                    let below =
-                        self.builder.lower_physical_node(self.physical, sort_op.input)?;
+                    let below = self.builder.lower_physical_node(self.physical, sort_op.input)?;
                     let schema = below.schema.clone();
-                    let (sort, out) = Sort::new(
-                        self.builder.plan,
-                        &schema,
-                        sort_op.keys,
-                        self.builder.memory,
-                    )?;
+                    let (sort, out) =
+                        Sort::new(self.builder.plan, &schema, sort_op.keys, self.builder.memory)?;
                     let sort = sort.in_session(self.builder.session);
                     let counters =
                         self.builder.watch(self.reference, self.id, self.pipeline, "Sort", None);
                     let reading = Arc::clone(&counters);
-                    self.builder.close(below, self.pipeline, Arc::new(Watched::new(sort, counters)));
+                    self.builder.close(
+                        below,
+                        self.pipeline,
+                        Arc::new(Watched::new(sort, counters)),
+                    );
                     Ok(Segment::reading(
                         Arc::new(Watched::new(out, reading)),
                         schema,
@@ -565,8 +555,7 @@ impl<'a> Building<'a, '_> {
                     }
                     let cutoff = Cutoff::new();
                     self.builder.cutoff = Some(Arc::clone(&cutoff));
-                    let below =
-                        self.builder.lower_physical_node(self.physical, top_op.input)?;
+                    let below = self.builder.lower_physical_node(self.physical, top_op.input)?;
                     self.builder.cutoff = None;
                     let _ = cutoff::arm(&cutoff, plan, input_logical, top_op.keys);
                     let schema = below.schema.clone();
@@ -593,10 +582,8 @@ impl<'a> Building<'a, '_> {
 
             fn visit_distinct(&mut self, distinct_op: &brew_physical_planner::Distinct) {
                 self.out = Some((|| {
-                    let below = self.builder.lower_physical_node(
-                        self.physical,
-                        distinct_op.input,
-                    )?;
+                    let below =
+                        self.builder.lower_physical_node(self.physical, distinct_op.input)?;
                     let schema = below.schema.clone();
                     let (distinct, out) = Distinct::new(
                         self.builder.plan,
@@ -605,8 +592,13 @@ impl<'a> Building<'a, '_> {
                         self.builder.memory,
                     )?;
                     let distinct = distinct.in_session(self.builder.session);
-                    let counters =
-                        self.builder.watch(self.reference, self.id, self.pipeline, "Distinct", None);
+                    let counters = self.builder.watch(
+                        self.reference,
+                        self.id,
+                        self.pipeline,
+                        "Distinct",
+                        None,
+                    );
                     let reading = Arc::clone(&counters);
                     self.builder.close(
                         below,
@@ -622,16 +614,12 @@ impl<'a> Building<'a, '_> {
             }
 
             fn visit_link_join(&mut self, link_op: &brew_physical_planner::LinkJoin) {
-                self.out = Some(self.builder.lower_physical_link_join(
-                    self.physical,
-                    self.at,
-                    link_op,
-                ));
+                self.out =
+                    Some(self.builder.lower_physical_link_join(self.physical, self.at, link_op));
             }
 
             fn visit_join(&mut self, _: &brew_physical_planner::Join) {
-                self.out =
-                    Some(self.builder.lower_physical_join(self.physical, self.at));
+                self.out = Some(self.builder.lower_physical_join(self.physical, self.at));
             }
 
             fn visit_cross_product(&mut self, cross_op: &brew_physical_planner::CrossProduct) {
@@ -639,18 +627,14 @@ impl<'a> Building<'a, '_> {
                     let keep_id = self.builder.gathered(self.reference);
                     let right_logical = self.physical.operators()[cross_op.inputs[1]].logical;
                     let aside = self.builder.shape.pipeline(right_logical);
-                    let right = self.builder.lower_physical_node(
-                        self.physical,
-                        cross_op.inputs[1],
-                    )?;
+                    let right =
+                        self.builder.lower_physical_node(self.physical, cross_op.inputs[1])?;
                     let right_schema = right.schema.clone();
                     let (keep, kept) = Keep::new(self.builder.memory);
                     let held = self.builder.watch(self.reference, keep_id, aside, "Keep", None);
                     self.builder.close(right, aside, Arc::new(Watched::new(keep, held)));
-                    let mut left = self.builder.lower_physical_node(
-                        self.physical,
-                        cross_op.inputs[0],
-                    )?;
+                    let mut left =
+                        self.builder.lower_physical_node(self.physical, cross_op.inputs[0])?;
                     let cross = CrossProduct::new(&left.schema, &right_schema, kept);
                     let schema = cross.schema().clone();
                     let counters = self.builder.watch(
@@ -670,18 +654,14 @@ impl<'a> Building<'a, '_> {
                     let gather_id = self.builder.gathered(self.reference);
                     let right_logical = self.physical.operators()[setop_op.inputs[1]].logical;
                     let counting = self.builder.shape.pipeline(right_logical);
-                    let right = self.builder.lower_physical_node(
-                        self.physical,
-                        setop_op.inputs[1],
-                    )?;
+                    let right =
+                        self.builder.lower_physical_node(self.physical, setop_op.inputs[1])?;
                     let (gather, gathered) = Gather::new(self.builder.memory);
                     let kept =
                         self.builder.watch(self.reference, gather_id, counting, "Gather", None);
                     self.builder.close(right, counting, Arc::new(Watched::new(gather, kept)));
-                    let mut left = self.builder.lower_physical_node(
-                        self.physical,
-                        setop_op.inputs[0],
-                    )?;
+                    let mut left =
+                        self.builder.lower_physical_node(self.physical, setop_op.inputs[0])?;
                     let (setop, out) = SetOp::new(
                         &left.schema,
                         gathered,
@@ -695,7 +675,11 @@ impl<'a> Building<'a, '_> {
                         self.builder.watch(self.reference, self.id, self.pipeline, "SetOp", None);
                     let reading = Arc::clone(&counters);
                     left.after.push(counting);
-                    self.builder.close(left, self.pipeline, Arc::new(Watched::new(setop, counters)));
+                    self.builder.close(
+                        left,
+                        self.pipeline,
+                        Arc::new(Watched::new(setop, counters)),
+                    );
                     Ok(Segment::reading(
                         Arc::new(Watched::new(out, reading)),
                         schema,
@@ -712,8 +696,7 @@ impl<'a> Building<'a, '_> {
 
             fn visit_window(&mut self, win_op: &brew_physical_planner::Window) {
                 self.out = Some((|| {
-                    let below =
-                        self.builder.lower_physical_node(self.physical, win_op.input)?;
+                    let below = self.builder.lower_physical_node(self.physical, win_op.input)?;
                     let written = Written {
                         index: win_op.index,
                         partition: win_op.partition,
@@ -733,7 +716,11 @@ impl<'a> Building<'a, '_> {
                     let counters =
                         self.builder.watch(self.reference, self.id, self.pipeline, "Window", None);
                     let reading = Arc::clone(&counters);
-                    self.builder.close(below, self.pipeline, Arc::new(Watched::new(window, counters)));
+                    self.builder.close(
+                        below,
+                        self.pipeline,
+                        Arc::new(Watched::new(window, counters)),
+                    );
                     Ok(Segment::reading(
                         Arc::new(Watched::new(out, reading)),
                         schema,
@@ -744,10 +731,7 @@ impl<'a> Building<'a, '_> {
 
             fn visit_materialized_cte(&mut self, mat_op: &brew_physical_planner::MaterializedCte) {
                 self.out = Some((|| {
-                    let held = self.builder.lower_physical_node(
-                        self.physical,
-                        mat_op.inputs[0],
-                    )?;
+                    let held = self.builder.lower_physical_node(self.physical, mat_op.inputs[0])?;
                     let (keep, chunks) = Keep::new(self.builder.memory);
                     let counters = self.builder.watch(
                         self.reference,
@@ -762,21 +746,15 @@ impl<'a> Building<'a, '_> {
                         chunks,
                         filling: Some(self.pipeline),
                     });
-                    let segment = self.builder.lower_physical_node(
-                        self.physical,
-                        mat_op.inputs[1],
-                    );
+                    let segment = self.builder.lower_physical_node(self.physical, mat_op.inputs[1]);
                     self.builder.held.pop();
                     segment
                 })());
             }
 
             fn visit_recursive_cte(&mut self, rec_op: &brew_physical_planner::RecursiveCte) {
-                self.out = Some(self.builder.lower_physical_recursive_cte(
-                    self.physical,
-                    self.at,
-                    rec_op,
-                ));
+                self.out =
+                    Some(self.builder.lower_physical_recursive_cte(self.physical, self.at, rec_op));
             }
 
             fn visit_consistent(&mut self, cons_op: &brew_physical_planner::Consistent) {
@@ -811,24 +789,15 @@ impl<'a> Building<'a, '_> {
             }
 
             fn visit_table_scan(&mut self, _: &brew_physical_planner::TableScan) {
-                self.out = Some(self.builder.lower_executable_operator(
-                    self.physical,
-                    self.at,
-                ));
+                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
             fn visit_project(&mut self, _: &brew_physical_planner::Project) {
-                self.out = Some(self.builder.lower_executable_operator(
-                    self.physical,
-                    self.at,
-                ));
+                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
             fn visit_extension(&mut self, _: &dyn PhysicalOperator) {
-                self.out = Some(self.builder.lower_executable_operator(
-                    self.physical,
-                    self.at,
-                ));
+                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
         }
 
@@ -881,8 +850,7 @@ impl<'a> Building<'a, '_> {
             session: self.session,
             marking: self.marking == Some(reference),
         };
-        let role = match table_scan::try_prepare(self, operator, counters.clone())?
-        {
+        let role = match table_scan::try_prepare(self, operator, counters.clone())? {
             Some(state) => state,
             None => operator.node.clone().create_state(&context)?,
         };
@@ -990,8 +958,13 @@ impl<'a> Building<'a, '_> {
         let plan = self.plan;
         let child_logical = physical.operators()[link_op.inputs[0]].logical;
         let parent_logical = physical.operators()[link_op.inputs[1]].logical;
-        let found =
-            self.linked(reference, child_logical, parent_logical, link_op.conditions, link_op.keyed)?;
+        let found = self.linked(
+            reference,
+            child_logical,
+            parent_logical,
+            link_op.conditions,
+            link_op.keyed,
+        )?;
         let below = self.lower_physical_node(physical, link_op.inputs[0])?;
         let child_types = below.schema.types();
         let parent_types = found.parent_schema.types();
@@ -1025,11 +998,7 @@ impl<'a> Building<'a, '_> {
         Ok(below.then(Arc::new(Watched::new(operator, counters)), schema))
     }
 
-    fn lower_physical_join(
-        &mut self,
-        physical: &PhysicalPlan,
-        at: usize,
-    ) -> Result<Segment<'a>> {
+    fn lower_physical_join(&mut self, physical: &PhysicalPlan, at: usize) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
         let Some(join_op) = operator.node.downcast_ref::<brew_physical_planner::Join>() else {
@@ -1058,8 +1027,7 @@ impl<'a> Building<'a, '_> {
                     walk(plan, self.catalog, inner_join.kind, inner_right, inner_join.conditions)
                     && first.fuses_with(plan, &found)
                 {
-                    let below =
-                        self.lower_physical_node(physical, inner_join.inputs[0])?;
+                    let below = self.lower_physical_node(physical, inner_join.inputs[0])?;
                     let operator =
                         Siblings::new(plan, first, &below.schema, self.seams, self.cancel.clone())?
                             .also(plan, found, &below.schema)?
@@ -1080,7 +1048,8 @@ impl<'a> Building<'a, '_> {
 
         let marker = mark_binding(plan, right_logical, kind);
         let swapped = build == BuildSide::Left;
-        let (held_idx, driving_idx) = if swapped { (left_idx, right_idx) } else { (right_idx, left_idx) };
+        let (held_idx, driving_idx) =
+            if swapped { (left_idx, right_idx) } else { (right_idx, left_idx) };
         let (held_logical, driving_logical) =
             if swapped { (left_logical, right_logical) } else { (right_logical, left_logical) };
         let marking = swapped && matches!(kind, JoinKind::Semi | JoinKind::Anti);
@@ -1499,8 +1468,8 @@ impl<'a> Building<'a, '_> {
                 let input = tree.leaves[extreme.leaf as usize].input;
                 let lost = || Error::internal("a consistent node fetches from no table");
                 let binding = relation_column(plan, input, extreme.column).ok_or_else(lost)?;
-                let (table, _) = scanned(plan, self.catalog, input, binding.table)?
-                    .ok_or_else(lost)?;
+                let (table, _) =
+                    scanned(plan, self.catalog, input, binding.table)?.ok_or_else(lost)?;
                 let column = table.column_index(plan.string(name)).ok_or_else(|| {
                     Error::internal("a consistent node fetches a column its table lacks")
                 })?;
@@ -1706,15 +1675,16 @@ mod tests {
             (format!("Project #1 [#0.0::INTEGER AS x]\n  {scan}"), 2),
             (format!("Join INNER on=[]\n  {scan}\n  Get memory.main.t AS t #1 [x::INTEGER]"), 4),
             (
-                format!("Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  {scan}"),
+                format!(
+                    "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  {scan}"
+                ),
                 2,
             ),
+            (format!("SetOp UNION ALL #2\n  {scan}\n  Get memory.main.t AS t #1 [x::INTEGER]"), 4),
             (
-                format!("SetOp UNION ALL #2\n  {scan}\n  Get memory.main.t AS t #1 [x::INTEGER]"),
-                4,
-            ),
-            (
-                format!("MaterializedCte c @0 [x::INTEGER]\n  {scan}\n  CteScan c @0 #2 [x::INTEGER]"),
+                format!(
+                    "MaterializedCte c @0 [x::INTEGER]\n  {scan}\n  CteScan c @0 #2 [x::INTEGER]"
+                ),
                 2,
             ),
         ];
@@ -1726,12 +1696,14 @@ mod tests {
             let query = build(&plan, &resolver).expect("execution preparation");
             let actual = PREPARED_PLANS.with_borrow_mut(std::mem::take);
             assert_eq!(actual, expected, "execution must consume physical planning: {text}");
-            let chunks = query
-                .collect(&Cancel::new(), &brew_pipeline::Pool::default())
-                .expect("execution");
+            let chunks =
+                query.collect(&Cancel::new(), &brew_pipeline::Pool::default()).expect("execution");
             assert_eq!(chunks.iter().map(|chunk| chunk.len()).sum::<usize>(), expected_rows);
             let explained = explain(&plan, &resolver).expect("explain");
-            assert!(!explained.contains("Legacy"), "unexpected Legacy line in explain:\n{explained}");
+            assert!(
+                !explained.contains("Legacy"),
+                "unexpected Legacy line in explain:\n{explained}"
+            );
         }
     }
 
@@ -1994,8 +1966,8 @@ mod tests {
             .append_rows(&[vec![Value::Integer(7)], vec![Value::Integer(9)]])
             .expect("rows");
         let resolver = TestCatalog(&catalog);
-        let physical = brew_physical_planner::plan_physical(&plan, plan.root())
-            .expect("physical plan");
+        let physical =
+            brew_physical_planner::plan_physical(&plan, plan.root()).expect("physical plan");
         assert_eq!(physical.operators().len(), 3);
         assert_eq!(
             physical.operators()[2].node.execution_capabilities().expect("filter role"),
@@ -2003,8 +1975,7 @@ mod tests {
         );
         for concurrent in [false, true] {
             assert_eq!(
-                run_reused_plan(&plan, &resolver, &physical, concurrent)
-                    .expect("execution"),
+                run_reused_plan(&plan, &resolver, &physical, concurrent).expect("execution"),
                 vec![vec![Value::Integer(10)], vec![Value::Integer(10)]]
             );
         }

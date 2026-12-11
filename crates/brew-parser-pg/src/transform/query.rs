@@ -3,9 +3,9 @@
 use brew_common::{Error, Span, SqlState};
 use brew_parser::NONE;
 use brew_parser::ast::{
-    Closed, Cte, Cycle, Defined, Distinct, FunctionExpr, JoinKind, JoinNames, Nulls, Order, OrderItem,
-    Quantifier, Query, QueryBody, QueryRef, Search, Select, SetOp, Slice, Source, SourceRef,
-    Statement, Target, WindowBound, WindowExclude, WindowRef, WindowSpec, WindowUnit,
+    Closed, Cte, Cycle, Defined, Distinct, FunctionExpr, JoinKind, JoinNames, Nulls, Order,
+    OrderItem, Quantifier, Query, QueryBody, QueryRef, Search, Select, SetOp, Slice, Source,
+    SourceRef, Statement, Target, WindowBound, WindowExclude, WindowRef, WindowSpec, WindowUnit,
 };
 
 use super::depend::ordered;

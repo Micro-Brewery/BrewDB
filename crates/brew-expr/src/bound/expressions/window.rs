@@ -6,7 +6,9 @@ use std::hash::{Hash, Hasher};
 use brew_common::{Error, LogicalType, Result};
 
 use super::super::expression::{hash_child, same_expr_lists, validate_backwards};
-use super::super::{BoundExprVisitor, ExprAccess, ExprArena, ExprRef, Expression, Slice, SortKey, StrRef};
+use super::super::{
+    BoundExprVisitor, ExprAccess, ExprArena, ExprRef, Expression, Slice, SortKey, StrRef,
+};
 
 /// Window function call evaluated by its enclosing relational window operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

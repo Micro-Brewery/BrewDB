@@ -22,7 +22,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use brew_common::{LogicalType, Value};
 use brew_logical_planner::SortKey;
 
-use crate::sort::sort::Arrival;
+use crate::sort::ordering::Arrival;
 
 /// How many rows a sort needs before the pin sorts them with a radix sort, `QSORT_THRESHOLD`.
 pub(crate) const RADIX: usize = 40;

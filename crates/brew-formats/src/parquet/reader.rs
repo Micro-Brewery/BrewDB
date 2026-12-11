@@ -76,8 +76,8 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use brew_common::stage::{Stage, Timing};
 use brew_common::{Error, Field, LogicalType, Result, Value};
-use brew_vector::compress::Codec;
 use brew_io::File;
+use brew_vector::compress::Codec;
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
 use crate::parquet::assemble::{Part, assemble};
@@ -1401,7 +1401,10 @@ impl Cursor {
     /// The probe is bounded because a Thrift header has no length in front of it. Two hundred and
     /// fifty six bytes covers every header any writer emits, and the doubling is there for the one
     /// that does not.
-    fn peek(&self, file: &dyn File) -> Result<(Vec<u8>, crate::parquet::page::Header, usize, usize)> {
+    fn peek(
+        &self,
+        file: &dyn File,
+    ) -> Result<(Vec<u8>, crate::parquet::page::Header, usize, usize)> {
         let remaining = self.len.saturating_sub(self.at);
         if remaining == 0 {
             return Err(Error::io(format!(

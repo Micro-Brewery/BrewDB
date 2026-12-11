@@ -58,9 +58,9 @@
 //! assumed, because the first plan with a shared subtree in it would otherwise get a wrong answer
 //! rather than a worse one.
 
-use brew_common::Result;
 use crate::plan as logical;
 use crate::plan::{Bound, NodeRef, Plan};
+use brew_common::Result;
 
 use crate::optimizer::pass::{Context, Pass, top_down};
 use crate::optimizer::walk;

@@ -121,7 +121,9 @@ fn evaluate(
                 return;
             }
             self.out = match evaluate(self.plan, node.input, self.semantics, self.lambdas) {
-                Ok(Some(inner)) => self.semantics.cast(&inner, from, target, node.try_cast).map(Some),
+                Ok(Some(inner)) => {
+                    self.semantics.cast(&inner, from, target, node.try_cast).map(Some)
+                }
                 Ok(None) => Ok(None),
                 Err(err) => Err(err),
             };
@@ -151,13 +153,7 @@ fn evaluate(
         }
 
         fn visit_function(&mut self, node: &FunctionExpr) {
-            self.out = eval_function(
-                self.plan,
-                self.expr,
-                node,
-                self.semantics,
-                self.lambdas,
-            );
+            self.out = eval_function(self.plan, self.expr, node, self.semantics, self.lambdas);
         }
 
         fn visit_aggregate(&mut self, _: &crate::AggregateExpr) {}
@@ -172,9 +168,8 @@ fn evaluate(
         fn visit_lambda_param(&mut self, node: &LambdaParamExpr) {
             let found =
                 self.lambdas.frames.iter().rev().find(|(table, _)| *table == node.binding.table);
-            self.out = Ok(found
-                .and_then(|(_, values)| values.get(node.binding.column as usize))
-                .cloned());
+            self.out =
+                Ok(found.and_then(|(_, values)| values.get(node.binding.column as usize)).cloned());
         }
 
         fn visit_extension(&mut self, _: &dyn crate::Expression) {}

@@ -6,16 +6,16 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::ops::Range as StdRange;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use brew_common::bounds::{Bound, Frequencies, Zones};
 use brew_common::{Clustering, ColumnFacts, Error, Field, Provenance, Result, Stat, Value};
+use brew_io::vfs::Location;
 use brew_storage::datasource::{
     ColumnStatistics, DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints,
     ScanRequest, SourceStatus, TableStatistics,
 };
-use brew_io::vfs::Location;
 use brew_storage::engine::{
     AttachedStorage, ExactAggregate, ExactAggregateOp, RowLookup, StorageEngine, StorageOptions,
     TableStorage, TableWriter, TxnContext,
@@ -191,12 +191,18 @@ impl RowLookup for CaskRowLookup {
                 }
             }
             let chunk = self.reader.read_rows(part, columns, &unique_positions, false)?;
-            for &(pos, out_idx) in &requests {
-                let row_in_chunk = unique_positions
-                    .binary_search(&pos)
-                    .map_err(|_| Error::internal("missing row position in fetched chunk"))?;
-                for col in 0..columns.len() {
-                    col_values[col][out_idx] = chunk.value_at(row_in_chunk, col);
+            let indices = requests
+                .iter()
+                .map(|&(pos, _)| {
+                    unique_positions
+                        .binary_search(&pos)
+                        .map_err(|_| Error::internal("missing row position in fetched chunk"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for (column, output) in chunk.columns().iter().zip(&mut col_values) {
+                let picked = column.try_values_visited(&indices)?;
+                for ((_, at), value) in requests.iter().zip(picked) {
+                    output[*at] = value;
                 }
             }
         }
@@ -399,7 +405,9 @@ impl TableWriter for CaskTableWriter {
     }
 
     fn update_rows(&mut self, _row_ids: &[u64], _chunk: &Chunk) -> Result<u64> {
-        Err(Error::not_implemented("in-place row-id update via CaskTableWriter is not yet implemented"))
+        Err(Error::not_implemented(
+            "in-place row-id update via CaskTableWriter is not yet implemented",
+        ))
     }
 
     fn finish(self: Box<Self>) -> Result<()> {
@@ -498,7 +506,9 @@ impl TableStorage for CaskTableStorage {
 
     fn create_writer(&self, txn: &TxnContext) -> Result<Box<dyn TableWriter>> {
         if txn.read_only {
-            return Err(Error::invalid_input("cannot create table writer in a read-only transaction"));
+            return Err(Error::invalid_input(
+                "cannot create table writer in a read-only transaction",
+            ));
         }
         let path = self.reader.path().ok_or_else(|| {
             Error::invalid_input("native table has no backing file path for incremental writes")
@@ -1043,10 +1053,8 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("sample.brew");
 
-        let fields = vec![
-            Field::new("id", LogicalType::BigInt),
-            Field::new("name", LogicalType::Varchar),
-        ];
+        let fields =
+            vec![Field::new("id", LogicalType::BigInt), Field::new("name", LogicalType::Varchar)];
         let chunk = Chunk::new(vec![
             Vector::from_values(
                 LogicalType::BigInt,
@@ -1074,10 +1082,7 @@ mod tests {
         let storage = CaskTableStorage::new(reader);
 
         assert_eq!(storage.backend_name(), "native");
-        assert_eq!(
-            storage.statistics().row_count(),
-            Some(Stat::exact(3, Provenance::RowCount))
-        );
+        assert_eq!(storage.statistics().row_count(), Some(Stat::exact(3, Provenance::RowCount)));
 
         let exact = storage.exact_aggregate().expect("exact aggregate");
         assert_eq!(exact.evaluate(ExactAggregateOp::CountStar), Some(Value::BigInt(3)));
@@ -1092,7 +1097,10 @@ mod tests {
 
         let txn = TxnContext::read_only(TxnId(1), 1);
         let source = storage
-            .create_scan(&txn, &ScanRequest { columns: vec![0], limit: Some(2), ..Default::default() })
+            .create_scan(
+                &txn,
+                &ScanRequest { columns: vec![0], limit: Some(2), ..Default::default() },
+            )
             .expect("scan");
         let plan = source.prepare(&ScanHints::default()).expect("prepare");
         assert_eq!(plan.estimated_rows, Some(3));

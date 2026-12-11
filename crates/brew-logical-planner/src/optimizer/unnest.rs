@@ -9,13 +9,13 @@
 use crate::plan as logical;
 use std::collections::HashMap;
 
-use brew_common::{Error, LogicalType, Result, Value};
 use crate::plan::{
     AggregateExpr, Bound, BoundExprVisitor, BuildSide, CaseExpr, CastExpr, ColumnBinding,
     ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef,
     Expression, FunctionExpr, InputExpr, JoinKind, LambdaExpr, LambdaParamExpr, NodeRef, Plan,
     WindowExpr,
 };
+use brew_common::{Error, LogicalType, Result, Value};
 
 use crate::optimizer::domain;
 use crate::optimizer::tables::produced;
@@ -941,7 +941,8 @@ fn with_presence(plan: &mut Plan, call: ExprRef, presence: ExprRef) -> ExprRef {
     };
     let span = plan.expr_span(call);
     let null = plan.add_value(Value::Null);
-    let null = plan.add_expression_at(ConstantExpr::new(null), plan.expr_type(presence).clone(), span);
+    let null =
+        plan.add_expression_at(ConstantExpr::new(null), plan.expr_type(presence).clone(), span);
     let present = plan.add_expression_at(
         CompareExpr { op: CompareOp::DistinctFrom, left: presence, right: null },
         LogicalType::Boolean,
@@ -1386,11 +1387,19 @@ fn reads(plan: &Plan, expr: ExprRef, tables: &crate::optimizer::tables::TableSet
 /// The general rule in [`crate::optimizer::domain`] collects every outer column the whole subtree reads and
 /// pushes a domain down to where each one is read, so the answer is to stand aside and let it take
 /// the query. That is #999.
-fn relation_correlated(plan: &Plan, input: NodeRef, outer: &crate::optimizer::tables::TableSet) -> bool {
+fn relation_correlated(
+    plan: &Plan,
+    input: NodeRef,
+    outer: &crate::optimizer::tables::TableSet,
+) -> bool {
     domain::correlated(plan, input, outer)
 }
 
-fn independent_leaf(plan: &Plan, input: NodeRef, outer: &crate::optimizer::tables::TableSet) -> bool {
+fn independent_leaf(
+    plan: &Plan,
+    input: NodeRef,
+    outer: &crate::optimizer::tables::TableSet,
+) -> bool {
     {
         let matched_relation = plan.node(input);
 

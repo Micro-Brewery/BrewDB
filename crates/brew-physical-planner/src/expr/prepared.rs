@@ -51,11 +51,11 @@ use brew_vector::{Assembly, Chunk, Selection, Vector};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::Schema;
 use super::fused::Fused;
 use super::lambda::{Lambda, lambda_call};
 use super::ordering::Ordering;
 use super::written::written;
+use crate::Schema;
 
 /// The scheduler's half of the expression contract, imposed now rather than at layer eight.
 ///
@@ -1278,12 +1278,14 @@ impl Prepared {
                         match &self.steps[index] {
                             Step::Registered { function, written, .. } => function
                                 .evaluate_written(&narrowed, live.len(), Some(&|| written.clone())),
-                            Step::Function { recipe, written, .. } => brew_functions::kernels::call_prepared(
-                                recipe,
-                                &narrowed,
-                                &self.types[index],
-                                Some(&|| written.clone()),
-                            ),
+                            Step::Function { recipe, written, .. } => {
+                                brew_functions::kernels::call_prepared(
+                                    recipe,
+                                    &narrowed,
+                                    &self.types[index],
+                                    Some(&|| written.clone()),
+                                )
+                            }
                             _ => Err(Error::internal("a narrowed LIKE lost its function")),
                         }
                     })
@@ -1363,16 +1365,26 @@ impl Prepared {
                 })?)
             }
             // The calls with no argument to take a row count from, so they are given the chunk's.
-            Step::Function { recipe, len: 0, .. } if brew_functions::kernels::needs_rows(recipe.name()) => {
+            Step::Function { recipe, len: 0, .. }
+                if brew_functions::kernels::needs_rows(recipe.name()) =>
+            {
                 Some(brew_functions::kernels::call_rows(recipe.name(), ty, chunk.len())?)
             }
             Step::Function { recipe, written, start, len } => {
                 Some(self.with_operands(*start, *len, chunk, slots, |args| {
-                    match brew_functions::kernels::call_in_time_zone(recipe.name(), args, ty, self.time_zone) {
+                    match brew_functions::kernels::call_in_time_zone(
+                        recipe.name(),
+                        args,
+                        ty,
+                        self.time_zone,
+                    ) {
                         Some(answer) => answer,
-                        None => {
-                            brew_functions::kernels::call_prepared(recipe, args, ty, Some(&|| written.clone()))
-                        }
+                        None => brew_functions::kernels::call_prepared(
+                            recipe,
+                            args,
+                            ty,
+                            Some(&|| written.clone()),
+                        ),
                     }
                 })?)
             }
@@ -1751,7 +1763,9 @@ impl Prepared {
                             .expr_as::<ConstantExpr>(column)
                             .and_then(|c| self.plan.value(c.value).as_str().map(str::to_owned));
                         let Some(column) = column else {
-                            return Err(Error::internal("a generated column named by an expression"));
+                            return Err(Error::internal(
+                                "a generated column named by an expression",
+                            ));
                         };
                         return Ok(Step::Generated {
                             inner: Box::new(Prepared::one(self.plan, only, self.schema)?),
@@ -1849,8 +1863,7 @@ impl Prepared {
                 ))));
             }
         }
-        let mut visitor =
-            StepBuilder { prepared: self, plan, expr, schema, ty: &ty, result: None };
+        let mut visitor = StepBuilder { prepared: self, plan, expr, schema, ty: &ty, result: None };
         plan.expression(expr).accept(&mut visitor);
         let step = visitor.result.expect("visitor produced a prepared step")?;
         Ok(self.place(plan, expr, step, ty))
@@ -2000,9 +2013,7 @@ impl Prepared {
 /// It runs as one call, [`brew_functions::kernels`]'s `__brew_stamp_seconds`, rather than as a cast to a
 /// double, an interval per row and a shift by it.
 fn stamped_seconds(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(ExprRef, ExprRef)> {
-    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(expr) else {
-        return None;
-    };
+    let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(expr)?;
     if plan.string(name) != "+" || plan.expr_type(expr) != &LogicalType::Timestamp {
         return None;
     }
@@ -2012,9 +2023,7 @@ fn stamped_seconds(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(
     if plan.expr_type(stamp) != &LogicalType::Timestamp {
         return None;
     }
-    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(interval) else {
-        return None;
-    };
+    let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(interval)?;
     let &[cast] = plan.expr_list(args) else { return None };
     let Some(&CastExpr { input, try_cast: false }) = plan.expr_as::<CastExpr>(cast) else {
         return None;
@@ -2048,9 +2057,7 @@ fn widened(
     plan: &impl brew_expr::ExprAccess,
     expr: ExprRef,
 ) -> Option<(&'static str, ExprRef, ExprRef)> {
-    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(expr) else {
-        return None;
-    };
+    let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(expr)?;
     let call = match plan.string(name) {
         "+" => "__brew_widened_add",
         "-" => "__brew_widened_subtract",
@@ -2077,9 +2084,7 @@ fn widened(
 
 /// The text and the character count of `substring(text, 1, count)`, when that is what `expr` is.
 fn leading(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(ExprRef, usize)> {
-    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(expr) else {
-        return None;
-    };
+    let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(expr)?;
     let &[text, start, count] = plan.expr_list(args) else { return None };
     if !matches!(plan.string(name), "substring" | "substr")
         || plan.expr_type(text) != &LogicalType::Varchar

@@ -23,13 +23,13 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::row::RowEncoder;
 use brew::{Chunk, Description, Prepared, QueryResult, Transaction};
 use brew_common::{Fields, LogicalType, Origin, Value};
 use brew_pgtypes::{
     DateTimeInput, InputSettings, Oid, SessionZones, TypeError, UNIX_TO_POSTGRES_USECS,
     ZoneAbbrevs, logical_type, param_value, pg_type,
 };
-use crate::row::RowEncoder;
 use brew_pgwire::{Bind, CommandTag, Level, OutBuf, Portals, ProtocolError, Statements, Target};
 
 use super::copy::{self, Copy};

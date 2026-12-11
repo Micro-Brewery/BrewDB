@@ -230,7 +230,9 @@ impl PhysicalOperator for RecursiveCte {
         let _ = context.input(self.inputs[0])?;
         let _ = context.input(self.inputs[1])?;
         if self.output.width() != self.columns.len as usize {
-            return Err(Error::internal("physical RecursiveCte schema width disagrees with columns"));
+            return Err(Error::internal(
+                "physical RecursiveCte schema width disagrees with columns",
+            ));
         }
         Ok(())
     }

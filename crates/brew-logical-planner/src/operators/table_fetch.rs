@@ -100,18 +100,16 @@ impl LogicalOperator for TableFetch {
     ) {
         self.row = rewrite(plan, self.row);
     }
-    fn output_columns(&self, plan: &crate::plan::Plan) -> Vec<(crate::plan::ColumnBinding, LogicalType)> {
+    fn output_columns(
+        &self,
+        plan: &crate::plan::Plan,
+    ) -> Vec<(crate::plan::ColumnBinding, LogicalType)> {
         let TableFetch { input, index, columns, keep_input, .. } = *self;
 
         let mut out = if keep_input { plan.node(input).output_columns(plan) } else { Vec::new() };
-        out.extend(
-            plan.field_list(columns)
-                .iter()
-                .enumerate()
-                .map(|(position, field)| {
-                    (crate::plan::schema::binding(index, position), field.ty.clone())
-                }),
-        );
+        out.extend(plan.field_list(columns).iter().enumerate().map(|(position, field)| {
+            (crate::plan::schema::binding(index, position), field.ty.clone())
+        }));
         out
     }
 }

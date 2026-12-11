@@ -17,9 +17,11 @@
 //! input's columns up unchanged. Anything else is left as a key, which at worst is a sort that did
 //! not need to run.
 
-use brew_common::Result;
 use crate::plan as logical;
-use crate::plan::{CastExpr, ColumnBinding, ColumnExpr, ConstantExpr, ExprRef, NodeRef, Plan, SortKey};
+use crate::plan::{
+    CastExpr, ColumnBinding, ColumnExpr, ConstantExpr, ExprRef, NodeRef, Plan, SortKey,
+};
+use brew_common::Result;
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::walk;

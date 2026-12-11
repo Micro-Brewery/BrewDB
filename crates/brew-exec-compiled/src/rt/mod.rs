@@ -13,9 +13,10 @@ pub mod join;
 pub mod like;
 mod mem;
 pub mod native;
-mod rt;
+#[path = "rt.rs"]
+mod runtime;
 pub mod table;
 pub mod text;
 
 pub use ablate::Ablate;
-pub use rt::{Kernel, Maker, RUNTIME_ERROR, Rt, hash};
+pub use runtime::{Kernel, Maker, RUNTIME_ERROR, Rt, hash};

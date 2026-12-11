@@ -79,8 +79,12 @@ impl ScalarFunction for PgFunction {
             return Vector::from_values(self.returns.clone(), &[]);
         }
         if crate::scalar::pgdatetime::ZONED.contains(&self.source)
-            && let Some(answer) =
-                crate::scalar::zoned::call_in_time_zone(self.name.as_ref(), args, &self.returns, self.zone)
+            && let Some(answer) = crate::scalar::zoned::call_in_time_zone(
+                self.name.as_ref(),
+                args,
+                &self.returns,
+                self.zone,
+            )
         {
             return answer;
         }

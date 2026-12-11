@@ -64,13 +64,13 @@
 //! over types where equal values are the same value, which leaves out floating point, where `0.0`
 //! and `-0.0` are equal and different, and strings, which a collation may compare loosely.
 
-use brew_common::rules::Rule;
-use brew_common::{LogicalType, Result};
 use crate::plan as logical;
 use crate::plan::{
     AggregateExpr, BuildSide, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr,
     ConjunctionOp, ExprRef, JoinKind, NodeRef, Plan, Slice,
 };
+use brew_common::rules::Rule;
+use brew_common::{LogicalType, Result};
 
 use crate::optimizer::estimate::Facts;
 use crate::optimizer::link::Linked;
@@ -599,7 +599,12 @@ mod tests {
     }
 
     fn orders() -> Vec<crate::optimizer::link::Linked> {
-        vec![crate::optimizer::link::Linked::built("lineitem", "l_orderkey", "orders", "o_orderkey")]
+        vec![crate::optimizer::link::Linked::built(
+            "lineitem",
+            "l_orderkey",
+            "orders",
+            "o_orderkey",
+        )]
     }
 
     #[test]

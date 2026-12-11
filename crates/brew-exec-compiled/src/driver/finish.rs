@@ -8,15 +8,15 @@
 
 use std::cmp::{Ordering, Reverse};
 
-use brew_common::{Error, LogicalType, PhysicalType, Result, Value};
-use brew_functions::common::compare::order;
-use brew_physical_planner::{ScanDriver, TableReference};
 use crate::codegen::{AccOp, Grouping, qir_type};
 use crate::ir::eval::pow10;
 use crate::plan::{Column, Key, Kind};
 use crate::rt::join::JoinLayout;
 use crate::rt::table::{Distinct, GroupTable};
 use crate::rt::{Rt, text};
+use brew_common::{Error, LogicalType, PhysicalType, Result, Value};
+use brew_functions::common::compare::order;
+use brew_physical_planner::{ScanDriver, TableReference};
 use brew_vector::{Buffer, Chunk, Data, Selection, StringColumn, VECTOR_SIZE, Validity, Vector};
 
 /// One value as compiled code wrote it, zero padded to sixteen bytes, or `None` for a null.

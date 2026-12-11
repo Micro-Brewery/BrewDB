@@ -12,10 +12,10 @@
 //! live in the `brew` crate, which is where a query is a string.
 
 use brew_catalog::QualifiedName;
-use brew_common::{Cancel, Field, LogicalType, Memory, Value};
-use brew_pipeline::Pool;
-use brew_logical_planner::Plan;
 use brew_common::seam::Settings;
+use brew_common::{Cancel, Field, LogicalType, Memory, Value};
+use brew_logical_planner::Plan;
+use brew_pipeline::Pool;
 use brew_vector::VECTOR_SIZE;
 
 use crate::build::{TestCatalog, TestStore};
@@ -736,8 +736,9 @@ fn a_group_is_charged_for_the_room_it_takes_and_not_only_for_what_it_holds() {
          Get memory.main.wide AS wide #0 [x::INTEGER]\n",
     )
     .expect("a well formed plan");
-    let query = build_with(&plan, &TestCatalog(&catalog), &Cancel::new(), &memory, &Settings::new())
-        .expect("the query builds");
+    let query =
+        build_with(&plan, &TestCatalog(&catalog), &Cancel::new(), &memory, &Settings::new())
+            .expect("the query builds");
     let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("the aggregate runs");
     let seen: usize = chunks.iter().map(brew_vector::Chunk::len).sum();
     assert_eq!(seen, GROUPS as usize, "one group per distinct value");
@@ -770,8 +771,9 @@ fn a_budget_too_small_for_the_rows_stops_the_operator_that_buffers_them() {
     let plan = Plan::parse(&format!("Sort [#0.0::INTEGER ASC NULLS LAST]\n  {SCAN}"))
         .expect("a well formed plan");
     let memory = Memory::with_limit(1);
-    let query = build_with(&plan, &TestCatalog(&catalog), &Cancel::new(), &memory, &Settings::new())
-        .expect("the query builds, because nothing is held yet");
+    let query =
+        build_with(&plan, &TestCatalog(&catalog), &Cancel::new(), &memory, &Settings::new())
+            .expect("the query builds, because nothing is held yet");
     let error =
         query.run(&Cancel::new(), &Pool::default()).expect_err("one byte is not enough for a row");
     assert_eq!(error.code().duckdb_name(), "Out of Memory Error");
@@ -892,8 +894,9 @@ fn a_budget_too_small_for_one_group_says_so_rather_than_running_forever() {
     )
     .expect("a well formed plan");
     let memory = Memory::with_limit(1);
-    let query = build_with(&plan, &TestCatalog(&catalog), &Cancel::new(), &memory, &Settings::new())
-        .expect("the query builds, because nothing is held yet");
+    let query =
+        build_with(&plan, &TestCatalog(&catalog), &Cancel::new(), &memory, &Settings::new())
+            .expect("the query builds, because nothing is held yet");
     let error = query
         .run(&Cancel::new(), &Pool::default())
         .expect_err("one byte is not enough for a group");
@@ -1115,11 +1118,11 @@ mod custom_table_storage {
     use std::sync::Arc;
 
     use brew_catalog::QualifiedName;
+    use brew_common::metrics::{Document, Report};
+    use brew_common::seam::Settings;
     use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result, Session, Value};
     use brew_logical_planner::Plan;
     use brew_pipeline::Pool;
-    use brew_common::metrics::{Document, Report};
-    use brew_common::seam::Settings;
     use brew_storage::datasource::{
         DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
         SourceStatus, TableStatistics,
@@ -1312,10 +1315,9 @@ mod custom_table_storage {
     fn custom_table_storage_projected_select_via_table_scan() {
         for honor_projection in [true, false] {
             let store = custom_store(honor_projection);
-            let plan = Plan::parse(
-                "Get memory.main.custom AS custom #0 [label::VARCHAR, id::INTEGER]",
-            )
-            .expect("projected plan");
+            let plan =
+                Plan::parse("Get memory.main.custom AS custom #0 [label::VARCHAR, id::INTEGER]")
+                    .expect("projected plan");
             let query = build(&plan, &TestCatalog(&store)).expect("query builds");
             let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("query runs");
             assert_eq!(

@@ -33,19 +33,21 @@ impl ScalarFunctionFactory for TextDefinition {
         {
             return Ok(None);
         }
-        let mut descriptor =
-            match crate::scalar::family_signature::definitions().iter().find(|d| d.name == self.name) {
-                Some(definition) => definition.descriptor(
-                    brew_expr::function::FunctionKind::Scalar,
-                    signature,
-                    crate::scalar::family_signature::ALIASES,
-                ),
-                None => FunctionDescriptor::scalar(
-                    self.name,
-                    signature.arguments.clone(),
-                    signature.returns.clone(),
-                ),
-            };
+        let mut descriptor = match crate::scalar::family_signature::definitions()
+            .iter()
+            .find(|d| d.name == self.name)
+        {
+            Some(definition) => definition.descriptor(
+                brew_expr::function::FunctionKind::Scalar,
+                signature,
+                crate::scalar::family_signature::ALIASES,
+            ),
+            None => FunctionDescriptor::scalar(
+                self.name,
+                signature.arguments.clone(),
+                signature.returns.clone(),
+            ),
+        };
         if !crate::scalar::path::is_path(self.name)
             && !self.name.starts_with("__brew_pg_")
             && !matches!(

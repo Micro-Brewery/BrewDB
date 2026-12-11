@@ -206,10 +206,8 @@ mod tests {
 
     #[test]
     fn writes_csv_header_quotes_and_nulls_in_memory() {
-        let fields = vec![
-            Field::new("id", LogicalType::Integer),
-            Field::new("name", LogicalType::Varchar),
-        ];
+        let fields =
+            vec![Field::new("id", LogicalType::Integer), Field::new("name", LogicalType::Varchar)];
         let mut writer = Writer::new(
             Vec::new(),
             &fields,
@@ -220,11 +218,8 @@ mod tests {
         let chunk = Chunk::new(vec![
             Vector::from_values(LogicalType::Integer, &[Value::Integer(1), Value::Integer(2)])
                 .unwrap(),
-            Vector::from_values(
-                LogicalType::Varchar,
-                &[Value::Varchar("a,b".into()), Value::Null],
-            )
-            .unwrap(),
+            Vector::from_values(LogicalType::Varchar, &[Value::Varchar("a,b".into()), Value::Null])
+                .unwrap(),
         ])
         .unwrap();
         writer.write_chunk(&chunk).expect("writes chunk");
@@ -245,7 +240,9 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("\"force_quote\" expected to find missing, but it was not found in the table"),
+            err.contains(
+                "\"force_quote\" expected to find missing, but it was not found in the table"
+            ),
             "{err}"
         );
     }

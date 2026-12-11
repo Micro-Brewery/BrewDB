@@ -1,7 +1,7 @@
 //! Binding adapters hand explicit services to the owning function definition.
 use crate::bind::binder::Binder;
-use brew_common::{Error, LogicalType, Result};
 use crate::plan::{ExprRef, FunctionExpr};
+use brew_common::{Error, LogicalType, Result};
 use std::sync::Arc;
 impl Binder<'_> {
     /// Bind the aggregate owner after SQL casts, literal typing and ordering/export decoration.

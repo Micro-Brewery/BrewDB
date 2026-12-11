@@ -185,7 +185,9 @@ fn kth_zero(words: &[u64], start: usize, k: u64) -> Option<usize> {
         let here = u64::from(zeros.count_ones());
         if left < here {
             // Under sixty four, since it is under the count of one word.
-            return Some(word * 64 + crate::graph_model::bits::nth_set(zeros, left as u32) as usize);
+            return Some(
+                word * 64 + crate::graph_model::bits::nth_set(zeros, left as u32) as usize,
+            );
         }
         left -= here;
         word += 1;
@@ -461,7 +463,8 @@ impl Link {
             }
             let parent = match vector.word_holding(child, from) {
                 Some((word, within)) => {
-                    at = word * 64 + crate::graph_model::bits::nth_set(words[word], within) as usize;
+                    at =
+                        word * 64 + crate::graph_model::bits::nth_set(words[word], within) as usize;
                     (last, from) = (child, word);
                     count(at) - child
                 }

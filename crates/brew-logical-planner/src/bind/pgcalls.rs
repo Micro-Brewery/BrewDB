@@ -9,6 +9,8 @@
 //! one of them is bound as usual and then cast to the type that PostgreSQL gives it, so a client
 //! that reads the type from the RowDescription gets the type it expects.
 
+use crate::plan as logical;
+use crate::plan::{ColumnBinding, ColumnExpr, ExprRef, FunctionExpr, NodeRef, WindowBound};
 use brew_catalog::{Catalog, same_name};
 use brew_common::{
     Error, FunctionRules, LogicalType, RegexRules, Result, SetFunctions, SqlState, Subscripts,
@@ -21,8 +23,6 @@ use brew_functions::kernels::pgregexp::{self, Function};
 use brew_parser::ast::{BinaryOp, LiteralKind, UnaryOp};
 use brew_parser::{Ast, ast, deparse};
 use brew_pgtypes::keywords::quote_identifier;
-use crate::plan as logical;
-use crate::plan::{ColumnBinding, ColumnExpr, ExprRef, FunctionExpr, NodeRef, WindowBound};
 
 use crate::bind::advisory::{no_such_function, spelled_call};
 use crate::bind::binder::Binder;
@@ -184,7 +184,9 @@ pub(crate) fn rows_function(written: &str) -> bool {
 pub(crate) fn kernel_function(written: &str) -> bool {
     let procs = brew_pgtypes::procs(written);
     let kernel = |proc: &brew_pgtypes::Proc| {
-        proc.kind == b'f' && matches!(proc.lang, b'i' | b'c') && brew_functions::kernels::pgproc::has(proc.src)
+        proc.kind == b'f'
+            && matches!(proc.lang, b'i' | b'c')
+            && brew_functions::kernels::pgproc::has(proc.src)
     };
     let body = |proc: &brew_pgtypes::Proc| {
         proc.kind == b'f' && proc.lang == b's' && proc.src != "see system_functions.sql"
@@ -707,7 +709,8 @@ impl Binder<'_> {
         let Some(returns) = brew_pgtypes::logical_type(generic.result) else { return Ok(None) };
         // A kernel that builds a `json` value takes the JSON text of each argument that can be of
         // any type.
-        if brew_functions::kernels::pgproc::datums(proc.src) && candidate.args.len() == bound.len() {
+        if brew_functions::kernels::pgproc::datums(proc.src) && candidate.args.len() == bound.len()
+        {
             let mut args = Vec::with_capacity(bound.len());
             for (at, &declared) in candidate.args.iter().enumerate() {
                 let any = brew_pgtypes::is_polymorphic(declared) || declared == oid::RECORD;
@@ -721,7 +724,8 @@ impl Binder<'_> {
         // A function that returns a set is the unnest of the array of its kernel, or of the list
         // of the series of the engine, so it binds only as the argument of the unnest of a select
         // list or of `FROM`.
-        let array = proc.retset.then(|| brew_functions::kernels::pgproc::rows_of(proc.src)).flatten();
+        let array =
+            proc.retset.then(|| brew_functions::kernels::pgproc::rows_of(proc.src)).flatten();
         let engine = proc.retset && array.is_none() && ENGINE_SERIES.contains(&proc.src);
         if (array.is_some() || engine) && !self.in_unnest {
             return Err(self.misplaced_set_function());
@@ -1267,7 +1271,8 @@ impl Binder<'_> {
         // `now()` gives the start of the transaction, `statement_timestamp()` the start of this
         // statement and `clock_timestamp()` the clock at each row.
         if arguments.is_empty() && named("statement_timestamp") {
-            let started = self.session.statement_start().unwrap_or_else(crate::bind::context::micros_now);
+            let started =
+                self.session.statement_start().unwrap_or_else(crate::bind::context::micros_now);
             return Ok(Some(self.add_constant(Value::TimestampTz(started))));
         }
         if arguments.is_empty() && named("clock_timestamp") {
@@ -2135,9 +2140,8 @@ impl Binder<'_> {
         let mut exprs = Vec::with_capacity(scope.columns.len());
         let mut names = Vec::with_capacity(scope.columns.len());
         for (at, column) in scope.columns.iter().enumerate() {
-            let read = self
-                .plan_mut()
-                .add_expression(ColumnExpr::new(column.binding), column.ty.clone());
+            let read =
+                self.plan_mut().add_expression(ColumnExpr::new(column.binding), column.ty.clone());
             exprs.push(match column.ty {
                 LogicalType::BigInt if at == 0 => self.cast_to(read, &LogicalType::Integer),
                 _ => read,

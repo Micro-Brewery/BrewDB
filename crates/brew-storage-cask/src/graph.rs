@@ -17,8 +17,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::graph_model::{
+    Adjacency, Degrees, Form, KeyMap, Keys, NO_PARENT, Rid, Span, link, span, wire,
+};
 use brew_common::{LogicalType, Result, Value};
-use crate::graph_model::{Adjacency, Degrees, Form, KeyMap, Keys, NO_PARENT, Rid, Span, link, span, wire};
 use brew_vector::{Chunk, Validity};
 
 use crate::section::{self, Attachment};
@@ -1630,8 +1632,8 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use brew_common::Field;
     use crate::graph_model::Rid;
+    use brew_common::Field;
     use brew_vector::Vector;
 
     use super::*;

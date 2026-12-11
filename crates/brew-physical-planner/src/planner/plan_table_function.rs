@@ -23,15 +23,8 @@ pub(super) fn plan_table_function(
         let source = bound.function.create_scan(&bound.bind_data, &request)?;
         return Ok(Arc::new(TableScan::from_data_source(source, op.index)?));
     }
-    let logical::TableFunction {
-        index,
-        function,
-        args,
-        options,
-        settings,
-        columns,
-        ordinality,
-    } = *op;
+    let logical::TableFunction { index, function, args, options, settings, columns, ordinality } =
+        *op;
     let mut exprs = plan.expr_list(args).to_vec();
     exprs.extend_from_slice(plan.expr_list(settings));
     let fields = plan.field_list(columns).to_vec();

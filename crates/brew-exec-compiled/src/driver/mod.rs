@@ -1,7 +1,7 @@
 //! The compiled engine's driver, per `docs/specs/compiler/05-pipelines-and-state.md` and
 //! `docs/specs/compiler/19-crate-layout.md`.
 //!
-//! [`compile`] takes an optimized plan down to a [`Compiled`] query: the physical plan, the
+//! [`compile_physical`] takes an optimized plan down to a [`Compiled`] query: the physical plan, the
 //! stages, the generated module and the runtime its handles live in. It refuses anything some
 //! layer below does not know yet, and the caller runs the vectorized engine instead. [`Compiled::run`]
 //! then runs the stages in order and returns the answer as chunks.
@@ -36,23 +36,23 @@ mod tier;
 
 use std::time::Instant;
 
-use brew_common::bounds::Bound;
-use brew_common::{Cancel, LogicalType, Result, Value};
-use brew_expr::ExprAccess;
-use brew_physical_planner::PhysicalPlan;
-use brew_pipeline::Progress;
 use crate::codegen::{Known, Out, Query};
 use crate::pipe::{Graph, Source, Stage};
 pub use crate::plan::Refusal;
 use crate::plan::{Key, Kind};
 pub use crate::rt::Ablate;
 use crate::rt::Rt;
+use brew_common::bounds::Bound;
+use brew_common::{Cancel, LogicalType, Result, Value};
+use brew_expr::ExprAccess;
+use brew_physical_planner::PhysicalPlan;
+use brew_pipeline::Progress;
 use brew_vector::Chunk;
 
-pub use brew_physical_planner::{ColumnStats, ScanDriver, ScanHandoff, TopCutoff};
 use crate::driver::feed::Feed;
 use crate::driver::tier::Tiers;
 pub use crate::driver::tier::{Options, Report, Switch, Switches, Tier, moved_up};
+pub use brew_physical_planner::{ColumnStats, ScanDriver, ScanHandoff, TopCutoff};
 
 /// A query the compiled engine has agreed to run.
 #[derive(Debug)]

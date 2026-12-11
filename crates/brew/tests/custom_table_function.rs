@@ -2,9 +2,7 @@
 
 use std::sync::Arc;
 
-use brew::functions::{
-    ReplacementScan, TableFunction, TableFunctionArgs, TableFunctionBindData,
-};
+use brew::functions::{ReplacementScan, TableFunction, TableFunctionArgs, TableFunctionBindData};
 use brew::{Database, Field, LogicalType, Result, Value};
 use brew_storage::datasource::{
     DataSource, LocalScanCursor, MorselPlan, ScanHints, ScanRequest, SourceStatus,
@@ -115,9 +113,7 @@ impl TableFunction for CustomSeqFunction {
         bind_data: &Arc<dyn TableFunctionBindData>,
         _request: &ScanRequest,
     ) -> Result<Arc<dyn DataSource>> {
-        let data = bind_data
-            .downcast_ref::<CustomSeqBind>()
-            .expect("CustomSeqBind");
+        let data = bind_data.downcast_ref::<CustomSeqBind>().expect("CustomSeqBind");
         Ok(Arc::new(CustomSeqSource {
             schema: data.schema.clone(),
             count: data.count,

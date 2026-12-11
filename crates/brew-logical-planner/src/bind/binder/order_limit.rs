@@ -186,9 +186,9 @@ impl<'a> Binder<'a> {
             if written.contains(['.', 'e', 'E']) {
                 return Ok(None);
             }
-            let position: usize = written.parse().map_err(|_| {
-                Error::binder(format!("ORDER BY term {written} is not a column"))
-            })?;
+            let position: usize = written
+                .parse()
+                .map_err(|_| Error::binder(format!("ORDER BY term {written} is not a column")))?;
             return Self::output_ordinal(ast, item, position, output).map(Some);
         }
         // `#2` in an `ORDER BY` is the second column of the select list, not of the `FROM`
@@ -560,7 +560,8 @@ impl<'a> Binder<'a> {
         let mut exprs = Vec::with_capacity(scope.columns.len());
         let mut names = Vec::with_capacity(scope.columns.len());
         for column in &scope.columns {
-            exprs.push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
+            exprs
+                .push(self.plan.add_expression(ColumnExpr::new(column.binding), column.ty.clone()));
             names.push(self.plan.intern(&column.name));
         }
         for (at, column) in scope.columns.iter_mut().enumerate() {
@@ -628,7 +629,12 @@ impl<'a> Binder<'a> {
     /// cast refusing a date. Every one of those messages is the cast's own, which is why there is
     /// no type check here to write a worse one. A limit that is read while the query runs is cast
     /// the same way by the operator that reads it, so the two paths answer alike.
-    pub(super) fn count_bound(&mut self, ast: &Ast, written: ast::ExprRef, clause: &str) -> Result<Bound> {
+    pub(super) fn count_bound(
+        &mut self,
+        ast: &Ast,
+        written: ast::ExprRef,
+        clause: &str,
+    ) -> Result<Bound> {
         if written == NONE {
             return Ok(Bound::All);
         }

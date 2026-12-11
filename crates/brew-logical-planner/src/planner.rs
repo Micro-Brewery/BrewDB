@@ -8,9 +8,9 @@ use brew_common::{Result, Session};
 use brew_expr::function::FunctionView;
 use brew_parser::ast::Ast;
 use brew_parser::dialect::{ParseMode, SqlDialect};
+use brew_storage::TableResolver;
 use brew_storage::graph_model::{self, Edge, Relationship, Side, columns_of, key_of, parse_links};
 use brew_storage::persisted::PersistedTable;
-use brew_storage::TableResolver;
 
 use crate::bind::{Parameters, bind_with};
 use crate::optimizer::link::{Linked, Span};

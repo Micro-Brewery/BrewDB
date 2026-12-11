@@ -71,21 +71,23 @@ use brew_logical_planner as logical;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use brew_common::bounds::{Bound, Op};
+use brew_common::metrics::Reduced;
 use brew_common::{Error, LogicalType, Result, SessionTimeZone};
+use brew_logical_planner::{
+    BuildSide, ColumnBinding, ColumnExpr, ExprRef, JoinKind, NodeRef, Plan,
+};
 use brew_pipeline::Lease;
 use brew_storage::graph_model::link::Form;
 use brew_storage::graph_model::{Adjacency, Edge, KeyMap, Link, PART_ROWS, Pushed, Rids, Spans};
 use brew_storage::persisted::PersistedTable;
-use brew_common::metrics::Reduced;
-use brew_logical_planner::{BuildSide, ColumnBinding, ColumnExpr, ExprRef, JoinKind, NodeRef, Plan};
 use brew_storage::{Blocked, Range};
 use brew_vector::members::Members;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
 use crate::aggregate::pairs::{in_parallel, in_parallel_void};
+use crate::aggregate::table::{Across, hash};
 use crate::join::lookup::has_nulls;
 use crate::schema::Schema;
-use crate::aggregate::table::{Across, hash};
 use brew_physical_planner::evaluate_all_in_time_zone;
 
 /// The most a runtime filter may take, which is thirty two megabytes.
@@ -883,13 +885,8 @@ impl Domain {
             {
                 let full_blocks = rows / 64;
                 let mut bits = vec![0_u64; rows.div_ceil(64)];
-                let mut count = packed.in_bitmap_words(
-                    &mut bits[..full_blocks],
-                    true,
-                    words,
-                    shift,
-                    range,
-                );
+                let mut count =
+                    packed.in_bitmap_words(&mut bits[..full_blocks], true, words, shift, range);
                 let tail_from = full_blocks * 64;
                 if tail_from < rows {
                     let block = &mut codes[..rows - tail_from];
@@ -1136,12 +1133,12 @@ impl Domain {
                     );
                     let tail_from = full_blocks * 64;
                     if tail_from < rows {
-                        let word = values[tail_from..rows]
-                            .iter()
-                            .enumerate()
-                            .fold(0_u64, |w, (bit, &key)| {
+                        let word = values[tail_from..rows].iter().enumerate().fold(
+                            0_u64,
+                            |w, (bit, &key)| {
                                 w | u64::from(self.bit(key.wrapping_sub(base) as u64)) << bit
-                            });
+                            },
+                        );
                         bits[full_blocks] = word;
                         count += word.count_ones() as usize;
                     }
@@ -1641,7 +1638,7 @@ impl<'a> Sideways<'a> {
     /// row that scan reads is then a row whose key one of the build side's rows holds, and the
     /// filters and projections between it and the join can drop such a row but cannot make one.
     /// That is what lets the join above answer without looking anything up. See
-    /// [`crate::join::join::Probe::settled_by`].
+    /// [`crate::join::hash_join::Probe::settled_by`].
     pub(crate) fn settles(&self) -> bool {
         self.owned.get().is_some()
             && self.placed()
@@ -1848,10 +1845,7 @@ pub(crate) fn beneath(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Opt
                     if binding.table == index {
                         let exprs = plan.expr_list(exprs);
                         let at = exprs.get(binding.column as usize)?;
-                        let Some(&ColumnExpr { binding: inner }) = plan.expr_as::<ColumnExpr>(*at)
-                        else {
-                            return None;
-                        };
+                        let &ColumnExpr { binding: inner } = plan.expr_as::<ColumnExpr>(*at)?;
                         binding = inner;
                     }
                     at = input;
@@ -2059,35 +2053,36 @@ pub(crate) fn found_for_on(
     let settled = exact.is_some() || stopped || reduced.is_some_and(|reduced| reduced.by_key);
     let keyed: Vec<(Option<Vector>, usize)> =
         if threads.degree() > 1 && chunks.len() >= 16 && rows >= 32_768 {
-        let step = chunks.len().div_ceil(threads.degree());
-        let tasks = chunks.len().div_ceil(step);
-        let groups = in_parallel(threads, tasks, tasks, "sideways keys", |slice| {
-            let start = slice * step;
-            let end = (start + step).min(chunks.len());
-            let mut out = Vec::with_capacity(end - start);
-            for chunk in &chunks[start..end] {
-                out.push((key_of.keys(chunk)?, chunk.len()));
+            let step = chunks.len().div_ceil(threads.degree());
+            let tasks = chunks.len().div_ceil(step);
+            let groups = in_parallel(threads, tasks, tasks, "sideways keys", |slice| {
+                let start = slice * step;
+                let end = (start + step).min(chunks.len());
+                let mut out = Vec::with_capacity(end - start);
+                for chunk in &chunks[start..end] {
+                    out.push((key_of.keys(chunk)?, chunk.len()));
+                }
+                Ok(out)
+            })?;
+            let mut flat = Vec::with_capacity(chunks.len());
+            for group in groups {
+                flat.extend(group);
             }
-            Ok(out)
-        })?;
-        let mut flat = Vec::with_capacity(chunks.len());
-        for group in groups {
-            flat.extend(group);
-        }
-        flat
-    } else {
-        let mut flat = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            flat.push((key_of.keys(chunk)?, chunk.len()));
-        }
-        flat
-    };
+            flat
+        } else {
+            let mut flat = Vec::with_capacity(chunks.len());
+            for chunk in chunks {
+                flat.push((key_of.keys(chunk)?, chunk.len()));
+            }
+            flat
+        };
     let mut dense_bounds: Option<(i64, i64)> = None;
-    if !settled && domain.is_none() {
-        if let Some((built, low, high)) = dense_on(&keyed, rows, threads)? {
-            domain = Some(built);
-            dense_bounds = Some((low, high));
-        }
+    if !settled
+        && domain.is_none()
+        && let Some((built, low, high)) = dense_on(&keyed, rows, threads)?
+    {
+        domain = Some(built);
+        dense_bounds = Some((low, high));
     }
     // After the exact rows settled the scan's question, which leaves the join above that asked with
     // nothing, and the bitmap is one pass over a side that is usually the small one.
@@ -2297,7 +2292,11 @@ fn dense_on(
             })?;
             drop(shares);
         }
-        return Ok(Some((Domain { base: i128::from(low), range, words: Arc::new(words) }, low, high)));
+        return Ok(Some((
+            Domain { base: i128::from(low), range, words: Arc::new(words) },
+            low,
+            high,
+        )));
     }
 
     // Large bitmaps (> 256 KiB, e.g. 7.5 MiB for 60M orderkeys): partition `words` into disjoint
@@ -2321,56 +2320,50 @@ fn dense_on(
         total_assigned += last_p - first_p + 1;
     }
 
-    let chunk_lens: Vec<usize> = (0..parts)
-        .map(|p| run_words.min(words_len.saturating_sub(p * run_words)))
-        .collect();
+    let chunk_lens: Vec<usize> =
+        (0..parts).map(|p| run_words.min(words_len.saturating_sub(p * run_words))).collect();
 
     let words = if total_assigned <= keyed.len().saturating_mul(4) {
         // Clustered / ordered chunks: zero each slice in parallel on its worker thread, then set
         // bits from the overlapping chunks with zero atomics.
-        brew_vector::assemble::build_par_vec::<u64>(
-            words_len,
-            &chunk_lens,
-            |shares, written| {
-                in_parallel_void(threads, parts, threads.degree(), |part| {
-                    let start_w = part * run_words;
-                    let mut guard = shares[part]
-                        .lock()
-                        .map_err(|_| Error::internal("a poisoned bitmap share"))?;
-                    let mine = brew_vector::assemble::zero_uninit_slice(&mut guard, written);
-                    let end_w = start_w + mine.len();
-                    let mut block = Vec::new();
-                    for &ci in &part_chunks[part] {
-                        let (Some(keys), len) = &keyed[ci] else { continue };
-                        if !keys.signed_block(&mut block) {
-                            continue;
+        brew_vector::assemble::build_par_vec::<u64>(words_len, &chunk_lens, |shares, written| {
+            in_parallel_void(threads, parts, threads.degree(), |part| {
+                let start_w = part * run_words;
+                let mut guard =
+                    shares[part].lock().map_err(|_| Error::internal("a poisoned bitmap share"))?;
+                let mine = brew_vector::assemble::zero_uninit_slice(&mut guard, written);
+                let end_w = start_w + mine.len();
+                let mut block = Vec::new();
+                for &ci in &part_chunks[part] {
+                    let (Some(keys), len) = &keyed[ci] else { continue };
+                    if !keys.signed_block(&mut block) {
+                        continue;
+                    }
+                    let nullable = has_nulls(keys, *len);
+                    let (cl, ch) = chunk_bounds[ci];
+                    let fully_inside = (((cl.wrapping_sub(low) as u64) / 64) as usize) >= start_w
+                        && (((ch.wrapping_sub(low) as u64) / 64) as usize) < end_w;
+                    if fully_inside && !nullable {
+                        for &key in &block[..*len] {
+                            let offset = key.wrapping_sub(low) as u64;
+                            mine[(offset / 64) as usize - start_w] |= 1 << (offset % 64);
                         }
-                        let nullable = has_nulls(keys, *len);
-                        let (cl, ch) = chunk_bounds[ci];
-                        let fully_inside = (((cl.wrapping_sub(low) as u64) / 64) as usize) >= start_w
-                            && (((ch.wrapping_sub(low) as u64) / 64) as usize) < end_w;
-                        if fully_inside && !nullable {
-                            for &key in &block[..*len] {
-                                let offset = key.wrapping_sub(low) as u64;
-                                mine[(offset / 64) as usize - start_w] |= 1 << (offset % 64);
+                    } else {
+                        for (row, &key) in block[..*len].iter().enumerate() {
+                            if nullable && keys.is_null_at(row) {
+                                continue;
                             }
-                        } else {
-                            for (row, &key) in block[..*len].iter().enumerate() {
-                                if nullable && keys.is_null_at(row) {
-                                    continue;
-                                }
-                                let offset = key.wrapping_sub(low) as u64;
-                                let w = (offset / 64) as usize;
-                                if w >= start_w && w < end_w {
-                                    mine[w - start_w] |= 1 << (offset % 64);
-                                }
+                            let offset = key.wrapping_sub(low) as u64;
+                            let w = (offset / 64) as usize;
+                            if w >= start_w && w < end_w {
+                                mine[w - start_w] |= 1 << (offset % 64);
                             }
                         }
                     }
-                    Ok(())
-                })
-            },
-        )?
+                }
+                Ok(())
+            })
+        })?
     } else {
         // Unsorted chunks spanning many partitions: deal compact offsets once in parallel, then
         // zero and scatter each slice in parallel.
@@ -2396,26 +2389,21 @@ fn dense_on(
             }
             Ok(buckets)
         })?;
-        brew_vector::assemble::build_par_vec::<u64>(
-            words_len,
-            &chunk_lens,
-            |shares, written| {
-                in_parallel_void(threads, parts, threads.degree(), |part| {
-                    let start_w = part * run_words;
-                    let mut guard = shares[part]
-                        .lock()
-                        .map_err(|_| Error::internal("a poisoned bitmap share"))?;
-                    let mine = brew_vector::assemble::zero_uninit_slice(&mut guard, written);
-                    for worker in &dealt {
-                        for &offset in &worker[part] {
-                            let offset = offset as usize;
-                            mine[offset / 64 - start_w] |= 1 << (offset % 64);
-                        }
+        brew_vector::assemble::build_par_vec::<u64>(words_len, &chunk_lens, |shares, written| {
+            in_parallel_void(threads, parts, threads.degree(), |part| {
+                let start_w = part * run_words;
+                let mut guard =
+                    shares[part].lock().map_err(|_| Error::internal("a poisoned bitmap share"))?;
+                let mine = brew_vector::assemble::zero_uninit_slice(&mut guard, written);
+                for worker in &dealt {
+                    for &offset in &worker[part] {
+                        let offset = offset as usize;
+                        mine[offset / 64 - start_w] |= 1 << (offset % 64);
                     }
-                    Ok(())
-                })
-            },
-        )?
+                }
+                Ok(())
+            })
+        })?
     };
     Ok(Some((Domain { base: i128::from(low), range, words: Arc::new(words) }, low, high)))
 }

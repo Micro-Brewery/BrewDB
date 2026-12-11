@@ -94,7 +94,12 @@ impl<W: Write> Writer<W> {
                 }
                 string(&mut self.line, &self.names[column]);
                 self.line.push(':');
-                json(&mut self.line, &vector.try_value_at(row)?, &self.types[column], &self.moments)?;
+                json(
+                    &mut self.line,
+                    &vector.try_value_at(row)?,
+                    &self.types[column],
+                    &self.moments,
+                )?;
             }
             self.line.push('}');
             if !self.array {
@@ -422,10 +427,8 @@ mod tests {
 
     #[test]
     fn writes_ndjson_and_array_modes_in_memory() {
-        let fields = vec![
-            Field::new("i", LogicalType::Integer),
-            Field::new("s", LogicalType::Varchar),
-        ];
+        let fields =
+            vec![Field::new("i", LogicalType::Integer), Field::new("s", LogicalType::Varchar)];
         let chunk = Chunk::new(vec![
             Vector::from_values(LogicalType::Integer, &[Value::Integer(1), Value::Integer(2)])
                 .unwrap(),

@@ -90,11 +90,11 @@
 use crate::plan as logical;
 use std::collections::HashMap;
 
-use brew_common::{LogicalType, Result};
 use crate::plan::{
     BuildSide, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp,
     ExprRef, JoinKind, NodeRef, Plan,
 };
+use brew_common::{LogicalType, Result};
 
 use crate::optimizer::estimate::{self, Facts, Side};
 use crate::optimizer::pass::{Context, Pass};
@@ -1079,8 +1079,8 @@ fn cost(plan: &Plan, at: NodeRef, stats: &Facts) -> Option<(Side, u64, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use brew_common::stat::Provenance;
     use crate::plan::Plan;
+    use brew_common::stat::Provenance;
 
     use crate::optimizer::estimate::Facts;
 

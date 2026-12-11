@@ -3,8 +3,8 @@ use brew::{Database, Value};
 
 #[test]
 fn a_standalone_scalar_only_registry_keeps_builtin_aggregates() {
-    let parameters =
-        brew_logical_planner::bind::Parameters::new().with_functions(brew::functions::FunctionView::default());
+    let parameters = brew_logical_planner::bind::Parameters::new()
+        .with_functions(brew::functions::FunctionView::default());
     let ast = brew_parser_duckdb::parse_ast("SELECT sum(i) FROM range(3) t(i)").unwrap();
     let plan = brew_logical_planner::bind::bind_with(
         &ast,
@@ -26,7 +26,8 @@ fn a_standalone_scalar_only_registry_keeps_builtin_aggregates() {
 #[test]
 fn group_and_window_calls_retain_the_selected_aggregate_definition() {
     let database = Database::new();
-    let parameters = brew_logical_planner::bind::Parameters::new().with_functions(database.functions());
+    let parameters =
+        brew_logical_planner::bind::Parameters::new().with_functions(database.functions());
     let ast = brew_parser_duckdb::parse_ast(
         "SELECT sum(i), list(i ORDER BY i DESC), sum(count(i)) OVER () FROM range(5) t(i)",
     )

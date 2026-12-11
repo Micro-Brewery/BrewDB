@@ -45,8 +45,8 @@
 //! A volatile read can have no side effects, such as `currval`; `error` defers its failure without
 //! mutating state. Table functions retain the catalog's NULL property columns.
 
-use brew_common::{Field, LogicalType};
 use crate::kernels::json::scan;
+use brew_common::{Field, LogicalType};
 
 use crate::signature::{FunctionKind, FunctionRow, function_rows};
 use crate::table::TableFunction;
@@ -639,8 +639,7 @@ mod tests {
         // A function that lands here volatile has to be added to the list on purpose, so this fails
         // for one that arrives without anybody deciding what the column says for it.
         for entry in function_entries().iter().filter(|entry| entry.function_type != "table") {
-            let properties =
-                crate::scalar::properties::named(entry.alias_of.unwrap_or(entry.name));
+            let properties = crate::scalar::properties::named(entry.alias_of.unwrap_or(entry.name));
             let moving = properties.volatility == brew_expr::function::Volatility::Volatile;
             let stability = if moving { super::VOLATILE } else { CONSISTENT };
             assert_eq!(entry.stability, Some(stability), "{}", entry.name);

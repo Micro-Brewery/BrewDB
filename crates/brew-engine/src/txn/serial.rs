@@ -266,10 +266,12 @@ pub(crate) fn check(
         let Some(before_meta) = by_oid(base, read.oid) else { continue };
         let met = match by_oid(now, read.oid) {
             Some(after_meta) if after_meta.revision() == before_meta.revision() => false,
-            Some(_) => match (base.row_storage_by_oid(read.oid), now.row_storage_by_oid(read.oid)) {
-                (Some(before), Some(after)) => met(read, before, after, &marks(read.oid))?,
-                _ => true,
-            },
+            Some(_) => {
+                match (base.row_storage_by_oid(read.oid), now.row_storage_by_oid(read.oid)) {
+                    (Some(before), Some(after)) => met(read, before, after, &marks(read.oid))?,
+                    _ => true,
+                }
+            }
             None => true,
         };
         if met {
@@ -419,7 +421,9 @@ impl Picked {
         for step in &self.steps {
             match step {
                 Step::Keep(predicate) => {
-                    let kept = brew_exec_vectorized::evaluate(&self.plan, *predicate, &schema, &chunk).ok()?;
+                    let kept =
+                        brew_exec_vectorized::evaluate(&self.plan, *predicate, &schema, &chunk)
+                            .ok()?;
                     let selection = Selection::from_predicate(chunk.len(), |row| {
                         kept.value_at(row) == Value::Boolean(true)
                     });
@@ -428,7 +432,9 @@ impl Picked {
                 Step::Make { index, exprs } => {
                     let columns = exprs
                         .iter()
-                        .map(|&expr| brew_exec_vectorized::evaluate(&self.plan, expr, &schema, &chunk))
+                        .map(|&expr| {
+                            brew_exec_vectorized::evaluate(&self.plan, expr, &schema, &chunk)
+                        })
                         .collect::<Result<Vec<_>>>()
                         .ok()?;
                     let fields = exprs

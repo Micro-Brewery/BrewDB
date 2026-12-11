@@ -99,9 +99,9 @@
 //! slot to write the inner aggregate into. The walk rebuilds the path from the root down to
 //! whatever changed, which is what late materialisation does for the same reason.
 
-use brew_common::{LogicalType, Result};
 use crate::plan as logical;
 use crate::plan::{AggregateExpr, ColumnBinding, ColumnExpr, ExprRef, NodeRef, Plan, Slice};
+use brew_common::{LogicalType, Result};
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::walk;
@@ -250,9 +250,8 @@ fn already_cheap(plan: &Plan, args: &[ExprRef]) -> bool {
 /// Whether the original node is one COUNT(DISTINCT ...) call.
 fn one_count_distinct(plan: &Plan, calls: &[ExprRef]) -> bool {
     let [call] = calls else { return false };
-    plan.expr_as::<AggregateExpr>(*call).is_some_and(|agg| {
-        agg.distinct && agg.filter.is_none() && plan.string(agg.name) == "count"
-    })
+    plan.expr_as::<AggregateExpr>(*call)
+        .is_some_and(|agg| agg.distinct && agg.filter.is_none() && plan.string(agg.name) == "count")
 }
 
 /// Turns a plain `DISTINCT` over a projection into a grouping on every column it projects.

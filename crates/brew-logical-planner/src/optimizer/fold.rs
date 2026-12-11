@@ -41,13 +41,13 @@
 use crate::plan as logical;
 use std::collections::HashMap;
 
-use brew_common::{LogicalType, Result, Value};
-pub use brew_functions::evaluation::VOLATILE;
-use brew_functions::evaluation::value_of;
 use crate::plan::{
     CaseExpr, CastExpr, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp,
     ConstantExpr, ExprRef, FunctionExpr, NodeRef, Plan, Slice, SortKey,
 };
+use brew_common::{LogicalType, Result, Value};
+pub use brew_functions::evaluation::VOLATILE;
+use brew_functions::evaluation::value_of;
 
 use crate::optimizer::pass::{Context, Pass, top_down};
 use crate::optimizer::walk;
@@ -542,18 +542,17 @@ fn narrowed_comparison(
     left: ExprRef,
     right: ExprRef,
 ) -> Option<ExprRef> {
-    let (cast, literal, cast_on_the_left) =
-        if let Some(cast) = plan.expr_as::<CastExpr>(left)
-            && plan.is_expr::<ConstantExpr>(right)
-        {
-            (cast.input, right, true)
-        } else if plan.is_expr::<ConstantExpr>(left)
-            && let Some(cast) = plan.expr_as::<CastExpr>(right)
-        {
-            (cast.input, left, false)
-        } else {
-            return None;
-        };
+    let (cast, literal, cast_on_the_left) = if let Some(cast) = plan.expr_as::<CastExpr>(left)
+        && plan.is_expr::<ConstantExpr>(right)
+    {
+        (cast.input, right, true)
+    } else if plan.is_expr::<ConstantExpr>(left)
+        && let Some(cast) = plan.expr_as::<CastExpr>(right)
+    {
+        (cast.input, left, false)
+    } else {
+        return None;
+    };
     let wide = plan.expr_type(if cast_on_the_left { left } else { right }).clone();
     let narrow = plan.expr_type(cast).clone();
     let (narrow_low, narrow_high) = integer_range(&narrow)?;

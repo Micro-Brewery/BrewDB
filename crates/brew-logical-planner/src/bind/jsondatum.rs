@@ -9,9 +9,9 @@
 //! output text. The kernels of `brew_functions::kernels::pgjsonbuild` write each category, and the kernel of
 //! the function puts the pieces together.
 
+use crate::plan::{ColumnBinding, ExprRef, FunctionExpr, LambdaExpr, LambdaParamExpr};
 use brew_common::{Error, LogicalType, Result, SqlState, Value};
 use brew_functions::kernels::pgjsonbuild::{ARRAY, LEAF, RECORD, TIME};
-use crate::plan::{ColumnBinding, ExprRef, FunctionExpr, LambdaExpr, LambdaParamExpr};
 
 use crate::bind::binder::Binder;
 use crate::bind::pgcalls::exact_oid;
@@ -28,15 +28,11 @@ impl Binder<'_> {
                 let name = self.plan_mut().intern("x");
                 let params = self.plan_mut().add_name_list(&[name]);
                 let element = (**element).clone();
-                let value = self.add_expression(
-                    LambdaParamExpr::new(ColumnBinding::new(table, 0)),
-                    element,
-                );
+                let value = self
+                    .add_expression(LambdaParamExpr::new(ColumnBinding::new(table, 0)), element);
                 let body = self.json_datum(value)?;
-                let lambda = self.add_expression(
-                    LambdaExpr { table, params, body },
-                    LogicalType::Json,
-                );
+                let lambda =
+                    self.add_expression(LambdaExpr { table, params, body }, LogicalType::Json);
                 let args = self.plan_mut().add_expr_list(&[expr, lambda]);
                 let transform = self.plan_mut().intern(crate::bind::lambda::TRANSFORM);
                 let texts = LogicalType::List(Box::new(LogicalType::Json));

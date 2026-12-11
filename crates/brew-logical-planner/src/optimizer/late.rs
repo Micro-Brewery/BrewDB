@@ -49,12 +49,14 @@
 //! changed, which is what `filter` does for the same reason, and leaves the nodes it replaced
 //! behind unreachable.
 
+use crate::plan as logical;
 use brew_common::{Field, LogicalType, Result, Value};
 use brew_functions::FILE_ROW_NUMBER;
-use crate::plan as logical;
 use std::collections::{HashMap, HashSet};
 
-use crate::plan::{ColumnBinding, ColumnExpr, ConstantExpr, JoinKind, NodeRef, Plan, Slice, SortKey};
+use crate::plan::{
+    ColumnBinding, ColumnExpr, ConstantExpr, JoinKind, NodeRef, Plan, Slice, SortKey,
+};
 
 use crate::optimizer::pass::{Context, Pass};
 use crate::optimizer::walk;
@@ -234,8 +236,12 @@ fn fetch_through_joins(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     if count.saturating_add(offset) > WORTH_FETCHING {
         return None;
     }
-    let logical::Project { input: proj_under, index: top_proj_idx, exprs: top_exprs_slice, names: top_names_slice } =
-        plan.node(input).downcast_ref::<logical::Project>().copied()?;
+    let logical::Project {
+        input: proj_under,
+        index: top_proj_idx,
+        exprs: top_exprs_slice,
+        names: top_names_slice,
+    } = plan.node(input).downcast_ref::<logical::Project>().copied()?;
     let top_exprs: Vec<u32> = plan.expr_list(top_exprs_slice).to_vec();
     let top_names: Vec<u32> = plan.name_list(top_names_slice).to_vec();
     let ordering: Vec<SortKey> = plan.sort_key_list(keys).to_vec();
@@ -340,10 +346,8 @@ fn fetch_through_joins(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
                 path_projs.push(node);
             }
         }
-        let traced: Vec<Option<ColumnBinding>> = top_exprs
-            .iter()
-            .map(|&e| trace_slot(plan, e, &path_projs))
-            .collect();
+        let traced: Vec<Option<ColumnBinding>> =
+            top_exprs.iter().map(|&e| trace_slot(plan, e, &path_projs)).collect();
 
         // Collect all columns of `scan_idx` required below TopN.
         let mut required: HashSet<u32> = HashSet::new();
@@ -419,9 +423,7 @@ fn fetch_through_joins(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
         }
         let deferred_varchars = deferred_cols
             .iter()
-            .filter(|&&c| {
-                scan_fields.get(c as usize).is_some_and(|f| f.ty == LogicalType::Varchar)
-            })
+            .filter(|&&c| scan_fields.get(c as usize).is_some_and(|f| f.ty == LogicalType::Varchar))
             .count();
         if deferred_cols.len() < 2
             || (deferred_varchars < 2 && deferred_cols.len() < WORTH_DEFERRING)
@@ -480,7 +482,11 @@ fn fetch_through_joins(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
                 ty,
                 expr_span,
             );
-            new_keys.push(SortKey { expr, descending: key.descending, nulls_first: key.nulls_first });
+            new_keys.push(SortKey {
+                expr,
+                descending: key.descending,
+                nulls_first: key.nulls_first,
+            });
         }
         let new_keys_slice = plan.add_sort_keys(&new_keys);
         let new_topn = plan.add_node_at(
@@ -1101,7 +1107,9 @@ mod tests {
         assert!(once.contains("keep_input"), "{once}");
         assert!(once.contains("file_row_number::BIGINT"), "{once}");
         assert!(
-            once.contains("Get memory.main.customer AS customer #0 [ck::BIGINT, file_row_number::BIGINT]"),
+            once.contains(
+                "Get memory.main.customer AS customer #0 [ck::BIGINT, file_row_number::BIGINT]"
+            ),
             "{once}"
         );
         assert_eq!(deferred(&once), once, "rewrite must be idempotent");

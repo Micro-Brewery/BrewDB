@@ -4,7 +4,8 @@ use brew_logical_planner as logical;
 #[test]
 fn specialized_binder_calls_retain_implementations() {
     let database = Database::new();
-    let parameters = brew_logical_planner::bind::Parameters::new().with_functions(database.functions());
+    let parameters =
+        brew_logical_planner::bind::Parameters::new().with_functions(database.functions());
     let ast = brew_parser_duckdb::parse_ast("SELECT list_reverse([1,2]), map_keys(map([1],[2])), struct_pack(a:=1), union_value(a:=1), list_aggr([1,2],'sum')").unwrap();
     let plan = brew_logical_planner::bind::bind_with(
         &ast,
