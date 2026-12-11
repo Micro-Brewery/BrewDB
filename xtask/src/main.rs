@@ -122,9 +122,6 @@ fn main() -> ExitCode {
         // What the grammar generator writes, as a distribution: the share the matcher takes back,
         // how long a statement is, and which statement kinds the walk actually reaches.
         Some("generate") => generate::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
-        // The committed corpus from brewdb-testing, against the shell this tree builds. Not
-        // `differential` above, which compares two engines over a file somebody downloaded. This
-        // one has its answers written down in the repository that owns them.
         // Where a native file's bytes went, per column, out of the directory alone.
         Some("native") => native::run(&std::env::args().skip(2).collect::<Vec<_>>()),
         // What a key map costs to build and to keep, which is G1's exit measurement. Not under
@@ -205,7 +202,9 @@ fn usage() {
     println!("           normalization tables from the pin's copy of utf8proc, out of a duckdb");
     println!("           checkout at the pin");
     println!("  smoke    the query in M0's exit criterion, run on this host, answers checked");
-    println!("  conform  the committed corpus in brewdb-testing, through this tree's shell and");
+    println!(
+        "  conform  the BrewDB regressions and DuckDB compatibility cases, through the shell and"
+    );
     println!("           through this tree's library. needs a checkout beside this one, or");
     println!("           BREW_TESTING_REPO. the gate runs it and says so when it is not there");
     println!("  ci       the per-commit gate, narrowed to the crates the change can have broken");

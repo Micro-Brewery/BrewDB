@@ -1,0 +1,29 @@
+[package]
+name = "brew-slt-regressions"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+# Keep the compatibility harness out of the engine's production dependency graph.
+[workspace]
+
+[[test]]
+name = "corpus"
+path = "corpus.rs"
+
+[dev-dependencies]
+brew = { path = "../../crates/brew" }
+brewdb-testing = { git = "ssh://git@code.fineres.com:7999/~wenlong/brewdb-testing.git", rev = "7e944721bd32a5f51edcfd07eff13c396588e58a" }
+
+[patch."ssh://git@code.fineres.com:7999/~wenlong/brewdb.git"]
+brew = { path = "../../crates/brew" }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.brew-parser-pg]
+debug = 1
+
+[profile.dev]
+opt-level = 1

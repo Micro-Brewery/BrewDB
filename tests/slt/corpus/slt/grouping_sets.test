@@ -1,0 +1,86 @@
+# name: corpus/slt/grouping_sets.test
+# description: Grouping set rows, nulls, duplicate sets and grouping masks
+# group: [aggregate]
+
+statement ok
+CREATE TABLE sales (region INTEGER, product INTEGER, amount INTEGER);
+
+statement ok
+INSERT INTO sales VALUES (1, 10, 3), (1, 10, 3), (1, 20, 4), (NULL, 10, 5);
+
+# A real NULL and the total have the same key but different grouping bits.
+# Repeating the region set keeps two copies of each detail row.
+query IIII
+SELECT region, grouping(region) AS g, count(*), sum(amount)
+FROM sales GROUP BY GROUPING SETS ((region), (region), ())
+ORDER BY g, region NULLS LAST;
+----
+1	0	3	10
+1	0	3	10
+NULL	0	1	5
+NULL	0	1	5
+NULL	1	4	15
+
+# Reversing the arguments swaps the bits for the two kinds of subtotal.
+query IIIII
+SELECT region, product, grouping_id(region, product) AS g,
+       grouping(product, region), sum(amount)
+FROM sales GROUP BY CUBE(region, product)
+ORDER BY g, region NULLS LAST, product NULLS LAST;
+----
+1	10	0	0	6
+1	20	0	0	4
+NULL	10	0	0	5
+1	NULL	1	2	10
+NULL	NULL	1	2	5
+NULL	10	2	1	11
+NULL	20	2	1	4
+NULL	NULL	3	3	15
+
+# ROLLUP first drops product, then region. HAVING keeps one detail group and the totals.
+query IIII
+SELECT region, product, grouping(region, product) AS g,
+       sum(DISTINCT amount) FILTER (WHERE product = 10) AS revenue
+FROM sales GROUP BY ROLLUP(region, product)
+HAVING grouping(region, product) > 0 OR count(*) > 1
+ORDER BY g, region NULLS LAST, product NULLS LAST;
+----
+1	10	0	3
+1	NULL	1	3
+NULL	NULL	1	5
+NULL	NULL	3	8
+
+# The pair is one rollup item, so its two columns disappear together.
+query IIII
+SELECT region, product, grouping(region, product) AS g, count(*)
+FROM sales GROUP BY ROLLUP((region, product))
+ORDER BY g, region NULLS LAST, product NULLS LAST;
+----
+1	10	0	2
+1	20	0	1
+NULL	10	0	1
+NULL	NULL	3	4
+
+# Only empty sets emit rows on empty input. Each has its own empty aggregate state.
+query IIII
+SELECT region, grouping(region), count(*), sum(amount)
+FROM sales WHERE amount < 0 GROUP BY GROUPING SETS ((region), (), ());
+----
+NULL	1	0	NULL
+NULL	1	0	NULL
+
+# The source must emit both empty sets even with no aggregate in the select list.
+query I
+SELECT region FROM sales WHERE amount < 0 GROUP BY GROUPING SETS ((region), (), ());
+----
+NULL
+NULL
+
+# The grand total and detail states must consume every input batch exactly once.
+query III
+SELECT k, grouping(k) AS g, count(*) FROM (SELECT i % 2 AS k FROM range(5001) AS r(i)) AS t
+GROUP BY GROUPING SETS ((k), ()) ORDER BY g, k;
+----
+0	0	2501
+1	0	2500
+NULL	1	5001

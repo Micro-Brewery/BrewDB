@@ -1,22 +1,5 @@
-//! The committed conformance corpus, run against the shell this tree builds.
-//!
-//! `brewdb-testing` owns two corpora and they are two different things. The upstream
-//! sqllogictest corpus is a measurement: it is somebody else's files, it moves when they add one,
-//! and the number it produces goes up over the milestones. The corpus under `corpus/slt` is ours
-//! and it is a gate: it says what brew can do today, and it is never allowed to go down.
-//!
-//! A gate that only runs in the harness repository is a gate that finds out about a regression the
-//! next time somebody moves the pin there, which is days after the commit that caused it. So it
-//! runs here as well, against the shell built out of the working tree rather than against the
-//! published pin, which is the whole point: the question is what this change did, and the pin
-//! cannot answer that.
-//!
-//! The corpus links brew as a library too, and that side is pointed at this tree with a patch
-//! rather than left on the pin, so both ways into the engine are the code in front of you. Nothing
-//! is written to either manifest to do it, because a gate that edits the tree it is checking is a
-//! gate that leaves a dirty checkout behind on the run that fails. The harness's lock file is the
-//! one exception and it has to be, since a lock that pins an older version of brew is what makes
-//! cargo drop the patch in the first place. See `pointed`.
+//! Run the handwritten BrewDB regression suite and the upstream DuckDB compatibility cases.
+//! Both use this checkout for the engine library and shell.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -66,28 +49,27 @@ fn corpus(root: &Path, harness: &Path) -> Result<(), String> {
 
     pointed(root, harness)?;
 
-    println!("cargo test --test corpus in {}", harness.display());
-    let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-        .args(["test", "--test", "corpus"])
-        .arg(format!("--config={}", patch(root)))
-        // Full variable/type debug info makes LLVM's SROA pass extremely slow on the generated
-        // PostgreSQL reduce function when compiled at opt-level = 2.
-        .arg("--config=profile.dev.package.brew-parser-pg.debug=1")
-        .current_dir(harness)
-        // The corpus runs against the library and against the shell, and this is the shell. Without
-        // it the harness would find one on PATH, which on a development machine is an installed
-        // brew from some afternoon, and the run would be green about the wrong binary.
-        .env("BREW_COMPAT_BREW", &shell)
-        .env_remove("CARGO_MANIFEST_DIR")
-        .env_remove("CARGO_PKG_NAME")
-        .env_remove("CARGO_PKG_VERSION")
-        .status()
-        .map_err(|e| format!("could not run cargo: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err("the committed corpus did not pass, see the output above".to_string())
+    let target = harness.join("target");
+    for suite in [harness.to_owned(), root.join("tests/slt")] {
+        println!("cargo test --test corpus in {}", suite.display());
+        let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        command.args(["test", "--locked", "--test", "corpus", "--target-dir"]).arg(&target);
+        command.arg(format!("--config={}", patch(root)));
+        command.arg("--config=profile.dev.package.brew-parser-pg.debug=1");
+        let status = command
+            .current_dir(&suite)
+            .env("BREW_COMPAT_BREW", &shell)
+            .env("BREW_COMPAT_HARNESS", target.join("debug").join(binary("brewdb-testing")))
+            .env_remove("CARGO_MANIFEST_DIR")
+            .env_remove("CARGO_PKG_NAME")
+            .env_remove("CARGO_PKG_VERSION")
+            .status()
+            .map_err(|e| format!("could not run cargo: {e}"))?;
+        if !status.success() {
+            return Err(format!("the corpus in {} did not pass", suite.display()));
+        }
     }
+    Ok(())
 }
 
 /// Makes sure the brew the harness is about to link is the one in this tree, and says so.
@@ -179,7 +161,7 @@ fn checkout(root: &Path) -> Result<PathBuf, String> {
     if let Some(set) = std::env::var_os("BREW_TESTING_REPO") {
         let path = PathBuf::from(set);
         if path.join("Cargo.toml").is_file() {
-            return Ok(path);
+            return path.canonicalize().map_err(|e| format!("{}: {e}", path.display()));
         }
         return Err(format!(
             "BREW_TESTING_REPO is {}, which has no Cargo.toml in it",
@@ -196,7 +178,7 @@ fn beside(root: &Path) -> Result<PathBuf, String> {
         .ok_or("this repository has no parent directory to look beside")?
         .join("brewdb-testing");
     if path.join("Cargo.toml").is_file() {
-        return Ok(path);
+        return path.canonicalize().map_err(|e| format!("{}: {e}", path.display()));
     }
     Err(format!(
         "there is no compatibility harness at {}\n  clone it with \
