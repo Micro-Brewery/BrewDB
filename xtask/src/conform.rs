@@ -50,10 +50,10 @@ fn corpus(root: &Path, harness: &Path) -> Result<(), String> {
     pointed(root, harness)?;
 
     let target = harness.join("target");
-    for suite in [harness.to_owned(), root.join("tests/slt")] {
-        println!("cargo test --test corpus in {}", suite.display());
+    for (suite, test) in [(harness.to_owned(), "corpus"), (root.join("tests"), "slt")] {
+        println!("cargo test --test {test} in {}", suite.display());
         let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-        command.args(["test", "--locked", "--test", "corpus", "--target-dir"]).arg(&target);
+        command.args(["test", "--locked", "--test", test, "--target-dir"]).arg(&target);
         command.arg(format!("--config={}", patch(root)));
         command.arg("--config=profile.dev.package.brew-parser-pg.debug=1");
         let status = command
@@ -66,7 +66,7 @@ fn corpus(root: &Path, harness: &Path) -> Result<(), String> {
             .status()
             .map_err(|e| format!("could not run cargo: {e}"))?;
         if !status.success() {
-            return Err(format!("the corpus in {} did not pass", suite.display()));
+            return Err(format!("the {test} suite in {} did not pass", suite.display()));
         }
     }
     Ok(())
