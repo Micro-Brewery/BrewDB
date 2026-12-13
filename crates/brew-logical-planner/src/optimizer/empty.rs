@@ -187,9 +187,9 @@ fn columns_of(plan: &mut Plan, at: NodeRef) -> Option<(u32, Slice)> {
         let matched_relation = plan.node(at);
 
         if let Some((columns, index)) = matched_relation
-            .downcast_ref::<logical::TableScan>()
+            .catalog_scan()
             .copied()
-            .map(|logical::TableScan { index, columns, .. }| (columns, index))
+            .map(|logical::CatalogScan { index, columns, .. }| (columns, index))
             .or_else(|| {
                 matched_relation
                     .downcast_ref::<logical::Values>()
@@ -198,7 +198,7 @@ fn columns_of(plan: &mut Plan, at: NodeRef) -> Option<(u32, Slice)> {
             })
             .or_else(|| {
                 matched_relation
-                    .downcast_ref::<logical::TableFunction>()
+                    .function_scan()
                     .copied()
                     .map(|logical::TableFunction { index, columns, .. }| (columns, index))
             })

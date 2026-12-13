@@ -194,14 +194,14 @@ impl Reader<'_> {
                 let alias = read_name(plan, c)?;
                 let index = read_table_index(c)?;
                 let columns = read_schema(plan, c)?;
-                Ok(Built::leaf(Box::new(logical::TableScan {
+                Ok(Built::leaf(Box::new(logical::TableScan::Catalog(logical::CatalogScan {
                     catalog,
                     schema,
                     table,
                     alias,
                     index,
                     columns,
-                }) as Box<dyn crate::plan::LogicalOperator>))
+                })) as Box<dyn crate::plan::LogicalOperator>))
             }
             "Values" => {
                 let index = read_table_index(c)?;
@@ -232,18 +232,20 @@ impl Reader<'_> {
                 let index = read_table_index(c)?;
                 let columns = read_schema(plan, c)?;
                 let ordinality = c.eat_word("ordinality");
-                Ok(Built::leaf(Box::new(logical::TableFunction {
+                Ok(Built::leaf(Box::new(logical::TableScan::Function(logical::TableFunction {
                     index,
                     function,
+                    builtin: brew_functions::TableFunction::lookup(plan.string(function)),
                     args,
                     options,
                     settings,
                     columns,
                     ordinality,
-                }) as Box<dyn crate::plan::LogicalOperator>))
+                })) as Box<dyn crate::plan::LogicalOperator>))
             }
             "LateralFunction" => {
                 let function = read_name(plan, c)?;
+                let builtin = brew_functions::TableFunction::lookup(plan.string(function));
                 c.expect_word("args")?;
                 c.expect("=")?;
                 let args = read_expr_list(plan, c)?;
@@ -256,6 +258,7 @@ impl Reader<'_> {
                         input,
                         index,
                         function,
+                        builtin,
                         args,
                         options,
                         settings,
@@ -1753,6 +1756,16 @@ mod tests {
 
     use super::*;
     use crate::plan::print::{RESERVED, is_plain_identifier};
+
+    #[test]
+    fn legacy_get_plans_print_as_table_scans() {
+        let old = "Get memory.main.t AS t #0 [id::INTEGER]";
+        let canonical = "TableScan memory.main.t AS t #0 [id::INTEGER]";
+        for text in [old, canonical] {
+            let plan = Plan::parse(text).unwrap();
+            assert_eq!(plan.to_string().trim_end(), canonical);
+        }
+    }
 
     #[test]
     fn a_type_annotation_ends_where_the_type_does() {

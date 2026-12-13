@@ -1127,8 +1127,8 @@ mod custom_table_storage {
     use brew_pipeline::Pool;
     use brew_storage::engine::{TableStorage, TableWriter, TxnContext};
     use brew_storage::table_scanner::{
-        DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
-        SourceStatus, TableStatistics,
+        LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus,
+        TableScanner, TableStatistics,
     };
     use brew_vector::{Chunk, Vector};
 
@@ -1151,7 +1151,7 @@ mod custom_table_storage {
     }
 
     #[derive(Debug)]
-    struct CustomDataSource {
+    struct CustomTableScanner {
         schema: Vec<Field>,
         columns: Vec<usize>,
         chunks: Vec<Vec<Vec<Value>>>,
@@ -1166,19 +1166,19 @@ mod custom_table_storage {
     }
 
     impl LocalScanCursor for CustomCursor {
-        fn next_chunk(&mut self, out: &mut Chunk) -> Result<SourceStatus> {
+        fn next_chunk(&mut self, out: &mut Chunk) -> Result<ScanStatus> {
             let Some(rows) = self.chunks.get(self.pos) else {
-                return Ok(SourceStatus::Finished);
+                return Ok(ScanStatus::Finished);
             };
             self.pos += 1;
             if rows.is_empty() {
                 let types: Vec<LogicalType> = self.schema.iter().map(|f| f.ty.clone()).collect();
                 *out = Chunk::empty(&types);
-                return Ok(SourceStatus::HaveMore);
+                return Ok(ScanStatus::HaveMore);
             }
             if self.columns.is_empty() {
                 *out = Chunk::with_rows(Vec::new(), rows.len())?;
-                return Ok(SourceStatus::HaveMore);
+                return Ok(ScanStatus::HaveMore);
             }
             let mut vectors = Vec::with_capacity(self.columns.len());
             for (out_idx, &col_idx) in self.columns.iter().enumerate() {
@@ -1186,11 +1186,11 @@ mod custom_table_storage {
                 vectors.push(Vector::from_values(self.schema[out_idx].ty.clone(), &values)?);
             }
             *out = Chunk::with_rows(vectors, rows.len())?;
-            Ok(SourceStatus::HaveMore)
+            Ok(ScanStatus::HaveMore)
         }
     }
 
-    impl DataSource for CustomDataSource {
+    impl TableScanner for CustomTableScanner {
         fn name(&self) -> &'static str {
             "custom_scan"
         }
@@ -1265,14 +1265,14 @@ mod custom_table_storage {
             &self,
             _txn: &TxnContext,
             request: &ScanRequest,
-        ) -> Result<Arc<dyn DataSource>> {
+        ) -> Result<Arc<dyn TableScanner>> {
             let columns = if !self.honor_projection {
                 (0..self.schema.len()).collect()
             } else {
                 request.columns.clone()
             };
             let schema = columns.iter().map(|&idx| self.schema[idx].clone()).collect();
-            Ok(Arc::new(CustomDataSource { schema, columns, chunks: self.chunks.clone() }))
+            Ok(Arc::new(CustomTableScanner { schema, columns, chunks: self.chunks.clone() }))
         }
 
         fn create_writer(&self, _txn: &TxnContext) -> Result<Box<dyn TableWriter>> {

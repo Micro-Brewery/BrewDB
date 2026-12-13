@@ -259,19 +259,8 @@ impl SeriesScanShared {
         if self.projection_width == 0 {
             return Chunk::with_rows(Vec::new(), count);
         }
-        // A valid run can cross zero even if step * offset exceeds i64.
-        let values = match self.steps.as_ref() {
-            Stepping::Even { step, .. } => {
-                let mut at = self.steps.at(offset);
-                let mut values = Vec::with_capacity(count);
-                for _ in 0..count {
-                    values.push(at);
-                    at = at.wrapping_add(*step);
-                }
-                values
-            }
-            Stepping::Listed(values) => values[offset..end].to_vec(),
-        };
+        let mut values = Vec::with_capacity(count);
+        self.steps.append_range(offset..end, &mut values);
         let column = Vector::flat(self.ty.clone(), Data::Int64(values.into()))?;
         Chunk::with_rows(vec![column; self.projection_width], count)
     }

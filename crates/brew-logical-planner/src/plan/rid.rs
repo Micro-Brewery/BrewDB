@@ -121,7 +121,10 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Carried]) -> Carried {
             self.out = Carried::none();
         }
         fn visit_table_scan(&mut self, op: &logical::TableScan) {
-            self.out = Carried::of(op.index);
+            self.out = match op {
+                logical::TableScan::Catalog(scan) => Carried::of(scan.index),
+                logical::TableScan::Function(_) => Carried::none(),
+            };
         }
         fn visit_table_fetch(&mut self, op: &logical::TableFetch) {
             self.out = Carried::of(op.index);
@@ -175,9 +178,6 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Carried]) -> Carried {
             self.out = Carried::none();
         }
         fn visit_values(&mut self, _: &logical::Values) {
-            self.out = Carried::none();
-        }
-        fn visit_table_function(&mut self, _: &logical::TableFunction) {
             self.out = Carried::none();
         }
         fn visit_lateral_function(&mut self, _: &logical::LateralFunction) {
@@ -278,14 +278,14 @@ mod tests {
             Field::new("b", LogicalType::Integer),
         ]);
         let name = plan.intern("t");
-        plan.add_node(logical::TableScan {
+        plan.add_node(logical::TableScan::Catalog(logical::CatalogScan {
             catalog: name,
             schema: name,
             table: name,
             alias: name,
             index,
             columns,
-        })
+        }))
     }
 
     /// A column reference of integer type.
@@ -449,15 +449,16 @@ mod tests {
         let columns = plan.add_fields(&[Field::new("a", LogicalType::Integer)]);
         let name = plan.intern("range");
         let empty = plan.add_expr_list(&[]);
-        let node = plan.add_node(logical::TableFunction {
+        let node = plan.add_node(logical::TableScan::Function(logical::TableFunction {
             index: 0,
             function: name,
+            builtin: brew_functions::TableFunction::lookup(plan.string(name)),
             args: empty,
             options: empty,
             settings: empty,
             columns,
             ordinality: false,
-        });
+        }));
         plan.set_root(node);
         assert!(root(&plan).is_empty());
 
@@ -509,6 +510,7 @@ mod tests {
             input,
             index: 1,
             function: name,
+            builtin: brew_functions::TableFunction::lookup(plan.string(name)),
             args: empty,
             options: empty,
             settings: empty,

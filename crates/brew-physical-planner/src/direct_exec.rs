@@ -12,7 +12,7 @@ use brew_logical_planner::direct::{
     Action, Change, Direct, Fill, FrontRead, Given, Item, Limit, Lookup, Pick, PointWrite,
     RANGE_ROWS, RangeRead, Set, Shape, Source, Target, Targets, Upsert,
 };
-use brew_logical_planner::{NodeRef, Plan, TableScan};
+use brew_logical_planner::{NodeRef, Plan};
 use brew_storage::engine::TableStorage;
 use brew_storage::{Point, PointLookup, Reach, RowStorage, RowStorageMut, Spot, TableResolver};
 use brew_vector::{Chunk, Vector};
@@ -790,7 +790,7 @@ pub fn result_types(
     let reads = |plan: &Plan| {
         (0..plan.node_count())
             .filter_map(|at| NodeRef::try_from(at).ok())
-            .any(|at| plan.node(at).is::<TableScan>())
+            .any(|at| plan.node(at).catalog_scan().is_some())
     };
     match &bound {
         Bound::Query(plan) if !reads(plan) => {}
@@ -1847,7 +1847,9 @@ mod tests {
     use brew_storage::memory::MemoryTable;
     use brew_storage::persisted::{Constraints, PersistedTable, StoredPart};
     use brew_storage::rows::Rows;
-    use brew_storage::table_scanner::{DataSource, ScanCapabilities, ScanRequest, TableStatistics};
+    use brew_storage::table_scanner::{
+        ScanCapabilities, ScanRequest, TableScanner, TableStatistics,
+    };
 
     use super::*;
 
@@ -2434,7 +2436,7 @@ mod tests {
         fn capabilities(&self) -> ScanCapabilities {
             ScanCapabilities::default()
         }
-        fn create_scanner(&self, _: &TxnContext, _: &ScanRequest) -> Result<Arc<dyn DataSource>> {
+        fn create_scanner(&self, _: &TxnContext, _: &ScanRequest) -> Result<Arc<dyn TableScanner>> {
             Err(Error::not_implemented("mock"))
         }
         fn create_writer(&self, _: &TxnContext) -> Result<Box<dyn TableWriter>> {

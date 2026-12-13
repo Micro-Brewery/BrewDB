@@ -215,8 +215,8 @@ pub(crate) fn span(plan: &Plan, binding: ColumnBinding, depth: u32) -> Option<(i
     {
         let matched_relation = plan.node(producer(plan, binding.table)?);
 
-        if let Some(logical::TableScan { index, columns, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
+        if let Some(logical::CatalogScan { index, columns, .. }) =
+            matched_relation.catalog_scan().copied()
         {
             {
                 let name = &plan.field_list(columns).get(binding.column as usize)?.name;
@@ -270,13 +270,13 @@ fn scanned(
         let matched_relation = plan.node(at);
 
         if let Some((columns, index)) = matched_relation
-            .downcast_ref::<logical::TableScan>()
+            .catalog_scan()
             .copied()
-            .and_then(|logical::TableScan { index, columns, .. }| {
+            .and_then(|logical::CatalogScan { index, columns, .. }| {
                 (index == table).then_some((columns, index))
             })
             .or_else(|| {
-                matched_relation.downcast_ref::<logical::TableFunction>().copied().and_then(
+                matched_relation.function_scan().copied().and_then(
                     |logical::TableFunction { index, columns, .. }| {
                         (index == table).then_some((columns, index))
                     },

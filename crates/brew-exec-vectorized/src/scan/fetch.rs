@@ -32,8 +32,9 @@ use brew_storage::engine::TableStorage;
 use brew_storage::format::{ParquetFileReader, default_format_inspector};
 use brew_vector::{Chunk, Data};
 
-use crate::scan::source::{file_arguments, positions};
+use crate::scan::source::file_arguments;
 use crate::schema::Schema;
+use brew_functions::file_scan::positions;
 use brew_physical_planner::{Prepared, Scratch};
 
 /// Reads the rows its input names out of one Parquet file.
@@ -224,6 +225,7 @@ impl Fetch {
         let mut reader = default_format_inspector().open_parquet_reader(&self.path)?;
         let held = reader.fields();
         reader.project(&positions(
+            default_format_inspector(),
             brew_functions::TableFunction::ReadParquet,
             &self.wanted,
             &held,
@@ -240,7 +242,7 @@ impl Fetch {
     ///
     /// Almost always nothing, because the plan's types came from this file's own footer. It is not
     /// nothing when the file was replaced between binding and running, which is the same case
-    /// [`FileScan::conform`](crate::scan::source::FileScan) covers and is covered the same way.
+    /// the file scanner covers and is covered the same way.
     fn conform(&self, chunk: Chunk) -> Result<Chunk> {
         let rows = chunk.len();
         let settled = self.wanted.iter().enumerate().all(|(at, field)| {

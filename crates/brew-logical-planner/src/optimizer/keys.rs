@@ -397,8 +397,8 @@ pub(crate) fn scans(plan: &Plan, at: NodeRef, stats: &Facts) -> Option<u64> {
     {
         let matched_relation = plan.node(at);
 
-        if (matched_relation.is::<logical::TableScan>())
-            || (matched_relation.is::<logical::TableFunction>())
+        if (matched_relation.catalog_scan().is_some())
+            || (matched_relation.function_scan().is_some())
         {
             estimate::rows(plan, at, stats)
         } else {
@@ -425,8 +425,8 @@ pub(crate) fn copyable(plan: &Plan, at: NodeRef) -> bool {
     {
         let matched_relation = plan.node(at);
 
-        if (matched_relation.is::<logical::TableScan>())
-            || (matched_relation.is::<logical::TableFunction>())
+        if (matched_relation.catalog_scan().is_some())
+            || (matched_relation.function_scan().is_some())
         {
             true
         } else if let Some(logical::Filter { input, predicate }) =
@@ -503,50 +503,18 @@ pub(crate) fn copied(
     {
         let matched_relation = plan.node(at).snapshot();
 
-        if let Some(logical::TableScan { catalog, schema, table, alias, index, columns }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
-        {
-            {
-                let fresh = walk::fresh_index(plan);
-                let copy = Box::new(logical::TableScan {
-                    catalog,
-                    schema,
-                    table,
-                    alias,
-                    index: fresh,
-                    columns,
-                }) as Box<dyn crate::plan::LogicalOperator>;
-                let node = plan.add_node_at(copy, span);
-                carry(plan, index, fresh);
-                renames.push((index, fresh));
-                Some(node)
+        if let Some(mut scan) = matched_relation.downcast_ref::<logical::TableScan>().copied() {
+            let index = scan.index();
+            let fresh = walk::fresh_index(plan);
+            match &mut scan {
+                logical::TableScan::Catalog(source) => source.index = fresh,
+                logical::TableScan::Function(source) => source.index = fresh,
             }
-        } else if let Some(logical::TableFunction {
-            index,
-            function,
-            args,
-            options,
-            settings,
-            columns,
-            ordinality,
-        }) = matched_relation.downcast_ref::<logical::TableFunction>().copied()
-        {
-            {
-                let fresh = walk::fresh_index(plan);
-                let copy = Box::new(logical::TableFunction {
-                    index: fresh,
-                    function,
-                    args,
-                    options,
-                    settings,
-                    columns,
-                    ordinality,
-                }) as Box<dyn crate::plan::LogicalOperator>;
-                let node = plan.add_node_at(copy, span);
-                carry(plan, index, fresh);
-                renames.push((index, fresh));
-                Some(node)
-            }
+            let node = plan.add_node_at(scan, span);
+            plan.copy_scan_binding(index, fresh);
+            carry(plan, index, fresh);
+            renames.push((index, fresh));
+            Some(node)
         } else if let Some(logical::Filter { input, predicate }) =
             matched_relation.downcast_ref::<logical::Filter>().copied()
         {

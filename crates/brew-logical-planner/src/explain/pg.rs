@@ -397,9 +397,9 @@ pub(super) fn outputs(plan: &Plan, at: NodeRef) -> Vec<(ColumnBinding, LogicalTy
         let matched_relation = plan.node(at);
 
         if let Some((columns, index)) = matched_relation
-            .downcast_ref::<logical::TableScan>()
+            .catalog_scan()
             .copied()
-            .map(|logical::TableScan { index, columns, .. }| (columns, index))
+            .map(|logical::CatalogScan { index, columns, .. }| (columns, index))
             .or_else(|| {
                 matched_relation
                     .downcast_ref::<logical::Values>()
@@ -408,7 +408,7 @@ pub(super) fn outputs(plan: &Plan, at: NodeRef) -> Vec<(ColumnBinding, LogicalTy
             })
             .or_else(|| {
                 matched_relation
-                    .downcast_ref::<logical::TableFunction>()
+                    .function_scan()
                     .copied()
                     .map(|logical::TableFunction { index, columns, .. }| (columns, index))
             })
@@ -989,9 +989,14 @@ impl Builder<'_> {
                     let shown = self.node(input, None);
                     self.filtered(shown, predicate, at)
                 }
-            } else if let Some(logical::TableScan {
-                catalog, schema, table, index, columns, ..
-            }) = matched_relation.downcast_ref::<logical::TableScan>().copied()
+            } else if let Some(logical::CatalogScan {
+                catalog,
+                schema,
+                table,
+                index,
+                columns,
+                ..
+            }) = matched_relation.catalog_scan().copied()
             {
                 self.seq_scan(
                     at,
@@ -1024,7 +1029,7 @@ impl Builder<'_> {
                     shown
                 }
             } else if let Some(logical::TableFunction { index, function, args, .. }) =
-                matched_relation.downcast_ref::<logical::TableFunction>().copied()
+                matched_relation.function_scan().copied()
             {
                 {
                     let mut shown = self.function_scan(index, plan.string(function), args);

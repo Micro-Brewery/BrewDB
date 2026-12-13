@@ -89,13 +89,12 @@ use crate::join::sideways::{self, Exact, Keyed, Sideways, Stored};
 use crate::query::Query;
 use crate::register::registries;
 use crate::scan::buffer::Buffered;
-use crate::scan::contents::{bloom_probe, contents, parquet_tables};
 use crate::scan::fetch::{Fetch, TableFetch};
 use crate::scan::jsonwalk::LateralJson;
 use crate::scan::setop::SetOp;
 use crate::scan::source::{
-    CaskScanCursor, DataSourceScanCursor, Dummy, FileScan, Filters, Frequencies,
-    ProjectionDistinct, Pushdown, Series, Summary, Values,
+    CaskScanCursor, Dummy, FileScanCursor, Filters, Frequencies, ProjectionDistinct, Pushdown,
+    ScannerCursor, Series, Summary, Values,
 };
 use crate::scan::stream::{Edge, Limit};
 use crate::scan::system::Metadata;
@@ -389,9 +388,7 @@ impl<'a> Handoff<'a> {
         aside: bool,
     ) -> Self {
         let sideways = Sideways::new();
-        if let Some(logical::TableScan { index, .. }) =
-            (plan.node(get)).downcast_ref::<logical::TableScan>().copied()
-        {
+        if let Some(logical::CatalogScan { index, .. }) = (plan.node(get)).catalog_scan().copied() {
             let binding = ColumnBinding { table: index, column };
             if session.rules().enabled(Rule::GraphReduction)
                 && let Some(exact) = exact(plan, catalog, None, get, binding)
@@ -891,8 +888,8 @@ fn cask_host_groups(
     else {
         return Ok(None);
     };
-    let Some(logical::TableScan { catalog: database, schema, table, index, columns, .. }) =
-        (plan.node(source)).downcast_ref::<logical::TableScan>().copied()
+    let Some(logical::CatalogScan { catalog: database, schema, table, index, columns, .. }) =
+        (plan.node(source)).catalog_scan().copied()
     else {
         return Ok(None);
     };
@@ -1071,8 +1068,8 @@ fn cask_pair_frequencies(
     aggregates: Slice,
     top: usize,
 ) -> Result<Option<CaskPairFrequencies>> {
-    let Some(logical::TableScan { catalog: database, schema, table, index, columns, .. }) =
-        (plan.node(input)).downcast_ref::<logical::TableScan>().copied()
+    let Some(logical::CatalogScan { catalog: database, schema, table, index, columns, .. }) =
+        (plan.node(input)).catalog_scan().copied()
     else {
         return Ok(None);
     };
@@ -1619,8 +1616,8 @@ fn whole_table<'a>(
     catalog: &dyn TableResolver<'a>,
     node: NodeRef,
 ) -> Result<Option<(&'a dyn TableStorage, u32, Slice)>> {
-    let Some(logical::TableScan { catalog: database, schema, table, index, columns, .. }) =
-        (plan.node(node)).downcast_ref::<logical::TableScan>().copied()
+    let Some(logical::CatalogScan { catalog: database, schema, table, index, columns, .. }) =
+        (plan.node(node)).catalog_scan().copied()
     else {
         return Ok(None);
     };
@@ -1926,9 +1923,7 @@ fn traced(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Option<ColumnBi
     {
         let matched_relation = plan.node(node);
 
-        if let Some(logical::TableScan { index, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
-        {
+        if let Some(logical::CatalogScan { index, .. }) = matched_relation.catalog_scan().copied() {
             (binding.table == index).then_some(binding)
         } else if let Some(logical::Project { input, index, exprs, .. }) =
             matched_relation.downcast_ref::<logical::Project>().copied()
@@ -2145,7 +2140,7 @@ fn count_scan_bound(
     {
         let matched_relation = plan.node(node);
 
-        if matched_relation.is::<logical::TableScan>() {
+        if matched_relation.catalog_scan().is_some() {
             known_rows(plan, catalog, node)
         } else if let Some((input,)) = matched_relation
             .downcast_ref::<logical::Filter>()
@@ -2746,225 +2741,78 @@ impl<'a> Building<'a, '_> {
         parent
     }
 
-    /// Every call that stands where a table goes, which is a file scan, a metadata table or a
-    /// series.
-    ///
-    /// Its own function for the reason [`Self::join`] is: [`Self::node`] recurses once per plan
-    /// node and a debug frame carries every local of every arm. This arm is a match of its own
-    /// with a couple of dozen branches under it, none of which can recurse, so it is pure weight
-    /// on a frame that every deep plan pays for.
-    ///
-    /// It reads the node again rather than being handed the six fields, because six more
-    /// arguments is a signature nobody can call correctly and the read is a slice index.
-    fn table_function(&mut self, reference: NodeRef) -> Result<Segment<'a>> {
+    /// Materialize session-dependent metadata once per execution.
+    fn metadata_cursor(&self, op: &brew_physical_planner::TableFunction) -> Result<Metadata> {
         let plan = self.plan;
-        let id = self.shape.operator(reference);
-        let pipeline = self.shape.pipeline(reference);
-        let Some(logical::TableFunction {
-            index,
-            function,
-            args,
-            options,
-            settings,
-            columns,
-            ordinality,
-        }) = (plan.node(reference)).downcast_ref::<logical::TableFunction>().copied()
-        else {
-            return Err(Error::internal("a table function was built from a node that is not one"));
-        };
-        let name = plan.string(function);
-        // Taken here rather than inside the file scan arm so that a table function that is
-        // not one leaves nothing behind for whatever is built next.
-        let runtime = self.sideways.take();
-        self.above.clear();
-        Ok(match TableFunction::lookup(name) {
-            Some(
-                function @ (TableFunction::ReadParquet
-                | TableFunction::ReadCsv
-                | TableFunction::ReadJson
-                | TableFunction::ReadNdjson
-                | TableFunction::ReadJsonObjects
-                | TableFunction::ReadNdjsonObjects
-                | TableFunction::ReadSingleJsonFile),
-            ) => {
-                let counters = self.watch(reference, id, pipeline, "FileScan", Some(name));
-                let tests = std::mem::take(&mut self.pruning);
-                self.needles.clear();
-                let scan = FileScan::new(
-                    plan, index, function, args, options, settings, columns, tests, runtime,
-                )?
-                .watched(counters.clone());
-                let schema = scan.schema().clone();
-                Segment::new(Arc::new(Watched::new(scan, counters)), schema)
-            }
-            // A call where a table goes with nothing to its left is the lateral one over the
-            // single row of a `FROM` with nothing in it, which is what its arguments read.
-            Some(TableFunction::Unnest) => {
-                let dummy = Dummy::new();
-                let below = dummy.schema().clone();
-                let unnest = LateralUnnest::new(
-                    plan,
-                    &below,
-                    index,
-                    args,
-                    columns,
-                    ordinality,
-                    self.cancel,
-                )?
-                .in_session(self.session);
-                let schema = unnest.schema().clone();
-                let counters = self.watch(reference, id, pipeline, "Unnest", None);
-                Segment::new(Arc::new(dummy), below)
-                    .then(Arc::new(Watched::new(unnest, counters)), schema)
-            }
-            Some(function @ (TableFunction::JsonEach | TableFunction::JsonTree)) => {
-                let dummy = Dummy::new();
-                let below = dummy.schema().clone();
-                let walk = LateralJson::new(
-                    plan,
-                    &below,
-                    index,
-                    function.name(),
-                    args,
-                    columns,
-                    ordinality,
-                    self.cancel,
-                )?
-                .in_session(self.session);
-                let schema = walk.schema().clone();
-                let counters = self.watch(reference, id, pipeline, "JsonWalk", Some(name));
-                Segment::new(Arc::new(dummy), below)
-                    .then(Arc::new(Watched::new(walk, counters)), schema)
-            }
-            Some(TableFunction::PragmaStorageInfo) => {
+        let brew_physical_planner::TableFunction { index, args, columns, builtin, .. } = *op;
+        match builtin {
+            TableFunction::PragmaStorageInfo => {
                 let written = pragma_name(plan, args)?;
-                let table = self.system_table(
+                self.system_table(
                     TableFunction::PragmaStorageInfo.name(),
                     Some(&written),
                     plan,
                     index,
                     columns,
+                )
+            }
+            function if function.file_metadata() => {
+                use brew_storage::table_function::TableFunctionBindData;
+                let constants = op.exprs[..args.len as usize]
+                    .iter()
+                    .map(|&expr| {
+                        plan.expr_as::<ConstantExpr>(expr)
+                            .map(|constant| plan.value(constant.value).clone())
+                            .ok_or_else(|| Error::internal("expected folded metadata argument"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let inspector = brew_storage::format::default_format_inspector();
+                let binding = brew_functions::file_metadata::FileMetadata::expanded(
+                    function,
+                    &constants,
+                    inspector,
+                    self.session.session_time_zone(),
                 )?;
-                let schema = table.schema().clone();
-                let counters = self.watch(
-                    reference,
-                    id,
-                    pipeline,
-                    "Metadata",
-                    Some(TableFunction::PragmaStorageInfo.name()),
-                );
-                Segment::new(Arc::new(Watched::new(table, counters)), schema)
+                let rows = binding.rows(inspector, plan.field_list(columns))?;
+                Metadata::new(function.name(), binding.schema(), &rows, plan, index, columns)
             }
-            Some(
-                function
-                @ (TableFunction::ReadText | TableFunction::ReadBlob | TableFunction::Glob),
-            ) => {
-                let table = contents(function, plan, args, index, columns)?;
-                let schema = table.schema().clone();
-                let counters = self.watch(reference, id, pipeline, "Metadata", Some(name));
-                Segment::new(Arc::new(Watched::new(table, counters)), schema)
+            TableFunction::BrewDeviceCard => device_card_table(plan, args, index, columns),
+            function @ (TableFunction::BrewStrategies
+            | TableFunction::BrewLinks
+            | TableFunction::BrewWriteMetrics
+            | TableFunction::BrewCodecMetrics
+            | TableFunction::BrewStatementMetrics
+            | TableFunction::DuckdbKeywords
+            | TableFunction::DuckdbTypes
+            | TableFunction::DuckdbFunctions
+            | TableFunction::DuckdbSettings
+            | TableFunction::DuckdbDatabases
+            | TableFunction::DuckdbSchemas
+            | TableFunction::DuckdbTables
+            | TableFunction::DuckdbViews
+            | TableFunction::DuckdbTriggers
+            | TableFunction::DuckdbSequences
+            | TableFunction::DuckdbIndexes
+            | TableFunction::DuckdbDependencies
+            | TableFunction::DuckdbConstraints
+            | TableFunction::DuckdbColumns
+            | TableFunction::DuckdbExtensions
+            | TableFunction::DuckdbOptimizers
+            | TableFunction::DuckdbDialects
+            | TableFunction::DuckdbGrammarExtensions
+            | TableFunction::DuckdbVariables
+            | TableFunction::DuckdbPreparedStatements
+            | TableFunction::PragmaVersion
+            | TableFunction::PragmaPlatform
+            | TableFunction::PragmaUserAgent
+            | TableFunction::PragmaDatabaseSize
+            | TableFunction::PragmaShowTables
+            | TableFunction::PragmaShowDatabases
+            | TableFunction::PragmaShowTablesExpanded) => {
+                self.system_table(function.name(), None, plan, index, columns)
             }
-            Some(
-                function @ (TableFunction::ParquetMetadata
-                | TableFunction::ParquetSchema
-                | TableFunction::ParquetKvMetadata
-                | TableFunction::ParquetFileMetadata
-                | TableFunction::ParquetFullMetadata),
-            ) => {
-                let kind = match function {
-                    TableFunction::ParquetMetadata => {
-                        brew_storage::format::ParquetMetadataKind::Columns
-                    }
-                    TableFunction::ParquetSchema => {
-                        brew_storage::format::ParquetMetadataKind::Schema
-                    }
-                    TableFunction::ParquetKvMetadata => {
-                        brew_storage::format::ParquetMetadataKind::KeyValue
-                    }
-                    TableFunction::ParquetFileMetadata => {
-                        brew_storage::format::ParquetMetadataKind::File
-                    }
-                    TableFunction::ParquetFullMetadata => {
-                        brew_storage::format::ParquetMetadataKind::Full
-                    }
-                    _ => return Err(Error::internal("a parquet table with no footer table")),
-                };
-                let zone = self.session.session_time_zone();
-                let table = parquet_tables(function, kind, plan, args, index, columns, zone)?;
-                let schema = table.schema().clone();
-                let counters = self.watch(reference, id, pipeline, "Metadata", Some(name));
-                Segment::new(Arc::new(Watched::new(table, counters)), schema)
-            }
-            Some(TableFunction::ParquetBloomProbe) => {
-                let zone = self.session.session_time_zone();
-                let table = bloom_probe(plan, args, index, columns, zone)?;
-                let schema = table.schema().clone();
-                let counters = self.watch(reference, id, pipeline, "Metadata", Some(name));
-                Segment::new(Arc::new(Watched::new(table, counters)), schema)
-            }
-            Some(TableFunction::BrewDeviceCard) => {
-                let table = device_card_table(plan, args, index, columns)?;
-                let schema = table.schema().clone();
-                let counters = self.watch(
-                    reference,
-                    id,
-                    pipeline,
-                    "Metadata",
-                    Some(TableFunction::BrewDeviceCard.name()),
-                );
-                Segment::new(Arc::new(Watched::new(table, counters)), schema)
-            }
-            Some(
-                function @ (TableFunction::BrewStrategies
-                | TableFunction::BrewLinks
-                | TableFunction::BrewWriteMetrics
-                | TableFunction::BrewCodecMetrics
-                | TableFunction::BrewStatementMetrics
-                | TableFunction::DuckdbKeywords
-                | TableFunction::DuckdbTypes
-                | TableFunction::DuckdbFunctions
-                | TableFunction::DuckdbSettings
-                | TableFunction::DuckdbDatabases
-                | TableFunction::DuckdbSchemas
-                | TableFunction::DuckdbTables
-                | TableFunction::DuckdbViews
-                | TableFunction::DuckdbTriggers
-                | TableFunction::DuckdbSequences
-                | TableFunction::DuckdbIndexes
-                | TableFunction::DuckdbDependencies
-                | TableFunction::DuckdbConstraints
-                | TableFunction::DuckdbColumns
-                | TableFunction::DuckdbExtensions
-                | TableFunction::DuckdbOptimizers
-                | TableFunction::DuckdbDialects
-                | TableFunction::DuckdbGrammarExtensions
-                | TableFunction::DuckdbVariables
-                | TableFunction::DuckdbPreparedStatements
-                | TableFunction::PragmaVersion
-                | TableFunction::PragmaPlatform
-                | TableFunction::PragmaUserAgent
-                | TableFunction::PragmaDatabaseSize
-                | TableFunction::PragmaShowTables
-                | TableFunction::PragmaShowDatabases
-                | TableFunction::PragmaShowTablesExpanded),
-            ) => {
-                let table = self.system_table(function.name(), None, plan, index, columns)?;
-                let schema = table.schema().clone();
-                // `EXPLAIN` names the table rather than the operator, because every one of
-                // these is the same operator and a plan that said `Metadata` four times
-                // would not say which four tables it read.
-                let counters =
-                    self.watch(reference, id, pipeline, "Metadata", Some(function.name()));
-                Segment::new(Arc::new(Watched::new(table, counters)), schema)
-            }
-            _ => {
-                let series =
-                    Series::new(plan, index, name, args, columns, self.session, ordinality)?;
-                let schema = series.schema().clone();
-                let counters = self.watch(reference, id, pipeline, "Series", Some(name));
-                Segment::new(Arc::new(Watched::new(series, counters)), schema)
-            }
-        })
+            _ => Err(Error::internal("non-metadata function planned as a metadata scan")),
+        }
     }
 
     /// Everything a link join needs out of the catalog, or the reason it cannot be built.
@@ -3114,9 +2962,10 @@ impl<'a> Building<'a, '_> {
         } else {
             Vec::new()
         };
-        let context = SystemTableContext::new(self.session, self.memory)
+        let mut context = SystemTableContext::new(self.session, self.memory)
             .with_strategies(&strategy_rows)
             .with_optimizers(&brew_logical_planner::optimizer::UPSTREAM);
+        context.table_functions = plan.table_function_catalog.as_ref();
         let provider = self.catalog.system_tables();
         let resolved = match provider {
             Some(provider) => provider.query_rows(name, arg, context)?,
@@ -3250,8 +3099,8 @@ fn relation_column(plan: &Plan, input: NodeRef, column: u32) -> Option<ColumnBin
                 matched_relation.downcast_ref::<logical::Filter>().copied()
             {
                 at = input
-            } else if let Some(logical::TableScan { index, .. }) =
-                matched_relation.downcast_ref::<logical::TableScan>().copied()
+            } else if let Some(logical::CatalogScan { index, .. }) =
+                matched_relation.catalog_scan().copied()
             {
                 return Some(ColumnBinding { table: index, column });
             } else {

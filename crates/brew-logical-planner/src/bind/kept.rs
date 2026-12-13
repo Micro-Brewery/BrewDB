@@ -96,6 +96,7 @@ impl Kept {
             if let Some(resolver) = tables
                 && let Ok(storage) = resolver.resolve_table(catalog_name, schema, table)
             {
+                plan.bind_catalog_scan(*index, storage);
                 attach_facts(&mut plan, *index, storage, *ascending);
             }
         }
@@ -152,7 +153,7 @@ fn rebindable(plan: &Plan, watched: &Watched) -> bool {
             !{
                 let matched_relation = plan.node(at);
 
-                (matched_relation.is::<logical::TableFunction>()) || {
+                (matched_relation.function_scan().is_some()) || {
                     (matched_relation.is::<logical::LateralFunction>()) || {
                         (matched_relation.is::<logical::Fetch>()) || {
                             (matched_relation.is::<logical::TableFetch>()) || {

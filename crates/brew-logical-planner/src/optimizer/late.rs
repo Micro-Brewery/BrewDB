@@ -183,8 +183,7 @@ fn fetch(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     let fetched = {
         let matched_relation = plan.node(scan);
 
-        if let Some(logical::TableFunction { args, .. }) =
-            matched_relation.downcast_ref::<logical::TableFunction>().copied()
+        if let Some(logical::TableFunction { args, .. }) = matched_relation.function_scan().copied()
         {
             plan.add_node_at(
                 logical::Fetch {
@@ -196,8 +195,8 @@ fn fetch(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
                 },
                 span,
             )
-        } else if let Some(logical::TableScan { catalog, schema, table, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
+        } else if let Some(logical::CatalogScan { catalog, schema, table, .. }) =
+            matched_relation.catalog_scan().copied()
         {
             plan.add_node_at(
                 logical::TableFetch {
@@ -294,7 +293,7 @@ fn fetch_through_joins(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     let mut stack: Vec<(NodeRef, Vec<NodeRef>)> = vec![(join_root, vec![join_root])];
     while let Some((node, path)) = stack.pop() {
         let rel = plan.node(node);
-        if rel.is::<logical::TableScan>() {
+        if rel.catalog_scan().is_some() {
             paths.push(path);
         } else if let Some(logical::Join { left, right, kind: JoinKind::Inner, .. }) =
             rel.downcast_ref::<logical::Join>().copied()
@@ -333,9 +332,14 @@ fn fetch_through_joins(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     // Evaluate each candidate TableScan path and pick the first one with enough deferrable wide columns.
     for path in paths {
         let scan = *path.last()?;
-        let logical::TableScan {
-            index: scan_idx, catalog, schema, table, columns: scan_cols, ..
-        } = plan.node(scan).downcast_ref::<logical::TableScan>().copied()?;
+        let logical::CatalogScan {
+            index: scan_idx,
+            catalog,
+            schema,
+            table,
+            columns: scan_cols,
+            ..
+        } = plan.node(scan).catalog_scan().copied()?;
         let scan_fields = plan.field_list(scan_cols).to_vec();
         if scan_fields.iter().any(|f| f.name == FILE_ROW_NUMBER) {
             continue;
@@ -551,14 +555,14 @@ fn file_index(plan: &Plan, scan: NodeRef) -> Option<u32> {
         let matched_relation = plan.node(scan);
 
         if let Some((index,)) = matched_relation
-            .downcast_ref::<logical::TableFunction>()
+            .function_scan()
             .copied()
             .map(|logical::TableFunction { index, .. }| (index,))
             .or_else(|| {
                 matched_relation
-                    .downcast_ref::<logical::TableScan>()
+                    .catalog_scan()
                     .copied()
-                    .map(|logical::TableScan { index, .. }| (index,))
+                    .map(|logical::CatalogScan { index, .. }| (index,))
             })
         {
             Some(index)
@@ -574,14 +578,14 @@ fn file_width(plan: &Plan, scan: NodeRef) -> Option<usize> {
         let matched_relation = plan.node(scan);
 
         if let Some((columns,)) = matched_relation
-            .downcast_ref::<logical::TableFunction>()
+            .function_scan()
             .copied()
             .map(|logical::TableFunction { columns, .. }| (columns,))
             .or_else(|| {
                 matched_relation
-                    .downcast_ref::<logical::TableScan>()
+                    .catalog_scan()
                     .copied()
-                    .map(|logical::TableScan { columns, .. }| (columns,))
+                    .map(|logical::CatalogScan { columns, .. }| (columns,))
             })
         {
             Some(
@@ -724,14 +728,14 @@ fn fields(plan: &mut Plan, scan: NodeRef, columns: &[u32]) -> Slice {
         let matched_relation = plan.node(scan);
 
         if let Some((columns,)) = matched_relation
-            .downcast_ref::<logical::TableFunction>()
+            .function_scan()
             .copied()
             .map(|logical::TableFunction { columns, .. }| (columns,))
             .or_else(|| {
                 matched_relation
-                    .downcast_ref::<logical::TableScan>()
+                    .catalog_scan()
                     .copied()
-                    .map(|logical::TableScan { columns, .. }| (columns,))
+                    .map(|logical::CatalogScan { columns, .. }| (columns,))
             })
         {
             plan.field_list(columns).to_vec()
@@ -756,8 +760,8 @@ fn chain(plan: &Plan, at: NodeRef) -> Option<Vec<NodeRef>> {
         {
             let matched_relation = plan.node(node);
 
-            if (matched_relation.is::<logical::TableFunction>())
-                || (matched_relation.is::<logical::TableScan>())
+            if (matched_relation.function_scan().is_some())
+                || (matched_relation.catalog_scan().is_some())
             {
                 return Some(found);
             } else if let Some((input,)) = matched_relation
@@ -839,14 +843,14 @@ fn file_columns(plan: &Plan, chain: &[NodeRef], exprs: &[u32]) -> Option<Vec<u32
                     carried = next;
                 }
             } else if let Some((index,)) = matched_relation
-                .downcast_ref::<logical::TableFunction>()
+                .function_scan()
                 .copied()
                 .map(|logical::TableFunction { index, .. }| (index,))
                 .or_else(|| {
                     matched_relation
-                        .downcast_ref::<logical::TableScan>()
+                        .catalog_scan()
                         .copied()
-                        .map(|logical::TableScan { index, .. }| (index,))
+                        .map(|logical::CatalogScan { index, .. }| (index,))
                 })
             {
                 {
@@ -868,8 +872,8 @@ fn file_columns(plan: &Plan, chain: &[NodeRef], exprs: &[u32]) -> Option<Vec<u32
 /// Nothing when the scan is not a single file `read_parquet`, or when it already produces a column
 /// of that name, since the reader reads the last column being called that as the one it counted.
 fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
-    if let Some(logical::TableScan { index, columns, .. }) =
-        (plan.node(scan)).downcast_ref::<logical::TableScan>().copied()
+    if let Some(logical::CatalogScan { index, columns, .. }) =
+        (plan.node(scan)).catalog_scan().copied()
     {
         let mut fields = plan.field_list(columns).to_vec();
         if fields.iter().any(|field| field.name == FILE_ROW_NUMBER) {
@@ -879,8 +883,8 @@ fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
         fields.push(Field::required(FILE_ROW_NUMBER.to_string(), LogicalType::BigInt));
         let widened = plan.add_fields(&fields);
         {
-            if let Some(logical::TableScan { columns, .. }) =
-                (plan.node_mut(scan)).downcast_mut::<logical::TableScan>()
+            if let Some(logical::CatalogScan { columns, .. }) =
+                (plan.node_mut(scan)).catalog_scan_mut()
             {
                 *columns = widened
             } else {
@@ -892,17 +896,18 @@ fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
     // A column after the ordinality would take its place as the last.
     let logical::TableFunction {
         index,
-        function,
+        builtin: Some(brew_functions::TableFunction::ReadParquet),
+        function: _,
         args,
         options,
         settings,
         columns,
         ordinality: false,
-    } = (plan.node(scan)).downcast_ref::<logical::TableFunction>().copied()?
+    } = (plan.node(scan)).function_scan().copied()?
     else {
         return None;
     };
-    if plan.string(function) != "read_parquet" || plan.expr_list(args).len() != 1 {
+    if plan.expr_list(args).len() != 1 {
         return None;
     }
     // A filename or a partition column is not in the file, so the fetch could not read it back.
@@ -916,6 +921,15 @@ fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
     }
     let at = u32::try_from(fields.len()).ok()?;
     fields.push(Field::required(FILE_ROW_NUMBER.to_string(), LogicalType::BigInt));
+    if let Some(bound) = plan.bound_scan_mut(index) {
+        // The ordinal is appended to the original storage schema, even if earlier pruning
+        // has already narrowed the logical output.
+        let file =
+            bound.storage.as_any().downcast_ref::<brew_functions::file_scan::FileTableStorage>()?;
+        bound.request.columns.push(bound.storage.schema().len());
+        bound.request.count_only = false;
+        bound.storage = std::sync::Arc::new(file.with_row_number());
+    }
     let widened = plan.add_fields(&fields);
 
     let mut names = plan.name_list(options).to_vec();
@@ -929,7 +943,7 @@ fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
 
     {
         if let Some(logical::TableFunction { columns, options, settings, .. }) =
-            (plan.node_mut(scan)).downcast_mut::<logical::TableFunction>()
+            (plan.node_mut(scan)).function_scan_mut()
         {
             {
                 *columns = widened;

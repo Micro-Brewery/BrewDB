@@ -81,6 +81,37 @@ impl Pass for LimitPushdown {
     }
 }
 
+/// Keep the SQL limit for offset and for sources treating the limit as a hint.
+/// A remaining filter, sort or join between the limit and the scan blocks this rule.
+fn bound_scan(plan: &mut Plan, at: NodeRef, shared: &[NodeRef]) {
+    let Some(&logical::Limit { input, count: Bound::Rows(count), offset }) =
+        plan.node(at).downcast_ref()
+    else {
+        return;
+    };
+    let offset = match offset {
+        Bound::Rows(rows) => rows,
+        Bound::All => 0,
+        Bound::Read(_) => return,
+    };
+    let Some(scan) = plan.node(input).downcast_ref::<logical::TableScan>() else { return };
+    if shared.contains(&input) || matches!(scan, logical::TableScan::Function(f) if f.ordinality) {
+        return;
+    }
+    let index = scan.index();
+    let limit = count.checked_add(offset);
+    if let Some(scan) = plan.bound_scan_mut(index)
+        && scan.storage.capabilities().limit_pushdown
+    {
+        scan.request.limit = limit;
+    } else if let Some(scan) = plan.catalog_requests.get_mut(&index)
+        && scan.capabilities.limit_pushdown
+        && scan.request.filters.is_empty()
+    {
+        scan.request.limit = limit;
+    }
+}
+
 /// Gives each recursive `WITH` that the query reads only through a limit the number of rows that
 /// limit reads, see the module.
 pub fn bound_recursions(plan: &mut Plan) {
@@ -180,12 +211,14 @@ pub fn push(plan: &mut Plan) {
 /// [`push`], keeping a limit with an offset over a projection that calls something volatile when
 /// `skipped` says that the projection computes the rows the offset skips. See the module.
 pub fn push_computing(plan: &mut Plan, skipped: bool) {
-    let shared = shared(plan);
-    for node in top_down(plan) {
+    let nodes = top_down(plan);
+    let shared = shared(plan, &nodes);
+    for node in nodes {
         let mut at = node;
         while let Some(below) = swap(plan, at, &shared, skipped) {
             at = below;
         }
+        bound_scan(plan, at, &shared);
     }
 }
 
@@ -237,10 +270,10 @@ fn swap(plan: &mut Plan, at: NodeRef, shared: &[NodeRef], skipped: bool) -> Opti
 /// Empty on every plan the binder builds today. It is worked out once per run rather than asked for
 /// per swap, because the answer does not change: a swap rewrites two slots and points them at nodes
 /// that were already being pointed at.
-fn shared(plan: &Plan) -> Vec<NodeRef> {
+fn shared(plan: &Plan, nodes: &[NodeRef]) -> Vec<NodeRef> {
     let mut seen = Vec::new();
     let mut twice = Vec::new();
-    for node in top_down(plan) {
+    for &node in nodes {
         for child in plan.node(node).inputs() {
             if seen.contains(&child) {
                 twice.push(child);

@@ -546,8 +546,8 @@ pub fn rows_stat_into(
         // The catalog counted these rather than estimating them, so the count is the count. That
         // is the one exact number a plan starts from today and it is why the histogram does not
         // read all unknown: a scan knows, and everything above it stops knowing.
-        if let Some(logical::TableScan { catalog, schema, table, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
+        if let Some(logical::CatalogScan { catalog, schema, table, .. }) =
+            matched_relation.catalog_scan().copied()
         {
             stats.get(&Key::Rows {
                 catalog: plan.string(catalog),
@@ -570,7 +570,7 @@ pub fn rows_stat_into(
         // stay unknown. Guessing on behalf of all of them is the failure mode this module exists to
         // avoid.
         if let Some(logical::TableFunction { index, .. }) =
-            matched_relation.downcast_ref::<logical::TableFunction>().copied()
+            matched_relation.function_scan().copied()
         {
             plan.measured(index)
         } else
@@ -1352,8 +1352,8 @@ fn condition(
         return None;
     }
     let names = {
-        if let Some(logical::TableScan { columns, .. }) =
-            (plan.node(input)).downcast_ref::<logical::TableScan>().copied()
+        if let Some(logical::CatalogScan { columns, .. }) =
+            (plan.node(input)).catalog_scan().copied()
         {
             plan.field_list(columns)
         } else {
@@ -1570,7 +1570,7 @@ fn held_by(plan: &Plan, binding: ColumnBinding, stats: &Facts) -> Option<u64> {
         let carried = {
             let matched_relation = plan.node(at);
 
-            if matched_relation.is::<logical::TableScan>() {
+            if matched_relation.catalog_scan().is_some() {
                 return rows_stat(plan, at, stats).value().copied();
             } else if let Some((list,)) = matched_relation
                 .downcast_ref::<logical::Project>()
@@ -1604,7 +1604,7 @@ fn held_by(plan: &Plan, binding: ColumnBinding, stats: &Facts) -> Option<u64> {
 fn scanned_rows(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<u64> {
     let mut at = node;
     for _ in 0..16 {
-        if (plan.node(at)).is::<logical::TableScan>() {
+        if (plan.node(at)).catalog_scan().is_some() {
             return rows_stat(plan, at, stats).value().copied();
         }
         match (plan.node(at).arity(), plan.node(at).input(0)) {
@@ -1663,12 +1663,12 @@ fn scanned_fields(plan: &Plan, input: NodeRef) -> Option<&[Field]> {
         let matched_relation = plan.node(input);
 
         if let Some((columns,)) = matched_relation
-            .downcast_ref::<logical::TableScan>()
+            .catalog_scan()
             .copied()
-            .map(|logical::TableScan { columns, .. }| (columns,))
+            .map(|logical::CatalogScan { columns, .. }| (columns,))
             .or_else(|| {
                 matched_relation
-                    .downcast_ref::<logical::TableFunction>()
+                    .function_scan()
                     .copied()
                     .map(|logical::TableFunction { columns, .. }| (columns,))
             })
@@ -2147,12 +2147,12 @@ fn asked<'a>(
         let matched_relation = plan.node(input);
 
         if let Some((columns,)) = matched_relation
-            .downcast_ref::<logical::TableScan>()
+            .catalog_scan()
             .copied()
-            .map(|logical::TableScan { columns, .. }| (columns,))
+            .map(|logical::CatalogScan { columns, .. }| (columns,))
             .or_else(|| {
                 matched_relation
-                    .downcast_ref::<logical::TableFunction>()
+                    .function_scan()
                     .copied()
                     .map(|logical::TableFunction { columns, .. }| (columns,))
             })
@@ -2242,8 +2242,8 @@ fn follow(
     {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::TableScan { catalog, schema, table, index, columns, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
+        if let Some(logical::CatalogScan { catalog, schema, table, index, columns, .. }) =
+            matched_relation.catalog_scan().copied()
         {
             {
                 let Some(field) = plan.field_list(columns).get(position) else {
@@ -2270,7 +2270,7 @@ fn follow(
                 ceiling(stats.get(&Key::Rows { catalog, schema, table }))
             }
         } else if let Some(logical::TableFunction { index, columns, .. }) =
-            matched_relation.downcast_ref::<logical::TableFunction>().copied()
+            matched_relation.function_scan().copied()
         {
             {
                 let Some(field) = plan.field_list(columns).get(position) else {
@@ -2559,8 +2559,8 @@ pub fn named(plan: &Plan, near: NodeRef, conditions: &[ExprRef]) -> Option<(f64,
                     predicates.push(predicate);
                     at = input;
                 }
-            } else if let Some(logical::TableScan { index, columns, .. }) =
-                matched_relation.downcast_ref::<logical::TableScan>().copied()
+            } else if let Some(logical::CatalogScan { index, columns, .. }) =
+                matched_relation.catalog_scan().copied()
             {
                 break 'named_loop (index, columns);
             } else {
@@ -2595,8 +2595,8 @@ pub fn named(plan: &Plan, near: NodeRef, conditions: &[ExprRef]) -> Option<(f64,
     }
     let (key, far) = pair?;
     let key = &plan.field_list(columns).get(key.column as usize)?.name;
-    let logical::TableScan { columns: held, .. } =
-        (plan.node(producer(plan, far.table)?)).downcast_ref::<logical::TableScan>().copied()?;
+    let logical::CatalogScan { columns: held, .. } =
+        (plan.node(producer(plan, far.table)?)).catalog_scan().copied()?;
     let column = &plan.field_list(held).get(far.column as usize)?.name;
     let mut kept: Option<Vec<Bound>> = None;
     for &predicate in &predicates {
@@ -2718,8 +2718,8 @@ fn degree(plan: &Plan, at: NodeRef, column: ColumnBinding, depth: u32) -> Option
             matched_relation.downcast_ref::<logical::Filter>().copied()
         {
             degree(plan, input, column, depth)
-        } else if let Some(logical::TableScan { index, columns, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
+        } else if let Some(logical::CatalogScan { index, columns, .. }) =
+            matched_relation.catalog_scan().copied()
             && (index == column.table)
         {
             {

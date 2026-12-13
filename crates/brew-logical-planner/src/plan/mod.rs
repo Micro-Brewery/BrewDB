@@ -81,7 +81,7 @@ pub use reducer::{Edge, Extreme, Key, Leaf, Reducer};
 pub use rid::{Carried, rids_of};
 pub use seams::seams_of;
 pub use shape::{ROOT, Shape};
-pub use tree::{Plan, Watched};
+pub use tree::{BoundTableScan, Plan, Watched};
 pub use types::{
     Bound, BuildSide, JoinKind, SetOpKind, Share, WindowBound, WindowExclude, WindowFrame,
     WindowUnit,
@@ -98,10 +98,10 @@ pub type OperatorRef = u32;
 pub type PipelineRef = u32;
 
 pub use crate::operators::{
-    Aggregate, Consistent, CrossProduct, CteScan, DependentJoin, Distinct, Dummy, Explain,
-    ExpressionRoot, ExpressionScope, Fetch, Filter, GroupingSets, Join, LateralFunction, Limit,
-    LimitPercent, LimitTies, LinkJoin, LogicalOperator, LogicalOperatorVisitor, MaterializedCte,
-    Project, RecursiveCte, SetOp, Sort, TableFetch, TableFunction, TableScan, TableVisibility,
-    TopN, Values, Window,
+    Aggregate, CatalogScan, Consistent, CrossProduct, CteScan, DependentJoin, Distinct, Dummy,
+    Explain, ExpressionRoot, ExpressionScope, Fetch, Filter, GroupingSets, Join, LateralFunction,
+    Limit, LimitPercent, LimitTies, LinkJoin, LogicalOperator, LogicalOperatorVisitor,
+    MaterializedCte, Project, RecursiveCte, SetOp, Sort, TableFetch, TableFunction, TableScan,
+    TableVisibility, TopN, Values, Window,
 };
 pub use arena::InsertOperator;

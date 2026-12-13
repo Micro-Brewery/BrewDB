@@ -12,7 +12,13 @@ pub(super) fn plan_table_scan(
     plan: &Plan,
     op: &logical::TableScan,
 ) -> Result<Arc<dyn PhysicalOperator>> {
-    let logical::TableScan { catalog, schema, table, index, columns, .. } = *op;
+    let scan = match op {
+        logical::TableScan::Catalog(scan) => scan,
+        logical::TableScan::Function(call) => {
+            return super::plan_table_function::plan_table_function(plan, call);
+        }
+    };
+    let logical::CatalogScan { catalog, schema, table, index, columns, .. } = *scan;
     let table = TableReference {
         catalog: plan.string(catalog).to_owned(),
         schema: plan.string(schema).to_owned(),
@@ -20,5 +26,9 @@ pub(super) fn plan_table_scan(
     };
     let fields = plan.field_list(columns).to_vec();
     let output = Schema::numbered(fields, index);
-    Ok(Arc::new(TableScan::catalog(output, table, index)))
+    let mut scan = TableScan::catalog(output, table, index);
+    if let crate::TableScanSource::Catalog { request, .. } = &mut scan.source {
+        *request = plan.catalog_request(index).cloned().map(Box::new);
+    }
+    Ok(Arc::new(scan))
 }

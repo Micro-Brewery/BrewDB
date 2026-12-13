@@ -57,7 +57,14 @@ fn get(plan: &mut Plan, table: &str, index: u32, columns: &[(&str, LogicalType)]
     let fields: Vec<Field> =
         columns.iter().map(|(field, ty)| Field::new(*field, ty.clone())).collect();
     let columns = plan.add_fields(&fields);
-    plan.add_node(logical::TableScan { catalog, schema, table: name, alias: name, index, columns })
+    plan.add_node(logical::TableScan::Catalog(logical::CatalogScan {
+        catalog,
+        schema,
+        table: name,
+        alias: name,
+        index,
+        columns,
+    }))
 }
 
 /// ClickBench Q13, which is the example in the crate documentation. The dump is asserted character
@@ -724,8 +731,8 @@ CrossProduct
     assert!(
         {
             'relation_result: {
-                if let Some(logical::TableScan { index: 0, .. }) =
-                    (both_sides.node(left)).downcast_ref::<logical::TableScan>()
+                if let Some(logical::CatalogScan { index: 0, .. }) =
+                    (both_sides.node(left)).catalog_scan()
                 {
                     break 'relation_result true;
                 }
@@ -737,8 +744,8 @@ CrossProduct
     assert!(
         {
             'relation_result: {
-                if let Some(logical::TableScan { index: 1, .. }) =
-                    (both_sides.node(right)).downcast_ref::<logical::TableScan>()
+                if let Some(logical::CatalogScan { index: 1, .. }) =
+                    (both_sides.node(right)).catalog_scan()
                 {
                     break 'relation_result true;
                 }
@@ -766,8 +773,8 @@ CrossProduct
     assert!(
         {
             'relation_result: {
-                if let Some(logical::TableScan { index: 2, .. }) =
-                    (nested.node(right)).downcast_ref::<logical::TableScan>()
+                if let Some(logical::CatalogScan { index: 2, .. }) =
+                    (nested.node(right)).catalog_scan()
                 {
                     break 'relation_result true;
                 }

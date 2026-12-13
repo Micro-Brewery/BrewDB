@@ -26,7 +26,7 @@ use super::plan_limit::{plan_limit, plan_limit_percent, plan_limit_ties};
 use super::plan_project::plan_project;
 use super::plan_set_op::plan_set_op;
 use super::plan_sort::{plan_sort, plan_top_n};
-use super::plan_table_function::{plan_lateral_function, plan_table_function};
+use super::plan_table_function::plan_lateral_function;
 use super::plan_table_scan::plan_table_scan;
 use super::plan_values::plan_values;
 use super::plan_window::plan_window;
@@ -229,9 +229,6 @@ fn is_builtin_operator(op: &dyn LogicalOperator) -> bool {
         fn visit_set_op(&mut self, _: &logical::SetOp) {
             self.0 = true;
         }
-        fn visit_table_function(&mut self, _: &logical::TableFunction) {
-            self.0 = true;
-        }
         fn visit_lateral_function(&mut self, _: &logical::LateralFunction) {
             self.0 = true;
         }
@@ -263,8 +260,39 @@ fn plan_builtin_with_visitor(
     plan: &Plan,
     reference: NodeRef,
     inputs: &[usize],
-    operators: &mut [Operator],
+    operators: &mut Vec<Operator>,
 ) -> Result<Arc<dyn PhysicalOperator>> {
+    // A standalone expansion has the same stream semantics as a lateral call
+    // over one empty row. Give it a real input in the physical graph.
+    if let Some(call) = plan.node(reference).function_scan()
+        && matches!(
+            call.builtin,
+            Some(
+                brew_functions::TableFunction::Unnest
+                    | brew_functions::TableFunction::JsonEach
+                    | brew_functions::TableFunction::JsonTree
+            )
+        )
+    {
+        let input = operators.len();
+        operators.push(Operator { logical: reference, node: plan_dummy(&logical::Dummy)? });
+        return plan_lateral_function(
+            plan,
+            &logical::LateralFunction {
+                input: reference,
+                index: call.index,
+                function: call.function,
+                builtin: call.builtin,
+                args: call.args,
+                options: call.options,
+                settings: call.settings,
+                columns: call.columns,
+                ordinality: call.ordinality,
+            },
+            &[input],
+            operators,
+        );
+    }
     struct PhysicalPlanVisitor<'a> {
         plan: &'a Plan,
         reference: NodeRef,
@@ -337,9 +365,6 @@ fn plan_builtin_with_visitor(
         }
         fn visit_set_op(&mut self, op: &logical::SetOp) {
             self.out = Some(plan_set_op(self.plan, op, self.inputs, self.operators));
-        }
-        fn visit_table_function(&mut self, op: &logical::TableFunction) {
-            self.out = Some(plan_table_function(self.plan, op));
         }
         fn visit_lateral_function(&mut self, op: &logical::LateralFunction) {
             self.out = Some(plan_lateral_function(self.plan, op, self.inputs, self.operators));

@@ -190,8 +190,8 @@ fn mirror(
         let matched_relation = (plan.node(one), plan.node(other));
 
         if let (
-            Some(&logical::TableScan { catalog, schema, table, index, columns, .. }),
-            Some(&logical::TableScan {
+            Some(&logical::CatalogScan { catalog, schema, table, index, columns, .. }),
+            Some(&logical::CatalogScan {
                 catalog: other_catalog,
                 schema: other_schema,
                 table: other_table,
@@ -199,10 +199,8 @@ fn mirror(
                 columns: other_columns,
                 ..
             }),
-        ) = (
-            matched_relation.0.downcast_ref::<logical::TableScan>(),
-            matched_relation.1.downcast_ref::<logical::TableScan>(),
-        ) {
+        ) = (matched_relation.0.catalog_scan(), matched_relation.1.catalog_scan())
+        {
             {
                 if plan.string(catalog) != plan.string(other_catalog)
                     || plan.string(schema) != plan.string(other_schema)

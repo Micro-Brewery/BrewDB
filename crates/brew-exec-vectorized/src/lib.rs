@@ -39,7 +39,7 @@ pub use schema::Schema;
 
 /// Returns the backing [`brew_storage::Rows`] of a [`brew_storage::engine::TableStorage`] via its
 /// optional [`brew_storage::RowStorage`] capability, or `None` for storage engines that scan
-/// solely through [`brew_storage::engine::TableStorage::create_scan`].
+/// solely through [`brew_storage::engine::TableStorage::create_scanner`].
 #[must_use]
 pub(crate) fn cask_rows(
     table: &dyn brew_storage::engine::TableStorage,

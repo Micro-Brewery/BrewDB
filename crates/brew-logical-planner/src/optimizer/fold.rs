@@ -119,7 +119,7 @@ fn node_expressions(plan: &mut Plan, node: NodeRef, done: &mut Done) {
     {
         let matched_relation = plan.node(node);
 
-        if (matched_relation.is::<logical::TableScan>())
+        if (matched_relation.catalog_scan().is_some())
             || (matched_relation.is::<logical::Dummy>())
             || (matched_relation.is::<logical::Limit>())
             || (matched_relation.is::<logical::LimitPercent>())
@@ -152,7 +152,7 @@ fn node_expressions(plan: &mut Plan, node: NodeRef, done: &mut Done) {
                 }
             }
         } else if let Some((args,)) = matched_relation
-            .downcast_ref::<logical::TableFunction>()
+            .function_scan()
             .copied()
             .map(|logical::TableFunction { args, .. }| (args,))
             .or_else(|| {
@@ -167,9 +167,9 @@ fn node_expressions(plan: &mut Plan, node: NodeRef, done: &mut Done) {
                     {
                         let matched_relation = plan.node_mut(node);
 
-                        if let Some((args,)) = if matched_relation.is::<logical::TableFunction>() {
+                        if let Some((args,)) = if matched_relation.function_scan().is_some() {
                             matched_relation
-                                .downcast_mut::<logical::TableFunction>()
+                                .function_scan_mut()
                                 .map(|logical::TableFunction { args, .. }| (args,))
                         } else {
                             matched_relation

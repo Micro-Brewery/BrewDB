@@ -202,8 +202,8 @@ fn same_column(
 ) -> bool {
     let stored = |at: NodeRef, key: ColumnBinding| {
         let (scan, key) = walk::key_origin(plan, at, key)?;
-        let logical::TableScan { catalog, schema, table, columns, .. } =
-            (plan.node(scan)).downcast_ref::<logical::TableScan>().copied()?;
+        let logical::CatalogScan { catalog, schema, table, columns, .. } =
+            (plan.node(scan)).catalog_scan().copied()?;
         let field = plan.field_list(columns).get(key.column as usize)?;
         Some((plan.string(catalog), plan.string(schema), plan.string(table), field.name.as_str()))
     };
@@ -215,7 +215,7 @@ fn filtered(plan: &Plan, at: NodeRef, stats: &Facts) -> Option<f64> {
     {
         let matched_relation = plan.node(at);
 
-        if matched_relation.is::<logical::TableScan>() {
+        if matched_relation.catalog_scan().is_some() {
             Some(1.0)
         } else if let Some(logical::Filter { input, predicate }) =
             matched_relation.downcast_ref::<logical::Filter>().copied()

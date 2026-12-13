@@ -8,7 +8,6 @@
 use crate::plan as logical;
 use crate::plan::{ColumnBinding, ColumnExpr, NodeRef};
 use brew_common::{Error, Field, FromFunctions, LogicalType, Result, SqlState, Value};
-use brew_functions::TableFunction;
 use brew_functions::kernels::pgjson::JsonSet;
 use brew_parser::{Ast, NONE, ast};
 
@@ -49,7 +48,7 @@ impl Binder<'_> {
             .iter()
             .any(|held| called.eq_ignore_ascii_case(held));
         // The JSON set functions of PostgreSQL have the names of table functions of DuckDB.
-        let duckdb = TableFunction::lookup(called).is_some() && JsonSet::of(called).is_none();
+        let duckdb = self.table_functions.contains(called) && JsonSet::of(called).is_none();
         if table || duckdb || self.catalog().resolve_macro(&parts, Some(true)).is_some() {
             return None;
         }

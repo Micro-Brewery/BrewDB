@@ -100,7 +100,7 @@ pub struct PrepareContext<'a> {
 
 /// Storage-specific access for one scan execution, without plan nodes or pipeline roles.
 ///
-/// Native decoding, stripe selection and cursor progress remain with the provider. A cursor is
+/// Format decoding, stripe selection and cursor progress remain with the provider. A cursor is
 /// opened once per execution; lazy data-dependent setup occurs when its pipeline is driven.
 pub trait ScanCursor: Debug + Send + Sync {
     /// Take the next storage work unit.

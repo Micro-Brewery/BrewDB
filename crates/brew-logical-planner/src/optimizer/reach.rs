@@ -226,9 +226,7 @@ fn subject_scan(plan: &Plan, at: NodeRef, key: ColumnBinding) -> Option<(NodeRef
     {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::TableScan { index, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
-        {
+        if let Some(logical::CatalogScan { index, .. }) = matched_relation.catalog_scan().copied() {
             (index == key.table).then_some((at, key))
         } else if let Some(logical::Filter { input, predicate }) =
             matched_relation.downcast_ref::<logical::Filter>().copied()
@@ -360,12 +358,12 @@ fn reached(plan: &Plan, at: NodeRef, key: ColumnBinding) -> bool {
             let matched_relation = plan.node(at);
 
             if let Some((index,)) = matched_relation
-                .downcast_ref::<logical::TableScan>()
+                .catalog_scan()
                 .copied()
-                .map(|logical::TableScan { index, .. }| (index,))
+                .map(|logical::CatalogScan { index, .. }| (index,))
                 .or_else(|| {
                     matched_relation
-                        .downcast_ref::<logical::TableFunction>()
+                        .function_scan()
                         .copied()
                         .map(|logical::TableFunction { index, .. }| (index,))
                 })
@@ -421,9 +419,7 @@ fn scanned(plan: &Plan, at: NodeRef, key: ColumnBinding) -> Option<(NodeRef, Col
     {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::TableScan { index, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
-        {
+        if let Some(logical::CatalogScan { index, .. }) = matched_relation.catalog_scan().copied() {
             (index == key.table).then_some((at, key))
         } else if let Some(logical::Filter { input, .. }) =
             matched_relation.downcast_ref::<logical::Filter>().copied()
@@ -670,9 +666,7 @@ mod tests {
                             .downcast_ref::<logical::Project>()
                             .is_some_and(|project| project.index == 4)
                     } else {
-                        plan.node(at)
-                            .downcast_ref::<logical::TableScan>()
-                            .is_some_and(|get| get.index == 1)
+                        plan.node(at).catalog_scan().is_some_and(|get| get.index == 1)
                     }
                 })
                 .expect("shared candidate subtree");

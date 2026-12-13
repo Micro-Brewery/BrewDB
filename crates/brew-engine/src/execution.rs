@@ -214,14 +214,14 @@ pub(crate) fn is_cask_summary_aggregate(
             input
         }
     };
-    let Some(logical::TableScan {
+    let Some(logical::CatalogScan {
         catalog: source_catalog,
         schema,
         table,
         index: source_index,
         columns,
         ..
-    }) = (plan.node(input)).downcast_ref::<logical::TableScan>().copied()
+    }) = (plan.node(input)).catalog_scan().copied()
     else {
         return false;
     };
@@ -346,7 +346,7 @@ pub(crate) fn simple_cacheable(
             !{
                 let matched_relation = plan.node(at);
 
-                (matched_relation.is::<logical::TableFunction>()) || {
+                (matched_relation.function_scan().is_some()) || {
                     matched_relation.is::<logical::LateralFunction>()
                 }
             }
@@ -456,7 +456,7 @@ pub(crate) fn built<'a>(
 pub(crate) fn aggregates_a_table(plan: &Plan, node: NodeRef) -> bool {
     if let Some(logical::Aggregate { input, .. }) =
         (plan.node(node)).downcast_ref::<logical::Aggregate>().copied()
-        && { (plan.node(input)).is::<logical::TableScan>() }
+        && { (plan.node(input)).catalog_scan().is_some() }
     {
         return true;
     }
@@ -481,8 +481,8 @@ pub(crate) fn columns_read_twice<'p>(
         node: NodeRef,
         found: &mut Vec<(&'p str, &'p str, &'p str, &'p str)>,
     ) {
-        if let Some(logical::TableScan { catalog, schema, table, index, columns, .. }) =
-            (plan.node(node)).downcast_ref::<logical::TableScan>().copied()
+        if let Some(logical::CatalogScan { catalog, schema, table, index, columns, .. }) =
+            (plan.node(node)).catalog_scan().copied()
         {
             let at = (plan.string(catalog), plan.string(schema), plan.string(table));
             match walked.iter().find(|(walk, _)| *walk == index) {

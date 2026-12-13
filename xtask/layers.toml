@@ -26,7 +26,7 @@ brew-pgtypes = 2
 brew-parser-duckdb = 2
 brew-parser-pg = 3
 brew-expr = 2
-# Unified storage contracts (DataSource, TableFunction, CopyFormat, StorageEngine), in-memory
+# Unified storage contracts (TableScanner, TableFunction, CopyFormat, StorageEngine), in-memory
 # storage, MVCC WAL, key indexes, and column synopses.
 brew-storage = 2
 # Unified scalar, nested, aggregate, window, regex, and metadata function library.

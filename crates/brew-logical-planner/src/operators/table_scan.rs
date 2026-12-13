@@ -12,7 +12,7 @@ use brew_common::{Error, Result};
 /// 9.2 calls projection pushdown the difference between 20 GB and 200 MB on ClickBench, and
 /// this is the field it pushes into.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TableScan {
+pub struct CatalogScan {
     /// The catalog name.
     pub catalog: StrRef,
     /// The schema name.
@@ -27,12 +27,48 @@ pub struct TableScan {
     pub columns: Slice,
 }
 
+/// One logical scan operator. Only a catalog source has a persistent table identity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TableScan {
+    Catalog(CatalogScan),
+    Function(super::TableFunction),
+}
+
+impl TableScan {
+    #[must_use]
+    pub fn index(&self) -> u32 {
+        match self {
+            Self::Catalog(scan) => scan.index,
+            Self::Function(scan) => scan.index,
+        }
+    }
+
+    #[must_use]
+    pub fn columns(&self) -> Slice {
+        match self {
+            Self::Catalog(scan) => scan.columns,
+            Self::Function(scan) => scan.columns,
+        }
+    }
+
+    pub fn set_columns(&mut self, columns: Slice) {
+        match self {
+            Self::Catalog(scan) => scan.columns = columns,
+            Self::Function(scan) => scan.columns = columns,
+        }
+    }
+}
+
 impl LogicalOperator for TableScan {
     fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
         visitor.visit_table_scan(self);
     }
     fn keyword(&self) -> &'static str {
-        "TableScan"
+        // Keep the function spelling so textual plans continue to carry arguments and options.
+        match self {
+            Self::Catalog(_) => "TableScan",
+            Self::Function(_) => "TableFunction",
+        }
     }
     fn arity(&self) -> usize {
         0
@@ -41,7 +77,7 @@ impl LogicalOperator for TableScan {
         None
     }
     fn table_index(&self) -> Option<u32> {
-        Some(self.index)
+        Some(self.index())
     }
     fn equals(&self, other: &dyn LogicalOperator) -> bool {
         other.downcast_ref::<Self>().is_some_and(|other| self == other)
@@ -55,7 +91,11 @@ impl LogicalOperator for TableScan {
     }
 
     fn validate(&self, plan: &crate::plan::Plan, reference: NodeRef) -> Result<()> {
-        let Self { catalog, schema, table, alias, columns, .. } = *self;
+        let scan = match self {
+            Self::Function(call) => return call.validate(plan, reference),
+            Self::Catalog(scan) => scan,
+        };
+        let CatalogScan { catalog, schema, table, alias, columns, .. } = *scan;
         let fail = |what: &str| {
             Err(Error::internal(format!("node {reference}, which is a {}, {what}", self.keyword())))
         };
@@ -70,7 +110,11 @@ impl LogicalOperator for TableScan {
         Ok(())
     }
     fn print(&self, plan: &crate::plan::Plan, out: &mut dyn std::fmt::Write) -> std::fmt::Result {
-        let Self { catalog, schema, table, alias, index, columns } = *self;
+        let scan = match self {
+            Self::Function(call) => return call.print(plan, out),
+            Self::Catalog(scan) => scan,
+        };
+        let CatalogScan { catalog, schema, table, alias, index, columns } = *scan;
 
         out.write_char(' ')?;
         write_identifier(out, plan.string(catalog))?;
@@ -85,24 +129,30 @@ impl LogicalOperator for TableScan {
     }
     fn visit_expressions(
         &self,
-        _plan: &crate::plan::Plan,
-        _visit: &mut dyn FnMut(crate::plan::ExprRef, crate::plan::ExpressionScope),
+        plan: &crate::plan::Plan,
+        visit: &mut dyn FnMut(crate::plan::ExprRef, crate::plan::ExpressionScope),
     ) {
+        if let Self::Function(call) = self {
+            call.visit_expressions(plan, visit);
+        }
     }
     fn rewrite_expressions(
         &mut self,
-        _plan: &mut crate::plan::Plan,
-        _rewrite: &mut dyn FnMut(
+        plan: &mut crate::plan::Plan,
+        rewrite: &mut dyn FnMut(
             &mut crate::plan::Plan,
             crate::plan::ExprRef,
         ) -> crate::plan::ExprRef,
     ) {
+        if let Self::Function(call) = self {
+            call.rewrite_expressions(plan, rewrite);
+        }
     }
     fn output_columns(
         &self,
         plan: &crate::plan::Plan,
     ) -> Vec<(crate::plan::ColumnBinding, brew_common::LogicalType)> {
-        let TableScan { index, columns, .. } = *self;
+        let (index, columns) = (self.index(), self.columns());
 
         plan.field_list(columns)
             .iter()
@@ -114,9 +164,12 @@ impl LogicalOperator for TableScan {
     }
     fn seams(&self) -> &'static [brew_common::seam::SeamId] {
         use brew_common::seam::SeamId;
-        &[SeamId::VectorForm, SeamId::ScanMaterialisation]
+        match self {
+            Self::Catalog(_) => &[SeamId::VectorForm, SeamId::ScanMaterialisation],
+            Self::Function(_) => &[],
+        }
     }
     fn supports_filter_pushdown(&self) -> bool {
-        true
+        matches!(self, Self::Catalog(_))
     }
 }

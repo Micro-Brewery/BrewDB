@@ -5,23 +5,30 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use brew_common::bounds::{Frequencies, Zones};
-use brew_common::{ColumnFacts, Error, Field, LogicalType, Origin, Result, Span, Stat, Value};
-use brew_storage::table_function::{TableFunction as ExtTableFunction, TableFunctionBindData};
-
-/// Bound state for a registered [`ExtTableFunction`] stored on a [`Plan`] by relation index.
-#[derive(Debug, Clone)]
-pub struct BoundTableFunction {
-    /// Registered table function that creates the scan [`brew_storage::table_scanner::DataSource`].
-    pub function: Arc<dyn ExtTableFunction>,
-    /// Immutable bind data produced during binding.
-    pub bind_data: Arc<dyn TableFunctionBindData>,
-}
-
 use crate::plan::annotations::PlanAnnotations;
 use crate::plan::reducer::Reducer;
 use crate::plan::{ExprRef, NodeRef, Slice, StrRef, ValueRef};
+use brew_common::bounds::{Frequencies, Zones};
+use brew_common::{ColumnFacts, Error, Field, LogicalType, Origin, Result, Span, Stat, Value};
 use brew_expr::{AggregateExpr, Arm, ColumnBinding, SortKey, WindowExpr};
+use brew_storage::engine::TableStorage;
+use brew_storage::table_scanner::{ScanCapabilities, ScanRequest};
+
+/// A scan's stable binding and the per-occurrence request chosen by the optimizer.
+#[derive(Debug, Clone)]
+pub struct BoundTableScan {
+    pub id: Option<brew_common::function_id::FunctionId>,
+    pub storage: Arc<dyn TableStorage>,
+    pub request: ScanRequest,
+}
+
+/// Catalog plans must not retain a table or transaction. Catalog filter
+/// guarantees are advisory because the table is resolved again at execution.
+#[derive(Debug, Clone)]
+pub(crate) struct CatalogRequest {
+    pub capabilities: ScanCapabilities,
+    pub request: ScanRequest,
+}
 
 /// A bound logical plan.
 ///
@@ -54,7 +61,10 @@ pub struct Plan {
     /// The join trees of the [`crate::plan::Consistent`] nodes, which each point at one by position.
     reducers: Vec<Reducer>,
     /// Registered table-function bindings keyed by logical relation index (`TableFunction::index`).
-    bound_table_functions: BTreeMap<u32, BoundTableFunction>,
+    bound_table_functions: BTreeMap<u32, BoundTableScan>,
+    pub(crate) catalog_requests: BTreeMap<u32, CatalogRequest>,
+    /// Only retained by statements that read the function catalog.
+    pub table_function_catalog: Option<brew_storage::table_function::TableFunctionView>,
     root: NodeRef,
     /// Non-semantic statistics, layout hints, mirror requests, decline reasons, and column origins
     /// kept beside the pure relational IR pools.
@@ -131,14 +141,56 @@ impl Plan {
     pub fn bind_table_function(
         &mut self,
         index: u32,
-        function: Arc<dyn ExtTableFunction>,
-        bind_data: Arc<dyn TableFunctionBindData>,
+        id: brew_common::function_id::FunctionId,
+        storage: Arc<dyn TableStorage>,
     ) {
-        self.bound_table_functions.insert(index, BoundTableFunction { function, bind_data });
+        self.bind_scan(index, Some(id), storage);
     }
-    /// Returns the bound registered table function for logical relation `index`, if any.
+
+    pub(crate) fn bind_scan(
+        &mut self,
+        index: u32,
+        id: Option<brew_common::function_id::FunctionId>,
+        storage: Arc<dyn TableStorage>,
+    ) {
+        let columns = (0..storage.schema().len()).collect();
+        let request = ScanRequest { columns, ..ScanRequest::default() };
+        self.bound_table_functions.insert(index, BoundTableScan { id, storage, request });
+    }
+
+    pub(crate) fn bind_catalog_scan(&mut self, index: u32, storage: &dyn TableStorage) {
+        let capabilities = storage.capabilities();
+        let columns = (0..storage.schema().len()).collect();
+        let request = ScanRequest { columns, ..ScanRequest::default() };
+        self.catalog_requests.insert(index, CatalogRequest { capabilities, request });
+    }
+
+    /// Advisory requests for a transaction-resolved table use source column IDs.
     #[must_use]
-    pub fn bound_table_function(&self, index: u32) -> Option<&BoundTableFunction> {
+    pub fn catalog_request(&self, index: u32) -> Option<&ScanRequest> {
+        self.catalog_requests.get(&index).map(|scan| &scan.request)
+    }
+
+    pub(crate) fn copy_scan_binding(&mut self, index: u32, fresh: u32) {
+        if let Some(scan) = self.catalog_requests.get(&index).cloned() {
+            self.catalog_requests.insert(fresh, scan);
+        }
+        if let Some(scan) = self.bound_table_functions.get(&index).cloned() {
+            self.bound_table_functions.insert(fresh, scan);
+        }
+    }
+
+    pub(crate) fn has_bound_scans(&self) -> bool {
+        !self.bound_table_functions.is_empty() || !self.catalog_requests.is_empty()
+    }
+
+    pub(crate) fn bound_scan_mut(&mut self, index: u32) -> Option<&mut BoundTableScan> {
+        self.bound_table_functions.get_mut(&index)
+    }
+
+    /// Returns the immutable relation selected at binding, before opening a scanner.
+    #[must_use]
+    pub fn bound_table_function(&self, index: u32) -> Option<&BoundTableScan> {
         self.bound_table_functions.get(&index)
     }
     /// Read a bound implementation by its arena identity; never resolves a SQL name.
@@ -187,6 +239,8 @@ impl Plan {
             positions: Vec::new(),
             reducers: Vec::new(),
             bound_table_functions: BTreeMap::new(),
+            catalog_requests: BTreeMap::new(),
+            table_function_catalog: None,
             root: 0,
             annotations: PlanAnnotations::new(),
             watch: None,

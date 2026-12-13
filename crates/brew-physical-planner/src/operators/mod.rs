@@ -32,6 +32,6 @@ pub use project::{Project, ProjectState, Projecting};
 pub use set_op::SetOp;
 pub use sort::{Sort, TopN};
 pub use table_function::{LateralFunction, TableFunction};
-pub use table_scan::{ScanState, TableScan, TableScanSource};
+pub use table_scan::{ScanArguments, ScanState, TableScan, TableScanSource};
 pub use values::Values;
 pub use window::Window;

@@ -847,3 +847,39 @@ pub(crate) fn timed<T>(what: impl FnOnce() -> Result<T>) -> Result<(T, u64)> {
     let out = what()?;
     Ok((out, span.stop().0))
 }
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+    use brew_functions::file_scan::FileTableStorage;
+    use brew_physical_planner::{TableScan, TableScanSource};
+
+    #[test]
+    fn parquet_paths_share_a_bound_scan_and_source_column_ids() -> Result<()> {
+        let db = Database::new();
+        let path = format!(
+            "'{}/../brew-formats/testdata/parquet/mixed.parquet'",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let id = db.table_functions().id("read_parquet").unwrap();
+        for from in [format!("read_parquet({path})"), format!("parquet_scan({path})"), path] {
+            let plan = db.shared.optimized_plan(&format!("SELECT s FROM {from} WHERE b > 2"))?;
+            let physical = brew_physical_planner::plan_physical(&plan, plan.root())?;
+            let scan = physical
+                .operators()
+                .iter()
+                .find_map(|op| op.node.downcast_ref::<TableScan>())
+                .expect("file scan");
+            let TableScanSource::Bound { storage, request, .. } = &scan.source else {
+                panic!("file source must be bound for {from}");
+            };
+            assert!(storage.as_any().is::<FileTableStorage>());
+            assert_eq!(plan.bound_table_function(scan.index).unwrap().id, Some(id));
+            assert_eq!(request.columns, [1, 2]);
+            assert_eq!(request.filters.len(), 1);
+            assert_eq!(request.filters[0].column, 1);
+            assert!(physical.operators().iter().any(|op| op.node.name() == "Filter"));
+        }
+        Ok(())
+    }
+}

@@ -533,7 +533,7 @@ pub fn why(plan: &Plan, at: NodeRef, context: &Context) -> Option<Why> {
                 let scan = stored(plan, parent);
                 Some(if scan == parent && matches!(kind, JoinKind::Semi | JoinKind::Anti) {
                     Why::NeverRead
-                } else if let Some(get) = plan.node(scan).downcast_ref::<logical::TableScan>() {
+                } else if let Some(get) = plan.node(scan).catalog_scan() {
                     Why::Narrow {
                         width: width(plan, get.columns),
                         narrow: context.sizes().narrow_bytes,
@@ -624,8 +624,8 @@ fn rewrite(
 /// The child's side of a join's one equality as a `BIGINT`, for a join that finds its parent by
 /// key. A key of a type that does not fit one is not a key an identity map can hold.
 fn child_key(plan: &mut Plan, parent: NodeRef, conditions: Slice) -> Option<ExprRef> {
-    let logical::TableScan { index, .. } =
-        (plan.node(stored(plan, parent))).downcast_ref::<logical::TableScan>().copied()?;
+    let logical::CatalogScan { index, .. } =
+        (plan.node(stored(plan, parent))).catalog_scan().copied()?;
     let &[condition] = plan.expr_list(conditions) else { return None };
     let &CompareExpr { op: CompareOp::Equal, left, right } =
         plan.expr_as::<CompareExpr>(condition)?
@@ -844,12 +844,12 @@ fn matched(
     // under nothing but filters. See the note at the top about what a filter here means.
     let scan = stored(plan, parent);
     let filtered = scan != parent;
-    let Some(logical::TableScan {
+    let Some(logical::CatalogScan {
         table: parent_name,
         index: parent_index,
         columns: projected,
         ..
-    }) = (plan.node(scan)).downcast_ref::<logical::TableScan>().copied()
+    }) = (plan.node(scan)).catalog_scan().copied()
     else {
         return Err(Why::ParentNotStored);
     };
@@ -873,8 +873,8 @@ fn matched(
     let stored = scan_under(plan, child, child_index);
     let named =
         stored.or_else(|| get_under(plan, child, child_index)).ok_or(Why::ChildNotStored)?;
-    let Some(logical::TableScan { table: child_name, columns: child_columns, .. }) =
-        (plan.node(named)).downcast_ref::<logical::TableScan>().copied()
+    let Some(logical::CatalogScan { table: child_name, columns: child_columns, .. }) =
+        (plan.node(named)).catalog_scan().copied()
     else {
         return Err(Why::ChildNotStored);
     };
@@ -914,8 +914,8 @@ fn get_under(plan: &Plan, at: NodeRef, index: u32) -> Option<NodeRef> {
     let mut stack = vec![at];
     while let Some(node) = stack.pop() {
         {
-            if let Some(logical::TableScan { index: found, .. }) =
-                (plan.node(node)).downcast_ref::<logical::TableScan>().copied()
+            if let Some(logical::CatalogScan { index: found, .. }) =
+                (plan.node(node)).catalog_scan().copied()
                 && (found == index)
             {
                 return Some(node);
@@ -1041,8 +1041,8 @@ fn scan_under(plan: &Plan, at: NodeRef, index: u32) -> Option<NodeRef> {
     {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::TableScan { index: found, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
+        if let Some(logical::CatalogScan { index: found, .. }) =
+            matched_relation.catalog_scan().copied()
             && (found == index)
         {
             Some(at)
@@ -1081,8 +1081,8 @@ fn valued(plan: &Plan, at: NodeRef, index: u32) -> bool {
     {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::TableScan { index: found, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
+        if let Some(logical::CatalogScan { index: found, .. }) =
+            matched_relation.catalog_scan().copied()
         {
             found == index
         } else if let Some((input,)) = matched_relation
@@ -1125,8 +1125,7 @@ fn valued(plan: &Plan, at: NodeRef, index: u32) -> bool {
 /// A scan that already produces one is read rather than widened, because two columns of that name
 /// would be two spellings of the same thing and the reader answers the last of them.
 fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
-    let logical::TableScan { index, columns, .. } =
-        (plan.node(scan)).downcast_ref::<logical::TableScan>().copied()?;
+    let logical::CatalogScan { index, columns, .. } = (plan.node(scan)).catalog_scan().copied()?;
     let mut fields = plan.field_list(columns).to_vec();
     if let Some(at) = fields.iter().position(|field| field.name == FILE_ROW_NUMBER) {
         return Some(ColumnBinding::new(index, u32::try_from(at).ok()?));
@@ -1135,8 +1134,7 @@ fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
     fields.push(Field::required(FILE_ROW_NUMBER.to_string(), LogicalType::BigInt));
     let widened = plan.add_fields(&fields);
     {
-        if let Some(logical::TableScan { columns, .. }) =
-            (plan.node_mut(scan)).downcast_mut::<logical::TableScan>()
+        if let Some(logical::CatalogScan { columns, .. }) = (plan.node_mut(scan)).catalog_scan_mut()
         {
             *columns = widened
         } else {
@@ -1429,8 +1427,7 @@ mod tests {
                 }
             })
             .expect("the join is still a join of some kind");
-        let Some(logical::TableScan { table, .. }) =
-            (plan.node(found)).downcast_ref::<logical::TableScan>().copied()
+        let Some(logical::CatalogScan { table, .. }) = (plan.node(found)).catalog_scan().copied()
         else {
             panic!("the child is not a scan");
         };
@@ -1490,11 +1487,7 @@ mod tests {
             panic!("the plan is a projection over a join");
         };
         let scan = (0..u32::try_from(plan.node_count()).expect("a small plan"))
-            .find(|&node| {
-                plan.node(node)
-                    .downcast_ref::<logical::TableScan>()
-                    .is_some_and(|get| get.index == 0)
-            })
+            .find(|&node| plan.node(node).catalog_scan().is_some_and(|get| get.index == 0))
             .expect("the child scan is in the plan");
         // The shape a pass leaves behind when it decides the join was not needed: the old
         // projection and the join under it are still in the node list and nothing reads them.

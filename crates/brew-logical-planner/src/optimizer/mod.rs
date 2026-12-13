@@ -498,9 +498,9 @@ fn output_columns(plan: &Plan, reference: NodeRef) -> usize {
         let matched_relation = plan.node(reference);
 
         if let Some((columns,)) = matched_relation
-            .downcast_ref::<logical::TableScan>()
+            .catalog_scan()
             .copied()
-            .map(|logical::TableScan { columns, .. }| (columns,))
+            .map(|logical::CatalogScan { columns, .. }| (columns,))
             .or_else(|| {
                 matched_relation
                     .downcast_ref::<logical::Values>()
@@ -509,7 +509,7 @@ fn output_columns(plan: &Plan, reference: NodeRef) -> usize {
             })
             .or_else(|| {
                 matched_relation
-                    .downcast_ref::<logical::TableFunction>()
+                    .function_scan()
                     .copied()
                     .map(|logical::TableFunction { columns, .. }| (columns,))
             })

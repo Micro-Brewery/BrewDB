@@ -44,21 +44,21 @@ impl Binder<'_> {
     pub(crate) fn ordinality_column(&mut self, node: NodeRef) -> Result<ColumnBinding> {
         let relation = self.plan().node(node);
         let fields = relation
-            .downcast_ref::<logical::TableFunction>()
-            .map(|call| (call.index, call.function, call.columns))
+            .function_scan()
+            .map(|call| (call.index, call.function, call.builtin, call.columns))
             .or_else(|| {
                 relation
                     .downcast_ref::<logical::LateralFunction>()
-                    .map(|call| (call.index, call.function, call.columns))
+                    .map(|call| (call.index, call.function, call.builtin, call.columns))
             });
-        let Some((index, function, columns)) = fields else {
+        let Some((index, function, builtin, columns)) = fields else {
             return Err(Error::not_implemented(
                 "WITH ORDINALITY for a call that is not a table function",
             ));
         };
         let name = self.plan().string(function).to_owned();
         let numbered = matches!(
-            TableFunction::lookup(&name),
+            builtin,
             Some(
                 TableFunction::Range
                     | TableFunction::GenerateSeries
@@ -77,10 +77,9 @@ impl Binder<'_> {
         {
             let matched_relation = self.plan_mut().node_mut(node);
 
-            if let Some((columns, ordinality)) = if matched_relation.is::<logical::TableFunction>()
-            {
+            if let Some((columns, ordinality)) = if matched_relation.function_scan().is_some() {
                 matched_relation
-                    .downcast_mut::<logical::TableFunction>()
+                    .function_scan_mut()
                     .map(|logical::TableFunction { columns, ordinality, .. }| (columns, ordinality))
             } else {
                 matched_relation.downcast_mut::<logical::LateralFunction>().map(

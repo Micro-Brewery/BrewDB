@@ -264,8 +264,8 @@ fn width(plan: &Plan, node: NodeRef) -> Option<u64> {
     {
         let matched_relation = plan.node(node);
 
-        if let Some(logical::TableScan { index, columns, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
+        if let Some(logical::CatalogScan { index, columns, .. }) =
+            matched_relation.catalog_scan().copied()
         {
             Some(
                 fields(columns)
@@ -282,7 +282,7 @@ fn width(plan: &Plan, node: NodeRef) -> Option<u64> {
             .map(|logical::Values { columns, .. }| (columns,))
             .or_else(|| {
                 matched_relation
-                    .downcast_ref::<logical::TableFunction>()
+                    .function_scan()
                     .copied()
                     .map(|logical::TableFunction { columns, .. }| (columns,))
             })
@@ -388,8 +388,8 @@ fn width(plan: &Plan, node: NodeRef) -> Option<u64> {
 /// holds.
 fn spilled(plan: &Plan, binding: ColumnBinding) -> u64 {
     let Some(field) = (0..u32::try_from(plan.node_count()).unwrap_or(u32::MAX)).find_map(|at| {
-        if let Some(logical::TableScan { index, columns, .. }) =
-            (plan.node(at)).downcast_ref::<logical::TableScan>().copied()
+        if let Some(logical::CatalogScan { index, columns, .. }) =
+            (plan.node(at)).catalog_scan().copied()
             && (index == binding.table)
         {
             plan.field_list(columns).get(binding.column as usize)

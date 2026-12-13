@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result};
 use brew_storage::table_scanner::{
-    DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus,
+    LocalScanCursor, MorselPlan, ScanHints, ScanStatus, TableScanner,
 };
 use brew_vector::Chunk;
 
@@ -82,7 +82,7 @@ pub trait LocalSourceState: Debug + Send {
         ctx: &ExecutionContext,
         global: &dyn GlobalSourceState,
         out: &mut Chunk,
-    ) -> Result<SourceStatus>;
+    ) -> Result<ScanStatus>;
 }
 
 /// Executable pipeline source (base scans, table functions, or finalized breaker buffers).
@@ -393,9 +393,9 @@ impl PipelineExecutor {
             ctx.cancel.check()?;
             let mut chunk = Chunk::empty(&source_types);
             match local_source.get_data(ctx, global_source.as_ref(), &mut chunk)? {
-                SourceStatus::Finished => break,
-                SourceStatus::Blocked => continue,
-                SourceStatus::HaveMore => {}
+                ScanStatus::Finished => break,
+                ScanStatus::Blocked => continue,
+                ScanStatus::HaveMore => {}
             }
             if chunk.is_empty() {
                 continue;
@@ -462,33 +462,33 @@ impl PipelineExecutor {
     }
 }
 
-/// Zero-overhead adapter bridging any [`DataSource`] into an [`ExecutableSource`].
+/// Zero-overhead adapter bridging any [`TableScanner`] into an [`ExecutableSource`].
 #[derive(Debug)]
-pub struct DataSourceAdapter {
-    source: Arc<dyn DataSource>,
+pub struct TableScannerAdapter {
+    source: Arc<dyn TableScanner>,
 }
 
-impl DataSourceAdapter {
-    /// Wraps a [`DataSource`] as an [`ExecutableSource`].
+impl TableScannerAdapter {
+    /// Wraps a [`TableScanner`] as an [`ExecutableSource`].
     #[must_use]
-    pub fn new(source: Arc<dyn DataSource>) -> Self {
+    pub fn new(source: Arc<dyn TableScanner>) -> Self {
         Self { source }
     }
 
-    /// Returns the underlying [`DataSource`].
+    /// Returns the underlying [`TableScanner`].
     #[must_use]
-    pub fn source(&self) -> &Arc<dyn DataSource> {
+    pub fn source(&self) -> &Arc<dyn TableScanner> {
         &self.source
     }
 }
 
 #[derive(Debug)]
-struct DataSourceGlobalState {
-    source: Arc<dyn DataSource>,
+struct TableScannerGlobalState {
+    source: Arc<dyn TableScanner>,
     max_threads: AtomicUsize,
 }
 
-impl GlobalSourceState for DataSourceGlobalState {
+impl GlobalSourceState for TableScannerGlobalState {
     fn prepare(&self, hints: &ScanHints) -> Result<MorselPlan> {
         let plan = self.source.prepare(hints)?;
         self.max_threads.store(plan.max_threads.max(1), Ordering::Relaxed);
@@ -501,22 +501,22 @@ impl GlobalSourceState for DataSourceGlobalState {
 }
 
 #[derive(Debug)]
-struct DataSourceLocalState {
+struct TableScannerLocalState {
     cursor: Box<dyn LocalScanCursor>,
 }
 
-impl LocalSourceState for DataSourceLocalState {
+impl LocalSourceState for TableScannerLocalState {
     fn get_data(
         &mut self,
         _ctx: &ExecutionContext,
         _global: &dyn GlobalSourceState,
         out: &mut Chunk,
-    ) -> Result<SourceStatus> {
+    ) -> Result<ScanStatus> {
         self.cursor.next_chunk(out)
     }
 }
 
-impl ExecutableSource for DataSourceAdapter {
+impl ExecutableSource for TableScannerAdapter {
     fn name(&self) -> &'static str {
         self.source.name()
     }
@@ -526,7 +526,7 @@ impl ExecutableSource for DataSourceAdapter {
     }
 
     fn init_global(&self, _ctx: &ExecutionContext) -> Result<Arc<dyn GlobalSourceState>> {
-        Ok(Arc::new(DataSourceGlobalState {
+        Ok(Arc::new(TableScannerGlobalState {
             source: self.source.clone(),
             max_threads: AtomicUsize::new(1),
         }))
@@ -537,6 +537,6 @@ impl ExecutableSource for DataSourceAdapter {
         _ctx: &ExecutionContext,
         _global: &dyn GlobalSourceState,
     ) -> Result<Box<dyn LocalSourceState>> {
-        Ok(Box::new(DataSourceLocalState { cursor: self.source.init_local()? }))
+        Ok(Box::new(TableScannerLocalState { cursor: self.source.init_local()? }))
     }
 }

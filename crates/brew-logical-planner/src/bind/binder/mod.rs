@@ -23,7 +23,6 @@ use crate::plan as logical;
 use std::sync::Arc;
 
 use brew_catalog::{Catalog, DETACHED, Entry, FileStamp, QualifiedName, same_name};
-use brew_common::bounds::Zones;
 use brew_common::{
     AggregateTypes, Collations, CommonTypes, ConditionTypes, DeclaredType, DistinctOrder,
     EmptyTargets, Error, ErrorTexts, Field, FrameOffsets, FunctionRules, JoinColumns, LogicalType,
@@ -31,15 +30,10 @@ use brew_common::{
     Span, SqlState, Stat, StateKey, TableNames, UnknownTypes, Value, ValuesNames, WindowOrder,
 };
 use brew_functions::common::{percentage, row_count};
-use brew_functions::kernels::json::scan;
 use brew_functions::{
     Columns, FILE_ROW_NUMBER, FunctionKind, Resolved, TableFunction, kind_of, resolve,
-    resolve_pragma, resolve_table,
 };
-use brew_storage::format::{
-    Extras, FileCompression, Footers, Given, MAIN_FILE, ParquetMetadataKind, Retype, TYPES_SET,
-    content_files, csv_columns, csv_types, files, is_file, is_pattern, union_fields,
-};
+use brew_storage::format::{is_file, is_pattern};
 
 use crate::bind::host::{
     default_format_inspector, parse_sql as parse_ast, parse_sql_with_case as parse_ast_with_case,
@@ -363,31 +357,6 @@ struct WindowParts {
     inner: Vec<SortKey>,
     /// The frame, with both ends and the exclusion.
     frame: WindowFrame,
-}
-
-/// What opening the files behind a table function call said about them.
-///
-/// The answers travel together because they come out of the same footer. A Parquet file states its
-/// columns, its row count and its statistics in the same few kilobytes at the end of it, so a
-/// binder that has read one has read all of them, and splitting them into four arguments would
-/// mean four ways to forget one.
-#[derive(Debug)]
-struct Read {
-    /// The columns the call produces, in the order the file stores them.
-    fields: Vec<Field>,
-    /// How many rows all of the files hold, where anybody counted.
-    rows: Stat<u64>,
-    /// How many distinct values a column holds, by name, for the columns anybody counted.
-    distincts: Vec<(String, Stat<u64>)>,
-    /// The bounds the files keep per part of themselves, where anything can answer for them.
-    zones: Option<Arc<dyn Zones>>,
-}
-
-impl Read {
-    /// Columns that came from somewhere other than a file, so nothing counted anything.
-    fn uncounted(fields: Vec<Field>) -> Self {
-        Self { fields, rows: Stat::Unknown, distincts: Vec::new(), zones: None }
-    }
 }
 
 /// A materialised `WITH` definition that has been bound and can be read by name.
@@ -2711,71 +2680,6 @@ impl<'a> Binder<'a> {
     }
 }
 
-/// The named parameters a table function call was written with.
-///
-/// A struct rather than the fields loose, because the seventeen DuckDB has on `read_parquet` and the
-/// thirty on `read_csv` are all going to want somewhere to go, and because a call with none of them
-/// written should read as the default of this rather than as a bare false somewhere.
-///
-/// The CSV half goes on to the reader and is opened with, here and again in the executor. The
-/// Parquet half is answered here and nothing downstream sees it, which is what `binary_as_string`
-/// turning a BLOB column into a VARCHAR one is.
-#[derive(Debug, Default)]
-struct Options {
-    /// `binary_as_string`, which says an unannotated byte array column in a Parquet file holds
-    /// text. The ClickBench file has twenty eight of those and every query reads them as strings.
-    binary_as_string: bool,
-    /// `file_row_number`, which adds a column holding each row's ordinal inside its own file.
-    ///
-    /// The one Parquet option here that the executor has to act on rather than the binder, since
-    /// the column is not in the file and has to be counted as the rows come out of it.
-    file_row_number: bool,
-    /// `union_by_name` on a `read_parquet`, which matches the columns of the files by name rather
-    /// than holding every file to the first one's. A `read_csv` has its own in [`Given`].
-    union_by_name: bool,
-    /// `delim`, `sep`, `quote`, `escape` and `header`, which are what the sniffer would decide.
-    given: Given,
-}
-
-impl Options {
-    /// What these named parameters add up to.
-    ///
-    /// Each one was already checked against the function's list, so a name in here is a name that
-    /// function takes and the value is already the type it wants. What is left is reading them, and
-    /// the last one written wins, which is DuckDB's answer to `delim='|', delim=','` and was
-    /// measured rather than assumed.
-    fn of(written: &[(&'static str, Value, ExprRef)], function: TableFunction) -> Result<Self> {
-        let mut options = Self::default();
-        for (parameter, value, _) in written {
-            match (*parameter, value) {
-                ("binary_as_string", Value::Boolean(on)) => options.binary_as_string = *on,
-                ("file_row_number", Value::Boolean(on)) => options.file_row_number = *on,
-                ("union_by_name", Value::Boolean(on)) => options.union_by_name = *on,
-                _ => {}
-            }
-        }
-        // Only `read_csv`'s, since `read_json` has an `auto_detect` and a `columns` of its own.
-        if function == TableFunction::ReadCsv {
-            let named: Vec<(&str, Value)> =
-                written.iter().map(|(parameter, value, _)| (*parameter, value.clone())).collect();
-            options.given = default_format_inspector().csv_given(&named)?;
-        }
-        Ok(options)
-    }
-}
-
-/// Maps a Parquet metadata [`TableFunction`] to its storage-level [`ParquetMetadataKind`].
-const fn parquet_metadata_kind(function: TableFunction) -> Option<ParquetMetadataKind> {
-    match function {
-        TableFunction::ParquetMetadata => Some(ParquetMetadataKind::Columns),
-        TableFunction::ParquetSchema => Some(ParquetMetadataKind::Schema),
-        TableFunction::ParquetKvMetadata => Some(ParquetMetadataKind::KeyValue),
-        TableFunction::ParquetFileMetadata => Some(ParquetMetadataKind::File),
-        TableFunction::ParquetFullMetadata => Some(ParquetMetadataKind::Full),
-        _ => None,
-    }
-}
-
 /// The one file a read names, canonical, with what the file system says about it now, or `None`
 /// for a read of several files or of something that is not a regular file with a UTF-8 name.
 /// The error for a name that the catalog does not hold, as `parserOpenTable` gives it in
@@ -3168,108 +3072,11 @@ fn named_once(scope: &Scope) -> Result<()> {
 
 /// The one type a column of a set operation comes out as, given what each side wrote.
 fn meet(left: &LogicalType, right: &LogicalType) -> Result<LogicalType> {
-    forced(left, right).ok_or_else(|| {
+    brew_functions::common::coercion::forced(left, right).ok_or_else(|| {
         Error::binder(format!(
             "Cannot combine a column of type {left} with a column of type {right} in a set operation"
         ))
     })
-}
-
-/// The type two columns of a set operation are brought to, which is the pin's `ForceMaxLogicalType`.
-///
-/// Two types with a type in common meet there. Two without one are forced to the one the pin ranks
-/// higher, or the left one when they rank the same, and a row of the other side then fails its
-/// cast. So `SELECT 1 UNION ALL SELECT 'a'` is a `VARCHAR`, `SELECT 1 UNION ALL SELECT DATE
-/// '2020-01-01'` is a `DATE` whose first row fails to cast, and a side with no rows or only nulls
-/// never notices. Lists, maps and structs are forced child by child, an enum is forced as the
-/// string it reads as and `JSON` is kept whatever the other side is, all of which was measured on
-/// every pair of types the pin has a value of.
-fn forced(left: &LogicalType, right: &LogicalType) -> Option<LogicalType> {
-    if let Some(met) = left.promote(right) {
-        return Some(met);
-    }
-    Some(match (left, right) {
-        (LogicalType::Json, _) | (_, LogicalType::Json) => LogicalType::Json,
-        (LogicalType::Enum(_), other) => return forced(&LogicalType::Varchar, other),
-        (other, LogicalType::Enum(_)) => return forced(other, &LogicalType::Varchar),
-        (LogicalType::List(one), LogicalType::List(other)) => {
-            LogicalType::list(forced(one, other)?)
-        }
-        (LogicalType::Array(one, size), LogicalType::Array(other, length)) => {
-            LogicalType::array(forced(one, other)?, *size.max(length))
-        }
-        (LogicalType::Map(key, value), LogicalType::Map(other_key, other_value)) => {
-            LogicalType::map(forced(key, other_key)?, forced(value, other_value)?)
-        }
-        (LogicalType::Struct(one), LogicalType::Struct(other)) => {
-            forced_struct(one, other).map_or_else(|| left.clone(), LogicalType::Struct)
-        }
-        (LogicalType::Union(_) | LogicalType::AggregateState(_) | LogicalType::Type, _)
-        | (_, LogicalType::Union(_) | LogicalType::AggregateState(_) | LogicalType::Type) => {
-            return None;
-        }
-        _ => crate::bind::expr::forced_type(left, right),
-    })
-}
-
-/// Two structs forced to one, field by field, the way [`LogicalType::promote`] meets them.
-///
-/// Named structs are matched by name and keep every field either has. An unnamed struct is matched
-/// by position and takes the other side's names, and when the two are not the same size there is
-/// no answer, which leaves the left side's type for the right side to fail its cast to, in the
-/// pin's words.
-fn forced_struct(left: &[Field], right: &[Field]) -> Option<Vec<Field>> {
-    if Field::unnamed(left) || Field::unnamed(right) {
-        if left.len() != right.len() {
-            return None;
-        }
-        let named = if Field::unnamed(left) { right } else { left };
-        let mut fields = Vec::with_capacity(left.len());
-        for ((one, other), name) in left.iter().zip(right).zip(named) {
-            fields.push(Field::new(name.name.clone(), forced(&one.ty, &other.ty)?));
-        }
-        return Some(fields);
-    }
-    let mut fields = left.to_vec();
-    for field in right {
-        match fields.iter_mut().find(|one| one.name.eq_ignore_ascii_case(&field.name)) {
-            Some(one) => one.ty = forced(&one.ty, &field.ty)?,
-            None => fields.push(field.clone()),
-        }
-    }
-    Some(fields)
-}
-
-/// DuckDB's complaint about a named parameter that was given a null, which is a different sentence
-/// for almost every parameter.
-///
-/// Three of them were measured on `v2.0.0-dev84237` and no two agree: `binary_as_string` is the
-/// first, `all_varchar` is the second and `header` is the third. They read like three people each
-/// writing the message in front of them, which is what they are, and a harness that compares error
-/// text compares all of it. Anything not measured gets the first one, which is the most general of
-/// the three.
-fn null_parameter(function: TableFunction, parameter: &str) -> String {
-    if function.json().is_some() {
-        return format!("Cannot use NULL as argument to key \"{parameter}\"");
-    }
-    match parameter {
-        "header" | "auto_detect" | "null_padding" | "ignore_errors" | "strict_mode"
-        | "allow_quoted_nulls" | "parallel" => {
-            format!("\"{parameter}\" expects a non-null boolean value (e.g. TRUE or 1)")
-        }
-        "force_not_null" => format!("Invalid value for '{parameter}' parameter"),
-        "auto_type_candidates" => "read_csv auto_types requires a list as input".to_string(),
-        "buffer_size" | "files_to_sniff" | "max_line_size" | "maximum_line_size"
-        | "sample_size" | "skip" => {
-            format!("\"{parameter}\" expects a non-null integer value")
-        }
-        "columns" => format!("{} columns requires a struct as input", function.name()),
-        "types" | "dtypes" | "column_types" => {
-            format!("{} \"{parameter}\" requires a struct or list as input", function.name())
-        }
-        "all_varchar" => format!("{} \"{parameter}\" cannot be NULL", function.name()),
-        _ => format!("Cannot use NULL as argument to \"{parameter}\""),
-    }
 }
 
 /// The complaint about a `REPLACE` entry that named a column the star did not stand for.
@@ -3414,10 +3221,10 @@ fn volatile_node(plan: &Plan, node: NodeRef) -> bool {
             matched_relation.downcast_ref::<logical::Values>().copied()
         {
             plan.row_list(rows).iter().any(|&row| any(row))
-        } else if let Some(logical::TableFunction { args, .. }) =
-            matched_relation.downcast_ref::<logical::TableFunction>().copied()
+        } else if let Some(logical::TableFunction { args, settings, .. }) =
+            matched_relation.function_scan().copied()
         {
-            any(args)
+            any(args) || any(settings)
         } else if let Some((conditions,)) = matched_relation
             .downcast_ref::<logical::Join>()
             .copied()

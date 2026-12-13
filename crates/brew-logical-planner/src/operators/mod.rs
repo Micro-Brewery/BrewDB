@@ -62,6 +62,7 @@ pub use set_op::SetOp;
 pub use sort::Sort;
 pub use table_fetch::TableFetch;
 pub use table_function::TableFunction;
+pub use table_scan::CatalogScan;
 pub use table_scan::TableScan;
 pub use top_n::TopN;
 pub use values::Values;

@@ -106,7 +106,7 @@ pub struct Moved {
 pub fn into_scan(plan: &Plan, filter: crate::plan::NodeRef) -> Option<Moved> {
     let logical::Filter { input, predicate } =
         (plan.node(filter)).downcast_ref::<logical::Filter>().copied()?;
-    if !{ (plan.node(input)).is::<logical::TableScan>() } {
+    if !{ (plan.node(input)).catalog_scan().is_some() } {
         return None;
     }
     let index = scanned(plan, input)?;
@@ -201,17 +201,12 @@ pub fn scanned(plan: &Plan, node: crate::plan::NodeRef) -> Option<u32> {
     {
         let matched_relation = plan.node(node);
 
-        if let Some(logical::TableFunction { index, function, .. }) =
-            matched_relation.downcast_ref::<logical::TableFunction>().copied()
+        if let Some(logical::TableFunction { index, builtin, .. }) =
+            matched_relation.function_scan().copied()
         {
-            {
-                let name = plan.string(function);
-                (brew_functions::TableFunction::lookup(name)
-                    == Some(brew_functions::TableFunction::ReadParquet))
-                .then_some(index)
-            }
-        } else if let Some(logical::TableScan { index, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
+            (builtin == Some(brew_functions::TableFunction::ReadParquet)).then_some(index)
+        } else if let Some(logical::CatalogScan { index, .. }) =
+            matched_relation.catalog_scan().copied()
         {
             Some(index)
         } else {
@@ -269,7 +264,7 @@ fn every_conjunct(plan: &Plan, predicate: ExprRef, index: u32, out: &mut Vec<Tes
 /// not normalise which side the constant sits on. The comparisons that survive a null are the four
 /// orderings and equality: `<>` rules out a stretch only when it holds one distinct value, which no
 /// pair of bounds says, and the two distinctness operators are about nulls rather than about order.
-fn comparison(
+pub(super) fn comparison(
     plan: &Plan,
     op: CompareOp,
     left: ExprRef,

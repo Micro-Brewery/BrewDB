@@ -261,10 +261,10 @@ pub(crate) fn seal(
     if wanted.is_empty() {
         return Ok(());
     }
-    let cask = store.open_catalog(path, Some(pages.as_ref()))?;
+    let persisted_catalog = store.open_catalog(path, Some(pages.as_ref()))?;
     let mut names = Vec::new();
     for (name, keys) in &wanted {
-        let Ok(reader) = cask.table(&name.table) else { continue };
+        let Ok(reader) = persisted_catalog.table(&name.table) else { continue };
         let mut payloads = Vec::new();
         for key in keys {
             if brew_storage::sealed::current(reader.as_ref(), key) {
@@ -291,7 +291,7 @@ pub(crate) fn seal(
         store.attach_sections(path, &name.table, &attachments)?;
         names.push(name.clone());
     }
-    drop(cask);
+    drop(persisted_catalog);
     if names.is_empty() {
         return Ok(());
     }
@@ -305,12 +305,12 @@ pub(crate) fn rebind(
     names: &[QualifiedName],
     pages: &Arc<dyn PersistedPageCache>,
 ) -> Result<()> {
-    let cask = crate::persisted_store().open_catalog(path, Some(pages.as_ref()))?;
+    let persisted_catalog = crate::persisted_store().open_catalog(path, Some(pages.as_ref()))?;
     for name in names {
         if state.row_storage(name).is_err() {
             continue;
         }
-        let reader = cask.table(&name.table)?;
+        let reader = persisted_catalog.table(&name.table)?;
         state.row_storage_mut(name)?.rebind_cask(reader)?;
     }
     Ok(())
@@ -342,7 +342,7 @@ pub(crate) fn appended(
                 && state.row_storage(held).is_ok_and(RowStorage::file_declares_clustering)
         })
     };
-    let cask = names
+    let reusable = names
         .iter()
         .filter(|name| !stale.contains(&name.table))
         .filter(|name| state.row_storage(name).is_ok_and(|rs| rs.rows().is_stored()))
@@ -351,7 +351,7 @@ pub(crate) fn appended(
         .filter(|name| declared(name))
         .collect::<BTreeSet<_>>();
     let dirty =
-        names.iter().filter(|name| !cask.contains(&name.table)).cloned().collect::<Vec<_>>();
+        names.iter().filter(|name| !reusable.contains(&name.table)).cloned().collect::<Vec<_>>();
     let mut extended = BTreeMap::new();
     for name in dirty.iter().filter(|name| !stale.contains(&name.table)) {
         let (table, storage) = state.table_and_storage(name)?;
@@ -366,18 +366,18 @@ pub(crate) fn appended(
             extended.insert(name.table.clone(), parts);
         }
     }
-    marks.retain(|(name, _)| cask.contains(name) || extended.contains_key(name));
+    marks.retain(|(name, _)| reusable.contains(name) || extended.contains_key(name));
     let again = |name: &String| held.contains_key(name) && !extended.contains_key(name);
     let rewritten = dirty.iter().any(|d| again(&d.table) && held[&d.table] > 0);
     let dropped = dropped(held.keys(), names);
     let emptied = dropped.iter().any(|name| held[name] > 0);
     let carried = held.keys().all(|name| {
-        cask.contains(name)
+        reusable.contains(name)
             || extended.contains_key(name)
             || dirty.iter().any(|d| &d.table == name)
             || dropped.contains(name)
     });
-    if !carried || !cask.iter().all(|name| held.contains_key(name)) {
+    if !carried || !reusable.iter().all(|name| held.contains_key(name)) {
         return Ok(None);
     }
     if rewritten && !mostly_live(path, state, names, &extended)? {
@@ -675,7 +675,7 @@ pub(crate) fn appendable(
         .stored_tables()
         .filter(|table| table.name() != target && state.row_storage_by_oid(table.oid()).is_some())
         .count();
-    let cask = state
+    let persisted = state
         .catalog
         .stored_tables()
         .filter(|table| {
@@ -684,7 +684,7 @@ pub(crate) fn appendable(
         })
         .map(|table| table.name().table.clone())
         .collect::<BTreeSet<_>>();
-    Ok(carried == cask && others == cask.len())
+    Ok(carried == persisted && others == persisted.len())
 }
 
 /// One pipeline instance's place in the source, and the run of chunks it is holding.

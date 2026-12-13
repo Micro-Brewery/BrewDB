@@ -9,7 +9,7 @@
 
 use brew_logical_planner as logical;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,13 +18,9 @@ use brew_common::bounds::{Bound, Op, Test};
 use brew_common::metrics::Counters;
 use brew_common::seam::{Context, SeamId, Settings};
 use brew_common::stage::{self, Stage};
-use brew_common::{
-    Error, Field, LogicalType, PlanErrors, Result, Session, SessionTimeZone, SqlState, Value,
-};
-use brew_functions::common::cast;
-use brew_functions::kernels::json::scan;
-use brew_functions::kernels::{Stepping, moment_steps, zoned_steps};
-use brew_functions::{FILE_ROW_NUMBER, TableFunction, series_length};
+use brew_common::{Error, Field, LogicalType, PlanErrors, Result, Session, Value};
+use brew_functions::table_functions::{SeriesBindData, SeriesTableScanner};
+use brew_functions::{FILE_ROW_NUMBER, TableFunction};
 use brew_logical_planner::{
     CastExpr, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr,
     ExprRef, FunctionExpr, NodeRef, Plan, Slice,
@@ -36,14 +32,10 @@ use brew_pipeline::{Morsel, Progress};
 use brew_storage::Probe;
 use brew_storage::Rows;
 use brew_storage::engine::{TableStorage, TxnContext, TxnId};
-use brew_storage::format::{
-    CsvFileReader, CsvFileSplit, CsvPartReader, FileCompression, Given, ParquetFileReader,
-    default_format_inspector,
-};
 use brew_storage::graph_model::{NO_PARENT, Rid, Rids};
 use brew_storage::persisted::{PersistedTable, RunProjectionScanner};
 use brew_storage::table_scanner::{
-    DataSource, LocalScanCursor, ScanHints, ScanRequest, SourceStatus,
+    LocalScanCursor, ScanHints, ScanRequest, ScanStatus, TableScanner,
 };
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
@@ -412,7 +404,7 @@ fn poisoned<T>(_: T) -> Error {
 /// round it is a whole stripe instead, which is sixty four chunks, for the reason [`CaskScanCursor::stripes`]
 /// gives.
 ///
-/// `probes` is what the filter above this scan already knows, in the same shape [`FileScan`] takes
+/// `probes` is what the filter above this scan already knows, in the same shape [`FileScanCursor`] takes
 /// it, and it is answered against the table's zone maps a chunk at a time. That is a finer unit than
 /// the Parquet path gets: a row group on the files this engine is measured against is a hundred
 /// thousand rows and a chunk is two thousand and forty eight, and on a selective filter over a
@@ -459,7 +451,7 @@ pub(crate) struct CaskScanCursor<'a> {
     threads: AtomicUsize,
     schema: Schema,
     chunks: Handout,
-    /// The parts of each stripe, empty when the rows are not native.
+    /// The parts of each stripe, empty for in-memory rows.
     ///
     /// A part is a quarter of a megabyte of a column and a stripe holds sixty four of them under
     /// one page, so a worker that takes a part takes a sixty fourth of a read. Handing parts out
@@ -3643,24 +3635,24 @@ impl ScanCursor for CaskScanCursor<'_> {
 }
 
 #[derive(Debug)]
-struct PreparedDataSource {
+struct PreparedTableScanner {
     workers: usize,
     cursors: Vec<Mutex<Option<Box<dyn LocalScanCursor>>>>,
 }
 
-/// Generic [`ScanCursor`] executing against any [`TableStorage`] via [`TableStorage::create_scan`].
+/// Generic [`ScanCursor`] executing against any [`TableStorage`] via [`TableStorage::create_scanner`].
 ///
 /// Supports column projection (including zero-column `SELECT count(*)` and `FILE_ROW_NUMBER`),
 /// fused pushed predicates (`TableScan.predicate` / `Filters::pushed`), join runtime filters
 /// (`sideways` / `also`), empty-chunk skipping, and `EXPLAIN ANALYZE` counters.
 #[derive(Debug)]
-pub(crate) struct DataSourceScanCursor<'a> {
-    source: Arc<dyn DataSource>,
+pub(crate) struct ScannerCursor<'a> {
+    source: Arc<dyn TableScanner>,
     schema: Schema,
     /// For each output column in `schema`: `Some(src_idx)` reads column `src_idx` from the chunk
-    /// returned by `DataSource`, and `None` synthesizes `FILE_ROW_NUMBER`.
+    /// returned by `TableScanner`, and `None` synthesizes `FILE_ROW_NUMBER`.
     output_map: Vec<Option<usize>>,
-    /// True when the chunk returned by `DataSource` already matches `schema` column-for-column.
+    /// True when the chunk returned by `TableScanner` already matches `schema` column-for-column.
     direct_projection: bool,
     has_row_number: bool,
     row_offset: AtomicU64,
@@ -3669,18 +3661,19 @@ pub(crate) struct DataSourceScanCursor<'a> {
     sideways: Option<Arc<Sideways<'a>>>,
     also: Vec<(Arc<Sideways<'a>>, Paying)>,
     paying: Paying,
-    prepared: OnceLock<PreparedDataSource>,
+    prepared: OnceLock<PreparedTableScanner>,
     prepare_error: Mutex<Option<Error>>,
     next_worker: AtomicU64,
     counters: Option<Arc<Counters>>,
 }
 
-impl<'a> DataSourceScanCursor<'a> {
-    /// Opens a generic [`TableStorage::create_scan`] cursor for a non-Cask table.
+impl<'a> ScannerCursor<'a> {
+    /// Opens a generic [`TableStorage::create_scanner`] cursor for a non-Cask table.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn physical(
         plan: &Plan,
-        table: &'a dyn TableStorage,
+        table: &dyn TableStorage,
+        negotiated: Option<&ScanRequest>,
         index: u32,
         columns: Vec<Option<usize>>,
         schema: &Schema,
@@ -3690,72 +3683,66 @@ impl<'a> DataSourceScanCursor<'a> {
     ) -> Result<Self> {
         let Filters { pruning, pushed: pushdown, sideways, also, .. } = filters;
         let has_row_number = columns.iter().any(Option::is_none);
-        let projected: Vec<usize> = columns.iter().flatten().copied().collect();
-        let request_filters: Vec<Test> = pruning
-            .iter()
-            .filter_map(|(at, op, value)| {
-                let column = columns.get(*at).copied().flatten()?;
-                Some(Test { column, op: *op, value: value.clone() })
-            })
-            .collect();
-        let request = ScanRequest {
-            count_only: false,
-            columns: projected.clone(),
-            filters: request_filters,
-            limit: None,
-            emit_row_ids: false,
-            preserve_order: has_row_number,
-        };
-        let txn = TxnContext::read_only(TxnId(0), 0);
-        let source = table.create_scan(&txn, &request)?;
-
-        let ds_schema = source.schema();
-        let table_schema = table.schema();
-        let matches_projected = !projected.is_empty()
-            && ds_schema.len() == projected.len()
-            && projected.iter().enumerate().all(|(k, &table_col)| {
-                table_schema
-                    .get(table_col)
-                    .is_some_and(|field| ds_schema[k].name.eq_ignore_ascii_case(&field.name))
+        let mut request = negotiated.cloned().unwrap_or_default();
+        if plan.catalog_request(index).is_some() || negotiated.is_none() {
+            // Reconfirm advisory requests against this execution's table. The
+            // projection may include a synthetic row number or a late fetch.
+            request.columns.clear();
+            request.columns.extend(columns.iter().flatten().copied());
+            request.count_only = request.columns.is_empty();
+            request.preserve_order = has_row_number;
+            request.filters.retain(|test| {
+                !has_row_number
+                    && request.columns.contains(&test.column)
+                    && table.filter_pushdown(test)
+                        != brew_storage::table_scanner::FilterPushdown::Unsupported
             });
-        let mut next_projected = 0usize;
-        let mut output_map = Vec::with_capacity(columns.len());
-        for &column in &columns {
-            match column {
-                None => output_map.push(None),
-                Some(table_col) => {
-                    if matches_projected {
-                        output_map.push(Some(next_projected));
-                        next_projected += 1;
-                    } else {
-                        let field_name = table_schema
-                            .get(table_col)
-                            .map(|field| field.name.as_str())
-                            .unwrap_or("");
-                        let pos = ds_schema
-                            .iter()
-                            .position(|field| field.name.eq_ignore_ascii_case(field_name))
-                            .or_else(|| (table_col < ds_schema.len()).then_some(table_col))
-                            .ok_or_else(|| {
-                                Error::catalog(format!(
-                                    "DataSource \"{}\" does not expose column \"{}\"",
-                                    source.name(),
-                                    field_name
-                                ))
-                            })?;
-                        output_map.push(Some(pos));
-                    }
-                }
+            if !table.capabilities().limit_pushdown {
+                request.limit = None;
+            }
+            if negotiated.is_none() && !has_row_number {
+                request.filters = pruning
+                    .iter()
+                    .filter_map(|(at, op, value)| {
+                        let column = columns.get(*at).copied().flatten()?;
+                        let test = Test { column, op: *op, value: value.clone() };
+                        (table.filter_pushdown(&test)
+                            != brew_storage::table_scanner::FilterPushdown::Unsupported)
+                            .then_some(test)
+                    })
+                    .collect();
             }
         }
-        let direct_projection = !has_row_number
-            && !output_map.is_empty()
-            && output_map.len() == ds_schema.len()
-            && output_map.iter().enumerate().all(|(i, &mapped)| mapped == Some(i));
+        if !table.capabilities().projection_pushdown {
+            request.columns.clear();
+            request.count_only = false;
+        }
+        let txn = TxnContext::read_only(TxnId(0), 0);
+        let source = table.create_scanner(&txn, &request)?;
 
         let pushed = pushdown
             .map(|pushdown| Pushed::new(plan, schema, &columns, pushdown, seams, session))
             .transpose()?;
+
+        // A projected scanner emits columns in request order. A full scan keeps
+        // the original positions, even when two fields share a name. Synthetic
+        // row numbers never consume a position in the scanner's output.
+        let width = source.schema().len();
+        let mut output_map = columns;
+        if !request.columns.is_empty() && width == request.columns.len() {
+            for (position, column) in output_map.iter_mut().flatten().enumerate() {
+                *column = position;
+            }
+        } else if width != table.schema().len() && output_map.iter().any(Option::is_some) {
+            return Err(Error::catalog(format!(
+                "TableScanner \"{}\" returned {width} columns without a matching projection",
+                source.name()
+            )));
+        }
+        let direct_projection = !has_row_number
+            && !output_map.is_empty()
+            && output_map.len() == width
+            && output_map.iter().enumerate().all(|(i, &mapped)| mapped == Some(i));
 
         Ok(Self {
             source,
@@ -3782,7 +3769,7 @@ impl<'a> DataSourceScanCursor<'a> {
         self
     }
 
-    fn ensure_prepared(&self, threads: usize, weight: usize) -> &PreparedDataSource {
+    fn ensure_prepared(&self, threads: usize, weight: usize) -> &PreparedTableScanner {
         self.prepared.get_or_init(|| {
             let max_threads = if self.has_row_number { 1 } else { threads.max(1) };
             let hints =
@@ -3795,13 +3782,13 @@ impl<'a> DataSourceScanCursor<'a> {
                         plan.max_threads.clamp(1, max_threads)
                     };
                     let cursors = (0..workers).map(|_| Mutex::new(None)).collect();
-                    PreparedDataSource { workers, cursors }
+                    PreparedTableScanner { workers, cursors }
                 }
                 Err(err) => {
                     if let Ok(mut slot) = self.prepare_error.lock() {
                         *slot = Some(err);
                     }
-                    PreparedDataSource { workers: 1, cursors: vec![Mutex::new(None)] }
+                    PreparedTableScanner { workers: 1, cursors: vec![Mutex::new(None)] }
                 }
             }
         })
@@ -3900,7 +3887,7 @@ impl<'a> DataSourceScanCursor<'a> {
     }
 }
 
-impl ScanCursor for DataSourceScanCursor<'_> {
+impl ScanCursor for ScannerCursor<'_> {
     fn morsel(&self) -> Option<Morsel> {
         let prepared = self.ensure_prepared(1, 1);
         let at = self.next_worker.fetch_add(1, Ordering::Relaxed);
@@ -3940,17 +3927,17 @@ impl ScanCursor for DataSourceScanCursor<'_> {
         loop {
             let mut raw = Chunk::empty(&[]);
             match cursor.next_chunk(&mut raw)? {
-                SourceStatus::Finished => {
+                ScanStatus::Finished => {
                     *guard = None;
                     *out = Chunk::empty(&self.schema.types());
                     morsel.advance(1);
                     return Ok(Progress::Done);
                 }
-                SourceStatus::Blocked if raw.is_empty() => {
+                ScanStatus::Blocked if raw.is_empty() => {
                     *out = Chunk::empty(&self.schema.types());
                     return Ok(Progress::More);
                 }
-                SourceStatus::HaveMore | SourceStatus::Blocked => {
+                ScanStatus::HaveMore | ScanStatus::Blocked => {
                     if raw.is_empty() {
                         continue;
                     }
@@ -4152,187 +4139,67 @@ impl Values {
     }
 }
 
-/// A table function that produces a run of integers.
-///
-/// The arguments are evaluated once when the operator is built, the same way a `VALUES` row is and
-/// for the same reason: they are constants by the time they are here, since a table function that
-/// can see a row is `LATERAL` and does not bind to this node.
-///
-/// The values are produced a chunk at a time rather than all at once. `range(100000000)` is a
-/// hundred million rows and a corpus that writes it means it, so materializing the whole run into
-/// a `Vec` before the first chunk comes out would be eight hundred megabytes for a query whose
-/// answer is one number.
-/// A morsel here is a run of positions in the sequence, several chunks long, because the rows are
-/// worked out rather than read and handing out a morsel per chunk would be more counter traffic than
-/// arithmetic. Sixteen chunks is small enough that a hundred million rows is still six thousand
-/// units for a scheduler to balance and large enough that the handout is not the cost.
+/// A session evaluates the arguments once and schedules runs of positions. The shared
+/// scanner produces the same typed vectors as a direct registration call.
 #[derive(Debug)]
 pub(crate) struct Series {
-    schema: Schema,
-    /// The first value, which is the value at position zero.
-    start: i64,
-    step: i64,
-    /// How many values there are, which `series_length` worked out once.
+    scanner: Result<SeriesTableScanner>,
     rows: u64,
-    /// BIGINT, or the moment type of a series of moments.
-    ty: LogicalType,
-    /// The moments of a series whose step has months in it, which cannot be worked out from a
-    /// position and so are walked once and kept.
-    listed: Option<Arc<[i64]>>,
-    /// Whether a second column numbers the values from 1, which is `WITH ORDINALITY`.
     ordinality: bool,
-    /// Whether the series value column itself is projected (`false` when pruned to zero columns).
-    emit_value: bool,
-    /// The error of the arguments, which the first read raises in place of rows.
-    refused: Option<Error>,
     morsels: AtomicU64,
 }
 
-/// How many positions one morsel of a series covers.
+/// Sixteen chunks per work item keeps scheduling overhead low for large integer series.
 const RUN: u64 = 16 * VECTOR_SIZE as u64;
 
 impl Series {
-    /// The rows of a [`brew_logical_planner::TableFunction`](brew_logical_planner::TableFunction).
-    ///
-    /// A null in any argument gives no rows at all, which is DuckDB's answer and is not the same
-    /// as an error. The three defaults are the three that make a one argument call mean what
-    /// everybody writes it to mean, which is zero up to the number.
-    ///
-    /// # Errors
-    ///
-    /// Whatever evaluating an argument reports, and a step of zero. With the plan errors of
-    /// PostgreSQL, an error of the step and of the bounds comes from the first read, as the
-    /// function scan of PostgreSQL calls the function at its first fetch, after the
-    /// `RowDescription`.
     pub(crate) fn new(
         plan: &Plan,
-        index: u32,
-        function: &str,
-        args: Slice,
+        function: TableFunction,
+        args: &[ExprRef],
         columns: Slice,
         session: &Session,
         ordinality: bool,
     ) -> Result<Self> {
-        let late = session.semantics().plan_errors() == PlanErrors::Postgres;
         let time_zone = session.session_time_zone();
-        let mut series = Self::counted(plan, index, function, args, time_zone, late)?;
-        if ordinality {
-            let mut fields = series.schema.fields().to_vec();
-            fields.push(Field::new("ordinality", LogicalType::BigInt));
-            series.schema = Schema::numbered(fields, index);
-            series.ordinality = true;
-        } else if plan.field_list(columns).is_empty() {
-            series.schema = Schema::empty();
-            series.emit_value = false;
-        }
-        Ok(series)
-    }
-
-    /// The series of the call, with no column for `WITH ORDINALITY`.
-    fn counted(
-        plan: &Plan,
-        index: u32,
-        function: &str,
-        args: Slice,
-        time_zone: SessionTimeZone,
-        late: bool,
-    ) -> Result<Self> {
-        let Some(function) = TableFunction::lookup(function) else {
-            return Err(Error::internal(format!("a plan with a table function called {function}")));
-        };
-        let exprs: Vec<ExprRef> = plan.expr_list(args).to_vec();
-        let source = Schema::empty();
+        let plan_errors = session.semantics().plan_errors();
         let one = Chunk::with_rows(Vec::new(), 1)?;
-        let evaluated = evaluate_all_in_time_zone(plan, &exprs, &source, &one, time_zone)?;
-        if let [start, stop, step] = evaluated.as_slice()
-            && *step.logical_type() == LogicalType::Interval
-        {
-            let ty = start.logical_type().clone();
-            let schema = Schema::numbered(vec![Field::new(function.name(), ty.clone())], index);
-            let empty = Self { ty, ..Self::empty(schema.clone()) };
-            let values = (start.value_at(0), stop.value_at(0), step.value_at(0));
-            let stepping = match moments(function, &values.0, &values.1, &values.2, time_zone) {
-                Err(error) if late => return Ok(empty.refusing(error)),
-                stepping => stepping?,
-            };
-            let Some(stepping) = stepping else { return Ok(empty) };
-            let rows = u64::try_from(stepping.len()).unwrap_or(u64::MAX);
-            return Ok(match stepping {
-                Stepping::Even { start, step, .. } => Self { start, step, rows, ..empty },
-                Stepping::Listed(stamps) => Self { rows, listed: Some(stamps.into()), ..empty },
-            });
-        }
-        let fields = vec![Field::new(function.name(), LogicalType::BigInt)];
-        let schema = Schema::numbered(fields, index);
-        let mut given = Vec::with_capacity(evaluated.len());
-        for vector in &evaluated {
-            match vector.value_at(0) {
-                Value::Null => return Ok(Self::empty(schema)),
-                Value::BigInt(n) => given.push(n),
-                other => {
-                    return Err(Error::internal(format!(
-                        "a table function argument bound as BIGINT arrived as {other}"
-                    )));
-                }
-            }
-        }
-        let (start, stop, step) = match given.as_slice() {
-            [stop] => (0, *stop, 1),
-            [start, stop] => (*start, *stop, 1),
-            [start, stop, step] => (*start, *stop, *step),
-            _ => {
-                return Err(Error::internal(format!(
-                    "{}() bound with {} arguments",
-                    function.name(),
-                    given.len()
-                )));
-            }
+        let evaluated = evaluate_all_in_time_zone(plan, args, &Schema::empty(), &one, time_zone)?;
+        let ty = evaluated
+            .first()
+            .ok_or_else(|| Error::internal("series without arguments"))?
+            .logical_type()
+            .clone();
+        let bound = SeriesBindData::evaluated(
+            function,
+            ty,
+            evaluated.iter().map(|vector| vector.value_at(0)),
+            time_zone,
+        );
+        let scanner = match bound {
+            Ok(bound) => Ok(bound.scanner(&ScanRequest {
+                count_only: !ordinality && plan.field_list(columns).is_empty(),
+                ..Default::default()
+            })?),
+            // PostgreSQL describes the columns before the first fetch checks the bounds.
+            Err(error) if plan_errors == PlanErrors::Postgres => Err(error),
+            Err(error) => return Err(error),
         };
-        let rows = match series_length(function, start, stop, step) {
-            Err(error) if late => return Ok(Self::empty(schema).refusing(error)),
-            rows => u64::try_from(rows?).unwrap_or(u64::MAX),
-        };
-        Ok(Self { start, step, rows, ..Self::empty(schema) })
+        Ok(Self::from_scanner(scanner, ordinality))
     }
 
-    /// The series whose one read raises `error`.
-    fn refusing(self, error: Error) -> Self {
-        Self { rows: 1, refused: Some(error), ..self }
-    }
-
-    fn empty(schema: Schema) -> Self {
-        Self {
-            schema,
-            start: 0,
-            step: 1,
-            rows: 0,
-            ty: LogicalType::BigInt,
-            listed: None,
-            ordinality: false,
-            emit_value: true,
-            refused: None,
-            morsels: AtomicU64::new(0),
-        }
-    }
-
-    /// What this produces, which is one column named after the function, and the number of each
-    /// value for `WITH ORDINALITY`.
-    pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
-    }
-
-    /// The value at a position in the sequence.
-    ///
-    /// Worked out rather than carried, because a thread that is handed the tenth morsel has not
-    /// counted its way to it and never will. Inside a chunk the step is still added a row at a time,
-    /// which is what keeps the answers the same as the loop that used to be here.
-    fn value_at(&self, position: u64) -> i64 {
-        let steps = i64::try_from(position).unwrap_or(i64::MAX);
-        self.start.saturating_add(self.step.saturating_mul(steps))
+    fn from_scanner(scanner: Result<SeriesTableScanner>, ordinality: bool) -> Self {
+        // A deferred error needs one work item so the first read reports it.
+        let rows = scanner.as_ref().map_or(1, |scan| scan.rows() as u64);
+        Self { scanner, rows, ordinality, morsels: AtomicU64::new(0) }
     }
 }
 
-impl GlobalSourceState for Series {
+impl ScanCursor for Series {
+    fn weight(&self) -> usize {
+        0
+    }
+
     fn morsel(&self) -> Option<Morsel> {
         let index = self.morsels.fetch_add(1, Ordering::Relaxed);
         let start = index.saturating_mul(RUN);
@@ -4345,46 +4212,20 @@ impl GlobalSourceState for Series {
     }
 
     fn read(&self, morsel: &mut Morsel, out: &mut Chunk) -> Result<Progress> {
-        if let Some(error) = &self.refused {
-            return Err(error.clone());
-        }
+        let scanner = self.scanner.as_ref().map_err(Clone::clone)?;
         let count = usize::try_from(morsel.remaining()).unwrap_or(usize::MAX).min(VECTOR_SIZE);
-        if count == 0 {
-            *out = Chunk::empty(&self.schema.types());
-            return Ok(Progress::Done);
-        }
         let first = morsel.cursor();
-        if !self.emit_value && !self.ordinality {
-            morsel.advance(u64::try_from(count).unwrap_or(u64::MAX));
-            *out = Chunk::with_rows(Vec::new(), count)?;
-            return Ok(if morsel.is_drained() { Progress::Done } else { Progress::More });
-        }
-        // The loop is over `i64` rather than over `Value`, and the vector is built out of the run
-        // it fills rather than out of a list of tagged values that would have to be read back one
-        // at a time to find the run again. Microbenchmarks use `range()` as a source, so a chunk
-        // of it costing a `Value` a row would be measuring the
-        // generator instead of what is downstream of it.
-        let counted = if let Some(listed) = &self.listed {
-            let from = usize::try_from(morsel.cursor()).unwrap_or(usize::MAX);
-            let Some(run) = listed.get(from..from.saturating_add(count)) else {
-                return Err(Error::internal("a morsel past the end of a series of moments"));
-            };
-            run.to_vec()
-        } else {
-            let mut at = self.value_at(morsel.cursor());
-            let mut counted = Vec::with_capacity(count);
-            for _ in 0..count {
-                counted.push(at);
-                at = at.saturating_add(self.step);
-            }
-            counted
-        };
-        morsel.advance(u64::try_from(count).unwrap_or(u64::MAX));
-        let mut columns = vec![Vector::flat(self.ty.clone(), Data::Int64(counted.into()))?];
-        if self.ordinality {
+        let offset =
+            usize::try_from(first).map_err(|_| Error::internal("series offset overflow"))?;
+        let chunk = scanner.read_range(offset, count)?;
+        *out = if self.ordinality {
+            let mut columns = chunk.into_columns();
             columns.push(ordinals(first, count)?);
-        }
-        *out = Chunk::with_rows(columns, count)?;
+            Chunk::with_rows(columns, count)?
+        } else {
+            chunk
+        };
+        morsel.advance(count as u64);
         Ok(if morsel.is_drained() { Progress::Done } else { Progress::More })
     }
 }
@@ -4401,549 +4242,36 @@ pub(crate) fn ordinals(first: u64, count: usize) -> Result<Vector> {
     Vector::flat(LogicalType::BigInt, Data::Int64(numbers.into()))
 }
 
-/// The moments a `range` or `generate_series` call over dates or timestamps gives, or `None` when an
-/// argument is null, which is no rows at all.
-///
-/// The bounds are checked here and not in the kernel because the table form refuses them in its
-/// own words, as binder errors, and refuses a zero interval where the list form answers empty.
-///
-/// # Errors
-///
-/// An infinite bound, a zero interval, one with mixed signs, and a series past 2^32 moments.
-pub(crate) fn moments(
-    function: TableFunction,
-    start: &Value,
-    stop: &Value,
-    step: &Value,
-    time_zone: SessionTimeZone,
-) -> Result<Option<Stepping>> {
-    let zoned = matches!(start, Value::TimestampTz(_));
-    let moment = |value: &Value| match value {
-        Value::Timestamp(stamp) | Value::TimestampTz(stamp) => Ok(Some(*stamp)),
-        Value::Null => Ok(None),
-        other => Err(Error::internal(format!("a range of moments from a {other}"))),
-    };
-    let (Some(start), Some(stop), Value::Interval { months, days, micros }) =
-        (moment(start)?, moment(stop)?, step)
-    else {
-        return Ok(None);
-    };
-    if [start, stop].iter().any(|&stamp| stamp == i64::MAX || stamp == -i64::MAX) {
-        return Err(Error::binder("RANGE with infinite bounds is not supported"));
-    }
-    let forward = *months > 0 || *days > 0 || *micros > 0;
-    let backward = *months < 0 || *days < 0 || *micros < 0;
-    if !forward && !backward {
-        return Err(Error::binder("interval cannot be 0!")
-            .state(SqlState::INVALID_PARAMETER_VALUE)
-            .pg("step size cannot equal zero")
-            .unplaced());
-    }
-    if forward && backward {
-        return Err(Error::binder(
-            "RANGE with composite interval that has mixed signs is not supported",
-        ));
-    }
-    let interval = (*months, *days, *micros);
-    if zoned {
-        return zoned_steps(function.inclusive(), start, stop, interval, time_zone).map(Some);
-    }
-    moment_steps(function.inclusive(), start, stop, interval).map(Some)
-}
-
-/// A scan of one or more files, Parquet or CSV.
-///
-/// The files are named by the arguments, which the binder already expanded: a pattern was walked
-/// there and a name that is not a pattern was checked there, so what arrives is a list of names that
-/// existed when the statement was bound. They are opened here rather than being carried from the
-/// binder, because binding and running are separated by however long a prepared statement lives and
-/// a plan that held open descriptors would hold them for all of that.
-///
-/// One at a time, in the order the list gives, which is the order the rows come out in. Opening all
-/// of them up front would mean a directory of ten thousand files costing ten thousand descriptors
-/// before the first row, and closing each one at its end is what makes a scan of a whole directory
-/// cost one.
-///
-/// The plan's column list is resolved against each file's by name, which is the same thing [`CaskScanCursor`]
-/// does against a catalog table and for the same reason. Today the binder projects every column in
-/// order, so the mapping is the identity, and the moment projection pushdown makes the plan's list a
-/// subset the reader reads a subset. That is the difference `docs/specs/engine/05-scan.md` section 5.6
-/// describes between reading two columns of ClickBench and reading a hundred and five.
-///
-/// The first file decides the types and every file after it is cast to them, which is DuckDB's rule
-/// and was measured: a second file holding `'5'` where the first holds an `INTEGER` reads as 5, and
-/// one holding `'txt'` is a conversion error naming the file it came from.
-///
-/// That is the Parquet rule and CSV does not follow it. A Parquet file states its schema, so there
-/// is a first file's word to take, and a CSV file states nothing, so the binder sniffed all of them
-/// and combined the answers. What arrives here is that combined answer, and each CSV file is told it
-/// as it is opened rather than being allowed to use its own sample, which is what keeps a file that
-/// happens to hold nothing but whole numbers from handing up BIGINT into a stream that is DOUBLE.
-///
-/// A morsel is one row group of one Parquet file, or one range of bytes of one CSV file.
-///
-/// The row group is what the format stores and what a reader can be positioned at without having
-/// read what came before it, so it is the smallest unit two threads can take without one of them
-/// waiting on the other. A CSV file cannot be positioned, because nothing in it says where a row
-/// begins until every byte before it has been parsed, so its ranges guess where their first row
-/// starts and check the guess against where the range before ended. [`brew_formats::csv::split`] is where
-/// that is done. A CSV file is one morsel when it is short, when the query has one thread, and when
-/// the query wants `file_row_number`, since a range does not know how many rows came before it.
-///
-/// The files are cut into morsels one file at a time rather than all at once. Cutting a file means
-/// reading its footer, and a directory of ten thousand files would be ten thousand footers read
-/// before the first row came out, which is what the paragraph above about descriptors is about and
-/// is the same answer.
-///
-/// Each morsel carries its own reader, and for Parquet those readers share one open file and one
-/// parsed footer through [`Reader::split`]. So the scan holds no lock across a read, which is the
-/// whole point: the version of this before #486 had one morsel, one reader and a mutex around it,
-/// and a second thread asking for work got none.
-///
-/// `sideways` is what a join above this scan worked out about the key it is going to look these
-/// rows up by, which is the same handoff [`CaskScanCursor`] takes and for the same reason. It arrives here
-/// rather than in the plan because it is not known until the join's other side has finished. Only
-/// the filter tier is read: the range tier would have to reach the row group bounds, and those are
-/// asked before the build side has run.
+/// Query-local adapter. The storage scanner owns file work and decoding, while the
+/// execution engine applies runtime filters after row numbers have been assigned.
 #[derive(Debug)]
-pub(crate) struct FileScan<'a> {
-    function: TableFunction,
-    paths: Vec<String>,
-    given: Given,
-    /// What a JSON read's parameters say and how its bind settled, and `None` for any other read.
-    json: Option<Arc<(scan::Options, scan::Settled)>>,
-    wanted: Vec<Field>,
-    /// Whether one of the columns the scan produces is the row's ordinal inside its own file.
-    ///
-    /// `file_row_number=True`, which is a column no file holds and the scan counts. Where it goes
-    /// is in [`Self::slots`], and this is what a file being cut into ranges has to ask, since a
-    /// range cannot know how many rows came before it.
-    numbered: bool,
-    /// Where each produced column comes from, and empty when every one is the file column at the
-    /// same place, which is every scan with no ordinal, no filename and no partitions.
-    slots: Vec<Slot>,
-    schema: Schema,
-    /// The comparisons a row group's bounds can be checked against before it is handed out.
-    ///
-    /// Handed over in terms of this scan's own output positions, because that is what the filter
-    /// above it is written in terms of and what the builder can read without knowing which file is
-    /// open, and kept in terms of [`Self::wanted`]. [`Self::advance`] turns them into the file's
-    /// column numbers, once per file, since two files of one glob are allowed to hold the same
-    /// columns in a different order.
-    ///
-    /// Empty when there is no filter above the scan, when the filter has no conjunct a bound can
-    /// answer, or when the source is a CSV, and empty means every row group is handed out, which is
-    /// what every scan did before this existed.
-    tests: Vec<(usize, Op, Bound)>,
-    /// Whether a float column may hold NaN beside the bounds the file gives it, which is
-    /// `can_have_nan` and keeps a row group a NaN would pass. See [`skips_with_nan`].
-    can_have_nan: bool,
-    /// How far through the file list the cutting has got, and the file it is in the middle of.
-    cutting: Mutex<Cutting>,
-    /// What each morsel handed out covers, by [`Morsel::index`].
-    ///
-    /// The outer lock is held for a lookup and a clone of one handle, and the read that follows
-    /// holds the inner one, so two threads reading two row groups never wait for each other. The
-    /// entries stay after their morsel is drained, because they are three words and a dropped
-    /// reader once the rows are out and because a driver is allowed to ask again.
-    open: Mutex<HashMap<u64, Arc<Mutex<Piece>>>>,
-    counters: Option<Arc<Counters>>,
-    /// The runtime filter of the join this scan drives, empty for a scan that drives no join.
+pub(crate) struct FileScanCursor<'a> {
+    scanner: brew_functions::file_scan::FileTableScanner,
     sideways: Option<Arc<Sideways<'a>>>,
-    /// Which table index this scan's columns bind against, which is how the runtime filter knows
-    /// whether it is about one of them.
     index: u32,
-    /// Whether the runtime filter has been earning the hash it costs.
     paying: Paying,
 }
 
-/// How many rows a scan aims to put in one morsel.
-///
-/// A morsel is the unit of work a thread takes, so it decides two things at once: how many threads
-/// can be busy at all, and how evenly the last round of work divides among them. A row group is the
-/// obvious unit and it is the wrong size for both. DuckDB writes a hundred and twenty two thousand
-/// rows into one, so the million row ClickBench file has nine, and nine pieces of work is nine busy
-/// threads on a machine with thirty two and one straggler deciding when everybody is finished.
-///
-/// Thirty two thousand is measured rather than picked. The same suite over copies of that file
-/// written with different row group sizes runs in 898 ms on nine groups, 749 on thirty one and 768
-/// on sixty one, all at eight threads, and at thirty two threads the nine group file is slower than
-/// it was at eight while the thirty one group file is faster again at 676.
-///
-/// Whether a row group is cut at all is [`morsel_rows`], which asks the file how long its pages are
-/// first, because a morsel cannot start inside a page for free.
-const MORSEL_ROWS: usize = 32_768;
-
-/// The rows a run of whole row groups is gathered up to, or zero when groups are being cut instead
-/// or the sink asked for nothing.
-///
-/// A file written with small row groups is as common as one written with large ones: the ClickBench
-/// ten million row sample is 1,203 groups of about eight thousand rows, and anything written by a
-/// streaming job or a Spark stage with many small tasks looks the same. Handed out one group at a
-/// time, every morsel pays a split of the reader, a registration and a hand over at the sink, and a
-/// load into a native file pays far more, because that sink never lets a stripe span two morsels.
-/// It writes eight thousand row stripes one at a time behind the writer's lock, and loading the
-/// sample took 73.6 s against 22.2 s for the same rows in 81 groups, with 1,203 writes waiting a
-/// summed 961 s. So a sink that pays for a boundary asks through [`GlobalSourceState::gather`] and the groups
-/// are gathered until the next would take the run past what it asked for, and never so far that
-/// there are fewer morsels than threads. A group that large or larger is handed out alone.
-///
-/// A query over the file asks for nothing and is cut as it always was. Gathering the same sample
-/// for queries made the ClickBench set 6 to 14% slower on 32 threads, measured and not explained
-/// yet, though fewer and larger morsels leaving threads idle at the end of a scan is the suspect.
-fn gather_rows(reader: &FileReader, cut: usize, threads: usize, asked: usize) -> usize {
-    let FileReader::Parquet(parquet) = reader else { return 0 };
-    if cut != 0 || asked == 0 {
-        return 0;
-    }
-    let total = (0..parquet.row_group_count())
-        .map(|at| group_rows(parquet.as_ref(), at))
-        .fold(0_usize, usize::saturating_add);
-    gather_target(total, threads, asked)
-}
-
-/// The arithmetic of [`gather_rows`]: a share of the file for every thread, and no more than the
-/// sink asked for.
-fn gather_target(total: usize, threads: usize, asked: usize) -> usize {
-    (total / threads.max(1)).min(asked)
-}
-
-/// How many row groups the run starting with a group of `first` rows takes, `later` being the rows
-/// of the groups after it that may join.
-///
-/// Always at least the first. The next joins only if the run stays within `gather` rows with it, so
-/// a run never grows past the target by more than its first group.
-fn gathered(first: usize, later: impl Iterator<Item = usize>, gather: usize) -> usize {
-    let mut total = first;
-    let mut taken = 1;
-    for rows in later {
-        match total.checked_add(rows) {
-            Some(next) if next <= gather => {
-                total = next;
-                taken += 1;
-            }
-            _ => break,
-        }
-    }
-    taken
-}
-
-/// How many times what a morsel wastes it has to read before the cutting is worth doing.
-///
-/// A morsel that starts inside a page pays for that page decoded twice, once by the morsel that ends
-/// in it and once by the morsel that starts in it. The columns of a row group do not break their
-/// pages in the same places, so a boundary costs one page of every column read, and holding a
-/// morsel's first pages against the bytes it goes on to read is what says whether that is a rounding
-/// error or the whole read.
-///
-/// Four is the smallest number that still refuses the file DuckDB writes, where the first page of a
-/// chunk is the whole chunk and the waste is not a quarter but everything. A page a quarter of a
-/// morsel long is measured to be worth cutting anyway: the ClickBench suite over a copy of the file
-/// written with 64 KB pages runs in 770 ms at thirty two threads against 909 uncut.
-///
-/// Asking in bytes rather than in rows matters, and asking in rows is what this did first and got
-/// wrong. A column with four distinct values packs a whole row group into one page of two bit
-/// dictionary indices, so the longest page of a file measured in rows is always the cheapest column
-/// in it, and a file of small pages was refused because of the one column that cost nothing to read.
-const FINE: u64 = 4;
-
-/// How many rows one morsel of a row group covers, or zero to hand out whole row groups.
-///
-/// Two things have to be true before a row group is worth cutting, and on the files this engine is
-/// measured against neither of them is.
-///
-/// There have to be threads with nothing to do. A file of nine row groups already keeps eight
-/// threads busy, so cutting it costs the cutting and buys nothing, and the cut is made exactly fine
-/// enough to give every thread a piece rather than as fine as it will go.
-///
-/// The pages have to be small. A morsel steps over whole pages for free but decodes the page its
-/// first row sits in, so a page as long as a row group means a group cut four ways is a group
-/// decoded four times. DuckDB writes exactly that, one page per column chunk, and cutting its files
-/// anyway is a measured disaster: the suite at one thread went from 2.9 seconds to 5.9 with the scan
-/// reading, decompressing and decoding four times the bytes for the same answers.
-fn morsel_rows(reader: &FileReader, groups: usize, threads: usize) -> usize {
-    let FileReader::Parquet(parquet) = reader else { return 0 };
-    if groups == 0 || threads <= groups {
-        return 0;
-    }
-    let page = parquet.page_bytes().unwrap_or(u64::MAX);
-    cut_rows(page, parquet.chunk_bytes(), group_rows(parquet.as_ref(), 0), groups, threads)
-}
-
-/// The arithmetic of [`morsel_rows`], with the file already asked its questions.
-///
-/// `page` is what a morsel reads before it reads a row it wants, `whole` what reading the group it
-/// is part of costs, and `rows` how many rows that group holds, all over the projected columns.
-fn cut_rows(page: u64, whole: u64, rows: usize, groups: usize, threads: usize) -> usize {
-    if groups == 0 || threads <= groups || rows == 0 || page == 0 {
-        return 0;
-    }
-    let cut = rows.div_ceil(threads.div_ceil(groups)).max(MORSEL_ROWS);
-    let taking = u64::try_from(cut.min(rows)).unwrap_or(u64::MAX);
-    let each = whole / u64::try_from(rows).unwrap_or(u64::MAX) * taking;
-    if page.saturating_mul(FINE) > each { 0 } else { cut }
-}
-
-/// The rows of the next morsel of a row group of `rows` rows, `part` of which are handed out.
-///
-/// Even pieces rather than full ones and a remainder, because the remainder is the piece everybody
-/// else waits for. A group of a hundred and twenty three thousand rows is four morsels of thirty one
-/// thousand rather than three of thirty two thousand and one of twenty five.
-///
-/// An empty range means the group is done, and a group of no rows is done straight away, which is
-/// what stops a file with an empty row group in it from being cut forever.
-fn next_piece(rows: usize, part: usize, target: usize) -> Range<usize> {
-    let each = rows.div_ceil(parts(rows, target));
-    let upto = part.saturating_add(each).min(rows);
-    part.min(upto)..upto
-}
-
-/// How many morsels a row group of `rows` rows is cut into, which is one when `target` is zero.
-fn parts(rows: usize, target: usize) -> usize {
-    if target == 0 {
-        return 1;
-    }
-    rows.div_ceil(target).max(1)
-}
-
-/// How many rows the row group at `at` holds, or none if it is not a group this file has.
-fn group_rows(reader: &dyn ParquetFileReader, at: usize) -> usize {
-    usize::try_from(reader.row_group_rows(at)).unwrap_or(usize::MAX)
-}
-
-/// Decides how finely the file being cut is worth cutting, and how many morsels that comes to.
-///
-/// Called when a file is opened and again when the scheduler says how many threads it has, which
-/// happens in that order on the first file and the other way round on the rest. Both are cheap: the
-/// page size is read once per file and the rest is arithmetic over the footer.
-fn aim(cutting: &mut Cutting) {
-    let Some(reader) = cutting.reader.as_ref() else { return };
-    cutting.cut = morsel_rows(reader, cutting.groups, cutting.threads);
-    cutting.gather = gather_rows(reader, cutting.cut, cutting.threads, cutting.asked);
-    cutting.pieces = pieces(reader, cutting.cut, cutting.gather);
-}
-
-/// How many morsels a whole file comes to, which is what [`GlobalSourceState::morsels`] answers with.
-fn pieces(reader: &FileReader, target: usize, gather: usize) -> usize {
-    let FileReader::Parquet(reader) = reader else { return 1 };
-    let rows: Vec<usize> =
-        (0..reader.row_group_count()).map(|at| group_rows(reader.as_ref(), at)).collect();
-    morsels_of(&rows, target, gather)
-}
-
-/// How many morsels groups of these sizes come to, cut to `target` rows or gathered up to `gather`.
-fn morsels_of(rows: &[usize], target: usize, gather: usize) -> usize {
-    if gather == 0 {
-        return rows.iter().map(|&group| parts(group, target)).sum::<usize>().max(1);
-    }
-    let mut at = 0;
-    let mut morsels = 0;
-    while let Some(&first) = rows.get(at) {
-        at += gathered(first, rows[at + 1..].iter().copied(), gather);
-        morsels += 1;
-    }
-    morsels.max(1)
-}
-
-/// Where the cutting has got to.
-///
-/// One file's worth of morsels is cut at a time, and the reader the Parquet splits come off is kept
-/// for as long as that file has row groups left to hand out.
-#[derive(Debug)]
-struct Cutting {
-    /// How many files have been opened, which is the next one to open.
-    at: usize,
-    /// The reader the file being cut is read through, `None` between files.
-    reader: Option<FileReader>,
-    /// The next row group of that file to hand out, and one past its last.
-    group: usize,
-    groups: usize,
-    /// How many rows of that row group have been handed out already.
-    ///
-    /// A row group is cut into several morsels when it is large enough to be worth cutting, so the
-    /// cutting sits inside a group as well as between them. Zero whenever the next morsel starts a
-    /// group, which is every morsel of a file whose groups are small.
-    part: usize,
-    /// How many rows one morsel of a row group of this file covers, or zero for whole row groups.
-    ///
-    /// Worked out when the file is opened and again when the scheduler says how many threads it has,
-    /// because whether cutting a group pays depends on the page size the writer chose and on there
-    /// being a thread with nothing else to do.
-    cut: usize,
-    /// How many rows a run of small whole row groups is gathered up to, or zero when groups are
-    /// being cut rather than gathered. See [`gather_rows`].
-    gather: usize,
-    /// How many rows the sink asked a morsel to hold, or zero when it asked for nothing, which is
-    /// every sink but a load. Kept across files, since it is asked once and every file is aimed.
-    asked: usize,
-    /// How many threads the scheduler said it would lend, which is one until it says otherwise.
-    ///
-    /// [`GlobalSourceState::morsels`] is asked before any instance starts and is given the ceiling, so this is
-    /// set by the time the cutting matters. One until then, which means no cutting, because a scan
-    /// nobody told is a scan that should not be inventing work.
-    threads: usize,
-    /// How many morsels the whole of the file being cut comes to.
-    ///
-    /// Worked out once when the file is opened, because [`GlobalSourceState::morsels`] is asked before any of
-    /// them is handed out and it is asked to decide how many instances of a pipeline to build.
-    pieces: usize,
-    /// [`FileScan::tests`] against the column numbers of the file being cut.
-    skipping: Vec<Test>,
-    /// How many row groups the bounds have ruled out so far, over every file of the scan.
-    ///
-    /// Nothing downstream needs this. It is here because a pruning that silently stops working
-    /// costs time and nothing else, so the tests read it to prove groups are actually being
-    /// skipped rather than read and filtered.
-    skipped: usize,
-    /// The ordinal in that file of the first row of the next morsel, which is what
-    /// `file_row_number` counts from and what keeps that column right whatever order the morsels
-    /// are read in.
-    row: i64,
-    /// How many morsels have been handed out, which is the next one's index.
-    given: u64,
-    /// The CSV file being cut, once it has been cut into ranges, and the next range to hand out.
-    ///
-    /// The reader it was opened with is inside it, so [`Cutting::reader`] is `None` while it is set.
-    split: Option<(Arc<dyn CsvFileSplit>, usize)>,
-    /// [`Piece::missing`] for the file being cut.
-    missing: Vec<usize>,
-}
-
-/// What one morsel covers, and the reader open on it.
-#[derive(Debug)]
-struct Piece {
-    /// Which of the scan's paths, so that a column that will not cast names the file it came from.
-    file: usize,
-    /// The reader, taken away once it has no more chunks in it.
-    reader: Option<FileReader>,
-    /// What went wrong cutting this morsel, if anything.
-    ///
-    /// [`GlobalSourceState::morsel`] hands back an `Option` and has nowhere to put an error, and a file that
-    /// cannot be opened half way through a scan has to be reported rather than read past. So the
-    /// handout queues a morsel that covers nothing and carries the error, and the read reports it.
-    failure: Option<Error>,
-    /// The ordinal in the file of the next row this morsel produces.
-    row: i64,
-    /// The places in [`FileScan::wanted`] of the columns this file does not have, which are null in
-    /// every row. Only a read with `union_by_name` has any.
-    missing: Vec<usize>,
-}
-
-impl Piece {
-    /// A morsel that covers nothing and carries `error`.
-    fn failed(file: usize, error: Error) -> Self {
-        Self { file, reader: None, failure: Some(error), row: 0, missing: Vec::new() }
-    }
-}
-
-impl<'a> FileScan<'a> {
-    /// The rows of a `read_parquet` or `read_csv` call, over every file it names.
-    ///
-    /// # Errors
-    ///
-    /// If the first file is gone or unreadable since it was bound, or if it no longer has a column
-    /// the plan asked for, which is what a file replaced between binding and running looks like.
-    ///
-    /// All but the last of these are the plan and the fields of one node of it, and bundling them
-    /// into a struct on the way in would only spell the same node a second way.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        plan: &Plan,
+impl<'a> FileScanCursor<'a> {
+    pub(crate) fn physical(
+        storage: &brew_functions::file_scan::FileTableStorage,
+        request: &ScanRequest,
         index: u32,
-        function: TableFunction,
-        args: Slice,
-        options: Slice,
-        settings: Slice,
-        columns: Slice,
-        tests: Vec<(usize, Op, Bound)>,
+        pruning: Vec<(usize, Op, Bound)>,
         sideways: Option<Arc<Sideways<'a>>>,
+        counters: Option<Arc<Counters>>,
     ) -> Result<Self> {
-        let paths = file_arguments(plan, args, function)?;
-        let mut given = if function == TableFunction::ReadCsv {
-            csv_options(plan, options, settings)?
-        } else {
-            Given::default()
-        };
-        let json = match function.json() {
-            Some(kind) => Some(Arc::new(json_options(plan, kind, options, settings)?)),
-            None => None,
-        };
-        let produced = plan.field_list(columns).to_vec();
-        // The binder puts the counted column after the file's and the filename and partition
-        // columns after that, and nothing between here and there reorders a scan's columns. Pruning
-        // can drop any of them, and pruning can drop every file column, in which case the file is
-        // opened for its row count and no column of it is read. A JSON read adds its filename
-        // column itself.
-        let named = if function.json().is_some() {
-            Vec::new()
-        } else {
-            named_options(plan, options, settings)?
-        };
-        let slots = slots(&produced, &named, &paths);
-        let can_have_nan = named.contains(&("can_have_nan", Value::Boolean(true)));
-        // A Parquet read has no CSV options, but matches its files by name the same way.
-        given.union_by_name |= named.contains(&("union_by_name", Value::Boolean(true)));
-        let numbered = slots.contains(&Slot::Number);
-        let wanted: Vec<Field> = produced
-            .iter()
-            .zip(&slots)
-            .filter(|(_, slot)| matches!(slot, Slot::File(_)))
-            .map(|(field, _)| field.clone())
-            .collect();
-        // The tests are written against what the scan produces and the file is asked about its
-        // own columns, so a test on a column no file holds is dropped, which reads every row group
-        // and is what a scan with no test does.
-        let tests = tests
-            .into_iter()
-            .filter_map(|(at, op, bound)| match slots.get(at)? {
-                Slot::File(column) => Some((*column, op, bound)),
-                _ => None,
-            })
-            .collect();
-        let plain = slots.iter().enumerate().all(|(at, slot)| *slot == Slot::File(at));
-        let scan = Self {
-            function,
-            paths,
-            given,
-            json,
-            wanted,
-            numbered,
-            slots: if plain { Vec::new() } else { slots },
-            schema: Schema::numbered(produced, index),
-            tests,
-            can_have_nan,
-            cutting: Mutex::new(Cutting {
-                at: 0,
-                reader: None,
-                group: 0,
-                groups: 0,
-                part: 0,
-                cut: 0,
-                gather: 0,
-                asked: 0,
-                threads: 1,
-                pieces: 1,
-                skipping: Vec::new(),
-                skipped: 0,
-                row: 0,
-                given: 0,
-                split: None,
-                missing: Vec::new(),
-            }),
-            open: Mutex::new(HashMap::new()),
-            counters: None,
-            sideways,
-            index,
-            paying: Paying::default(),
-        };
-        // The first file is opened now rather than on the first read, so that a file that has gone
-        // missing since binding is reported where a caller is still asking a question about this
-        // scan rather than in the middle of a result.
-        {
-            let mut cutting = scan.cutting.lock().map_err(poisoned)?;
-            scan.advance(&mut cutting)?;
+        // Runtime and fused filter tests refer to output slots, not storage columns.
+        let mut request = request.clone();
+        for (at, op, value) in pruning {
+            let Some(&column) = request.columns.get(at) else { continue };
+            let test = Test { column, op, value };
+            if !request.filters.contains(&test) {
+                request.filters.push(test);
+            }
         }
-        Ok(scan)
+        let scanner = storage.scan(&request, counters)?;
+        Ok(Self { scanner, sideways, index, paying: Paying::default() })
     }
 
     /// Drops the rows of one chunk that a join above this scan cannot hold a match for.
@@ -4995,715 +4323,42 @@ impl<'a> FileScan<'a> {
         *chunk = whole.select(&kept)?;
         Ok(())
     }
+}
 
-    /// Connects this source's file counters to the operator row that owns it.
-    pub(crate) fn watched(mut self, counters: Arc<Counters>) -> Self {
-        self.counters = Some(counters);
-        self
-    }
-
-    /// What this scan produces, in the types the first file settled on.
-    pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
-    }
-
-    /// Opens the next file and projects it, or leaves the reader empty at the end of the list.
-    fn advance(&self, cutting: &mut Cutting) -> Result<()> {
-        cutting.reader = None;
-        cutting.split = None;
-        cutting.row = 0;
-        cutting.group = 0;
-        cutting.groups = 0;
-        cutting.part = 0;
-        cutting.cut = 0;
-        cutting.gather = 0;
-        cutting.pieces = 1;
-        cutting.skipping = Vec::new();
-        cutting.missing = Vec::new();
-        let Some(path) = self.paths.get(cutting.at) else { return Ok(()) };
-        let mut reader =
-            FileReader::open(self.function, path, self.given.clone(), self.json.as_ref())?;
-        let fields = reader.fields();
-        // Where each wanted column is in the file, or `None` for one it does not have, which only
-        // a read by name allows.
-        let held: Vec<Option<usize>> = if self.given.union_by_name {
-            let place = |field: &Field| {
-                fields.iter().position(|column| column.name.eq_ignore_ascii_case(&field.name))
-            };
-            self.wanted.iter().map(place).collect()
-        } else {
-            // The file the names came from, which the binder says when it was not the first.
-            let main = self.given.main.as_deref().or(self.paths.first().map(String::as_str));
-            let first = main.filter(|main| main != path);
-            positions(self.function, &self.wanted, &fields, path, first)?
-                .into_iter()
-                .map(Some)
-                .collect()
-        };
-        let present: Vec<usize> = held.iter().filter_map(|at| *at).collect();
-        reader.project(&present)?;
-        if present.len() == held.len() {
-            reader.settle(&self.wanted)?;
-        } else {
-            let wanted: Vec<Field> = (self.wanted.iter().zip(&held))
-                .filter(|(_, at)| at.is_some())
-                .map(|(field, _)| field.clone())
-                .collect();
-            reader.settle(&wanted)?;
-            cutting.missing = (held.iter().enumerate())
-                .filter(|(_, at)| at.is_none())
-                .map(|(at, _)| at)
-                .collect();
-        }
-        cutting.groups = reader.row_groups();
-        cutting.skipping = self
-            .tests
-            .iter()
-            .filter_map(|(at, op, value)| {
-                Some(Test { column: (*held.get(*at)?)?, op: *op, value: value.clone() })
-            })
-            .collect();
-        cutting.reader = Some(reader);
-        cutting.at += 1;
-        aim(cutting);
-        self.divide(cutting);
-        Ok(())
-    }
-
-    /// Cuts the CSV file being read into ranges, when it is long enough and there are threads to
-    /// read them on.
-    ///
-    /// Not when the query wants `file_row_number`, since a range has no way to know how many rows
-    /// came before it short of reading them, and the number is the one thing the column is for.
-    fn divide(&self, cutting: &mut Cutting) {
-        if cutting.threads <= 1 || self.numbered {
-            return;
-        }
-        let size = default_format_inspector().csv_split_size();
-        match cutting.reader.take() {
-            Some(FileReader::Csv(reader)) if reader.ranges(size) > 1 => {
-                let ranges = reader.ranges(size);
-                let split = reader.into_split(ranges);
-                cutting.pieces = split.ranges();
-                cutting.split = Some((split, 0));
-            }
-            other => cutting.reader = other,
-        }
-    }
-
-    /// The next morsel's worth of the file being cut, or `None` when that file has none left.
-    ///
-    /// A Parquet file gives one per row group and takes a split of the reader it was opened with. A
-    /// CSV file that was cut into ranges gives one per range, and one that was not gives one, which
-    /// takes the reader itself.
-    fn cut(&self, cutting: &mut Cutting) -> Result<Option<Piece>> {
-        let file = cutting.at.saturating_sub(1);
-        if let Some((split, next)) = cutting.split.as_mut() {
-            if *next == split.ranges() {
-                return Ok(None);
-            }
-            let part = split.part(*next);
-            *next += 1;
-            return Ok(Some(Piece {
-                file,
-                reader: Some(FileReader::Part(part)),
-                failure: None,
-                row: 0,
-                missing: cutting.missing.clone(),
-            }));
-        }
-        if let Some(FileReader::Parquet(reader)) = cutting.reader.as_ref() {
-            // Row groups the filter above this scan has already ruled out are stepped over here
-            // rather than handed out and thrown away downstream, which is the whole point: the data
-            // pages of a skipped group are never read, never decompressed and never decoded. The row
-            // counter still moves, because a later group's rows keep the numbers the file gives them.
-            while cutting.group < cutting.groups {
-                if !reader.skips_group(cutting.group, &cutting.skipping, self.can_have_nan) {
-                    break;
-                }
-                cutting.row = cutting.row.saturating_add(reader.row_group_rows(cutting.group));
-                cutting.group += 1;
-                cutting.skipped = cutting.skipped.saturating_add(1);
-                if let Some(counters) = &self.counters {
-                    counters.part_pruned();
-                }
-            }
-        }
-        let piece = match cutting.reader.as_ref() {
-            Some(FileReader::Parquet(reader)) if cutting.group < cutting.groups => {
-                let at = cutting.group;
-                let rows = group_rows(reader.as_ref(), at);
-                // A run of small groups goes out as one morsel. It stops at a group the filter
-                // rules out, which the loop above steps over when the next morsel is cut.
-                let taken = if cutting.part == 0 && cutting.gather > rows {
-                    let later = (at + 1..cutting.groups)
-                        .take_while(|&group| {
-                            !reader.skips_group(group, &cutting.skipping, self.can_have_nan)
-                        })
-                        .map(|group| group_rows(reader.as_ref(), group));
-                    gathered(rows, later, cutting.gather)
-                } else {
-                    1
-                };
-                if taken > 1 {
-                    let covered = (at..at + taken)
-                        .map(|group| group_rows(reader.as_ref(), group))
-                        .fold(0_usize, usize::saturating_add);
-                    if let Some(counters) = &self.counters {
-                        for _ in 0..taken {
-                            counters.part_read();
-                        }
-                    }
-                    let split = reader.split_groups(at..at + taken)?;
-                    cutting.group = at + taken;
-                    let row = cutting.row;
-                    cutting.row =
-                        cutting.row.saturating_add(i64::try_from(covered).unwrap_or(i64::MAX));
-                    return Ok(Some(Piece {
-                        file,
-                        reader: Some(FileReader::Parquet(split)),
-                        failure: None,
-                        row,
-                        missing: cutting.missing.clone(),
-                    }));
-                }
-                let piece = next_piece(rows, cutting.part, cutting.cut);
-                // Once per row group and not once per piece, so that the two counts on the
-                // operator row are both in row groups and a reader can add them up.
-                if piece.start == 0
-                    && let Some(counters) = &self.counters
-                {
-                    counters.part_read();
-                }
-                let split = reader.split_rows(at, piece.clone())?;
-                if piece.end >= rows {
-                    cutting.group += 1;
-                    cutting.part = 0;
-                } else {
-                    cutting.part = piece.end;
-                }
-                let row = cutting.row;
-                cutting.row = cutting
-                    .row
-                    .saturating_add(i64::try_from(piece.end - piece.start).unwrap_or(i64::MAX));
-                Piece {
-                    file,
-                    reader: Some(FileReader::Parquet(split)),
-                    failure: None,
-                    row,
-                    missing: cutting.missing.clone(),
-                }
-            }
-            Some(FileReader::Csv(_) | FileReader::Json(_)) => Piece {
-                file,
-                reader: cutting.reader.take(),
-                failure: None,
-                row: 0,
-                missing: cutting.missing.clone(),
-            },
-            // Either the row groups of the file being cut have all been handed out, or there is no
-            // file being cut at all, and both mean the same thing to the caller.
-            _ => return Ok(None),
-        };
-        Ok(Some(piece))
-    }
-
-    /// Registers a morsel's worth of work and hands back the morsel that covers it.
-    fn hand(&self, cutting: &mut Cutting, piece: Piece) -> Option<Morsel> {
-        let index = cutting.given;
-        cutting.given += 1;
-        let covers = u64::from(piece.failure.is_none());
-        self.open.lock().ok()?.insert(index, Arc::new(Mutex::new(piece)));
+impl ScanCursor for FileScanCursor<'_> {
+    fn morsel(&self) -> Option<Morsel> {
+        let (index, covers) = self.scanner.partition()?;
         Some(Morsel::new(index, 0, covers))
     }
 
-    /// What the morsel of this index covers.
-    fn piece(&self, index: u64) -> Result<Arc<Mutex<Piece>>> {
-        let open = self.open.lock().map_err(poisoned)?;
-        open.get(&index)
-            .map(Arc::clone)
-            .ok_or_else(|| Error::internal(format!("a file scan was read at morsel {index}")))
-    }
-
-    /// The chunk with the columns no file holds put in among the file's, in the order the scan
-    /// produces them.
-    ///
-    /// Built rather than read. The row numbers are a run, and the reason that is a loop over a
-    /// range rather than a sequence vector is that the scan's consumer is free to slice or gather
-    /// the chunk and a flat column survives both without a case. The filename and the partition
-    /// values are the same for every row of a file, so each is one value held once.
-    fn place(&self, chunk: Chunk, piece: &mut Piece) -> Result<Chunk> {
-        let rows = chunk.len();
-        let path = self.paths.get(piece.file).map_or("", String::as_str);
-        let found = if self.slots.iter().any(|slot| matches!(slot, Slot::Hive(_))) {
-            default_format_inspector().hive_partitions(path)
-        } else {
-            BTreeMap::new()
-        };
-        let types = self.schema.types();
-        let mut columns = Vec::with_capacity(self.slots.len());
-        for (slot, ty) in self.slots.iter().zip(types) {
-            columns.push(match slot {
-                Slot::File(at) => chunk.column(*at)?.clone(),
-                Slot::Number => {
-                    let first = piece.row;
-                    let mut data = Vec::with_capacity(rows);
-                    for at in 0..rows {
-                        data.push(first.saturating_add(i64::try_from(at).unwrap_or(i64::MAX)));
-                    }
-                    Vector::flat(LogicalType::BigInt, Data::Int64(data.into()))?
-                }
-                Slot::Filename => Vector::constant(ty, Value::Varchar(path.to_string()), rows),
-                Slot::Hive(key) => {
-                    let text = found.get(key).map_or("", String::as_str);
-                    let value = default_format_inspector().hive_value(key, text, &ty)?;
-                    Vector::constant(ty, value, rows)
-                }
-            });
-        }
-        piece.row = piece.row.saturating_add(i64::try_from(rows).unwrap_or(i64::MAX));
-        Chunk::with_rows(columns, rows)
-    }
-
-    /// The chunk with a column of nulls put in for each wanted column the file does not have.
-    fn fill(&self, chunk: Chunk, piece: &Piece) -> Result<Chunk> {
-        let rows = chunk.len();
-        let mut held = chunk.into_columns().into_iter();
-        let mut columns = Vec::with_capacity(self.wanted.len());
-        for (at, field) in self.wanted.iter().enumerate() {
-            if piece.missing.contains(&at) {
-                columns.push(Vector::constant(field.ty.clone(), Value::Null, rows));
-            } else {
-                columns.push(held.next().ok_or_else(|| Error::internal("a short file chunk"))?);
-            }
-        }
-        Chunk::with_rows(columns, rows)
-    }
-
-    /// The chunk with every column in the type the first file gave it.
-    ///
-    /// Almost always nothing, because almost always every file has the same schema, and the check is
-    /// a type comparison per column per chunk rather than per row.
-    ///
-    /// `file` is which of the scan's paths this chunk came out of, and the only thing it is for is
-    /// naming that file if a column will not cast.
-    fn conform(&self, chunk: Chunk, file: usize) -> Result<Chunk> {
-        let rows = chunk.len();
-        let settled = self.wanted.iter().enumerate().all(|(at, field)| {
-            chunk.column(at).is_ok_and(|column| column.logical_type() == &field.ty)
-        });
-        if settled {
-            return Ok(chunk);
-        }
-        let mut columns = Vec::with_capacity(self.wanted.len());
-        for (at, field) in self.wanted.iter().enumerate() {
-            let column = chunk.column(at)?;
-            if column.logical_type() == &field.ty {
-                columns.push(column.clone());
-                continue;
-            }
-            let error = match cast(column, &field.ty, false) {
-                Ok(column) => {
-                    columns.push(column);
-                    continue;
-                }
-                Err(error) => error,
-            };
-            // A column of nothing but nulls is null in any type, which is how the pin reads a file
-            // that wrote a column without the nesting another file of a `union_by_name` gave it.
-            if (0..rows).all(|row| column.is_null_at(row)) {
-                columns.push(Vector::constant(field.ty.clone(), Value::Null, rows));
-                continue;
-            }
-            let path = self.paths.get(file).map_or("", String::as_str);
-            return Err(Error::conversion(format!(
-                "Error while reading file \"{path}\": failed to cast column \"{}\" from type {} \
-                 to {}: {}",
-                field.name,
-                column.logical_type(),
-                field.ty,
-                error.message()
-            )));
-        }
-        Chunk::with_rows(columns, rows)
-    }
-}
-
-impl GlobalSourceState for FileScan<'_> {
-    fn morsel(&self) -> Option<Morsel> {
-        let mut cutting = self.cutting.lock().ok()?;
-        loop {
-            match self.cut(&mut cutting) {
-                Ok(Some(piece)) => return self.hand(&mut cutting, piece),
-                Ok(None) => {}
-                Err(error) => {
-                    let file = cutting.at.saturating_sub(1);
-                    let piece = Piece::failed(file, error);
-                    return self.hand(&mut cutting, piece);
-                }
-            }
-            if cutting.at >= self.paths.len() {
-                return None;
-            }
-            if let Err(error) = self.advance(&mut cutting) {
-                let file = cutting.at.saturating_sub(1);
-                let piece = Piece::failed(file, error);
-                return self.hand(&mut cutting, piece);
-            }
-        }
-    }
-
-    /// The first file's morsels, taken as what every file in the list looks like.
-    ///
-    /// The first file is already open, because opening it is how a scan reports a file that has
-    /// gone missing since it was bound, so what its row groups come to is there to be read without
-    /// opening anything. The rest are assumed to match, which is right for a directory written by
-    /// one writer and is the case worth being right about. A CSV file is cut into ranges here, now
-    /// that the number of threads is known, so a list of CSV files is as many morsels as the first
-    /// file has ranges for every file.
     fn morsels(&self, threads: usize, _weight: usize) -> Option<usize> {
-        let mut cutting = self.cutting.lock().ok()?;
-        cutting.threads = threads;
-        aim(&mut cutting);
-        self.divide(&mut cutting);
-        Some(cutting.pieces.max(1).saturating_mul(self.paths.len().max(1)))
+        self.scanner.partitions(threads)
     }
 
-    /// Remembered for [`aim`], which [`GlobalSourceState::morsels`] calls next.
     fn gather(&self, rows: usize) {
-        if let Ok(mut cutting) = self.cutting.lock() {
-            cutting.asked = rows;
-        }
+        self.scanner.gather(rows);
+    }
+
+    fn weight(&self) -> usize {
+        0
     }
 
     fn read(&self, morsel: &mut Morsel, out: &mut Chunk) -> Result<Progress> {
-        let piece = self.piece(morsel.index())?;
-        let mut piece = piece.lock().map_err(poisoned)?;
-        if let Some(error) = piece.failure.take() {
-            return Err(error);
-        }
-        loop {
-            let file = piece.file;
-            let Some(reader) = piece.reader.as_mut() else {
+        match self.scanner.read_partition(morsel.index(), out)? {
+            ScanStatus::Finished => {
                 morsel.advance(1);
-                *out = Chunk::empty(&self.schema.types());
-                return Ok(Progress::Done);
-            };
-            let before = reader.bytes_read();
-            let next = reader.next_chunk()?;
-            if let Some(counters) = &self.counters {
-                counters.read(reader.bytes_read().saturating_sub(before));
+                *out = Chunk::empty(
+                    &self.scanner.schema().iter().map(|field| field.ty.clone()).collect::<Vec<_>>(),
+                );
+                Ok(Progress::Done)
             }
-            let Some(chunk) = next else {
-                // A file that is empty gives no chunk rather than an empty one, so this is not the
-                // place that skips it. Taking the reader away and going round again is.
-                piece.reader = None;
-                continue;
-            };
-            let chunk = if piece.missing.is_empty() { chunk } else { self.fill(chunk, &piece)? };
-            let mut chunk = self.conform(chunk, file)?;
-            if !self.slots.is_empty() {
-                chunk = self.place(chunk, &mut piece)?;
+            ScanStatus::HaveMore => {
+                self.sift(out)?;
+                Ok(Progress::More)
             }
-            // After the row numbers rather than before them, because the number a row carries is
-            // its ordinal in the file and dropping rows first would renumber the ones that are
-            // left.
-            self.sift(&mut chunk)?;
-            *out = chunk;
-            return Ok(Progress::More);
+            ScanStatus::Blocked => Err(Error::internal("synchronous file reader blocked")),
         }
     }
-}
-
-/// One open file, whichever of the two readers it needed.
-///
-/// An enum rather than a trait because there are two of them and they are both in this workspace.
-/// What is behind the two is not alike at all, which is the reason the enum is here rather than the
-/// readers being made to look the same: a Parquet file states its schema and stores each column
-/// apart, so reading two of a hundred and five is reading two stretches of the file, while a CSV
-/// file states nothing and interleaves everything, so every byte is parsed whatever the projection
-/// is and the projection only saves the conversion and the copy. The three calls they do share are
-/// exactly the three the scan above needs.
-///
-/// A range of a CSV file cut up by [`FileScan::divide`] is a third kind, which only a morsel holds.
-/// It was projected and settled as the whole file before it was cut, so it is only ever asked for
-/// chunks.
-#[derive(Debug)]
-enum FileReader {
-    Parquet(Box<dyn ParquetFileReader>),
-    Csv(Box<dyn CsvFileReader>),
-    Json(Box<JsonReader>),
-    Part(Box<dyn CsvPartReader>),
-}
-
-impl FileReader {
-    /// Opens `path` with the reader `function` names.
-    fn open(
-        function: TableFunction,
-        path: &str,
-        given: Given,
-        json: Option<&Arc<(scan::Options, scan::Settled)>>,
-    ) -> Result<Self> {
-        if let Some(json) = json {
-            return Ok(Self::Json(Box::new(JsonReader::open(path, Arc::clone(json))?)));
-        }
-        let inspector = default_format_inspector();
-        match function {
-            TableFunction::ReadCsv => Ok(Self::Csv(inspector.open_csv_reader(path, given)?)),
-            _ => Ok(Self::Parquet(inspector.open_parquet_reader(path)?)),
-        }
-    }
-
-    /// The columns the file holds, in the order it holds them.
-    fn fields(&self) -> Vec<Field> {
-        match self {
-            Self::Parquet(reader) => reader.fields(),
-            Self::Csv(reader) => reader.fields(),
-            Self::Json(reader) => reader.fields(),
-            Self::Part(_) => Vec::new(),
-        }
-    }
-
-    /// Reads only these columns, by position in the file, in this order.
-    fn project(&mut self, columns: &[usize]) -> Result<()> {
-        match self {
-            Self::Parquet(reader) => reader.project(columns),
-            Self::Csv(reader) => reader.project(columns),
-            Self::Json(_) => Ok(()),
-            Self::Part(_) => Err(cut_already()),
-        }
-    }
-
-    /// Tells the file the types the whole read settled on, where that is a thing to say.
-    ///
-    /// It is one thing for Parquet and everything for CSV. A Parquet file states its types and the
-    /// first file's are the read's, so a later file that disagrees is read as what it holds and cast
-    /// by [`FileScan::conform`]. The exception is a byte array column the plan wants as text, which
-    /// is `binary_as_string` arriving as the answer it produced rather than as a flag of its own,
-    /// and which is a rename rather than a conversion. A CSV file has no types of its own, only the
-    /// ones a sample of it suggested, and the read's came from combining the samples of every file,
-    /// so this replaces the suggestion before a row is parsed rather than converting twice.
-    fn settle(&mut self, wanted: &[Field]) -> Result<()> {
-        match self {
-            Self::Parquet(reader) => {
-                let text: Vec<bool> =
-                    wanted.iter().map(|field| field.ty == LogicalType::Varchar).collect();
-                reader.as_string(&text);
-                Ok(())
-            }
-            Self::Csv(reader) => {
-                let types: Vec<LogicalType> = wanted.iter().map(|field| field.ty.clone()).collect();
-                reader.retype(&types)
-            }
-            Self::Json(reader) => reader.settle(wanted),
-            Self::Part(_) => Err(cut_already()),
-        }
-    }
-
-    /// The next chunk, or `None` at the end of the file.
-    fn next_chunk(&mut self) -> Result<Option<Chunk>> {
-        match self {
-            Self::Parquet(reader) => reader.next_chunk(),
-            Self::Csv(reader) => reader.next_chunk(),
-            Self::Json(reader) => reader.next_chunk(),
-            Self::Part(part) => part.next_chunk(),
-        }
-    }
-
-    /// How many row groups the file has, which is how many morsels it is worth.
-    ///
-    /// Zero for CSV, which has none, and whose morsels are its ranges.
-    fn row_groups(&self) -> usize {
-        match self {
-            Self::Parquet(reader) => reader.row_group_count(),
-            Self::Csv(_) | Self::Json(_) | Self::Part(_) => 0,
-        }
-    }
-
-    /// Bytes of the file read so far, which for Parquet is the compressed column bytes.
-    fn bytes_read(&self) -> u64 {
-        match self {
-            Self::Parquet(reader) => reader.bytes_read(),
-            Self::Csv(reader) => reader.bytes_read(),
-            Self::Json(reader) => reader.bytes,
-            Self::Part(part) => part.bytes_read(),
-        }
-    }
-}
-
-/// One JSON file being read.
-///
-/// The file is read whole when it is opened, which is what the pin's reader does with any file
-/// that fits its buffer, and taken apart a chunk of documents at a time. Its columns are the ones
-/// the bind settled on rather than anything in the file, so a later file of a set is read into the
-/// first one's columns, and a document that does not fit them is the pin's transform error.
-#[derive(Debug)]
-struct JsonReader {
-    path: String,
-    text: Arc<str>,
-    json: Arc<(scan::Options, scan::Settled)>,
-    reading: Option<scan::Reading>,
-    bytes: u64,
-}
-
-impl JsonReader {
-    fn open(path: &str, json: Arc<(scan::Options, scan::Settled)>) -> Result<Self> {
-        let compression = match json.0.compression {
-            scan::Compression::Auto => FileCompression::Auto,
-            scan::Compression::None => FileCompression::None,
-            scan::Compression::Gzip => FileCompression::Gzip,
-            scan::Compression::Zstd => FileCompression::Zstd,
-        };
-        let text: Arc<str> = Arc::from(default_format_inspector().json_text(path, compression)?);
-        let bytes = text.len() as u64;
-        Ok(Self { path: path.to_string(), text, json, reading: None, bytes })
-    }
-
-    /// The columns the bind settled on, by name, and the file's name when the call asked for it.
-    /// Their types are the plan's to say.
-    fn fields(&self) -> Vec<Field> {
-        let (options, settled) = &*self.json;
-        settled
-            .names
-            .iter()
-            .chain(&options.filename)
-            .map(|name| Field::new(name.clone(), LogicalType::Json))
-            .collect()
-    }
-
-    fn settle(&mut self, wanted: &[Field]) -> Result<()> {
-        let (options, settled) = &*self.json;
-        let text = Arc::clone(&self.text);
-        self.reading = Some(scan::Reading::new(&self.path, text, options, settled, wanted)?);
-        Ok(())
-    }
-
-    fn next_chunk(&mut self) -> Result<Option<Chunk>> {
-        match &mut self.reading {
-            Some(reading) => reading.next_chunk(),
-            None => Err(Error::internal("a JSON file was read before its columns were settled")),
-        }
-    }
-}
-
-/// What a JSON read's named parameters say, and how the bind settled it, from the plan.
-fn json_options(
-    plan: &Plan,
-    kind: scan::Function,
-    options: Slice,
-    settings: Slice,
-) -> Result<(scan::Options, scan::Settled)> {
-    let exprs: Vec<ExprRef> = plan.expr_list(settings).to_vec();
-    let source = Schema::empty();
-    let one = Chunk::with_rows(Vec::new(), 1)?;
-    let evaluated = evaluate_all(plan, &exprs, &source, &one)?;
-    let names: Vec<&str> = plan.name_list(options).iter().map(|name| plan.string(*name)).collect();
-    let written: Vec<(&str, Value)> =
-        names.into_iter().zip(evaluated.iter().map(|vector| vector.value_at(0))).collect();
-    let settled = written
-        .iter()
-        .find_map(|(name, value)| match value {
-            Value::Varchar(text) if *name == scan::SETTLED => Some(text.as_str()),
-            _ => None,
-        })
-        .ok_or_else(|| Error::internal("a JSON read planned without its settlement"))?;
-    let settled = scan::Settled::from_written(settled)?;
-    Ok((scan::Options::parse(kind, &written, None)?, settled))
-}
-
-/// What asking a range of a CSV file to be something other than read comes to, which is a scan
-/// that cut a file before it finished opening it.
-fn cut_already() -> Error {
-    Error::internal("a range of a CSV file was reshaped after the file was cut")
-}
-
-/// What the call's named parameters said about how the CSV files are written.
-///
-/// The binder worked this out to sniff the files with and wrote the names and the values into the
-/// plan, and this works it out again from them to read the files with. Both go through
-/// [`csv_given`], so a file is read the way it was sniffed and the columns a query was planned
-/// against are the columns it reads. Another reader gets the default, which says nothing and is
-/// never asked, since `read_json` has an `auto_detect` and a `columns` of its own.
-fn csv_options(plan: &Plan, options: Slice, settings: Slice) -> Result<Given> {
-    if options.len == 0 {
-        return Ok(Given::default());
-    }
-    default_format_inspector().csv_given(&named_options(plan, options, settings)?)
-}
-
-/// The named parameters of a table function call, each with its value.
-fn named_options(plan: &Plan, options: Slice, settings: Slice) -> Result<Vec<(&str, Value)>> {
-    if options.len == 0 {
-        return Ok(Vec::new());
-    }
-    let exprs: Vec<ExprRef> = plan.expr_list(settings).to_vec();
-    let source = Schema::empty();
-    let one = Chunk::with_rows(Vec::new(), 1)?;
-    let evaluated = evaluate_all(plan, &exprs, &source, &one)?;
-    let names = plan.name_list(options).iter().map(|name| plan.string(*name));
-    Ok(names.zip(evaluated.iter().map(|vector| vector.value_at(0))).collect())
-}
-
-/// Where each column a file scan produces comes from.
-#[derive(Debug, Clone, PartialEq)]
-enum Slot {
-    /// The file column at this place in [`FileScan::wanted`].
-    File(usize),
-    /// The row's ordinal inside its own file, which `file_row_number` asks for.
-    Number,
-    /// The path of the file the row came out of, which `filename` asks for.
-    Filename,
-    /// The value of this partition key in the path of the file the row came out of.
-    Hive(String),
-}
-
-/// Where each of the fields `produced` comes from, given the options the binder settled.
-///
-/// The binder writes `hive_partitioning=true` and `filename='<column>'` into the options when it
-/// adds those columns and leaves them out otherwise, see `brew_functions::hive`. A partition key
-/// is found by name whatever its place, since a key that is also a column of the file took that
-/// column's place, and the ordinal is the last column that is neither.
-fn slots(produced: &[Field], named: &[(&str, Value)], paths: &[String]) -> Vec<Slot> {
-    let mut filename = None;
-    let mut keys = Vec::new();
-    for (name, value) in named {
-        match (*name, value) {
-            ("filename", Value::Varchar(column)) => filename = Some(column.as_str()),
-            ("hive_partitioning", Value::Boolean(true)) => {
-                keys = paths
-                    .first()
-                    .map(|path| default_format_inspector().hive_partitions(path))
-                    .unwrap_or_default()
-                    .into_keys()
-                    .collect();
-            }
-            _ => {}
-        }
-    }
-    let mut slots: Vec<Slot> = produced
-        .iter()
-        .map(|field| {
-            if let Some(key) = keys.iter().find(|key| key.eq_ignore_ascii_case(&field.name)) {
-                Slot::Hive(key.clone())
-            } else if filename.is_some_and(|column| column.eq_ignore_ascii_case(&field.name)) {
-                Slot::Filename
-            } else {
-                Slot::File(0)
-            }
-        })
-        .collect();
-    let last = slots.iter().rposition(|slot| *slot == Slot::File(0));
-    if let Some(at) = last.filter(|&at| produced[at].name == FILE_ROW_NUMBER) {
-        slots[at] = Slot::Number;
-    }
-    let mut next = 0;
-    for slot in &mut slots {
-        if *slot == Slot::File(0) {
-            *slot = Slot::File(next);
-            next += 1;
-        }
-    }
-    slots
 }
 
 /// The file names a file reading table function was called with.
@@ -5733,55 +4388,6 @@ pub(crate) fn file_arguments(
         }
     }
     Ok(paths)
-}
-
-/// Where in `held` each of `wanted` is, by name.
-///
-/// `first` is the file the schema came from, and is `None` when `path` is that file. The two say
-/// different things about a missing column and DuckDB writes both: the first file is the one the
-/// plan was bound against, so a column missing from it means the file was replaced since, while a
-/// column missing from a later one means the files in the set do not agree with each other.
-///
-/// The disagreement is worded by whichever reader found it, because the two readers in DuckDB are
-/// two pieces of code that each wrote their own sentence and a compatibility test that compares
-/// output compares all of it. For CSV the binder only sniffed the first few files, so a file after
-/// those is where a read of files that do not agree finds out.
-pub(crate) fn positions(
-    function: TableFunction,
-    wanted: &[Field],
-    held: &[Field],
-    path: &str,
-    first: Option<&str>,
-) -> Result<Vec<usize>> {
-    // The pin holds a CSV file to the names and to types that go into the read's, and lists
-    // everything that does not fit.
-    if matches!(function, TableFunction::ReadCsv)
-        && let Some(first) = first
-    {
-        default_format_inspector().csv_check_agreement(first, path, wanted, held)?;
-    }
-    let mut positions = Vec::with_capacity(wanted.len());
-    for field in wanted {
-        let at = held.iter().position(|column| column.name == field.name).ok_or_else(|| {
-            let Some(first) = first else {
-                return Error::io(format!(
-                    "File \"{path}\" does not have a column named \"{}\"",
-                    field.name
-                ));
-            };
-            let candidates: Vec<&str> = held.iter().map(|column| column.name.as_str()).collect();
-            Error::invalid_input(format!(
-                "Failed to read file \"{path}\": schema mismatch in glob: column \"{}\" was read \
-                 from the original file \"{first}\", but could not be found in file \
-                 \"{path}\".\nCandidate names: {}\nIf you are trying to read files with different \
-                 schemas, try setting union_by_name=True",
-                field.name,
-                candidates.join(", ")
-            ))
-        })?;
-        positions.push(at);
-    }
-    Ok(positions)
 }
 
 impl GlobalSourceState for Values {
@@ -5815,38 +4421,29 @@ mod tests {
     use brew_common::{Field, LogicalType, Value};
     use brew_functions::TableFunction;
     use brew_logical_planner::{ColumnBinding, Plan};
-    use brew_pipeline::GlobalSourceState;
     use brew_pipeline::Progress;
     use brew_storage::Blocked;
     use brew_storage_cask::CaskTable;
     use brew_vector::{Chunk, Data, Vector};
 
     use super::{
-        Across, Bound, CaskScanCursor, Cutoff, FileScan, Filters, Handout, Live, OnceLock, Op,
-        Order, Paying, Probe, Pushdown, RUN, Schema, Series, Session, Settings, Sideways,
-        VECTOR_SIZE, WARMUP, best_first, cut_rows, gather_target, gathered, hash, instances_for,
-        morsels_of, next_piece, parts, runs_of, worth_sifting,
+        Across, Bound, CaskScanCursor, Cutoff, FileScanCursor, Filters, Handout, Live, OnceLock,
+        Op, Order, Paying, Probe, Pushdown, RUN, Schema, Series, Session, Settings, Sideways,
+        VECTOR_SIZE, WARMUP, best_first, hash, instances_for, runs_of, worth_sifting,
     };
     use crate::join::sideways::Found;
 
-    /// Every morsel a row group of `rows` rows is cut into, by asking for them the way `cut` does.
-    fn cutting(rows: usize, target: usize) -> Vec<std::ops::Range<usize>> {
-        let mut out = Vec::new();
-        let mut part = 0;
-        loop {
-            let piece = next_piece(rows, part, target);
-            if piece.is_empty() {
-                return out;
-            }
-            part = piece.end;
-            out.push(piece);
-            assert!(out.len() <= rows + 1, "cutting {rows} rows into {target} did not terminate");
-        }
-    }
-
     /// A series without going through a plan, which is what `Series::new` is for.
     fn series(start: i64, step: i64, rows: u64) -> Series {
-        Series { start, step, rows, ..Series::empty(Schema::empty()) }
+        let values = [start, start + step * rows as i64, step].map(Value::BigInt);
+        let bound = super::SeriesBindData::evaluated(
+            TableFunction::Range,
+            LogicalType::BigInt,
+            values.into_iter(),
+            Default::default(),
+        )
+        .expect("valid series");
+        Series::from_scanner(bound.scanner(&Default::default()), false)
     }
 
     /// Every value the series produces, and how many morsels it took to produce them.
@@ -5966,8 +4563,8 @@ mod tests {
     fn scan_of(table: &CaskTable) -> CaskScanCursor<'_> {
         let plan = Plan::parse("TableScan memory.main.items AS items #0 [id::INTEGER]")
             .expect("the plan text round trips");
-        let Some(logical::TableScan { index, columns, .. }) =
-            (plan.node(plan.root())).downcast_ref::<logical::TableScan>().copied()
+        let Some(logical::CatalogScan { index, columns, .. }) =
+            (plan.node(plan.root())).catalog_scan().copied()
         else {
             panic!("the plan is a get");
         };
@@ -6049,8 +4646,8 @@ mod tests {
     fn pruned_scan(table: &CaskTable, tests: Vec<(usize, Op, Bound)>) -> CaskScanCursor<'_> {
         let plan = Plan::parse("TableScan memory.main.items AS items #0 [id::INTEGER]")
             .expect("the plan text round trips");
-        let Some(logical::TableScan { index, columns, .. }) =
-            (plan.node(plan.root())).downcast_ref::<logical::TableScan>().copied()
+        let Some(logical::CatalogScan { index, columns, .. }) =
+            (plan.node(plan.root())).catalog_scan().copied()
         else {
             panic!("the plan is a get");
         };
@@ -6216,7 +4813,7 @@ mod tests {
     /// Built from a plan written as text, the way every other operator test in this crate builds
     /// one, because the fields a table function node carries are arena slices and writing them out
     /// by hand would be a test of the arena builders.
-    fn fixture() -> FileScan<'static> {
+    fn fixture() -> FileScanCursor<'static> {
         pruned(Vec::new())
     }
 
@@ -6224,14 +4821,14 @@ mod tests {
     ///
     /// Told it has two threads, as the scheduler tells every scan before it takes a morsel, so the
     /// two groups are a share each and are handed out apart rather than gathered.
-    fn pruned(tests: Vec<(usize, Op, Bound)>) -> FileScan<'static> {
+    fn pruned(tests: Vec<(usize, Op, Bound)>) -> FileScanCursor<'static> {
         let scan = untold(tests);
         assert_eq!(scan.morsels(2, 0), Some(2), "a group for each of the two threads");
         scan
     }
 
     /// The scan as it is before the scheduler says anything, which is one thread.
-    fn untold(tests: Vec<(usize, Op, Bound)>) -> FileScan<'static> {
+    fn untold(tests: Vec<(usize, Op, Bound)>) -> FileScanCursor<'static> {
         let path = format!(
             "{}/../brew-formats/testdata/parquet/mixed.parquet",
             env!("CARGO_MANIFEST_DIR")
@@ -6241,30 +4838,24 @@ mod tests {
             "TableFunction read_parquet args=['{path}'::VARCHAR] #0 [a::INTEGER, b::BIGINT]"
         );
         let plan = Plan::parse(&text).expect("the plan text round trips");
-        let Some(logical::TableFunction { index, args, options, settings, columns, .. }) =
-            (plan.node(plan.root())).downcast_ref::<logical::TableFunction>().copied()
-        else {
-            panic!("the plan is a table function");
-        };
-        brew_storage::format::register_default_format_inspector(Arc::new(
-            brew_formats::DefaultFormatInspector,
-        ));
-        FileScan::new(
-            &plan,
-            index,
+        let call = plan.node(plan.root()).function_scan().unwrap();
+        let paths = super::file_arguments(&plan, call.args, TableFunction::ReadParquet).unwrap();
+        let storage = brew_functions::file_scan::FileTableStorage::bind(
+            &brew_formats::DefaultFormatInspector,
             TableFunction::ReadParquet,
-            args,
-            options,
-            settings,
-            columns,
-            tests,
-            None,
+            paths,
+            plan.field_list(call.columns).to_vec(),
+            &[],
         )
-        .expect("the fixture is there")
+        .unwrap();
+        let request =
+            brew_storage::table_scanner::ScanRequest { columns: vec![0, 1], ..Default::default() };
+        FileScanCursor::physical(&storage, &request, call.index, tests, None, None)
+            .expect("the fixture is there")
     }
 
     /// Every morsel the scan hands out, drained.
-    fn morsels(scan: &FileScan<'_>) -> Vec<usize> {
+    fn morsels(scan: &FileScanCursor<'_>) -> Vec<usize> {
         let mut rows = Vec::new();
         while let Some(mut morsel) = scan.morsel() {
             let mut chunk = Chunk::empty(&[]);
@@ -6296,8 +4887,7 @@ mod tests {
         let rows = morsels(&scan);
 
         assert_eq!(rows, Vec::<usize>::new(), "both row groups are ruled out");
-        let cutting = scan.cutting.lock().expect("the lock holds");
-        assert_eq!(cutting.skipped, 2, "and both were skipped rather than read");
+        assert_eq!(scan.scanner.skipped_groups(), 2, "and both were skipped rather than read");
     }
 
     /// The other half of it. A bound that overlaps the column leaves the scan exactly as it was,
@@ -6309,8 +4899,7 @@ mod tests {
         let rows = morsels(&scan);
 
         assert_eq!(rows, [2048, 2048], "nothing is ruled out");
-        let cutting = scan.cutting.lock().expect("the lock holds");
-        assert_eq!(cutting.skipped, 0);
+        assert_eq!(scan.scanner.skipped_groups(), 0);
     }
 
     /// A test naming a column the scan does not produce is dropped rather than misread as column
@@ -6434,8 +5023,8 @@ mod tests {
         else {
             panic!("the plan is a filter");
         };
-        let Some(logical::TableScan { index, columns, .. }) =
-            (plan.node(input)).downcast_ref::<logical::TableScan>().copied()
+        let Some(logical::CatalogScan { index, columns, .. }) =
+            (plan.node(input)).catalog_scan().copied()
         else {
             panic!("under a get");
         };
@@ -6489,8 +5078,8 @@ mod tests {
             else {
                 panic!("the plan is a filter");
             };
-            let Some(logical::TableScan { index, columns, .. }) =
-                (plan.node(input)).downcast_ref::<logical::TableScan>().copied()
+            let Some(logical::CatalogScan { index, columns, .. }) =
+                (plan.node(input)).catalog_scan().copied()
             else {
                 panic!("under a get")
             };
@@ -6576,8 +5165,8 @@ mod tests {
         else {
             panic!("the plan is a filter");
         };
-        let Some(logical::TableScan { index, columns, .. }) =
-            (plan.node(input)).downcast_ref::<logical::TableScan>().copied()
+        let Some(logical::CatalogScan { index, columns, .. }) =
+            (plan.node(input)).catalog_scan().copied()
         else {
             panic!("under a get")
         };
@@ -6987,58 +5576,6 @@ mod tests {
         assert_eq!(scan.skipped.load(Ordering::Relaxed), 4);
     }
 
-    /// The cutting of a row group, driven directly because every committed fixture is smaller than
-    /// one morsel and so cannot be cut into more than one.
-    #[test]
-    fn the_morsels_of_a_row_group_tile_it_once_each() {
-        for rows in [1, 2, 7, 9, 10, 100, 4_095, 4_096, 4_097, 122_880, 123_554] {
-            for target in [1, 2, 3, 300, 4_096, 32_768] {
-                let pieces = cutting(rows, target);
-                assert_eq!(pieces.len(), parts(rows, target), "{rows} rows in morsels of {target}");
-                let mut at = 0;
-                for piece in &pieces {
-                    assert_eq!(piece.start, at, "{rows} rows in morsels of {target}");
-                    assert!(piece.len() <= target, "{rows} rows in morsels of {target}");
-                    at = piece.end;
-                }
-                assert_eq!(at, rows, "{rows} rows in morsels of {target}");
-            }
-        }
-    }
-
-    /// Even morsels rather than full ones and a remainder, because the remainder is the morsel every
-    /// other thread waits for.
-    #[test]
-    fn a_row_group_is_cut_into_even_morsels() {
-        // A DuckDB row group in four, which is 30889 rows three times and 30887 once rather than
-        // 32768 three times and 25250 once.
-        let pieces = cutting(123_554, 32_768);
-        assert_eq!(pieces.len(), 4);
-        let longest = pieces.iter().map(std::ops::Range::len).max().expect("four morsels");
-        let shortest = pieces.iter().map(std::ops::Range::len).min().expect("four morsels");
-        assert_eq!(longest, 30_889);
-        assert_eq!(shortest, 30_887);
-        assert!(longest - shortest < pieces.len(), "morsels of {longest} and {shortest} rows");
-    }
-
-    /// The common case, which is every row group of every file small enough not to be worth cutting.
-    #[test]
-    fn a_row_group_no_larger_than_a_morsel_is_one_morsel() {
-        assert_eq!(cutting(2_048, 32_768), vec![0..2_048]);
-        assert_eq!(cutting(32_768, 32_768), vec![0..32_768]);
-        assert_eq!(parts(2_048, 32_768), 1);
-    }
-
-    /// What stops a file with an empty row group in it from being cut forever. The group is counted
-    /// as one morsel by `parts` and handed out as none, which is the safe way round because the
-    /// count is only ever used to decide how many copies of a pipeline to build.
-    #[test]
-    fn an_empty_row_group_is_no_morsels() {
-        assert!(next_piece(0, 0, 32_768).is_empty());
-        assert_eq!(cutting(0, 32_768), Vec::new());
-        assert_eq!(cutting(0, 0), Vec::new());
-    }
-
     /// What a load asks a scan to gather up to. See `CaskSink` in the `brew` crate.
     const LOAD: usize = 131_072;
 
@@ -7070,64 +5607,7 @@ mod tests {
         scan.gather(LOAD);
         assert_eq!(scan.morsels(1, 0), Some(1));
         assert_eq!(morsels(&scan), Vec::<usize>::new());
-        assert_eq!(scan.cutting.lock().expect("the lock holds").skipped, 2);
-    }
-
-    /// Groups join a run while it stays within the target, and a group as large as the target is
-    /// never joined to anything.
-    #[test]
-    fn small_row_groups_are_gathered_up_to_the_target_and_large_ones_are_left_alone() {
-        assert_eq!(gathered(8_000, [8_000, 8_000, 8_000].into_iter(), 20_000), 2);
-        assert_eq!(gathered(8_000, [8_000; 40].into_iter(), LOAD), 16);
-        assert_eq!(gathered(122_880, [122_880].into_iter(), LOAD), 1, "a DuckDB file");
-        assert_eq!(gathered(8_000, [200_000, 8_000].into_iter(), LOAD), 1);
-        assert_eq!(gathered(8_000, std::iter::empty(), LOAD), 1);
-        assert_eq!(gathered(0, [0, 0].into_iter(), 0), 3, "empty groups cost nothing to join");
-    }
-
-    /// The ClickBench sample: 1,203 groups of about eight thousand rows. At thirty two threads it
-    /// comes to about eighty morsels, the same as the ten million rows DuckDB writes in 81 groups,
-    /// and never to fewer morsels than threads.
-    #[test]
-    fn the_clickbench_sample_is_gathered_into_as_many_morsels_as_duckdb_writes_groups() {
-        let rows = vec![8_312; 1_203];
-        let total: usize = rows.iter().sum();
-        assert_eq!(morsels_of(&rows, 0, 0), 1_203, "one a group without gathering");
-        assert_eq!(gather_target(total, 32, 0), 0, "a query asks for nothing");
-        let gather = gather_target(total, 32, LOAD);
-        assert_eq!(gather, LOAD);
-        assert_eq!(morsels_of(&rows, 0, gather), 1_203_usize.div_ceil(15));
-        let many = gather_target(total, 1_000, LOAD);
-        assert!(morsels_of(&rows, 0, many) >= 1_000.min(rows.len()) / 2, "threads are kept busy");
-        assert_eq!(gather_target(total, 2_000, LOAD), 4_999, "a share each, below a group");
-        assert_eq!(morsels_of(&rows, 0, gather_target(total, 2_000, LOAD)), 1_203);
-    }
-
-    /// A file whose pages are as long as its row groups, which is every file DuckDB writes. The cut
-    /// is turned off rather than made small, because a morsel that starts inside a page decodes that
-    /// page whole and then throws most of it away.
-    #[test]
-    fn a_row_group_that_is_not_worth_cutting_is_one_morsel() {
-        assert_eq!(cutting(123_554, 0), vec![0..123_554]);
-        assert_eq!(parts(123_554, 0), 1);
-        assert_eq!(parts(0, 0), 1);
-    }
-
-    /// How finely a file is cut, as a function of the threads there are to keep busy. Driven through
-    /// the arithmetic rather than through a scan, because a committed fixture is one row group of
-    /// 2048 rows and the question is about a file of nine groups of a hundred and twenty thousand.
-    #[test]
-    fn a_file_is_cut_only_as_finely_as_there_are_threads_to_want_it() {
-        // A million rows in nine row groups, which is what DuckDB writes, with pages small enough
-        // that cutting is allowed at all.
-        // Sixty four threads want eight pieces of each group and get four, because `MORSEL_ROWS` is
-        // the floor on how small a piece is worth being whatever the machine has.
-        let rows = 123_554;
-        let whole = 12_355_400;
-        for (threads, wanted) in [(1, 1), (8, 1), (9, 1), (16, 2), (32, 4), (64, 4)] {
-            let cut = cut_rows(1024, whole, rows, 9, threads);
-            assert_eq!(parts(rows, cut), wanted, "{threads} threads over nine row groups");
-        }
+        assert_eq!(scan.scanner.skipped_groups(), 2);
     }
 
     /// The two measured points are the hundred thousand row line and the million row line, and both
@@ -7186,21 +5666,5 @@ mod tests {
                 assert_eq!(instances_for(rows, weight), plain, "{rows} rows at weight {weight}");
             }
         }
-    }
-
-    /// The other half of the rule. However many threads are waiting, a file whose first page costs
-    /// a morsel more than a quarter of what the morsel reads is handed out a row group at a time.
-    #[test]
-    fn a_file_of_coarse_pages_is_not_cut_however_many_threads_there_are() {
-        // A hundred bytes a row, so the finest morsel this rule makes of a group of 123_554 rows is
-        // `MORSEL_ROWS` rows and 3_276_800 bytes, a quarter of which is 819_200.
-        let rows = 123_554;
-        let whole = 12_355_400;
-        assert_eq!(cut_rows(whole, whole, rows, 9, 64), 0, "one page per chunk, as DuckDB writes");
-        assert_eq!(cut_rows(819_201, whole, rows, 9, 64), 0);
-        assert_eq!(cut_rows(0, whole, rows, 9, 64), 0);
-        assert_eq!(cut_rows(1024, 0, rows, 9, 64), 0, "a group of no bytes is never worth cutting");
-        // The largest first page the rule lets through at the finest cut it makes.
-        assert!(cut_rows(819_200, whole, rows, 9, 64) > 0);
     }
 }

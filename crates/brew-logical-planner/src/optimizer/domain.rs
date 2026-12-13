@@ -310,7 +310,7 @@ pub(crate) fn unsupported(plan: &Plan, at: NodeRef, outer: &TableSet) -> Option<
             || (matched_relation.is::<logical::TopN>())
             || (matched_relation.is::<logical::SetOp>())
             || (matched_relation.is::<logical::Values>())
-            || (matched_relation.is::<logical::TableFunction>())
+            || (matched_relation.function_scan().is_some())
             || (matched_relation.is::<logical::LateralFunction>())
             || (matched_relation.is::<logical::CrossProduct>())
             || (matched_relation.is::<logical::MaterializedCte>())
@@ -555,7 +555,7 @@ fn push(
             || (matched_relation.is::<logical::RecursiveCte>())
         {
             held(plan, at, domain, index, keys, outer)
-        } else if matched_relation.is::<logical::TableFunction>() {
+        } else if matched_relation.function_scan().is_some() {
             lateral(plan, at, domain, index, keys)
         } else
         // The call is made once per row of its input, so the domain goes under the input and the
@@ -565,6 +565,7 @@ fn push(
             input,
             index: at_index,
             function,
+            builtin,
             args,
             options,
             settings,
@@ -583,6 +584,7 @@ fn push(
                     input: below.node,
                     index: at_index,
                     function,
+                    builtin,
                     args,
                     options,
                     settings,
@@ -1276,12 +1278,13 @@ fn lateral(
     let logical::TableFunction {
         index: at_index,
         function,
+        builtin,
         args,
         options,
         settings,
         columns,
         ordinality,
-    } = (plan.node(call)).downcast_ref::<logical::TableFunction>().copied()?;
+    } = (plan.node(call)).function_scan().copied()?;
     // The outer references read the domain straight rather than something a lower operator carried,
     // because there is no lower operator. Nothing else is moved for the same reason.
     let mut map = HashMap::new();
@@ -1296,6 +1299,7 @@ fn lateral(
         input: domain,
         index: at_index,
         function,
+        builtin,
         args,
         options,
         settings,

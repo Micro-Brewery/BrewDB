@@ -29,6 +29,8 @@ pub struct LateralFunction {
     pub index: u32,
     /// Which function, as its own canonical name.
     pub function: StrRef,
+    /// Built-in implementation chosen at binding. Extension scans carry a bound storage instead.
+    pub builtin: Option<brew_functions::TableFunction>,
     /// The arguments, into the expression list pool, read against a row of `input`.
     pub args: Slice,
     /// The names of the named parameters the call was written with, into the name pool.

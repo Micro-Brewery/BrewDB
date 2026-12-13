@@ -15,16 +15,16 @@ pub(crate) fn restore_catalog(
     let mut anchor = None;
     if path.exists() {
         let store = crate::persisted_store();
-        let cask = store.open_catalog(path, Some(pages.as_ref()))?;
-        for name in cask.names() {
-            state.create_cask_table(cask.table(&name)?)?;
+        let persisted_catalog = store.open_catalog(path, Some(pages.as_ref()))?;
+        for name in persisted_catalog.names() {
+            state.create_cask_table(persisted_catalog.table(&name)?)?;
         }
         // Tables precede views so catalog name validation keeps the same error order.
         let database = state.catalog.default_catalog().to_string();
-        for view in &cask.views() {
+        for view in &persisted_catalog.views() {
             create_cask_entry(state, &database, view)?;
         }
-        anchor = cask.log_anchor();
+        anchor = persisted_catalog.log_anchor();
     }
     Ok(anchor)
 }
@@ -1329,15 +1329,15 @@ pub(crate) fn attach_database(
         // left attached.
         crate::persisted_store().write_empty(&path, &[], None)?;
     }
-    let cask = crate::persisted_store().open_catalog(&path, Some(pages.as_ref()))?;
+    let persisted_catalog = crate::persisted_store().open_catalog(&path, Some(pages.as_ref()))?;
     state.catalog.attach_file(&name, Some(attach.path.clone()), read_only)?;
     if untyped_macros {
         state.catalog.keep_untyped_macros(&name);
     }
-    for table in cask.names() {
-        state.create_cask_table_in(&name, cask.table(&table)?)?;
+    for table in persisted_catalog.names() {
+        state.create_cask_table_in(&name, persisted_catalog.table(&table)?)?;
     }
-    for view in &cask.views() {
+    for view in &persisted_catalog.views() {
         create_cask_entry(state, &name, view)?;
     }
     Ok(())

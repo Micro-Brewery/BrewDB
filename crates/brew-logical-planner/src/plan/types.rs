@@ -284,30 +284,32 @@ mod tests {
     /// that happens to contain one.
     fn one_of_each() -> Vec<Box<dyn crate::plan::LogicalOperator>> {
         vec![
-            Box::new(logical::TableScan {
+            Box::new(logical::TableScan::Catalog(logical::CatalogScan {
                 catalog: 0,
                 schema: 0,
                 table: 0,
                 alias: 0,
                 index: 0,
                 columns: Slice::EMPTY,
-            }) as Box<dyn crate::plan::LogicalOperator>,
+            })) as Box<dyn crate::plan::LogicalOperator>,
             Box::new(logical::Dummy) as Box<dyn crate::plan::LogicalOperator>,
             Box::new(logical::Values { index: 0, columns: Slice::EMPTY, rows: Slice::EMPTY })
                 as Box<dyn crate::plan::LogicalOperator>,
-            Box::new(logical::TableFunction {
+            Box::new(logical::TableScan::Function(logical::TableFunction {
                 index: 0,
                 function: 0,
+                builtin: None,
                 args: Slice::EMPTY,
                 options: Slice::EMPTY,
                 settings: Slice::EMPTY,
                 columns: Slice::EMPTY,
                 ordinality: false,
-            }) as Box<dyn crate::plan::LogicalOperator>,
+            })) as Box<dyn crate::plan::LogicalOperator>,
             Box::new(logical::LateralFunction {
                 input: 0,
                 index: 0,
                 function: 0,
+                builtin: None,
                 args: Slice::EMPTY,
                 options: Slice::EMPTY,
                 settings: Slice::EMPTY,
@@ -409,9 +411,9 @@ mod tests {
             let expected = {
                 let matched_relation = node.as_ref();
 
-                (matched_relation.is::<logical::TableScan>()) || {
+                (matched_relation.catalog_scan().is_some()) || {
                     (matched_relation.is::<logical::Values>()) || {
-                        (matched_relation.is::<logical::TableFunction>()) || {
+                        (matched_relation.function_scan().is_some()) || {
                             (matched_relation.is::<logical::LateralFunction>()) || {
                                 (matched_relation.is::<logical::Project>()) || {
                                     (matched_relation.is::<logical::Aggregate>()) || {

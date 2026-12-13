@@ -9,7 +9,7 @@
 //! column list is resolved against the table's own by name, because the binder projects every
 //! column in order today and the moment a pass trims the list the operator has to hand back the
 //! trimmed one rather than its own first few columns. The rows are then cut into chunks of
-//! [`VECTOR_SIZE`] and handed out one chunk per morsel, which is what lets a metadata table be
+//! [`brew_vector::VECTOR_SIZE`] and handed out one chunk per morsel, which is what lets a metadata table be
 //! scanned by the same parallel driver as a real one without being a special case in it.
 //!
 //! The rows are built when the operator is. The largest of these tables is in the low thousands, so
@@ -20,8 +20,9 @@
 
 use brew_common::{Error, Field, Result, Value};
 use brew_logical_planner::{Plan, Slice};
-use brew_pipeline::{GlobalSourceState, Morsel, Progress};
-use brew_vector::{Chunk, VECTOR_SIZE, Vector};
+use brew_physical_planner::ScanCursor;
+use brew_pipeline::{Morsel, Progress};
+use brew_vector::Chunk;
 
 use crate::scan::source::{Handout, position};
 use crate::schema::Schema;
@@ -61,43 +62,18 @@ impl Metadata {
                 })?;
             positions.push(position);
         }
-        // Checked once here rather than trusted per row below, because a row of the wrong width
-        // otherwise comes out as a panic on an index deep inside the chunk loop, with nothing in it
-        // saying which table built the row.
-        if let Some(row) = rows.iter().find(|row| row.len() != all.len()) {
-            return Err(Error::internal(format!(
-                "{name}() has {} columns and built a row of {}",
-                all.len(),
-                row.len()
-            )));
-        }
         let schema = Schema::numbered(wanted, index);
-
-        let types = schema.types();
-        let mut chunks = Vec::new();
-        let mut start = 0;
-        while start < rows.len() {
-            let end = (start + VECTOR_SIZE).min(rows.len());
-            let mut built = Vec::with_capacity(types.len());
-            for (wanted, ty) in positions.iter().zip(&types) {
-                let column: Vec<Value> =
-                    rows[start..end].iter().map(|row| row[*wanted].clone()).collect();
-                built.push(Vector::from_values(ty.clone(), &column)?);
-            }
-            chunks.push(Chunk::with_rows(built, end - start)?);
-            start = end;
-        }
+        let chunks = brew_functions::table_functions::metadata_chunks(name, all, rows, &positions)?;
         let handout = Handout::new(chunks.len());
         Ok(Self { schema, chunks, handout })
     }
-
-    /// The columns of the table, in the order the plan asked for them.
-    pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
-    }
 }
 
-impl GlobalSourceState for Metadata {
+impl ScanCursor for Metadata {
+    fn weight(&self) -> usize {
+        0
+    }
+
     fn morsel(&self) -> Option<Morsel> {
         self.handout.take()
     }
@@ -114,9 +90,4 @@ impl GlobalSourceState for Metadata {
         morsel.advance(1);
         Ok(Progress::Done)
     }
-}
-
-/// A `VARCHAR` value, which is what most of a metadata table is made of.
-pub(crate) fn text(value: &str) -> Value {
-    Value::Varchar(value.to_string())
 }
