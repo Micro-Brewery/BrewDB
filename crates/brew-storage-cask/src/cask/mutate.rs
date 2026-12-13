@@ -109,7 +109,7 @@ impl CaskTable {
     ///
     /// Never. The branch that would is a committed file that has just been given a buffer.
     pub fn rows_mut(&mut self) -> &mut MemoryTable {
-        self.rows.to_append().expect("a table that was just given somewhere to append to")
+        self.rows.append_buffer().expect("a table that was just given somewhere to append to")
     }
 
     /// Adds a chunk, refusing a null in a column that said it would not have one.
@@ -122,7 +122,7 @@ impl CaskTable {
         if !self.guards.is_empty() {
             return self.append_all(vec![chunk], 1);
         }
-        self.rows.to_append()?.append(chunk)
+        self.rows.append_buffer()?.append(chunk)
     }
 
     /// Adds every chunk of a finished result, with the statistics taken on up to `workers` threads.
@@ -170,7 +170,7 @@ impl CaskTable {
         let appending = self.points.appending(&chunks)?;
         let before = self.rows.len() as u64;
         let from = self.rows.chunk_count().saturating_sub(1);
-        let appended = self.rows.to_append().and_then(|rows| match values {
+        let appended = self.rows.append_buffer().and_then(|rows| match values {
             Some(values) => rows.append_rows(values),
             None => rows.append_all(chunks, workers),
         });
@@ -366,7 +366,7 @@ impl CaskTable {
                 return Err(self.null_in(&column.name, row));
             }
         }
-        self.rows.to_append()?.append_row(row)
+        self.rows.append_buffer()?.append_row(row)
     }
 
     /// Adds rows of single values, refusing a null in a column that said it would not have one.
@@ -390,6 +390,6 @@ impl CaskTable {
                 }
             }
         }
-        self.rows.to_append()?.append_rows(rows)
+        self.rows.append_buffer()?.append_rows(rows)
     }
 }

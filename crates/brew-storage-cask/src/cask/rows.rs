@@ -80,7 +80,7 @@ impl CaskRows {
     ///
     /// Never in practice. The branch that would report one is the committed file that was replaced
     /// on the line above, which the compiler cannot see is gone.
-    pub(crate) fn to_append(&mut self) -> Result<&mut MemoryTable> {
+    pub(crate) fn append_buffer(&mut self) -> Result<&mut MemoryTable> {
         // CaskRows appended after a delete or an update go after the file and its gone rows, in the
         // table in memory a masked file keeps for them.
         if let Self::Persisted(reader) = self {

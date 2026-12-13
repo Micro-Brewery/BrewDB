@@ -382,7 +382,7 @@ impl CaskRows {
             };
         }
         if split < picks.len() {
-            let tail = self.to_append()?;
+            let tail = self.append_buffer()?;
             for (part, positions) in &picks[split..] {
                 tail.take(part - filed, positions)?;
             }
