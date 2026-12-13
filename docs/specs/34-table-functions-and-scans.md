@@ -1,0 +1,41 @@
+# Table functions and scans
+
+## Registration and binding
+
+A table function resolves a call to a relation. A table storage implementation describes access to a relation. A scanner owns one execution of a read. These lifetimes allow a prepared statement to keep a binding while each execution opens fresh cursors.
+
+The database publishes the expression and table function registries together. Each bind sees one immutable function snapshot. Names and aliases are checked before publication. A failed registration leaves the version and the old snapshot intact. Use the identity returned by `Database::register_table_function` within the registry that produced it. The canonical name and its aliases share that identity. A new version invalidates reused bindings. The SQL catalog and binder read the same declarations.
+
+`TableFunctionView::resolve` selects a built-in declaration slot or a registered function. The lower-level `get` API covers implementations callable directly with values. SQL declarations can also require session services or special binding rules. Replacement scans resolve their target in the same snapshot. A physical operator never looks up a function by the name printed in EXPLAIN.
+
+For a value-dependent schema, the binder requires arguments it can evaluate and calls the function's binding API. An extension with a fixed output schema may implement `signature` to select argument types and fields. The binder inserts casts for positional and named arguments. Deferred calls evaluate the arguments once per execution and check the instantiated schema against the declared fields before scanning. Named values follow positional values in deterministic key order.
+
+## Logical planning
+
+`logical::TableScan` represents a catalog scan or an independent table function. A table index identifies a scan occurrence. Two occurrences can share immutable storage and have different requests. Plan cloning must isolate subsequent request edits. Correlated expansion remains a streaming operation over input rows. The plan reader accepts the old `Get` spelling for catalog scans. Printed plans do not serialize extension objects.
+
+The logical optimizer owns static negotiation. It moves filters to their legal inputs, then negotiates simple comparisons before join ordering. Shared producers and volatile conditions require conservative handling. A bound storage implementation classifies each eligible comparison.
+
+| Response | Request | SQL filter |
+| --- | --- | --- |
+| Exact | Include the test | Remove only the proven conjunct |
+| Inexact | Include the test for pruning | Retain the conjunct |
+| Unsupported | Omit the test | Retain the conjunct |
+
+An exact comparison must implement SQL semantics including NULL handling. Previous exact cardinality proofs no longer apply after filtering. Catalog access is resolved against the execution snapshot, so a catalog request retains its SQL predicate for fusion or residual evaluation. A prepared plan refreshes catalog information when reused.
+
+Column pruning records original column positions in output order. Retained filters and row identity can require additional input columns. In `ScanRequest`, an empty column list means all columns unless `count_only` requests row counts without payload. A scanner without projection support may return the full schema for projection by the adapter. A safe direct LIMIT can supply a checked sum of count and offset to a source with limit support. The SQL limit still determines the result. A residual predicate must be evaluated before truncating its input.
+
+## Execution and formats
+
+The physical planner chooses output layout, predicate fusion, pruning and execution capabilities. `TableScanSource` carries a catalog reference, a bound relation, a sequence, session metadata or a scanner supplied by a standalone pipeline caller. The runtime opens bound storage after execution admission. Ordinary planning and EXPLAIN do not consume scan cursors. Schema inference can read file metadata and samples.
+
+`TableStorage::create_scanner` and `create_writer` are the read and write entry points. `TableFunctionStorage` adapts an extension to a read-only relation. `TableScanner::prepare` receives execution hints. Workers use local cursors and propagate cancellation and scan errors. Cask retains its specialized reads, runtime pruning and late materialization. Integer series can generate a range of rows directly. Lateral series retain their position across vector boundaries. Each batch gathers the parent columns by row position and appends the series values and optional ordinals as signed 64-bit columns. Ordinality restarts for each parent.
+
+File readers share format declarations, argument handling and file binding. `FileBinding::prepare` discovers files and virtual columns. `finish` resolves fields and statistics and constructs the file relation. SQL binding also handles path replacement, catalog names, aliases and applicable Cask mirrors. CSV, JSON and Parquet decoding stays in the format implementations. File contents and Parquet metadata functions can avoid fetching unrequested payloads. Session metadata is evaluated with the executing statement's services.
+
+## Migration and tests
+
+Implement `create_scanner` on storage engines. Existing storage callers can use the forwarding `create_scan` method. The extension callback remains `TableFunction::create_scan`. The old `DataSource` and `SourceStatus` names refer to `TableScanner` and `ScanStatus`. Use `brew::cask` for section inspection. The old public module path forwards to it. Registration returns a result and callers must handle conflicts. Logical visitors implement `visit_table_scan`.
+
+The integration suites in `crates/brew/tests` cover registration, replacement, prepared parameters, request negotiation, cancellation and file access in `table_function_registration.rs`, `custom_table_function.rs`, `custom_storage.rs`, `prepared.rs`, `lateral.rs` and `parquet.rs`. The logical planner also checks plan parsing and rewrites.
