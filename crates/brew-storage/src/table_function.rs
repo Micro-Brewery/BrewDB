@@ -327,6 +327,14 @@ pub enum TableDispatch {
     Registered(FunctionId, Arc<dyn TableFunction>),
 }
 
+impl crate::system_table::TableFunctionMetadata for TableFunctionView {
+    fn visit_extensions(&self, visit: &mut dyn FnMut(&str, &str)) {
+        for (name, canonical) in self.extensions() {
+            visit(name, canonical);
+        }
+    }
+}
+
 impl TableFunctionView {
     /// Resolve once against the statement snapshot. The common lowercase case
     /// borrows the spelling directly.
