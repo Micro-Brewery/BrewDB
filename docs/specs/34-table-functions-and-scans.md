@@ -36,10 +36,20 @@ The physical planner chooses output layout, predicate fusion, pruning and execut
 
 File readers share format declarations, argument handling and file binding. `FileBinding::prepare` discovers files and virtual columns. `finish` resolves fields and statistics and constructs the file relation. SQL binding also handles path replacement, catalog names, aliases and applicable Cask mirrors. CSV, JSON and Parquet decoding stays in the format implementations. File contents and Parquet metadata functions can avoid fetching unrequested payloads. Session metadata is evaluated with the executing statement's services.
 
+## Storage snapshots and row visibility
+
+A relation supplies a `TableStorage`. Its `create_scanner` method captures the visible rows at execution time. The optional `row_access` method exposes a projected read by chunk or ordinal for consumers that can use it. The optimizer must retain a fallback when a summary or a lookup is unavailable. The backend name is diagnostic information.
+
+The Cask backend owns `CaskTable` and the transitions between in-memory chunks, a persisted reader, an appended tail and a masked snapshot. A masked snapshot may also have a tail. A scan reads the retained rows in each base chunk, applies replacements and reads appended chunks last. A scan that has already opened retains its original view.
+
+A committed reader can supply stable ordinals, dictionary counts and exact aggregates only when it covers the entire visible relation. An append invalidates a base distinct count. Additive statistics such as null counts may still combine both portions. After deletes or updates, the backend can decline a summary and let execution read the rows. Reusing bytes at checkpoint time has a separate condition. A snapshot whose file already records the current deletions can be reused even when base ordinals would give a wrong answer.
+
+`ColumnarSnapshot` describes the committed base. Its read, pruning, aggregate, statistics, index, relationship and projection contracts are independent of the mutable row state. `TableStorage` implementations that only support scanning do not implement those contracts.
+
 ## Migration and tests
 
 Embedding extensions import `TableFunction`, `ReplacementScan`, `TableFunctionView` and related contracts from `brew::functions`. Internal users of `brew_storage::table_function` migrate to `brew_functions::table_function`. Register extensions with `Database::register_table_function`. System table providers receive a read-only `TableFunctionMetadata` view of the statement snapshot. The unused `SystemTableProvider::table_function` hook has been removed.
 
-Implement `create_scanner` on storage engines. Existing storage callers can use the forwarding `create_scan` method. The extension callback remains `TableFunction::create_scan`. The old `DataSource` and `SourceStatus` names refer to `TableScanner` and `ScanStatus`. Use `brew::cask` for section inspection. The old public module path forwards to it. Registration returns a result and callers must handle conflicts. Logical visitors implement `visit_table_scan`.
+Import scan contracts from `brew_storage::table_scanner`. The old `brew_storage::datasource` module path remains an alias. Implement `create_scanner` on storage engines. Existing storage callers can use the forwarding `create_scan` method. The extension callback remains `TableFunction::create_scan`. The old `DataSource` and `SourceStatus` names refer to `TableScanner` and `ScanStatus`. Use `brew::cask` for section inspection. The old public module path forwards to it. Registration returns a result and callers must handle conflicts. Logical visitors implement `visit_table_scan`.
 
 The integration suites in `crates/brew/tests` cover registration, replacement, prepared parameters, request negotiation, cancellation and file access in `table_function_registration.rs`, `custom_table_function.rs`, `custom_storage.rs`, `prepared.rs`, `lateral.rs` and `parquet.rs`. The logical planner also checks plan parsing and rewrites.
