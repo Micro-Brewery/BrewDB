@@ -16,7 +16,6 @@
 
 use brew::Database;
 use brew_catalog::QualifiedName;
-use brew_storage::Rows;
 use brew_storage_cask::Reads;
 
 /// Queries with enough shape in them that a cardinality estimate could move a plan if anything let
@@ -60,14 +59,13 @@ fn reads(database: &Database) -> Reads {
     let name = QualifiedName::new("memory".to_owned(), "main".to_owned(), "t".to_owned());
     database
         .with_table_storage(&name, |storage| {
-            match storage.row_storage().expect("row storage").rows() {
-                Rows::Cask(reader) => {
-                    brew_storage_cask::cask_reader(reader.as_ref()).expect("Cask reader").reads()
-                }
-                Rows::Memory(_) | Rows::Grown(_, _) | Rows::Masked(..) => {
-                    panic!("the table has rows in memory, so this test is not testing a file")
-                }
-            }
+            let reader = storage
+                .row_storage()
+                .expect("row storage")
+                .rows()
+                .stored()
+                .expect("unmodified snapshot");
+            brew_storage_cask::cask_reader(reader).expect("Cask reader").reads()
         })
         .expect("the one table")
 }

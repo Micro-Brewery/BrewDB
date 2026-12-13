@@ -30,10 +30,10 @@ use brew_pipeline::GlobalSourceState;
 use brew_pipeline::{Compaction, Gauge, narrow};
 use brew_pipeline::{Morsel, Progress};
 use brew_storage::Probe;
-use brew_storage::Rows;
+use brew_storage::RowAccess;
 use brew_storage::engine::{TableStorage, TxnContext, TxnId};
 use brew_storage::graph_model::{NO_PARENT, Rid, Rids};
-use brew_storage::persisted::{PersistedTable, RunProjectionScanner};
+use brew_storage::persisted::{ColumnarSnapshot, RunProjectionScanner};
 use brew_storage::table_scanner::{
     LocalScanCursor, ScanHints, ScanRequest, ScanStatus, TableScanner,
 };
@@ -189,7 +189,7 @@ impl GlobalSourceState for Frequencies {
 /// still apply projection, ordering, and limits.
 #[derive(Debug)]
 pub(crate) struct ProjectionDistinct<'a> {
-    reader: &'a dyn PersistedTable,
+    reader: &'a dyn ColumnarSnapshot,
     order: usize,
     covered: usize,
     schema: Schema,
@@ -209,7 +209,7 @@ struct ProjectionOutput {
 
 impl<'a> ProjectionDistinct<'a> {
     pub(crate) fn new(
-        reader: &'a dyn PersistedTable,
+        reader: &'a dyn ColumnarSnapshot,
         order: usize,
         covered: usize,
         schema: Schema,
@@ -401,7 +401,7 @@ fn poisoned<T>(_: T) -> Error {
 ///
 /// A morsel here is one stored chunk, because that is the unit the table hands back and reading
 /// half of one costs the same as reading all of it. Over a Cask file with enough stripes to go
-/// round it is a whole stripe instead, which is sixty four chunks, for the reason [`CaskScanCursor::stripes`]
+/// round it is a whole stripe instead, which is sixty four chunks, for the reason [`ColumnarScanCursor::stripes`]
 /// gives.
 ///
 /// `probes` is what the filter above this scan already knows, in the same shape [`FileScanCursor`] takes
@@ -417,8 +417,8 @@ fn poisoned<T>(_: T) -> Error {
 /// `cutoff` is a third, and it is the only one that keeps changing while the scan runs: how good a
 /// row has to be to still be wanted by the top N above. See [`crate::aggregate::cutoff`].
 #[derive(Debug)]
-pub(crate) struct CaskScanCursor<'a> {
-    rows: &'a Rows,
+pub(crate) struct ColumnarScanCursor<'a> {
+    rows: &'a dyn RowAccess,
     columns: Vec<Option<usize>>,
     offsets: Vec<i64>,
     probes: Vec<Probe>,
@@ -519,7 +519,7 @@ pub(crate) struct CaskScanCursor<'a> {
 const WARMUP: usize = 1 << 16;
 
 /// How few rows in how many a join's filter has to keep before a scan reads its other columns only
-/// at the rows it kept, whatever their type. See [`CaskScanCursor::read_deferring`].
+/// at the rows it kept, whatever their type. See [`ColumnarScanCursor::read_deferring`].
 const TIGHT: usize = 16;
 
 /// Whether the runtime filter is worth the hash it costs, counted as the scan goes.
@@ -539,7 +539,7 @@ struct Paying {
     seen: AtomicUsize,
     kept: AtomicUsize,
     /// The rows the bitmap was timed over and the nanoseconds it took, with the chunk narrowed to
-    /// the rows it kept, see [`CaskScanCursor::sift_exact_but`].
+    /// the rows it kept, see [`ColumnarScanCursor::sift_exact_but`].
     timed: AtomicUsize,
     spent: AtomicU64,
 }
@@ -844,7 +844,7 @@ thread_local! {
 }
 
 /// How many times the rows the fewest kept keys reach another relation's kept keys may reach and
-/// still be read as rows beside them, see [`CaskScanCursor::handed`].
+/// still be read as rows beside them, see [`ColumnarScanCursor::handed`].
 ///
 /// Gathering costs a few instructions a row reached, and the rows it saves reading cost hundreds,
 /// strings among them. In JOB 24a the movies kept reach ten times the 23,041 rows of `cast_info`
@@ -864,7 +864,7 @@ const SPARSE_READ: usize = 8;
 /// already reads one at a time.
 ///
 /// A row of `rows` the keys would remove costs the scan a read of one column and a bit test, see
-/// `CaskScanCursor::read_reduced`, and gathering costs a few instructions or a few tens for every row the
+/// `ColumnarScanCursor::read_reduced`, and gathering costs a few instructions or a few tens for every row the
 /// keys reach, which are more. What gathering buys beyond that is a part with no row left in it,
 /// which is never opened. So the keys are gathered when the rows in both, taking the two as
 /// independent, are expected to touch under half the parts `rows` touches. In JOB 24a the rows
@@ -928,7 +928,7 @@ struct Pushed {
     /// The conjuncts that read one text column and nothing else, by column. See [`Valued`].
     valued: Vec<Valued>,
     /// The whole predicate when it is a `LIKE` a compressed text page can answer without its
-    /// strings being read. See [`CaskScanCursor::read_stored`].
+    /// strings being read. See [`ColumnarScanCursor::read_stored`].
     stored: Option<Stored>,
     compaction: &'static dyn Compaction,
     passes: u32,
@@ -1499,7 +1499,7 @@ pub(crate) fn scan_columns(
         .collect()
 }
 
-impl<'a> CaskScanCursor<'a> {
+impl<'a> ColumnarScanCursor<'a> {
     /// A scan of `table` producing the plan's projected columns.
     ///
     /// # Errors
@@ -1537,8 +1537,9 @@ impl<'a> CaskScanCursor<'a> {
         seams: &Settings,
         session: &Session,
     ) -> Result<Self> {
-        let rows = crate::cask_rows(table)
-            .ok_or_else(|| Error::not_implemented("CaskScanCursor requires CaskTable storage"))?;
+        let rows = table
+            .row_access()
+            .ok_or_else(|| Error::not_implemented("columnar scan requires row access"))?;
         let ProjectedScan { index, schema, columns } = projection;
         let Filters { pruning, needles, pushed: pushdown, sideways, also, cutoff } = filters;
         let probes = onto(&columns, pruning);
@@ -3483,7 +3484,7 @@ fn best_first(
     (out, order)
 }
 
-impl ScanCursor for CaskScanCursor<'_> {
+impl ScanCursor for ColumnarScanCursor<'_> {
     fn morsel(&self) -> Option<Morsel> {
         let Some(spread) = self.spread.get() else {
             return self.chunks.take();
@@ -4276,7 +4277,7 @@ impl<'a> FileScanCursor<'a> {
 
     /// Drops the rows of one chunk that a join above this scan cannot hold a match for.
     ///
-    /// The same test [`CaskScanCursor::sift`] makes and the same argument for it, applied where the rows come
+    /// The same test [`ColumnarScanCursor::sift`] makes and the same argument for it, applied where the rows come
     /// out of a file rather than out of a stored table. One hash of one column and one cache line
     /// touched per row, against a filter holding the keys the build side turned out to have.
     ///
@@ -4427,9 +4428,9 @@ mod tests {
     use brew_vector::{Chunk, Data, Vector};
 
     use super::{
-        Across, Bound, CaskScanCursor, Cutoff, FileScanCursor, Filters, Handout, Live, OnceLock,
-        Op, Order, Paying, Probe, Pushdown, RUN, Schema, Series, Session, Settings, Sideways,
-        VECTOR_SIZE, WARMUP, best_first, hash, instances_for, runs_of, worth_sifting,
+        Across, Bound, ColumnarScanCursor, Cutoff, FileScanCursor, Filters, Handout, Live,
+        OnceLock, Op, Order, Paying, Probe, Pushdown, RUN, Schema, Series, Session, Settings,
+        Sideways, VECTOR_SIZE, WARMUP, best_first, hash, instances_for, runs_of, worth_sifting,
     };
     use crate::join::sideways::Found;
 
@@ -4560,7 +4561,7 @@ mod tests {
     }
 
     /// A scan of a table, built the way the builder builds one.
-    fn scan_of(table: &CaskTable) -> CaskScanCursor<'_> {
+    fn scan_of(table: &CaskTable) -> ColumnarScanCursor<'_> {
         let plan = Plan::parse("TableScan memory.main.items AS items #0 [id::INTEGER]")
             .expect("the plan text round trips");
         let Some(logical::CatalogScan { index, columns, .. }) =
@@ -4568,7 +4569,7 @@ mod tests {
         else {
             panic!("the plan is a get");
         };
-        CaskScanCursor::new(
+        ColumnarScanCursor::new(
             &plan,
             table,
             index,
@@ -4581,7 +4582,7 @@ mod tests {
     }
 
     /// Every morsel the scan hands out, as the parts it covers and the rows that came out of it.
-    fn taken(scan: &CaskScanCursor<'_>) -> Vec<(std::ops::Range<u64>, usize)> {
+    fn taken(scan: &ColumnarScanCursor<'_>) -> Vec<(std::ops::Range<u64>, usize)> {
         let mut out = Vec::new();
         while let Some(mut morsel) = scan.morsel() {
             let mut rows = 0;
@@ -4643,7 +4644,7 @@ mod tests {
     }
 
     /// A scan of a Cask table with bounds tests on its only column, the way a filter compiles one.
-    fn pruned_scan(table: &CaskTable, tests: Vec<(usize, Op, Bound)>) -> CaskScanCursor<'_> {
+    fn pruned_scan(table: &CaskTable, tests: Vec<(usize, Op, Bound)>) -> ColumnarScanCursor<'_> {
         let plan = Plan::parse("TableScan memory.main.items AS items #0 [id::INTEGER]")
             .expect("the plan text round trips");
         let Some(logical::CatalogScan { index, columns, .. }) =
@@ -4651,7 +4652,7 @@ mod tests {
         else {
             panic!("the plan is a get");
         };
-        CaskScanCursor::new(
+        ColumnarScanCursor::new(
             &plan,
             table,
             index,
@@ -4956,11 +4957,11 @@ mod tests {
     }
 
     /// A scan of that table with `tests` on its only column, built without going through a plan.
-    fn scanning(table: &CaskTable, tests: Vec<(usize, Op, Bound)>) -> CaskScanCursor<'_> {
+    fn scanning(table: &CaskTable, tests: Vec<(usize, Op, Bound)>) -> ColumnarScanCursor<'_> {
         let fields = vec![Field::new("n", LogicalType::Integer)];
         let probes =
             tests.into_iter().map(|(column, op, value)| Probe { column, op, value }).collect();
-        CaskScanCursor {
+        ColumnarScanCursor {
             rows: table.rows(),
             columns: vec![Some(0)],
             offsets: (0..table.rows().chunk_count())
@@ -4998,7 +4999,7 @@ mod tests {
     /// A scan of that table under a top N that has filled its candidates and reached `bound`.
     ///
     /// No tests of its own, so the only thing that can rule a part out here is the cutoff.
-    fn beaten(table: &CaskTable, op: Op, bound: Option<Bound>) -> CaskScanCursor<'_> {
+    fn beaten(table: &CaskTable, op: Op, bound: Option<Bound>) -> ColumnarScanCursor<'_> {
         let cutoff = Cutoff::new();
         cutoff.about(ColumnBinding::new(0, 0), op);
         if let Some(bound) = bound {
@@ -5013,7 +5014,7 @@ mod tests {
     ///
     /// The plan is written out and parsed rather than assembled, so the predicate this applies is
     /// the one a query would really have produced, casts and all.
-    fn applying<'a>(table: &'a CaskTable, predicate: &str) -> (Plan, CaskScanCursor<'a>) {
+    fn applying<'a>(table: &'a CaskTable, predicate: &str) -> (Plan, ColumnarScanCursor<'a>) {
         let plan = Plan::parse(&format!(
             "Filter {predicate}\n  TableScan memory.main.t AS t #0 [n::INTEGER]"
         ))
@@ -5041,7 +5042,7 @@ mod tests {
             marks: false,
         };
         let filters = Filters { pruning, pushed: Some(pushdown), ..Filters::default() };
-        let scan = CaskScanCursor::new(
+        let scan = ColumnarScanCursor::new(
             &plan,
             table,
             index,
@@ -5095,7 +5096,7 @@ mod tests {
                 marks: false,
             };
             let filters = Filters { pushed: Some(pushdown), ..Filters::default() };
-            let scan = CaskScanCursor::new(
+            let scan = ColumnarScanCursor::new(
                 &plan,
                 &table,
                 index,
@@ -5182,7 +5183,7 @@ mod tests {
             marks: false,
         };
         let filters = Filters { pushed: Some(pushdown), ..Filters::default() };
-        let scan = CaskScanCursor::new(
+        let scan = ColumnarScanCursor::new(
             &plan,
             &table,
             index,
@@ -5338,7 +5339,7 @@ mod tests {
     }
 
     /// How many rows the scan produced, over every morsel it hands out.
-    fn counted_rows(scan: &CaskScanCursor<'_>) -> usize {
+    fn counted_rows(scan: &ColumnarScanCursor<'_>) -> usize {
         let mut rows = 0;
         while let Some(mut morsel) = scan.morsel() {
             let mut chunk = Chunk::empty(&[LogicalType::Integer]);

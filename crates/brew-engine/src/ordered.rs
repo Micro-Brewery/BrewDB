@@ -23,7 +23,7 @@ use std::sync::Arc;
 use brew_catalog::QualifiedName;
 use brew_common::value::{civil_from_days, days_from_civil};
 use brew_common::{Clustering, Error, Field, LogicalType, Result, Value, Width};
-use brew_storage::Rows;
+use brew_storage::RowAccess;
 use brew_vector::{Chunk, Vector};
 
 use crate::state::DatabaseState;
@@ -139,7 +139,7 @@ impl Orders {
 
 /// The rows ordered by the table's own columns: the leading one bucketed at the declared width, nulls
 /// last, and ties left in the order they came in.
-fn by_own(rows: &Rows, clustering: &Clustering) -> Result<Vec<u32>> {
+fn by_own(rows: &dyn RowAccess, clustering: &Clustering) -> Result<Vec<u32>> {
     let mut keys = clustering
         .columns()
         .iter()
@@ -167,9 +167,9 @@ fn by_own(rows: &Rows, clustering: &Clustering) -> Result<Vec<u32>> {
 /// beyond the ordering every type already has. Either way the rows are then dealt out by where
 /// their parents are written, which is a count and not a sort, since a place is a row number.
 fn through(
-    rows: &Rows,
+    rows: &dyn RowAccess,
     own: &[usize],
-    parent: &Rows,
+    parent: &dyn RowAccess,
     theirs: &[usize],
     moved: Option<&[u32]>,
 ) -> Result<Vec<u32>> {
@@ -292,7 +292,7 @@ enum Key {
 impl Key {
     /// Column `column` of `rows`, as integers when every chunk of it hands its rows over as a
     /// block and as values when one does not.
-    fn read(rows: &Rows, column: usize) -> Result<Self> {
+    fn read(rows: &dyn RowAccess, column: usize) -> Result<Self> {
         let mut values = Vec::with_capacity(rows.len());
         let mut nulls = Vec::with_capacity(rows.len());
         let mut block = Vec::new();
@@ -316,7 +316,7 @@ impl Key {
     }
 
     /// Column `column` of `rows` as values.
-    fn values(rows: &Rows, column: usize) -> Result<Self> {
+    fn values(rows: &dyn RowAccess, column: usize) -> Result<Self> {
         let mut values = Vec::with_capacity(rows.len());
         for at in 0..rows.chunk_count() {
             let chunk = rows.read(at, &[column])?;
@@ -460,7 +460,7 @@ fn bucket(day: i32, width: Width) -> i32 {
 /// order with one more gather. What is held besides the table is a window, not a table.
 pub(crate) fn write(
     open: &mut dyn brew_storage::persisted::PersistedBatchWriter,
-    rows: &Rows,
+    rows: &dyn RowAccess,
     order: &[u32],
     fields: &[Field],
 ) -> Result<()> {

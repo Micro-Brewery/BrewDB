@@ -1845,8 +1845,8 @@ mod tests {
     use brew_storage::engine::{TableWriter, TxnContext};
     use brew_storage::key_set::{KeySpec, Seen};
     use brew_storage::memory::MemoryTable;
-    use brew_storage::persisted::{Constraints, PersistedTable, StoredPart};
-    use brew_storage::rows::Rows;
+    use brew_storage::persisted::{ColumnarSnapshot, Constraints, StoredPart};
+    use brew_storage::rows::RowAccess;
     use brew_storage::table_scanner::{
         ScanCapabilities, ScanRequest, TableScanner, TableStatistics,
     };
@@ -2024,7 +2024,7 @@ mod tests {
         table_name: String,
         schema: Vec<Field>,
         rows: Vec<Vec<Value>>,
-        mem: Rows,
+        mem: MemoryTable,
         guards: Vec<KeySpec>,
         indexes: Vec<Vec<usize>>,
         stats: EmptyStats,
@@ -2043,7 +2043,7 @@ mod tests {
                 table_name: name.to_string(),
                 schema,
                 rows: Vec::new(),
-                mem: Rows::Memory(MemoryTable::new(types)),
+                mem: MemoryTable::new(types),
                 guards,
                 indexes,
                 stats: EmptyStats,
@@ -2066,7 +2066,7 @@ mod tests {
                     .collect();
                 mem.append(Chunk::new(vectors).expect("valid chunk")).expect("append");
             }
-            self.mem = Rows::Memory(mem);
+            self.mem = mem;
         }
 
         fn project_row(&self, row: &[Value], columns: &[usize]) -> Result<Chunk> {
@@ -2226,7 +2226,7 @@ mod tests {
     }
 
     impl RowStorage for MockRowStorage {
-        fn rows(&self) -> &Rows {
+        fn rows(&self) -> &dyn RowAccess {
             &self.mem
         }
         fn table_name(&self) -> &str {
@@ -2304,10 +2304,7 @@ mod tests {
 
     impl RowStorageMut for MockRowStorage {
         fn rows_mut(&mut self) -> &mut MemoryTable {
-            match &mut self.mem {
-                Rows::Memory(mem) => mem,
-                _ => unreachable!(),
-            }
+            &mut self.mem
         }
         fn append(&mut self, _: Chunk) -> Result<()> {
             Err(Error::not_implemented("mock"))
@@ -2367,14 +2364,16 @@ mod tests {
         fn update_all(&mut self, _: Vec<Chunk>, _: usize) -> Result<()> {
             Err(Error::not_implemented("mock"))
         }
-        fn stand_in(&mut self, _: Vec<Chunk>, _: usize) -> Result<Rows> {
+        fn stand_in(&mut self, _: Vec<Chunk>, _: usize) -> Result<Box<dyn RowAccess>> {
             Err(Error::not_implemented("mock"))
         }
-        fn put_back(&mut self, _: Rows) {}
-        fn commit_cask(&mut self, _: Arc<dyn PersistedTable>) -> Result<()> {
+        fn put_back(&mut self, _: Box<dyn RowAccess>) -> Result<()> {
+            Ok(())
+        }
+        fn commit_snapshot(&mut self, _: Arc<dyn ColumnarSnapshot>) -> Result<()> {
             Err(Error::not_implemented("mock"))
         }
-        fn rebind_cask(&mut self, _: Arc<dyn PersistedTable>) -> Result<()> {
+        fn rebind_snapshot(&mut self, _: Arc<dyn ColumnarSnapshot>) -> Result<()> {
             Err(Error::not_implemented("mock"))
         }
         fn refuse_keys_since(&mut self, _: &dyn RowStorage, _: &[Chunk]) -> Result<()> {

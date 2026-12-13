@@ -81,7 +81,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use brew_common::{Error, LogicalType, Result, Spread, Value, serially};
 use brew_vector::{Form, NO_ROW, Validity, Vector, concat, concat_on, picked};
 
-use crate::rows::Rows;
+use crate::rows::RowAccess;
 
 /// How few of a part's rows a chunk has to take for the part to be read at those rows alone rather
 /// than whole: fewer than one in this many.
@@ -100,7 +100,7 @@ type Run = (usize, Vec<u32>);
 /// which is also what [`Vector::footprint`] reports about the vectors that come out of it.
 #[derive(Debug)]
 pub struct Parent {
-    rows: Rows,
+    rows: Arc<dyn RowAccess>,
     /// The columns already read, by column index. A `None` is a column that was asked for and did
     /// not fit, remembered so that a second ask does not read it again to refuse it again.
     held: Mutex<HashMap<usize, Option<Arc<Vector>>>>,
@@ -218,7 +218,7 @@ impl Directory {
 impl Parent {
     /// A parent whose columns may cost `budget` bytes between them.
     #[must_use]
-    pub fn new(rows: Rows, budget: usize) -> Self {
+    pub fn new(rows: Arc<dyn RowAccess>, budget: usize) -> Self {
         Self {
             rows,
             held: Mutex::new(HashMap::new()),
@@ -853,7 +853,7 @@ mod tests {
     use brew_vector::{Chunk, Form, NO_ROW, Validity, Vector};
 
     use super::{Directory, Parent};
-    use crate::rows::Rows;
+    use crate::rows::RowAccess;
 
     /// The directory names the same part a search over the starts does, for every row id, over
     /// parts of uneven length, empty ones among them, and a short last one.
@@ -882,18 +882,18 @@ mod tests {
 
     /// A table of one integer column, written `per` rows to a chunk, so that a column of it is
     /// genuinely several parts rather than one.
-    fn table(values: &[i32], per: usize) -> Rows {
+    fn table(values: &[i32], per: usize) -> Arc<dyn RowAccess> {
         let mut rows = MemoryTable::new(vec![LogicalType::Integer]);
         for group in values.chunks(per) {
             let held: Vec<Value> = group.iter().map(|&value| Value::Integer(value)).collect();
             let column = Vector::from_values(LogicalType::Integer, &held).expect("a column");
             rows.append(Chunk::new(vec![column]).expect("a chunk")).expect("appended");
         }
-        Rows::Memory(rows)
+        Arc::new(rows)
     }
 
     /// The same table with one string column, which is the form the paging below is about.
-    fn strings(values: &[&str], per: usize) -> Rows {
+    fn strings(values: &[&str], per: usize) -> Arc<dyn RowAccess> {
         let mut rows = MemoryTable::new(vec![LogicalType::Varchar]);
         for group in values.chunks(per) {
             let held: Vec<Value> =
@@ -901,7 +901,7 @@ mod tests {
             let column = Vector::from_values(LogicalType::Varchar, &held).expect("a column");
             rows.append(Chunk::new(vec![column]).expect("a chunk")).expect("appended");
         }
-        Rows::Memory(rows)
+        Arc::new(rows)
     }
 
     /// A string column comes back over a page, which is what keeps a link join from copying the
@@ -948,7 +948,7 @@ mod tests {
             for column in [coded(&[2, 0, 1], &values, None), coded(&[1, 1], second, Some(0))] {
                 rows.append(Chunk::new(vec![column]).expect("a chunk")).expect("appended");
             }
-            Rows::Memory(rows)
+            Arc::new(rows)
         };
         let text = |word: &str| Value::Varchar(word.into());
         let want = [text("5-LOW"), text("1-URGENT"), text("2-HIGH"), Value::Null, text("2-HIGH")];
@@ -1040,7 +1040,7 @@ mod tests {
             let second = Vector::from_values(LogicalType::Integer, &held).expect("a column");
             rows.append(Chunk::new(vec![first, second]).expect("a chunk")).expect("appended");
         }
-        let rows = Rows::Memory(rows);
+        let rows = Arc::new(rows);
         // Room for one column of eight thousand bytes and not for two.
         let parent = Parent::new(rows, 12 * 1024);
         assert!(parent.column(0, &LogicalType::Integer).expect("read").is_some());

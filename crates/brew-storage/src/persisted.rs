@@ -21,10 +21,10 @@ use brew_io::Filesystem;
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Vector};
 
+use crate::MemoryTable;
 use crate::engine::TableStorage;
 use crate::graph_model::{self, Adjacency, Degrees, Edge, KeyMap, Link, Rids, Span};
 use crate::key_set::KeySpec;
-use crate::rows::Rows;
 use crate::zone::{Probe, Range};
 
 /// Section kind tag for sealed key-index runs (`BREWKI1\0`).
@@ -358,15 +358,20 @@ pub struct StoredPart {
     pub nulls: Option<usize>,
 }
 
-/// Storage-agnostic persisted columnar table contract consumed by `brew-catalog`.
-///
-/// Implemented by `brew-storage-cask::Reader` (and any future persisted columnar storage format).
-pub trait PersistedTable: Any + Debug + Send + Sync {
+/// An immutable version of a columnar table, including its declared schema and checkpoint metadata.
+/// A consumer that needs only one capability can borrow that trait directly from the snapshot.
+pub trait ColumnarSnapshot:
+    Any
+    + SnapshotRead
+    + SnapshotPruning
+    + SnapshotAggregates
+    + SnapshotStatistics
+    + SnapshotIndexes
+    + SnapshotLinks
+    + SnapshotProjections
+{
     /// Upcasts to [`Any`] for zero-cost backend downcasting in higher layers (`brew-exec`, `brew-engine`).
     fn as_any(&self) -> &dyn Any;
-
-    /// Wraps this persisted table as a [`TableStorage`] for trait-based catalog and scan execution.
-    fn to_table_storage(&self) -> Arc<dyn TableStorage>;
 
     /// Unqualified persisted table name.
     fn table_name(&self) -> &str;
@@ -383,6 +388,24 @@ pub trait PersistedTable: Any + Debug + Send + Sync {
     /// Persisted constraints, defaults, checks, indexes, and declared types.
     fn constraints(&self) -> &Constraints;
 
+    /// Persisted deletion and patch overlay, if any.
+    fn gone(&self) -> Option<&GoneRows>;
+
+    /// Location pair `(directory_offset, gone_rows_offset)` identifying this table's committed
+    /// version in its backing file, if file-backed.
+    fn filed(&self) -> Option<Filed> {
+        None
+    }
+
+    /// Storage byte footprint `(columns_and_indexes_bytes, directory_bytes)` from the committed
+    /// directory metadata without reading data pages.
+    fn storage_footprint(&self) -> (u64, u64) {
+        (0, 0)
+    }
+}
+
+/// Column and row access by part, together with the stripe layout and retained vectors.
+pub trait SnapshotRead: Debug + Send + Sync {
     /// Number of independently readable parts.
     fn parts(&self) -> usize;
 
@@ -397,9 +420,6 @@ pub trait PersistedTable: Any + Debug + Send + Sync {
 
     /// Hint for how many stripes to retain in cache.
     fn keep_stripes(&self, stripes: usize);
-
-    /// Persisted deletion and patch overlay, if any.
-    fn gone(&self) -> Option<&GoneRows>;
 
     /// Cached whole-column vector if previously materialized and held.
     fn held_whole(&self, column: usize) -> Option<Arc<Vector>>;
@@ -459,7 +479,10 @@ pub trait PersistedTable: Any + Debug + Send + Sync {
         column: usize,
         literals: &[&[u8]],
     ) -> Result<Option<Vec<u32>>>;
+}
 
+/// Proofs from stored bounds that let a scan skip parts, stripes or predicate evaluation.
+pub trait SnapshotPruning: Debug + Send + Sync {
     /// Returns true if `part` can be skipped for `probes`.
     fn skips(&self, part: usize, probes: &[Probe]) -> bool;
 
@@ -477,7 +500,10 @@ pub trait PersistedTable: Any + Debug + Send + Sync {
 
     /// Returns true if `stripe` is ruled out by `rule` on `column`'s stored range.
     fn stripe_ruled_by(&self, stripe: usize, column: usize, rule: &dyn Fn(&Range) -> bool) -> bool;
+}
 
+/// Certified aggregates and frequency summaries for the rows covered by a snapshot.
+pub trait SnapshotAggregates: Debug + Send + Sync {
     /// Exact leading value frequencies, count descending.
     ///
     /// # Errors
@@ -547,7 +573,10 @@ pub trait PersistedTable: Any + Debug + Send + Sync {
         gone: &GoneRows,
         before: Option<&GoneRows>,
     ) -> Result<Vec<Option<(i128, u64)>>>;
+}
 
+/// Planner estimates and column properties from one snapshot.
+pub trait SnapshotStatistics: Debug + Send + Sync {
     /// Zone-map synopsis view for the planner.
     fn zones(&self) -> Arc<dyn Zones>;
 
@@ -565,7 +594,10 @@ pub trait PersistedTable: Any + Debug + Send + Sync {
 
     /// Average byte width per string column `(column_name, width)`.
     fn widths(&self) -> Vec<(String, u64)>;
+}
 
+/// Stored sections, key maps and per-value posting lists.
+pub trait SnapshotIndexes: Debug + Send + Sync {
     /// Reads the leading `len` bytes of a usable auxiliary section `(kind, id)`, if present.
     fn usable_section_head(&self, kind: &[u8; 8], id: u64, len: usize) -> Option<Vec<u8>>;
 
@@ -597,6 +629,20 @@ pub trait PersistedTable: Any + Debug + Send + Sync {
         None
     }
 
+    /// Resolves exact matching row IDs from a per-value posting index on `column` when the
+    /// matching rows are sparser than `1 / sparse_ratio`.
+    fn posting_rows_for(
+        &self,
+        _column: usize,
+        _sparse_ratio: usize,
+        _match_codes: &dyn Fn(&Arc<Vector>) -> Option<Vec<u32>>,
+    ) -> Option<Rids> {
+        None
+    }
+}
+
+/// Relationships between snapshots, including forward links and reverse adjacency indexes.
+pub trait SnapshotLinks: Debug + Send + Sync {
     /// Returns `(parent_table_name, parent_column)` if a stored forward link covers `column`.
     fn link_parent(&self, _column: usize) -> Option<(String, usize)> {
         None
@@ -628,19 +674,19 @@ pub trait PersistedTable: Any + Debug + Send + Sync {
     }
 
     /// Returns a shared decoded forward [`Link`] bound to `parent` along `edge`.
-    fn shared_link(&self, _parent: &dyn PersistedTable, _edge: &Edge) -> Option<Arc<Link>> {
+    fn shared_link(&self, _parent: &dyn ColumnarSnapshot, _edge: &Edge) -> Option<Arc<Link>> {
         None
     }
 
     /// Reads a decoded forward [`Link`] bound to `parent` along `edge`.
-    fn stored_link(&self, _parent: &dyn PersistedTable, _edge: &Edge) -> Option<Link> {
+    fn stored_link(&self, _parent: &dyn ColumnarSnapshot, _edge: &Edge) -> Option<Link> {
         None
     }
 
     /// Returns a shared decoded [`Adjacency`] index bound to `parent` along `edge`.
     fn shared_adjacency(
         &self,
-        _parent: &dyn PersistedTable,
+        _parent: &dyn ColumnarSnapshot,
         _edge: &Edge,
     ) -> Option<Arc<Adjacency>> {
         None
@@ -649,7 +695,7 @@ pub trait PersistedTable: Any + Debug + Send + Sync {
     /// Returns stored link header counts bound to `parent` along `edge`.
     fn stored_link_counts(
         &self,
-        _parent: &dyn PersistedTable,
+        _parent: &dyn ColumnarSnapshot,
         _edge: &Edge,
     ) -> Option<graph_model::Counts> {
         None
@@ -658,12 +704,20 @@ pub trait PersistedTable: Any + Debug + Send + Sync {
     /// Returns measured `(children, matched_children)` counts bound to `parent` along `edge`.
     fn measured_link_counts(
         &self,
-        _parent: &dyn PersistedTable,
+        _parent: &dyn ColumnarSnapshot,
         _edge: &Edge,
     ) -> Option<(u64, u64)> {
         None
     }
 
+    /// Whether this persisted table carries any stored forward-link or adjacency sections.
+    fn carries_links(&self) -> bool {
+        false
+    }
+}
+
+/// Covering run projections for grouped distinct counts.
+pub trait SnapshotProjections: Debug + Send + Sync {
     /// Whether a covering run projection exists for `(order_column, group_column)`.
     ///
     /// # Errors
@@ -697,40 +751,12 @@ pub trait PersistedTable: Any + Debug + Send + Sync {
     ) -> Result<Option<Arc<dyn RunProjectionScanner>>> {
         Ok(None)
     }
-
-    /// Whether this persisted table carries any stored forward-link or adjacency sections.
-    fn carries_links(&self) -> bool {
-        false
-    }
-
-    /// Location pair `(directory_offset, gone_rows_offset)` identifying this table's committed
-    /// version in its backing file, if file-backed.
-    fn filed(&self) -> Option<Filed> {
-        None
-    }
-
-    /// Storage byte footprint `(columns_and_indexes_bytes, directory_bytes)` from the committed
-    /// directory metadata without reading data pages.
-    fn storage_footprint(&self) -> (u64, u64) {
-        (0, 0)
-    }
-
-    /// Resolves exact matching row IDs from a per-value posting index on `column` when the
-    /// matching rows are sparser than `1 / sparse_ratio`.
-    fn posting_rows_for(
-        &self,
-        _column: usize,
-        _sparse_ratio: usize,
-        _match_codes: &dyn Fn(&Arc<Vector>) -> Option<Vec<u32>>,
-    ) -> Option<Rids> {
-        None
-    }
 }
 
-impl dyn PersistedTable {
+impl dyn ColumnarSnapshot {
     /// Downcasts to a concrete persisted backend (such as `brew_storage_cask::Reader`).
     #[must_use]
-    pub fn downcast_ref<T: PersistedTable>(&self) -> Option<&T> {
+    pub fn downcast_ref<T: ColumnarSnapshot>(&self) -> Option<&T> {
         self.as_any().downcast_ref::<T>()
     }
 }
@@ -775,11 +801,11 @@ pub trait PersistedPageCache: Debug + Send + Sync {
 pub trait PersistedCatalog: Debug + Send + Sync {
     /// Names of all committed tables in this catalog file.
     fn names(&self) -> Vec<String>;
-    /// Opens a single committed table as a [`PersistedTable`].
+    /// Opens a single committed table as a [`ColumnarSnapshot`].
     ///
     /// # Errors
     /// Returns an error if the table does not exist or its metadata is corrupt.
-    fn table(&self, name: &str) -> Result<Arc<dyn PersistedTable>>;
+    fn table(&self, name: &str) -> Result<Arc<dyn ColumnarSnapshot>>;
     /// Committed view, sequence, and user-type metadata entries.
     fn views(&self) -> Vec<ViewEntry>;
     /// Committed WAL anchor recorded in the catalog file, if present.
@@ -1073,7 +1099,7 @@ pub trait PersistedDatabaseStore: Debug + Send + Sync {
         columns: Vec<Field>,
     ) -> Result<Arc<dyn TableStorage>>;
 
-    /// Creates a row table storage initialized with the given [`Rows`].
+    /// Creates a row table storage initialized with the given [`MemoryTable`].
     ///
     /// # Errors
     /// Returns an error if the column schema contains duplicate column names.
@@ -1083,10 +1109,10 @@ pub trait PersistedDatabaseStore: Debug + Send + Sync {
         schema: &str,
         table: &str,
         columns: Vec<Field>,
-        rows: Rows,
+        rows: MemoryTable,
     ) -> Result<Arc<dyn TableStorage>>;
 
-    /// Opens a row table storage backed by a committed [`PersistedTable`] snapshot.
+    /// Opens a row table storage backed by a committed [`ColumnarSnapshot`] snapshot.
     ///
     /// # Errors
     /// Returns an error if the schema has duplicate columns or the persisted overlay cannot be
@@ -1097,7 +1123,7 @@ pub trait PersistedDatabaseStore: Debug + Send + Sync {
         catalog: &str,
         schema: &str,
         table: &str,
-        reader: Arc<dyn PersistedTable>,
+        reader: Arc<dyn ColumnarSnapshot>,
         clustering: Option<Clustering>,
         guards: Vec<KeySpec>,
         non_unique_indexes: Vec<Vec<usize>>,

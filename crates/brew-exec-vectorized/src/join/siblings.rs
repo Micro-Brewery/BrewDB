@@ -34,7 +34,7 @@ use brew_logical_planner::{
 use brew_pipeline::Progress;
 use brew_pipeline::Stream;
 use brew_pipeline::{Compaction, Gauge, narrow};
-use brew_storage::Rows;
+use brew_storage::RowAccess;
 use brew_storage::graph_model::{Adjacency, Cursor, KeyMap, Link, NO_PARENT, Rid};
 use brew_vector::{Chunk, Selection, VECTOR_SIZE, Vector};
 
@@ -90,7 +90,7 @@ pub(crate) struct Walk {
     pub(crate) keys: Arc<KeyMap>,
     pub(crate) children: Children,
     /// The child table's rows, which a row id is a position in.
-    pub(crate) rows: Rows,
+    pub(crate) rows: Arc<dyn RowAccess>,
     /// The binding of the scan the join would have read.
     pub(crate) index: u32,
     /// The columns of the child table the conditions read, as the scan's column, the stored
@@ -124,7 +124,7 @@ pub(crate) struct Siblings {
     kind: JoinKind,
     keys: Arc<KeyMap>,
     children: Children,
-    rows: Rows,
+    rows: Arc<dyn RowAccess>,
     /// The stored columns read at the siblings, in the order they sit in a pair.
     read: Vec<usize>,
     /// Where the row's key is in the chunks that arrive.

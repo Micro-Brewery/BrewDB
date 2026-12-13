@@ -34,7 +34,7 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 `brew-pipeline` (rank 3), pure morsel-driven pipeline execution runtime, `MetaPipeline`, `PipelineExecutor`, worker `Pool`, `Lease`, `Progress`, instrumentation, and operator state contracts, decoupled from concrete relational operators.
 
-`brew-storage` (rank 2), unified storage engine contracts (`StorageEngine`, `TableStorage`, `TableScanner`, `TableWriter`, `PersistedTable`), in-memory table storage, MVCC transactions and WAL, key indexes, and column synopses.
+`brew-storage` (rank 2), unified storage engine contracts (`StorageEngine`, `TableStorage`, `TableScanner`, `TableWriter`, `RowAccess`, `ColumnarSnapshot`), in-memory table storage, MVCC transactions and WAL, key indexes, and column synopses.
 
 **Storage engines, formats, and catalog (Rank 4 equal siblings).**
 

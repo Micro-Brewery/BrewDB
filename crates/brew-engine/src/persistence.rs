@@ -17,7 +17,7 @@ pub(crate) fn restore_catalog(
         let store = crate::persisted_store();
         let persisted_catalog = store.open_catalog(path, Some(pages.as_ref()))?;
         for name in persisted_catalog.names() {
-            state.create_cask_table(persisted_catalog.table(&name)?)?;
+            state.create_snapshot_table(persisted_catalog.table(&name)?)?;
         }
         // Tables precede views so catalog name validation keeps the same error order.
         let database = state.catalog.default_catalog().to_string();
@@ -51,11 +51,11 @@ use brew_catalog::{Catalog, DEFAULT_CATALOG, QualifiedName, TableMeta, same_name
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_io::{Filesystem, RealFilesystem};
 use brew_logical_planner::bind::{Bound, Write};
+use brew_storage::RowStorageMut;
 use brew_storage::persisted::{
     Filed, LogAnchor, PersistedBatchWriter, PersistedPageCache, ViewEntry, atomic_publish,
     scratch_path,
 };
-use brew_storage::{RowStorageMut, Rows};
 use brew_vector::Chunk;
 
 use crate::config::Config;
@@ -500,13 +500,11 @@ pub(crate) fn drifted(state: &DatabaseState, database: &str) -> BTreeSet<String>
         .stored_tables_in(database)
         .filter(|table| {
             let Some(storage) = state.row_storage_by_oid(table.oid()) else { return false };
-            let (held, tail, gone) = match storage.rows() {
-                Rows::Grown(reader, tail) => (reader.row_count(), tail.len(), 0),
-                Rows::Masked(reader, gone, tail) => {
-                    (reader.row_count(), tail.len(), gone.total() + gone.patched_rows())
-                }
-                Rows::Cask(_) | Rows::Memory(_) => return false,
-            };
+            let rows = storage.rows();
+            let Some(tail) = rows.appended_rows() else { return false };
+            let Some((reader, mask)) = rows.file() else { return false };
+            let held = reader.row_count();
+            let gone = mask.map_or(0, |gone| gone.total() + gone.patched_rows());
             let changed = storage.drift().saturating_add(tail).saturating_add(gone);
             held > 0 && changed.saturating_mul(DRIFT_SHARE) >= held.saturating_add(tail)
         })
@@ -621,13 +619,10 @@ pub(crate) fn land(state: &mut DatabaseState, journal: &mut Journal, wait: bool)
             continue;
         }
         let Ok(then) = written.row_storage(name) else { continue };
-        let reader = match then.rows() {
-            Rows::Cask(reader) | Rows::Masked(reader, ..) => reader.clone(),
-            _ => continue,
-        };
+        let Some(reader) = then.rows().checkpoint_snapshot() else { continue };
         let drift = then.drift();
         if let Ok(storage) = state.row_storage_mut(name)
-            && storage.rebind_cask(reader).is_ok()
+            && storage.rebind_snapshot(reader).is_ok()
         {
             storage.set_drift(drift);
         }
@@ -722,10 +717,7 @@ pub(crate) fn wasted(path: &Path, state: &DatabaseState, names: &[QualifiedName]
         if rows.gone().is_some_and(|gone| gone.total() > 0) {
             return Ok(true);
         }
-        let reader = match rows {
-            Rows::Cask(reader) | Rows::Masked(reader, ..) => reader,
-            _ => continue,
-        };
+        let Some(reader) = rows.checkpoint_snapshot() else { continue };
         let (data_and_indexes, directory) = reader.storage_footprint();
         live = live.saturating_add(data_and_indexes).saturating_add(directory);
     }
@@ -840,10 +832,7 @@ pub(crate) fn changes(state: &DatabaseState, names: &[QualifiedName]) -> BTreeMa
     names
         .iter()
         .filter_map(|name| {
-            let changed = match state.row_storage(name).ok()?.rows() {
-                Rows::Grown(_, tail) | Rows::Masked(_, _, tail) => tail.len(),
-                Rows::Cask(_) | Rows::Memory(_) => return None,
-            };
+            let changed = state.row_storage(name).ok()?.rows().appended_rows()?;
             Some((name.table.clone(), changed))
         })
         .collect()
@@ -956,10 +945,7 @@ pub(crate) fn stale(
         .iter()
         .filter(|name| {
             let Ok(storage) = state.row_storage(name) else { return false };
-            let reader = match storage.rows() {
-                Rows::Cask(reader) | Rows::Grown(reader, _) | Rows::Masked(reader, ..) => reader,
-                Rows::Memory(_) => return false,
-            };
+            let Some((reader, _)) = storage.rows().file() else { return false };
             let Some(filed) = reader.filed() else {
                 return false;
             };
@@ -1016,7 +1002,7 @@ pub(crate) fn dropped<'a>(
 /// The views a file written from this catalog now would hold.
 ///
 /// The column list goes in as it stands, cache and all. See
-/// `brew_catalog::Catalog::create_cask_view` for why a file carries a cache at all.
+/// `brew_catalog::Catalog::create_snapshot_view` for why a file carries a cache at all.
 pub(crate) fn views(catalog: &Catalog, database: &str) -> Vec<ViewEntry> {
     let macros = catalog
         .macros()
@@ -1154,7 +1140,7 @@ pub(crate) fn create_cask_entry(
     view: &ViewEntry,
 ) -> Result<()> {
     if !view.name.starts_with(KEPT) {
-        return state.create_cask_view_in(database, view);
+        return state.create_snapshot_view_in(database, view);
     }
     if let Some(name) = view.name[KEPT.len_utf8()..].strip_prefix(SEQUENCE) {
         return create_kept_sequence(&mut state.catalog, database, name, view);
@@ -1335,7 +1321,7 @@ pub(crate) fn attach_database(
         state.catalog.keep_untyped_macros(&name);
     }
     for table in persisted_catalog.names() {
-        state.create_cask_table_in(&name, persisted_catalog.table(&table)?)?;
+        state.create_snapshot_table_in(&name, persisted_catalog.table(&table)?)?;
     }
     for view in &persisted_catalog.views() {
         create_cask_entry(state, &name, view)?;

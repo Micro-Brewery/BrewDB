@@ -18,7 +18,7 @@ use brew_vector::Chunk;
 
 use crate::index::normalize;
 use crate::key_encode::{Encoded, encode_columns, push};
-use crate::rows::Rows;
+use crate::rows::RowAccess;
 use crate::sealed::Sealed;
 
 /// A hasher for keys that are already spread: an integer key or the bytes of an encoded one,
@@ -356,7 +356,7 @@ enum Wanted<'a> {
 impl Located {
     /// Reads the key's columns of every part of `rows` and notes where each key is. For an index
     /// that is not `unique` only where the parts start, and the keys wait for a read of a range.
-    fn build(rows: &Rows, columns: &[usize], placed: u64, unique: bool) -> Result<Self> {
+    fn build(rows: &dyn RowAccess, columns: &[usize], placed: u64, unique: bool) -> Result<Self> {
         let projected: Vec<usize> = (0..columns.len()).collect();
         let parts = rows.chunk_count();
         let mut level = Level::default();
@@ -401,7 +401,7 @@ impl Located {
     /// that has one for the key, and the keys of the rows the run does not cover read the way
     /// [`Self::build`] reads them. `None` when there is no run, or when the rows gone from the
     /// file are a quarter of it or a key column was written over, and then the caller builds.
-    fn opened(rows: &Rows, columns: &[usize], placed: u64) -> Result<Option<Self>> {
+    fn opened(rows: &dyn RowAccess, columns: &[usize], placed: u64) -> Result<Option<Self>> {
         let Some((reader, gone)) = rows.file() else { return Ok(None) };
         if gone.is_some_and(|gone| columns.iter().any(|&column| gone.touched(column))) {
             return Ok(None);
@@ -526,7 +526,7 @@ impl Located {
     /// drops this and the next lookup builds it again.
     fn extend(
         &mut self,
-        rows: &Rows,
+        rows: &dyn RowAccess,
         before: u64,
         from: usize,
         keys: Vec<Noted>,
@@ -605,7 +605,7 @@ impl Located {
     /// costs the rows it takes and not a read of every key. Says whether the rows came out as many
     /// as this now counts, and `false` as well once a quarter of the keys held are of rows taken
     /// out, and then the caller drops this and the next lookup builds it again.
-    fn take(&mut self, rows: &Rows, numbers: &[u64], moved: bool) -> Result<bool> {
+    fn take(&mut self, rows: &dyn RowAccess, numbers: &[u64], moved: bool) -> Result<bool> {
         let Some(&before) = self.starts.last() else { return Ok(false) };
         if numbers.windows(2).any(|pair| pair[0] >= pair[1])
             || numbers.last().is_some_and(|&last| last >= before)
@@ -677,7 +677,7 @@ impl Located {
     /// The keys normalized with their rows' numbers, read from `rows` the first time a read of a
     /// range over the front of the key asks, or `None` when a column of the key is of a type the
     /// normalized form does not write.
-    fn normal(&self, rows: &Rows) -> Result<Option<&Normal>> {
+    fn normal(&self, rows: &dyn RowAccess) -> Result<Option<&Normal>> {
         if let Some(normal) = self.normal.get() {
             return Ok(normal.as_ref());
         }
@@ -780,7 +780,7 @@ impl Located {
 
     /// Whether this was built for `key` of `rows` at `placed`, as a key or a unique index when
     /// `unique` says so.
-    fn fits(&self, rows: &Rows, placed: u64, key: &[usize], unique: bool) -> bool {
+    fn fits(&self, rows: &dyn RowAccess, placed: u64, key: &[usize], unique: bool) -> bool {
         self.placed == placed
             && self.unique == unique
             && self.columns == key
@@ -850,7 +850,12 @@ impl Clone for Points {
 
 /// The keys of `rows` out of a run sealed at checkpoint when there is one, and read from the rows
 /// when not. A checkpoint seals only keys and unique indexes.
-fn opened_or_built(rows: &Rows, key: &[usize], placed: u64, unique: bool) -> Result<Located> {
+fn opened_or_built(
+    rows: &dyn RowAccess,
+    key: &[usize],
+    placed: u64,
+    unique: bool,
+) -> Result<Located> {
     let opened = if unique { Located::opened(rows, key, placed)? } else { None };
     match opened {
         Some(located) => Ok(located),
@@ -1091,7 +1096,7 @@ impl Points {
     pub fn seek(
         &self,
         which: usize,
-        rows: &Rows,
+        rows: &dyn RowAccess,
         placed: u64,
         key: &[usize],
         values: &[Value],
@@ -1190,7 +1195,13 @@ impl Points {
     /// What is built for a key that copies of the table share, because a transaction holds one, is
     /// copied first, which shares its keys and adds a level of its own (see `Located`). Anything
     /// that does not come out right is dropped.
-    pub fn appended(&mut self, appending: Appending, rows: &Rows, before: u64, from: usize) {
+    pub fn appended(
+        &mut self,
+        appending: Appending,
+        rows: &dyn RowAccess,
+        before: u64,
+        from: usize,
+    ) {
         self.again.get_mut().unwrap_or_else(PoisonError::into_inner).clear();
         let mut appending = appending.0.into_iter().peekable();
         for (which, slot) in self.built.iter_mut().enumerate() {
@@ -1216,7 +1227,7 @@ impl Points {
     /// keeps its placing across the take, see `Located::take`. `moved` says the parts of `rows`
     /// did not stay as they were. What a copy of the table shares is copied first, as for
     /// [`Self::appended`], and anything that does not come out right is dropped.
-    pub fn taken(&mut self, rows: &Rows, numbers: &[u64], moved: bool) {
+    pub fn taken(&mut self, rows: &dyn RowAccess, numbers: &[u64], moved: bool) {
         self.again.get_mut().unwrap_or_else(PoisonError::into_inner).clear();
         let stale = *self.stale.get_mut();
         for slot in &mut self.built {
@@ -1260,7 +1271,7 @@ impl Points {
     pub fn range(
         &self,
         which: usize,
-        rows: &Rows,
+        rows: &dyn RowAccess,
         placed: u64,
         key: usize,
         (reach, bound): (Reach, Edge<'_>),
@@ -1375,7 +1386,7 @@ impl Points {
     pub fn prefix(
         &self,
         (which, unique): (usize, bool),
-        rows: &Rows,
+        rows: &dyn RowAccess,
         placed: u64,
         key: &[usize],
         front: &[Value],
@@ -1488,7 +1499,7 @@ impl Points {
     fn again(
         &self,
         (which, unique): (usize, bool),
-        rows: &Rows,
+        rows: &dyn RowAccess,
         placed: u64,
         key: &[usize],
         fresh: bool,

@@ -79,7 +79,7 @@ use brew_logical_planner::{
 use brew_pipeline::Lease;
 use brew_storage::graph_model::link::Form;
 use brew_storage::graph_model::{Adjacency, Edge, KeyMap, Link, PART_ROWS, Pushed, Rids, Spans};
-use brew_storage::persisted::PersistedTable;
+use brew_storage::persisted::ColumnarSnapshot;
 use brew_storage::{Blocked, Range};
 use brew_vector::members::Members;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
@@ -1388,10 +1388,10 @@ pub(crate) struct Exact {
 #[derive(Debug)]
 pub(crate) struct Stored {
     /// The parent's persisted table and the column its key map is over.
-    pub(crate) parent: Arc<dyn PersistedTable>,
+    pub(crate) parent: Arc<dyn ColumnarSnapshot>,
     pub(crate) column: usize,
     /// The driving table's persisted table and the edge its link is stored under.
-    pub(crate) child: Option<(Arc<dyn PersistedTable>, Edge)>,
+    pub(crate) child: Option<(Arc<dyn ColumnarSnapshot>, Edge)>,
 }
 
 impl Exact {
@@ -1448,7 +1448,7 @@ impl Exact {
 
     /// The key map of a driving table's own unique column, read out of the file when the keys a
     /// reduction kept first ask, which turns those keys straight into the rows that hold them.
-    pub(crate) fn own(table: Arc<dyn PersistedTable>, column: usize) -> Self {
+    pub(crate) fn own(table: Arc<dyn ColumnarSnapshot>, column: usize) -> Self {
         Self { own: true, ..Self::stored(Stored { parent: table, column, child: None }) }
     }
 

@@ -102,7 +102,7 @@ pub(crate) fn ensure(
     binary_as_string: bool,
     config: Config,
     pages: &dyn brew_storage::persisted::PersistedPageCache,
-) -> Result<Option<(FileStamp, std::sync::Arc<dyn brew_storage::persisted::PersistedTable>)>> {
+) -> Result<Option<(FileStamp, std::sync::Arc<dyn brew_storage::persisted::ColumnarSnapshot>)>> {
     let Some(directory) = directory() else { return Ok(None) };
     let Some(stamp) = FileStamp::of(Path::new(path)) else { return Ok(None) };
     let name = key(path, binary_as_string, stamp)?;

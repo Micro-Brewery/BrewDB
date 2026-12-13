@@ -1306,7 +1306,7 @@ mod custom_table_storage {
             honor_projection,
             stats: CustomStats,
         });
-        assert!(crate::cask_rows(storage.as_ref()).is_none(), "must not downcast to CaskTable");
+        assert!(storage.as_ref().row_access().is_none(), "must not downcast to CaskTable");
         store
             .insert_storage(QualifiedName::new("memory", "main", "custom"), storage)
             .expect("register custom table storage");

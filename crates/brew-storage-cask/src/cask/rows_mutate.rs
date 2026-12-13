@@ -1,4 +1,4 @@
-//! Pure row-mutation and named-statistics primitives on [`Rows`].
+//! Pure row-mutation and named-statistics primitives on [`CaskRows`].
 
 use std::sync::Arc;
 
@@ -7,14 +7,15 @@ use brew_common::stat::{Provenance, Stat};
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_vector::{Builder, Chunk, Selection, VECTOR_SIZE, Vector};
 
-use crate::MemoryTable;
-use crate::gone::Gone;
-use crate::held::Held;
-use crate::persisted::StoredPart;
-use crate::points::Spot;
-use crate::rows::Rows;
+use crate::cask::rows::CaskRows;
+use brew_storage::MemoryTable;
+use brew_storage::RowAccess;
+use brew_storage::gone::Gone;
+use brew_storage::held::Held;
+use brew_storage::persisted::{ColumnarSnapshot, SnapshotRead, StoredPart};
+use brew_storage::points::Spot;
 
-/// Some of the rows an update names that are in one part of a file, see [`Rows::places`].
+/// Some of the rows an update names that are in one part of a file, see [`CaskRows::places`].
 struct Place {
     /// The part.
     part: usize,
@@ -47,7 +48,7 @@ fn lay(ty: &LogicalType, chunks: &[Chunk], column: usize, rows: usize) -> Result
 /// # Errors
 ///
 /// If a row's width does not match `types` or a value fails to convert to its column's type.
-pub fn rows_to_chunks(types: &[LogicalType], rows: &[Vec<Value>]) -> Result<Vec<Chunk>> {
+pub(super) fn rows_to_chunks(types: &[LogicalType], rows: &[Vec<Value>]) -> Result<Vec<Chunk>> {
     for (index, row) in rows.iter().enumerate() {
         if row.len() != types.len() {
             return Err(Error::internal(format!(
@@ -72,17 +73,17 @@ pub fn rows_to_chunks(types: &[LogicalType], rows: &[Vec<Value>]) -> Result<Vec<
     Ok(chunks)
 }
 
-impl Rows {
+impl CaskRows {
     /// What every stored part of one column is encoded as, which is what `pragma_storage_info`
     /// reports. Empty for a table with no file behind it.
     ///
     /// # Errors
     ///
     /// If the column is outside the schema, or a page the reader has to open is invalid.
-    pub fn stored_parts(&self, column: usize) -> Result<Vec<StoredPart>> {
+    pub(crate) fn stored_parts(&self, column: usize) -> Result<Vec<StoredPart>> {
         match self {
             Self::Memory(_) => Ok(Vec::new()),
-            Self::Cask(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
+            Self::Persisted(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
                 reader.stored_parts(column)
             }
         }
@@ -93,7 +94,7 @@ impl Rows {
     /// Uses `fields` to name in-memory frequency lists, and delegates to [`Self::frequencies`] for
     /// file-backed rows.
     #[must_use]
-    pub fn frequencies_named(&self, fields: &[Field]) -> Option<Arc<dyn Frequencies>> {
+    pub(crate) fn frequencies_named(&self, fields: &[Field]) -> Option<Arc<dyn Frequencies>> {
         let Self::Memory(rows) = self else { return self.frequencies() };
         Held::of(rows, fields).map(|held| Arc::new(held) as Arc<dyn Frequencies>)
     }
@@ -103,7 +104,7 @@ impl Rows {
     /// Uses `fields` to name in-memory sketches, and delegates to [`Self::distincts`] for
     /// file-backed rows.
     #[must_use]
-    pub fn distincts_named(&self, fields: &[Field]) -> Vec<(String, Stat<u64>)> {
+    pub(crate) fn distincts_named(&self, fields: &[Field]) -> Vec<(String, Stat<u64>)> {
         let Self::Memory(rows) = self else { return self.distincts() };
         fields
             .iter()
@@ -126,7 +127,7 @@ impl Rows {
     /// # Errors
     ///
     /// If the numbers do not rise or any number is past the rows.
-    pub fn picks(&self, numbers: &[u64]) -> Result<Vec<(usize, Vec<u32>)>> {
+    pub(crate) fn picks(&self, numbers: &[u64]) -> Result<Vec<(usize, Vec<u32>)>> {
         if numbers.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(Error::internal("the rows a delete took out do not rise"));
         }
@@ -157,7 +158,7 @@ impl Rows {
     /// parts that hold any of them.
     fn places(&self, numbers: &[u64]) -> Result<Vec<Place>> {
         let (reader, gone) = match self {
-            Self::Cask(reader) | Self::Grown(reader, _) => (reader, None),
+            Self::Persisted(reader) | Self::Grown(reader, _) => (reader, None),
             Self::Masked(reader, gone, _) => (reader, Some(&**gone)),
             Self::Memory(_) => {
                 return Err(Error::internal("rows named in a table that is not a file"));
@@ -206,7 +207,7 @@ impl Rows {
     ///
     /// If the rows are not backed by a file, a number is past the table, or a part does not read
     /// back.
-    pub fn patched_rows(
+    pub(crate) fn patched_rows(
         &self,
         fields: &[Field],
         numbers: &[u64],
@@ -245,7 +246,7 @@ impl Rows {
     /// # Errors
     ///
     /// If the rows are not backed by a file, a number is past the table, or a patch fails.
-    pub fn patch_kept(
+    pub(crate) fn patch_kept(
         &mut self,
         fields: &[Field],
         numbers: &[u64],
@@ -254,7 +255,7 @@ impl Rows {
     ) -> Result<()> {
         let places = self.places(numbers)?;
         let (reader, mut gone) = match self {
-            Self::Cask(reader) | Self::Grown(reader, _) => {
+            Self::Persisted(reader) | Self::Grown(reader, _) => {
                 (reader.clone(), Gone::none(reader.parts()))
             }
             Self::Masked(reader, gone, _) => (reader.clone(), Gone::clone(gone)),
@@ -277,7 +278,7 @@ impl Rows {
         let empty = Self::Memory(MemoryTable::new(Vec::new()));
         let tail = match std::mem::replace(self, empty) {
             Self::Grown(_, tail) | Self::Masked(_, _, tail) => tail,
-            Self::Cask(_) | Self::Memory(_) => Self::tail_of(reader.as_ref()),
+            Self::Persisted(_) | Self::Memory(_) => Self::tail_of(reader.as_ref()),
         };
         *self = Self::Masked(reader, Arc::new(gone), tail);
         Ok(())
@@ -289,9 +290,9 @@ impl Rows {
     ///
     /// If the rows are not a Cask or masked file, the numbers do not rise, or a number is past
     /// the table.
-    pub fn take_masked(&mut self, numbers: &[u64]) -> Result<()> {
+    pub(crate) fn take_masked(&mut self, numbers: &[u64]) -> Result<()> {
         let (reader, mut gone) = match self {
-            Self::Cask(reader) => (reader.clone(), Gone::none(reader.parts())),
+            Self::Persisted(reader) => (reader.clone(), Gone::none(reader.parts())),
             Self::Masked(reader, gone, _) => (reader.clone(), Gone::clone(gone)),
             _ => return Err(Error::internal("rows taken out of a table that is not a file")),
         };
@@ -322,7 +323,7 @@ impl Rows {
         *self = if gone.total() >= reader.row_count() {
             Self::Memory(Self::tail_of(reader.as_ref()))
         } else if gone.is_empty() && !gone.is_patched() {
-            Self::Cask(reader)
+            Self::Persisted(reader)
         } else {
             Self::masked(reader, Arc::new(gone))
         };
@@ -336,10 +337,14 @@ impl Rows {
     /// # Errors
     ///
     /// If removing from any part fails.
-    pub fn remove_picked(&mut self, picks: &[(usize, Vec<u32>)], workers: usize) -> Result<bool> {
+    pub(crate) fn remove_picked(
+        &mut self,
+        picks: &[(usize, Vec<u32>)],
+        workers: usize,
+    ) -> Result<bool> {
         let filed = match self {
             Self::Memory(_) => 0,
-            Self::Cask(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
+            Self::Persisted(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
                 reader.parts()
             }
         };
@@ -348,7 +353,7 @@ impl Rows {
         let mut moved = false;
         if split > 0 {
             let (reader, mut gone) = match self {
-                Self::Cask(reader) | Self::Grown(reader, _) => {
+                Self::Persisted(reader) | Self::Grown(reader, _) => {
                     (reader.clone(), Gone::none(reader.parts()))
                 }
                 Self::Masked(reader, gone, _) => (reader.clone(), Gone::clone(gone)),
@@ -365,11 +370,11 @@ impl Rows {
             }
             let empty = Self::Memory(MemoryTable::new(Vec::new()));
             *self = match std::mem::replace(self, empty) {
-                Self::Cask(_) if gone.total() >= reader.row_count() => {
+                Self::Persisted(_) if gone.total() >= reader.row_count() => {
                     moved = true;
                     Self::Memory(Self::tail_of(reader.as_ref()))
                 }
-                Self::Cask(_) => Self::masked(reader, Arc::new(gone)),
+                Self::Persisted(_) => Self::masked(reader, Arc::new(gone)),
                 Self::Grown(_, tail) | Self::Masked(_, _, tail) => {
                     Self::Masked(reader, Arc::new(gone), tail)
                 }
@@ -377,7 +382,7 @@ impl Rows {
             };
         }
         if split < picks.len() {
-            let tail = self.to_append()?;
+            let tail = self.append_buffer()?;
             for (part, positions) in &picks[split..] {
                 tail.take(part - filed, positions)?;
             }
@@ -401,7 +406,7 @@ impl Rows {
     /// # Errors
     ///
     /// If reading a chunk fails, the numbers do not rise, or a number is past the table.
-    pub fn keep_unremoved(&self, width: usize, numbers: &[u64]) -> Result<Vec<Chunk>> {
+    pub(crate) fn keep_unremoved(&self, width: usize, numbers: &[u64]) -> Result<Vec<Chunk>> {
         let all = (0..width).collect::<Vec<_>>();
         let mut kept = Vec::with_capacity(self.chunk_count());
         let mut numbers = numbers.iter().copied().peekable();
@@ -439,7 +444,7 @@ impl Rows {
     ///
     /// If the spot is past the table or the underlying write fails.
     #[inline]
-    pub fn put_row_at(
+    pub(crate) fn put_row_at(
         &mut self,
         fields: &[Field],
         spot: Spot,
@@ -458,7 +463,7 @@ impl Rows {
                 let part = spot.part - reader.parts();
                 return rows.put_row(part, spot.place as usize, targets, values);
             }
-            Self::Cask(_) | Self::Grown(..) | Self::Masked(..) => {}
+            Self::Persisted(_) | Self::Grown(..) | Self::Masked(..) => {}
         }
         self.patch_kept(fields, &[spot.number], targets, std::slice::from_ref(row))?;
         Ok(true)
@@ -474,7 +479,7 @@ impl Rows {
     /// # Panics
     ///
     /// Never: the keys it reads back are the ones it read just before.
-    pub fn put_rows_unchecked(
+    pub(crate) fn put_rows_unchecked(
         &mut self,
         fields: &[Field],
         keyed: &[usize],
@@ -515,7 +520,7 @@ impl Rows {
         // are written where they are.
         let parts = match self {
             Self::Memory(_) => 0,
-            Self::Cask(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
+            Self::Persisted(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
                 reader.parts()
             }
         };

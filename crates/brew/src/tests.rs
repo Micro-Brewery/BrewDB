@@ -8311,7 +8311,7 @@ fn a_file_backed_insert_streams_into_a_snapshot_that_a_new_process_can_read() {
     assert!(
         database
             .with_table_storage(&name, |storage| {
-                storage.row_storage().expect("row storage").rows().is_cask()
+                storage.row_storage().expect("row storage").rows().stored().is_some()
             })
             .expect("the table is there")
     );
@@ -8345,11 +8345,11 @@ fn a_keyed_insert_streams_and_a_repeated_key_is_refused_the_way_the_pin_does() {
     database.execute("CREATE TABLE seen (id INTEGER PRIMARY KEY, name VARCHAR)").unwrap();
     database.execute("CREATE TABLE kept (id INTEGER PRIMARY KEY, name VARCHAR UNIQUE)").unwrap();
     database.execute("CHECKPOINT").unwrap();
-    let cask = |name: &str| {
+    let stored = |name: &str| {
         let name = brew_catalog::QualifiedName::new("memory", "main", name);
         database
             .with_table_storage(&name, |storage| {
-                storage.row_storage().expect("row storage").rows().is_cask()
+                storage.row_storage().expect("row storage").rows().stored().is_some()
             })
             .expect("the table is there")
     };
@@ -8363,7 +8363,7 @@ fn a_keyed_insert_streams_and_a_repeated_key_is_refused_the_way_the_pin_does() {
     );
     assert_eq!(rows(&database, "SELECT count(*) FROM seen"), vec![vec![Value::BigInt(0)]]);
     database.execute("INSERT INTO seen SELECT i, 'x' FROM range(10000) AS r(i)").unwrap();
-    assert!(cask("seen"), "the load streamed into the file");
+    assert!(stored("seen"), "the load streamed into the file");
     // The keys of the empty table, built by the refused load, are not the keys of the full one.
     assert_eq!(
         refusal(&database, "INSERT INTO seen VALUES (42, 'y')"),
@@ -8419,7 +8419,7 @@ fn an_insert_into_a_committed_empty_table_streams_into_the_file() {
     assert!(
         reopened
             .with_table_storage(&name, |storage| {
-                storage.row_storage().expect("row storage").rows().is_cask()
+                storage.row_storage().expect("row storage").rows().stored().is_some()
             })
             .expect("the table is there")
     );
@@ -8466,7 +8466,7 @@ fn a_committed_empty_table_streams_beside_a_table_that_holds_rows() {
     assert!(
         reopened
             .with_table_storage(&name, |storage| {
-                storage.row_storage().expect("row storage").rows().is_cask()
+                storage.row_storage().expect("row storage").rows().stored().is_some()
             })
             .expect("the table is there")
     );

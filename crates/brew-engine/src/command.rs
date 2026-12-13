@@ -1049,7 +1049,7 @@ impl Shared {
                             crate::persisted_store().open_catalog(path, None)?.table(&table)?;
                         let mut state = self.write();
                         state.create_table(create.name.clone(), create.columns)?;
-                        state.row_storage_mut(&create.name)?.commit_cask(reader)?;
+                        state.row_storage_mut(&create.name)?.commit_snapshot(reader)?;
                         let written = state.row_storage(&create.name)?.rows().len();
                         return QueryResult::created(Some(written));
                     }
@@ -1344,7 +1344,7 @@ impl Shared {
                                     .open_catalog(path, None)?
                                     .table(&table)?;
                                 let added = reader.row_count();
-                                state.row_storage_mut(&insert.name)?.commit_cask(reader)?;
+                                state.row_storage_mut(&insert.name)?.commit_snapshot(reader)?;
                                 self.unlogged();
                                 return QueryResult::changed(added);
                             }
@@ -1597,7 +1597,7 @@ impl Shared {
                         let result = run(sql, &returning, &state, cancel, under)?;
                         Ok(result.with_origins(returning.origins()))
                     })();
-                    state.row_storage_mut(&insert.name)?.put_back(held);
+                    state.row_storage_mut(&insert.name)?.put_back(held)?;
                     answer
                 } else {
                     let oid = state.catalog.table(&insert.name)?.oid();
@@ -1777,7 +1777,7 @@ impl Shared {
                 Under::new(self.budget(), context.facts(), seams, session, Rows::ForACaller);
             run(sql, &checks.plan, state, &cancel.internal(), under)
         })();
-        state.row_storage_mut(name)?.put_back(before);
+        state.row_storage_mut(name)?.put_back(before)?;
         let chunks = answer?.into_chunks();
         for (at, message) in checks.messages.iter().enumerate() {
             let failed = chunks.iter().any(|chunk| {
@@ -1869,7 +1869,7 @@ impl Shared {
                         );
                         run(sql, &plan, state, &cancel.internal(), under)
                     })();
-                    state.row_storage_mut(name)?.put_back(before);
+                    state.row_storage_mut(name)?.put_back(before)?;
                     answer
                 })();
                 state.drop_table(&excluded)?;
@@ -1900,7 +1900,7 @@ impl Shared {
                         );
                         run(sql, &generate, state, &cancel.internal(), under)
                     })();
-                    state.row_storage_mut(name)?.put_back(before);
+                    state.row_storage_mut(name)?.put_back(before)?;
                     let rows = upsert::rows_of(&answer?.into_chunks());
                     for (&at, row) in updated.iter().zip(rows) {
                         held[at] = row;
