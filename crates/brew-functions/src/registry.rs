@@ -8,7 +8,53 @@ use std::sync::{Arc, OnceLock};
 
 use brew_common::Result;
 use brew_expr::function::{FunctionRegistry, FunctionView};
-use brew_storage::table_function::{TableFunctionRegistry, TableFunctionView};
+use brew_storage::table_function::{TableFunctionRegistry, TableFunctionView, TableRegistration};
+
+/// One publication boundary for all SQL function families, protected by the instance mutex.
+#[derive(Debug)]
+pub struct FunctionSet {
+    expressions: FunctionRegistry,
+    tables: TableFunctionRegistry,
+}
+
+/// Captured once for the entire statement, including nested binders.
+#[derive(Clone, Debug)]
+pub struct FunctionSnapshot {
+    pub expressions: FunctionView,
+    pub tables: TableFunctionView,
+}
+
+impl FunctionSet {
+    /// # Errors
+    /// Returns a registration error if the builtins conflict.
+    pub fn builtins(formats: fn(&TableFunctionRegistry) -> Result<()>) -> Result<Self> {
+        let mut expressions = FunctionRegistry::default();
+        register_all_functions(&mut expressions)?;
+        let mut tables = TableFunctionRegistry::new();
+        register_builtin_table_functions(&tables)?;
+        formats(&tables)?;
+        declare_tables(&mut tables)?;
+        Ok(Self { expressions, tables })
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> FunctionSnapshot {
+        FunctionSnapshot { expressions: self.expressions.view(), tables: self.tables.snapshot() }
+    }
+
+    pub fn expressions(&mut self) -> &mut FunctionRegistry {
+        &mut self.expressions
+    }
+
+    /// # Errors
+    /// A failed registration changes neither the table snapshot nor the plan-cache version.
+    pub fn register_table(
+        &mut self,
+        registration: TableRegistration,
+    ) -> Result<brew_expr::function::FunctionId> {
+        self.expressions.register_family(|| self.tables.install(registration))
+    }
+}
 
 use crate::table_functions::{
     DuckdbFunctionsTableFunction, DuckdbKeywordsTableFunction, DuckdbTypesTableFunction,
@@ -57,23 +103,38 @@ pub fn builtin_function_view() -> Result<FunctionView> {
 ///
 /// External file-format table functions (`read_parquet`, `read_csv`) are registered separately by
 /// `brew-formats::register_builtins`.
-pub fn register_builtin_table_functions(registry: &TableFunctionRegistry) {
-    registry.register(Arc::new(RangeTableFunction));
-    registry.register(Arc::new(GenerateSeriesTableFunction));
-    registry.register(Arc::new(DuckdbKeywordsTableFunction));
-    registry.register(Arc::new(DuckdbFunctionsTableFunction));
-    registry.register(Arc::new(DuckdbTypesTableFunction));
+///
+/// # Errors
+/// Returns a registration error on a conflicting builtin.
+pub fn register_builtin_table_functions(registry: &TableFunctionRegistry) -> Result<()> {
+    registry.register(Arc::new(RangeTableFunction))?;
+    registry.register(Arc::new(GenerateSeriesTableFunction))?;
+    registry.register(Arc::new(DuckdbKeywordsTableFunction))?;
+    registry.register(Arc::new(DuckdbFunctionsTableFunction))?;
+    registry.register(Arc::new(DuckdbTypesTableFunction))?;
+    Ok(())
 }
 
 /// Returns a cached, lock-free [`TableFunctionView`] containing all pure built-in table functions.
+///
+/// # Panics
+/// Panics if built-in SQL declarations contain conflicting names or aliases.
 #[must_use]
 pub fn builtin_table_function_view() -> TableFunctionView {
     static BUILTIN: OnceLock<TableFunctionView> = OnceLock::new();
     BUILTIN
         .get_or_init(|| {
-            let registry = TableFunctionRegistry::new();
-            register_builtin_table_functions(&registry);
+            let mut registry = TableFunctionRegistry::new();
+            register_builtin_table_functions(&registry).expect("valid builtin table functions");
+            declare_tables(&mut registry).expect("valid SQL table declarations");
             registry.snapshot()
         })
         .clone()
+}
+
+fn declare_tables(registry: &mut TableFunctionRegistry) -> Result<()> {
+    for (slot, function) in crate::TableFunction::ALL.iter().enumerate() {
+        registry.declare_builtin(slot, function.name(), function.aliases())?;
+    }
+    Ok(())
 }

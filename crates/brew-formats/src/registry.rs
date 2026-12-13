@@ -527,9 +527,10 @@ impl TableFunction for CsvTableFunction {
 }
 
 /// Registers built-in external format table functions into the engine registry.
-pub fn register_builtins(table_functions: &TableFunctionRegistry) {
-    table_functions.register(Arc::new(ParquetTableFunction));
-    table_functions.register(Arc::new(CsvTableFunction));
+pub fn register_builtins(table_functions: &TableFunctionRegistry) -> Result<()> {
+    table_functions.register(Arc::new(ParquetTableFunction))?;
+    table_functions.register(Arc::new(CsvTableFunction))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -556,7 +557,7 @@ mod tests {
     #[test]
     fn registers_builtin_formats() {
         let tables = TableFunctionRegistry::new();
-        register_builtins(&tables);
+        register_builtins(&tables).expect("valid file table registrations");
         assert!(tables.get("read_parquet").is_some());
         assert!(tables.get("parquet_scan").is_some());
         assert!(tables.get("read_csv").is_some());

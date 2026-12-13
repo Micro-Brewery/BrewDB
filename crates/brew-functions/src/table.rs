@@ -210,69 +210,171 @@ pub enum TableFunction {
 /// times.
 pub const FILE_ROW_NUMBER: &str = "file_row_number";
 
-impl TableFunction {
-    /// The name the plan records and an error message says.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Range => "range",
-            Self::GenerateSeries => "generate_series",
-            Self::Unnest => "unnest",
-            Self::JsonEach => "json_each",
-            Self::JsonTree => "json_tree",
-            Self::ReadParquet => "read_parquet",
-            Self::ReadCsv => "read_csv",
-            Self::ReadJson => "read_json",
-            Self::ReadNdjson => "read_ndjson",
-            Self::ReadJsonObjects => "read_json_objects",
-            Self::ReadNdjsonObjects => "read_ndjson_objects",
-            Self::ReadSingleJsonFile => "read_single_json_file",
-            Self::ReadText => "read_text",
-            Self::ReadBlob => "read_blob",
-            Self::Glob => "glob",
-            Self::ParquetMetadata => "parquet_metadata",
-            Self::ParquetSchema => "parquet_schema",
-            Self::ParquetKvMetadata => "parquet_kv_metadata",
-            Self::ParquetFileMetadata => "parquet_file_metadata",
-            Self::ParquetFullMetadata => "parquet_full_metadata",
-            Self::ParquetBloomProbe => "parquet_bloom_probe",
-            Self::BrewStrategies => "brew_strategies",
-            Self::BrewLinks => "brew_links",
-            Self::BrewDeviceCard => "brew_device_card",
-            Self::BrewWriteMetrics => "brew_write_metrics",
-            Self::BrewCodecMetrics => "brew_codec_metrics",
-            Self::BrewStatementMetrics => "brew_statement_metrics",
-            Self::DuckdbKeywords => "duckdb_keywords",
-            Self::DuckdbTypes => "duckdb_types",
-            Self::DuckdbFunctions => "duckdb_functions",
-            Self::DuckdbSettings => "duckdb_settings",
-            Self::DuckdbDatabases => "duckdb_databases",
-            Self::DuckdbSchemas => "duckdb_schemas",
-            Self::DuckdbTables => "duckdb_tables",
-            Self::DuckdbViews => "duckdb_views",
-            Self::DuckdbTriggers => "duckdb_triggers",
-            Self::DuckdbSequences => "duckdb_sequences",
-            Self::DuckdbIndexes => "duckdb_indexes",
-            Self::DuckdbDependencies => "duckdb_dependencies",
-            Self::DuckdbConstraints => "duckdb_constraints",
-            Self::DuckdbColumns => "duckdb_columns",
-            Self::DuckdbExtensions => "duckdb_extensions",
-            Self::DuckdbOptimizers => "duckdb_optimizers",
-            Self::DuckdbDialects => "duckdb_dialects",
-            Self::DuckdbGrammarExtensions => "duckdb_grammar_extensions",
-            Self::DuckdbVariables => "duckdb_variables",
-            Self::DuckdbPreparedStatements => "duckdb_prepared_statements",
-            Self::PragmaTableInfo => "pragma_table_info",
-            Self::PragmaShow => "pragma_show",
-            Self::PragmaStorageInfo => "pragma_storage_info",
-            Self::PragmaVersion => "pragma_version",
-            Self::PragmaPlatform => "pragma_platform",
-            Self::PragmaUserAgent => "pragma_user_agent",
-            Self::PragmaDatabaseSize => "pragma_database_size",
-            Self::PragmaShowTables => "pragma_show_tables",
-            Self::PragmaShowDatabases => "pragma_show_databases",
-            Self::PragmaShowTablesExpanded => "pragma_show_tables_expanded",
+/// A parameter looked up before folding the expression so unknown names fail first.
+#[derive(Debug, Clone, Copy)]
+pub struct NamedParameter {
+    pub name: &'static str,
+}
+
+impl NamedParameter {
+    /// # Errors
+    /// Reports an unknown name and the parameters accepted by this function.
+    pub fn lookup(function: TableFunction, spelled: &str, name: &str) -> Result<Self> {
+        // The JSON readers name the function as it was called, `_auto` and all, and list a
+        // parameter that takes any value as `ANY`.
+        let called = if function.json().is_some() {
+            spelled.to_ascii_lowercase()
+        } else {
+            function.name().to_string()
+        };
+        let known = function
+            .parameters()
+            .iter()
+            .find(|(parameter, _)| parameter.eq_ignore_ascii_case(name));
+        let Some((parameter, _)) = known else {
+            let candidates: Vec<String> = function
+                .parameters()
+                .iter()
+                .map(|(parameter, ty)| {
+                    if *ty == LogicalType::Null {
+                        format!("    {parameter} ANY")
+                    } else {
+                        format!("    {parameter} {ty}")
+                    }
+                })
+                .collect();
+            // A function with no named parameters at all says so rather than listing none.
+            if candidates.is_empty() {
+                return Err(Error::binder(format!(
+                    "Invalid named parameter \"{name}\" for function {called}\nFunction does not \
+                     accept any named parameters."
+                )));
+            }
+            return Err(Error::binder(format!(
+                "Invalid named parameter \"{name}\" for function {called}\nCandidates:\n{}\n",
+                candidates.join("\n")
+            )));
+        };
+        Ok(Self { name: parameter })
+    }
+}
+
+// SQL dispatch and the metadata catalog enumerate the same declarations. Matching
+// on the enum in name() also makes an omitted variant a compile-time error.
+macro_rules! declare_table_functions {
+    ($($variant:ident => $name:literal $(| $alias:literal)*),+ $(,)?) => {
+        impl TableFunction {
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$variant),+];
+            pub(crate) const ALIASES: &'static [(&'static str, Self)] =
+                &[$($(($alias, Self::$variant),)*)+];
+
+            /// Read the typed implementation selected by a registry snapshot.
+            #[must_use]
+            pub fn from_slot(slot: usize) -> Option<Self> {
+                Self::ALL.get(slot).copied()
+            }
+
+            /// File readers that decode JSON documents.
+            pub fn json_readers() -> impl Iterator<Item = Self> {
+                Self::ALL.iter().copied().filter(|f| f.json().is_some())
+            }
+
+            /// Alternate SQL spellings of this declaration.
+            #[must_use]
+            pub const fn aliases(self) -> &'static [&'static str] {
+                match self { $(Self::$variant => &[$($alias),*],)+ }
+            }
+
+            /// Canonical SQL spelling for plans and diagnostics.
+            #[must_use]
+            pub const fn name(self) -> &'static str {
+                match self { $(Self::$variant => $name,)+ }
+            }
+
+            /// Resolve a canonical name or alias at the SQL or textual-plan boundary.
+            #[must_use]
+            pub fn lookup(name: &str) -> Option<Self> {
+                let lower;
+                let name = if name.bytes().any(|c| c.is_ascii_uppercase()) {
+                    lower = name.to_ascii_lowercase();
+                    lower.as_str()
+                } else {
+                    name
+                };
+                match name {
+                    $($name $(| $alias)* => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
         }
+    }
+}
+
+declare_table_functions! {
+    Range => "range",
+    GenerateSeries => "generate_series",
+    Unnest => "unnest",
+    JsonEach => "json_each",
+    JsonTree => "json_tree",
+    ReadParquet => "read_parquet" | "parquet_scan",
+    ReadCsv => "read_csv" | "read_csv_auto",
+    ReadJson => "read_json" | "read_json_auto",
+    ReadNdjson => "read_ndjson" | "read_ndjson_auto",
+    ReadJsonObjects => "read_json_objects" | "read_json_objects_auto",
+    ReadNdjsonObjects => "read_ndjson_objects",
+    ReadSingleJsonFile => "read_single_json_file",
+    ReadText => "read_text",
+    ReadBlob => "read_blob",
+    Glob => "glob",
+    ParquetMetadata => "parquet_metadata",
+    ParquetSchema => "parquet_schema",
+    ParquetKvMetadata => "parquet_kv_metadata",
+    ParquetFileMetadata => "parquet_file_metadata",
+    ParquetFullMetadata => "parquet_full_metadata",
+    ParquetBloomProbe => "parquet_bloom_probe",
+    BrewStrategies => "brew_strategies",
+    BrewLinks => "brew_links",
+    BrewDeviceCard => "brew_device_card",
+    BrewWriteMetrics => "brew_write_metrics",
+    BrewCodecMetrics => "brew_codec_metrics",
+    BrewStatementMetrics => "brew_statement_metrics",
+    DuckdbKeywords => "duckdb_keywords",
+    DuckdbTypes => "duckdb_types",
+    DuckdbFunctions => "duckdb_functions",
+    DuckdbSettings => "duckdb_settings",
+    DuckdbDatabases => "duckdb_databases",
+    DuckdbSchemas => "duckdb_schemas",
+    DuckdbTables => "duckdb_tables",
+    DuckdbViews => "duckdb_views",
+    DuckdbTriggers => "duckdb_triggers",
+    DuckdbSequences => "duckdb_sequences",
+    DuckdbIndexes => "duckdb_indexes",
+    DuckdbDependencies => "duckdb_dependencies",
+    DuckdbConstraints => "duckdb_constraints",
+    DuckdbColumns => "duckdb_columns",
+    DuckdbExtensions => "duckdb_extensions",
+    DuckdbOptimizers => "duckdb_optimizers",
+    DuckdbDialects => "duckdb_dialects",
+    DuckdbGrammarExtensions => "duckdb_grammar_extensions",
+    DuckdbVariables => "duckdb_variables",
+    DuckdbPreparedStatements => "duckdb_prepared_statements",
+    PragmaTableInfo => "pragma_table_info",
+    PragmaShow => "pragma_show",
+    PragmaStorageInfo => "pragma_storage_info",
+    PragmaVersion => "pragma_version",
+    PragmaPlatform => "pragma_platform",
+    PragmaUserAgent => "pragma_user_agent",
+    PragmaDatabaseSize => "pragma_database_size",
+    PragmaShowTables => "pragma_show_tables",
+    PragmaShowDatabases => "pragma_show_databases",
+    PragmaShowTablesExpanded => "pragma_show_tables_expanded",
+}
+
+impl TableFunction {
+    /// Reads rows from a resolved list of files through the format inspector.
+    #[must_use]
+    pub const fn scans_files(self) -> bool {
+        matches!(self, Self::ReadParquet | Self::ReadCsv) || self.json().is_some()
     }
 
     /// Whether the name can be written where a table goes, rather than only after the word `PRAGMA`.
@@ -470,168 +572,6 @@ impl TableFunction {
             _ => None,
         }
     }
-
-    /// The function of that name, if there is one.
-    #[must_use]
-    pub fn lookup(name: &str) -> Option<Self> {
-        if name.eq_ignore_ascii_case("range") {
-            return Some(Self::Range);
-        }
-        if name.eq_ignore_ascii_case("generate_series") {
-            return Some(Self::GenerateSeries);
-        }
-        if name.eq_ignore_ascii_case("unnest") {
-            return Some(Self::Unnest);
-        }
-        if name.eq_ignore_ascii_case("json_each") {
-            return Some(Self::JsonEach);
-        }
-        if name.eq_ignore_ascii_case("json_tree") {
-            return Some(Self::JsonTree);
-        }
-        if name.eq_ignore_ascii_case("read_parquet") || name.eq_ignore_ascii_case("parquet_scan") {
-            return Some(Self::ReadParquet);
-        }
-        // `read_csv_auto` is the older spelling and DuckDB still answers to it. It meant sniffing
-        // back when `read_csv` did not sniff unless it was told to, and today they are the same
-        // function, which is why they are the same variant here.
-        if name.eq_ignore_ascii_case("read_csv") || name.eq_ignore_ascii_case("read_csv_auto") {
-            return Some(Self::ReadCsv);
-        }
-        // The `_auto` spellings are older names for the same functions, as `read_csv_auto` is.
-        for (spelled, function) in [
-            ("read_json", Self::ReadJson),
-            ("read_json_auto", Self::ReadJson),
-            ("read_ndjson", Self::ReadNdjson),
-            ("read_ndjson_auto", Self::ReadNdjson),
-            ("read_json_objects", Self::ReadJsonObjects),
-            ("read_json_objects_auto", Self::ReadJsonObjects),
-            ("read_ndjson_objects", Self::ReadNdjsonObjects),
-            ("read_single_json_file", Self::ReadSingleJsonFile),
-            ("read_text", Self::ReadText),
-            ("read_blob", Self::ReadBlob),
-            ("glob", Self::Glob),
-            ("parquet_metadata", Self::ParquetMetadata),
-            ("parquet_schema", Self::ParquetSchema),
-            ("parquet_kv_metadata", Self::ParquetKvMetadata),
-            ("parquet_file_metadata", Self::ParquetFileMetadata),
-            ("parquet_full_metadata", Self::ParquetFullMetadata),
-            ("parquet_bloom_probe", Self::ParquetBloomProbe),
-        ] {
-            if name.eq_ignore_ascii_case(spelled) {
-                return Some(function);
-            }
-        }
-        if name.eq_ignore_ascii_case("brew_strategies") {
-            return Some(Self::BrewStrategies);
-        }
-        if name.eq_ignore_ascii_case("brew_links") {
-            return Some(Self::BrewLinks);
-        }
-        if name.eq_ignore_ascii_case("brew_device_card") {
-            return Some(Self::BrewDeviceCard);
-        }
-        if name.eq_ignore_ascii_case("brew_write_metrics") {
-            return Some(Self::BrewWriteMetrics);
-        }
-        if name.eq_ignore_ascii_case("brew_codec_metrics") {
-            return Some(Self::BrewCodecMetrics);
-        }
-        if name.eq_ignore_ascii_case("brew_statement_metrics") {
-            return Some(Self::BrewStatementMetrics);
-        }
-        if name.eq_ignore_ascii_case("duckdb_keywords") {
-            return Some(Self::DuckdbKeywords);
-        }
-        if name.eq_ignore_ascii_case("duckdb_types") {
-            return Some(Self::DuckdbTypes);
-        }
-        if name.eq_ignore_ascii_case("duckdb_functions") {
-            return Some(Self::DuckdbFunctions);
-        }
-        if name.eq_ignore_ascii_case("duckdb_settings") {
-            return Some(Self::DuckdbSettings);
-        }
-        if name.eq_ignore_ascii_case("duckdb_databases") {
-            return Some(Self::DuckdbDatabases);
-        }
-        if name.eq_ignore_ascii_case("duckdb_schemas") {
-            return Some(Self::DuckdbSchemas);
-        }
-        if name.eq_ignore_ascii_case("duckdb_tables") {
-            return Some(Self::DuckdbTables);
-        }
-        if name.eq_ignore_ascii_case("duckdb_views") {
-            return Some(Self::DuckdbViews);
-        }
-        if name.eq_ignore_ascii_case("duckdb_triggers") {
-            return Some(Self::DuckdbTriggers);
-        }
-        if name.eq_ignore_ascii_case("duckdb_sequences") {
-            return Some(Self::DuckdbSequences);
-        }
-        if name.eq_ignore_ascii_case("duckdb_indexes") {
-            return Some(Self::DuckdbIndexes);
-        }
-        if name.eq_ignore_ascii_case("duckdb_dependencies") {
-            return Some(Self::DuckdbDependencies);
-        }
-        if name.eq_ignore_ascii_case("duckdb_constraints") {
-            return Some(Self::DuckdbConstraints);
-        }
-        if name.eq_ignore_ascii_case("duckdb_columns") {
-            return Some(Self::DuckdbColumns);
-        }
-        if name.eq_ignore_ascii_case("duckdb_extensions") {
-            return Some(Self::DuckdbExtensions);
-        }
-        if name.eq_ignore_ascii_case("duckdb_optimizers") {
-            return Some(Self::DuckdbOptimizers);
-        }
-        if name.eq_ignore_ascii_case("duckdb_dialects") {
-            return Some(Self::DuckdbDialects);
-        }
-        if name.eq_ignore_ascii_case("duckdb_grammar_extensions") {
-            return Some(Self::DuckdbGrammarExtensions);
-        }
-        if name.eq_ignore_ascii_case("duckdb_variables") {
-            return Some(Self::DuckdbVariables);
-        }
-        if name.eq_ignore_ascii_case("duckdb_prepared_statements") {
-            return Some(Self::DuckdbPreparedStatements);
-        }
-        if name.eq_ignore_ascii_case("pragma_table_info") {
-            return Some(Self::PragmaTableInfo);
-        }
-        if name.eq_ignore_ascii_case("pragma_show") {
-            return Some(Self::PragmaShow);
-        }
-        if name.eq_ignore_ascii_case("pragma_storage_info") {
-            return Some(Self::PragmaStorageInfo);
-        }
-        if name.eq_ignore_ascii_case("pragma_version") {
-            return Some(Self::PragmaVersion);
-        }
-        if name.eq_ignore_ascii_case("pragma_platform") {
-            return Some(Self::PragmaPlatform);
-        }
-        if name.eq_ignore_ascii_case("pragma_user_agent") {
-            return Some(Self::PragmaUserAgent);
-        }
-        if name.eq_ignore_ascii_case("pragma_database_size") {
-            return Some(Self::PragmaDatabaseSize);
-        }
-        if name.eq_ignore_ascii_case("pragma_show_tables") {
-            return Some(Self::PragmaShowTables);
-        }
-        if name.eq_ignore_ascii_case("pragma_show_databases") {
-            return Some(Self::PragmaShowDatabases);
-        }
-        if name.eq_ignore_ascii_case("pragma_show_tables_expanded") {
-            return Some(Self::PragmaShowTablesExpanded);
-        }
-        None
-    }
 }
 
 /// Where a call's columns come from.
@@ -692,13 +632,26 @@ pub fn resolve_table(name: &str, arguments: &[LogicalType]) -> Result<ResolvedTa
             return Err(Error::catalog(format!("Table Function with name {name} does not exist!")));
         }
     };
-    resolve_found(function, arguments).map_err(|error| match function.json() {
-        // The JSON readers print the name as it was called, where the others print their own.
-        Some(kind) if error.message().starts_with("No function matches") => {
-            json_no_overload(kind, name, arguments)
+    function.resolve(name, arguments)
+}
+
+impl TableFunction {
+    /// Resolve a previously selected implementation, keeping the spelling for diagnostics.
+    ///
+    /// # Errors
+    /// Returns a catalog or binding error if the function or arguments are not valid in FROM.
+    pub fn resolve(self, name: &str, arguments: &[LogicalType]) -> Result<ResolvedTable> {
+        if !self.reachable_as_a_function() {
+            return Err(Error::catalog(format!("Table Function with name {name} does not exist!")));
         }
-        _ => error,
-    })
+        resolve_found(self, arguments).map_err(|error| match self.json() {
+            // The JSON readers print the name as it was called, where the others print their own.
+            Some(kind) if error.message().starts_with("No function matches") => {
+                json_no_overload(kind, name, arguments)
+            }
+            _ => error,
+        })
+    }
 }
 
 /// The same resolution once the name has been settled, which is where the two spellings meet.
@@ -937,22 +890,32 @@ pub fn resolve_pragma(name: &str, arguments: &[LogicalType]) -> Result<ResolvedT
     let Some(function) = TableFunction::lookup(name) else {
         return Err(Error::catalog(format!("Table Function with name {name} does not exist!")));
     };
-    // Through [`resolve_found`] rather than [`resolve_table`], because three of these names only
-    // exist after the word `PRAGMA` and the other spelling is where they are turned down.
-    if let Ok(resolved) = resolve_found(function, arguments) {
-        return Ok(resolved);
+    function.resolve_pragma(name, arguments)
+}
+
+impl TableFunction {
+    /// Resolve the selected PRAGMA implementation in its own namespace.
+    ///
+    /// # Errors
+    /// Returns a binding error when the arguments do not match.
+    pub fn resolve_pragma(self, name: &str, arguments: &[LogicalType]) -> Result<ResolvedTable> {
+        // Through [`resolve_found`] rather than [`resolve_table`], because three of these names only
+        // exist after the word `PRAGMA` and the other spelling is where they are turned down.
+        if let Ok(resolved) = resolve_found(self, arguments) {
+            return Ok(resolved);
+        }
+        let spelled = name.strip_prefix("pragma_").unwrap_or(name);
+        // A pragma that takes nothing prints no parentheses at all on the candidate line, where the
+        // function spelling of the same complaint prints an empty pair. Measured on the pin, which
+        // answers `PRAGMA version(1)` with a candidate reading `PRAGMA "version"` and stopping there.
+        let takes = if self.takes_a_name() { "(VARCHAR)" } else { "" };
+        let written: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+        Err(Error::binder(format!(
+            "No function matches the given name and argument types '{spelled}({})'. You might need to \
+             add explicit type casts.\n\tCandidate functions:\n\tPRAGMA \"{spelled}\"{takes}\n",
+            written.join(", ")
+        )))
     }
-    let spelled = name.strip_prefix("pragma_").unwrap_or(name);
-    // A pragma that takes nothing prints no parentheses at all on the candidate line, where the
-    // function spelling of the same complaint prints an empty pair. Measured on the pin, which
-    // answers `PRAGMA version(1)` with a candidate reading `PRAGMA "version"` and stopping there.
-    let takes = if function.takes_a_name() { "(VARCHAR)" } else { "" };
-    let written: Vec<String> = arguments.iter().map(ToString::to_string).collect();
-    Err(Error::binder(format!(
-        "No function matches the given name and argument types '{spelled}({})'. You might need to \
-         add explicit type casts.\n\tCandidate functions:\n\tPRAGMA \"{spelled}\"{takes}\n",
-        written.join(", ")
-    )))
 }
 
 /// Where a file reading table function's columns come from, and `None` for one that does not read

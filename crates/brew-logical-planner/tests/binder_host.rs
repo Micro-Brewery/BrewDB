@@ -19,7 +19,7 @@ use brew_parser::statement::{
 };
 use brew_parser::{ParsedExpression, ast::ExprRef as AstExprRef};
 use brew_storage::datasource::{
-    DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, SourceStatus,
+    LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus, TableScanner,
 };
 use brew_storage::table_function::{
     TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
@@ -81,11 +81,11 @@ struct DummySource(Vec<Field>);
 #[derive(Debug)]
 struct DummyCursor;
 impl LocalScanCursor for DummyCursor {
-    fn next_chunk(&mut self, _out: &mut Chunk) -> Result<SourceStatus> {
-        Ok(SourceStatus::Finished)
+    fn next_chunk(&mut self, _out: &mut Chunk) -> Result<ScanStatus> {
+        Ok(ScanStatus::Finished)
     }
 }
-impl DataSource for DummySource {
+impl TableScanner for DummySource {
     fn name(&self) -> &'static str {
         "dummy"
     }
@@ -116,7 +116,7 @@ impl TableFunction for HostCustomTable {
         &self,
         bind_data: &Arc<dyn TableFunctionBindData>,
         _request: &ScanRequest,
-    ) -> Result<Arc<dyn DataSource>> {
+    ) -> Result<Arc<dyn TableScanner>> {
         Ok(Arc::new(DummySource(bind_data.schema().to_vec())))
     }
 }
@@ -150,8 +150,8 @@ fn custom_binder_host_supplies_custom_dispatcher_and_table_functions() -> Result
     let session = Session::new();
     let functions = brew_functions::builtin_function_view()?;
     let tables = TableFunctionRegistry::new();
-    brew_functions::register_builtin_table_functions(&tables);
-    tables.register(Arc::new(HostCustomTable));
+    brew_functions::register_builtin_table_functions(&tables)?;
+    tables.register(Arc::new(HostCustomTable))?;
 
     let mut dispatcher: ScopedStatementDispatcher<BindDispatchContext, Bound> =
         new_statement_dispatcher();

@@ -665,6 +665,10 @@ impl Shared {
 impl Shared {
     /// The plan a query runs.
     pub(crate) fn plan(&self, sql: &str) -> Result<String> {
+        Ok(self.optimized_plan(sql)?.to_string())
+    }
+
+    fn optimized_plan(&self, sql: &str) -> Result<Plan> {
         let state = self.read();
         let context = self.optimizer(&state)?;
         let session = self.session();
@@ -675,15 +679,16 @@ impl Shared {
             session.semantics().identifier_case(),
         )?;
         let resolver: &DatabaseState = &state;
+        let snapshot = self.function_snapshot();
         let env = brew_logical_planner::bind::BindEnv::new(&state.catalog, &session)
             .with_table_resolver(&resolver)
-            .with_functions(self.function_view())
-            .with_table_functions(self.table_function_view())
+            .with_functions(snapshot.expressions)
+            .with_table_functions(snapshot.tables)
             .with_replacement_scans(self.replacement_scans());
         let mut plan = brew_logical_planner::bind::StatementBinder::new(&env)
             .bind_query(&parsed.ast, &Parameters::new())?;
         brew_logical_planner::optimizer::optimize_with(&mut plan, &context)?;
-        Ok(plan.to_string())
+        Ok(plan)
     }
 }
 
