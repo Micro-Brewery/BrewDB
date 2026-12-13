@@ -114,8 +114,8 @@ impl Names {
         {
             let matched_relation = plan.node(at);
 
-            if let Some(logical::TableScan { table, alias, index, columns, .. }) =
-                matched_relation.downcast_ref::<logical::TableScan>().copied()
+            if let Some(logical::CatalogScan { table, alias, index, columns, .. }) =
+                matched_relation.catalog_scan().copied()
             {
                 {
                     let name = if plan.string(alias).is_empty() { table } else { alias };
@@ -135,7 +135,7 @@ impl Names {
                     );
                 }
             } else if let Some(logical::TableFunction { index, function, columns, .. }) =
-                matched_relation.downcast_ref::<logical::TableFunction>().copied()
+                matched_relation.function_scan().copied()
             {
                 {
                     let refname = unique(function_name(plan.string(function)), used);

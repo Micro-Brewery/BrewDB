@@ -8390,7 +8390,7 @@ fn a_keyed_insert_streams_and_a_repeated_key_is_refused_the_way_the_pin_does() {
 /// the size of the table. That is not a corner. `CREATE TABLE` in one statement and `INSERT INTO
 /// ... SELECT` in the next is what every loading script writes, ClickBench's included.
 ///
-/// Native rather than in memory is the observable, and it is the whole of the difference. A load
+/// The test observes when Cask receives the rows. A load
 /// that streamed has its rows in the file the moment the statement returns and nothing of the table
 /// in memory. A load that did not is holding all of them and reaches the file at the next
 /// checkpoint.

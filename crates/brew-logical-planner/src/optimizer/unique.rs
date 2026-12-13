@@ -170,8 +170,7 @@ pub(crate) fn unique(plan: &Plan, at: NodeRef, binding: ColumnBinding, stats: &F
     {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::TableScan { index, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
+        if let Some(logical::CatalogScan { index, .. }) = matched_relation.catalog_scan().copied()
             && (index == binding.table)
         {
             counted(plan, at, binding, stats)
@@ -226,8 +225,8 @@ pub(crate) fn unique(plan: &Plan, at: NodeRef, binding: ColumnBinding, stats: &F
 
 /// Whether the scan `at` holds every value of `binding` once and no null, by exact counts.
 pub(crate) fn counted(plan: &Plan, at: NodeRef, binding: ColumnBinding, stats: &Facts) -> bool {
-    let Some(logical::TableScan { catalog, schema, table, columns, .. }) =
-        (plan.node(at)).downcast_ref::<logical::TableScan>().copied()
+    let Some(logical::CatalogScan { catalog, schema, table, columns, .. }) =
+        (plan.node(at)).catalog_scan().copied()
     else {
         return false;
     };

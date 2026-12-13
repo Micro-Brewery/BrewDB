@@ -195,7 +195,7 @@ fn split(plan: &mut Plan, at: NodeRef, stats: &Facts, links: &[Linked]) -> Optio
                     };
                     path.push(Step::Join { at: here, left: below == left });
                     padded |= kind == JoinKind::Left && below == right;
-                    let scan = { (plan.node(beside)).is::<logical::TableScan>() };
+                    let scan = { (plan.node(beside)).catalog_scan().is_some() };
                     if let Some(kept) = scan
                         .then(|| worth(plan, &path, &keys, below, &side, &other, stats))
                         .flatten()
@@ -394,8 +394,8 @@ fn keyed(plan: &Plan, join: NodeRef, beside: NodeRef, keys: &[ExprRef], links: &
     else {
         return false;
     };
-    let Some(logical::TableScan { table, columns, index, .. }) =
-        (plan.node(beside)).downcast_ref::<logical::TableScan>().copied()
+    let Some(logical::CatalogScan { table, columns, index, .. }) =
+        (plan.node(beside)).catalog_scan().copied()
     else {
         return false;
     };
@@ -583,8 +583,7 @@ mod tests {
         for rows in [0, 10] {
             let mut plan = Plan::parse(JOINED).expect("plan");
             for node in 0..u32::try_from(plan.node_count()).unwrap() {
-                let Some(get) = plan.node(node).downcast_ref::<crate::plan::TableScan>().copied()
-                else {
+                let Some(get) = plan.node(node).catalog_scan().copied() else {
                     continue;
                 };
                 if get.index != 1 {
@@ -593,8 +592,7 @@ mod tests {
                 let mut fields = plan.field_list(get.columns).to_vec();
                 fields[0].not_null = true;
                 let columns = plan.add_fields(&fields);
-                plan.node_mut(node).downcast_mut::<crate::plan::TableScan>().unwrap().columns =
-                    columns;
+                plan.node_mut(node).catalog_scan_mut().unwrap().columns = columns;
             }
             let mut facts = Facts::new();
             facts.record("memory", "main", "o", rows);

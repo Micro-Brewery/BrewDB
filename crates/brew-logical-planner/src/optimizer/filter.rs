@@ -686,12 +686,8 @@ fn node(plan: &mut Plan, at: NodeRef, pending: Vec<ExprRef>, tables: &mut Tables
                 };
                 filter(plan, above, pending)
             }
-        } else
-        // The bottom. A scan takes a predicate into its own filter list in E2 and cannot yet, so
-        // what reaches here becomes a filter sitting directly on the scan.
-        if (matched_relation.is::<logical::TableScan>())
+        } else if matched_relation.is::<logical::TableScan>()
             || (matched_relation.is::<logical::Values>())
-            || (matched_relation.is::<logical::TableFunction>())
             || (matched_relation.is::<logical::LateralFunction>())
             || (matched_relation.is::<logical::Dummy>())
             || (matched_relation.is::<logical::CteScan>())

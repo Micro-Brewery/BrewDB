@@ -73,16 +73,16 @@ impl LateralJson {
         plan: &Plan,
         input: &Schema,
         index: u32,
-        function: &str,
+        function: TableFunction,
         args: Slice,
         columns: Slice,
         ordinality: bool,
         cancel: &Cancel,
     ) -> Result<Self> {
-        let tree = match TableFunction::lookup(function) {
-            Some(TableFunction::JsonEach) => false,
-            Some(TableFunction::JsonTree) => true,
-            _ => return Err(Error::internal(format!("{function}() walking a document"))),
+        let tree = match function {
+            TableFunction::JsonEach => false,
+            TableFunction::JsonTree => true,
+            _ => return Err(Error::internal(format!("{}() walking a document", function.name()))),
         };
         let fields = plan.field_list(columns).to_vec();
         let all = json_walk_fields();
@@ -91,7 +91,11 @@ impl LateralJson {
             .iter()
             .map(|field| {
                 all.iter().position(|held| held.name == field.name).ok_or_else(|| {
-                    Error::internal(format!("{function}() has no column named {}", field.name))
+                    Error::internal(format!(
+                        "{}() has no column named {}",
+                        function.name(),
+                        field.name
+                    ))
                 })
             })
             .collect::<Result<Vec<_>>>()?;

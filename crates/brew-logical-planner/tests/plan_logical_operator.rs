@@ -171,8 +171,8 @@ fn extensions_can_have_more_than_two_inputs_in_semantic_order() {
 #[test]
 fn join_schemas_include_exactly_the_columns_the_join_kind_produces() {
     use brew_common::Field;
+    use brew_logical_planner::Join;
     use brew_logical_planner::{BuildSide, JoinKind, Slice};
-    use brew_logical_planner::{Join, TableScan};
     let mut plan = Plan::new();
     let catalog = plan.intern("memory");
     let schema = plan.intern("main");
@@ -182,22 +182,26 @@ fn join_schemas_include_exactly_the_columns_the_join_kind_produces() {
         Field::new("candidate", LogicalType::Integer),
         Field::new("mark", LogicalType::Boolean),
     ]);
-    let left = plan.add_node(TableScan {
-        catalog,
-        schema,
-        table,
-        alias: table,
-        index: 0,
-        columns: left_fields,
-    });
-    let right = plan.add_node(TableScan {
-        catalog,
-        schema,
-        table,
-        alias: table,
-        index: 1,
-        columns: right_fields,
-    });
+    let left = plan.add_node(brew_logical_planner::TableScan::Catalog(
+        brew_logical_planner::CatalogScan {
+            catalog,
+            schema,
+            table,
+            alias: table,
+            index: 0,
+            columns: left_fields,
+        },
+    ));
+    let right = plan.add_node(brew_logical_planner::TableScan::Catalog(
+        brew_logical_planner::CatalogScan {
+            catalog,
+            schema,
+            table,
+            alias: table,
+            index: 1,
+            columns: right_fields,
+        },
+    ));
     for kind in [
         JoinKind::Inner,
         JoinKind::Left,

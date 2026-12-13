@@ -1,6 +1,5 @@
-//! The logical TableFunction operator.
+//! Function-specific arguments of a logical table scan.
 
-use crate::operators::logical_operator::LogicalOperator;
 use crate::plan::print::{write_expr, write_expr_list, write_identifier, write_schema};
 use crate::plan::{NodeRef, Slice, StrRef};
 use brew_common::{Error, Result};
@@ -21,6 +20,8 @@ pub struct TableFunction {
     pub index: u32,
     /// Which function, as its own canonical name.
     pub function: StrRef,
+    /// Built-in implementation chosen at binding. Extension scans carry a bound storage instead.
+    pub builtin: Option<brew_functions::TableFunction>,
     /// The arguments, into the expression list pool.
     pub args: Slice,
     /// The names of the named parameters the call was written with, into the name pool.
@@ -32,8 +33,8 @@ pub struct TableFunction {
     pub options: Slice,
     /// What each of those names was given, into the expression list pool and the same length.
     ///
-    /// Constants, every one of them. The binder refuses anything else, because a parameter can
-    /// decide what the columns are and the columns are settled there.
+    /// Schema-dependent settings are constants. A fixed-signature extension
+    /// may retain expressions to evaluate once at scan initialization.
     pub settings: Slice,
     /// The produced columns with their types, into the field pool.
     pub columns: Slice,
@@ -43,37 +44,11 @@ pub struct TableFunction {
     pub ordinality: bool,
 }
 
-impl LogicalOperator for TableFunction {
-    fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
-        visitor.visit_table_function(self);
-    }
-    fn keyword(&self) -> &'static str {
-        "TableFunction"
-    }
-    fn arity(&self) -> usize {
-        0
-    }
-    fn input(&self, _position: usize) -> Option<NodeRef> {
-        None
-    }
-    fn table_index(&self) -> Option<u32> {
-        Some(self.index)
-    }
-    fn equals(&self, other: &dyn LogicalOperator) -> bool {
-        other.downcast_ref::<Self>().is_some_and(|other| self == other)
-    }
-    fn replace_inputs(&mut self, inputs: &[NodeRef]) -> Result<()> {
-        if !inputs.is_empty() {
-            return Err(Error::internal("TableFunction received an invalid input count"));
-        }
-
-        Ok(())
-    }
-
-    fn validate(&self, plan: &crate::plan::Plan, reference: NodeRef) -> Result<()> {
+impl TableFunction {
+    pub(super) fn validate(&self, plan: &crate::plan::Plan, reference: NodeRef) -> Result<()> {
         let Self { function, args, options, settings, columns, .. } = *self;
         let fail = |what: &str| {
-            Err(Error::internal(format!("node {reference}, which is a {}, {what}", self.keyword())))
+            Err(Error::internal(format!("node {reference}, which is a TableFunction, {what}")))
         };
 
         if function as usize >= plan.string_count() {
@@ -96,8 +71,12 @@ impl LogicalOperator for TableFunction {
 
         Ok(())
     }
-    fn print(&self, plan: &crate::plan::Plan, out: &mut dyn std::fmt::Write) -> std::fmt::Result {
-        let Self { index, function, args, options, settings, columns, ordinality } = *self;
+    pub(super) fn print(
+        &self,
+        plan: &crate::plan::Plan,
+        out: &mut dyn std::fmt::Write,
+    ) -> std::fmt::Result {
+        let Self { index, function, args, options, settings, columns, ordinality, .. } = *self;
 
         out.write_char(' ')?;
         write_identifier(out, plan.string(function))?;
@@ -126,7 +105,7 @@ impl LogicalOperator for TableFunction {
         }
         Ok(())
     }
-    fn visit_expressions(
+    pub(super) fn visit_expressions(
         &self,
         plan: &crate::plan::Plan,
         visit: &mut dyn FnMut(crate::plan::ExprRef, crate::plan::ExpressionScope),
@@ -138,7 +117,7 @@ impl LogicalOperator for TableFunction {
             visit(expr, crate::plan::ExpressionScope::Scalar);
         }
     }
-    fn rewrite_expressions(
+    pub(super) fn rewrite_expressions(
         &mut self,
         plan: &mut crate::plan::Plan,
         rewrite: &mut dyn FnMut(
@@ -148,19 +127,5 @@ impl LogicalOperator for TableFunction {
     ) {
         self.args = crate::plan::expressions::list(plan, self.args, rewrite);
         self.settings = crate::plan::expressions::list(plan, self.settings, rewrite);
-    }
-    fn output_columns(
-        &self,
-        plan: &crate::plan::Plan,
-    ) -> Vec<(crate::plan::ColumnBinding, brew_common::LogicalType)> {
-        let TableFunction { index, columns, .. } = *self;
-
-        plan.field_list(columns)
-            .iter()
-            .enumerate()
-            .map(|(position, field)| {
-                (crate::plan::schema::binding(index, position), field.ty.clone())
-            })
-            .collect()
     }
 }

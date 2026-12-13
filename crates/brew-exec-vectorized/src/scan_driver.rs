@@ -114,8 +114,8 @@ impl ScanDriver for VectorizedScanDriver<'_> {
     }
 
     fn scan_rows(&self, scan_node: NodeRef) -> Option<usize> {
-        let logical::TableScan { catalog, schema, table, .. } =
-            self.plan.node(scan_node).downcast_ref::<logical::TableScan>().copied()?;
+        let logical::CatalogScan { catalog, schema, table, .. } =
+            self.plan.node(scan_node).catalog_scan().copied()?;
         self.resolver
             .resolve_table(
                 self.plan.string(catalog),

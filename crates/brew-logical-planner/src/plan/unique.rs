@@ -392,7 +392,6 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
         fn visit_values(&mut self, _: &logical::Values) {}
         fn visit_consistent(&mut self, _: &logical::Consistent) {}
         fn visit_dependent_join(&mut self, _: &logical::DependentJoin) {}
-        fn visit_table_function(&mut self, _: &logical::TableFunction) {}
         fn visit_lateral_function(&mut self, _: &logical::LateralFunction) {}
         fn visit_cte_scan(&mut self, _: &logical::CteScan) {}
         fn visit_fetch(&mut self, _: &logical::Fetch) {}
@@ -491,14 +490,14 @@ mod tests {
             Field::new("b", LogicalType::Integer),
         ]);
         let name = plan.intern("t");
-        plan.add_node(logical::TableScan {
+        plan.add_node(logical::TableScan::Catalog(logical::CatalogScan {
             catalog: name,
             schema: name,
             table: name,
             alias: name,
             index,
             columns,
-        })
+        }))
     }
 
     /// A column reference of integer type.

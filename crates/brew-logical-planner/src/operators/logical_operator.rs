@@ -91,7 +91,6 @@ pub trait LogicalOperatorVisitor {
     fn visit_dependent_join(&mut self, op: &super::DependentJoin);
     fn visit_window(&mut self, op: &super::Window);
     fn visit_set_op(&mut self, op: &super::SetOp);
-    fn visit_table_function(&mut self, op: &super::TableFunction);
     fn visit_lateral_function(&mut self, op: &super::LateralFunction);
     fn visit_materialized_cte(&mut self, op: &super::MaterializedCte);
     fn visit_cte_scan(&mut self, op: &super::CteScan);
@@ -223,6 +222,38 @@ impl dyn LogicalOperator + '_ {
     pub fn is<T: LogicalOperator>(&self) -> bool {
         (self as &dyn Any).is::<T>()
     }
+    /// Access the catalog payload only for this kind of scan.
+    pub fn catalog_scan(&self) -> Option<&super::CatalogScan> {
+        match self.downcast_ref::<super::TableScan>()? {
+            super::TableScan::Catalog(scan) => Some(scan),
+            _ => None,
+        }
+    }
+
+    /// Access the catalog payload only for this kind of scan.
+    pub fn catalog_scan_mut(&mut self) -> Option<&mut super::CatalogScan> {
+        match self.downcast_mut::<super::TableScan>()? {
+            super::TableScan::Catalog(scan) => Some(scan),
+            _ => None,
+        }
+    }
+
+    /// Access the function payload only for this kind of scan.
+    pub fn function_scan(&self) -> Option<&super::TableFunction> {
+        match self.downcast_ref::<super::TableScan>()? {
+            super::TableScan::Function(scan) => Some(scan),
+            _ => None,
+        }
+    }
+
+    /// Access the function payload only for this kind of scan.
+    pub fn function_scan_mut(&mut self) -> Option<&mut super::TableFunction> {
+        match self.downcast_mut::<super::TableScan>()? {
+            super::TableScan::Function(scan) => Some(scan),
+            _ => None,
+        }
+    }
+
     /// Inspect a concrete relation at a node-specific semantic rule.
     pub fn downcast_ref<T: LogicalOperator>(&self) -> Option<&T> {
         (self as &dyn Any).downcast_ref::<T>()

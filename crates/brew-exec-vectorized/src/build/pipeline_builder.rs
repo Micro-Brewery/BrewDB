@@ -94,9 +94,7 @@ impl<'a> Building<'a, '_> {
             operator.node.downcast_ref::<brew_physical_planner::TableScan>().is_some()
                 || operator.node.downcast_ref::<brew_physical_planner::Filter>().is_some()
                 || operator.node.downcast_ref::<brew_physical_planner::Project>().is_some();
-        let is_table_fn =
-            operator.node.downcast_ref::<brew_physical_planner::TableFunction>().is_some();
-        if !is_scan_like && !is_table_fn {
+        if !is_scan_like {
             let inherited = self.sideways.take();
             if sideways::through(self.plan.node(reference)).is_some() {
                 self.above.extend(inherited);
@@ -254,10 +252,6 @@ impl<'a> Building<'a, '_> {
                         self.builder.watch(self.reference, self.id, self.pipeline, "Values", None);
                     Ok(Segment::new(Arc::new(Watched::new(values, counters)), schema))
                 })());
-            }
-
-            fn visit_table_function(&mut self, _: &brew_physical_planner::TableFunction) {
-                self.out = Some(self.builder.table_function(self.reference).map(Segment::reads));
             }
 
             fn visit_lateral_function(&mut self, lat_op: &brew_physical_planner::LateralFunction) {
@@ -905,7 +899,8 @@ impl<'a> Building<'a, '_> {
         let plan = self.plan;
         let below = self.lower_physical_node(physical, lat_op.input)?;
         let name = plan.string(lat_op.function);
-        if TableFunction::lookup(name) == Some(TableFunction::Unnest) {
+        let builtin = lat_op.builtin;
+        if builtin == TableFunction::Unnest {
             let unnest = LateralUnnest::new(
                 plan,
                 &below.schema,
@@ -920,15 +915,12 @@ impl<'a> Building<'a, '_> {
             let counters = self.watch(reference, id, pipeline, "Unnest", None);
             return Ok(below.then(Arc::new(Watched::new(unnest, counters)), schema));
         }
-        if matches!(
-            TableFunction::lookup(name),
-            Some(TableFunction::JsonEach | TableFunction::JsonTree)
-        ) {
+        if matches!(builtin, TableFunction::JsonEach | TableFunction::JsonTree) {
             let walk = LateralJson::new(
                 plan,
                 &below.schema,
                 lat_op.index,
-                name,
+                builtin,
                 lat_op.args,
                 lat_op.columns,
                 lat_op.ordinality,
@@ -943,7 +935,7 @@ impl<'a> Building<'a, '_> {
             plan,
             &below.schema,
             lat_op.index,
-            name,
+            builtin,
             lat_op.args,
             lat_op.columns,
             lat_op.ordinality,
@@ -1565,9 +1557,6 @@ fn builtin_physical_arity(node: &dyn PhysicalOperator) -> Option<usize> {
             self.0 = Some(1);
         }
         fn visit_values(&mut self, _: &brew_physical_planner::Values) {
-            self.0 = Some(0);
-        }
-        fn visit_table_function(&mut self, _: &brew_physical_planner::TableFunction) {
             self.0 = Some(0);
         }
         fn visit_cte_scan(&mut self, _: &brew_physical_planner::CteScan) {

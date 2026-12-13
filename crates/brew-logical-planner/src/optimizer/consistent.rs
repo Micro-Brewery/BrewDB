@@ -168,8 +168,8 @@ type Place = (usize, u32);
 /// which are the parts its scan reads. One where the store cannot say.
 fn opened(plan: &Plan, relation: &Relation) -> f64 {
     let Some(zones) = plan.zones(relation.index) else { return 1.0 };
-    let Some(logical::TableScan { columns, .. }) =
-        (plan.node(relation.get)).downcast_ref::<logical::TableScan>().copied()
+    let Some(logical::CatalogScan { columns, .. }) =
+        (plan.node(relation.get)).catalog_scan().copied()
     else {
         return 1.0;
     };
@@ -704,8 +704,8 @@ fn without_parents(
         {
             continue;
         }
-        let Some(logical::TableScan { table, .. }) =
-            (plan.node(relation.get)).downcast_ref::<logical::TableScan>().copied()
+        let Some(logical::CatalogScan { table, .. }) =
+            (plan.node(relation.get)).catalog_scan().copied()
         else {
             continue;
         };
@@ -853,8 +853,8 @@ fn relation(plan: &Plan, top: NodeRef) -> std::result::Result<Relation, Declined
                     conjuncts(plan, predicate, &mut local);
                     at = input;
                 }
-            } else if let Some(logical::TableScan { index, .. }) =
-                matched_relation.downcast_ref::<logical::TableScan>().copied()
+            } else if let Some(logical::CatalogScan { index, .. }) =
+                matched_relation.catalog_scan().copied()
             {
                 return Ok(Relation { get: at, index, local, top });
             } else {
@@ -874,8 +874,8 @@ fn relation(plan: &Plan, top: NodeRef) -> std::result::Result<Relation, Declined
 
 /// The field of the scan a column of a relation is read from.
 fn field<'a>(plan: &'a Plan, relations: &[Relation], (relation, column): Place) -> &'a Field {
-    let Some(logical::TableScan { columns, .. }) =
-        (plan.node(relations[relation].get)).downcast_ref::<logical::TableScan>().copied()
+    let Some(logical::CatalogScan { columns, .. }) =
+        (plan.node(relations[relation].get)).catalog_scan().copied()
     else {
         unreachable!("a relation is a scan, which `relation` checked")
     };
@@ -2105,8 +2105,8 @@ fn narrow(
     moved: &HashMap<u32, u32>,
     find: &Resolver<'_>,
 ) -> NodeRef {
-    let Some(logical::TableScan { catalog, schema, table, alias, columns, .. }) =
-        (plan.node(relation.get)).downcast_ref::<logical::TableScan>().copied()
+    let Some(logical::CatalogScan { catalog, schema, table, alias, columns, .. }) =
+        (plan.node(relation.get)).catalog_scan().copied()
     else {
         unreachable!("a relation is a scan, which `relation` checked")
     };
@@ -2118,7 +2118,14 @@ fn narrow(
     let kept = plan.add_fields(&kept);
     let span = plan.node_span(relation.get);
     let scan = plan.add_node_at(
-        logical::TableScan { catalog, schema, table, alias, index: fresh, columns: kept },
+        logical::TableScan::Catalog(logical::CatalogScan {
+            catalog,
+            schema,
+            table,
+            alias,
+            index: fresh,
+            columns: kept,
+        }),
         span,
     );
     // What the stores said follows the scan to its new index, since it is looked up by it and the

@@ -1,12 +1,12 @@
 //! Query-scoped table scan preparation supporting both [`CaskTable`] fast paths and arbitrary
-//! [`TableStorage`] implementations via [`TableStorage::create_scan`].
+//! [`TableStorage`] implementations via [`TableStorage::create_scanner`].
 //!
 //! Only this boundary knows catalog borrows. It creates state for the same Scan, never another
 //! relation operator, and is called in topology order after the whole plan has been admitted.
 
 use super::*;
-use brew_physical_planner::TableScan;
 use brew_physical_planner::{Operator, OperatorStates};
+use brew_physical_planner::{TableScan, TableScanSource};
 
 pub(super) fn try_prepare<'a>(
     building: &mut Building<'a, '_>,
@@ -17,20 +17,11 @@ pub(super) fn try_prepare<'a>(
     let Ok(scan) = erased.downcast::<TableScan>() else {
         return Ok(None);
     };
-    let Some(table_ref) = scan.catalog_source() else {
+    if matches!(&scan.source, TableScanSource::Scanner(_)) {
         return Ok(None);
-    };
-    let table =
-        building.catalog.resolve_table(&table_ref.catalog, &table_ref.schema, &table_ref.table)?;
-    let columns = crate::scan::source::scan_columns(table, scan.output.fields())?;
+    }
     #[cfg(test)]
     pipeline_builder::record_cursor_open();
-    for aside in &building.above {
-        aside.set_aside();
-    }
-    if let Some(own) = &building.sideways {
-        own.own();
-    }
     let pushed = scan.predicate.as_ref().map(|p| Pushdown {
         node: p.logical,
         predicate: p.predicate,
@@ -58,37 +49,142 @@ pub(super) fn try_prepare<'a>(
         cutoff: building.cutoff.take(),
     };
     let counters = counters.ok_or_else(|| Error::internal("scan state has no counters"))?;
-    let cursor: Box<dyn brew_physical_planner::ScanCursor + 'a> =
-        if crate::cask_rows(table).is_some() {
-            Box::new(
-                CaskScanCursor::with_projection(
-                    building.plan,
-                    table,
-                    crate::scan::source::ProjectedScan {
-                        index: scan.index,
+    let cursor: Box<dyn brew_physical_planner::ScanCursor + 'a> = match &scan.source {
+        TableScanSource::Series(call) => Box::new(Series::new(
+            building.plan,
+            call.builtin,
+            &call.exprs[..call.args.len as usize],
+            call.columns,
+            building.session,
+            call.ordinality,
+        )?),
+        TableScanSource::Metadata(call) => Box::new(building.metadata_cursor(call)?),
+        TableScanSource::Catalog { table: reference, request } => {
+            let table = building.catalog.resolve_table(
+                &reference.catalog,
+                &reference.schema,
+                &reference.table,
+            )?;
+            let columns = crate::scan::source::scan_columns(table, scan.output.fields())?;
+            claim_filters(&filters);
+            if crate::cask_rows(table).is_some() {
+                // Static tests use original column IDs. Fusion and dynamic
+                // filters use the scan output layout, including any row ID.
+                let mut filters = filters;
+                if let Some(request) = request {
+                    for test in &request.filters {
+                        if let Some(at) = columns.iter().position(|&col| col == Some(test.column))
+                            && !filters.pruning.iter().any(|(position, op, value)| {
+                                *position == at && *op == test.op && *value == test.value
+                            })
+                        {
+                            filters.pruning.push((at, test.op, test.value.clone()));
+                        }
+                    }
+                }
+                Box::new(
+                    CaskScanCursor::with_projection(
+                        building.plan,
+                        table,
+                        crate::scan::source::ProjectedScan {
+                            index: scan.index,
+                            columns,
+                            schema: scan.output.clone(),
+                        },
+                        filters,
+                        building.seams,
+                        building.session,
+                    )?
+                    .watched(counters),
+                )
+            } else {
+                Box::new(
+                    ScannerCursor::physical(
+                        building.plan,
+                        table,
+                        request.as_deref(),
+                        scan.index,
                         columns,
-                        schema: scan.output.clone(),
-                    },
-                    filters,
-                    building.seams,
-                    building.session,
-                )?
-                .watched(counters),
-            )
-        } else {
-            Box::new(
-                DataSourceScanCursor::physical(
-                    building.plan,
-                    table,
+                        &scan.output,
+                        filters,
+                        building.seams,
+                        building.session,
+                    )?
+                    .watched(counters),
+                )
+            }
+        }
+        TableScanSource::Bound { storage, request, arguments } => {
+            if let Some(file) =
+                storage.as_any().downcast_ref::<brew_functions::file_scan::FileTableStorage>()
+            {
+                // File scans apply the join filter to decoded rows. They don't own the
+                // Cask-specific range, cutoff or predicate-fusion protocols.
+                Box::new(FileScanCursor::physical(
+                    file,
+                    request,
                     scan.index,
-                    columns,
-                    &scan.output,
-                    filters,
-                    building.seams,
-                    building.session,
-                )?
-                .watched(counters),
-            )
-        };
+                    filters.pruning,
+                    filters.sideways,
+                    Some(counters),
+                )?)
+            } else {
+                claim_filters(&filters);
+                let columns = request.columns.iter().copied().map(Some).collect();
+                let invocation;
+                let storage = if let Some(args) = arguments {
+                    use brew_storage::table_function::{
+                        TableFunctionArgs, TableFunctionBindContext, TableFunctionStorage,
+                    };
+                    let function = storage
+                        .as_any()
+                        .downcast_ref::<TableFunctionStorage>()
+                        .ok_or_else(|| Error::internal("missing runtime table function"))?;
+                    let vectors = brew_physical_planner::evaluate_all_in_time_zone(
+                        building.plan,
+                        &args.expressions,
+                        &Schema::empty(),
+                        &Chunk::with_rows(Vec::new(), 1)?,
+                        building.session.session_time_zone(),
+                    )?;
+                    let mut values = vectors.iter().map(|vector| vector.value_at(0));
+                    let positional =
+                        values.by_ref().take(vectors.len() - args.names.len()).collect();
+                    let named = args.names.iter().cloned().zip(values).collect();
+                    invocation = function.instantiate(
+                        &TableFunctionArgs { positional, named },
+                        TableFunctionBindContext::new(building.session),
+                    )?;
+                    &invocation as &dyn TableStorage
+                } else {
+                    storage.as_ref()
+                };
+                Box::new(
+                    ScannerCursor::physical(
+                        building.plan,
+                        storage,
+                        Some(request),
+                        scan.index,
+                        columns,
+                        &scan.output,
+                        filters,
+                        building.seams,
+                        building.session,
+                    )?
+                    .watched(counters),
+                )
+            }
+        }
+        TableScanSource::Scanner(_) => return Ok(None),
+    };
     Ok(Some(OperatorStates::source(scan.prepare_source_state(cursor))))
+}
+
+fn claim_filters(filters: &Filters<'_>) {
+    for aside in &filters.also {
+        aside.set_aside();
+    }
+    if let Some(own) = &filters.sideways {
+        own.own();
+    }
 }

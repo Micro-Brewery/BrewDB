@@ -928,7 +928,7 @@ fn expressions(cells: &mut Vec<Cell>) {
         expression_columns().iter().map(|field| format!("{}::{}", field.name, field.ty)).collect();
     for shape in shapes() {
         let text = format!(
-            "Project #1 [{}]\n  Get memory.main.t AS t #0 [{}]",
+            "Project #1 [{}]\n  TableScan memory.main.t AS t #0 [{}]",
             shape.exprs,
             columns.join(", ")
         );
@@ -1068,7 +1068,7 @@ fn filters(cells: &mut Vec<Cell>) {
         (0..4).map(|column| format!("c{column}::BIGINT")).collect::<Vec<_>>();
     for shape in filter_shapes() {
         let text = format!(
-            "Project #1 [{}]\n  Get memory.main.t AS t #0 [{}]",
+            "Project #1 [{}]\n  TableScan memory.main.t AS t #0 [{}]",
             shape.exprs,
             columns.join(", ")
         );

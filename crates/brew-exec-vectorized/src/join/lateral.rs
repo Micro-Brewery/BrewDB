@@ -18,16 +18,16 @@
 //! plan at all.
 
 use brew_common::{Cancel, Error, LogicalType, Result, Session, SessionTimeZone, Value};
+use brew_functions::TableFunction;
 use brew_functions::kernels::Stepping;
-use brew_functions::{TableFunction, series_length};
 use brew_logical_planner::{ExprRef, Plan, Slice};
 use brew_pipeline::Progress;
 use brew_pipeline::Stream;
 use brew_vector::{Chunk, VECTOR_SIZE};
 
-use crate::scan::source::moments;
 use crate::schema::Schema;
 use crate::sort::rows;
+use brew_functions::table_functions::series_steps;
 use brew_physical_planner::{Prepared, Scratch};
 
 /// One call of a series function per input row, with the input row beside every value it produced.
@@ -86,15 +86,12 @@ impl LateralSeries {
         plan: &Plan,
         input: &Schema,
         index: u32,
-        function: &str,
+        function: TableFunction,
         args: Slice,
         columns: Slice,
         ordinality: bool,
         cancel: &Cancel,
     ) -> Result<Self> {
-        let Some(function) = TableFunction::lookup(function) else {
-            return Err(Error::internal(format!("a plan with a table function called {function}")));
-        };
         if !matches!(function, TableFunction::Range | TableFunction::GenerateSeries) {
             return Err(Error::internal(format!(
                 "{}() reading a LATERAL column, which only a series does",
@@ -151,60 +148,12 @@ impl LateralSeries {
     fn calls(&self, chunk: &Chunk, scratch: &mut Scratch) -> Result<Vec<Option<Stepping>>> {
         let mut evaluated = Vec::new();
         self.args.evaluate(chunk, scratch, &mut evaluated)?;
-        let mut calls = Vec::with_capacity(chunk.len());
-        if self.produced != LogicalType::BigInt {
-            let [start, stop, step] = evaluated.as_slice() else {
-                return Err(Error::internal("a series of moments without three arguments"));
-            };
-            // row at a time: each row is one call that yields a whole series of dates or timestamps,
-            // so reading its three arguments as values is small next to the series it produces.
-            for row in 0..chunk.len() {
-                let (start, stop, step) =
-                    (start.value_at(row), stop.value_at(row), step.value_at(row));
-                calls.push(moments(self.function, &start, &stop, &step, self.time_zone)?);
-            }
-            return Ok(calls);
-        }
-        // row at a time: a call is a start, a step and a length, and working those out is arithmetic
-        // over at most three numbers that ends in a branch on how many arguments were written. There
-        // is no kernel shape to it and there is one of these per input row rather than one per
-        // output row, so the loop below this is where the rows actually are.
-        for row in 0..chunk.len() {
-            let mut given = Vec::with_capacity(evaluated.len());
-            for vector in &evaluated {
-                match vector.value_at(row) {
-                    Value::Null => {
-                        given.clear();
-                        break;
-                    }
-                    Value::BigInt(n) => given.push(n),
-                    other => {
-                        return Err(Error::internal(format!(
-                            "a table function argument bound as BIGINT arrived as {other}"
-                        )));
-                    }
-                }
-            }
-            if given.len() != evaluated.len() {
-                calls.push(None);
-                continue;
-            }
-            let (start, stop, step) = match given.as_slice() {
-                [stop] => (0, *stop, 1),
-                [start, stop] => (*start, *stop, 1),
-                [start, stop, step] => (*start, *stop, *step),
-                _ => {
-                    return Err(Error::internal(format!(
-                        "{}() bound with {} arguments",
-                        self.function.name(),
-                        given.len()
-                    )));
-                }
-            };
-            let count = series_length(self.function, start, stop, step)?;
-            calls.push(Some(Stepping::Even { start, step, count }));
-        }
-        Ok(calls)
+        (0..chunk.len())
+            .map(|row| {
+                let args = evaluated.iter().map(|vector| vector.value_at(row));
+                series_steps(self.function, args, self.time_zone)
+            })
+            .collect()
     }
 }
 

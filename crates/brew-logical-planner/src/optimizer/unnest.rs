@@ -1403,8 +1403,7 @@ fn independent_leaf(
     {
         let matched_relation = plan.node(input);
 
-        if (matched_relation.is::<logical::Dummy>())
-            || (matched_relation.is::<logical::TableScan>())
+        if (matched_relation.is::<logical::Dummy>()) || (matched_relation.catalog_scan().is_some())
         {
             true
         } else if let Some(logical::Values { rows, .. }) =
@@ -1414,7 +1413,7 @@ fn independent_leaf(
                 .iter()
                 .all(|row| plan.expr_list(*row).iter().all(|&expr| !reads(plan, expr, outer)))
         } else if let Some(logical::TableFunction { args, settings, .. }) =
-            matched_relation.downcast_ref::<logical::TableFunction>().copied()
+            matched_relation.function_scan().copied()
         {
             plan.expr_list(args)
                 .iter()

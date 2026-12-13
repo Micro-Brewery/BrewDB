@@ -137,7 +137,7 @@ mod tests {
     use brew_pipeline::meta::GlobalSinkState;
     use brew_pipeline::{ExecutionContext, LocalSinkState, SinkStatus};
     use brew_storage::datasource::{
-        DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus,
+        LocalScanCursor, MorselPlan, ScanHints, ScanStatus, TableScanner,
     };
     use brew_vector::Chunk;
 
@@ -152,12 +152,12 @@ mod tests {
     struct EmptyCursor;
 
     impl LocalScanCursor for EmptyCursor {
-        fn next_chunk(&mut self, _out: &mut Chunk) -> Result<SourceStatus> {
-            Ok(SourceStatus::Finished)
+        fn next_chunk(&mut self, _out: &mut Chunk) -> Result<ScanStatus> {
+            Ok(ScanStatus::Finished)
         }
     }
 
-    impl DataSource for EmptySource {
+    impl TableScanner for EmptySource {
         fn name(&self) -> &'static str {
             "empty"
         }
@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn standalone_meta_pipeline_refuses_cleanly_to_vectorized() {
         let source = Arc::new(EmptySource { schema: vec![Field::new("x", LogicalType::BigInt)] });
-        let scan = Arc::new(TableScan::from_data_source(source, 0).expect("scan"));
+        let scan = Arc::new(TableScan::from_scanner(source, 0).expect("scan"));
         let plan =
             PhysicalPlan::new(vec![Operator { logical: 0, node: scan }], &ExprArena::default())
                 .expect("plan");

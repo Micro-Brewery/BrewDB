@@ -165,8 +165,8 @@ pub(crate) fn scan_of(plan: &Plan, at: NodeRef, index: u32) -> Option<NodeRef> {
     {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::TableScan { index: found, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
+        if let Some(logical::CatalogScan { index: found, .. }) =
+            matched_relation.catalog_scan().copied()
             && (found == index)
         {
             Some(at)
@@ -228,8 +228,7 @@ pub(crate) fn key_origin(
     {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::TableScan { index, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
+        if let Some(logical::CatalogScan { index, .. }) = matched_relation.catalog_scan().copied()
             && (index == key.table)
         {
             Some((at, key))

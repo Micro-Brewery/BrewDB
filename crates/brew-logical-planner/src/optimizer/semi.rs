@@ -422,7 +422,7 @@ fn unfiltered_unique_parent(
     }
     let other_tables = produced(plan, other);
     for _ in 0..8 {
-        if plan.node(other).downcast_ref::<logical::TableScan>().is_some() {
+        if plan.node(other).catalog_scan().is_some() {
             break;
         }
         if let Some(project) = plan.node(other).downcast_ref::<logical::Project>() {
@@ -431,7 +431,7 @@ fn unfiltered_unique_parent(
             return false;
         }
     }
-    if plan.node(other).downcast_ref::<logical::TableScan>().is_none() {
+    if plan.node(other).catalog_scan().is_none() {
         return false;
     }
     conditions.iter().any(|&cond| {

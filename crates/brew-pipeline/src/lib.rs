@@ -31,10 +31,11 @@ mod tests;
 
 pub use compact::{Compaction, Copied, Gauge, compaction, compaction_registry, narrow};
 pub use executor::Executor;
+pub use meta::TableScannerAdapter as DataSourceAdapter;
 pub use meta::{
-    DataSourceAdapter, ExecutableOperator, ExecutableSink, ExecutableSource, ExecutionContext,
-    LocalOperatorState, LocalSinkState, LocalSourceState, MetaPipeline, OperatorStatus,
-    PipelineBuilder, PipelineExecutor, PipelineKey, SinkStatus,
+    ExecutableOperator, ExecutableSink, ExecutableSource, ExecutionContext, LocalOperatorState,
+    LocalSinkState, LocalSourceState, MetaPipeline, OperatorStatus, PipelineBuilder,
+    PipelineExecutor, PipelineKey, SinkStatus, TableScannerAdapter,
 };
 pub use morsel::Morsel;
 pub use operator::{Sink, Stream};

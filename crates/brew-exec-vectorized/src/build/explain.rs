@@ -325,8 +325,8 @@ pub(crate) fn collect_table_columns<'a>(
         resolver: &dyn TableResolver<'a>,
         out: &mut TableColumnMap,
     ) {
-        if let Some(logical::TableScan { catalog, schema, table, .. }) =
-            plan.node(node).downcast_ref::<logical::TableScan>().copied()
+        if let Some(logical::CatalogScan { catalog, schema, table, .. }) =
+            plan.node(node).catalog_scan().copied()
         {
             let cat = plan.string(catalog);
             let sch = plan.string(schema);

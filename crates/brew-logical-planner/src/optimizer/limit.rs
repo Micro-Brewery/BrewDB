@@ -275,12 +275,12 @@ mod tests {
             pushed(concat!(
                 "Limit 10 offset 0\n",
                 "  Project #1 [#0.0::INTEGER AS a]\n",
-                "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
+                "    Get memory.main.t AS t #0 [a::INTEGER]\n",
             )),
             concat!(
                 "Project #1 [#0.0::INTEGER AS a]\n",
                 "  Limit 10 offset 0\n",
-                "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
+                "    Get memory.main.t AS t #0 [a::INTEGER]\n",
             )
         );
     }
@@ -293,12 +293,12 @@ mod tests {
             pushed(concat!(
                 "Limit ALL offset 5\n",
                 "  Project #1 [#0.0::INTEGER AS a]\n",
-                "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
+                "    Get memory.main.t AS t #0 [a::INTEGER]\n",
             )),
             concat!(
                 "Project #1 [#0.0::INTEGER AS a]\n",
                 "  Limit ALL offset 5\n",
-                "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
+                "    Get memory.main.t AS t #0 [a::INTEGER]\n",
             )
         );
     }
@@ -310,7 +310,7 @@ mod tests {
             "Limit 3 offset 0\n",
             "  Project #2 [#1.0::INTEGER AS a]\n",
             "    Project #1 [#0.0::INTEGER AS a]\n",
-            "      TableScan memory.main.t AS t #0 [a::INTEGER]\n",
+            "      Get memory.main.t AS t #0 [a::INTEGER]\n",
         );
         let once = pushed(text);
         assert_eq!(
@@ -319,7 +319,7 @@ mod tests {
                 "Project #2 [#1.0::INTEGER AS a]\n",
                 "  Project #1 [#0.0::INTEGER AS a]\n",
                 "    Limit 3 offset 0\n",
-                "      TableScan memory.main.t AS t #0 [a::INTEGER]\n",
+                "      Get memory.main.t AS t #0 [a::INTEGER]\n",
             )
         );
         assert_eq!(pushed(&once), once);
@@ -334,9 +334,8 @@ mod tests {
             "  Sort [#0.0::INTEGER ASC NULLS LAST]\n",
             "  Distinct on=[]\n",
         ] {
-            let text = format!(
-                "Limit 10 offset 0\n{below}    TableScan memory.main.t AS t #0 [a::INTEGER]\n"
-            );
+            let text =
+                format!("Limit 10 offset 0\n{below}    Get memory.main.t AS t #0 [a::INTEGER]\n");
             assert_eq!(pushed(&text), text);
         }
     }
@@ -345,7 +344,7 @@ mod tests {
     fn a_projection_with_no_limit_over_it_is_left_alone() {
         let text = concat!(
             "Project #1 [#0.0::INTEGER AS a]\n",
-            "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
+            "  Get memory.main.t AS t #0 [a::INTEGER]\n",
         );
         assert_eq!(pushed(text), text);
     }

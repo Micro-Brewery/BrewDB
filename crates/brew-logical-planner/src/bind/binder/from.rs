@@ -571,19 +571,20 @@ impl<'a> Binder<'a> {
             if let Some(storage) = self.bind_context.and_then(|ctx| {
                 ctx.table_storage(&resolved.catalog, &resolved.schema, &resolved.table)
             }) {
+                self.plan.bind_catalog_scan(index, storage);
                 attach_facts(&mut self.plan, index, storage, self.want_ascending);
             }
             let names = [resolved.catalog.as_str(), &resolved.schema, &resolved.table];
             self.plan.note_table(index, names, self.want_ascending);
         }
-        let node = self.add_node(logical::TableScan {
+        let node = self.add_node(logical::TableScan::Catalog(logical::CatalogScan {
             catalog: catalog_name,
             schema,
             table: table_name,
             alias,
             index,
             columns,
-        });
+        }));
         // The row number a scan counts, which is what the pin's `rowid` is until a row is deleted.
         // The pin keeps the number of a row that is gone unused and the store here moves the rows
         // after it down, so after a `DELETE` the two count differently.
@@ -619,8 +620,8 @@ impl<'a> Binder<'a> {
     /// Has the scan `node` produce its row number, as the column after its last, once a `rowid`
     /// reads it.
     pub(crate) fn number_scan(&mut self, node: NodeRef) {
-        let Some(logical::TableScan { columns, .. }) =
-            (self.plan.node(node)).downcast_ref::<logical::TableScan>().copied()
+        let Some(logical::CatalogScan { columns, .. }) =
+            (self.plan.node(node)).catalog_scan().copied()
         else {
             return;
         };
@@ -630,8 +631,8 @@ impl<'a> Binder<'a> {
         }
         fields.push(Field::required(FILE_ROW_NUMBER.to_string(), LogicalType::BigInt));
         let widened = self.plan.add_fields(&fields);
-        if let Some(logical::TableScan { columns, .. }) =
-            (self.plan.node_mut(node)).downcast_mut::<logical::TableScan>()
+        if let Some(logical::CatalogScan { columns, .. }) =
+            (self.plan.node_mut(node)).catalog_scan_mut()
         {
             *columns = widened;
         }

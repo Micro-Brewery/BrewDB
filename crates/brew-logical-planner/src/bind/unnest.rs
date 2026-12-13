@@ -437,6 +437,7 @@ impl Binder<'_> {
                 input: node,
                 index: at,
                 function,
+                builtin: Some(brew_functions::TableFunction::Unnest),
                 args,
                 options,
                 settings,

@@ -126,8 +126,8 @@ fn apply(plan: &mut Plan, found: BTreeMap<NodeRef, BTreeSet<u32>>) {
     let above = filters_above(plan);
     let mut bare = BTreeMap::new();
     for (scan, columns) in found {
-        let Some(logical::TableScan { index, columns: fields, .. }) =
-            (plan.node(scan)).downcast_ref::<logical::TableScan>().copied()
+        let Some(logical::CatalogScan { index, columns: fields, .. }) =
+            (plan.node(scan)).catalog_scan().copied()
         else {
             continue;
         };
@@ -189,7 +189,7 @@ fn filters_above(plan: &Plan) -> BTreeMap<NodeRef, NodeRef> {
     for at in reachable(plan) {
         if let Some(logical::Filter { input, .. }) =
             (plan.node(at)).downcast_ref::<logical::Filter>().copied()
-            && { (plan.node(input)).is::<logical::TableScan>() }
+            && { (plan.node(input)).catalog_scan().is_some() }
         {
             above.insert(input, at);
         }

@@ -69,7 +69,6 @@ pub trait PhysicalOperatorVisitor {
     fn visit_dependent_join(&mut self, op: &crate::DependentJoin);
     fn visit_window(&mut self, op: &crate::Window);
     fn visit_set_op(&mut self, op: &crate::SetOp);
-    fn visit_table_function(&mut self, op: &crate::TableFunction);
     fn visit_lateral_function(&mut self, op: &crate::LateralFunction);
     fn visit_materialized_cte(&mut self, op: &crate::MaterializedCte);
     fn visit_cte_scan(&mut self, op: &crate::CteScan);

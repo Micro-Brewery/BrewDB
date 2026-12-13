@@ -258,8 +258,8 @@ fn dated(fields: &[Field], column: &str, absent: bool) -> bool {
 /// The table a scan reads and the fields it produces.
 fn table(plan: &Plan, scan: NodeRef) -> Option<(&str, &[Field])> {
     {
-        if let Some(logical::TableScan { table, columns, .. }) =
-            (plan.node(scan)).downcast_ref::<logical::TableScan>().copied()
+        if let Some(logical::CatalogScan { table, columns, .. }) =
+            (plan.node(scan)).catalog_scan().copied()
         {
             Some((plan.string(table), plan.field_list(columns)))
         } else {
@@ -301,8 +301,8 @@ fn path(plan: &Plan, at: NodeRef, index: u32, target: bool) -> Option<Vec<NodeRe
     let below = {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::TableScan { index: found, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
+        if let Some(logical::CatalogScan { index: found, .. }) =
+            matched_relation.catalog_scan().copied()
             && (found == index)
         {
             return Some(vec![at]);
@@ -424,7 +424,7 @@ fn filters_above(plan: &Plan) -> BTreeMap<NodeRef, NodeRef> {
     for at in reachable(plan) {
         if let Some(logical::Filter { input, .. }) =
             (plan.node(at)).downcast_ref::<logical::Filter>().copied()
-            && { (plan.node(input)).is::<logical::TableScan>() }
+            && { (plan.node(input)).catalog_scan().is_some() }
         {
             above.insert(input, at);
         }
@@ -437,8 +437,7 @@ fn filters_above(plan: &Plan) -> BTreeMap<NodeRef, NodeRef> {
 /// A column only a derived test reads is carried up past the scan like any other, which costs a
 /// column of dates and is what lets the file skip the blocks the test rules out.
 fn widened(plan: &mut Plan, scan: NodeRef, column: &str) -> Option<ColumnBinding> {
-    let logical::TableScan { index, columns, .. } =
-        (plan.node(scan)).downcast_ref::<logical::TableScan>().copied()?;
+    let logical::CatalogScan { index, columns, .. } = (plan.node(scan)).catalog_scan().copied()?;
     let mut fields = plan.field_list(columns).to_vec();
     if let Some(at) = fields.iter().position(|field| field.name.eq_ignore_ascii_case(column)) {
         return Some(ColumnBinding::new(index, u32::try_from(at).ok()?));
@@ -447,8 +446,7 @@ fn widened(plan: &mut Plan, scan: NodeRef, column: &str) -> Option<ColumnBinding
     fields.push(Field::new(column.to_string(), LogicalType::Date));
     let widened = plan.add_fields(&fields);
     {
-        if let Some(logical::TableScan { columns, .. }) =
-            (plan.node_mut(scan)).downcast_mut::<logical::TableScan>()
+        if let Some(logical::CatalogScan { columns, .. }) = (plan.node_mut(scan)).catalog_scan_mut()
         {
             *columns = widened
         } else {

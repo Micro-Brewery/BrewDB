@@ -167,26 +167,13 @@ fn narrow(
     let empty = BTreeSet::new();
     {
         let matched_relation = plan.node(node);
-        // The number of `WITH ORDINALITY` is the last column the call makes, so the columns of
-        // such a call stay as they are. Registered table functions bound via `Plan::bind_table_function`
-        // also keep their declared output schema intact.
-        if matched_relation
-            .downcast_ref::<logical::TableFunction>()
-            .is_some_and(|tf| tf.ordinality || plan.bound_table_function(tf.index).is_some())
-        {
-        } else
-        // A `VALUES` list keeps its columns on purpose rather than by omission. The rows are already
-        // in the plan, so narrowing one saves reading nothing and would cost a rewrite of every row.
+        // Ordinality is produced after the function and must keep its last position.
+        if matched_relation.function_scan().is_some_and(|tf| tf.ordinality) {
+            return;
+        }
         if let Some((columns, index)) = matched_relation
             .downcast_ref::<logical::TableScan>()
-            .copied()
-            .map(|logical::TableScan { index, columns, .. }| (columns, index))
-            .or_else(|| {
-                matched_relation
-                    .downcast_ref::<logical::TableFunction>()
-                    .copied()
-                    .map(|logical::TableFunction { index, columns, .. }| (columns, index))
-            })
+            .map(|scan| (scan.columns(), scan.index()))
             .or_else(|| {
                 matched_relation
                     .downcast_ref::<logical::Fetch>()
@@ -208,30 +195,25 @@ fn narrow(
                     return;
                 }
                 let narrowed = plan.add_fields(&kept);
-                {
-                    let matched_relation = plan.node_mut(node);
-
-                    if let Some((columns,)) = if matched_relation.is::<logical::TableScan>() {
-                        matched_relation
-                            .downcast_mut::<logical::TableScan>()
-                            .map(|logical::TableScan { columns, .. }| (columns,))
-                    } else {
-                        if matched_relation.is::<logical::TableFunction>() {
-                            matched_relation
-                                .downcast_mut::<logical::TableFunction>()
-                                .map(|logical::TableFunction { columns, .. }| (columns,))
-                        } else {
-                            matched_relation
-                                .downcast_mut::<logical::Fetch>()
-                                .map(|logical::Fetch { columns, .. }| (columns,))
-                        }
-                    } {
-                        {
-                            *columns = narrowed;
-                        }
-                    } else {
-                        unreachable!("the node was one of these three a moment ago")
-                    }
+                if let Some(bound) = plan.bound_scan_mut(index) {
+                    let request = &mut bound.request;
+                    request.columns = wanted.iter().map(|&i| request.columns[i as usize]).collect();
+                    request.count_only = request.columns.is_empty();
+                }
+                if let Some(catalog) = plan.catalog_requests.get_mut(&index) {
+                    // The synthetic row number has no storage column.
+                    let request = &mut catalog.request;
+                    request.columns = wanted
+                        .iter()
+                        .filter_map(|&i| request.columns.get(i as usize).copied())
+                        .collect();
+                    request.count_only = request.columns.is_empty();
+                }
+                let relation = plan.node_mut(node);
+                if let Some(scan) = relation.downcast_mut::<logical::TableScan>() {
+                    scan.set_columns(narrowed);
+                } else if let Some(fetch) = relation.downcast_mut::<logical::Fetch>() {
+                    fetch.columns = narrowed;
                 }
                 moved.insert(index, positions(wanted, held));
             }
@@ -450,8 +432,8 @@ fn scanned(plan: &Plan, node: NodeRef) -> bool {
     {
         let matched_relation = plan.node(node);
 
-        if (matched_relation.is::<logical::TableScan>())
-            || (matched_relation.is::<logical::TableFunction>())
+        if (matched_relation.catalog_scan().is_some())
+            || (matched_relation.function_scan().is_some())
         {
             true
         } else if let Some(logical::Filter { input, .. }) =
@@ -461,8 +443,8 @@ fn scanned(plan: &Plan, node: NodeRef) -> bool {
                 {
                     let matched_relation = plan.node(input);
 
-                    (matched_relation.is::<logical::TableScan>())
-                        || (matched_relation.is::<logical::TableFunction>())
+                    (matched_relation.catalog_scan().is_some())
+                        || (matched_relation.function_scan().is_some())
                 }
             }
         } else {
@@ -569,7 +551,7 @@ fn expressions(plan: &Plan, node: NodeRef, found: &mut Found) {
     {
         let matched_relation = plan.node(node);
 
-        if (matched_relation.is::<logical::TableScan>())
+        if (matched_relation.catalog_scan().is_some())
             || (matched_relation.is::<logical::Dummy>())
             || (matched_relation.is::<logical::SetOp>())
             || (matched_relation.is::<logical::CrossProduct>())
@@ -586,18 +568,11 @@ fn expressions(plan: &Plan, node: NodeRef, found: &mut Found) {
                     list(plan, row, found);
                 }
             }
-        } else if let Some((args,)) = matched_relation
-            .downcast_ref::<logical::TableFunction>()
-            .copied()
-            .map(|logical::TableFunction { args, .. }| (args,))
-            .or_else(|| {
-                matched_relation
-                    .downcast_ref::<logical::LateralFunction>()
-                    .copied()
-                    .map(|logical::LateralFunction { args, .. }| (args,))
-            })
-        {
-            list(plan, args, found)
+        } else if let Some(call) = matched_relation.function_scan() {
+            list(plan, call.args, found);
+            list(plan, call.settings, found);
+        } else if let Some(call) = matched_relation.downcast_ref::<logical::LateralFunction>() {
+            list(plan, call.args, found);
         } else
         // The ordinal column is read by the fetch and by nothing above it, so a pass that did not
         // count it here would prune the column the fetch works from out of the scan under it.

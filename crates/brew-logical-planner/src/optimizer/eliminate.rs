@@ -233,12 +233,12 @@ pub(crate) fn verified(
     keys: [ColumnBinding; 2],
     context: &Context,
 ) -> bool {
-    let Some(logical::TableScan {
+    let Some(logical::CatalogScan {
         table: parent_name,
         index: parent_index,
         columns: projected,
         ..
-    }) = (plan.node(parent)).downcast_ref::<logical::TableScan>().copied()
+    }) = (plan.node(parent)).catalog_scan().copied()
     else {
         return false;
     };
@@ -251,8 +251,8 @@ pub(crate) fn verified(
     let Some((scan, child_key)) = walk::key_origin(plan, child, child_key) else {
         return false;
     };
-    let Some(logical::TableScan { table: child_name, columns: child_columns, .. }) =
-        (plan.node(scan)).downcast_ref::<logical::TableScan>().copied()
+    let Some(logical::CatalogScan { table: child_name, columns: child_columns, .. }) =
+        (plan.node(scan)).catalog_scan().copied()
     else {
         return false;
     };
@@ -323,8 +323,7 @@ pub(crate) fn unread(plan: &Plan, parent: NodeRef, join: NodeRef) -> bool {
 /// Anything else that reads the key, a projection that hands it on included, leaves the plan as it
 /// was, and nothing is changed until every reader is known to take the rewrite.
 fn substituted(plan: &mut Plan, join: NodeRef, parent: NodeRef, conditions: Slice) -> bool {
-    let Some(logical::TableScan { index, .. }) =
-        (plan.node(parent)).downcast_ref::<logical::TableScan>().copied()
+    let Some(logical::CatalogScan { index, .. }) = (plan.node(parent)).catalog_scan().copied()
     else {
         return false;
     };

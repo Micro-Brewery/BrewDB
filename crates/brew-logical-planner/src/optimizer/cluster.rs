@@ -169,8 +169,8 @@ fn sorted(
                 let carried = plan.expr_as::<ColumnExpr>(carried)?.binding;
                 sorted(plan, input, carried, links, depth)
             }
-        } else if let Some(logical::TableScan { index, table, columns, .. }) =
-            matched_relation.downcast_ref::<logical::TableScan>().copied()
+        } else if let Some(logical::CatalogScan { index, table, columns, .. }) =
+            matched_relation.catalog_scan().copied()
             && (index == binding.table)
         {
             {
@@ -390,8 +390,8 @@ impl Fixed {
                     self.gather(plan, left, links, stats, depth);
                     self.gather(plan, right, links, stats, depth);
                 }
-            } else if let Some(logical::TableScan { index, table, columns, .. }) =
-                matched_relation.downcast_ref::<logical::TableScan>().copied()
+            } else if let Some(logical::CatalogScan { index, table, columns, .. }) =
+                matched_relation.catalog_scan().copied()
             {
                 {
                     let table = plan.string(table);

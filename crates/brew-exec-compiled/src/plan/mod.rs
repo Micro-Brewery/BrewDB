@@ -499,7 +499,7 @@ impl Lower<'_> {
             let Some(table_ref) = scan.catalog_source() else {
                 return Err(Refusal::new(
                     "Scan",
-                    "external DataSource scans execute on the vectorized backend",
+                    "external TableScanner scans execute on the vectorized backend",
                 ));
             };
             let columns = Self::schema_columns(scan.output.fields())?;

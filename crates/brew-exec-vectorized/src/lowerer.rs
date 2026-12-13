@@ -11,8 +11,8 @@ use std::sync::Arc;
 use brew_common::{Error, Result};
 use brew_physical_planner::{PhysicalOperator, PhysicalPlan, TableScan};
 use brew_pipeline::{
-    DataSourceAdapter, ExecutableOperator, ExecutableSink, ExecutableSource, MetaPipeline,
-    PipelineBuilder, PipelineKey,
+    ExecutableOperator, ExecutableSink, ExecutableSource, MetaPipeline, PipelineBuilder,
+    PipelineKey, TableScannerAdapter,
 };
 
 /// Result of lowering one [`PhysicalOperator`] into executable `brew-pipeline` stages.
@@ -43,7 +43,7 @@ pub trait VectorizedOperatorLowerer: Debug + Send + Sync {
     fn try_lower(&self, operator: &dyn PhysicalOperator) -> Result<Option<LoweredStage>>;
 }
 
-/// Built-in lowerer translating [`TableScan`] backed by a [`brew_storage::datasource::DataSource`] directly into [`DataSourceAdapter`].
+/// Built-in lowerer translating [`TableScan`] backed by a [`brew_storage::datasource::TableScanner`] directly into [`TableScannerAdapter`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ScanLowerer;
 
@@ -56,10 +56,10 @@ impl VectorizedOperatorLowerer for ScanLowerer {
         let Some(scan) = operator.downcast_ref::<TableScan>() else {
             return Ok(None);
         };
-        let Some(source) = scan.data_source() else {
+        let Some(source) = scan.scanner() else {
             return Ok(None);
         };
-        Ok(Some(LoweredStage::Source(Arc::new(DataSourceAdapter::new(Arc::clone(source))))))
+        Ok(Some(LoweredStage::Source(Arc::new(TableScannerAdapter::new(Arc::clone(source))))))
     }
 }
 
@@ -182,7 +182,7 @@ mod tests {
     use brew_pipeline::meta::GlobalSinkState;
     use brew_pipeline::{ExecutionContext, LocalSinkState, PipelineExecutor, SinkStatus};
     use brew_storage::datasource::{
-        DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus,
+        LocalScanCursor, MorselPlan, ScanHints, ScanStatus, TableScanner,
     };
     use brew_vector::{Chunk, Vector};
 
@@ -201,17 +201,17 @@ mod tests {
     }
 
     impl LocalScanCursor for StaticCursor {
-        fn next_chunk(&mut self, out: &mut Chunk) -> Result<SourceStatus> {
+        fn next_chunk(&mut self, out: &mut Chunk) -> Result<ScanStatus> {
             if self.pos >= self.chunks.len() {
-                return Ok(SourceStatus::Finished);
+                return Ok(ScanStatus::Finished);
             }
             *out = self.chunks[self.pos].clone();
             self.pos += 1;
-            Ok(SourceStatus::HaveMore)
+            Ok(ScanStatus::HaveMore)
         }
     }
 
-    impl DataSource for StaticSource {
+    impl TableScanner for StaticSource {
         fn name(&self) -> &'static str {
             "static"
         }
@@ -302,7 +302,7 @@ mod tests {
         .expect("vector");
         let chunk = Chunk::new(vec![vec]).expect("chunk");
         let source = Arc::new(StaticSource { schema, chunks: vec![chunk] });
-        let scan = Arc::new(TableScan::from_data_source(source, 0).expect("scan"));
+        let scan = Arc::new(TableScan::from_scanner(source, 0).expect("scan"));
         let plan =
             PhysicalPlan::new(vec![Operator { logical: 0, node: scan }], &ExprArena::default())
                 .expect("valid physical plan");

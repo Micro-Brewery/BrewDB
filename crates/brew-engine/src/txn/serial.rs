@@ -156,8 +156,8 @@ fn reading(plan: &Plan, catalog: &Catalog, change: bool) -> Vec<Read> {
         let (catalog_name, schema, table, index, columns) = {
             let matched_relation = plan.node(scan);
 
-            if let Some(logical::TableScan { catalog, schema, table, index, columns, .. }) =
-                matched_relation.downcast_ref::<logical::TableScan>().copied()
+            if let Some(logical::CatalogScan { catalog, schema, table, index, columns, .. }) =
+                matched_relation.catalog_scan().copied()
             {
                 (catalog, schema, table, Some(index), columns)
             } else if let Some(logical::TableFetch { catalog, schema, table, columns, .. }) =
@@ -201,7 +201,7 @@ fn scans_of(
     {
         let matched_relation = plan.node(node);
 
-        if matched_relation.is::<logical::TableScan>() {
+        if matched_relation.catalog_scan().is_some() {
             scans.push((node, above))
         } else if let Some(logical::Filter { input, predicate }) =
             matched_relation.downcast_ref::<logical::Filter>().copied()

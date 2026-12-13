@@ -649,8 +649,14 @@ impl Generator {
                 let index = self.index();
                 let count = self.random.count(1, 3);
                 let columns = self.fields(count);
-                Box::new(logical::TableScan { catalog, schema, table, alias, index, columns })
-                    as Box<dyn brew_logical_planner::LogicalOperator>
+                Box::new(logical::TableScan::Catalog(logical::CatalogScan {
+                    catalog,
+                    schema,
+                    table,
+                    alias,
+                    index,
+                    columns,
+                })) as Box<dyn brew_logical_planner::LogicalOperator>
             }
             2 => {
                 let width = self.random.count(1, 3);
@@ -673,15 +679,16 @@ impl Generator {
                 let columns = self.fields(count);
                 let index = self.index();
                 let ordinality = self.random.below(2) == 1;
-                Box::new(logical::TableFunction {
+                Box::new(logical::TableScan::Function(logical::TableFunction {
                     index,
                     function,
+                    builtin: None,
                     args,
                     options,
                     settings,
                     columns,
                     ordinality,
-                }) as Box<dyn brew_logical_planner::LogicalOperator>
+                })) as Box<dyn brew_logical_planner::LogicalOperator>
             }
         }
     }
