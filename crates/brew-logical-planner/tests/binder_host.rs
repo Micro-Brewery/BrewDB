@@ -8,6 +8,9 @@ use std::sync::Arc;
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Field, LogicalType, Result, Session, Span, Value};
 use brew_expr::{ExprAccess, ExprArena, ExprRef, Expression};
+use brew_functions::table_function::{
+    TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
+};
 use brew_logical_planner::bind::{
     BindContext, BindDispatchContext, BindEnv, BindRequest, Bound, ExprBindContext, ExprBinderRule,
     Parameters, StatementBinder, new_expr_dispatcher, new_statement_dispatcher,
@@ -20,9 +23,6 @@ use brew_parser::statement::{
 use brew_parser::{ParsedExpression, ast::ExprRef as AstExprRef};
 use brew_storage::datasource::{
     LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus, TableScanner,
-};
-use brew_storage::table_function::{
-    TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
 };
 use brew_vector::Chunk;
 

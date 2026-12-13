@@ -445,8 +445,8 @@ pub(crate) struct Binder<'a> {
     /// What the parameters were given, empty for a statement that is not prepared.
     pub(crate) parameters: &'a Parameters,
     pub(crate) functions: Option<brew_expr::function::FunctionView>,
-    pub(crate) table_functions: brew_storage::table_function::TableFunctionView,
-    pub(crate) replacement_scans: Vec<Arc<dyn brew_storage::table_function::ReplacementScan>>,
+    pub(crate) table_functions: brew_functions::table_function::TableFunctionView,
+    pub(crate) replacement_scans: Vec<Arc<dyn brew_functions::table_function::ReplacementScan>>,
     /// Open `TypeId`-indexed dispatcher binding each [`brew_parser::ParsedExpression`].
     pub(crate) expr_dispatcher: &'a crate::bind::expr_dispatcher::ExprBinderDispatcher,
     /// Optional bind context for read-only storage metadata/statistics lookup.

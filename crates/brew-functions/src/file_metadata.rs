@@ -4,13 +4,13 @@
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use crate::table_function::{
+    TableFunction as Function, TableFunctionArgs, TableFunctionBindContext, TableFunctionBindData,
+};
 use crate::{Columns, TableFunction};
 use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, Value};
 use brew_storage::datasource::{ScanRequest, TableScanner};
 use brew_storage::format::{FormatInspector, ParquetMetadataKind, content_files, files};
-use brew_storage::table_function::{
-    TableFunction as Function, TableFunctionArgs, TableFunctionBindContext, TableFunctionBindData,
-};
 
 impl TableFunction {
     /// Readers that report file contents or metadata, including the bloom probe.

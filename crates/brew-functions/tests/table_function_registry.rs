@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 
 use brew_common::{LogicalType, Result, Value};
+use brew_functions::table_function::{TableFunctionArgs, TableFunctionRegistry};
 use brew_functions::{
     builtin_function_view, builtin_table_function_view, register_builtin_table_functions,
 };
 use brew_storage::datasource::{ScanHints, ScanRequest, ScanStatus};
-use brew_storage::table_function::{TableFunctionArgs, TableFunctionRegistry};
 use brew_vector::Chunk;
 
 fn collect_all(source: &dyn brew_storage::datasource::TableScanner) -> Result<Vec<Vec<Value>>> {
@@ -174,7 +174,7 @@ fn series_preserve_positions_past_signed_distances() -> Result<()> {
 
 #[test]
 fn registered_calendar_series_respects_the_binding_session() -> Result<()> {
-    use brew_storage::table_function::TableFunctionBindContext;
+    use brew_functions::table_function::TableFunctionBindContext;
     let view = builtin_table_function_view();
     let mut session = brew_common::Session::new();
     session.set_time_zone("America/New_York");

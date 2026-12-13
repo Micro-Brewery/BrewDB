@@ -2757,7 +2757,7 @@ impl<'a> Building<'a, '_> {
                 )
             }
             function if function.file_metadata() => {
-                use brew_storage::table_function::TableFunctionBindData;
+                use brew_functions::table_function::TableFunctionBindData;
                 let constants = op.exprs[..args.len as usize]
                     .iter()
                     .map(|&expr| {
