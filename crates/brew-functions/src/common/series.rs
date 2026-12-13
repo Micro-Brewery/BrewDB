@@ -32,6 +32,26 @@ impl Stepping {
         self.len() == 0
     }
 
+    /// Append a contiguous part of a series to a physical BIGINT or timestamp column.
+    ///
+    /// # Panics
+    /// The caller must supply a range within the series.
+    #[inline]
+    pub fn append_range(&self, range: std::ops::Range<usize>, values: &mut Vec<i64>) {
+        debug_assert!(range.start <= range.end && range.end <= self.len());
+        match self {
+            Self::Even { step, .. } => {
+                let mut at = self.at(range.start);
+                values.reserve(range.len());
+                for _ in range {
+                    values.push(at);
+                    at = at.wrapping_add(*step);
+                }
+            }
+            Self::Listed(stamps) => values.extend_from_slice(&stamps[range]),
+        }
+    }
+
     /// The moment at a position, which is below [`Self::len`].
     #[must_use]
     pub fn at(&self, position: usize) -> i64 {

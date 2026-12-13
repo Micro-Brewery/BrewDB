@@ -17,16 +17,15 @@
 //! it refuses a name that is not a constant, so `read_csv` of a correlated column never reaches a
 //! plan at all.
 
-use brew_common::{Cancel, Error, LogicalType, Result, Session, SessionTimeZone, Value};
+use brew_common::{Cancel, Error, LogicalType, Result, Session, SessionTimeZone};
 use brew_functions::TableFunction;
 use brew_functions::kernels::Stepping;
 use brew_logical_planner::{ExprRef, Plan, Slice};
 use brew_pipeline::Progress;
 use brew_pipeline::Stream;
-use brew_vector::{Chunk, VECTOR_SIZE};
+use brew_vector::{Chunk, Data, Selection, VECTOR_SIZE, Vector};
 
 use crate::schema::Schema;
-use crate::sort::rows;
 use brew_functions::table_functions::series_steps;
 use brew_physical_planner::{Prepared, Scratch};
 
@@ -38,7 +37,6 @@ pub(crate) struct LateralSeries {
     args: Prepared,
     /// The input's columns followed by the one column a series produces.
     schema: Schema,
-    types: Vec<LogicalType>,
     /// The type of the column the series produces, BIGINT or a moment.
     produced: LogicalType,
     /// The zone a series of `TIMESTAMPTZ` steps its days and months in.
@@ -126,7 +124,6 @@ impl LateralSeries {
         Ok(Self {
             function,
             args: Prepared::new(plan, &exprs, input)?,
-            types: schema.types(),
             produced: made,
             schema,
             time_zone: SessionTimeZone::default(),
@@ -176,28 +173,25 @@ impl Stream for LateralSeries {
                 chunk.clone()
             }
         };
-        let mut out: Vec<Vec<Value>> = Vec::new();
-        while local.row < input.len() && out.len() < VECTOR_SIZE {
+        // Repeat the input row positions, then gather each input column once per batch.
+        let mut parents = Selection::with_capacity(VECTOR_SIZE);
+        let mut values = Vec::with_capacity(VECTOR_SIZE);
+        let mut ordinals = self.ordinality.then(|| Vec::with_capacity(VECTOR_SIZE));
+        while local.row < input.len() && values.len() < VECTOR_SIZE {
             // Once per input row, which is the granularity a join checks at and is the only place
             // in this operator that runs long. `range(1000000000)` on one row is one check and then
             // a million chunks, so the re-entry below is what the token actually sees.
             self.cancel.check()?;
             if let Some(call) = &local.calls[local.row] {
-                let left: Vec<Value> = input.row(local.row).collect();
-                let room = VECTOR_SIZE - out.len();
-                let end = (local.made + room).min(call.len());
-                for at in local.made..end {
-                    let value = call.at(at);
-                    let mut made = left.clone();
-                    made.push(match self.produced {
-                        LogicalType::Timestamp => Value::Timestamp(value),
-                        LogicalType::TimestampTz => Value::TimestampTz(value),
-                        _ => Value::BigInt(value),
-                    });
-                    if self.ordinality {
-                        made.push(Value::BigInt(i64::try_from(at + 1).unwrap_or(i64::MAX)));
-                    }
-                    out.push(made);
+                let count = (VECTOR_SIZE - values.len()).min(call.len() - local.made);
+                let end = local.made + count;
+                call.append_range(local.made..end, &mut values);
+                for _ in 0..count {
+                    parents.push(local.row);
+                }
+                if let Some(numbers) = &mut ordinals {
+                    // Series lengths are bounded by MAX_SERIES (u32::MAX).
+                    numbers.extend((local.made..end).map(|at| at as i64 + 1));
                 }
                 if end < call.len() {
                     // A call with more values than fit in a chunk. The row stays where it is and the
@@ -209,7 +203,15 @@ impl Stream for LateralSeries {
             }
             local.row += 1;
         }
-        *chunk = rows::pack(&self.types, &out)?;
+        let mut columns = Vec::with_capacity(input.width() + 1 + usize::from(self.ordinality));
+        for column in input.columns() {
+            columns.push(column.gather(parents.indices())?);
+        }
+        columns.push(Vector::flat(self.produced.clone(), Data::Int64(values.into()))?);
+        if let Some(numbers) = ordinals {
+            columns.push(Vector::flat(LogicalType::BigInt, Data::Int64(numbers.into()))?);
+        }
+        *chunk = Chunk::new(columns)?;
         if local.row < input.len() {
             local.input = Some(input);
             return Ok(Progress::Again);

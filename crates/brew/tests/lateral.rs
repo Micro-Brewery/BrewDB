@@ -333,3 +333,22 @@ fn a_lateral_table_function_is_one_call_per_distinct_argument_and_not_per_row() 
     assert!(plan.contains("LateralFunction range"), "{plan}");
     assert!(!plan.contains("DependentJoin"), "{plan}");
 }
+
+#[test]
+fn lateral_series_resumes_ordinals_and_repeats_the_correct_parent() {
+    use Value::{BigInt, Integer};
+
+    let db = Database::new();
+    let sql = "SELECT n, count(*), sum(i)::BIGINT, sum(pos)::BIGINT
+               FROM (VALUES (5000), (0), (5), (NULL)) t(n),
+                    LATERAL range(n) WITH ORDINALITY AS s(i, pos)
+               GROUP BY n ORDER BY n";
+    let result = db.query(sql).expect("runs");
+    assert_eq!(
+        result.rows().collect::<Vec<_>>(),
+        [
+            vec![Integer(5), BigInt(5), BigInt(10), BigInt(15)],
+            vec![Integer(5000), BigInt(5000), BigInt(12_497_500), BigInt(12_502_500)],
+        ]
+    );
+}
