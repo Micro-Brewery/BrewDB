@@ -43,7 +43,6 @@ pub mod sieve;
 pub mod stats;
 pub mod stripes;
 pub mod system_table;
-pub mod table_function;
 pub mod tally;
 pub mod temper;
 pub mod txn;

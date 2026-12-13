@@ -36,6 +36,8 @@ File readers share format declarations, argument handling and file binding. `Fil
 
 ## Migration and tests
 
+Embedding extensions import `TableFunction`, `ReplacementScan`, `TableFunctionView` and related contracts from `brew::functions`. Internal users of `brew_storage::table_function` migrate to `brew_functions::table_function`. Register extensions with `Database::register_table_function`. System table providers receive a read-only `TableFunctionMetadata` view of the statement snapshot. The unused `SystemTableProvider::table_function` hook has been removed.
+
 Implement `create_scanner` on storage engines. Existing storage callers can use the forwarding `create_scan` method. The extension callback remains `TableFunction::create_scan`. The old `DataSource` and `SourceStatus` names refer to `TableScanner` and `ScanStatus`. Use `brew::cask` for section inspection. The old public module path forwards to it. Registration returns a result and callers must handle conflicts. Logical visitors implement `visit_table_scan`.
 
 The integration suites in `crates/brew/tests` cover registration, replacement, prepared parameters, request negotiation, cancellation and file access in `table_function_registration.rs`, `custom_table_function.rs`, `custom_storage.rs`, `prepared.rs`, `lateral.rs` and `parquet.rs`. The logical planner also checks plan parsing and rewrites.
