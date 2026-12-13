@@ -222,7 +222,7 @@ fn directory_writer_retains_the_original_batch_allocation() -> Result<()> {
     let plan = Arc::new(WritePlan {
         path: String::new(),
         fields: fields(),
-        codec: &brew_formats::file::CSV,
+        codec: &CSV,
         format: CopyFormatOptions::Csv(CsvWriteOptions::default()),
         partitioned: Partitioned { per_thread: true, ..Default::default() },
         zone: SessionTimeZone::default(),
