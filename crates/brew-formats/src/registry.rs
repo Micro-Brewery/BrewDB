@@ -5,13 +5,13 @@ use brew_common::{Error, Field, LogicalType, Result, Stat, Value};
 use brew_functions::file_bind::FileBinding;
 use brew_functions::file_scan::{FileTableScanner, FileTableStorage};
 use brew_functions::table::NamedParameter;
-use brew_storage::datasource::{
-    LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, TableScanner,
-    TableStatistics,
-};
 use brew_storage::engine::TableStorage;
 use brew_storage::table_function::{
     TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
+};
+use brew_storage::table_scanner::{
+    LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, TableScanner,
+    TableStatistics,
 };
 use std::sync::Arc;
 
@@ -293,7 +293,7 @@ pub use self::{CsvTableScanner as CsvDataSource, ParquetTableScanner as ParquetD
 
 #[cfg(test)]
 mod tests {
-    use brew_storage::datasource::ScanStatus;
+    use brew_storage::table_scanner::ScanStatus;
     use brew_vector::Chunk;
     use std::collections::BTreeMap;
     use std::fs::File;
@@ -457,7 +457,7 @@ mod tests {
         let scanner = ParquetTableFunction.create_scan(&bound, &req)?;
         assert_eq!(
             ParquetTableFunction.filter_pushdown(&req.filters[0]),
-            brew_storage::datasource::FilterPushdown::Inexact
+            brew_storage::table_scanner::FilterPushdown::Inexact
         );
         let mut out = Chunk::empty(&[]);
         assert_eq!(scanner.init_local()?.next_chunk(&mut out)?, ScanStatus::Finished);

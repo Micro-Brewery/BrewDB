@@ -10,11 +10,11 @@ use std::sync::{Arc, RwLock};
 use brew::{Database, Field, LogicalType, Value};
 use brew_catalog::QualifiedName;
 use brew_common::{Error, Result};
-use brew_storage::datasource::{
+use brew_storage::engine::{TableStorage, TableWriter, TxnContext};
+use brew_storage::table_scanner::{
     DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
     SourceStatus, TableStatistics,
 };
-use brew_storage::engine::{TableStorage, TableWriter, TxnContext};
 use brew_vector::Chunk;
 
 #[derive(Debug)]

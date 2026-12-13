@@ -705,10 +705,10 @@ mod tests {
 
     #[test]
     fn rejected_table_function_drops_outside_registry_lock() {
-        use brew_storage::datasource::{ScanRequest, TableScanner};
         use brew_storage::table_function::{
             TableFunction, TableFunctionArgs, TableFunctionBindData,
         };
+        use brew_storage::table_scanner::{ScanRequest, TableScanner};
         use std::sync::Arc;
 
         #[derive(Debug)]
@@ -1072,8 +1072,8 @@ mod tests {
     fn catalog_snapshot_manager_exposes_memory_and_cask_table_storage() {
         use brew_catalog::{CatalogSnapshot, EntryKind, QualifiedName};
         use brew_common::Value;
-        use brew_storage::datasource::{ScanHints, ScanRequest, ScanStatus};
         use brew_storage::engine::{ExactAggregateOp, TxnContext, TxnId};
+        use brew_storage::table_scanner::{ScanHints, ScanRequest, ScanStatus};
         use brew_vector::Chunk;
 
         let path = std::env::temp_dir().join(format!(

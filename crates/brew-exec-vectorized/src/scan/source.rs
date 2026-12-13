@@ -35,7 +35,6 @@ use brew_pipeline::{Compaction, Gauge, narrow};
 use brew_pipeline::{Morsel, Progress};
 use brew_storage::Probe;
 use brew_storage::Rows;
-use brew_storage::datasource::{DataSource, LocalScanCursor, ScanHints, ScanRequest, SourceStatus};
 use brew_storage::engine::{TableStorage, TxnContext, TxnId};
 use brew_storage::format::{
     CsvFileReader, CsvFileSplit, CsvPartReader, FileCompression, Given, ParquetFileReader,
@@ -43,6 +42,9 @@ use brew_storage::format::{
 };
 use brew_storage::graph_model::{NO_PARENT, Rid, Rids};
 use brew_storage::persisted::{PersistedTable, RunProjectionScanner};
+use brew_storage::table_scanner::{
+    DataSource, LocalScanCursor, ScanHints, ScanRequest, SourceStatus,
+};
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
 

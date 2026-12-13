@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use brew_common::{
     Error, Field, LogicalType, Provenance, Result, SessionTimeZone, SqlState, Stat, Value,
 };
-use brew_storage::datasource::{
-    LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus,
-    TableScanner, TableStatistics,
-};
 use brew_storage::table_function::{
     TableFunction, TableFunctionArgs, TableFunctionBindContext, TableFunctionBindData,
+};
+use brew_storage::table_scanner::{
+    LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus,
+    TableScanner, TableStatistics,
 };
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Vector};
 

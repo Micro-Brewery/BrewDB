@@ -1,5 +1,5 @@
 //! Unified external format readers, writers, and interchange types (Parquet, CSV, JSON, Arrow)
-//! behind [`brew_storage::table_function::TableFunction`] and [`brew_storage::datasource::TableScanner`].
+//! behind [`brew_storage::table_function::TableFunction`] and [`brew_storage::table_scanner::TableScanner`].
 
 #![forbid(unsafe_code)]
 

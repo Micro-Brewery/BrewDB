@@ -16,9 +16,9 @@ pub(super) fn plan_table_function(
     op: &logical::TableFunction,
 ) -> Result<Arc<dyn PhysicalOperator>> {
     if let Some(bound) = plan.bound_table_function(op.index) {
-        let request = brew_storage::datasource::ScanRequest {
+        let request = brew_storage::table_scanner::ScanRequest {
             columns: (0..bound.bind_data.schema().len()).collect(),
-            ..brew_storage::datasource::ScanRequest::default()
+            ..brew_storage::table_scanner::ScanRequest::default()
         };
         let source = bound.function.create_scan(&bound.bind_data, &request)?;
         return Ok(Arc::new(TableScan::from_data_source(source, op.index)?));

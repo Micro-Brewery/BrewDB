@@ -7,14 +7,14 @@ use crate::{FILE_ROW_NUMBER, TableFunction};
 use brew_common::bounds::{Bound, Op, Test, Zones};
 use brew_common::metrics::Counters;
 use brew_common::{Error, Field, LogicalType, Result, Stat, Value};
-use brew_storage::datasource::{
-    LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus,
-    TableScanner, TableStatistics,
-};
 use brew_storage::engine::{TableStorage, TxnContext};
 use brew_storage::format::{
     CsvFileReader, CsvFileSplit, CsvPartReader, FileCompression, FormatInspector, Given,
     ParquetFileReader,
+};
+use brew_storage::table_scanner::{
+    LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus,
+    TableScanner, TableStatistics,
 };
 use brew_vector::{Chunk, Data, Selection, Vector};
 use std::any::Any;
