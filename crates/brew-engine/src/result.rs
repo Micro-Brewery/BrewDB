@@ -529,6 +529,15 @@ impl QueryResult {
         self.body.chunks.iter()
     }
 
+    /// Move uniquely held batches into a sink while retaining their memory charge
+    /// on this result until the sink finishes. Shared results remain readable.
+    pub(crate) fn take_unique_chunks(&mut self) -> Option<Vec<Chunk>> {
+        let body = Arc::get_mut(&mut self.body)?;
+        self.rows = 0;
+        body.starts.truncate(1);
+        Some(std::mem::take(&mut body.chunks))
+    }
+
     /// The batches, taken rather than borrowed.
     ///
     /// For a caller that is turning the result into something else, an Arrow record batch or a

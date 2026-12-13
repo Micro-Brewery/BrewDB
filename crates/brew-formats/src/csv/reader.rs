@@ -153,7 +153,7 @@ impl Reader {
         };
         reader.fill(0)?;
         reader.skip_lines()?;
-        let sample = reader.buffer.clone();
+        let sample = reader.buffer.as_slice();
         let given = &reader.given;
         let (quote, delimiter, comment, told) = if given.fixed {
             (
@@ -163,14 +163,14 @@ impl Reader {
                 given.header.or(Some(false)),
             )
         } else {
-            let quote = given.quote.or_else(|| dialect::quote(&sample));
+            let quote = given.quote.or_else(|| dialect::quote(sample));
             let comments = match given.comment {
                 Some(comment) => &[comment][..],
                 None => &dialect::COMMENTS[..],
             };
             let (delimiter, comment) = match given.delimiter {
                 Some(byte) => {
-                    let found = dialect::delimiter_with(&sample, quote, comments, byte);
+                    let found = dialect::delimiter_with(sample, quote, comments, byte);
                     (byte, found)
                 }
                 None => given
@@ -178,27 +178,21 @@ impl Reader {
                     .as_ref()
                     .map(Vec::len)
                     .or(given.width)
-                    .and_then(|width| dialect::delimiter_of_width(&sample, quote, comments, width))
-                    .unwrap_or_else(|| dialect::delimiter(&sample, quote, comments)),
+                    .and_then(|width| dialect::delimiter_of_width(sample, quote, comments, width))
+                    .unwrap_or_else(|| dialect::delimiter(sample, quote, comments)),
             };
             (quote, delimiter, comment, given.header)
         };
         let escape = given.escape.or(quote);
-        reader.line_ending = given.new_line.unwrap_or_else(|| dialect::line_ending(&sample));
+        reader.line_ending = given.new_line.unwrap_or_else(|| dialect::line_ending(sample));
         reader.dialect = Dialect { delimiter, quote, escape, header: false, comment };
         // The punctuation comes from the first block, as the pin's comes from its first chunk, and
         // only the rows go on to more of the file when the sample asks for more than a block held.
         // A block that came back short was the end of the file, which is nearly every file, so
         // those are not read again to find that out, and its last line is a row whether or not a
         // newline ends it.
-        let mut more = reader.buffer.len() >= reader.block;
-        let mut rows = reader.sample_rows(&sample, !more)?;
         let empty = sample.is_empty();
-        drop(sample);
-        while more && rows.len() <= reader.given.sample() {
-            more = reader.grow()?;
-            rows = reader.sample_rows(&reader.buffer, !more)?;
-        }
+        let mut rows = reader.sample_rows()?;
         // A read that ignores errors is as wide as most of its rows rather than its widest, since
         // the rest are the ones it is going to leave out. Measured on `v2.0.0-dev84237`, where a
         // file of rows of two fields with one of one and one of three reads as two columns with
@@ -1131,25 +1125,29 @@ impl Reader {
 
     /// The records the sniffer gets to look at, which is the sample or the file, whichever is
     /// shorter.
-    fn sample_rows(&self, sample: &[u8], eof: bool) -> Result<Vec<Vec<Option<String>>>> {
+    fn sample_rows(&mut self) -> Result<Vec<Vec<Option<String>>>> {
+        let mut more = self.buffer.len() >= self.block;
         let mut rows = Vec::new();
         let mut fields = Vec::new();
         let mut quoted = Vec::new();
         let mut at = 0;
         while rows.len() <= self.given.sample() {
-            // Unless the block is the end of the file, a record the block cut in half is simply not
-            // part of the sample.
-            let dialect = self.dialect;
+            // grow() preserves the prefix. Resume at the unfinished record, including
+            // a quote or CRLF that crosses the boundary, without re-parsing prior rows.
             let Some(next) = crate::csv::scan::record_quoted(
-                sample,
+                &self.buffer,
                 at,
-                dialect,
-                eof,
+                self.dialect,
+                !more,
                 &mut fields,
                 &mut quoted,
             )?
             else {
-                break;
+                if !more {
+                    break;
+                }
+                more = self.grow()?;
+                continue;
             };
             at = next;
             rows.push(
@@ -1906,6 +1904,24 @@ mod tests {
         drop(file);
         let file = filesystem.open(path, OpenMode::Read).expect("opens");
         Reader::open_sized(file, "/t.csv", Given { null_padding: true, ..Given::default() }, block)
+    }
+
+    #[test]
+    fn growing_the_sample_keeps_complete_records_and_retries_only_the_tail() -> Result<()> {
+        let mut text = String::from("id,name\r\n");
+        for i in 0..150 {
+            text.push_str(&format!("{i},\"line {i}\r\ncontinued\"\r\n"));
+        }
+        text.push_str("150,last");
+        let bytes = text.as_bytes();
+        let whole = open_sized(bytes, bytes.len() + 1)?;
+        assert_eq!(whole.sampled(), 151);
+        for block in [129, 257, 500, 1024] {
+            let partial = open_sized(bytes, block)?;
+            assert_eq!(partial.fields(), whole.fields());
+            assert_eq!(partial.sampled(), whole.sampled());
+        }
+        Ok(())
     }
 
     /// The chunk at a time reader and the record at a time one, over generated files, read with

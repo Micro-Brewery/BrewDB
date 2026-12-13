@@ -8,6 +8,7 @@ mod partition;
 mod sink;
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use brew_common::{Cancel, Error, Field, Result, SessionTimeZone, random::Generator};
@@ -111,6 +112,28 @@ struct FileTableWriter {
 }
 
 impl FileTableWriter {
+    fn push(&mut self, chunk: Cow<'_, Chunk>) -> Result<u64> {
+        // An EXPORT_STATE expression can deliver its underlying layout vector.
+        if chunk.width() != self.plan.fields.len()
+            || chunk
+                .columns()
+                .iter()
+                .zip(&self.plan.fields)
+                .any(|(column, field)| column.logical_type().storage() != field.ty.storage())
+        {
+            return Err(Error::internal("COPY input does not match the bound output schema"));
+        }
+        let rows = chunk.len() as u64;
+        if !chunk.is_empty() {
+            if self.plan.partitioned.directory() {
+                self.chunks.push(chunk.into_owned());
+            } else {
+                self.single()?.write_chunk(&chunk)?;
+            }
+        }
+        Ok(rows)
+    }
+
     fn single(&mut self) -> Result<&mut Sink> {
         Ok(match self.sink {
             Some(ref mut sink) => sink,
@@ -144,24 +167,11 @@ impl FileTableWriter {
 
 impl TableWriter for FileTableWriter {
     fn append(&mut self, chunk: &Chunk) -> Result<u64> {
-        // An EXPORT_STATE expression can deliver its underlying layout vector.
-        if chunk.width() != self.plan.fields.len()
-            || chunk
-                .columns()
-                .iter()
-                .zip(&self.plan.fields)
-                .any(|(column, field)| column.logical_type().storage() != field.ty.storage())
-        {
-            return Err(Error::internal("COPY input does not match the bound output schema"));
-        }
-        if !chunk.is_empty() {
-            if self.plan.partitioned.directory() {
-                self.chunks.push(chunk.clone());
-            } else {
-                self.single()?.write_chunk(chunk)?;
-            }
-        }
-        Ok(chunk.len() as u64)
+        self.push(Cow::Borrowed(chunk))
+    }
+
+    fn append_owned(&mut self, chunk: Chunk) -> Result<u64> {
+        self.push(Cow::Owned(chunk))
     }
 
     fn delete_rows(&mut self, _row_ids: &[u64]) -> Result<u64> {
