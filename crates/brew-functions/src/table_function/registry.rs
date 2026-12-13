@@ -179,6 +179,10 @@ pub struct TableFunctionRegistry {
 }
 
 impl TableFunctionRegistry {
+    pub(crate) fn from_snapshot(snapshot: TableFunctionView) -> Self {
+        Self { state: RwLock::new(snapshot) }
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()

@@ -102,13 +102,15 @@ pub(crate) fn ensure(
     binary_as_string: bool,
     config: Config,
     pages: &dyn brew_storage::persisted::PersistedPageCache,
+    owner: &crate::database::Shared,
 ) -> Result<Option<(FileStamp, std::sync::Arc<dyn brew_storage::persisted::ColumnarSnapshot>)>> {
     let Some(directory) = directory() else { return Ok(None) };
     let Some(stamp) = FileStamp::of(Path::new(path)) else { return Ok(None) };
     let name = key(path, binary_as_string, stamp)?;
     let mirror = directory.join(format!("{name:032x}.brew"));
     if !mirror.exists() {
-        build(path, binary_as_string, config, &directory, &mirror)?;
+        let tables = owner.function_snapshot().tables;
+        build(path, binary_as_string, config, &directory, &mirror, tables)?;
         // A file written while it was being loaded may have been read half before and half after,
         // and the mirror is named for the before. Nobody would ask for it by that name again, since
         // the stamp moved, so it is removed rather than left to be found.
@@ -136,6 +138,7 @@ fn build(
     config: Config,
     directory: &Path,
     mirror: &Path,
+    tables: brew_functions::table_function::TableFunctionView,
 ) -> Result<()> {
     std::fs::create_dir_all(directory).map_err(|error| {
         Error::io(format!("could not make the mirror directory {}: {error}", directory.display()))
@@ -146,8 +149,12 @@ fn build(
         let spelled = temporary
             .to_str()
             .ok_or_else(|| Error::io("the mirror directory's name is not UTF-8".to_string()))?;
-        let database =
-            Database::open_with(spelled, config.with_parquet_mirror(false).with_read_only(false))?;
+        // The private loader must resolve the same reader as the calling database.
+        let database = Database::open_with_functions(
+            spelled,
+            config.with_parquet_mirror(false).with_read_only(false),
+            brew_functions::registry::FunctionSet::with_table_snapshot(tables)?,
+        )?;
         let quoted = path.replace('\'', "''");
         database.execute(&format!(
             "CREATE TABLE {TABLE} AS SELECT * FROM read_parquet('{quoted}', \

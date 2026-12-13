@@ -476,6 +476,7 @@ impl Shared {
                 *binary_as_string,
                 config,
                 self.instance.pages.as_ref(),
+                self,
             )
             .and_then(|found| {
                 let Some((stamp, reader)) = found else { return Ok(false) };
