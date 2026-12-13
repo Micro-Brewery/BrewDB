@@ -22,6 +22,15 @@ dependencies = [
  "brew-functions",
  "brew-storage",
  "brew-storage-cask",
+ "brew-storage-file",
+ "brew-vector",
+]
+
+[[package]]
+name = "brew-arrow"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
  "brew-vector",
 ]
 
@@ -40,12 +49,12 @@ version = "0.10.16"
 name = "brew-engine"
 version = "0.10.16"
 dependencies = [
+ "brew-arrow",
  "brew-catalog",
  "brew-common",
  "brew-exec-compiled",
  "brew-exec-vectorized",
  "brew-expr",
- "brew-formats",
  "brew-functions",
  "brew-io",
  "brew-logical-planner",
@@ -100,6 +109,7 @@ dependencies = [
 name = "brew-formats"
 version = "0.10.16"
 dependencies = [
+ "brew-arrow",
  "brew-common",
  "brew-functions",
  "brew-io",
@@ -218,6 +228,17 @@ version = "0.10.16"
 dependencies = [
  "brew-common",
  "brew-io",
+ "brew-storage",
+ "brew-vector",
+]
+
+[[package]]
+name = "brew-storage-file"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
+ "brew-formats",
+ "brew-functions",
  "brew-storage",
  "brew-vector",
 ]
