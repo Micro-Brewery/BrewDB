@@ -8,11 +8,11 @@ use brew_functions::table::NamedParameter;
 use brew_functions::table_function::{
     TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
 };
-use brew_storage::datasource::{
+use brew_storage::engine::TableStorage;
+use brew_storage::table_scanner::{
     LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, TableScanner,
     TableStatistics,
 };
-use brew_storage::engine::TableStorage;
 use std::sync::Arc;
 
 fn bind_reader(
@@ -293,7 +293,7 @@ pub use self::{CsvTableScanner as CsvDataSource, ParquetTableScanner as ParquetD
 
 #[cfg(test)]
 mod tests {
-    use brew_storage::datasource::ScanStatus;
+    use brew_storage::table_scanner::ScanStatus;
     use brew_vector::Chunk;
     use std::collections::BTreeMap;
     use std::fs::File;
@@ -356,6 +356,66 @@ mod tests {
     }
 
     #[test]
+    fn parquet_projection_distinguishes_same_named_physical_columns() -> Result<()> {
+        let path = temp_path("duplicate.parquet");
+        let schema = vec![Field::new("x", LogicalType::BigInt); 2];
+        let chunk = Chunk::new(vec![
+            Vector::from_values(LogicalType::BigInt, &[Value::BigInt(10)])?,
+            Vector::from_values(LogicalType::BigInt, &[Value::BigInt(20)])?,
+        ])?;
+        let file = File::create(&path).map_err(|e| Error::io(e.to_string()))?;
+        let mut writer = ParquetWriter::new(file, &schema, Codec::Snappy, "brewdb")?;
+        writer.write_group(&[chunk])?;
+        writer.finish()?;
+
+        let paths = vec![path.to_string_lossy().into_owned()];
+        for columns in [vec![0], vec![1], vec![0, 1], vec![1, 0], vec![1, 1]] {
+            let request = ScanRequest { columns, ..Default::default() };
+            let scanner = ParquetTableScanner::open(&paths, &schema, &request)?;
+            let mut out = Chunk::empty(&[]);
+            assert_eq!(scanner.init_local()?.next_chunk(&mut out)?, ScanStatus::HaveMore);
+            for (at, &id) in request.columns.iter().enumerate() {
+                assert_eq!(out.value_at(0, at), Value::BigInt([10, 20][id]));
+            }
+        }
+
+        let files = FileTableStorage::bind(
+            &DefaultFormatInspector,
+            brew_functions::TableFunction::ReadParquet,
+            paths,
+            schema,
+            &[("union_by_name", Value::Boolean(true))],
+        )?;
+        let error = files.scan(&ScanRequest::default(), None).unwrap_err();
+        assert!(error.message().contains("ambiguous"));
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_later_file_yields_one_terminal_error_partition() -> Result<()> {
+        let good = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/parquet/mixed.parquet");
+        let missing = temp_path("missing.parquet").to_string_lossy().into_owned();
+        let files = FileTableStorage::bind(
+            &DefaultFormatInspector,
+            brew_functions::TableFunction::ReadParquet,
+            vec![good.into(), missing.clone(), good.into()],
+            vec![],
+            &[],
+        )?;
+        let scanner = files.scan(&ScanRequest { count_only: true, ..Default::default() }, None)?;
+        let (first, _) = scanner.partition().unwrap();
+        let (error, _) =
+            std::iter::from_fn(|| scanner.partition()).find(|&(_, count)| count == 0).unwrap();
+        assert_eq!(scanner.partition(), None);
+        let mut out = Chunk::empty(&[]);
+        assert_eq!(scanner.read_partition(first, &mut out)?, ScanStatus::HaveMore);
+        assert!(scanner.read_partition(error, &mut out).unwrap_err().message().contains(&missing));
+        assert_eq!(scanner.partition(), None);
+        Ok(())
+    }
+
+    #[test]
     fn parquet_table_function_round_trip() -> Result<()> {
         let path = temp_path("roundtrip.parquet");
 
@@ -397,7 +457,7 @@ mod tests {
         let scanner = ParquetTableFunction.create_scan(&bound, &req)?;
         assert_eq!(
             ParquetTableFunction.filter_pushdown(&req.filters[0]),
-            brew_storage::datasource::FilterPushdown::Inexact
+            brew_storage::table_scanner::FilterPushdown::Inexact
         );
         let mut out = Chunk::empty(&[]);
         assert_eq!(scanner.init_local()?.next_chunk(&mut out)?, ScanStatus::Finished);

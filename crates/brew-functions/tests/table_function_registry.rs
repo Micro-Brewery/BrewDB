@@ -7,10 +7,10 @@ use brew_functions::table_function::{TableFunctionArgs, TableFunctionRegistry};
 use brew_functions::{
     builtin_function_view, builtin_table_function_view, register_builtin_table_functions,
 };
-use brew_storage::datasource::{ScanHints, ScanRequest, ScanStatus};
+use brew_storage::table_scanner::{ScanHints, ScanRequest, ScanStatus};
 use brew_vector::Chunk;
 
-fn collect_all(source: &dyn brew_storage::datasource::TableScanner) -> Result<Vec<Vec<Value>>> {
+fn collect_all(source: &dyn brew_storage::table_scanner::TableScanner) -> Result<Vec<Vec<Value>>> {
     source.prepare(&ScanHints::default())?;
     let mut cursor = source.init_local()?;
     let mut out = Chunk::empty(&[]);

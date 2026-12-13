@@ -31,10 +31,12 @@ use brew_pipeline::{Compaction, Gauge, narrow};
 use brew_pipeline::{Morsel, Progress};
 use brew_storage::Probe;
 use brew_storage::Rows;
-use brew_storage::datasource::{LocalScanCursor, ScanHints, ScanRequest, ScanStatus, TableScanner};
 use brew_storage::engine::{TableStorage, TxnContext, TxnId};
 use brew_storage::graph_model::{NO_PARENT, Rid, Rids};
 use brew_storage::persisted::{PersistedTable, RunProjectionScanner};
+use brew_storage::table_scanner::{
+    LocalScanCursor, ScanHints, ScanRequest, ScanStatus, TableScanner,
+};
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
 
@@ -3681,19 +3683,19 @@ impl<'a> ScannerCursor<'a> {
     ) -> Result<Self> {
         let Filters { pruning, pushed: pushdown, sideways, also, .. } = filters;
         let has_row_number = columns.iter().any(Option::is_none);
-        let projected: Vec<usize> = columns.iter().flatten().copied().collect();
         let mut request = negotiated.cloned().unwrap_or_default();
         if plan.catalog_request(index).is_some() || negotiated.is_none() {
             // Reconfirm advisory requests against this execution's table. The
             // projection may include a synthetic row number or a late fetch.
-            request.columns.clone_from(&projected);
-            request.count_only = projected.is_empty();
+            request.columns.clear();
+            request.columns.extend(columns.iter().flatten().copied());
+            request.count_only = request.columns.is_empty();
             request.preserve_order = has_row_number;
             request.filters.retain(|test| {
                 !has_row_number
-                    && projected.contains(&test.column)
+                    && request.columns.contains(&test.column)
                     && table.filter_pushdown(test)
-                        != brew_storage::datasource::FilterPushdown::Unsupported
+                        != brew_storage::table_scanner::FilterPushdown::Unsupported
             });
             if !table.capabilities().limit_pushdown {
                 request.limit = None;
@@ -3705,7 +3707,7 @@ impl<'a> ScannerCursor<'a> {
                         let column = columns.get(*at).copied().flatten()?;
                         let test = Test { column, op: *op, value: value.clone() };
                         (table.filter_pushdown(&test)
-                            != brew_storage::datasource::FilterPushdown::Unsupported)
+                            != brew_storage::table_scanner::FilterPushdown::Unsupported)
                             .then_some(test)
                     })
                     .collect();
@@ -3718,53 +3720,29 @@ impl<'a> ScannerCursor<'a> {
         let txn = TxnContext::read_only(TxnId(0), 0);
         let source = table.create_scanner(&txn, &request)?;
 
-        let ds_schema = source.schema();
-        let table_schema = table.schema();
-        let matches_projected = !projected.is_empty()
-            && ds_schema.len() == projected.len()
-            && projected.iter().enumerate().all(|(k, &table_col)| {
-                table_schema
-                    .get(table_col)
-                    .is_some_and(|field| ds_schema[k].name.eq_ignore_ascii_case(&field.name))
-            });
-        let mut next_projected = 0usize;
-        let mut output_map = Vec::with_capacity(columns.len());
-        for &column in &columns {
-            match column {
-                None => output_map.push(None),
-                Some(table_col) => {
-                    if matches_projected {
-                        output_map.push(Some(next_projected));
-                        next_projected += 1;
-                    } else {
-                        let field_name = table_schema
-                            .get(table_col)
-                            .map(|field| field.name.as_str())
-                            .unwrap_or("");
-                        let pos = ds_schema
-                            .iter()
-                            .position(|field| field.name.eq_ignore_ascii_case(field_name))
-                            .or_else(|| (table_col < ds_schema.len()).then_some(table_col))
-                            .ok_or_else(|| {
-                                Error::catalog(format!(
-                                    "TableScanner \"{}\" does not expose column \"{}\"",
-                                    source.name(),
-                                    field_name
-                                ))
-                            })?;
-                        output_map.push(Some(pos));
-                    }
-                }
-            }
-        }
-        let direct_projection = !has_row_number
-            && !output_map.is_empty()
-            && output_map.len() == ds_schema.len()
-            && output_map.iter().enumerate().all(|(i, &mapped)| mapped == Some(i));
-
         let pushed = pushdown
             .map(|pushdown| Pushed::new(plan, schema, &columns, pushdown, seams, session))
             .transpose()?;
+
+        // A projected scanner emits columns in request order. A full scan keeps
+        // the original positions, even when two fields share a name. Synthetic
+        // row numbers never consume a position in the scanner's output.
+        let width = source.schema().len();
+        let mut output_map = columns;
+        if !request.columns.is_empty() && width == request.columns.len() {
+            for (position, column) in output_map.iter_mut().flatten().enumerate() {
+                *column = position;
+            }
+        } else if width != table.schema().len() && output_map.iter().any(Option::is_some) {
+            return Err(Error::catalog(format!(
+                "TableScanner \"{}\" returned {width} columns without a matching projection",
+                source.name()
+            )));
+        }
+        let direct_projection = !has_row_number
+            && !output_map.is_empty()
+            && output_map.len() == width
+            && output_map.iter().enumerate().all(|(i, &mapped)| mapped == Some(i));
 
         Ok(Self {
             source,
@@ -4871,7 +4849,7 @@ mod tests {
         )
         .unwrap();
         let request =
-            brew_storage::datasource::ScanRequest { columns: vec![0, 1], ..Default::default() };
+            brew_storage::table_scanner::ScanRequest { columns: vec![0, 1], ..Default::default() };
         FileScanCursor::physical(&storage, &request, call.index, tests, None, None)
             .expect("the fixture is there")
     }

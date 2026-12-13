@@ -103,7 +103,7 @@ fn textual_file_source(
         .map(|(&name, &expr)| Ok((plan.string(name), constant(expr)?)))
         .collect::<Result<Vec<_>>>()?;
     let fields = plan.field_list(op.columns).to_vec();
-    let request = brew_storage::datasource::ScanRequest {
+    let request = brew_storage::table_scanner::ScanRequest {
         columns: (0..fields.len()).collect(),
         count_only: fields.is_empty(),
         ..Default::default()

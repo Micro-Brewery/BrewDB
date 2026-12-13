@@ -272,8 +272,8 @@ impl TableFunctionRegistry {
 mod tests {
     use super::*;
     use brew_common::{Field, LogicalType, Session};
-    use brew_storage::datasource::{ScanRequest, TableScanner};
     use brew_storage::engine::{TableStorage, TxnContext};
+    use brew_storage::table_scanner::{ScanRequest, TableScanner};
 
     use crate::table_function::{
         TableFunctionArgs, TableFunctionBindContext, TableFunctionBindData, TableFunctionStorage,

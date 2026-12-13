@@ -12,7 +12,7 @@ use crate::table_function::{
 use brew_common::{
     Error, Field, LogicalType, Provenance, Result, SessionTimeZone, SqlState, Stat, Value,
 };
-use brew_storage::datasource::{
+use brew_storage::table_scanner::{
     LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus,
     TableScanner, TableStatistics,
 };

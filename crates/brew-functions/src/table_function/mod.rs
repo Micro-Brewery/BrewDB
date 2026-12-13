@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use brew_common::{Error, Field, Result, Value};
 
-use brew_storage::datasource::{ScanCapabilities, ScanRequest, TableScanner, TableStatistics};
 use brew_storage::engine::{TableStorage, TxnContext};
+use brew_storage::table_scanner::{ScanCapabilities, ScanRequest, TableScanner, TableStatistics};
 
 /// Evaluated positional and named arguments supplied to [`TableFunction::bind`].
 #[derive(Debug, Clone, Default)]
@@ -128,11 +128,11 @@ pub trait TableFunction: Debug + Send + Sync {
     fn filter_pushdown(
         &self,
         _test: &brew_common::bounds::Test,
-    ) -> brew_storage::datasource::FilterPushdown {
+    ) -> brew_storage::table_scanner::FilterPushdown {
         if self.supports_filter_pushdown() {
-            brew_storage::datasource::FilterPushdown::Inexact
+            brew_storage::table_scanner::FilterPushdown::Inexact
         } else {
-            brew_storage::datasource::FilterPushdown::Unsupported
+            brew_storage::table_scanner::FilterPushdown::Unsupported
         }
     }
 
@@ -284,7 +284,7 @@ impl TableStorage for TableFunctionStorage {
     fn filter_pushdown(
         &self,
         test: &brew_common::bounds::Test,
-    ) -> brew_storage::datasource::FilterPushdown {
+    ) -> brew_storage::table_scanner::FilterPushdown {
         self.function.filter_pushdown(test)
     }
 

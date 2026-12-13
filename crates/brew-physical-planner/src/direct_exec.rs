@@ -1842,12 +1842,14 @@ mod tests {
     use brew_common::sequence::{Counter, Options as SeqOptions};
     use brew_common::{Clustering, Error, IdentifierCompare};
     use brew_logical_planner::direct::{Found, Resolved};
-    use brew_storage::datasource::{ScanCapabilities, ScanRequest, TableScanner, TableStatistics};
     use brew_storage::engine::{TableWriter, TxnContext};
     use brew_storage::key_set::{KeySpec, Seen};
     use brew_storage::memory::MemoryTable;
     use brew_storage::persisted::{Constraints, PersistedTable, StoredPart};
     use brew_storage::rows::Rows;
+    use brew_storage::table_scanner::{
+        ScanCapabilities, ScanRequest, TableScanner, TableStatistics,
+    };
 
     use super::*;
 
@@ -2012,7 +2014,7 @@ mod tests {
         fn column_statistics(
             &self,
             _column: &str,
-        ) -> Option<brew_storage::datasource::ColumnStatistics> {
+        ) -> Option<brew_storage::table_scanner::ColumnStatistics> {
             None
         }
     }

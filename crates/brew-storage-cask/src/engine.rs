@@ -12,10 +12,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use brew_common::bounds::{Bound, Frequencies, Zones};
 use brew_common::{Clustering, ColumnFacts, Error, Field, Provenance, Result, Stat, Value};
 use brew_io::vfs::Location;
-use brew_storage::datasource::{
-    ColumnStatistics, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
-    ScanStatus, TableScanner, TableStatistics,
-};
 use brew_storage::engine::{
     AttachedStorage, ExactAggregate, ExactAggregateOp, RowLookup, StorageEngine, StorageOptions,
     TableStorage, TableWriter, TxnContext,
@@ -23,6 +19,10 @@ use brew_storage::engine::{
 use brew_storage::persisted::{
     Constraints, FrequencyCodes, FrequencyOccurrences, FrequencyPrefix, GoneRows, PersistedTable,
     StoredPart,
+};
+use brew_storage::table_scanner::{
+    ColumnStatistics, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
+    ScanStatus, TableScanner, TableStatistics,
 };
 use brew_storage::{Probe, Range};
 use brew_vector::encoding::sequence::Sequence;

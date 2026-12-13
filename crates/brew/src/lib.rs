@@ -144,7 +144,7 @@ pub mod functions {
         TableFunctionBindData, TableFunctionRegistry, TableFunctionSignature, TableFunctionTypes,
         TableFunctionView,
     };
-    pub use brew_storage::datasource::{
+    pub use brew_storage::table_scanner::{
         DataSource, FilterPushdown, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints,
         ScanRequest, ScanStatus, SourceStatus, TableScanner, TableStatistics,
     };

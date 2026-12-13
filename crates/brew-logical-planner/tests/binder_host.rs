@@ -21,7 +21,7 @@ use brew_parser::statement::{
     StatementProperties,
 };
 use brew_parser::{ParsedExpression, ast::ExprRef as AstExprRef};
-use brew_storage::datasource::{
+use brew_storage::table_scanner::{
     LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus, TableScanner,
 };
 use brew_vector::Chunk;

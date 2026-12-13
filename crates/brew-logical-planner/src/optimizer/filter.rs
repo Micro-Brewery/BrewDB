@@ -218,7 +218,7 @@ fn unique_scans(plan: &Plan) -> std::collections::HashSet<u32> {
 /// above the scan unless the source guarantees exact comparison and null semantics.
 fn negotiate_scans(plan: &mut Plan) {
     use brew_common::bounds::Test;
-    use brew_storage::datasource::FilterPushdown;
+    use brew_storage::table_scanner::FilterPushdown;
 
     if !plan.has_bound_scans() {
         return;
