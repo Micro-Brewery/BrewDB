@@ -68,7 +68,7 @@ fn range_and_generate_series_execute_through_table_function_contract() -> Result
         Some(4)
     );
 
-    let source = range_fn.create_scan(&bound, &ScanRequest::default())?;
+    let source = range_fn.create_scanner(&bound, &ScanRequest::default())?;
     assert_eq!(
         collect_all(source.as_ref())?,
         vec![
@@ -79,8 +79,8 @@ fn range_and_generate_series_execute_through_table_function_contract() -> Result
         ]
     );
 
-    let limited =
-        range_fn.create_scan(&bound, &ScanRequest { limit: Some(2), ..ScanRequest::default() })?;
+    let limited = range_fn
+        .create_scanner(&bound, &ScanRequest { limit: Some(2), ..ScanRequest::default() })?;
     assert_eq!(
         collect_all(limited.as_ref())?,
         vec![vec![Value::BigInt(2)], vec![Value::BigInt(4)]]
@@ -97,7 +97,7 @@ fn range_and_generate_series_execute_through_table_function_contract() -> Result
         bound.statistics().and_then(|s| s.row_count()).and_then(|s| s.value().copied()),
         Some(4)
     );
-    let source = series_fn.create_scan(&bound, &ScanRequest::default())?;
+    let source = series_fn.create_scanner(&bound, &ScanRequest::default())?;
     assert_eq!(
         collect_all(source.as_ref())?,
         vec![
@@ -128,12 +128,12 @@ fn metadata_table_functions_stream_typed_chunks_with_projection_and_limit() -> R
         assert!(total > 10, "{name} should expose non-trivial metadata rows");
 
         let req = ScanRequest { columns: vec![0], limit: Some(5), ..ScanRequest::default() };
-        let source = tf.create_scan(&bound, &req)?;
+        let source = tf.create_scanner(&bound, &req)?;
         assert_eq!(source.schema().len(), 1);
         let rows = collect_all(source.as_ref())?;
         assert_eq!(rows.len(), 5, "{name} limit pushdown");
         let count_only = ScanRequest { count_only: true, limit: Some(5), ..Default::default() };
-        let counts = tf.create_scan(&bound, &count_only)?;
+        let counts = tf.create_scanner(&bound, &count_only)?;
         assert!(counts.schema().is_empty());
         assert_eq!(collect_all(counts.as_ref())?, vec![Vec::<Value>::new(); 5], "{name}");
     }
@@ -153,14 +153,14 @@ fn series_reject_zero_step_and_count_without_materializing_values() -> Result<()
         args.positional[0] = Value::Null;
         let bound = function.bind(&args)?;
         assert!(
-            collect_all(function.create_scan(&bound, &ScanRequest::default())?.as_ref())?
+            collect_all(function.create_scanner(&bound, &ScanRequest::default())?.as_ref())?
                 .is_empty()
         );
 
         args.positional = vec![Value::BigInt(i64::MIN), Value::BigInt(i64::MAX)];
         let bound = function.bind(&args)?;
         let request = ScanRequest { count_only: true, limit: Some(3), ..Default::default() };
-        let scanner = function.create_scan(&bound, &request)?;
+        let scanner = function.create_scanner(&bound, &request)?;
         assert!(scanner.schema().is_empty());
         assert_eq!(collect_all(scanner.as_ref())?, vec![Vec::<Value>::new(); 3]);
     }
@@ -180,7 +180,7 @@ fn series_preserve_positions_past_signed_distances() -> Result<()> {
         named: BTreeMap::new(),
     };
     let bound = function.bind(&args)?;
-    let scanner = function.create_scan(&bound, &ScanRequest::default())?;
+    let scanner = function.create_scanner(&bound, &ScanRequest::default())?;
     let rows = collect_all(scanner.as_ref())?;
     assert_eq!(rows.len(), 16384);
     assert_eq!(rows[8192], [Value::BigInt(0)]);
@@ -209,10 +209,10 @@ fn registered_calendar_series_respects_the_binding_session() -> Result<()> {
     let local = function.bind_with_context(&args, TableFunctionBindContext::new(&session))?;
     assert_eq!(local.schema()[0].ty, LogicalType::TimestampTz);
     let request = ScanRequest::default();
-    let local_rows = collect_all(function.create_scan(&local, &request)?.as_ref())?;
+    let local_rows = collect_all(function.create_scanner(&local, &request)?.as_ref())?;
     assert_eq!(local_rows, [0, 23, 47].map(|h| vec![Value::TimestampTz(start + h * hour)]));
     let utc = function.bind(&args)?;
-    let utc_rows = collect_all(function.create_scan(&utc, &request)?.as_ref())?;
+    let utc_rows = collect_all(function.create_scanner(&utc, &request)?.as_ref())?;
     assert_eq!(utc_rows, [0, 24].map(|h| vec![Value::TimestampTz(start + h * hour)]));
     Ok(())
 }

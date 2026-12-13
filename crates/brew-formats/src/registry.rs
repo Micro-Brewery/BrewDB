@@ -185,7 +185,7 @@ impl TableFunction for ParquetTableFunction {
         )?)))
     }
 
-    fn create_scan(
+    fn create_scanner(
         &self,
         bind_data: &Arc<dyn TableFunctionBindData>,
         request: &ScanRequest,
@@ -222,7 +222,7 @@ impl TableFunction for CsvTableFunction {
         Ok(Arc::new(CsvBindData(bind_reader(brew_functions::TableFunction::ReadCsv, args)?)))
     }
 
-    fn create_scan(
+    fn create_scanner(
         &self,
         bind_data: &Arc<dyn TableFunctionBindData>,
         request: &ScanRequest,
@@ -258,7 +258,7 @@ impl TableFunction for JsonTableFunction {
         Ok(Arc::new(JsonBindData(bind_reader(self.0, args)?)))
     }
 
-    fn create_scan(
+    fn create_scanner(
         &self,
         bind_data: &Arc<dyn TableFunctionBindData>,
         request: &ScanRequest,
@@ -288,8 +288,6 @@ pub fn register_builtins(table_functions: &TableFunctionRegistry) -> Result<()> 
     }
     Ok(())
 }
-
-pub use self::{CsvTableScanner as CsvDataSource, ParquetTableScanner as ParquetDataSource};
 
 #[cfg(test)]
 mod tests {
@@ -342,7 +340,7 @@ mod tests {
         assert!(bound.storage().unwrap().as_any().is::<FileTableStorage>());
         for _ in 0..2 {
             let request = ScanRequest { columns: vec![1], ..Default::default() };
-            let scanner = reader.create_scan(&bound, &request)?;
+            let scanner = reader.create_scanner(&bound, &request)?;
             assert_eq!(scanner.schema()[0].name, "v");
             let mut cursor = scanner.init_local()?;
             let mut chunk = Chunk::empty(&[]);
@@ -454,7 +452,7 @@ mod tests {
             filters: vec![Test { column: 0, op: Op::Greater, value: Bound::Int(1000) }],
             ..Default::default()
         };
-        let scanner = ParquetTableFunction.create_scan(&bound, &req)?;
+        let scanner = ParquetTableFunction.create_scanner(&bound, &req)?;
         assert_eq!(
             ParquetTableFunction.filter_pushdown(&req.filters[0]),
             brew_storage::table_scanner::FilterPushdown::Inexact
@@ -462,13 +460,13 @@ mod tests {
         let mut out = Chunk::empty(&[]);
         assert_eq!(scanner.init_local()?.next_chunk(&mut out)?, ScanStatus::Finished);
         let req = ScanRequest { count_only: true, ..Default::default() };
-        let scanner = ParquetTableFunction.create_scan(&bound, &req)?;
+        let scanner = ParquetTableFunction.create_scanner(&bound, &req)?;
         assert!(scanner.schema().is_empty());
         assert_eq!(scanner.init_local()?.next_chunk(&mut out)?, ScanStatus::HaveMore);
         assert_eq!(out.len(), 3);
 
         let req = ScanRequest { columns: vec![1, 0], limit: Some(2), ..ScanRequest::default() };
-        let source = ParquetTableFunction.create_scan(&bound, &req)?;
+        let source = ParquetTableFunction.create_scanner(&bound, &req)?;
         assert_eq!(source.schema()[0].name, "name");
         assert_eq!(source.schema()[1].name, "id");
 
@@ -512,7 +510,7 @@ mod tests {
         assert_eq!(bound.schema().len(), 2);
 
         let req = ScanRequest { columns: vec![1], ..ScanRequest::default() };
-        let source = CsvTableFunction.create_scan(&bound, &req)?;
+        let source = CsvTableFunction.create_scanner(&bound, &req)?;
         source.prepare(&ScanHints::default())?;
         let mut cursor = source.init_local()?;
         let mut out = Chunk::empty(&[]);

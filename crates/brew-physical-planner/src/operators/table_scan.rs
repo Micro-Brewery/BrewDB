@@ -123,20 +123,6 @@ impl TableScan {
         }
     }
 
-    /// Compatibility spelling for callers that supply an already open scanner.
-    ///
-    /// # Errors
-    /// Returns an error if the scanner schema is invalid.
-    pub fn from_data_source(source: Arc<dyn TableScanner>, table_index: u32) -> Result<Self> {
-        Self::from_scanner(source, table_index)
-    }
-
-    /// Compatibility spelling for the standalone scanner accessor.
-    #[must_use]
-    pub fn data_source(&self) -> Option<&Arc<dyn TableScanner>> {
-        self.scanner()
-    }
-
     /// Initialize source state from this scan's resolved read cursor.
     #[must_use]
     pub fn prepare_source_state<'a>(

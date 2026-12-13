@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use brew::functions::{ReplacementScan, TableFunction, TableFunctionArgs, TableFunctionBindData};
 use brew::{Database, Field, LogicalType, Result, Value};
 use brew_storage::table_scanner::{
-    DataSource, FilterPushdown, LocalScanCursor, MorselPlan, ScanHints, ScanRequest, SourceStatus,
+    FilterPushdown, LocalScanCursor, MorselPlan, ScanHints, ScanRequest, ScanStatus, TableScanner,
 };
 use brew_vector::{Chunk, Vector};
 
@@ -25,7 +25,7 @@ impl TableFunctionBindData for CustomSeqBind {
 }
 
 #[derive(Debug)]
-struct CustomSeqSource {
+struct CustomSeqScanner {
     columns: Vec<usize>,
     schema: Vec<Field>,
     count: i64,
@@ -42,16 +42,16 @@ struct CustomSeqCursor {
 }
 
 impl LocalScanCursor for CustomSeqCursor {
-    fn next_chunk(&mut self, out: &mut Chunk) -> Result<SourceStatus> {
+    fn next_chunk(&mut self, out: &mut Chunk) -> Result<ScanStatus> {
         if self.emitted {
             return match self.prefix.as_str() {
                 "fail_after_chunk" => Err(brew_common::Error::io("injected cursor error")),
                 "stall_after_chunk" if self.blocked < 500 => {
                     self.blocked += 1;
                     std::thread::sleep(std::time::Duration::from_millis(2));
-                    Ok(SourceStatus::Blocked)
+                    Ok(ScanStatus::Blocked)
                 }
-                _ => Ok(SourceStatus::Finished),
+                _ => Ok(ScanStatus::Finished),
             };
         }
         self.emitted = true;
@@ -63,11 +63,11 @@ impl LocalScanCursor for CustomSeqCursor {
         let vectors = [id_vec, label_vec];
         let output = self.columns.iter().map(|&i| vectors[i].clone()).collect();
         *out = Chunk::with_rows(output, ids.len())?;
-        Ok(SourceStatus::HaveMore)
+        Ok(ScanStatus::HaveMore)
     }
 }
 
-impl DataSource for CustomSeqSource {
+impl TableScanner for CustomSeqScanner {
     fn name(&self) -> &'static str {
         "custom_seq"
     }
@@ -167,11 +167,11 @@ impl TableFunction for CustomSeqFunction {
         Ok(Arc::new(CustomSeqBind { schema: self.fields(), count, prefix }))
     }
 
-    fn create_scan(
+    fn create_scanner(
         &self,
         bind_data: &Arc<dyn TableFunctionBindData>,
         request: &ScanRequest,
-    ) -> Result<Arc<dyn DataSource>> {
+    ) -> Result<Arc<dyn TableScanner>> {
         self.opens.fetch_add(1, Ordering::Relaxed);
         let data = bind_data.downcast_ref::<CustomSeqBind>().expect("CustomSeqBind");
         self.requests.lock().unwrap().push(request.clone());
@@ -189,7 +189,7 @@ impl TableFunction for CustomSeqFunction {
         } else {
             request.columns.clone()
         };
-        Ok(Arc::new(CustomSeqSource {
+        Ok(Arc::new(CustomSeqScanner {
             schema: columns.iter().map(|&i| data.schema[i].clone()).collect(),
             columns,
             count,

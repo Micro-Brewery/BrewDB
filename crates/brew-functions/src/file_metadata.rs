@@ -262,7 +262,7 @@ impl Function for FileMetadataFunction {
     ) -> Result<Arc<dyn TableFunctionBindData>> {
         self.bind_in(args, context.session.session_time_zone())
     }
-    fn create_scan(
+    fn create_scanner(
         &self,
         data: &Arc<dyn TableFunctionBindData>,
         request: &ScanRequest,

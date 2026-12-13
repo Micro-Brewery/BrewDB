@@ -724,7 +724,7 @@ mod tests {
             ) -> brew_common::Result<Arc<dyn TableFunctionBindData>> {
                 unreachable!()
             }
-            fn create_scan(
+            fn create_scanner(
                 &self,
                 _: &Arc<dyn TableFunctionBindData>,
                 _: &ScanRequest,

@@ -145,8 +145,8 @@ pub mod functions {
         TableFunctionView,
     };
     pub use brew_storage::table_scanner::{
-        DataSource, FilterPushdown, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints,
-        ScanRequest, ScanStatus, SourceStatus, TableScanner, TableStatistics,
+        FilterPushdown, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
+        ScanStatus, TableScanner, TableStatistics,
     };
     pub use brew_vector::Vector;
 }

@@ -80,7 +80,7 @@ pub trait TableFunctionBindData: Any + Debug + Send + Sync {
     fn schema(&self) -> &[Field];
 
     /// A reader that already bound a relation can return it directly. Other extensions
-    /// use the default read-only adapter around their bind data and create_scan hook.
+    /// use the default read-only adapter around their bind data and [`TableFunction::create_scanner`].
     fn storage(&self) -> Option<Arc<dyn TableStorage>> {
         None
     }
@@ -174,7 +174,7 @@ pub trait TableFunction: Debug + Send + Sync {
     ///
     /// # Errors
     /// Returns an error if scan initialization fails.
-    fn create_scan(
+    fn create_scanner(
         &self,
         bind_data: &Arc<dyn TableFunctionBindData>,
         request: &ScanRequest,
@@ -296,7 +296,7 @@ impl TableStorage for TableFunctionStorage {
         let Invocation::Constant(data) = &self.binding else {
             return Err(Error::internal("deferred table function needs execution arguments"));
         };
-        self.function.create_scan(data, request)
+        self.function.create_scanner(data, request)
     }
 }
 

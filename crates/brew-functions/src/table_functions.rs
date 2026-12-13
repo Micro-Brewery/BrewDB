@@ -419,7 +419,7 @@ impl TableFunction for RangeTableFunction {
         bind_series(args, Builtin::Range, context.session.session_time_zone())
     }
 
-    fn create_scan(
+    fn create_scanner(
         &self,
         bind_data: &Arc<dyn TableFunctionBindData>,
         request: &ScanRequest,
@@ -461,7 +461,7 @@ impl TableFunction for GenerateSeriesTableFunction {
         bind_series(args, Builtin::GenerateSeries, context.session.session_time_zone())
     }
 
-    fn create_scan(
+    fn create_scanner(
         &self,
         bind_data: &Arc<dyn TableFunctionBindData>,
         request: &ScanRequest,
@@ -727,7 +727,7 @@ impl TableFunction for DuckdbKeywordsTableFunction {
         }))
     }
 
-    fn create_scan(
+    fn create_scanner(
         &self,
         bind_data: &Arc<dyn TableFunctionBindData>,
         request: &ScanRequest,
@@ -804,7 +804,7 @@ impl TableFunction for DuckdbFunctionsTableFunction {
         }))
     }
 
-    fn create_scan(
+    fn create_scanner(
         &self,
         bind_data: &Arc<dyn TableFunctionBindData>,
         request: &ScanRequest,
@@ -887,7 +887,7 @@ impl TableFunction for DuckdbTypesTableFunction {
         }))
     }
 
-    fn create_scan(
+    fn create_scanner(
         &self,
         bind_data: &Arc<dyn TableFunctionBindData>,
         request: &ScanRequest,
@@ -895,5 +895,3 @@ impl TableFunction for DuckdbTypesTableFunction {
         create_static_scan("duckdb_types", bind_data, request)
     }
 }
-
-pub use SeriesTableScanner as SeriesDataSource;

@@ -49,10 +49,6 @@ pub mod undo;
 pub mod zone;
 pub mod zones;
 
-/// Compatibility path for extensions built against the original scanner module.
-#[doc(hidden)]
-pub use table_scanner as datasource;
-
 pub use count::{Counting, Counts, Partial};
 pub use deletes::{DeleteVector, Refusal, Write};
 pub use engine::{PointLookup, RowStorage, RowStorageMut, TableResolver};

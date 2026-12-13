@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use brew::functions::{
-    DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
-    SourceStatus, TableFunction, TableFunctionArgs, TableFunctionBindData,
+    LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus,
+    TableFunction, TableFunctionArgs, TableFunctionBindData, TableScanner,
 };
 use brew::{Chunk, Database, Field, LogicalType, Result};
 
@@ -20,7 +20,7 @@ impl TableFunctionBindData for CustomBindData {
 }
 
 #[derive(Debug)]
-struct EmptySource {
+struct EmptyScanner {
     schema: Vec<Field>,
 }
 
@@ -28,12 +28,12 @@ struct EmptySource {
 struct EmptyCursor;
 
 impl LocalScanCursor for EmptyCursor {
-    fn next_chunk(&mut self, _out: &mut Chunk) -> Result<SourceStatus> {
-        Ok(SourceStatus::Finished)
+    fn next_chunk(&mut self, _out: &mut Chunk) -> Result<ScanStatus> {
+        Ok(ScanStatus::Finished)
     }
 }
 
-impl DataSource for EmptySource {
+impl TableScanner for EmptyScanner {
     fn name(&self) -> &'static str {
         "custom_empty"
     }
@@ -67,12 +67,12 @@ impl TableFunction for CustomEchoTableFunction {
     fn bind(&self, _args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
         Ok(Arc::new(CustomBindData { schema: vec![Field::new("v", LogicalType::BigInt)] }))
     }
-    fn create_scan(
+    fn create_scanner(
         &self,
         bind_data: &Arc<dyn TableFunctionBindData>,
         _request: &ScanRequest,
-    ) -> Result<Arc<dyn DataSource>> {
-        Ok(Arc::new(EmptySource { schema: bind_data.schema().to_vec() }))
+    ) -> Result<Arc<dyn TableScanner>> {
+        Ok(Arc::new(EmptyScanner { schema: bind_data.schema().to_vec() }))
     }
 }
 
@@ -170,7 +170,6 @@ fn concurrent_registration_has_one_winner_and_one_version_change() {
 mod file_readers {
     use super::*;
     use brew::Value;
-    use brew::functions::{ScanStatus, TableScanner};
     use brew_storage::engine::{TxnContext, TxnId};
 
     fn compare(
@@ -193,7 +192,7 @@ mod file_readers {
         assert_eq!(names, result.names(), "{sql}");
         assert_eq!(types, result.types(), "{sql}");
         let request = ScanRequest { preserve_order: true, ..Default::default() };
-        let rows = collect(function.create_scan(&bound, &request)?)?;
+        let rows = collect(function.create_scanner(&bound, &request)?)?;
         assert_eq!(rows, result.rows().collect::<Vec<_>>(), "{sql}");
 
         // A fresh scanner on the bound storage can reorder physical and virtual columns.
@@ -250,7 +249,7 @@ mod file_readers {
                 ..Default::default()
             })?;
             let result = db.query(&format!("SELECT * FROM {name}('{path}')"))?;
-            let rows = collect(function.create_scan(&bound, &ScanRequest::default())?)?;
+            let rows = collect(function.create_scanner(&bound, &ScanRequest::default())?)?;
             assert_eq!(rows, result.rows().collect::<Vec<_>>(), "{name}");
         }
         let function = db.table_functions().get("read_text").unwrap();
@@ -260,11 +259,11 @@ mod file_readers {
         })?;
         let counts = collect(
             function
-                .create_scan(&bound, &ScanRequest { count_only: true, ..Default::default() })?,
+                .create_scanner(&bound, &ScanRequest { count_only: true, ..Default::default() })?,
         )?;
         assert!(!counts.is_empty());
         assert!(counts.iter().all(Vec::is_empty));
-        assert!(function.create_scan(&bound, &ScanRequest::default()).is_err());
+        assert!(function.create_scanner(&bound, &ScanRequest::default()).is_err());
         Ok(())
     }
 
