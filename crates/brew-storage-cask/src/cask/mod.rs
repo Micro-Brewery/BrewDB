@@ -48,7 +48,7 @@ fn duplicate_check(columns: &[Field], compare: IdentifierCompare) -> Result<()> 
     Ok(())
 }
 
-/// Brew's built-in table storage engine combining in-memory/persisted [`CaskRows`], uniqueness guards
+/// Brew's built-in table storage engine combining in-memory and persisted rows, uniqueness guards
 /// (`Seen`), and point/range/prefix lookup caches (`Points`).
 #[derive(Debug, Clone)]
 pub struct CaskTable {
