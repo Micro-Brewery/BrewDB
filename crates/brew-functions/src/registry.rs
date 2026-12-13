@@ -6,9 +6,9 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::table_function::{TableFunctionRegistry, TableFunctionView, TableRegistration};
 use brew_common::Result;
 use brew_expr::function::{FunctionRegistry, FunctionView};
-use brew_storage::table_function::{TableFunctionRegistry, TableFunctionView, TableRegistration};
 
 /// One publication boundary for all SQL function families, protected by the instance mutex.
 #[derive(Debug)]
@@ -97,7 +97,7 @@ pub fn builtin_function_view() -> Result<FunctionView> {
     FunctionView::builtin(&BUILTIN, register_all_functions)
 }
 
-/// Registers all pure in-memory built-in [`brew_storage::table_function::TableFunction`]
+/// Registers all pure in-memory built-in [`crate::table_function::TableFunction`]
 /// implementations (`range`, `generate_series`, `duckdb_keywords`, `duckdb_functions`,
 /// `duckdb_types`) into `registry`.
 ///

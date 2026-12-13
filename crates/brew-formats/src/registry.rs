@@ -5,10 +5,10 @@ use brew_common::{Error, Field, LogicalType, Result, Stat, Value};
 use brew_functions::file_bind::FileBinding;
 use brew_functions::file_scan::{FileTableScanner, FileTableStorage};
 use brew_functions::table::NamedParameter;
-use brew_storage::engine::TableStorage;
-use brew_storage::table_function::{
+use brew_functions::table_function::{
     TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
 };
+use brew_storage::engine::TableStorage;
 use brew_storage::table_scanner::{
     LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, TableScanner,
     TableStatistics,

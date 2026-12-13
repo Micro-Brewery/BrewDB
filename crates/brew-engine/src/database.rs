@@ -66,7 +66,7 @@ impl Shared {
 
     pub(crate) fn replacement_scans(
         &self,
-    ) -> Vec<Arc<dyn brew_storage::table_function::ReplacementScan>> {
+    ) -> Vec<Arc<dyn brew_functions::table_function::ReplacementScan>> {
         self.instance.replacement_scans.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
     pub(crate) fn bind_sql_statement(
@@ -122,7 +122,7 @@ impl Shared {
 pub(crate) struct DatabaseInstance {
     pub(crate) functions: Mutex<brew_functions::registry::FunctionSet>,
     pub(crate) replacement_scans:
-        Mutex<Vec<Arc<dyn brew_storage::table_function::ReplacementScan>>>,
+        Mutex<Vec<Arc<dyn brew_functions::table_function::ReplacementScan>>>,
     /// Registered storage engine implementations, keyed by lowercase engine name.
     pub(crate) storage_engines: RwLock<HashMap<String, Arc<dyn StorageEngine>>>,
     /// What every statement reads, under a lock whose readers write no line another thread does,
@@ -294,12 +294,12 @@ impl Database {
     /// Rejects aliases or names already owned by a table function or table macro.
     pub fn register_table_function(
         &self,
-        function: Arc<dyn brew_storage::table_function::TableFunction>,
+        function: Arc<dyn brew_functions::table_function::TableFunction>,
     ) -> Result<brew_expr::function::FunctionId> {
         // Keep the extension alive until both guards drop. On a name conflict its
         // destructor may call back into the database to inspect other functions.
         let registration =
-            brew_storage::table_function::TableRegistration::new(Arc::clone(&function))?;
+            brew_functions::table_function::TableRegistration::new(Arc::clone(&function))?;
         let state = self.shared.read();
         for name in registration.names() {
             if matches!(name, "query" | "query_table" | "test_all_types" | "test_vector_types")
@@ -320,7 +320,7 @@ impl Database {
     /// Register a replacement-scan hook invoked for unresolved single-part table names.
     pub fn register_replacement_scan(
         &self,
-        hook: Arc<dyn brew_storage::table_function::ReplacementScan>,
+        hook: Arc<dyn brew_functions::table_function::ReplacementScan>,
     ) {
         self.shared
             .instance
@@ -380,7 +380,7 @@ impl Database {
 
     /// Capture an immutable, lock-free snapshot of all registered table functions.
     #[must_use]
-    pub fn table_functions(&self) -> brew_storage::table_function::TableFunctionView {
+    pub fn table_functions(&self) -> brew_functions::table_function::TableFunctionView {
         self.shared.function_snapshot().tables
     }
 
@@ -705,7 +705,7 @@ mod tests {
 
     #[test]
     fn rejected_table_function_drops_outside_registry_lock() {
-        use brew_storage::table_function::{
+        use brew_functions::table_function::{
             TableFunction, TableFunctionArgs, TableFunctionBindData,
         };
         use brew_storage::table_scanner::{ScanRequest, TableScanner};

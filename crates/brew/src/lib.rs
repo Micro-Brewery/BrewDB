@@ -139,7 +139,7 @@ pub mod functions {
         ReturnField, ScalarFunction, ScalarFunctionArgs, ScalarPrepareArgs, Volatility,
     };
     pub use brew_functions::regex;
-    pub use brew_storage::table_function::{
+    pub use brew_functions::table_function::{
         ReplacementScan, TableFunction, TableFunctionArgs, TableFunctionBindContext,
         TableFunctionBindData, TableFunctionRegistry, TableFunctionSignature, TableFunctionTypes,
         TableFunctionView,

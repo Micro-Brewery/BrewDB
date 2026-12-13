@@ -26,6 +26,7 @@ pub mod scalar;
 pub mod settingcatalog;
 pub mod signature;
 pub mod table;
+pub mod table_function;
 pub mod table_functions;
 pub mod typecatalog;
 pub mod window;

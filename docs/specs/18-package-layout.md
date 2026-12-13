@@ -28,13 +28,13 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 `brew-pgtypes` (rank 2), PostgreSQL OID catalog, binary and text wire codecs, and type metadata.
 
-`brew-expr` (rank 2), bound expression types, the `Expression` trait (12 concrete typed expression structs in `bound/expressions/`, `BoundExpr`, `BoundExprVisitor`, `ExprVisitor`, `ExprRewriter`, with no closed `Expr` or `ExpressionClass` enum), contiguous zero-HashMap `ExpressionPool` + lazy extension pools (`ExprArena`), read access (`ExprAccess`), function identities, descriptors, signatures, scalar, aggregate, window, and table-function contracts, `DataSource` scan traits, and lock-free `FunctionView` and `TableFunctionView` registration snapshots. Depends only on `brew-common` and `brew-vector`.
+`brew-expr` (rank 2), bound expression types, the `Expression` trait (12 concrete typed expression structs in `bound/expressions/`, `BoundExpr`, `BoundExprVisitor`, `ExprVisitor`, `ExprRewriter`, with no closed `Expr` or `ExpressionClass` enum), contiguous zero-HashMap `ExpressionPool` + lazy extension pools (`ExprArena`), read access (`ExprAccess`), function identities, descriptors, signatures, scalar, aggregate and window contracts, and immutable `FunctionView` snapshots. Depends only on `brew-common` and `brew-vector`.
 
-`brew-functions` (rank 3), unified scalar, nested, aggregate, window, table-function, regex, kernel, and system metadata function library, organized into `common/`, `scalar/`, `nested/`, `aggregate/`, `window/`, `kernels/`, `regex/`, `table_functions.rs`, and `registry.rs`.
+`brew-functions` (rank 3), unified scalar, nested, aggregate, window, table-function, regex, kernel, and system metadata function library, organized into `common/`, `scalar/`, `nested/`, `aggregate/`, `window/`, `kernels/`, `regex/`, `table_functions.rs`, and `registry.rs`. The `table_function` module owns the extension contracts, immutable `TableFunctionView` snapshots and the read-only `TableFunctionStorage` adapter.
 
 `brew-pipeline` (rank 3), pure morsel-driven pipeline execution runtime, `MetaPipeline`, `PipelineExecutor`, worker `Pool`, `Lease`, `Progress`, instrumentation, and operator state contracts, decoupled from concrete relational operators.
 
-`brew-storage` (rank 3), unified storage engine contracts (`StorageEngine`, `TableStorage`, `PersistedTable`), in-memory table storage, MVCC transactions and WAL, key indexes, and column synopses.
+`brew-storage` (rank 2), unified storage engine contracts (`StorageEngine`, `TableStorage`, `TableScanner`, `TableWriter`, `PersistedTable`), in-memory table storage, MVCC transactions and WAL, key indexes, and column synopses.
 
 **Storage engines, formats, and catalog (Rank 4 equal siblings).**
 
@@ -44,7 +44,7 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 `brew-system-tables` (rank 4), catalog-backed virtual system metadata tables (`duckdb_*`, `pragma_*`, `brew_links`) implementing `brew-storage` system-table contracts.
 
-`brew-formats` (rank 4), standalone external file format readers, writers, table functions, and Arrow interop (`parquet/`, `csv/`, `arrow/`, `registry.rs`). Depends only on `brew-vector`, `brew-expr`, `brew-storage`, and foundation crates, with zero dependency on the execution engine.
+`brew-formats` (rank 4), standalone external file format readers, writers, table functions, and Arrow interop (`parquet/`, `csv/`, `arrow/`, `registry.rs`). Depends only on `brew-vector`, `brew-functions`, `brew-storage`, and foundation crates, with zero dependency on the execution engine.
 
 **Logical and physical planning (Ranks 5 to 12).**
 

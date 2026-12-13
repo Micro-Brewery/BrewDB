@@ -12,6 +12,7 @@ pub mod evaluation;
 pub use declaration::{
     Arity, DeclarationRule, FunctionDefinition, SignatureRule, function_aliases, function_names,
 };
+mod identity;
 mod lambda;
 mod list_aggregate;
 mod registry;
@@ -26,10 +27,11 @@ pub use descriptor::{
     ErrorBehavior, FunctionDescriptor, FunctionKind, FunctionProperties, NullBehavior, Signature,
     Volatility,
 };
+pub use identity::FunctionId;
 pub use lambda::{LambdaBody, LambdaFunction};
 pub use registry::{
-    BoundFunction, FunctionId, FunctionImplementation, FunctionRegistry, FunctionView,
-    Registration, Registry, RegistryView,
+    BoundFunction, FunctionImplementation, FunctionRegistry, FunctionView, Registration, Registry,
+    RegistryView,
 };
 pub use scalar::{
     ScalarBindContext, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Written,

@@ -17,7 +17,7 @@ use brew_storage::table_scanner::{ScanCapabilities, ScanRequest};
 /// A scan's stable binding and the per-occurrence request chosen by the optimizer.
 #[derive(Debug, Clone)]
 pub struct BoundTableScan {
-    pub id: Option<brew_common::function_id::FunctionId>,
+    pub id: Option<brew_expr::function::FunctionId>,
     pub storage: Arc<dyn TableStorage>,
     pub request: ScanRequest,
 }
@@ -64,7 +64,7 @@ pub struct Plan {
     bound_table_functions: BTreeMap<u32, BoundTableScan>,
     pub(crate) catalog_requests: BTreeMap<u32, CatalogRequest>,
     /// Only retained by statements that read the function catalog.
-    pub table_function_catalog: Option<brew_storage::table_function::TableFunctionView>,
+    pub table_function_catalog: Option<brew_functions::table_function::TableFunctionView>,
     root: NodeRef,
     /// Non-semantic statistics, layout hints, mirror requests, decline reasons, and column origins
     /// kept beside the pure relational IR pools.
@@ -141,7 +141,7 @@ impl Plan {
     pub fn bind_table_function(
         &mut self,
         index: u32,
-        id: brew_common::function_id::FunctionId,
+        id: brew_expr::function::FunctionId,
         storage: Arc<dyn TableStorage>,
     ) {
         self.bind_scan(index, Some(id), storage);
@@ -150,7 +150,7 @@ impl Plan {
     pub(crate) fn bind_scan(
         &mut self,
         index: u32,
-        id: Option<brew_common::function_id::FunctionId>,
+        id: Option<brew_expr::function::FunctionId>,
         storage: Arc<dyn TableStorage>,
     ) {
         let columns = (0..storage.schema().len()).collect();

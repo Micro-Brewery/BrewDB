@@ -4,6 +4,8 @@
 
 A table function resolves a call to a relation. A table storage implementation describes access to a relation. A scanner owns one execution of a read. These lifetimes allow a prepared statement to keep a binding while each execution opens fresh cursors.
 
+The expression library owns `brew_expr::function::FunctionId` and allocates identities across all function families. Embedding extensions can continue to use `brew::functions::FunctionId`. Only the expression arena needs a string execution key.
+
 The database publishes the expression and table function registries together. Each bind sees one immutable function snapshot. Names and aliases are checked before publication. A failed registration leaves the version and the old snapshot intact. Use the identity returned by `Database::register_table_function` within the registry that produced it. The canonical name and its aliases share that identity. A new version invalidates reused bindings. The SQL catalog and binder read the same declarations.
 
 `TableFunctionView::resolve` selects a built-in declaration slot or a registered function. The lower-level `get` API covers implementations callable directly with values. SQL declarations can also require session services or special binding rules. Replacement scans resolve their target in the same snapshot. A physical operator never looks up a function by the name printed in EXPLAIN.
@@ -35,6 +37,8 @@ The physical planner chooses output layout, predicate fusion, pruning and execut
 File readers share format declarations, argument handling and file binding. `FileBinding::prepare` discovers files and virtual columns. `finish` resolves fields and statistics and constructs the file relation. SQL binding also handles path replacement, catalog names, aliases and applicable Cask mirrors. CSV, JSON and Parquet decoding stays in the format implementations. File contents and Parquet metadata functions can avoid fetching unrequested payloads. Session metadata is evaluated with the executing statement's services.
 
 ## Migration and tests
+
+Embedding extensions import `TableFunction`, `ReplacementScan`, `TableFunctionView` and related contracts from `brew::functions`. Internal users of `brew_storage::table_function` migrate to `brew_functions::table_function`. Register extensions with `Database::register_table_function`. System table providers receive a read-only `TableFunctionMetadata` view of the statement snapshot. The unused `SystemTableProvider::table_function` hook has been removed.
 
 Implement `create_scanner` on storage engines. Existing storage callers can use the forwarding `create_scan` method. The extension callback remains `TableFunction::create_scan`. The old `DataSource` and `SourceStatus` names refer to `TableScanner` and `ScanStatus`. Use `brew::cask` for section inspection. The old public module path forwards to it. Registration returns a result and callers must handle conflicts. Logical visitors implement `visit_table_scan`.
 
