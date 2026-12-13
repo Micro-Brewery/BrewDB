@@ -13,7 +13,7 @@ use brew_vector::{Chunk, VECTOR_SIZE, Vector, concat};
 use crate::gone::Gone;
 use crate::persisted::{
     FrequencyCodes, FrequencyOccurrences, FrequencyPrefix, GoneRows, HostEntry,
-    PairFrequencyCounts, PersistedTable,
+    PairFrequencyCounts, ColumnarSnapshot,
 };
 use crate::{MemoryTable, Probe, Range};
 
@@ -28,7 +28,7 @@ pub enum Rows {
     /// Mutable chunks owned by this process.
     Memory(MemoryTable),
     /// Immutable stripes read by projected column from one file.
-    Cask(Arc<dyn PersistedTable>),
+    Cask(Arc<dyn ColumnarSnapshot>),
     /// A committed file with rows appended since, which the next checkpoint folds back into one.
     ///
     /// A table stops being one of the two other kinds the moment somebody inserts into it after it
@@ -44,7 +44,7 @@ pub enum Rows {
     /// added up. [`Rows::is_cask`] is false here, so a checkpoint does not carry the table
     /// forward as it is. It keeps the file's stripes and writes the rows since after them, which
     /// [`Rows::grown_from`] says where to start.
-    Grown(Arc<dyn PersistedTable>, MemoryTable),
+    Grown(Arc<dyn ColumnarSnapshot>, MemoryTable),
     /// A committed file some of whose rows a `DELETE` took out since, or an `UPDATE` wrote over.
     ///
     /// The file stays the file and [`Gone`] says which of its rows are no longer there, so a
@@ -66,7 +66,7 @@ pub enum Rows {
     /// empty this is the file and its gone rows and nothing else, and says what it always said.
     /// Once it holds rows, the statistics go quiet the way a grown table's do, and a checkpoint
     /// extends the file with them and marks the gone rows again, see [`Rows::grown_from`].
-    Masked(Arc<dyn PersistedTable>, Arc<Gone>, MemoryTable),
+    Masked(Arc<dyn ColumnarSnapshot>, Arc<Gone>, MemoryTable),
 }
 
 /// Two columns fetched at sparse Cask row ordinals without materializing their string values.
@@ -115,13 +115,13 @@ impl Rows {
 
     /// A file with `gone` rows gone and nothing appended yet.
     #[must_use]
-    pub fn masked(reader: Arc<dyn PersistedTable>, gone: Arc<Gone>) -> Self {
+    pub fn masked(reader: Arc<dyn ColumnarSnapshot>, gone: Arc<Gone>) -> Self {
         let tail = Self::tail_of(reader.as_ref());
         Self::Masked(reader, gone, tail)
     }
 
     /// An empty table in memory with the columns of the file `reader` reads.
-    pub fn tail_of(reader: &dyn PersistedTable) -> MemoryTable {
+    pub fn tail_of(reader: &dyn ColumnarSnapshot) -> MemoryTable {
         MemoryTable::new(reader.fields().iter().map(|field| field.ty.clone()).collect())
     }
 
@@ -130,7 +130,7 @@ impl Rows {
     /// file's string codes. `slots` names the rows of the part that were read, by the file's
     /// count, when not all of them were.
     fn patched(
-        reader: &dyn PersistedTable,
+        reader: &dyn ColumnarSnapshot,
         gone: &Gone,
         at: usize,
         columns: &[usize],
@@ -168,7 +168,7 @@ impl Rows {
     /// Whether an update wrote one of the columns `probes` test in a part of stripe `stripe`, which
     /// is when what the file says about the stripe stops being true.
     fn stripe_changed(
-        reader: &dyn PersistedTable,
+        reader: &dyn ColumnarSnapshot,
         gone: &Gone,
         stripe: usize,
         columns: impl Iterator<Item = usize> + Clone,
@@ -182,7 +182,7 @@ impl Rows {
 
     /// The rows of part `at` of a file with some rows gone that are still there, or `None` when
     /// all of them are.
-    fn live(reader: &dyn PersistedTable, gone: &Gone, at: usize) -> Option<Vec<u32>> {
+    fn live(reader: &dyn ColumnarSnapshot, gone: &Gone, at: usize) -> Option<Vec<u32>> {
         gone.live(at, reader.part_rows(at))
     }
 
@@ -200,7 +200,7 @@ impl Rows {
     /// table rewritten since the section was built. Both checks are the section 3.1 rule that a
     /// graph section changes the time and never the answer.
     #[must_use]
-    pub fn stored(&self) -> Option<&dyn PersistedTable> {
+    pub fn stored(&self) -> Option<&dyn ColumnarSnapshot> {
         match self {
             Self::Cask(reader) => Some(reader.as_ref()),
             Self::Memory(_) | Self::Grown(..) | Self::Masked(..) => None,
@@ -209,7 +209,7 @@ impl Rows {
 
     /// Returns a cloned handle to the underlying persisted table when this table is backed by one.
     #[must_use]
-    pub fn stored_arc(&self) -> Option<Arc<dyn PersistedTable>> {
+    pub fn stored_arc(&self) -> Option<Arc<dyn ColumnarSnapshot>> {
         match self {
             Self::Cask(reader) => Some(Arc::clone(reader)),
             Self::Memory(_) | Self::Grown(..) | Self::Masked(..) => None,
@@ -506,7 +506,7 @@ impl Rows {
 
     /// One worker's share of [`Rows::coded_rows`], the parts in `parts` read in order.
     fn coded_parts(
-        reader: &dyn PersistedTable,
+        reader: &dyn ColumnarSnapshot,
         columns: &[usize],
         wanted: &[bool],
         parts: std::ops::Range<usize>,
@@ -589,7 +589,7 @@ impl Rows {
     }
 
     fn cask_locations(
-        reader: &dyn PersistedTable,
+        reader: &dyn ColumnarSnapshot,
         ordinals: &[u64],
     ) -> Result<(Vec<(usize, usize)>, bool)> {
         let mut ends = Vec::with_capacity(reader.parts());
@@ -619,7 +619,7 @@ impl Rows {
     }
 
     fn read_cask_signed(
-        reader: &dyn PersistedTable,
+        reader: &dyn ColumnarSnapshot,
         column: usize,
         locations: &[(usize, usize)],
         dense: bool,
@@ -653,7 +653,7 @@ impl Rows {
     }
 
     fn read_cask_codes(
-        reader: &dyn PersistedTable,
+        reader: &dyn ColumnarSnapshot,
         column: usize,
         locations: &[(usize, usize)],
         dense: bool,
@@ -767,7 +767,7 @@ impl Rows {
     /// rows in several parts. Keeping the workers alive across those parts avoids a scoped thread
     /// launch and join for every winning part.
     fn cask_rows_at(
-        reader: &dyn PersistedTable,
+        reader: &dyn ColumnarSnapshot,
         types: &[LogicalType],
         columns: &[usize],
         ordinals: &[u64],
@@ -847,7 +847,7 @@ impl Rows {
     }
 
     fn read_cask_columns(
-        reader: &dyn PersistedTable,
+        reader: &dyn ColumnarSnapshot,
         columns: &[usize],
         types: &[LogicalType],
         locations: &[(usize, usize)],
@@ -948,7 +948,7 @@ impl Rows {
     /// # Errors
     ///
     /// If what the file records names a part it does not have.
-    pub fn of_file(reader: Arc<dyn PersistedTable>) -> Result<Self> {
+    pub fn of_file(reader: Arc<dyn ColumnarSnapshot>) -> Result<Self> {
         let Some(stored) = reader.gone() else { return Ok(Self::Cask(reader)) };
         let gone = Gone::stored(reader.parts(), stored)?;
         Ok(Self::masked(reader, Arc::new(gone)))
@@ -981,7 +981,7 @@ impl Rows {
 
     /// Whether few enough of the file's rows are gone or written over for a checkpoint to write
     /// down which, rather than write the rest of the table again. See [`Self::marks`].
-    fn few_gone(reader: &dyn PersistedTable, gone: &Gone) -> bool {
+    fn few_gone(reader: &dyn ColumnarSnapshot, gone: &Gone) -> bool {
         gone.total() * 2 <= reader.row_count()
             && gone.patched_rows() * PATCHED_SHARE <= reader.row_count()
     }
@@ -1050,7 +1050,7 @@ impl Rows {
     }
 
     /// `column` laid end to end by a statement before this one, when the table is one file and the
-    /// file's reader still holds it. See [`PersistedTable::hold_whole`].
+    /// file's reader still holds it. See [`crate::persisted::SnapshotRead::hold_whole`].
     #[must_use]
     pub fn held_whole(&self, column: usize) -> Option<Arc<Vector>> {
         self.stored()?.held_whole(column)
@@ -1067,7 +1067,7 @@ impl Rows {
 
     /// The file these rows were read from, whose parts come first, and its rows gone since, when
     /// the rows are of a file.
-    pub fn file(&self) -> Option<(&dyn PersistedTable, Option<&Gone>)> {
+    pub fn file(&self) -> Option<(&dyn ColumnarSnapshot, Option<&Gone>)> {
         match self {
             Self::Cask(reader) | Self::Grown(reader, _) => Some((reader.as_ref(), None)),
             Self::Masked(reader, gone, _) => Some((reader.as_ref(), Some(gone))),

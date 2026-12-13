@@ -19,7 +19,7 @@ use brew_common::{LogicalType, Result, Value};
 use crate::gone::Gone;
 use crate::index::{Hit, Run, RunWriter, normalize};
 use crate::key_encode::{Encoded, int_block_columns};
-use crate::persisted::{KEY_RUNS_SECTION, PersistedTable};
+use crate::persisted::{KEY_RUNS_SECTION, ColumnarSnapshot};
 
 /// Tables with fewer rows than this get no run. Reading every key of one costs less than a
 /// millisecond.
@@ -70,7 +70,7 @@ fn text_of(key: &[u8]) -> Option<Box<[u8]>> {
 }
 
 /// The rows of the file `reader` reads, every part of it, gone rows included.
-fn file_rows(reader: &dyn PersistedTable) -> u64 {
+fn file_rows(reader: &dyn ColumnarSnapshot) -> u64 {
     (0..reader.parts()).map(|part| reader.part_rows(part) as u64).sum()
 }
 
@@ -87,7 +87,7 @@ fn sealable(types: &[&LogicalType]) -> bool {
 /// # Errors
 ///
 /// If a part of the file cannot be read.
-pub fn seal(reader: &dyn PersistedTable, columns: &[usize]) -> Result<Option<Vec<u8>>> {
+pub fn seal(reader: &dyn ColumnarSnapshot, columns: &[usize]) -> Result<Option<Vec<u8>>> {
     let fields = reader.fields();
     let Some(types) =
         columns.iter().map(|&at| fields.get(at).map(|field| &field.ty)).collect::<Option<Vec<_>>>()
@@ -211,7 +211,7 @@ fn covered(head: &[u8], columns: &[usize]) -> Option<u64> {
 /// Whether the table `reader` reads has a run for the key over `columns` that covers enough of its
 /// rows to not be written again: three quarters.
 #[must_use]
-pub fn current(reader: &dyn PersistedTable, columns: &[usize]) -> bool {
+pub fn current(reader: &dyn ColumnarSnapshot, columns: &[usize]) -> bool {
     let Some(head) =
         reader.usable_section_head(KEY_RUNS_SECTION, id(columns), head_bytes(columns.len()))
     else {
@@ -244,7 +244,7 @@ enum Keys {
 impl Sealed {
     /// The run for the key over `columns` of the table `reader` reads, when it has one this build
     /// can read.
-    pub(crate) fn read(reader: &dyn PersistedTable, columns: &[usize]) -> Option<Self> {
+    pub(crate) fn read(reader: &dyn ColumnarSnapshot, columns: &[usize]) -> Option<Self> {
         let payload = reader.usable_section_payload(KEY_RUNS_SECTION, id(columns))?;
         let covered = covered(&payload, columns)?;
         if covered > file_rows(reader) {

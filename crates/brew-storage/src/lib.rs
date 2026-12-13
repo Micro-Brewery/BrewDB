@@ -36,6 +36,7 @@ pub mod park;
 pub mod persisted;
 pub mod points;
 pub mod round;
+mod row_properties;
 pub mod rows;
 pub mod rows_mutate;
 pub mod sealed;

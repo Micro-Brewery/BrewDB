@@ -6,7 +6,7 @@ use brew_common::{Error, Result, Value};
 use brew_vector::Chunk;
 
 use brew_storage::MemoryTable;
-use brew_storage::persisted::PersistedTable;
+use brew_storage::persisted::ColumnarSnapshot;
 use brew_storage::points::{Points, Spot};
 use brew_storage::rows::Rows;
 use brew_storage::rows_mutate::rows_to_chunks;
@@ -68,7 +68,7 @@ impl CaskTable {
     /// # Errors
     ///
     /// If rows are already present or the stored schema differs from this table.
-    pub fn commit_cask(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
+    pub fn commit_cask(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
         if !self.rows.is_empty() {
             return Err(Error::not_implemented(
                 "streaming a Cask insert into a table that already has rows",
@@ -88,7 +88,7 @@ impl CaskTable {
     /// # Errors
     ///
     /// If the snapshot's schema or row count differs from this table's.
-    pub fn rebind_cask(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
+    pub fn rebind_cask(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
         if reader.fields() != self.columns {
             return Err(Error::internal("a committed Cask snapshot changed its table schema"));
         }

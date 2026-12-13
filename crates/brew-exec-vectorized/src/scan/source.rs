@@ -34,7 +34,7 @@ use brew_storage::Rows;
 use brew_storage::datasource::{LocalScanCursor, ScanHints, ScanRequest, ScanStatus, TableScanner};
 use brew_storage::engine::{TableStorage, TxnContext, TxnId};
 use brew_storage::graph_model::{NO_PARENT, Rid, Rids};
-use brew_storage::persisted::{PersistedTable, RunProjectionScanner};
+use brew_storage::persisted::{ColumnarSnapshot, RunProjectionScanner};
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
 
@@ -187,7 +187,7 @@ impl GlobalSourceState for Frequencies {
 /// still apply projection, ordering, and limits.
 #[derive(Debug)]
 pub(crate) struct ProjectionDistinct<'a> {
-    reader: &'a dyn PersistedTable,
+    reader: &'a dyn ColumnarSnapshot,
     order: usize,
     covered: usize,
     schema: Schema,
@@ -207,7 +207,7 @@ struct ProjectionOutput {
 
 impl<'a> ProjectionDistinct<'a> {
     pub(crate) fn new(
-        reader: &'a dyn PersistedTable,
+        reader: &'a dyn ColumnarSnapshot,
         order: usize,
         covered: usize,
         schema: Schema,

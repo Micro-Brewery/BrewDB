@@ -18,7 +18,7 @@ use brew_storage::key_set::KeySpec;
 use brew_storage::persisted::{
     Constraints, ContentHasher, Filed, GoneRows, LogAnchor, PendingTextSketches,
     PersistedBatchWriter, PersistedCatalog, PersistedDatabaseStore, PersistedPageCache,
-    PersistedStreamLane, PersistedStreamWriter, PersistedTable, SectionAttachment, StreamWriteSpec,
+    PersistedStreamLane, PersistedStreamWriter, ColumnarSnapshot, SectionAttachment, StreamWriteSpec,
     ViewEntry, atomic_publish, dictionary_budget, scratch_path,
 };
 use brew_storage::rows::Rows;
@@ -99,7 +99,7 @@ impl PersistedCatalog for CaskCatalogHandle {
         self.0.names().map(str::to_owned).collect()
     }
 
-    fn table(&self, name: &str) -> Result<Arc<dyn PersistedTable>> {
+    fn table(&self, name: &str) -> Result<Arc<dyn ColumnarSnapshot>> {
         Ok(Arc::new(self.0.table(name)?))
     }
 
@@ -689,7 +689,7 @@ impl PersistedDatabaseStore for CaskStore {
         catalog: &str,
         schema: &str,
         table: &str,
-        reader: Arc<dyn PersistedTable>,
+        reader: Arc<dyn ColumnarSnapshot>,
         clustering: Option<Clustering>,
         guards: Vec<KeySpec>,
         non_unique_indexes: Vec<Vec<usize>>,

@@ -24,7 +24,7 @@ use brew_storage::TableResolver;
 use brew_storage::graph_model::{
     Cardinality, Degrees, Edge, Form, Link, Relationship, Side, columns_of, key_of, parse_links,
 };
-use brew_storage::persisted::PersistedTable;
+use brew_storage::persisted::ColumnarSnapshot;
 
 use crate::text;
 
@@ -182,7 +182,7 @@ pub fn known_links<'a>(
 fn stored_rows<'a>(
     resolver: &dyn TableResolver<'a>,
     table: &TableMeta,
-) -> Option<&'a dyn PersistedTable> {
+) -> Option<&'a dyn ColumnarSnapshot> {
     let name = table.name();
     resolver
         .resolve_table(&name.catalog, &name.schema, &name.table)

@@ -1,7 +1,7 @@
 use crate::rows::Rows;
 
 use crate::MemoryTable;
-use crate::persisted::PersistedTable;
+use crate::persisted::ColumnarSnapshot;
 use brew_common::stat::Provenance;
 use std::sync::Arc;
 
@@ -36,7 +36,7 @@ impl Rows {
     /// The file backing a completed checkpoint. The file can record deleted
     /// rows, so callers requiring an unmodified table must use [`Self::stored`].
     #[must_use]
-    pub fn checkpoint_snapshot(&self) -> Option<&Arc<dyn PersistedTable>> {
+    pub fn checkpoint_snapshot(&self) -> Option<&Arc<dyn ColumnarSnapshot>> {
         match self {
             Self::Cask(reader) | Self::Masked(reader, ..) => Some(reader),
             Self::Memory(_) | Self::Grown(..) => None,

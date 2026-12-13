@@ -10,7 +10,7 @@ use brew_parser::ast::Ast;
 use brew_parser::dialect::{ParseMode, SqlDialect};
 use brew_storage::TableResolver;
 use brew_storage::graph_model::{self, Edge, Relationship, Side, columns_of, key_of, parse_links};
-use brew_storage::persisted::PersistedTable;
+use brew_storage::persisted::ColumnarSnapshot;
 
 use crate::bind::{Parameters, bind_with};
 use crate::optimizer::link::{Linked, Span};
@@ -63,7 +63,7 @@ impl LogicalPlanner {
 fn persisted_of<'a>(
     tables: Option<&dyn TableResolver<'a>>,
     meta: &TableMeta,
-) -> Option<&'a dyn PersistedTable> {
+) -> Option<&'a dyn ColumnarSnapshot> {
     let name = meta.name();
     tables?
         .resolve_table(&name.catalog, &name.schema, &name.table)
@@ -252,7 +252,7 @@ pub fn stored_link(
     child: (&str, &[String]),
     parent: (&str, &[String]),
 ) -> Option<graph_model::Counts> {
-    on_edge(catalog, tables, child, parent, PersistedTable::stored_link_counts)
+    on_edge(catalog, tables, child, parent, brew_storage::persisted::SnapshotLinks::stored_link_counts)
 }
 
 /// Measured `(children, matched_children)` counts for a relationship whose link was not kept.
@@ -263,7 +263,7 @@ pub fn measured_link(
     child: (&str, &[String]),
     parent: (&str, &[String]),
 ) -> Option<(u64, u64)> {
-    on_edge(catalog, tables, child, parent, PersistedTable::measured_link_counts)
+    on_edge(catalog, tables, child, parent, brew_storage::persisted::SnapshotLinks::measured_link_counts)
 }
 
 /// Executes `read` against the persisted storage handles for both sides of a relationship edge.
@@ -272,7 +272,7 @@ pub fn on_edge<T>(
     tables: Option<&dyn TableResolver<'_>>,
     child: (&str, &[String]),
     parent: (&str, &[String]),
-    read: impl FnOnce(&dyn PersistedTable, &dyn PersistedTable, &Edge) -> Option<T>,
+    read: impl FnOnce(&dyn ColumnarSnapshot, &dyn ColumnarSnapshot, &Edge) -> Option<T>,
 ) -> Option<T> {
     let child_table = table_named(catalog, child.0)?;
     let parent_table = table_named(catalog, parent.0)?;

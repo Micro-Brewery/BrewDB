@@ -11,7 +11,7 @@ use brew_catalog::{
 };
 use brew_common::{Clustering, Error, Field, Result, Value};
 use brew_storage::engine::TableStorage;
-use brew_storage::persisted::{Constraints, PersistedTable, StoredForeign, StoredIndex, ViewEntry};
+use brew_storage::persisted::{Constraints, ColumnarSnapshot, StoredForeign, StoredIndex, ViewEntry};
 use brew_storage::{
     KeySpec, RowStorage, RowStorageMut, SystemTableContext, SystemTableProvider, TableResolver,
 };
@@ -81,11 +81,11 @@ pub(crate) fn declared_is_stored(meta: &TableMeta, storage: &dyn RowStorage) -> 
     Ok(storage.declared_is_stored(meta.columns(), &constraints))
 }
 
-/// Restores [`TableMeta`] from a committed [`PersistedTable`] by mapping storage [`Constraints`]
+/// Restores [`TableMeta`] from a committed [`ColumnarSnapshot`] by mapping storage [`Constraints`]
 /// into catalog [`TableConstraints`].
 pub(crate) fn restore_meta_from_persisted(
     name: QualifiedName,
-    reader: &dyn PersistedTable,
+    reader: &dyn ColumnarSnapshot,
 ) -> Result<TableMeta> {
     let stored = reader.constraints();
     let tc = TableConstraints {
@@ -364,7 +364,7 @@ impl DatabaseState {
     ///
     /// # Errors
     /// Returns an error if the name is taken or stored schema/constraints are invalid.
-    pub(crate) fn create_cask_table(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
+    pub(crate) fn create_cask_table(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
         let database = self.catalog.base_catalog().to_string();
         self.create_cask_table_in(&database, reader)
     }
@@ -376,7 +376,7 @@ impl DatabaseState {
     pub(crate) fn create_cask_table_in(
         &mut self,
         database: &str,
-        reader: Arc<dyn PersistedTable>,
+        reader: Arc<dyn ColumnarSnapshot>,
     ) -> Result<()> {
         let name = QualifiedName::new(database, DEFAULT_SCHEMA, reader.table_name());
         let meta = restore_meta_from_persisted(name.clone(), reader.as_ref())?;
@@ -686,7 +686,7 @@ impl DatabaseState {
         path: &str,
         binary_as_string: bool,
         stamp: FileStamp,
-        reader: Arc<dyn PersistedTable>,
+        reader: Arc<dyn ColumnarSnapshot>,
     ) -> Result<()> {
         let reader_for_meta = Arc::clone(&reader);
         let (oid, replaced) =

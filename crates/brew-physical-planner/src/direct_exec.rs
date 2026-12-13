@@ -1846,7 +1846,7 @@ mod tests {
     use brew_storage::engine::{TableWriter, TxnContext};
     use brew_storage::key_set::{KeySpec, Seen};
     use brew_storage::memory::MemoryTable;
-    use brew_storage::persisted::{Constraints, PersistedTable, StoredPart};
+    use brew_storage::persisted::{Constraints, ColumnarSnapshot, StoredPart};
     use brew_storage::rows::Rows;
 
     use super::*;
@@ -2366,10 +2366,10 @@ mod tests {
             Err(Error::not_implemented("mock"))
         }
         fn put_back(&mut self, _: Rows) {}
-        fn commit_cask(&mut self, _: Arc<dyn PersistedTable>) -> Result<()> {
+        fn commit_cask(&mut self, _: Arc<dyn ColumnarSnapshot>) -> Result<()> {
             Err(Error::not_implemented("mock"))
         }
-        fn rebind_cask(&mut self, _: Arc<dyn PersistedTable>) -> Result<()> {
+        fn rebind_cask(&mut self, _: Arc<dyn ColumnarSnapshot>) -> Result<()> {
             Err(Error::not_implemented("mock"))
         }
         fn refuse_keys_since(&mut self, _: &dyn RowStorage, _: &[Chunk]) -> Result<()> {

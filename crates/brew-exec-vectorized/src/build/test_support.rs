@@ -7,7 +7,7 @@ use brew_catalog::{Catalog, QualifiedName, View};
 use brew_common::{Error, Field, Result};
 use brew_storage::TableResolver;
 use brew_storage::engine::TableStorage;
-use brew_storage::persisted::PersistedTable;
+use brew_storage::persisted::ColumnarSnapshot;
 use brew_storage_cask::CaskTable;
 
 #[derive(Debug, Default)]
@@ -39,7 +39,7 @@ impl TestStore {
         Ok(())
     }
 
-    pub(crate) fn create_cask_table(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
+    pub(crate) fn create_cask_table(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
         let name = QualifiedName::new("memory", "main", reader.table_name());
         let key = Self::key(&name.catalog, &name.schema, &name.table);
         let columns = reader.fields().to_vec();

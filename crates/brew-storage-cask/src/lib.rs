@@ -71,7 +71,7 @@ pub use brew_storage::persisted::{
     PairFrequencyCounts, PatchedRows, StoredForeign, StoredIndex, StoredPart, ViewEntry,
 };
 pub use cask::CaskTable;
-pub use engine::{CaskAttachedStorage, CaskStorageEngine, CaskTableStorage, cask_reader};
+pub use engine::{CaskAttachedStorage, CaskStorageEngine, cask_reader};
 pub use store::CaskStore;
 pub mod grams;
 pub mod graph;

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::datasource::{ScanCapabilities, ScanRequest, TableScanner, TableStatistics};
 use crate::key_set::{KeySpec, Seen};
 use crate::memory::MemoryTable;
-use crate::persisted::{Constraints, PersistedTable, StoredPart};
+use crate::persisted::{Constraints, ColumnarSnapshot, StoredPart};
 use crate::points::{Point, Reach, Spot};
 use crate::rows::Rows;
 use crate::system_table::SystemTableProvider;
@@ -372,13 +372,13 @@ pub trait RowStorageMut: RowStorage + PointLookup {
     ///
     /// # Errors
     /// Returns an error if rows are already present or the persisted schema differs.
-    fn commit_cask(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()>;
+    fn commit_cask(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()>;
 
     /// Rebinds this table to a committed persisted snapshot holding the same schema and row count.
     ///
     /// # Errors
     /// Returns an error if the persisted schema or row count differs.
-    fn rebind_cask(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()>;
+    fn rebind_cask(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()>;
 
     /// Refuses rows in `chunks` whose key exists in `self` (committed) and did not exist in
     /// `before` (transaction snapshot).

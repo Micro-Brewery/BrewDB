@@ -12,31 +12,21 @@ use brew_vector::Chunk;
 use brew_storage::MemoryTable;
 use brew_storage::datasource::{ScanCapabilities, ScanRequest, TableScanner, TableStatistics};
 use brew_storage::engine::{
-    ExactAggregate, KeyRelation, PointLookup, RowLookup, RowStorage, RowStorageMut, TableStorage,
+    ExactAggregate, PointLookup, RowLookup, RowStorage, RowStorageMut, TableStorage,
     TableWriter, TxnContext,
 };
 use brew_storage::key_set::{KeySpec, Seen};
 use brew_storage::memory_engine::MemoryTableStorage;
-use brew_storage::persisted::{Constraints, PersistedTable, StoredPart};
+use brew_storage::persisted::{Constraints, ColumnarSnapshot, StoredPart};
 use brew_storage::points::{Point, Reach, Spot};
 use brew_storage::rows::Rows;
 
 use super::CaskTable;
 
 impl CaskTable {
-    /// Returns a trait-based [`TableStorage`] handle backed by this table's current rows.
-    ///
-    /// Pure persisted tables delegate directly to [`brew_storage::persisted::PersistedTable::to_table_storage`];
-    /// in-memory tables expose a [`MemoryTableStorage`] view.
-    #[must_use]
-    pub fn as_storage(&self) -> Arc<dyn TableStorage> {
-        match &self.rows {
-            Rows::Cask(reader) => reader.to_table_storage(),
-            Rows::Memory(mem) => {
-                Arc::new(MemoryTableStorage::from_table(self.columns.clone(), mem.clone()))
-            }
-            Rows::Grown(reader, _) | Rows::Masked(reader, ..) => reader.to_table_storage(),
-        }
+    // An append or a mask invalidates the base reader's row numbering and aggregates.
+    fn committed_reader(&self) -> Option<Arc<crate::Reader>> {
+        self.rows.stored().and_then(crate::cask_reader).cloned().map(Arc::new)
     }
 
     /// What every stored part of one column is encoded as, which is what `pragma_storage_info`
@@ -326,11 +316,11 @@ impl RowStorageMut for CaskTable {
         CaskTable::put_back(self, rows);
     }
 
-    fn commit_cask(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
+    fn commit_cask(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
         CaskTable::commit_cask(self, reader)
     }
 
-    fn rebind_cask(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
+    fn rebind_cask(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
         CaskTable::rebind_cask(self, reader)
     }
 
@@ -496,23 +486,26 @@ impl TableStorage for CaskTable {
         txn: &TxnContext,
         request: &ScanRequest,
     ) -> Result<Arc<dyn TableScanner>> {
-        self.as_storage().create_scanner(txn, request)
+        if let Rows::Memory(mem) = &self.rows {
+            return MemoryTableStorage::from_table(self.columns.clone(), mem.clone()).create_scanner(txn, request);
+        }
+        crate::engine::scanner(&self.rows, &self.columns, request)
     }
 
     fn create_writer(&self, txn: &TxnContext) -> Result<Box<dyn TableWriter>> {
-        self.as_storage().create_writer(txn)
+        let reader = self.committed_reader().ok_or_else(|| brew_common::Error::not_implemented("direct writes require a committed snapshot without local changes"))?;
+        crate::engine::writer(reader, txn)
     }
 
     fn row_lookup(&self) -> Option<Arc<dyn RowLookup>> {
-        self.as_storage().row_lookup()
+        self.committed_reader().map(crate::engine::lookup)
     }
 
     fn exact_aggregate(&self) -> Option<Arc<dyn ExactAggregate>> {
-        self.as_storage().exact_aggregate()
-    }
-
-    fn key_relation(&self, name: &str) -> Option<Arc<dyn KeyRelation>> {
-        self.as_storage().key_relation(name)
+        if let Rows::Memory(mem) = &self.rows {
+            return MemoryTableStorage::from_table(self.columns.clone(), mem.clone()).exact_aggregate();
+        }
+        self.committed_reader().map(crate::engine::aggregate)
     }
 
     fn point_lookup(&self) -> Option<&dyn PointLookup> {

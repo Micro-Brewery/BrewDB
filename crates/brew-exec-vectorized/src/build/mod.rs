@@ -2344,7 +2344,7 @@ fn summary_schema(plan: &Plan, index: u32, aggregates: Slice) -> Result<Schema> 
 }
 
 type GroupedDistinctIndex<'a> =
-    (&'a dyn brew_storage::persisted::PersistedTable, usize, usize, LogicalType);
+    (&'a dyn brew_storage::persisted::ColumnarSnapshot, usize, usize, LogicalType);
 
 /// A native row-preserving projection usable for a bound grouped distinct aggregate.
 ///

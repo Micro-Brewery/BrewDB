@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use brew_common::{Clustering, Error, Field, IdentifierCompare, LogicalType, Result, SqlState};
 
 use brew_storage::MemoryTable;
-use brew_storage::persisted::PersistedTable;
+use brew_storage::persisted::ColumnarSnapshot;
 use brew_storage::points::Points;
 use brew_storage::rows::Rows;
 
@@ -137,7 +137,7 @@ impl CaskTable {
         })
     }
 
-    /// Opens a [`CaskTable`] backed by a committed [`PersistedTable`] snapshot.
+    /// Opens a [`CaskTable`] backed by a committed [`ColumnarSnapshot`] snapshot.
     ///
     /// # Errors
     ///
@@ -147,7 +147,7 @@ impl CaskTable {
         catalog: impl Into<String>,
         schema: impl Into<String>,
         table: impl Into<String>,
-        reader: Arc<dyn PersistedTable>,
+        reader: Arc<dyn ColumnarSnapshot>,
         guards: Vec<KeySpec>,
         non_unique_indexes: Vec<Vec<usize>>,
     ) -> Result<Self> {
