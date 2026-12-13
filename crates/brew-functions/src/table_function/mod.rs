@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use brew_common::{Error, Field, Result, Value};
+use brew_common::{Error, Field, LogicalType, Result, Value};
 
 use brew_storage::engine::{TableStorage, TxnContext};
 use brew_storage::table_scanner::{ScanCapabilities, ScanRequest, TableScanner, TableStatistics};
@@ -26,11 +26,69 @@ pub struct TableFunctionArgs {
     pub named: BTreeMap<String, Value>,
 }
 
+/// Arguments for binding a relation without opening its scanner.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadBindArgs<'a> {
+    /// Evaluated arguments for the table function.
+    pub arguments: &'a TableFunctionArgs,
+    pub context: TableFunctionBindContext<'a>,
+    /// Destination schema for COPY FROM, when the reader can use type hints.
+    pub target: Option<&'a [Field]>,
+    /// Normalized SQL options in source order. Direct callers may use `arguments.named`.
+    pub options: &'a [(&'static str, Value)],
+}
+
+impl<'a> ReadBindArgs<'a> {
+    #[must_use]
+    pub fn new(arguments: &'a TableFunctionArgs, context: TableFunctionBindContext<'a>) -> Self {
+        Self { arguments, context, target: None, options: &[] }
+    }
+}
+
+/// Type and constant value of a COPY option before format-specific validation.
+#[derive(Debug, Clone)]
+pub struct Written {
+    pub ty: LogicalType,
+    pub value: Option<Value>,
+    /// A deferred expression error for options that require a constant.
+    pub failed: Option<Error>,
+}
+
+impl Written {
+    /// Whether the option was written as a NULL of any type.
+    #[must_use]
+    pub fn null(&self) -> bool {
+        self.value.as_ref().is_some_and(Value::is_null)
+    }
+}
+
+/// One COPY option with both its original spelling and any folded value.
+#[derive(Debug, Clone)]
+pub struct WriteOption {
+    pub name: String,
+    /// A bare option has no value text.
+    pub text: Option<String>,
+    pub written: Option<Written>,
+}
+
+/// Borrowed inputs for validating a COPY TO target before execution.
+#[derive(Debug, Clone, Copy)]
+pub struct WriteBindArgs<'a> {
+    pub path: &'a str,
+    /// The format key selected by explicit option or inferred from the path.
+    pub format: &'a str,
+    /// Query output in column order.
+    pub schema: &'a [Field],
+    /// Options in source order, including any duplicates.
+    pub options: &'a [WriteOption],
+    pub context: TableFunctionBindContext<'a>,
+}
+
 /// Argument types presented to an extension before evaluation.
 #[derive(Debug, Clone, Default)]
 pub struct TableFunctionTypes {
-    pub positional: Vec<brew_common::LogicalType>,
-    pub named: BTreeMap<String, brew_common::LogicalType>,
+    pub positional: Vec<LogicalType>,
+    pub named: BTreeMap<String, LogicalType>,
 }
 
 /// A fixed output schema and the argument types selected by overload resolution.
@@ -109,6 +167,12 @@ pub trait TableFunction: Debug + Send + Sync {
         &[]
     }
 
+    /// Formats for which this implementation is the default. These keys are
+    /// independent of the SQL names and aliases of the function.
+    fn format_keys(&self) -> &[&str] {
+        &[]
+    }
+
     /// Optional human-readable description exposed to metadata table functions.
     fn description(&self) -> &str {
         ""
@@ -150,11 +214,38 @@ pub trait TableFunction: Debug + Send + Sync {
         Ok(None)
     }
 
+    /// Bind a read into immutable storage. Extensions that supply bind data
+    /// and a scanner retain their chosen implementation in a read-only adapter.
+    ///
+    /// # Errors
+    /// Rejects invalid arguments or inaccessible metadata.
+    fn bind_read(self: Arc<Self>, args: &ReadBindArgs<'_>) -> Result<Arc<dyn TableStorage>>
+    where
+        Self: 'static,
+    {
+        let data = self.bind_with_context(args.arguments, args.context)?;
+        if let Some(storage) = data.storage() {
+            return Ok(storage);
+        }
+        Ok(Arc::new(TableFunctionStorage { function: self, binding: Invocation::Constant(data) }))
+    }
+
+    /// Bind a writer target without creating or modifying output files.
+    /// Each execution obtains its writer from [`TableStorage::create_writer`].
+    ///
+    /// # Errors
+    /// Read-only functions reject writes during binding.
+    fn bind_write(&self, args: &WriteBindArgs<'_>) -> Result<Arc<dyn TableStorage>> {
+        Err(Error::binder(format!("format {} does not support COPY TO", args.format)))
+    }
+
     /// Resolves schema, file lists, and bind-time metadata from arguments.
     ///
     /// # Errors
     /// Returns an error if arguments are invalid or external metadata cannot be read.
-    fn bind(&self, args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>>;
+    fn bind(&self, _args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
+        Err(Error::binder(format!("{} does not support reading", self.name())))
+    }
 
     /// Context-aware bind hook for table functions that inspect session or catalog state.
     ///
@@ -176,15 +267,17 @@ pub trait TableFunction: Debug + Send + Sync {
     /// Returns an error if scan initialization fails.
     fn create_scanner(
         &self,
-        bind_data: &Arc<dyn TableFunctionBindData>,
-        request: &ScanRequest,
-    ) -> Result<Arc<dyn TableScanner>>;
+        _bind_data: &Arc<dyn TableFunctionBindData>,
+        _request: &ScanRequest,
+    ) -> Result<Arc<dyn TableScanner>> {
+        Err(Error::binder(format!("{} does not supply a standalone scanner", self.name())))
+    }
 }
 
 /// A bound invocation is a read-only relation. It holds no per-execution cursor or work queue.
 #[derive(Debug)]
-pub struct TableFunctionStorage {
-    function: Arc<dyn TableFunction>,
+pub struct TableFunctionStorage<F: TableFunction + ?Sized = dyn TableFunction> {
+    function: Arc<F>,
     binding: Invocation,
 }
 
@@ -236,7 +329,7 @@ impl TableFunctionStorage {
 struct UnknownStatistics;
 impl TableStatistics for UnknownStatistics {}
 
-impl TableStorage for TableFunctionStorage {
+impl<F: TableFunction + ?Sized + 'static> TableStorage for TableFunctionStorage<F> {
     fn as_any(&self) -> &dyn Any {
         self
     }
