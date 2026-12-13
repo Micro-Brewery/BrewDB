@@ -12,9 +12,6 @@ use brew_vector::Chunk;
 use crate::cask::rows::CaskRows;
 use brew_storage::MemoryTable;
 use brew_storage::RowAccess;
-use brew_storage::datasource::{
-    ColumnStatistics, ScanCapabilities, ScanRequest, TableScanner, TableStatistics,
-};
 use brew_storage::engine::{
     ExactAggregate, PointLookup, RowLookup, RowStorage, RowStorageMut, TableStorage, TableWriter,
     TxnContext,
@@ -23,6 +20,9 @@ use brew_storage::key_set::{KeySpec, Seen};
 use brew_storage::memory_engine::MemoryTableStorage;
 use brew_storage::persisted::{ColumnarSnapshot, Constraints, StoredPart};
 use brew_storage::points::{Point, Reach, Spot};
+use brew_storage::table_scanner::{
+    ColumnStatistics, ScanCapabilities, ScanRequest, TableScanner, TableStatistics,
+};
 
 use super::CaskTable;
 

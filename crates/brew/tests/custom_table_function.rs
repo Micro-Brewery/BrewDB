@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use brew::functions::{ReplacementScan, TableFunction, TableFunctionArgs, TableFunctionBindData};
 use brew::{Database, Field, LogicalType, Result, Value};
-use brew_storage::datasource::{
+use brew_storage::table_scanner::{
     DataSource, FilterPushdown, LocalScanCursor, MorselPlan, ScanHints, ScanRequest, SourceStatus,
 };
 use brew_vector::{Chunk, Vector};
@@ -98,9 +98,17 @@ impl DataSource for CustomSeqSource {
 #[derive(Debug, Default)]
 struct CustomSeqFunction {
     runtime: bool,
+    names: Option<[&'static str; 2]>,
     opens: AtomicUsize,
     pushdown: bool,
     requests: Mutex<Vec<ScanRequest>>,
+}
+
+impl CustomSeqFunction {
+    fn fields(&self) -> Vec<Field> {
+        let [id, label] = self.names.unwrap_or(["id", "label"]);
+        vec![Field::new(id, LogicalType::BigInt), Field::new(label, LogicalType::Varchar)]
+    }
 }
 
 impl TableFunction for CustomSeqFunction {
@@ -123,13 +131,7 @@ impl TableFunction for CustomSeqFunction {
         for ty in arguments.named.values_mut() {
             *ty = LogicalType::Varchar;
         }
-        Ok(Some(brew::functions::TableFunctionSignature {
-            arguments,
-            fields: vec![
-                Field::new("id", LogicalType::BigInt),
-                Field::new("label", LogicalType::Varchar),
-            ],
-        }))
+        Ok(Some(brew::functions::TableFunctionSignature { arguments, fields: self.fields() }))
     }
 
     fn supports_projection_pushdown(&self) -> bool {
@@ -162,14 +164,7 @@ impl TableFunction for CustomSeqFunction {
             Some(Value::Varchar(s)) => s.clone(),
             _ => "row_".to_string(),
         };
-        Ok(Arc::new(CustomSeqBind {
-            schema: vec![
-                Field::new("id", LogicalType::BigInt),
-                Field::new("label", LogicalType::Varchar),
-            ],
-            count,
-            prefix,
-        }))
+        Ok(Arc::new(CustomSeqBind { schema: self.fields(), count, prefix }))
     }
 
     fn create_scan(
@@ -273,6 +268,26 @@ fn each_execution_opens_one_scanner_after_planning() -> Result<()> {
 }
 
 #[test]
+fn projected_aliases_keep_their_source_positions() -> Result<()> {
+    for pushdown in [false, true] {
+        let db = Database::new();
+        let function =
+            Arc::new(CustomSeqFunction { names: Some(["x", "X"]), pushdown, ..Default::default() });
+        db.register_table_function(function.clone())?;
+        assert_eq!(
+            db.value("SELECT b FROM custom_seq(1) AS t(a,b)")?,
+            Value::Varchar("row_1".into())
+        );
+        let request = function.requests.lock().unwrap().pop().unwrap();
+        assert_eq!(request.columns, if pushdown { vec![1] } else { vec![] });
+        let result = db.query("SELECT b, a FROM custom_seq(1) AS t(a,b)")?;
+        assert_eq!(result.value_at(0, 0), Value::Varchar("row_1".into()));
+        assert_eq!(result.value_at(0, 1), Value::BigInt(1));
+    }
+    Ok(())
+}
+
+#[test]
 fn negotiated_scan_uses_source_ids_and_preserves_residual_filters() -> Result<()> {
     let db = Database::new();
     let function = Arc::new(CustomSeqFunction { pushdown: true, ..Default::default() });
@@ -355,6 +370,28 @@ fn typed_arguments_are_evaluated_for_each_execution() -> Result<()> {
         );
     }
     assert!(db.query("SELECT * FROM custom_seq(1, wrong := 2)").is_err());
+    Ok(())
+}
+
+#[test]
+fn volatile_named_argument_is_evaluated_once_for_a_rewritten_join() -> Result<()> {
+    for join in ["FULL", "SEMI"] {
+        let db = Database::new();
+        let function =
+            Arc::new(CustomSeqFunction { runtime: true, pushdown: true, ..Default::default() });
+        db.register_table_function(function.clone())?;
+        db.execute("CREATE SEQUENCE q")?;
+        db.execute("CREATE TABLE r(b VARCHAR)")?;
+        db.execute("INSERT INTO r VALUES ('11')")?;
+        let result = db.query(&format!(
+            "SELECT l.label FROM custom_seq(1, prefix := nextval('q')::VARCHAR) l
+             {join} JOIN r ON EXISTS (SELECT 1 WHERE l.label = r.b)"
+        ))?;
+        assert_eq!(result.rows().count(), 1, "{join} JOIN");
+        assert_eq!(result.value_at(0, 0), Value::Varchar("11".into()));
+        assert_eq!(db.value("SELECT currval('q')")?, Value::BigInt(1));
+        assert_eq!(function.opens.load(Ordering::Relaxed), 1);
+    }
     Ok(())
 }
 

@@ -11,8 +11,8 @@ use crate::plan::{ExprRef, NodeRef, Slice, StrRef, ValueRef};
 use brew_common::bounds::{Frequencies, Zones};
 use brew_common::{ColumnFacts, Error, Field, LogicalType, Origin, Result, Span, Stat, Value};
 use brew_expr::{AggregateExpr, Arm, ColumnBinding, SortKey, WindowExpr};
-use brew_storage::datasource::{ScanCapabilities, ScanRequest};
 use brew_storage::engine::TableStorage;
+use brew_storage::table_scanner::{ScanCapabilities, ScanRequest};
 
 /// A scan's stable binding and the per-occurrence request chosen by the optimizer.
 #[derive(Debug, Clone)]

@@ -14,9 +14,6 @@ use brew_common::Provenance;
 use brew_common::bounds::{Bound, Frequencies, Zones};
 use brew_common::{Clustering, ColumnFacts, Error, Field, Result, Stat, Value};
 use brew_io::vfs::Location;
-use brew_storage::datasource::{
-    LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus, TableScanner,
-};
 use brew_storage::engine::{
     AttachedStorage, ExactAggregate, ExactAggregateOp, RowLookup, StorageEngine, StorageOptions,
     TableStorage, TableWriter, TxnContext,
@@ -25,6 +22,9 @@ use brew_storage::persisted::{
     ColumnarSnapshot, Constraints, FrequencyCodes, FrequencyOccurrences, FrequencyPrefix, GoneRows,
     SnapshotAggregates, SnapshotIndexes, SnapshotLinks, SnapshotProjections, SnapshotPruning,
     SnapshotRead, SnapshotStatistics, StoredPart,
+};
+use brew_storage::table_scanner::{
+    LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus, TableScanner,
 };
 use brew_storage::{Probe, Range};
 use brew_vector::encoding::sequence::Sequence;

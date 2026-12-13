@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use brew_common::Stat;
-use brew_storage::datasource::TableStatistics;
+use brew_storage::table_scanner::TableStatistics;
 
 pub use crate::operators::logical_operator::{ExpressionRoot, ExpressionScope, LogicalOperator};
 pub use crate::optimizer::pass::{
