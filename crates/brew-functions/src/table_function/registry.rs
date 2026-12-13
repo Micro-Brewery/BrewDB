@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
-use brew_common::function_id::FunctionId;
 use brew_common::{Error, Result};
+use brew_expr::function::FunctionId;
 
 use super::TableFunction;
 

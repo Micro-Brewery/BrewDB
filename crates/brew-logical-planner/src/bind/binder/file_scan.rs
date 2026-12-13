@@ -1,7 +1,7 @@
 //! Table functions, external file scans (Parquet/CSV/JSON), pragmas, and replacement scans.
 
 use super::*;
-use brew_common::function_id::FunctionId;
+use brew_expr::function::FunctionId;
 use brew_functions::file_bind::{FileBinding, FileSettings};
 use brew_functions::file_scan::FileTableStorage;
 use brew_functions::table::NamedParameter;

@@ -17,7 +17,7 @@ use brew_storage::engine::TableStorage;
 /// A scan's stable binding and the per-occurrence request chosen by the optimizer.
 #[derive(Debug, Clone)]
 pub struct BoundTableScan {
-    pub id: Option<brew_common::function_id::FunctionId>,
+    pub id: Option<brew_expr::function::FunctionId>,
     pub storage: Arc<dyn TableStorage>,
     pub request: ScanRequest,
 }
@@ -141,7 +141,7 @@ impl Plan {
     pub fn bind_table_function(
         &mut self,
         index: u32,
-        id: brew_common::function_id::FunctionId,
+        id: brew_expr::function::FunctionId,
         storage: Arc<dyn TableStorage>,
     ) {
         self.bind_scan(index, Some(id), storage);
@@ -150,7 +150,7 @@ impl Plan {
     pub(crate) fn bind_scan(
         &mut self,
         index: u32,
-        id: Option<brew_common::function_id::FunctionId>,
+        id: Option<brew_expr::function::FunctionId>,
         storage: Arc<dyn TableStorage>,
     ) {
         let columns = (0..storage.schema().len()).collect();

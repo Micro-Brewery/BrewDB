@@ -22,6 +22,22 @@ fn collect_all(source: &dyn brew_storage::datasource::TableScanner) -> Result<Ve
 }
 
 #[test]
+fn table_aliases_and_typed_expressions_share_one_identity_space() -> Result<()> {
+    use brew_functions::registry::FunctionSet;
+
+    let functions = FunctionSet::builtins(|_| Ok(()))?;
+    let snapshot = functions.snapshot();
+    let scalar = snapshot.expressions.resolve("abs", &[LogicalType::Integer])?.unwrap();
+    let table = snapshot.tables.id("read_parquet").unwrap();
+    assert_eq!(snapshot.tables.id("parquet_scan"), Some(table));
+    assert_ne!(scalar.id(), table);
+    for name in snapshot.tables.names() {
+        assert_ne!(snapshot.tables.id(&name), Some(scalar.id()));
+    }
+    Ok(())
+}
+
+#[test]
 fn builtin_function_view_assembles_all_families() -> Result<()> {
     let view = builtin_function_view()?;
     assert!(view.version() > 0);
