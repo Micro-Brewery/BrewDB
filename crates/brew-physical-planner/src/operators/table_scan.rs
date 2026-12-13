@@ -6,8 +6,10 @@ use std::sync::{Arc, Mutex};
 use brew_common::bounds::{Bound, Op};
 use brew_common::{Error, LogicalType, Result};
 use brew_expr::{ColumnBinding, ExprRef};
-use brew_storage::datasource::{LocalScanCursor, ScanHints, ScanRequest, ScanStatus, TableScanner};
 use brew_storage::engine::TableStorage;
+use brew_storage::table_scanner::{
+    LocalScanCursor, ScanHints, ScanRequest, ScanStatus, TableScanner,
+};
 
 use crate::{
     Boundedness, ExecutionCapabilities, OperatorContext, OperatorStates, PhysicalOperator,

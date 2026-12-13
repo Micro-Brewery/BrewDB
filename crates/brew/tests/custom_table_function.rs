@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use brew::functions::{ReplacementScan, TableFunction, TableFunctionArgs, TableFunctionBindData};
 use brew::{Database, Field, LogicalType, Result, Value};
-use brew_storage::datasource::{
+use brew_storage::table_scanner::{
     DataSource, FilterPushdown, LocalScanCursor, MorselPlan, ScanHints, ScanRequest, SourceStatus,
 };
 use brew_vector::{Chunk, Vector};

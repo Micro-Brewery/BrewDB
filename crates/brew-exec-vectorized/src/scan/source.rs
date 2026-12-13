@@ -31,10 +31,12 @@ use brew_pipeline::{Compaction, Gauge, narrow};
 use brew_pipeline::{Morsel, Progress};
 use brew_storage::Probe;
 use brew_storage::Rows;
-use brew_storage::datasource::{LocalScanCursor, ScanHints, ScanRequest, ScanStatus, TableScanner};
 use brew_storage::engine::{TableStorage, TxnContext, TxnId};
 use brew_storage::graph_model::{NO_PARENT, Rid, Rids};
 use brew_storage::persisted::{PersistedTable, RunProjectionScanner};
+use brew_storage::table_scanner::{
+    LocalScanCursor, ScanHints, ScanRequest, ScanStatus, TableScanner,
+};
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
 
@@ -3693,7 +3695,7 @@ impl<'a> ScannerCursor<'a> {
                 !has_row_number
                     && request.columns.contains(&test.column)
                     && table.filter_pushdown(test)
-                        != brew_storage::datasource::FilterPushdown::Unsupported
+                        != brew_storage::table_scanner::FilterPushdown::Unsupported
             });
             if !table.capabilities().limit_pushdown {
                 request.limit = None;
@@ -3705,7 +3707,7 @@ impl<'a> ScannerCursor<'a> {
                         let column = columns.get(*at).copied().flatten()?;
                         let test = Test { column, op: *op, value: value.clone() };
                         (table.filter_pushdown(&test)
-                            != brew_storage::datasource::FilterPushdown::Unsupported)
+                            != brew_storage::table_scanner::FilterPushdown::Unsupported)
                             .then_some(test)
                     })
                     .collect();
@@ -4847,7 +4849,7 @@ mod tests {
         )
         .unwrap();
         let request =
-            brew_storage::datasource::ScanRequest { columns: vec![0, 1], ..Default::default() };
+            brew_storage::table_scanner::ScanRequest { columns: vec![0, 1], ..Default::default() };
         FileScanCursor::physical(&storage, &request, call.index, tests, None, None)
             .expect("the fixture is there")
     }

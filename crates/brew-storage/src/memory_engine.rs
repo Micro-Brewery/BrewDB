@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
-use crate::datasource::{
+use crate::table_scanner::{
     ColumnStatistics, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
     ScanStatus, TableScanner, TableStatistics,
 };

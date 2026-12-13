@@ -9,13 +9,13 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use crate::datasource::{ScanCapabilities, ScanRequest, TableScanner, TableStatistics};
 use crate::key_set::{KeySpec, Seen};
 use crate::memory::MemoryTable;
 use crate::persisted::{Constraints, PersistedTable, StoredPart};
 use crate::points::{Point, Reach, Spot};
 use crate::rows::Rows;
 use crate::system_table::SystemTableProvider;
+use crate::table_scanner::{ScanCapabilities, ScanRequest, TableScanner, TableStatistics};
 use brew_common::{Clustering, Field, Result, Value};
 use brew_io::vfs::Location;
 use brew_vector::Chunk;
@@ -520,11 +520,11 @@ pub trait TableStorage: Debug + Send + Sync {
     fn filter_pushdown(
         &self,
         _test: &brew_common::bounds::Test,
-    ) -> crate::datasource::FilterPushdown {
+    ) -> crate::table_scanner::FilterPushdown {
         if self.capabilities().filter_pushdown {
-            crate::datasource::FilterPushdown::Inexact
+            crate::table_scanner::FilterPushdown::Inexact
         } else {
-            crate::datasource::FilterPushdown::Unsupported
+            crate::table_scanner::FilterPushdown::Unsupported
         }
     }
 

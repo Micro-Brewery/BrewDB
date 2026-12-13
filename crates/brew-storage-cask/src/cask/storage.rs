@@ -10,7 +10,6 @@ use brew_common::{Clustering, ColumnFacts, Field, Result, Value};
 use brew_vector::Chunk;
 
 use brew_storage::MemoryTable;
-use brew_storage::datasource::{ScanCapabilities, ScanRequest, TableScanner, TableStatistics};
 use brew_storage::engine::{
     ExactAggregate, KeyRelation, PointLookup, RowLookup, RowStorage, RowStorageMut, TableStorage,
     TableWriter, TxnContext,
@@ -20,6 +19,7 @@ use brew_storage::memory_engine::MemoryTableStorage;
 use brew_storage::persisted::{Constraints, PersistedTable, StoredPart};
 use brew_storage::points::{Point, Reach, Spot};
 use brew_storage::rows::Rows;
+use brew_storage::table_scanner::{ScanCapabilities, ScanRequest, TableScanner, TableStatistics};
 
 use super::CaskTable;
 

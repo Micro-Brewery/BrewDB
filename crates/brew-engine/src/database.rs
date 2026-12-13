@@ -296,7 +296,10 @@ impl Database {
         &self,
         function: Arc<dyn brew_storage::table_function::TableFunction>,
     ) -> Result<brew_expr::function::FunctionId> {
-        let registration = brew_storage::table_function::TableRegistration::new(function)?;
+        // Keep the extension alive until both guards drop. On a name conflict its
+        // destructor may call back into the database to inspect other functions.
+        let registration =
+            brew_storage::table_function::TableRegistration::new(Arc::clone(&function))?;
         let state = self.shared.read();
         for name in registration.names() {
             if matches!(name, "query" | "query_table" | "test_all_types" | "test_vector_types")
@@ -701,6 +704,48 @@ mod tests {
     use crate::persistence::publish;
 
     #[test]
+    fn rejected_table_function_drops_outside_registry_lock() {
+        use brew_storage::table_function::{
+            TableFunction, TableFunctionArgs, TableFunctionBindData,
+        };
+        use brew_storage::table_scanner::{ScanRequest, TableScanner};
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct Conflict(Database);
+
+        impl TableFunction for Conflict {
+            fn name(&self) -> &str {
+                "range"
+            }
+            fn bind(
+                &self,
+                _: &TableFunctionArgs,
+            ) -> brew_common::Result<Arc<dyn TableFunctionBindData>> {
+                unreachable!()
+            }
+            fn create_scan(
+                &self,
+                _: &Arc<dyn TableFunctionBindData>,
+                _: &ScanRequest,
+            ) -> brew_common::Result<Arc<dyn TableScanner>> {
+                unreachable!()
+            }
+        }
+
+        impl Drop for Conflict {
+            fn drop(&mut self) {
+                // A blocking call to functions() here would hang on regression.
+                assert!(self.0.shared.instance.functions.try_lock().is_ok());
+            }
+        }
+
+        let db = Database::new();
+        let error = db.register_table_function(Arc::new(Conflict(db.clone()))).unwrap_err();
+        assert!(error.message().contains("conflict for range"));
+    }
+
+    #[test]
     fn connection_handles_share_one_instance_without_sharing_new_session_state() {
         let database = Database::new();
         let cloned = database.clone();
@@ -1027,8 +1072,8 @@ mod tests {
     fn catalog_snapshot_manager_exposes_memory_and_cask_table_storage() {
         use brew_catalog::{CatalogSnapshot, EntryKind, QualifiedName};
         use brew_common::Value;
-        use brew_storage::datasource::{ScanHints, ScanRequest, ScanStatus};
         use brew_storage::engine::{ExactAggregateOp, TxnContext, TxnId};
+        use brew_storage::table_scanner::{ScanHints, ScanRequest, ScanStatus};
         use brew_vector::Chunk;
 
         let path = std::env::temp_dir().join(format!(

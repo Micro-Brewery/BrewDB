@@ -43,7 +43,7 @@ pub trait VectorizedOperatorLowerer: Debug + Send + Sync {
     fn try_lower(&self, operator: &dyn PhysicalOperator) -> Result<Option<LoweredStage>>;
 }
 
-/// Built-in lowerer translating [`TableScan`] backed by a [`brew_storage::datasource::TableScanner`] directly into [`TableScannerAdapter`].
+/// Built-in lowerer translating [`TableScan`] backed by a [`brew_storage::table_scanner::TableScanner`] directly into [`TableScannerAdapter`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ScanLowerer;
 
@@ -181,7 +181,7 @@ mod tests {
     use brew_physical_planner::{Operator, PhysicalPlan, TableScan};
     use brew_pipeline::meta::GlobalSinkState;
     use brew_pipeline::{ExecutionContext, LocalSinkState, PipelineExecutor, SinkStatus};
-    use brew_storage::datasource::{
+    use brew_storage::table_scanner::{
         LocalScanCursor, MorselPlan, ScanHints, ScanStatus, TableScanner,
     };
     use brew_vector::{Chunk, Vector};
