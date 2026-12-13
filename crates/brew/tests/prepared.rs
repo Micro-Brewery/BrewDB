@@ -236,6 +236,17 @@ fn prepare_and_execute_in_sql_take_values_by_position_or_by_name() {
 }
 
 #[test]
+fn repeated_execute_never_reuses_the_argument_query_as_the_result() {
+    let db = Database::new();
+    db.execute("PREPARE f AS SELECT count(*) FROM range($1 + 1)").expect("prepares");
+    for _ in 0..3 {
+        assert_eq!(executed(&db, "EXECUTE f(10)"), Value::BigInt(11));
+    }
+    db.execute("PREPARE f AS SELECT $1 + 2").expect("replaces");
+    assert_eq!(executed(&db, "EXECUTE f(10)"), Value::Integer(12));
+}
+
+#[test]
 fn an_executed_insert_writes_each_time() {
     let db = Database::new();
     db.execute("CREATE TABLE t (a INTEGER)").expect("creates");

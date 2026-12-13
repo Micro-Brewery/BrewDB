@@ -755,7 +755,7 @@ impl Shared {
                 // query runs, and a writer waits for the query as it waits for any other reader.
                 let state = WriteGuard::downgrade(state);
                 let (optimize_ns, rewrite_ns) = optimized(&mut plan, &context)?;
-                if parameters.is_empty() {
+                if cancel.is_top_level() && parameters.is_empty() {
                     self.remember_cask_aggregate(sql, stmt, &plan, &state);
                     self.remember_simple(sql, stmt, &plan, &state, &session);
                 }

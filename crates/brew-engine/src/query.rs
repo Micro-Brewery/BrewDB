@@ -393,7 +393,7 @@ impl Shared {
         match bound {
             Bound::Query(mut plan) => {
                 let (optimize_ns, rewrite_ns) = optimized(&mut plan, &context)?;
-                if parameters.is_empty() {
+                if cancel.is_top_level() && parameters.is_empty() {
                     self.remember_cask_aggregate(sql, stmt, &plan, &state);
                     self.remember_simple(sql, stmt, &plan, &state, &session);
                 }
