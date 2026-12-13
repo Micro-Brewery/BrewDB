@@ -1,6 +1,6 @@
 //! Built-in pure in-memory [`TableFunction`] implementations backed by [`TableScanner`].
 //!
-//! The file readers registered by `brew-formats` use the format inspector and share the
+//! The file readers registered by `brew-formats` use [`crate::file_scan`] and share the
 //! same [`brew_storage::table_function::TableFunctionRegistry`].
 
 use std::sync::Arc;
@@ -638,6 +638,24 @@ pub fn metadata_chunks(
 
 fn rows_to_chunks(schema: &[Field], rows: &[Vec<Value>]) -> Result<Vec<Chunk>> {
     metadata_chunks("metadata", schema, rows, &(0..schema.len()).collect::<Vec<_>>())
+}
+
+pub(crate) fn metadata_scan(
+    name: &'static str,
+    schema: &[Field],
+    rows: &[Vec<Value>],
+    request: &ScanRequest,
+) -> Result<Arc<dyn TableScanner>> {
+    let (projection, output) = projection_indices(schema, request)?;
+    let chunks = metadata_chunks(name, schema, rows, &projection)?;
+    Ok(metadata_scanner(
+        name,
+        (0..output.len()).collect(),
+        output,
+        chunks,
+        rows.len() as u64,
+        request.limit,
+    ))
 }
 
 fn create_static_scan(

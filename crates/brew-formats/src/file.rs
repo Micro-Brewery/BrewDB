@@ -1,4 +1,4 @@
-//! The table functions that read a file, which today are `read_parquet` and `read_csv`.
+//! Format inspection and reader factories for file table functions.
 //!
 //! These are the ones `brew_functions::table` cannot finish resolving on its own, because their columns
 //! are in the file rather than in a table in this crate. So a caller resolves the call, gets

@@ -213,7 +213,9 @@ pub const FILE_ROW_NUMBER: &str = "file_row_number";
 /// A parameter looked up before folding the expression so unknown names fail first.
 #[derive(Debug, Clone, Copy)]
 pub struct NamedParameter {
+    pub(crate) function: TableFunction,
     pub name: &'static str,
+    pub(crate) wanted: &'static LogicalType,
 }
 
 impl NamedParameter {
@@ -231,7 +233,7 @@ impl NamedParameter {
             .parameters()
             .iter()
             .find(|(parameter, _)| parameter.eq_ignore_ascii_case(name));
-        let Some((parameter, _)) = known else {
+        let Some((parameter, wanted)) = known else {
             let candidates: Vec<String> = function
                 .parameters()
                 .iter()
@@ -255,7 +257,7 @@ impl NamedParameter {
                 candidates.join("\n")
             )));
         };
-        Ok(Self { name: parameter })
+        Ok(Self { function, name: parameter, wanted })
     }
 }
 
@@ -550,14 +552,7 @@ impl TableFunction {
     /// Whether this function prints a Parquet footer metadata table.
     #[must_use]
     pub const fn is_parquet_metadata(self) -> bool {
-        matches!(
-            self,
-            Self::ParquetMetadata
-                | Self::ParquetSchema
-                | Self::ParquetKvMetadata
-                | Self::ParquetFileMetadata
-                | Self::ParquetFullMetadata
-        )
+        self.parquet_metadata_kind().is_some()
     }
 
     /// Which of the JSON readers this is, and `None` for a function that is not one.

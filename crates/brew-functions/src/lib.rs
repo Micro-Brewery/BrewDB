@@ -2,9 +2,9 @@
 //!
 //! Rank 3 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
 //!
-//! External file-format table functions (`read_parquet`, `read_csv`, Hive partitioning) live in
-//! `brew-formats` above this crate so `brew-functions` stays completely free of I/O and file
-//! formats.
+//! [`file_scan`] provides shared file storage and work distribution. The concrete
+//! readers and file discovery come from `brew-formats` through
+//! [`brew_storage::format::FormatInspector`].
 
 #![forbid(unsafe_code)]
 
@@ -14,6 +14,9 @@ pub mod entrycatalog;
 pub mod evaluation;
 pub mod functioncatalog;
 pub use brew_common::implicit;
+pub mod file_bind;
+pub mod file_metadata;
+pub mod file_scan;
 pub mod kernels;
 pub mod nested;
 pub mod pragmacatalog;
