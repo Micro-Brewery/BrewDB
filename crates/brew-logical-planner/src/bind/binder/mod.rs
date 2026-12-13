@@ -3221,10 +3221,10 @@ fn volatile_node(plan: &Plan, node: NodeRef) -> bool {
             matched_relation.downcast_ref::<logical::Values>().copied()
         {
             plan.row_list(rows).iter().any(|&row| any(row))
-        } else if let Some(logical::TableFunction { args, .. }) =
+        } else if let Some(logical::TableFunction { args, settings, .. }) =
             matched_relation.function_scan().copied()
         {
-            any(args)
+            any(args) || any(settings)
         } else if let Some((conditions,)) = matched_relation
             .downcast_ref::<logical::Join>()
             .copied()
