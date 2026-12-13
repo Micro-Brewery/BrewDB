@@ -21,6 +21,7 @@ brew-catalog.workspace = true
 brew-vector.workspace = true
 brew-storage.workspace = true
 brew-storage-cask.workspace = true
+brew-storage-file.workspace = true
 
 [features]
 default = []

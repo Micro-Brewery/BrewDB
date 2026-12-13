@@ -399,13 +399,22 @@ impl Database {
     /// If the compiled-in default function set contains conflicting definitions.
     #[must_use]
     pub fn with_config(config: Config) -> Self {
+        let functions =
+            crate::functions::builtins().expect("default function set has no conflicts");
+        Self::with_functions(config, functions)
+    }
+
+    /// Build an in-memory instance with the function set assembled by the caller.
+    #[must_use]
+    pub fn with_functions(
+        config: Config,
+        functions: brew_functions::registry::FunctionSet,
+    ) -> Self {
         crate::ensure_runtime_registered();
         let memory = Memory::new(config.memory_limit());
         let pool = runtime(&config);
         let writable = !config.read_only();
         let settings = Settings::new(config);
-        let functions =
-            crate::functions::builtins().expect("default function set has no conflicts");
         let mut storage_engines: HashMap<String, Arc<dyn StorageEngine>> = HashMap::new();
         storage_engines.insert("memory".to_string(), Arc::new(InMemoryStorageEngine::new()));
         let instance = DatabaseInstance {
@@ -495,9 +504,21 @@ impl Database {
     ///
     /// When the file exists and is not a Cask database this build can read.
     pub fn open_with(path: &str, config: Config) -> Result<Self> {
+        Self::open_with_functions(path, config, crate::functions::builtins()?)
+    }
+
+    /// Open an instance with a private set of registered functions.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot be opened or recovered.
+    pub fn open_with_functions(
+        path: &str,
+        config: Config,
+        functions: brew_functions::registry::FunctionSet,
+    ) -> Result<Self> {
         crate::ensure_runtime_registered();
         if path.is_empty() || path == MEMORY {
-            return Ok(Self::with_config(config));
+            return Ok(Self::with_functions(config, functions));
         }
         let path = PathBuf::from(path);
         let mut state = DatabaseState::new();
@@ -509,7 +530,6 @@ impl Database {
         let memory = Memory::new(config.memory_limit());
         let pool = runtime(&config);
         let settings = Settings::new(config);
-        let functions = crate::functions::builtins()?;
         let mut storage_engines: HashMap<String, Arc<dyn StorageEngine>> = HashMap::new();
         storage_engines.insert("memory".to_string(), Arc::new(InMemoryStorageEngine::new()));
         let instance = DatabaseInstance {

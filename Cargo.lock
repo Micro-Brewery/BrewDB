@@ -62,6 +62,7 @@ dependencies = [
  "brew-parser-duckdb",
  "brew-storage",
  "brew-storage-cask",
+ "brew-storage-file",
  "brew-vector",
 ]
 
@@ -113,6 +114,7 @@ dependencies = [
  "brew-pipeline",
  "brew-storage",
  "brew-storage-cask",
+ "brew-storage-file",
  "brew-system-tables",
  "brew-vector",
  "iana-time-zone",
@@ -322,6 +324,17 @@ dependencies = [
  "brew-common",
  "brew-functions",
  "brew-io",
+ "brew-storage",
+ "brew-vector",
+]
+
+[[package]]
+name = "brew-storage-file"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
+ "brew-formats",
+ "brew-functions",
  "brew-storage",
  "brew-vector",
 ]

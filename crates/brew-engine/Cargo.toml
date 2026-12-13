@@ -34,6 +34,7 @@ brew-io.workspace = true
 iana-time-zone.workspace = true
 
 [dev-dependencies]
+brew-storage-file.workspace = true
 brew-storage-cask.workspace = true
 
 [features]

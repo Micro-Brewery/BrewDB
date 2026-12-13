@@ -83,6 +83,7 @@ brew-pipeline = { version = "=0.10.16", path = "crates/brew-pipeline" }
 brew-protocol-pg = { version = "=0.10.16", path = "crates/brew-protocol-pg" }
 brew-server = { version = "=0.10.16", path = "crates/brew-server", default-features = false }
 brew-storage = { version = "=0.10.16", path = "crates/brew-storage" }
+brew-storage-file = { version = "=0.10.16", path = "crates/brew-storage-file" }
 brew-storage-cask = { version = "=0.10.16", path = "crates/brew-storage-cask" }
 brew-system-tables = { version = "=0.10.16", path = "crates/brew-system-tables" }
 brew-vector = { version = "=0.10.16", path = "crates/brew-vector" }

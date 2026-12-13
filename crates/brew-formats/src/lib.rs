@@ -22,10 +22,7 @@ pub use hive::{
     DEFAULT_PARTITION, Extras, add_extras, encode, encode_value, extras, filename_column,
     hive_value, partitions,
 };
-pub use registry::{
-    CsvBindData, CsvTableFunction, CsvTableScanner, ParquetBindData, ParquetTableFunction,
-    ParquetTableScanner, register_builtins,
-};
+pub use registry::{CsvTableScanner, ParquetTableScanner};
 
 use parquet::MetadataTable;
 

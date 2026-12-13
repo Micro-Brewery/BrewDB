@@ -53,15 +53,20 @@ impl Database {
     /// An empty database with the default catalog and schema, held in memory.
     #[must_use]
     pub fn new() -> Self {
-        crate::ensure_cask_store_registered();
-        Self { engine: brew_engine::Database::new() }
+        Self::with_config(Config::default())
     }
 
     /// An empty database held in memory, opened with these settings.
+    ///
+    /// # Panics
+    /// If the compiled-in function declarations conflict.
     #[must_use]
     pub fn with_config(config: Config) -> Self {
         crate::ensure_cask_store_registered();
-        Self { engine: brew_engine::Database::with_config(config) }
+        let functions =
+            brew_functions::registry::FunctionSet::builtins(brew_storage_file::register_builtins)
+                .expect("the built-in function declarations must be unique");
+        Self { engine: brew_engine::Database::with_functions(config, functions) }
     }
 
     /// What this database is running with now.
@@ -161,8 +166,7 @@ impl Database {
     ///
     /// When the file exists and is not a Cask database this build can read.
     pub fn open(path: &str) -> Result<Self> {
-        crate::ensure_cask_store_registered();
-        brew_engine::Database::open(path).map(|engine| Self { engine })
+        Self::open_with(path, Config::default())
     }
 
     /// Opens a database by name, with these settings.
@@ -172,7 +176,10 @@ impl Database {
     /// When the file exists and is not a Cask database this build can read.
     pub fn open_with(path: &str, config: Config) -> Result<Self> {
         crate::ensure_cask_store_registered();
-        brew_engine::Database::open_with(path, config).map(|engine| Self { engine })
+        let functions =
+            brew_functions::registry::FunctionSet::builtins(brew_storage_file::register_builtins)?;
+        brew_engine::Database::open_with_functions(path, config, functions)
+            .map(|engine| Self { engine })
     }
 
     /// Says that the statement about to run is the last one this database will be asked, so a
