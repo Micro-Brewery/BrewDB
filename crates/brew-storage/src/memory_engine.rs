@@ -449,7 +449,7 @@ mod tests {
     use brew_common::LogicalType;
     use brew_vector::Vector;
 
-    use crate::engine::TxnId;
+    use crate::engine::{TxnId, WriteContext, WriteResult};
 
     use super::*;
 
@@ -489,8 +489,10 @@ mod tests {
         ])
         .expect("chunk");
         let mut writer = table.create_writer(&txn).expect("writer");
-        assert_eq!(writer.append(&chunk).expect("append"), 3);
-        writer.finish().expect("finish");
+        let rows = writer.append(&chunk).expect("append");
+        let context = WriteContext { rows, max_threads: 1, cancel: &brew_common::Cancel::new() };
+        let result = writer.finish_with_result(&context).expect("finish");
+        assert_eq!(result, WriteResult { rows: 3, output: None });
         assert_eq!(table.revision(), 1);
         assert_eq!(table.statistics().row_count(), Some(Stat::exact(3, Provenance::RowCount)));
 
